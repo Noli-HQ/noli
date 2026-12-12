@@ -204,7 +204,7 @@ describe("chain selection and badge state", () => {
 describe("threadSearchPullRequests", () => {
   const branchPullRequest = {
     projectId: ProjectId.make("project"),
-    repository: "PingDotGG/Noli",
+    repository: "Noli-HQ/Noli",
     number: 42,
     url: "https://github.com/noli-hq/noli/pull/42",
   };
