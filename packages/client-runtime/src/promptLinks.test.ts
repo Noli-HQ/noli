@@ -160,7 +160,7 @@ describe("findPromptLinkProjects", () => {
         repositoryIdentity: identity("github.com/noli-hq/noli", "github.com/me/noli"),
       },
       { id: "none", repositoryIdentity: null },
-      { id: "recent", repositoryIdentity: identity("github.com/PingDotGG/Noli") },
+      { id: "recent", repositoryIdentity: identity("github.com/Noli-HQ/Noli") },
       { id: "older", repositoryIdentity: identity("github.com/noli-hq/noli") },
     ];
     const ids = (path: string) =>
