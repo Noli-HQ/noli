@@ -23,7 +23,8 @@ const badgeVariants = cva(
       },
       variant: {
         default: "bg-primary text-primary-foreground [button&,a&]:hover:bg-primary/90",
-        destructive: "bg-destructive text-white [button&,a&]:hover:bg-destructive/90",
+        destructive:
+          "bg-destructive text-destructive-fill-foreground [button&,a&]:hover:bg-destructive/90",
         error: "border-destructive/45 bg-destructive/6 text-destructive-foreground",
         info: "border-info/45 bg-info/6 text-info-foreground",
         outline:

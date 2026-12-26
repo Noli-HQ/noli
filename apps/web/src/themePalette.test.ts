@@ -446,6 +446,7 @@ describe("theme signal", () => {
       "--app-theme-instrument-lit-ink",
       "--app-theme-instrument-lit-foreground",
       "--app-theme-message-action-readable-foreground",
+      "--app-theme-error-fill-foreground",
     ];
     expect(Object.keys(variables)).toEqual(instruments);
     expect(Object.keys(themeSignalVariables(colors, { glow: 0.5 }))).toEqual([
@@ -512,20 +513,30 @@ describe("built-in themes and day and night", () => {
     BUILT_IN_THEMES.flatMap((theme) =>
       getThemeModes(theme).map((mode) => ({ name: `${theme.label} ${mode}`, theme, mode })),
     ),
-  )(
-    "keeps body text readable on the page, sidebar and message surfaces: $name",
-    ({ theme, mode }) => {
-      const colors = getThemeColorsForMode(theme, mode)!;
-      for (const [text, surface] of [
-        [colors.text, colors.canvas],
-        [colors.sidebarForeground, colors.sidebar],
-        [colors.messageForeground, colors.messageSurface],
-        [colors.mutedForeground, colors.canvas],
-      ] as const) {
-        expect(contrastRatio(text, surface)).toBeGreaterThanOrEqual(4.5);
-      }
-    },
-  );
+  )("reads in every place it is used: $name", ({ theme, mode }) => {
+    const colors = getThemeColorsForMode(theme, mode)!;
+    const inks = themeSignalVariables(colors, theme.signal?.[mode]);
+    const surfaces = [colors.canvas, colors.surface, colors.surfaceRaised, colors.surfaceOverlay];
+    const pairs: ReadonlyArray<readonly [text: string, on: string, least: number]> = [
+      ...surfaces.map((surface) => [colors.text, surface, 4.5] as const),
+      ...surfaces.map((surface) => [colors.textMuted, surface, 4.5] as const),
+      [colors.sidebarForeground, colors.sidebar, 4.5],
+      [colors.messageForeground, colors.messageSurface, 4.5],
+      [colors.mutedForeground, colors.canvas, 4.5],
+      [colors.searchMatchActiveForeground, colors.searchMatchActiveBackground, 4.5],
+      // The label of a Delete button.
+      [inks["--app-theme-error-fill-foreground"]!, colors.error, 3],
+      // Parts that only have to stand apart: the cursor, a hovered row, the current match.
+      [colors.terminalCursor, colors.terminalBackground, 2],
+      [colors.sidebarRowHover, colors.sidebar, 1.04],
+      [colors.sidebarRowActive, colors.sidebar, 1.05],
+      [colors.searchMatchActiveBackground, colors.searchMatchBackground, 1.2],
+    ];
+    for (const [text, on, least] of pairs) {
+      expect(contrastRatio(text, on)).toBeGreaterThanOrEqual(least);
+    }
+    expect(colors.warning).not.toBe(theme.signal?.[mode]?.info);
+  });
 
   it("paints a mode saved by the old stock look as Evergruv in that mode", () => {
     for (const mode of ["light", "dark"] as const) {

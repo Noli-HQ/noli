@@ -139,7 +139,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     (props.standsFor === "account" ? COMPANY_ICON_BY_PROVIDER[props.driverKind] : undefined) ??
     PROVIDER_ICON_BY_PROVIDER[props.driverKind] ??
     null;
-  const makerIcon = modelMakerIcon(props.model);
+  const makerIcon = props.standsFor === "account" ? undefined : modelMakerIcon(props.model);
   const packageIcon = makerIcon ?? providerClients.get(props.driverKind)?.icon;
   const indicatorBackground = props.indicatorBackground ?? "var(--card)";
   const accentColor = normalizeProviderAccentColor(props.accentColor);
@@ -249,7 +249,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
           aria-hidden
         />
       ) : Icon ? (
-        <Icon className={cn("size-5 shrink-0", iconClassName)} aria-hidden />
+        <Icon className={cn("size-5 shrink-0", iconClassName)} data-model-maker aria-hidden />
       ) : (
         <span
           className={cn(

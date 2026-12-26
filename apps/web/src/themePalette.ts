@@ -529,10 +529,15 @@ const THEME_SIGNAL_VARIABLES = {
   litInk: "--app-theme-instrument-lit-ink",
   litForeground: "--app-theme-instrument-lit-foreground",
   actionForeground: "--app-theme-message-action-readable-foreground",
+  errorFillForeground: "--app-theme-error-fill-foreground",
 } as const;
 
-/** The candidate with the most contrast on `fill`: the accent's own foreground when it reads. */
-function readableOnFill(fill: string, candidates: readonly string[]): string | null {
+/** The first candidate that reads on `fill`, else the one with the most contrast on it. */
+function readableOnFill(
+  fill: string,
+  candidates: readonly string[],
+  minContrast = 4.5,
+): string | null {
   const parsedFill = parseThemeColor(fill);
   if (!parsedFill) return null;
   let best: { color: string; contrast: number } | null = null;
@@ -543,7 +548,7 @@ function readableOnFill(fill: string, candidates: readonly string[]): string | n
       themeOklchToRgb(parsed.color),
       themeOklchToRgb(parsedFill.color),
     );
-    if (contrast >= 4.5) return candidate;
+    if (contrast >= minContrast) return candidate;
     if (!best || contrast > best.contrast) best = { color: candidate, contrast };
   }
   return best?.color ?? null;
@@ -588,6 +593,15 @@ export function themeSignalVariables(
     "#ffffff",
   ]);
   if (actionForeground) variables[THEME_SIGNAL_VARIABLES.actionForeground] = actionForeground;
+  // Destructive buttons are white on the error color, until a pastel one would swallow it.
+  const errorFillForeground = readableOnFill(
+    colors.error,
+    ["#ffffff", colors.canvas, colors.text, "#000000"],
+    3,
+  );
+  if (errorFillForeground) {
+    variables[THEME_SIGNAL_VARIABLES.errorFillForeground] = errorFillForeground;
+  }
   for (const [key, variable, foregroundVariable] of [
     ["ok", THEME_SIGNAL_VARIABLES.ok, THEME_SIGNAL_VARIABLES.okForeground],
     ["info", THEME_SIGNAL_VARIABLES.info, THEME_SIGNAL_VARIABLES.infoForeground],

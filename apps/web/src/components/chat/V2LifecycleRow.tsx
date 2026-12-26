@@ -862,17 +862,46 @@ export function useFallbackTargetLabel(
       : `${instanceName} ${modelName}`;
 }
 
+/** The logo of the account a timeline row names, or of the agent whose model it names. */
+function TargetMark(props: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+  readonly model?: string | undefined;
+}) {
+  const providers = useAtomValue(providersIgnoringCheckedAtAtom(props.environmentId));
+  const provider = providers.find((candidate) => candidate.instanceId === props.instanceId);
+  if (provider === undefined) return null;
+  return (
+    <ProviderInstanceIcon
+      standsFor={props.model === undefined ? "account" : "agent"}
+      driverKind={provider.driver}
+      displayName={provider.displayName ?? provider.instanceId}
+      model={props.model}
+      acpRegistryIconUrl={provider.iconUrl}
+      className="z-auto"
+      iconClassName="size-3.5"
+    />
+  );
+}
+
 export function FallbackRow(props: {
   readonly environmentId: EnvironmentId;
   readonly fallback: OrchestrationV2RunFallback;
 }) {
   const gt = useGT();
-  const { reason } = props.fallback;
+  const { reason, step, to } = props.fallback;
   const target = useFallbackTargetLabel(props.environmentId, props.fallback) ?? "";
   return (
     <TimelineSystemDivider
       label={gt`Moved to ${{ target }}`}
       icon={ArrowRightLeftIcon}
+      mark={
+        <TargetMark
+          environmentId={props.environmentId}
+          instanceId={to.instanceId}
+          model={step === "account" ? undefined : to.model}
+        />
+      }
       detail={gt`${select(
         { reason },
         {
@@ -899,7 +928,13 @@ export function AccountSwitchRow(props: {
   const account =
     providers.find((candidate) => candidate.instanceId === props.instanceId)?.displayName ??
     props.instanceId;
-  return <TimelineSystemDivider label={gt`Now on ${{ account }}`} icon={ArrowRightLeftIcon} />;
+  return (
+    <TimelineSystemDivider
+      label={gt`Now on ${{ account }}`}
+      icon={ArrowRightLeftIcon}
+      mark={<TargetMark environmentId={props.environmentId} instanceId={props.instanceId} />}
+    />
+  );
 }
 
 function selectionModelName(selection: ModelSelection, providers: ReadonlyArray<ServerProvider>) {
@@ -1020,10 +1055,10 @@ function HandoffEndpoint(props: {
       : model !== undefined && model.length > 0
         ? formatModelSlugName(model)
         : (entry?.displayName ?? props.instanceId);
-  const labelColor = providerTextColor(
-    entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
-    model,
-  );
+  // An account's name takes no agent color, as its logo has none.
+  const labelColor = model
+    ? providerTextColor(entry?.driverKind ?? ProviderDriverKind.make(props.instanceId), model)
+    : {};
   return (
     <SharedTooltipTrigger
       render={

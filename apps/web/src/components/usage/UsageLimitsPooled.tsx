@@ -991,7 +991,13 @@ export function UsageLimitsPooled({
           <div className="flex min-w-0 flex-1 items-center gap-3">
             {link.url === CHATGPT_USAGE_URL ? (
               <OpenAI className="size-5 shrink-0" aria-hidden="true" />
-            ) : null}
+            ) : (
+              <ProviderInstanceIcon
+                standsFor="account"
+                driverKind={link.driver}
+                displayName={link.label}
+              />
+            )}
             <div className="min-w-0 space-y-1">
               <h2 className="text-sm font-medium">{link.label}</h2>
               <p className="text-xs break-words text-muted-foreground">

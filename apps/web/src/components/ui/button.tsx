@@ -54,7 +54,7 @@ const buttonVariants = cva(
         default:
           "not-disabled:inset-shadow-[0_-2px_0_rgb(0_0_0/24%)] [:active,[data-pressed]]:inset-shadow-none border-primary bg-primary text-primary-foreground [:hover,[data-pressed]]:bg-primary/90",
         destructive:
-          "not-disabled:inset-shadow-[0_-2px_0_rgb(0_0_0/24%)] [:active,[data-pressed]]:inset-shadow-none border-destructive bg-destructive text-white [:hover,[data-pressed]]:bg-destructive/90",
+          "not-disabled:inset-shadow-[0_-2px_0_rgb(0_0_0/24%)] [:active,[data-pressed]]:inset-shadow-none border-destructive bg-destructive text-destructive-fill-foreground [:hover,[data-pressed]]:bg-destructive/90",
         "destructive-outline":
           "border-destructive/48 bg-popover not-dark:bg-clip-padding text-destructive-foreground not-disabled:inset-shadow-[0_-2px_0_var(--input)] [:active,[data-pressed]]:inset-shadow-none dark:bg-input/32 [:hover,[data-pressed]]:border-destructive/64 [:hover,[data-pressed]]:bg-destructive/8",
         ghost:
