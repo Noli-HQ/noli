@@ -60,6 +60,11 @@
     "purpose": "Mount the Mesh settings panel in Connections"
   },
   {
+    "file": "apps/web/src/components/settings/SettingsSidebarNav.tsx",
+    "symbol": "ProjectLinks",
+    "purpose": "List the GitHub and donation links with Labs and About"
+  },
+  {
     "file": "apps/web/src/components/settings/EnvironmentRow.tsx",
     "symbol": "isMeshConnectionTarget",
     "purpose": "Label an environment reached through Noli Mesh"
@@ -96,8 +101,8 @@
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
-    "symbol": "claudeFailureReason, ClaudeLaunch.ReadClaudeLaunchAccess, ClaudeLaunch.withReadableClaudeLaunchAccess, ClaudeLaunch.claudeCredentialChanged",
-    "purpose": "Classify Claude failures into routing cooldown reasons (Adapters/claudeFailureReason.ts); read the account's launch access for skill discovery and replace a session whose sign-in changed (Adapters/claudeLaunchAccess.ts)"
+    "symbol": "claudeFailureReason, ClaudeLaunch.ReadClaudeLaunchAccess, ClaudeLaunch.withReadableClaudeLaunchAccess",
+    "purpose": "Classify Claude failures into routing cooldown reasons (Adapters/claudeFailureReason.ts); read the account's launch access for skill discovery (Adapters/claudeLaunchAccess.ts)"
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts",
@@ -151,28 +156,42 @@
   },
   {
     "file": "apps/server/scripts/migrate-dev-db.ts",
-    "symbol": "NoliMigrations.runMigrations",
+    "symbol": "runMigrations, NoliMigrations.ts",
     "purpose": "Run Noli's migrations on the dev snapshot too"
   },
   {
     "file": "apps/server/src/persistence/Sqlite.ts",
-    "symbol": "checkDatabaseFile, hasPendingMigrations, runMigrations",
+    "symbol": "checkDatabaseFile, hasPendingMigrations, runMigrations, NoliMigrations.ts",
     "purpose": "Take the history check, the pending gate and the run from NoliMigrations.ts: rows earlier builds left on upstream's numbers are set aside, one copy is taken and kept through an interrupted upgrade, and Noli's migrations follow upstream's. Gating on upstream's head alone would skip them"
   },
   {
     "file": "apps/server/src/persistence/DatabaseMaintenance.ts",
-    "symbol": "checkDatabaseFile, checkMigrations",
+    "symbol": "checkDatabaseFile, checkMigrations, NoliMigrations.ts",
     "purpose": "The same history check before offline maintenance"
   },
   {
     "file": "apps/server/src/ws.ts",
-    "symbol": "DockerApprovalsWire, dockerApprovals",
-    "purpose": "Hide pending Docker approvals from a client that cannot read them, on every shell, projection, item and stream. Optional arguments: a dropped one still compiles"
+    "symbol": "DockerApprovalsWire",
+    "purpose": "Hide pending Docker approvals from a client that cannot read them, on every shell, projection, item and stream. Optional arguments: a dropped one still compiles",
+    "uses": 15
+  },
+  {
+    "file": "apps/server/src/ws.ts",
+    "symbol": "dockerApprovals",
+    "purpose": "Tell those filters whether this client reads Docker approvals, as an optional argument: one lost still compiles, and hides the approvals from an up-to-date app",
+    "uses": 16
   },
   {
     "file": "apps/server/src/orchestration-v2/http.ts",
     "symbol": "DockerApprovalsWire",
-    "purpose": "The same hiding on the HTTP thread snapshots"
+    "purpose": "The same hiding on the HTTP thread snapshots",
+    "uses": 6
+  },
+  {
+    "file": "apps/server/src/peer/linkThreadHttp.ts",
+    "symbol": "DockerApprovalsWire",
+    "purpose": "Hide pending Docker approvals from an older paired machine that relays a thread",
+    "uses": 5
   },
   {
     "file": "apps/server/src/ws.ts",

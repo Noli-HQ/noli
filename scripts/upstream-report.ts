@@ -91,12 +91,18 @@ export interface Report {
   readonly facts: ReportFacts;
 }
 
+const RESOLUTIONS = {
+  "take-upstream": "took upstream's",
+  "merge-keys": "merged by key",
+  manual: "open",
+} as const;
+
 export const renderConflicts = (conflicts: ReadonlyArray<ConflictClassification>): string => {
   const count = (predicate: (conflict: ConflictClassification) => boolean) =>
     conflicts.filter(predicate).length;
   const lines = [
     `${conflicts.length} conflicted paths: ${count((c) => c.kind === "content")} content, ${count((c) => c.kind === "test")} tests, ${count((c) => c.kind === "lockfile")} lockfile, ${count((c) => c.kind === "deleted-by-upstream")} deleted by upstream, ${count((c) => c.kind === "deleted-by-fork")} deleted by the fork.`,
-    `The fork's side: ${count((c) => c.forkShape === "cut")} cuts, ${count((c) => c.forkShape === "trim")} trims, ${count((c) => c.forkShape === "addition")} additions. Resolved by rule: ${count((c) => c.resolution === "take-upstream")}; left for a person: ${count((c) => c.resolution === "manual")}.`,
+    `The fork's side: ${count((c) => c.forkShape === "cut")} cuts, ${count((c) => c.forkShape === "trim")} trims, ${count((c) => c.forkShape === "addition")} additions. Resolved by rule: ${count((c) => c.resolution !== "manual")}; left for a person: ${count((c) => c.resolution === "manual")}.`,
   ];
   if (conflicts.some((conflict) => conflict.kind === "lockfile")) {
     lines.push(
@@ -110,7 +116,7 @@ export const renderConflicts = (conflicts: ReadonlyArray<ConflictClassification>
     "| ---- | ---- | ----------- | ---------- |",
     ...conflicts.map(
       (conflict) =>
-        `| \`${cell(conflict.path)}\` | ${conflict.kind}${conflict.upstreamDeleted && conflict.kind === "test" ? " (deleted by upstream)" : ""} | ${conflict.forkShape} | ${conflict.resolution === "take-upstream" ? "took upstream's" : "open"} |`,
+        `| \`${cell(conflict.path)}\` | ${conflict.kind}${conflict.upstreamDeleted && conflict.kind === "test" ? " (deleted by upstream)" : ""} | ${conflict.forkShape} | ${RESOLUTIONS[conflict.resolution]} |`,
     ),
   );
   return lines.join("\n");

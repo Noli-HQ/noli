@@ -37,6 +37,7 @@ jobs:
       - run: pnpm exec effect-tsgo vp lint --report-unused-disable-directives
       - run: node .noli-prototype/checks/typecheck.mjs
       - run: node scripts/check-identity.ts
+      - run: node scripts/check-seams.ts
 
   macos:
     name: Package checks (macOS arm64)
