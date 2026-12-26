@@ -81,7 +81,9 @@ export const listenAtMeshEndpoint = Effect.fn("meshEndpoint.listen")(function* (
         resume(Effect.fail(new MeshIngressBindError({ path: endpoint, cause })));
       withdraw();
       const listener = NodeNet.createServer(accept);
-      listener.once("error", failed);
+      // Stays on once it listens, when `failed` does nothing: a connection it could not accept must
+      // not end the server.
+      listener.on("error", failed);
       listener.listen(address, () => {
         try {
           publish();
@@ -94,8 +96,9 @@ export const listenAtMeshEndpoint = Effect.fn("meshEndpoint.listen")(function* (
     }),
     (listener) =>
       Effect.sync(() => {
-        listener.close();
+        // First the key file: nobody may read the name of a pipe that another account can now take.
         withdraw();
+        listener.close();
       }),
   );
 });

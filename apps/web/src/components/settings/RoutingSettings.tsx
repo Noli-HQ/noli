@@ -20,6 +20,7 @@ import { msg, useGT, useMessages } from "gt-react";
 import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
+import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -114,7 +115,17 @@ export function RoutingSettings({
               key={driver}
               settingKeys={["accountRouting"]}
               mixed={false}
-              title={gt`${{ provider }} accounts`}
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <ProviderInstanceIcon
+                    standsFor="account"
+                    driverKind={driver}
+                    displayName={provider}
+                    iconClassName="size-4"
+                  />
+                  {gt`${{ provider }} accounts`}
+                </span>
+              }
               description={m(SCHEDULES[schedule].description)}
               control={
                 <Select

@@ -306,7 +306,25 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     .join(" · ");
 
   const runAccountTooltip = useSharedTooltip(
-    { render: () => runAccountDetail, contentKey: runAccountDetail, side: "top" },
+    {
+      render: () => (
+        <span className="flex items-center gap-1.5">
+          {runAccountEntry ? (
+            <ProviderInstanceIcon
+              standsFor="account"
+              driverKind={runAccountEntry.driverKind}
+              displayName={runAccountEntry.displayName}
+              acpRegistryAgentId={runAccountEntry.acpRegistryAgentId}
+              acpRegistryIconUrl={runAccountEntry.acpRegistryIconUrl}
+              iconClassName="size-3"
+            />
+          ) : null}
+          {runAccountDetail}
+        </span>
+      ),
+      contentKey: runAccountDetail,
+      side: "top",
+    },
     !isMenuOpen && runAccountDetail !== null,
   );
   const triggerText = props.triggerLabel ?? multipleLabel ?? triggerTitle;

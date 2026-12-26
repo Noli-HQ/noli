@@ -156,6 +156,14 @@ export const isWithin = (root: string, path: string) => {
   return path === base || path.startsWith(`${base}${separator}`);
 };
 
+/**
+ * `isWithin` for a Windows folder that is refused, whatever its case: Docker ignores case, and a
+ * folder not made yet keeps the spelling the agent gave it. Never for one that is allowed, where a
+ * case-sensitive parent can hold two folders that differ only in case.
+ */
+const isWithinRefusedFolder = (folder: string, path: string) =>
+  isWithin(folder.toLowerCase(), path.toLowerCase());
+
 /** A resolved root that would allow every bind, or every bind from the user's home. */
 export const isBroadRoot = (resolved: string, homes: ReadonlySet<string>) =>
   resolved === "/" ||
@@ -528,7 +536,7 @@ function bindTarget(
     };
   }
   return {
-    kind: [...context.engineSockets].some((folder) => isWithin(folder, resolved))
+    kind: [...context.engineSockets].some((folder) => isWithinRefusedFolder(folder, resolved))
       ? "engine"
       : "path",
     resolved,

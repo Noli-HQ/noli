@@ -283,6 +283,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(noli-mob
   --color-input: var(--contrast-input);
   --color-border: var(--contrast-border);
   --color-destructive: var(--destructive);
+  --color-destructive-fill-foreground: var(--app-theme-error-fill-foreground, white);
   --color-accent-foreground: var(--contrast-accent-foreground);
   --color-accent: var(--contrast-accent);
   --color-muted-foreground: var(--contrast-muted-foreground);

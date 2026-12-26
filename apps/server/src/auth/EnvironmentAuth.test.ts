@@ -744,8 +744,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
 
         const revokeOne = (target: typeof owner) =>
           serverAuth.revokeClientSession(owner.sessionId, target.sessionId);
+        // `noli auth session revoke` while no server runs.
+        const revokeOffline = (target: typeof owner) => serverAuth.revokeClient(target.sessionId);
         const revokeOthers = () => serverAuth.revokeOtherClientSessions(owner.sessionId);
-        for (const revoke of [revokeOne, revokeOthers]) {
+        for (const revoke of [revokeOne, revokeOffline, revokeOthers]) {
           const device = yield* serverAuth.issueSession();
           const kept = yield* serverAuth.issueMcpApprovalCode({ access }, device.sessionId);
           const code = yield* serverAuth.issueMcpApprovalCode({ access }, device.sessionId);

@@ -36,7 +36,7 @@ import { getMessages, msg, T, useGT, useMessages, Var, plural, part } from "gt-r
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import type { MessageResolver } from "../../i18n/messages";
 
-const SUGGESTED_SEARCHES = ["Dracula", "Catppuccin", "Nord", "Tokyo Night"];
+const SUGGESTED_SEARCHES = ["Monokai", "Eva", "SynthWave '84", "Everforest"];
 const SORT_OPTIONS: ReadonlyArray<{ value: OpenVsxThemeSort; label: string }> = [
   { value: "downloadCount", label: msg("Most downloaded") },
   { value: "rating", label: msg("Best rated") },
