@@ -530,6 +530,8 @@ export const KEPT_PATHS: ReadonlyArray<RegExp> = [
   /^apps\/[^/]+\/deps\/[^/]+\.tgz$/,
   /^\.repos\//,
   /^\.noli-prototype\//,
+  // Release notes name the upstream version a release is based on.
+  /^docs\/releases\//,
   // The fork's own tools for upstream: they name upstream on purpose.
   /^scripts\/(?:rebrand(?:\.test)?|check-identity|upstream-sync|upstream-report)\.ts$/,
   /^scripts\/lib\/upstream(?:\.test)?\.ts$/,
