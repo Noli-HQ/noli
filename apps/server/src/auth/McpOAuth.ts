@@ -549,9 +549,9 @@ const make = Effect.gen(function* () {
       return yield* new McpOAuthPageError({ description: linksDisabled });
     }
     const { decision } = input;
-    // Read before the approver is checked: "revoke all others" then ends this sign-in whether
-    // it lands before the check or after the code is handed out.
-    const approvedAtRevocationCount = yield* environmentAuth.otherSessionRevocationCount;
+    // Read before the approver is checked: revoking it then ends this sign-in whether that lands
+    // before the check or after the code is handed out.
+    const approvedAtRevocationCount = yield* environmentAuth.deviceRevocationCount;
     const peer = meshIngress.peerOf(input.request);
     let access = decision.access;
     let mesh: { readonly grant: MeshGrant; readonly clientName: string } | undefined;

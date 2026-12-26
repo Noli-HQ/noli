@@ -981,6 +981,14 @@ jobs:
             echo "Release lookup for $TAG returned $status; refusing to create it" >&2
             exit 1
           fi
+          # That lookup never finds a draft, and a second one for the same tag would split the uploads.
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft and .tag_name == env.TAG) | .html_url')
+          if [[ -n "$drafts" ]]; then
+            echo "An earlier run left a draft for $TAG. Delete it, then run this job again:" >&2
+            echo "$drafts" >&2
+            exit 1
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --latest=false --verify-tag \
             --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" -- "${files[@]}"
