@@ -5,13 +5,16 @@ import {
   providerAccentForegroundColor,
   providerInstanceGlyphs,
   providerInstanceInitials,
+  providerInstanceTabMetrics,
 } from "@noli/client-runtime/state/provider-instance-display";
 
 import { ProviderDriverKind } from "@noli/contracts";
 import {
   AnthropicIcon,
   AntigravityIcon,
-  ClaudeAI,
+  ClaudeCodeIcon,
+  CodexIcon,
+  GoogleIcon,
   Icon,
   OllamaIcon,
   OpenAI,
@@ -20,6 +23,7 @@ import {
 
 import { cn } from "~/lib/utils";
 import { providerClients } from "../settings/providerDriverMeta";
+import { modelMakerIcon } from "./modelMakerIcon";
 import { ProviderPackageIcon } from "./ProviderPackageIcon";
 import {
   AcpRegistryAgentIcon,
@@ -28,14 +32,21 @@ import {
 } from "../settings/AcpRegistryIcon";
 
 const PROVIDER_ICON_BY_PROVIDER: Partial<Record<ProviderDriverKind, Icon>> = {
-  [ProviderDriverKind.make("codex")]: OpenAI,
-  [ProviderDriverKind.make("claudeAgent")]: ClaudeAI,
+  [ProviderDriverKind.make("codex")]: CodexIcon,
+  [ProviderDriverKind.make("claudeAgent")]: ClaudeCodeIcon,
   [ProviderDriverKind.make("antigravity")]: AntigravityIcon,
   // Text generators, by the service they reach (see textGeneratorBrand).
   [ProviderDriverKind.make("openai")]: OpenAI,
   [ProviderDriverKind.make("anthropic")]: AnthropicIcon,
   [ProviderDriverKind.make("openrouter")]: OpenRouterIcon,
   [ProviderDriverKind.make("ollama")]: OllamaIcon,
+};
+
+/** The company whose account, plan or key an agent runs on. */
+const COMPANY_ICON_BY_PROVIDER: Partial<Record<ProviderDriverKind, Icon>> = {
+  [ProviderDriverKind.make("codex")]: OpenAI,
+  [ProviderDriverKind.make("claudeAgent")]: AnthropicIcon,
+  [ProviderDriverKind.make("antigravity")]: GoogleIcon,
 };
 
 const PROVIDER_TEXT_COLOR_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>> = {
@@ -54,17 +65,22 @@ const BUNDLED_LOGO_COLOR_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>
 };
 
 /** The logo's own color, or null for logos that swap between black and white per theme. */
-export function providerLogoColor(driverKind: ProviderDriverKind): string | null {
+export function providerLogoColor(driverKind: ProviderDriverKind, model?: string): string | null {
+  const makerFill = modelMakerIcon(model)?.fill;
+  if (makerFill) return makerFill.light;
   const fill = providerClients.get(driverKind)?.icon?.fill;
   if (fill) return fill.light === fill.dark ? fill.light : null;
   return BUNDLED_LOGO_COLOR_BY_PROVIDER[driverKind] ?? null;
 }
 
-export function providerTextColor(driverKind: ProviderDriverKind): {
+export function providerTextColor(
+  driverKind: ProviderDriverKind,
+  model?: string,
+): {
   readonly className?: string;
   readonly style?: CSSProperties;
 } {
-  const icon = providerClients.get(driverKind)?.icon;
+  const icon = modelMakerIcon(model) ?? providerClients.get(driverKind)?.icon;
   if (icon) {
     return {
       className: "text-(--icon-light) dark:text-(--icon-dark)",
@@ -90,19 +106,41 @@ function resolveProviderInstanceAcpRegistryIconUrl(input: {
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
   driverKind: ProviderDriverKind;
   displayName: string;
+  /**
+   * What the icon stands for. An "agent", or a model it runs, shows the agent's own icon: Claude
+   * Code, Codex, Antigravity. An "account", or the provider it is with, shows the company's logo:
+   * Anthropic, OpenAI, Google.
+   */
+  standsFor?: "agent" | "account";
+  /**
+   * The id of the model this icon stands for. Its maker's logo replaces the provider's, where the
+   * maker has one here. Leave it out where the icon stands for the provider itself.
+   */
+  model?: string | undefined;
   accentColor?: string | undefined;
   acpRegistryAgentId?: string | undefined;
   acpRegistryIconUrl?: string | undefined;
   showBadge?: boolean;
+  badgeText?: string | undefined;
   badgeContent?: "initials" | "none";
+  /**
+   * "overlap" sets the tab on the logo's corner and keeps the logo's slot; "corner" hangs it
+   * outside, for round avatar slots; "inline" puts it beside the logo and takes its own room.
+   * Compact logos default to "inline": a 12px tab on a 14-16px logo would cover most of it.
+   */
+  badgePlacement?: "overlap" | "corner" | "inline";
   size?: "default" | "compact";
   className?: string;
   iconClassName?: string;
   badgeClassName?: string;
   indicatorBackground?: string;
 }) {
-  const Icon = PROVIDER_ICON_BY_PROVIDER[props.driverKind] ?? null;
-  const packageIcon = providerClients.get(props.driverKind)?.icon;
+  const Icon =
+    (props.standsFor === "account" ? COMPANY_ICON_BY_PROVIDER[props.driverKind] : undefined) ??
+    PROVIDER_ICON_BY_PROVIDER[props.driverKind] ??
+    null;
+  const makerIcon = props.standsFor === "account" ? undefined : modelMakerIcon(props.model);
+  const packageIcon = makerIcon ?? providerClients.get(props.driverKind)?.icon;
   const indicatorBackground = props.indicatorBackground ?? "var(--card)";
   const accentColor = normalizeProviderAccentColor(props.accentColor);
   const accentStyle = accentColor
@@ -113,9 +151,9 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     : undefined;
   const badgeContent = props.badgeContent ?? "initials";
   const iconClassName = cn(props.size === "compact" && "size-3.5", props.iconClassName);
-  const isAcpRegistry = props.driverKind === "acpRegistry";
+  const isAcpRegistry = !makerIcon && props.driverKind === "acpRegistry";
   // A custom OpenAI-compatible endpoint has no brand: show its name, marked with the protocol.
-  const isCustomEndpoint = props.driverKind === "openaiCompatible";
+  const isCustomEndpoint = !makerIcon && props.driverKind === "openaiCompatible";
   const [firstGlyph, ...restGlyphs] = isCustomEndpoint
     ? providerInstanceGlyphs(providerInstanceInitials(props.displayName))
     : [];
@@ -124,6 +162,48 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     agentId: props.acpRegistryAgentId,
     iconUrl: props.acpRegistryIconUrl,
   });
+
+  const compact = props.size === "compact";
+  const tab = providerInstanceTabMetrics(compact ? 14 : 20);
+  const rem = (px: number) => `${px / 16}rem`;
+  const placement = props.badgePlacement ?? (compact ? "inline" : "overlap");
+  const corner = placement === "corner";
+  const inline = placement === "inline";
+  const initialsTab =
+    !isCustomEndpoint && props.showBadge && badgeContent === "initials" ? (
+      <span
+        className={cn(
+          "pointer-events-none z-30 flex shrink-0 items-center justify-center font-bold leading-none tracking-wide whitespace-nowrap",
+          inline ? "relative self-end" : "absolute",
+          accentColor
+            ? "bg-(--provider-accent) text-(--provider-accent-foreground)"
+            : "text-foreground",
+        )}
+        style={{
+          height: rem(tab.height),
+          ...(corner
+            ? { width: rem(tab.cornerWidth) }
+            : { padding: `0 ${rem(compact ? 2.5 : tab.paddingHorizontal)}` }),
+          borderRadius: rem(tab.borderRadius),
+          fontSize: rem(tab.fontSize),
+          boxShadow: `0 0 0 ${rem(tab.ring)} ${indicatorBackground}`,
+          ...(accentColor
+            ? {}
+            : {
+                background:
+                  "light-dark(color-mix(in srgb, var(--foreground) 10%, var(--background)), color-mix(in srgb, var(--foreground) 24%, var(--background)))",
+              }),
+          ...(inline
+            ? { marginLeft: rem(-tab.overlap), marginBottom: rem(-tab.drop) }
+            : corner
+              ? { left: `calc(100% - ${rem(tab.overlap)})`, bottom: rem(-tab.drop) }
+              : { right: rem(-2), bottom: rem(-4) }),
+        }}
+        aria-hidden
+      >
+        {props.badgeText ?? providerInstanceInitials(props.displayName)}
+      </span>
+    ) : null;
 
   return (
     <span
@@ -164,11 +244,12 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
       ) : packageIcon ? (
         <ProviderPackageIcon
           icon={packageIcon}
+          data-model-maker={makerIcon ? true : undefined}
           className={cn("size-5 shrink-0", iconClassName)}
           aria-hidden
         />
       ) : Icon ? (
-        <Icon className={cn("size-5 shrink-0", iconClassName)} aria-hidden />
+        <Icon className={cn("size-5 shrink-0", iconClassName)} data-model-maker aria-hidden />
       ) : (
         <span
           className={cn(
@@ -176,25 +257,21 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
             iconClassName,
           )}
         >
-          {providerInstanceInitials(props.displayName)}
+          {props.badgeText ?? providerInstanceInitials(props.displayName)}
         </span>
       )}
-      {isCustomEndpoint ? null : props.showBadge ? (
+      {initialsTab}
+      {!isCustomEndpoint && props.showBadge && badgeContent === "none" ? (
         <span
           className={cn(
-            "pointer-events-none absolute right-0 bottom-0 z-10 flex h-3.5 min-w-3.5 items-center justify-center rounded-full border px-0.5 text-4xs font-semibold leading-none shadow-sm",
-            accentColor
-              ? "bg-(--provider-accent) text-(--provider-accent-foreground)"
-              : "bg-card text-muted-foreground",
-            props.size === "compact" &&
-              "right-[-0.1875rem] bottom-[-0.1875rem] h-3 min-w-3 px-0.5 text-5xs",
+            "pointer-events-none absolute right-0 bottom-0 z-10 flex h-3.5 min-w-3.5 rounded-full border shadow-sm",
+            accentColor ? "bg-(--provider-accent)" : "bg-card",
+            props.size === "compact" && "right-[-0.1875rem] bottom-[-0.1875rem] h-3 min-w-3",
             props.badgeClassName,
           )}
           style={{ borderColor: indicatorBackground }}
           aria-hidden
-        >
-          {badgeContent === "initials" ? providerInstanceInitials(props.displayName) : null}
-        </span>
+        />
       ) : null}
     </span>
   );

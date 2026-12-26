@@ -406,7 +406,10 @@ const make = Effect.gen(function* () {
     const client = yield* parseClientId(request.client_id ?? "");
     if (client === undefined) {
       return yield* new McpOAuthPageError({
-        description: "This sign-in link names an unknown app. Start the sign-in again from it.",
+        // A local link opened on another computer reaches that computer's own server.
+        description: LOOPBACK_HOSTNAMES.has(new URL(urls.issuer).hostname)
+          ? "This Noli server doesn't recognize the app. If your agent runs on another computer, open this link on that computer."
+          : "This sign-in link names an unknown app. Start the sign-in again from it.",
       });
     }
     if (client.peerLink && linksDisabled !== undefined) {
@@ -546,9 +549,9 @@ const make = Effect.gen(function* () {
       return yield* new McpOAuthPageError({ description: linksDisabled });
     }
     const { decision } = input;
-    // Read before the approver is checked: "revoke all others" then ends this sign-in whether
-    // it lands before the check or after the code is handed out.
-    const approvedAtRevocationCount = yield* environmentAuth.otherSessionRevocationCount;
+    // Read before the approver is checked: revoking it then ends this sign-in whether that lands
+    // before the check or after the code is handed out.
+    const approvedAtRevocationCount = yield* environmentAuth.deviceRevocationCount;
     const peer = meshIngress.peerOf(input.request);
     let access = decision.access;
     let mesh: { readonly grant: MeshGrant; readonly clientName: string } | undefined;

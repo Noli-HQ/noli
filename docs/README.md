@@ -33,6 +33,7 @@ anything.
 
 ### Using Noli
 
+- [What each release adds, changes and leaves out](./releases)
 - [Desktop updates and recovery](./desktop-updates.md)
 - [Headless servers: install, service, Mesh and updates](./headless.md)
 - [What an agent can reach](./agent-credentials.md)

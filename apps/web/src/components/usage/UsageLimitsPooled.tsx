@@ -61,7 +61,7 @@ import {
   resetCreditChoices,
 } from "@noli/shared/usageLimitsCopy";
 
-function accountInitials(email: string): string {
+export function accountInitials(email: string): string {
   const [local = "", domain = ""] = email.split("@");
   return `${local[0] ?? ""}${domain[0] ?? ""}`.toUpperCase() || "?";
 }
@@ -74,7 +74,7 @@ function accountHue(email: string): number {
   return Math.abs(hash) % 360;
 }
 
-function AccountChip({ email }: { readonly email: string }) {
+export function AccountChip({ email }: { readonly email: string }) {
   const hue = accountHue(email);
   const gt = useGT();
   return (
@@ -99,6 +99,7 @@ function AccountAvatar({
   if (account.redeem) {
     return (
       <ProviderInstanceIcon
+        standsFor="account"
         driverKind={account.driver}
         displayName={
           account.displayName ??
@@ -141,8 +142,8 @@ function AccountName({
 function Row({ label, children }: { readonly label: string; readonly children: ReactNode }) {
   return (
     <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3">
-      <span className="text-muted-foreground">{label}</span>
-      <span className="min-w-0 text-foreground tabular-nums">{children}</span>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-foreground tabular-nums">{children}</dd>
     </div>
   );
 }
@@ -197,7 +198,7 @@ function SegmentPopover({
           />
         ) : null}
       </div>
-      <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
+      <dl className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
         {account.plan ? (
           <Row label={gt({ context: "subscription plan" })`Plan`}>{account.plan}</Row>
         ) : null}
@@ -212,8 +213,8 @@ function SegmentPopover({
             {where}
           </Row>
         ) : null}
-      </div>
-      <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
+      </dl>
+      <dl className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
         <Row
           label={
             showUsed
@@ -241,7 +242,7 @@ function SegmentPopover({
             {gt`+${{ percent: reset.restoresPercent }}% of pool`}
           </Row>
         ) : null}
-      </div>
+      </dl>
       {choices.length > 0 && redeem ? (
         <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5 text-muted-foreground">
           {choices.map((choice) => (
@@ -859,6 +860,7 @@ function PoolSection({
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         <h2 className="flex items-center gap-2.5 text-lg font-medium text-foreground">
           <ProviderInstanceIcon
+            standsFor="account"
             driverKind={pool.driver}
             displayName={label}
             indicatorBackground="var(--background)"
@@ -989,7 +991,13 @@ export function UsageLimitsPooled({
           <div className="flex min-w-0 flex-1 items-center gap-3">
             {link.url === CHATGPT_USAGE_URL ? (
               <OpenAI className="size-5 shrink-0" aria-hidden="true" />
-            ) : null}
+            ) : (
+              <ProviderInstanceIcon
+                standsFor="account"
+                driverKind={link.driver}
+                displayName={link.label}
+              />
+            )}
             <div className="min-w-0 space-y-1">
               <h2 className="text-sm font-medium">{link.label}</h2>
               <p className="text-xs break-words text-muted-foreground">

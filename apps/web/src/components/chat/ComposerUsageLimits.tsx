@@ -1,10 +1,10 @@
 import type { EnvironmentId, UsageLimitsReport } from "@noli/contracts";
 import type { TimestampFormat } from "@noli/contracts/settings";
 import { limitsNotice } from "@noli/shared/usageLimitsCopy";
-import { msg, T, useGT, useMessages, plural, part } from "gt-react";
+import { mSource, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { GaugeIcon } from "lucide-react";
 
-import { m, type MessageResolver } from "../../i18n/messages";
+import type { MessageResolver } from "../../i18n/messages";
 import { ensureLocalApi } from "../../localApi";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
@@ -13,6 +13,7 @@ import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { LimitWindows, ResetCredits } from "../usage/UsageLimits";
 import { ComposerBanner } from "./ComposerBanner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 function accountLabel(account: UsageLimitsReport["accounts"][number]): string {
   if (!account.instanceId) return account.label;
@@ -30,6 +31,13 @@ function AccountSummary({ account }: { readonly account: UsageLimitsReport["acco
   const label = accountLabel(account);
   return (
     <>
+      <ProviderInstanceIcon
+        standsFor="account"
+        driverKind={account.driver}
+        displayName={label}
+        className="me-1.5 align-[-0.125em]"
+        iconClassName="size-3.5"
+      />
       {label.includes("@") ? (
         <RedactedSensitiveText
           key={label}
@@ -52,7 +60,7 @@ export function usageLimitsBannerItem(
   report: UsageLimitsReport,
   environmentId: EnvironmentId,
   onDismiss: () => void,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ComposerBannerStackItem {
   const [first] = report.accounts;
   const single = report.accounts.length === 1 && first ? first : null;
@@ -99,7 +107,7 @@ export function modelFallbackBannerItem(
     readonly onUseDefault: () => void;
     readonly onDismiss: () => void;
   },
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ComposerBannerStackItem {
   return {
     id: "fallback-model",

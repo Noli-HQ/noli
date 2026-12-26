@@ -208,6 +208,7 @@ function UsageChartReadout({
               >
                 <span className="flex min-w-0 max-w-full items-center gap-1.5">
                   <ProviderInstanceIcon
+                    standsFor="account"
                     driverKind={driverKind}
                     displayName={providerLabel}
                     iconClassName="size-3.5"
