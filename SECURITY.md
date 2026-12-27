@@ -45,7 +45,18 @@ and title in the fragment are unverified display text. The first receiving serve
 redeem an invitation binds its own credential to that friend. Forwarding the link
 can give someone else access. Revoking an ordinary owner session leaves grants it
 made intact. Revoking or downgrading a controller invalidates its shares and unused
-invites, including after re-pairing.
+invites, including after re-pairing. This applies independently on the gateway and
+the machine holding a shared thread. Revoking the human session that created either
+grant leaves it in place.
+
+| Compromised machine                         | Authority through Friends                                                                               | Limits                                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Gateway or a device with full control of it | Read and redistribute shared history, files and diffs. Submit suggestions under a friend's name.        | Cannot open other source threads, run commands on the source or press Send there.             |
+| Source                                      | Supply false content for its own shares. Older readers may display content that current readers filter. | Cannot access other friends, read another source's shares or execute commands on the gateway. |
+
+The gateway dials an authenticated private Mesh stream within its own tailnet.
+A share creates no general pairing. A device already granted full control has
+the authority of the machine it controls.
 
 The credential authorizes only explicitly shared timelines. Treat their full history,
 tool input and output, attachments and displayed media as disclosed. A friend may

@@ -749,7 +749,7 @@ it.effect("a disconnect after Open commits leaves the share visible to both side
       request.interruptUnsafe();
       yield* Deferred.succeed(resume, undefined);
       yield* Fiber.await(request);
-      assert.equal((yield* store.owner).shares[0]?.shareId, invitation.id);
+      assert.equal((yield* store.owner(false)).shares[0]?.shareId, invitation.id);
       assert.equal((yield* store.list(invitation.friendId))[0]?.shareId, invitation.id);
       yield* store.admit(invitation.friendId, invitation.id);
     }).pipe(Effect.provide(friendsFor(undefined, { after })));
@@ -804,3 +804,56 @@ it.effect("a local share's timed check makes no thread reads or Mesh requests", 
     ),
   );
 });
+
+it.effect(
+  "only the designated gateway sees a hosted share and a delayed Open cannot undo Stop",
+  () => {
+    const machine = "a".repeat(64),
+      gateway = "b".repeat(64),
+      other = "c".repeat(64);
+    const tailnet = "example.ts.net";
+    const status = Effect.succeed({
+      enabled: true,
+      state: "online",
+      instance_id: machine,
+      tailnet,
+      share_api: 1,
+      name: "Demo",
+      auth_url: null,
+      error: null,
+      peers: [],
+      servers: [],
+      pairings: [],
+      controllers: [],
+    });
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      yield* setup;
+      const host = {
+        type: "host",
+        id: invitation.id,
+        friendId: invitation.friendId,
+        threadId,
+        replaces: shareId,
+        name: "Sam",
+        machine,
+        gateway,
+        tailnet,
+      } as const;
+      assert.isTrue(yield* Effect.isFailure(store.manage({ ...host, tailnet: "another.ts.net" })));
+      yield* store.manage(host);
+      yield* store.manage(host);
+      assert.isEmpty(yield* store.list(host.friendId));
+      assert.isEmpty(yield* store.list(undefined, undefined, other));
+      assert.isTrue(yield* Effect.isFailure(store.admit(host.friendId, host.id)));
+      assert.isTrue(yield* Effect.isFailure(store.admit(other, host.id, other)));
+      assert.equal((yield* store.admit(gateway, host.id, gateway)).guestShare?.guestName, "Sam");
+      assert.lengthOf(yield* store.list(undefined, undefined, gateway), 1);
+      yield* store.stop(host.id, other);
+      assert.isTrue(store.has(host.id, gateway));
+      yield* store.stopAll(gateway);
+      assert.isTrue(yield* Effect.isFailure(store.manage(host)));
+      assert.isEmpty(yield* store.list(undefined, undefined, gateway));
+    }).pipe(Effect.provide(friendsFor(status)));
+  },
+);

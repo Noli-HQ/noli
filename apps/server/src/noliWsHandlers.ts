@@ -64,7 +64,7 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
   // A grant names the controller that asked for it, so re-pairing that controller revokes it.
   const controllerId = ThreadReferences.controllerIdOfSubject(session.subject);
   return {
-    [WS_METHODS.friendsWatch]: () => friends.watch(session),
+    [WS_METHODS.friendsWatch]: (input) => friends.watch(session, input.mesh),
     [WS_METHODS.friendsAction]: (input) => friends.action(session, input),
     [WS_METHODS.friendsAsset]: (input) =>
       friends.mayRead(session) ? friends.relay.asset(input) : Stream.fail(friendsFailure("denied")),

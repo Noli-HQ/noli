@@ -1187,7 +1187,7 @@ const WsMeshRequestUpdateRpc = Rpc.make(WS_METHODS.meshRequestUpdate, {
 
 /** On the destination: the endpoint a source machine grants a reference to. */
 const WsFriendsWatchRpc = Rpc.make(WS_METHODS.friendsWatch, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({ mesh: Schema.optionalKey(Schema.Boolean) }),
   success: FriendsState,
   error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
   stream: true,

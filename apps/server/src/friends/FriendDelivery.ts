@@ -9,6 +9,7 @@ import {
 import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as Schedule from "effect/Schedule";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
@@ -96,6 +97,8 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       row.share,
       row.id === "leave" ? null : { id: row.id, text: row.text, files },
     ).pipe(Effect.result);
+    if (Result.isFailure(result) && result.failure.reason === "offline" && row.id !== "leave")
+      return yield* result.failure;
     const ended =
       Result.isFailure(result) &&
       (result.failure.reason === "removed" || result.failure.reason === "changed");
@@ -115,12 +118,17 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     FiberMap.run(
       jobs,
       { address: r.address, share: r.share, id: r.id },
-      slots.withPermits(1)(
-        deliver(r).pipe(
+      slots
+        .withPermits(1)(deliver(r))
+        .pipe(
           Effect.interruptible,
+          Effect.retry({
+            schedule: Schedule.exponential("1 second"),
+            times: 6,
+            while: (e) => e._tag === "FriendsError" && e.reason === "offline",
+          }),
           Effect.catch(() => transition(r, "failed").pipe(Effect.andThen(changed), Effect.ignore)),
         ),
-      ),
     );
   const retry = (id: Key) =>
     sql<Row>`UPDATE friend_delivery SET status='pending' WHERE ${where(id)} AND status='failed' RETURNING *`;

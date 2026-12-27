@@ -17,11 +17,17 @@ import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { toastManager } from "../components/ui/toast";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
-import { useEnvironments } from "./environments";
+import { environmentPresentations } from "./presentation";
+import { meshInstanceId } from "@noli/client-runtime/connection";
+import { readEnvironment, useEnvironments } from "./environments";
 import { useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
-export const friends = createFriendsAtoms(connectionAtomRuntime, base64Bytes);
+export const friends = createFriendsAtoms(
+  connectionAtomRuntime,
+  base64Bytes,
+  (id) => !!readEnvironment(id)?.serverConfig?.environment.capabilities.friendsMesh,
+);
 const states = environmentAtomList("friends", friends.watch);
 export function useFriendHosts() {
   const { environments } = useEnvironments();
@@ -31,11 +37,11 @@ export function useFriendHosts() {
   const readable = useEnvironmentsWithScope(supported, AuthOrchestrationReadScope);
   const hosts = supported.filter((e) => readable.has(e.environmentId));
   const results = useAtomValue(states(environmentIdsKey(hosts.map((e) => e.environmentId))));
-  return hosts.map(({ environmentId, label }, i) => ({
-    environmentId,
-    label,
-    state: AsyncResult.getOrElse(results[i]!, () => null),
-  }));
+  return hosts.map(({ environmentId, label, entry }, i) => {
+    const state = AsyncResult.getOrElse(results[i]!, () => null);
+    const key = meshInstanceId(entry.target) ?? state?.mesh?.key;
+    return { environmentId, label, key, state };
+  });
 }
 export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2AppThreadLineage) {
   if (!canShareThreadLineage(lineage)) return false;
@@ -43,7 +49,19 @@ export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2A
     appAtomRegistry.get(friends.watch(environmentId)),
     () => null,
   );
-  return !!state?.enabled && state.manage;
+  if (state?.enabled && state.manage) return true;
+  if (!state?.mesh) return false;
+  for (const [id, env] of appAtomRegistry.get(environmentPresentations.presentationsAtom)) {
+    if (
+      id === environmentId ||
+      env.connection.phase !== "connected" ||
+      !env.serverConfig?.environment.capabilities.friendsMesh
+    )
+      continue;
+    const other = AsyncResult.getOrElse(appAtomRegistry.get(friends.watch(id)), () => null);
+    if (other?.enabled && other.mesh) return true;
+  }
+  return false;
 }
 export function useFriendAction(environmentId: EnvironmentId) {
   const gt = useGT();

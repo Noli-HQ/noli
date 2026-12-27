@@ -192,6 +192,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Serves `threadReferences.*`: its threads can be referenced live from another machine's. */
   threadReferences: Schema.optionalKey(Schema.Boolean),
   friends: Schema.optionalKey(Schema.Boolean),
+  friendsMesh: Schema.optionalKey(Schema.Boolean),
   /** Thread shells carry `handoffBlocked`. Older servers hide held runs from the shell and never
       send it, so its absence there does not mean a move would be accepted. */
   threadHandoffBlocked: Schema.optionalKey(Schema.Boolean),

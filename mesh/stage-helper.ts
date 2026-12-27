@@ -65,7 +65,9 @@ function validateRelease(
     value.schema_version !== 1 ||
     value.version !== version ||
     value.source_commit !== sourceCommit ||
-    (value.contracts?.desktop_ipc !== 4 && value.contracts?.desktop_ipc !== 5) ||
+    (value.contracts?.desktop_ipc !== 4 &&
+      value.contracts?.desktop_ipc !== 5 &&
+      value.contracts?.desktop_ipc !== 6) ||
     value.contracts?.mesh_wire !== 1 ||
     value.contracts?.state !== 2
   ) {

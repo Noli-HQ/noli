@@ -133,7 +133,7 @@ export function decideGuestShareCommand(input: {
         ...(command.invitedBy === undefined ? {} : { invitedBy: command.invitedBy }),
         createdAt: DateTime.formatIso(now),
         expiresAt: command.expiresAt,
-        guestName: null,
+        guestName: command.guestName ?? null,
         messages: [],
       });
     }

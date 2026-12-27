@@ -4362,6 +4362,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     host: TrimmedNonEmptyString,
     friendId: TrimmedNonEmptyString,
     invitedBy: Schema.optional(TrimmedNonEmptyString),
+    guestName: Schema.optional(TrimmedNonEmptyString),
     replaces: Schema.optional(GuestShareId),
     expiresAt: IsoDateTime,
   }),

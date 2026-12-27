@@ -197,6 +197,7 @@ export class Mesh extends Context.Service<
      * long poll, and only while something consumes this or `waitStatus`.
      */
     readonly statusChanges: Stream.Stream<MeshStatus>;
+    readonly helperChanges: Stream.Stream<MeshControl.HelperStatus | null>;
     /** The status once its sequence differs from `afterSeq`, or the same one after 25 s. */
     readonly waitStatus: (afterSeq: number) => Effect.Effect<MeshStatusUpdate>;
     /** One POST to a paired server's ingress API, with its own response and time bounds. */
@@ -223,6 +224,7 @@ const make = Effect.gen(function* () {
 
   // Unavailable is published as sequence 0: the helper's own sequences start above it, and
   // asking it for sequence 0 answers at once once it is back.
+  let lastHelper: MeshControl.HelperStatus | null = null;
   const latest = yield* SubscriptionRef.make<MeshStatusUpdate | null>(null);
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   // A pairing the host revoked or this device forgot elsewhere leaves with its SSH alias.
@@ -259,9 +261,14 @@ const make = Effect.gen(function* () {
           runFork(ssh.prune);
         }
         const next = toStatus(helper);
-        return presence
-          .discovered(next, false)
-          .pipe(Effect.andThen(SubscriptionRef.set(latest, { seq, status: next })));
+        return presence.discovered(next, false).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              lastHelper = helper;
+              return SubscriptionRef.set(latest, { seq, status: next });
+            }),
+          ),
+        );
       }),
     );
   // The helper is usually still starting when the first follower asks, so the first retry is
@@ -360,11 +367,15 @@ const make = Effect.gen(function* () {
         // the session by it.
         return MeshControl.setControllerRole(control, command.controllerId, command.role);
       case "revokeController":
-        return control
-          .request({ op: "revoke", controller_id: command.controllerId })
-          .pipe(Effect.tap(() => sessions.end(command.controllerId)));
+        return MeshSessions.removeMachine(sessions, control, {
+          op: "revoke",
+          controller_id: command.controllerId,
+        }).pipe(Effect.tap(() => sessions.end(command.controllerId)));
       case "forgetServer":
-        return control.request({ op: "forget", instance_id: command.instanceId }).pipe(
+        return MeshSessions.removeMachine(sessions, control, {
+          op: "forget",
+          instance_id: command.instanceId,
+        }).pipe(
           Effect.tap(() => forward.close(command.instanceId)),
           Effect.tap(() => ssh.prune),
         );
@@ -515,6 +526,9 @@ const make = Effect.gen(function* () {
   return Mesh.of({
     status,
     statusChanges,
+    helperChanges: statusChanges.pipe(
+      Stream.map((status) => (status.available ? lastHelper : null)),
+    ),
     waitStatus,
     run: Effect.fn("Mesh.run")(function* (command) {
       yield* apply(command).pipe(Effect.mapError(MeshControl.toMeshError));

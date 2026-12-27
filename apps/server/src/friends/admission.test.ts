@@ -1,3 +1,5 @@
+import { inventory, validateAssets } from "./shareTransport.ts";
+import { reconcileShare } from "./RemoteShares.ts";
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -275,3 +277,45 @@ it.effect("a lost reply after the command commits never reclaims the attachment"
     assert.equal(released, 3);
   }),
 );
+
+it("reconciles only authoritative lists and protects a just-checked share from an older snapshot", () => {
+  const row = { friend: "friend", reported: 0, phase: "ready", created: 0 } as const;
+  const ended = { ...row, friend: null };
+  assert.equal(reconcileShare(undefined, true, 1), "end");
+  assert.equal(reconcileShare(ended, true, 1), "end");
+  assert.equal(reconcileShare(ended, false, 1), "ignore");
+  assert.equal(reconcileShare(ended, false, 600000), "delete");
+  assert.equal(reconcileShare(row, true, 1), "show");
+  assert.equal(reconcileShare({ ...row, phase: "checking" }, true, 1), "ignore");
+  assert.equal(reconcileShare(row, false, 599999), "ignore");
+  assert.equal(reconcileShare(row, false, 600000), "delete");
+  assert.equal(reconcileShare({ ...row, reported: 1 }, false, 1), "delete");
+});
+it("requires a bounded snapshot before deltas and validates image bytes and types across chunks", () => {
+  const row = { shareId: "one", title: "title", updatedAt: "now" };
+  const accept = inventory();
+  assert.isNull(inventory()({ update: row }, 0));
+  assert.isNull(inventory()({ snapshot: [row, row] }, 0));
+  assert.isNull(
+    inventory()(
+      {
+        snapshot: Array.from({ length: 400 }, (_, i) => ({
+          ...row,
+          shareId: String(i),
+          title: "x".repeat(200),
+        })),
+      },
+      0,
+    ),
+  );
+  assert.equal(accept({ snapshot: [row] }, 0)?.size, 1);
+  for (let i = 0; i < 20; i++)
+    assert.equal(accept({ update: { ...row, title: String(i) } }, i)?.get("one")?.title, String(i));
+  assert.isNull(accept({ remove: "one" }, 21));
+  assert.equal(accept({ remove: "one" }, 1000)?.size, 0);
+  assert.isFalse(validateAssets("viewed")("image/png", "PGh0bWw+"));
+  assert.isFalse(validateAssets("attachment")("text/html", "PGh0bWw+"));
+  const valid = validateAssets("tool");
+  assert.isTrue(valid("image/png", "iVBORw0KGgo="));
+  assert.isFalse(valid("image/jpeg", "/9j/"));
+});

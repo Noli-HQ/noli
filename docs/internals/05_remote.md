@@ -21,10 +21,17 @@ Mesh change how the client reaches the server; they do not introduce a different
 ## Friends
 
 [Friends](../friends.md) is the only cross-user route. A friend joins one receiving server
-to a dedicated public entrance on the thread owner’s Mesh node through Tailscale Funnel.
+to a dedicated public entrance on the owner’s gateway through Tailscale Funnel.
 The friend never joins the fleet. Each side’s own clients still use ordinary sessions.
 Hosting and joining are local to a machine. Replicating either grant in fleet state would
 silently delegate it to every machine.
+
+A person with full control of both machines can share a thread through the gateway.
+The gateway authorizes one friend and dials the source over Mesh. The source checks the
+gateway key from the private ingress against the share on its thread. The two grants
+are independent so either machine can end access while the other is offline. The private
+listener has no session or general RPC route, and the machines need no pairing with each
+other. A failed List is never evidence that a share ended.
 
 Keep the [listener](../../apps/server/src/friends/ingress.ts) separate from Mesh ingress,
 the application router and peer links. The public routes resolve an active share to its
@@ -172,21 +179,24 @@ it pairs with and, per machine, the categories it shares with it.
 A full-control controller runs that machine as if seated there: threads, terminals, files,
 settings, its provider and forge accounts (add, sign in, remove) and its managed tools (install,
 update, roll back). Accounts are not withheld because its terminal can already run any command
-there. Mesh pairing and approval, fleet grants and keys, peer links and Mesh status stay
+there. Mesh pairing and approval, fleet grants and keys, peer links and detailed Mesh status stay
 behind `access:write`, which no Mesh session holds
 ([`meshControllerScopes`](../../apps/server/src/mesh/MeshSessions.ts)). A chat-only controller
-gets neither accounts nor tools.
+gets neither accounts nor tools. Signed-in Friends clients can see the local Mesh key,
+tailnet name and online state to check that both ends support private sharing.
 
 There are two exceptions for a full-control controller.
 A person using the controller can enable [Friends](#friends), share a thread and invite a
-friend. The server ties those invitations and shares to the current controller grant.
+friend. Each server ties invitations and shares to the controller grant used there.
+This authority extends only to the selected thread and friend, including when the
+controller designates a gateway it also controls.
 Agents cannot manage Friends or send a friend's suggestion.
 
 On a headless machine, no one is there to answer an agent's link request. Any session that
 runs threads may decline it. A full-control controller may answer it by linking that
 machine to the controller's own (`link-controller`). The answer
 names no machine, and the server takes the target from the ingress peer, so a controller can
-never extend that machine's reach to a third one. The consent that matters is the controller
+never extend a peer link to a third machine. The consent that matters is the controller
 machine's, and its owner gives it twice: only a session there with `access:write` gets the
 controller's token (`/api/mesh/route`), and the link's sign-in there needs that machine's own
 full-control grant to this one. The server refuses the answer at once, leaving the card open,

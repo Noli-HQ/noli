@@ -27,6 +27,7 @@ import Migration0016 from "./Migrations/016_KnownMachines.ts";
 import Migration0017 from "./Migrations/017_ThreadUsageTotals.ts";
 import Migration0018 from "./Migrations/018_Friends.ts";
 import Migration0019 from "./Migrations/019_FriendDelivery.ts";
+import Migration0021 from "./Migrations/021_RemoteShares.ts";
 import Migration0020 from "./Migrations/020_FriendCleanup.ts";
 
 /**
@@ -61,6 +62,7 @@ const migrate = Migrator.make({})({
     "18_Friends": Migration0018,
     "19_FriendDelivery": Migration0019,
     "20_FriendCleanup": Migration0020,
+    "21_RemoteShares": Migration0021,
   }),
   table: "fleet_migrations",
 });

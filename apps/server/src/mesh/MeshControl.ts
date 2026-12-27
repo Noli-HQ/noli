@@ -121,9 +121,11 @@ const HelperPairing = Schema.Struct({
   error: Schema.NullOr(Schema.String),
 });
 
-/** The helper's control JSON (desktop_ipc 4, with optional Friends from 5). Unknown fields are ignored. */
+/** The helper's control JSON (desktop_ipc 4, with optional Friends from 5 and private shares from 6). Unknown fields are ignored. */
 export const HelperStatus = Schema.Struct({
   friends: Schema.optionalKey(FriendEntrance),
+  share_api: Schema.optionalKey(Schema.Number),
+  tailnet: Schema.optionalKey(Schema.String),
   enabled: Schema.Boolean,
   state: Schema.String,
   auth_url: Schema.NullOr(Schema.String),
@@ -225,6 +227,7 @@ export class MeshControl extends Context.Service<
     /** The SSH host key a paired server's helper serves, checked by the helper against its pin. */
     readonly sshInfo: (instanceId: string) => Effect.Effect<string, MeshControlError>;
     /** Like `dial`, to the paired server's SSH service. A chat-only grant refuses it. */
+    readonly shareDial: (instanceId: string) => Effect.Effect<NodeNet.Socket, MeshControlError>;
     readonly sshDial: (instanceId: string) => Effect.Effect<NodeNet.Socket, MeshControlError>;
     /**
      * The status once its sequence number differs from `afterSeq` (0 answers at once), or
@@ -347,6 +350,9 @@ const make = Effect.gen(function* () {
       return (yield* decodeSshInfo(value).pipe(
         Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
       )).host_key;
+    }),
+    shareDial: Effect.fn("MeshControl.shareDial")(function* (instanceId) {
+      return (yield* call({ op: "share_dial", instance_id: instanceId }, true)).socket;
     }),
     sshDial: Effect.fn("MeshControl.sshDial")(function* (instanceId) {
       return (yield* call({ op: "ssh_dial", instance_id: instanceId }, true)).socket;

@@ -143,17 +143,20 @@ const open = Effect.fn("FriendRelay.open")(function* (
   }
 });
 
-async function* records(res: NodeHttp.IncomingMessage) {
+export async function* records(res: NodeHttp.IncomingMessage, limit = 16 * 1024 * 1024) {
   let line = "";
+  let bytes = 0;
   res.setEncoding("utf8");
   for await (const chunk of res) {
     const parts = String(chunk).split("\n");
     for (let i = 0; i < parts.length; i++) {
       line += parts[i];
-      if (line.length > 16 * 1024 * 1024) throw failure("invalid");
+      bytes += Buffer.byteLength(parts[i]!);
+      if (bytes > limit) throw failure("invalid");
       if (i < parts.length - 1) {
         if (line) yield line;
         line = "";
+        bytes = 0;
       }
     }
   }

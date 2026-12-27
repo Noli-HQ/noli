@@ -118,6 +118,7 @@ export const FriendListing = Schema.Struct({
       ...share,
       title: Schema.String,
       updatedAt: Schema.String,
+      unavailable: Schema.optionalKey(Schema.Boolean),
       answers: Schema.optionalKey(
         Schema.Array(
           Schema.Struct({
@@ -130,7 +131,32 @@ export const FriendListing = Schema.Struct({
   ),
 });
 export type FriendListing = typeof FriendListing.Type;
+const machine = { machine: FriendCredential, label: Schema.String.check(Schema.isMaxLength(128)) };
+const target = {
+  gateway: FriendCredential,
+  tailnet: Schema.String.check(Schema.isMaxLength(255)),
+  machine: FriendCredential,
+};
+const offer = { ...target, id: uuid, threadId: ThreadId, friendId: uuid };
 export const FriendsState = Schema.Struct({
+  mesh: Schema.optionalKey(
+    Schema.Struct({
+      key: FriendCredential,
+      tailnet: Schema.String,
+      online: Schema.Boolean,
+      hosted: Schema.Number,
+      disabled: Schema.Array(Schema.Struct({ ...machine, friendId: uuid })),
+      remote: Schema.Array(
+        Schema.Struct({
+          ...machine,
+          ...share,
+          friendId: uuid,
+          title: Schema.String,
+          status: Schema.Literals(["checking", "ready", "away", "update", "attention", "failed"]),
+        }),
+      ),
+    }),
+  ),
   allowed: Schema.Boolean,
   manage: Schema.Boolean,
   join: Schema.Boolean,
@@ -155,6 +181,7 @@ export const FriendsState = Schema.Struct({
       threadId: ThreadId,
       title: Schema.String,
       friendId: Schema.String,
+      gateway: Schema.optionalKey(FriendCredential),
       waiting: Schema.Number,
       updatedAt: Schema.String,
     }),
@@ -188,6 +215,34 @@ export type FriendSuggestion = typeof FriendSuggestion.Type;
 export const FriendsAction = Schema.Union([
   Schema.Struct({ type: Schema.Literal("enable"), publicName: FriendPublicName, name: FriendName }),
   Schema.Struct({ type: Schema.Literal("disable") }),
+  Schema.Struct({
+    type: Schema.Literal("reserve"),
+    ...offer,
+    ...machine,
+    title: Schema.String.check(Schema.isMaxLength(200)),
+    inviteHash: Schema.optionalKey(FriendCredential),
+    issued: Schema.Int,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("host"),
+    ...offer,
+    name: Schema.optionalKey(FriendName),
+    replaces: Schema.optionalKey(GuestShareId),
+  }),
+  Schema.Struct({ type: Schema.Literal("confirm"), ...target, id: uuid }),
+  Schema.Struct({
+    type: Schema.Literal("cancel"),
+    gateway: FriendCredential,
+    id: uuid,
+    inviteHash: Schema.optionalKey(FriendCredential),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("allowMachine"),
+    ...machine,
+    friendId: uuid,
+    allowed: Schema.Boolean,
+  }),
+  Schema.Struct({ type: Schema.Literal("stopAll") }),
   Schema.Struct({
     type: Schema.Literal("share"),
     threadId: ThreadId,

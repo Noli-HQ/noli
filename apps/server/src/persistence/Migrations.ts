@@ -482,6 +482,7 @@ const migrationEntries = [
     () => import("./Migrations/164_ProviderThreadNativeIdIndex.ts"),
   ],
   [165, "SharedThreads", () => import("./Migrations/165_SharedThreads.ts")],
+  [166, "HostedShares", () => import("./Migrations/166_HostedShares.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

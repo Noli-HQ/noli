@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 import { requestConfirmDialog } from "../../confirmDialog";
+import { offerShare } from "../../state/friendOffers";
 import { openFriends, useFriendAction, useFriendHosts } from "../../state/friends";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -72,17 +73,24 @@ function AddressCheck({ check }: { check: FriendsState["entrance"]["check"] }) {
 export function ShareThread({
   thread,
   title,
-  state,
+  state: sourceState,
 }: {
   thread: ScopedThreadRef;
   title: string;
   state: FriendsState;
 }) {
+  const hosts = useFriendHosts();
+  const source = hosts.find((h) => h.environmentId === thread.environmentId);
+  const gateway = sourceState.enabled
+    ? source
+    : hosts.find((h) => h.state?.enabled && h.state.mesh);
+  const state = gateway?.state ?? sourceState;
+  const remote = gateway?.environmentId !== thread.environmentId;
   const { act, operate } = useFriendAction(thread.environmentId);
   const gt = useGT();
   const { copy, link } = useCopyInvite(state);
   const [busy, setBusy] = useState(false);
-  const current = state.shares.find((s) => s.threadId === thread.threadId);
+  const current = sourceState.shares.find((s) => s.threadId === thread.threadId);
   const recipient =
     state.friends.find((f) => f.id === current?.friendId)?.name ?? gt`your invited friend`;
   const share = async (friendId?: string) => {
@@ -95,28 +103,65 @@ export function ShareThread({
       return;
     setBusy(true);
     const secret = friendId ? undefined : newSecret();
-    if (
-      await act({
-        type: "share",
-        threadId: thread.threadId,
-        id: randomUUID(),
-        friendId: friendId ?? randomUUID(),
-        ...(secret ? { secret } : {}),
-        ...(current ? { replaces: current.shareId } : {}),
-      })
-    ) {
-      if (!secret || (await copy(secret, title))) openFriends(null);
-    }
+    const input = {
+      threadId: thread.threadId,
+      id: randomUUID(),
+      friendId: friendId ?? randomUUID(),
+      ...(current ? { replaces: current.shareId } : {}),
+    };
+    const name = state.friends.find((f) => f.id === friendId)?.name;
+    const shared = remote
+      ? !!source?.key &&
+        !!gateway?.key &&
+        !!state.mesh &&
+        (await offerShare(
+          thread.environmentId,
+          gateway.environmentId,
+          {
+            type: "host",
+            ...input,
+            machine: source.key,
+            gateway: gateway.key,
+            tailnet: state.mesh.tailnet,
+            ...(name ? { name } : {}),
+          },
+          source.label,
+          title,
+          secret,
+          gt`The gateway’s Mesh key changed. Trust the new key and share this thread?`,
+          gt`Couldn’t update sharing. Check your access and try again.`,
+        ))
+      : await act({ type: "share", ...input, ...(secret ? { secret } : {}) });
+    if (shared && (!secret || (await copy(secret, title)))) openFriends(null);
     setBusy(false);
   };
+  const problem =
+    !sourceState.manage || !state.manage
+      ? gt`You need full control of both machines.`
+      : remote && (!sourceState.mesh?.online || !state.mesh?.online)
+        ? gt`Turn on Mesh on both machines to share.`
+        : remote && sourceState.mesh?.tailnet !== state.mesh?.tailnet
+          ? gt`Both machines must be on the same tailnet.`
+          : null;
   const disabled =
-    !operate || !state.manage || state.entrance.state !== "on" || busy || !!current?.waiting;
+    !operate ||
+    !!problem ||
+    !state.manage ||
+    state.entrance.state !== "on" ||
+    busy ||
+    !!current?.waiting;
   return (
     <>
       <DialogTitle>
         <T>Share with a friend</T>
       </DialogTitle>
       <p className="line-clamp-2 text-sm font-medium">{title}</p>
+      {gateway ? <p className="text-sm">{gt`Gateway · ${{ machine: gateway.label }}`}</p> : null}
+      {problem ? (
+        <p role="alert" className="text-sm">
+          {problem}
+        </p>
+      ) : null}
       <p className="text-sm text-muted-foreground">
         <T>
           Your friend can read the full history and live output, including files and anything
@@ -134,7 +179,7 @@ export function ShareThread({
       {state.entrance.state !== "on" ? (
         <Link
           to="/settings/friends"
-          search={{ machine: thread.environmentId }}
+          search={{ machine: gateway?.environmentId ?? thread.environmentId }}
           onClick={() => openFriends(null)}
         >
           <T>Check sharing in Settings</T>
@@ -146,14 +191,30 @@ export function ShareThread({
       ) : null}
       {state.friends.map((f) =>
         f.name && f.id !== current?.friendId ? (
-          <Button variant="outline" key={f.id} disabled={disabled} onClick={() => share(f.id)}>
+          <Button
+            variant="outline"
+            key={f.id}
+            disabled={
+              disabled ||
+              !!state.mesh?.disabled.some((r) => r.machine === source?.key && r.friendId === f.id)
+            }
+            onClick={() => share(f.id)}
+          >
             {f.name}
+            {state.mesh?.disabled.some((r) => r.machine === source?.key && r.friendId === f.id)
+              ? gt` · Blocked on this machine`
+              : null}
           </Button>
         ) : null,
       )}
       <Button disabled={disabled} onClick={() => share()}>
         <T>Someone new · Copy invite</T>
       </Button>
+      {busy && remote ? (
+        <p role="status" className="text-sm">
+          <T>Checking the connection to the thread…</T>
+        </p>
+      ) : null}
       {link}
     </>
   );
@@ -229,7 +290,9 @@ export function SharedWith({
   const gt = useGT();
   const [pending, setPending] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const host = useFriendHosts().find((h) => h.environmentId === thread.environmentId);
+  const host = useFriendHosts().find((h) =>
+    share.host === "self" ? h.environmentId === thread.environmentId : h.key === share.host,
+  );
   const name =
     share.guestName ??
     host?.state?.friends.find((f) => f.id === share.friendId)?.name ??
@@ -498,6 +561,111 @@ export function RemoveFriend({
     </Button>
   );
 }
+function MachineAccess({ state, environmentId, friendId }: Machine & { friendId: string }) {
+  const gt = useGT();
+  const { act, operate } = useFriendAction(environmentId);
+  const hosts = useFriendHosts();
+  const mesh = state.mesh;
+  if (!mesh) return null;
+  const sources = new Map<string, string>();
+  for (const row of [...mesh.remote, ...mesh.disabled])
+    if (row.friendId === friendId) sources.set(row.machine, row.label);
+  for (const h of hosts)
+    if (h.key && h.key !== mesh.key && h.state?.mesh && h.state.allowed)
+      sources.set(h.key, h.label);
+  return (
+    <>
+      {Array.from(sources, ([machine, label]) => {
+        const blocked = mesh.disabled.some(
+          (row) => row.machine === machine && row.friendId === friendId,
+        );
+        const shares = mesh.remote.filter(
+          (row) => row.friendId === friendId && row.machine === machine,
+        );
+        return (
+          <div key={machine} className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate">{label}</span>
+              <Switch
+                aria-label={gt`Allow sharing from ${{ machine: label }}`}
+                checked={!blocked}
+                disabled={!operate}
+                onCheckedChange={async (allowed) => {
+                  if (
+                    !allowed &&
+                    shares.length &&
+                    !(await requestConfirmDialog(
+                      gt`Stop sharing these threads and block this machine?`,
+                    ))
+                  )
+                    return;
+                  await act({
+                    type: "allowMachine",
+                    machine,
+                    label: label.slice(0, 128),
+                    friendId,
+                    allowed,
+                  });
+                }}
+              />
+            </div>
+            {shares.map((row) => (
+              <div key={row.shareId} className="flex items-center gap-2 ps-3 text-xs">
+                <span className="me-auto truncate">{row.title}</span>
+                <span className="text-muted-foreground">
+                  {row.status === "checking"
+                    ? gt`Checking…`
+                    : row.status === "away"
+                      ? gt`Away`
+                      : row.status === "attention"
+                        ? gt`Needs attention`
+                        : row.status === "update"
+                          ? gt`Update required`
+                          : row.status === "failed"
+                            ? gt`Connection failed`
+                            : gt`Ready`}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!operate}
+                  onClick={async () => {
+                    if (await requestConfirmDialog(gt`Stop sharing this thread?`))
+                      await act({ type: "cancel", gateway: mesh.key, id: row.shareId });
+                  }}
+                >
+                  <T>Stop sharing</T>
+                </Button>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+function StopAll({ state, environmentId }: Machine) {
+  const gt = useGT();
+  const { act, operate } = useFriendAction(environmentId);
+  if (!operate || !(state.mesh?.hosted || state.mesh?.remote.length)) return null;
+  return (
+    <SettingsRow
+      title={gt`Stop all sharing`}
+      description={gt`End every thread shared from or through this machine.`}
+      control={
+        <Button
+          variant="outline"
+          onClick={async () => {
+            if (await requestConfirmDialog(gt`Stop sharing every thread on this machine?`))
+              await act({ type: "stopAll" });
+          }}
+        >
+          <T>Stop all sharing</T>
+        </Button>
+      }
+    />
+  );
+}
 function ManageFriends({ environmentId, state }: Machine) {
   const stop = useStopSharing(environmentId);
   const gt = useGT();
@@ -506,7 +674,7 @@ function ManageFriends({ environmentId, state }: Machine) {
   return (
     <>
       {state.friends.map((f) => {
-        const shares = state.shares.filter((s) => s.friendId === f.id);
+        const shares = state.shares.filter((s) => !s.gateway && s.friendId === f.id);
         const name = f.name ?? gt`Invitation pending`;
         return (
           <div key={f.id} className="space-y-2 border-t py-3 text-sm">
@@ -534,7 +702,12 @@ function ManageFriends({ environmentId, state }: Machine) {
                   onClick={async () => {
                     const secret = newSecret();
                     if (await act({ type: "renew", friendId: f.id, secret }))
-                      await copy(secret, shares[0]?.title ?? "");
+                      await copy(
+                        secret,
+                        shares[0]?.title ??
+                          state.mesh?.remote.find((r) => r.friendId === f.id)?.title ??
+                          "",
+                      );
                   }}
                 >
                   <T>Copy new invite</T>
@@ -542,6 +715,7 @@ function ManageFriends({ environmentId, state }: Machine) {
               ) : null}
               <RemoveFriend environmentId={environmentId} state={state} friend={f} />
             </div>
+            <MachineAccess state={state} environmentId={environmentId} friendId={f.id} />
             {shares.map((s) => (
               <div key={s.shareId} className="flex items-center justify-between gap-2">
                 <span className="truncate">{s.title}</span>
@@ -643,6 +817,7 @@ export function FriendsSettings() {
               }
             />
             <ConnectionList environmentId={id} state={state} />
+            <StopAll environmentId={id} state={state} />
             {state.manage ? (
               <>
                 <Entrance

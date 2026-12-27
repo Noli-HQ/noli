@@ -13,6 +13,9 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import { makeRemote } from "./RemoteShares.ts";
+import { MeshSessions } from "../mesh/MeshSessions.ts";
+import { Mesh } from "../mesh/Mesh.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as FriendRelay from "./FriendRelay.ts";
@@ -48,7 +51,24 @@ const make = Effect.gen(function* () {
   const allowed =
     !managedCapabilityDenial(policy, "connect") &&
     !managedCapabilityDenial(policy, "remoteClients");
-  if (allowed) yield* relay.resume;
+  const remote = yield* makeRemote(allowed);
+  const sessions = yield* MeshSessions;
+  const mesh = yield* Mesh;
+  const endMachine = (key: string) => remote.stopAll(key).pipe(Effect.mapError(unavailable));
+  sessions.beforeRemoval.add(endMachine);
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      sessions.beforeRemoval.delete(endMachine);
+    }),
+  );
+  if (allowed) {
+    yield* relay.resume;
+    yield* bind(() => allowed, remote, true).pipe(
+      Effect.catch(() =>
+        Effect.logWarning("Private thread sharing is unavailable on this machine."),
+      ),
+    );
+  }
   let prefs = yield* store.settings;
   let enabled = allowed && prefs?.enabled === 1;
   const entrance = yield* SubscriptionRef.make<FriendEntrance>({
@@ -89,7 +109,7 @@ const make = Effect.gen(function* () {
       yield* SubscriptionRef.set(entrance, { state: "off" });
       return;
     }
-    count = yield* bind(() => enabled);
+    count = yield* bind(() => enabled, remote);
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         count = () => 0;
@@ -167,6 +187,8 @@ const make = Effect.gen(function* () {
     if (!allowed || !human(session) || !session.scopes.includes("orchestration:operate"))
       return yield* failure("denied");
     switch (input.type) {
+      case "stopAll":
+        return yield* remote.stopAll(undefined);
       case "send":
       case "dismiss":
       case "stop":
@@ -190,10 +212,20 @@ const make = Effect.gen(function* () {
       default:
         if (!canManage(session)) return yield* failure("denied");
         if (
-          (input.type === "share" || input.type === "renew") &&
+          (input.type === "share" ||
+            input.type === "renew" ||
+            input.type === "reserve" ||
+            input.type === "confirm") &&
           (!enabled || (yield* SubscriptionRef.get(entrance)).state !== "on")
         )
           return yield* failure("unavailable");
+        if (
+          input.type === "reserve" ||
+          input.type === "confirm" ||
+          input.type === "allowMachine" ||
+          input.type === "cancel"
+        )
+          return yield* remote.manage(input, session.meshController);
         if (input.type === "enable" || input.type === "disable")
           return yield* store.setSharing(input, session.meshController, (saved) =>
             Effect.gen(function* () {
@@ -212,6 +244,7 @@ const make = Effect.gen(function* () {
             }),
           );
         return yield* store.manage(input, session.meshController).pipe(
+          Effect.tap(() => (input.type === "remove" ? remote.removed : Effect.void)),
           Effect.tap(() =>
             input.type === "remove" && !enabled
               ? PubSub.publish(switchChanged, false)
@@ -221,18 +254,35 @@ const make = Effect.gen(function* () {
         );
     }
   }, Effect.mapError(unavailable));
-  const watch = (session: AuthenticatedSession) => {
+  const watch = (session: AuthenticatedSession, acceptMesh = false) => {
     const manage = allowed && human(session) && canManage(session);
     const join = allowed && human(session) && session.scopes.includes("access:write");
-    const owner = manage ? store.owner : Effect.succeed({ friends: [], shares: [] });
+    const details = acceptMesh && allowed && human(session);
+    const owner = Effect.gen(function* () {
+      const local = manage ? yield* store.owner(details) : { friends: [], shares: [] };
+      const info = details && manage ? yield* remote.owner : { disabled: [], remote: [] };
+      return { ...local, info, hosted: store.count() };
+    });
     return Stream.zipLatestAll(
       initialAndChanges(store.updates, undefined).pipe(Stream.mapEffect(() => owner)),
       SubscriptionRef.changes(entrance),
+      details ? mesh.helperChanges : Stream.succeed(null),
       allowed && human(session) && session.scopes.includes("orchestration:operate")
         ? relay.connections
         : Stream.succeed([]),
     ).pipe(
-      Stream.map(([data, status, connections]): FriendsState => ({
+      Stream.map(([{ info, hosted, ...data }, status, helper, connections]): FriendsState => ({
+        ...(helper?.share_api === 1
+          ? {
+              mesh: {
+                key: helper.instance_id,
+                tailnet: helper.tailnet ?? "",
+                online: helper.enabled && helper.state === "online" && !!helper.tailnet,
+                hosted: session.scopes.includes("orchestration:operate") ? hosted : 0,
+                ...info,
+              },
+            }
+          : {}),
         allowed,
         manage,
         join,

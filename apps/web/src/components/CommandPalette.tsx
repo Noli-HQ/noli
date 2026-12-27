@@ -1,4 +1,4 @@
-import { openFriends, useFriendHosts, shareWithFriend } from "../state/friends";
+import { canShare, openFriends, useFriendHosts, shareWithFriend } from "../state/friends";
 import * as Option from "effect/Option";
 import { sourceControlInstallHintText } from "@noli/client-runtime/contract-labels";
 import { getPublishProviderReadiness } from "./GitActionsControl.logic";
@@ -50,7 +50,6 @@ import {
 } from "@noli/client-runtime/state/runtime";
 import {
   forgejoDefaultKey,
-  canShareThreadLineage,
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
@@ -527,7 +526,7 @@ function OpenCommandPaletteDialog(props: {
   const highlightClearedRef = useRef(viewStack.length > 0);
   // Entering or leaving browse mode remounts the input; carry the caret across it.
   const remountSelectionRef = useRef<PendingInputSelection | null>(null);
-  const friendHosts = useFriendHosts();
+  useFriendHosts();
   function clearTypedHighlight(): void {
     highlightClearedRef.current = true;
     setHighlightedItemValue(null);
@@ -1799,13 +1798,7 @@ function OpenCommandPaletteDialog(props: {
         ...(activeThread ? { environmentId: activeThread.environmentId } : {}),
       }),
   });
-  if (
-    activeThread &&
-    friendHosts.some(
-      (h) => h.environmentId === activeThread.environmentId && h.state?.enabled && h.state.manage,
-    ) &&
-    canShareThreadLineage(activeThread.lineage)
-  ) {
+  if (activeThread && canShare(activeThread.environmentId, activeThread.lineage)) {
     actionItems.push({
       kind: "action",
       value: "action:friend-share",

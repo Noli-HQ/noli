@@ -33,6 +33,7 @@ import { Dialog, DialogContent, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
 import { SidebarMenuButton } from "../ui/sidebar";
+import { useShareOffers } from "../../state/friendOffers";
 import { RemoveFriend, ShareThread } from "./Sharing";
 
 const validName = Schema.is(FriendName);
@@ -140,9 +141,11 @@ function InboxRows({ environmentId, state }: Host) {
                 {t.title}
               </span>
               <span className="truncate text-xs text-muted-foreground">
-                {c.status === "online"
-                  ? gt`Shared by ${{ name: c.name }}`
-                  : gt`${{ name: c.name }} · Offline`}
+                {t.unavailable && c.status === "online"
+                  ? gt`Not available right now`
+                  : c.status === "online"
+                    ? gt`Shared by ${{ name: c.name }}`
+                    : gt`${{ name: c.name }} · Offline`}
               </span>
             </SidebarMenuButton>
           )),
@@ -155,7 +158,14 @@ export function FriendsInbox() {
   return (
     <>
       {hosts.map((h) =>
-        h.state ? <InboxRows key={h.environmentId} {...h} state={h.state} /> : null,
+        h.state ? (
+          <InboxRows
+            key={h.environmentId}
+            environmentId={h.environmentId}
+            label={h.label}
+            state={h.state}
+          />
+        ) : null,
       )}
     </>
   );
@@ -473,6 +483,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
   const view = query.data;
   const needsUpdate = isFriendsError(query.failure) && query.failure.reason === "update";
   const projection = view?.thread.projection;
+  const away = owner.threads.find((t) => t.shareId === shareId)?.unavailable;
   const source = friendSource(target, gt`Tool output image`);
   return (
     <div
@@ -501,7 +512,11 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
           <T>Leave</T>
         </Button>
       </div>
-      {needsUpdate ? (
+      {away ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          <T>Not available right now</T>
+        </p>
+      ) : needsUpdate ? (
         <div role="alert">
           <p>
             <T>Update Noli to see this thread.</T>
@@ -574,6 +589,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
 export function FriendsDialogs() {
   const surface = useFriendsDialog((s) => s.surface);
   const hosts = useFriendHosts();
+  useShareOffers(hosts);
   const local = useAtomValue(localEnvironmentIdAtom);
   if (!surface) return null;
   const id =

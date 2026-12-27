@@ -68,10 +68,16 @@ export function trackSuggestions() {
 export function createFriendsAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   decodeBytes: (encoded: string) => Uint8Array<ArrayBuffer>,
+  meshSupported: (environmentId: EnvironmentId) => boolean = () => false,
 ) {
   const watch = Atom.family((environmentId: EnvironmentId) =>
     runtime
-      .atom(() => followStreamInEnvironment(environmentId, subscribe(WS_METHODS.friendsWatch, {})))
+      .atom(() =>
+        followStreamInEnvironment(
+          environmentId,
+          subscribe(WS_METHODS.friendsWatch, meshSupported(environmentId) ? { mesh: true } : {}),
+        ),
+      )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel("friends:watch")),
   );
   const thread = Atom.family((key: string) => {
