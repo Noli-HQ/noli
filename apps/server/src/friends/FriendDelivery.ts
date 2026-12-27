@@ -16,6 +16,9 @@ import * as Semaphore from "effect/Semaphore";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { failure } from "./FriendStore.ts";
 
+// Migration 024 and older readers both write zero before the share's origin is known.
+const origin = { unknown: 0, forwarded: 1, local: 2 } as const;
+
 type Row = {
   address: string;
   share: string;
@@ -23,7 +26,7 @@ type Row = {
   text: string;
   title: string;
   status: FriendDelivery["status"];
-  forwarded: number;
+  forwarded: (typeof origin)[keyof typeof origin];
 };
 type Key = Pick<Row, "address" | "share" | "id">;
 type Deliver = (
@@ -86,7 +89,9 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
   });
   const deliver = Effect.fn("FriendDelivery.deliver")(function* (row: Row) {
     const [pending] = yield* readOnly(
-      sql`SELECT 1 FROM friend_delivery WHERE ${where(row)} AND status='pending'`,
+      sql<
+        Pick<Row, "forwarded">
+      >`SELECT forwarded FROM friend_delivery WHERE ${where(row)} AND status='pending'`,
     );
     if (!pending) return;
     const files = yield* readOnly(
@@ -100,7 +105,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       row.id === "leave" ? null : { id: row.id, text: row.text, files },
     ).pipe(Effect.result);
     const legacyMiss = Result.isFailure(result) && result.failure.reason === "update";
-    if (legacyMiss && row.forwarded) return "wait";
+    if (legacyMiss && pending.forwarded !== origin.local) return "wait";
     if (Result.isFailure(result) && result.failure.reason === "offline" && row.id !== "leave")
       return yield* result.failure;
     const ended =
@@ -116,19 +121,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
         : row.id === "leave"
           ? null
           : "waiting";
-    const wait = yield* sql.withTransaction(
-      Effect.gen(function* () {
-        // A split listing may have identified this older delivery while its upload was in flight.
-        if (legacyMiss) {
-          const [forwarded] = yield* sql`SELECT 1 FROM friend_delivery
-            WHERE ${where(row)} AND status='pending' AND forwarded=1`;
-          if (forwarded) return true;
-        }
-        yield* transition(row, next);
-        return false;
-      }),
-    );
-    if (wait) return "wait";
+    yield* sql.withTransaction(transition(row, next));
     yield* changed;
   });
   // A rolled-back gateway cannot say whether a remote share ended. Subscribe
@@ -178,7 +171,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       id: suggestion?.id ?? "leave",
       text: suggestion?.text ?? "",
       status: "pending",
-      forwarded: forwarded ? 1 : 0,
+      forwarded: forwarded ? origin.forwarded : origin.local,
     };
     const inserted = yield* sql.withTransaction(
       Effect.gen(function* () {
@@ -234,20 +227,30 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       const pending = yield* readOnly(
         sql<Row>`SELECT * FROM friend_delivery WHERE address=${address} AND status<>'unsent'`,
       );
-      if (forwarded?.size) {
-        const learned = pending.filter((r) => !r.forwarded && forwarded.has(r.share));
-        if (learned.length)
-          yield* sql`UPDATE friend_delivery SET forwarded=1 WHERE address=${address}
-            AND forwarded=0 AND share IN ${sql.in(learned.map((r) => r.share))}`;
+      const local = new Set<string>();
+      const remote = new Set<string>();
+      for (const row of pending) {
+        if (row.forwarded !== origin.unknown) continue;
+        if (forwarded?.has(row.share)) remote.add(row.share);
+        else if (threads.some((t) => t.shareId === row.share)) local.add(row.share);
+      }
+      for (const [shares, value] of [
+        [local, origin.local],
+        [remote, origin.forwarded],
+      ] as const) {
+        if (shares.size)
+          yield* sql`UPDATE friend_delivery SET forwarded=${value} WHERE address=${address}
+            AND forwarded=${origin.unknown} AND share IN ${sql.in([...shares])}`;
       }
       for (const row of pending) {
-        if (row.forwarded && !forwarded) continue;
+        // A legacy gateway can confirm its own shares but knows nothing about forwarded ones.
+        if (!forwarded && row.forwarded !== origin.local && !local.has(row.share)) continue;
         const next = deliveryStatus(row, threads);
         if (next !== row.status) yield* sql.withTransaction(transition(row, next));
       }
-      if (forwarded)
-        for (const [row, ready] of listings)
-          if (row.address === address) yield* Deferred.succeed(ready, undefined);
+      for (const [row, ready] of listings)
+        if (row.address === address && (forwarded || local.has(row.share)))
+          yield* Deferred.succeed(ready, undefined);
     }),
   };
 });

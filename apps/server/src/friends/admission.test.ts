@@ -190,7 +190,7 @@ it.effect(
       yield* recovered.resume;
       yield* Deferred.await(sent);
       assert.equal((yield* recovered.snapshot)[0]?.delivery.status, "waiting");
-      yield* recovered.reconcile(address, [], new Set());
+      yield* recovered.reconcile(address, [], undefined);
       assert.deepInclude((yield* recovered.snapshot)[0]?.delivery, {
         status: "unsent",
         text: suggestion.text,
@@ -241,7 +241,7 @@ it.effect("a restarted reader recognizes forwarded reads until the share or conn
   }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
-it.effect.each(["current", "legacy failed", "legacy in flight"] as const)(
+it.effect.each(["current", "legacy failed", "legacy in flight", "legacy listing first"] as const)(
   "an older gateway preserves a %s forwarded delivery and its staged file",
   (mode) =>
     Effect.gen(function* () {
@@ -260,10 +260,13 @@ it.effect.each(["current", "legacy failed", "legacy in flight"] as const)(
       yield* Effect.scoped(
         Effect.gen(function* () {
           const staged = yield* makeDelivery(() => Effect.never, Effect.void);
-          yield* staged.enqueue(input, "Review", mode === "current");
-          if (mode === "legacy failed") {
-            yield* sql`UPDATE friend_delivery SET status='failed' WHERE address=${address}`;
-            yield* staged.reconcile(address, [thread], forwarded);
+          if (mode === "current") return yield* staged.enqueue(input, "Review", true);
+          const status = mode === "legacy in flight" ? "pending" : "failed";
+          yield* sql`INSERT INTO friend_delivery(address,share,id,text,title,status)
+            VALUES(${address},${shareId},${suggestion.id},${suggestion.text},'Review',${status})`;
+          yield* sql`INSERT INTO friend_delivery_files VALUES(${address},${shareId},${suggestion.id},0,'demo.txt','text/plain','eA==')`;
+          if (status === "failed") {
+            if (mode === "legacy failed") yield* staged.reconcile(address, [thread], forwarded);
             yield* staged.reconcile(address, [], undefined);
             assert.equal((yield* staged.snapshot)[0]?.delivery.status, "failed");
             yield* staged.edit({ type: "retry", address, shareId, id: suggestion.id });
@@ -310,6 +313,31 @@ it.effect.each(["current", "legacy failed", "legacy in flight"] as const)(
       assert.isEmpty(yield* queue.snapshot);
       assert.equal(attempts, 2);
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
+it.effect("a legacy listing can retire only deliveries known to be local", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const address = "host.example.ts.net";
+    const local = GuestShareId.make("share:local");
+    const unknown = GuestShareId.make("share:unknown");
+    yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+    for (const share of [local, unknown])
+      yield* sql`INSERT INTO friend_delivery(address,share,id,text,title,status)
+        VALUES(${address},${share},'draft','Review','Demo','failed')`;
+    const queue = yield* makeDelivery(() => Effect.never, Effect.void);
+    yield* queue.reconcile(
+      address,
+      [{ shareId: local, title: "Demo", updatedAt: "now" }],
+      undefined,
+    );
+    yield* queue.reconcile(address, [], undefined);
+    const deliveries = (yield* queue.snapshot).map((r) => r.delivery);
+    assert.equal(deliveries.find((d) => d.shareId === local)?.status, "unsent");
+    assert.equal(deliveries.find((d) => d.shareId === unknown)?.status, "failed");
+    yield* queue.reconcile(address, [], new Set());
+    assert.isTrue((yield* queue.snapshot).every((r) => r.delivery.status === "unsent"));
+  }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
 it.effect("Forget aborts a stalled upload even when the listing already confirmed receipt", () =>
