@@ -229,7 +229,12 @@ export const FriendsAction = Schema.Union([
     name: Schema.optionalKey(FriendName),
     replaces: Schema.optionalKey(GuestShareId),
   }),
-  Schema.Struct({ type: Schema.Literal("confirm"), ...target, id: uuid }),
+  Schema.Struct({
+    type: Schema.Literal("confirm"),
+    ...target,
+    id: uuid,
+    replaces: Schema.optionalKey(GuestShareId),
+  }),
   Schema.Struct({
     type: Schema.Literal("cancel"),
     gateway: FriendCredential,

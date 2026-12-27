@@ -131,6 +131,8 @@ it.effect("an unreadable initial snapshot fails with an update hint", () =>
       Stream.runDrain(readerEntries(Stream.succeed('{"kind":"snapshot","projection":{}}'))),
     );
     assert.equal(error.reason, "update");
+    const closed = yield* Effect.flip(Stream.runDrain(readerEntries(Stream.empty)));
+    assert.equal(closed.reason, "offline");
   }),
 );
 

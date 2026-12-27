@@ -51,9 +51,9 @@ const make = Effect.gen(function* () {
   const allowed =
     !managedCapabilityDenial(policy, "connect") &&
     !managedCapabilityDenial(policy, "remoteClients");
-  const remote = yield* makeRemote(allowed);
-  const sessions = yield* MeshSessions;
   const mesh = yield* Mesh;
+  const remote = yield* makeRemote(allowed ? mesh.helperChanges : null);
+  const sessions = yield* MeshSessions;
   const endMachine = (key: string) => remote.stopAll(key).pipe(Effect.mapError(unavailable));
   sessions.beforeRemoval.add(endMachine);
   yield* Effect.addFinalizer(() =>

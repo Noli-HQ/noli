@@ -204,12 +204,13 @@ const make = Effect.gen(function* () {
     const status = yield* control.status;
     if (
       !tailnet ||
-      status.tailnet !== tailnet ||
+      !status.tailnet ||
       !status.enabled ||
       status.state !== "online" ||
       status.share_api !== 1
     )
       return yield* failure("unavailable");
+    if (status.tailnet !== tailnet) return yield* failure("changed");
     return status;
   });
   const admit = Effect.fn("FriendStore.admit")(function* (

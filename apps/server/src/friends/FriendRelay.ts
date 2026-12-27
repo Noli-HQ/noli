@@ -181,6 +181,7 @@ export const readerEntries = (stream: Stream.Stream<string, FriendsError>) =>
         return Effect.succeed(entry);
       }),
       Stream.filterMap((entry) => (entry ? Result.succeed(entry) : Result.failVoid)),
+      Stream.concat(Stream.fail(failure("offline"))),
     );
   });
 const make = Effect.gen(function* () {

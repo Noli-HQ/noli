@@ -1,3 +1,5 @@
+import * as Clock from "effect/Clock";
+import { makeRemote } from "../friends/RemoteShares.ts";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import { assert, it } from "@effect/vitest";
@@ -376,7 +378,7 @@ const friendsFor = (
       status ? { ...control, status } : control,
     ),
     Layer.provideMerge(FleetDatabase.layerMemory),
-    Layer.provide(
+    Layer.provideMerge(
       MeshControl.layer.pipe(
         Layer.provide(
           Layer.succeed(
@@ -851,7 +853,9 @@ it.effect(
         gateway,
         tailnet,
       } as const;
-      assert.isTrue(yield* Effect.isFailure(store.manage({ ...host, tailnet: "another.ts.net" })));
+      assert.deepInclude(yield* Effect.flip(store.manage({ ...host, tailnet: "another.ts.net" })), {
+        reason: "changed",
+      });
       yield* store.manage(host);
       pause = true;
       const listing = yield* Effect.forkChild(store.list(undefined, undefined, gateway));
@@ -873,3 +877,68 @@ it.effect(
     }).pipe(Effect.provide(friendsFor(status)));
   },
 );
+
+it.effect("a confirmed friend switch retires the old gateway grant without a live list", () => {
+  const target = {
+    gateway: "b".repeat(64),
+    machine: "a".repeat(64),
+    tailnet: "example.ts.net",
+  };
+  let silent = false;
+  const status = Effect.suspend(() =>
+    silent
+      ? Effect.fail(new MeshControl.MeshHelperUnavailableError({}))
+      : Effect.succeed({
+          enabled: true,
+          state: "online",
+          instance_id: target.gateway,
+          tailnet: target.tailnet,
+          share_api: 1,
+          name: "Gateway",
+          auth_url: null,
+          error: null,
+          peers: [],
+          servers: [],
+          pairings: [],
+          controllers: [],
+        }),
+  );
+  return Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const remote = yield* makeRemote(null).pipe(
+      Effect.updateService(MeshControl.MeshControl, (control) => ({ ...control, status })),
+    );
+    const before = GuestShareId.make("51c3c2f3-d01a-484b-a3ea-92cc18a20a42");
+    const oldFriend = "2ee5647a-8085-4eff-b30c-9a0815ab7c97";
+    const { id, friendId } = invitation;
+    yield* sql`INSERT INTO friends(id,expires,joined) VALUES(${oldFriend},0,1),(${friendId},0,1)`;
+    const reserve = {
+      type: "reserve",
+      ...target,
+      label: "Source",
+      title: "Thread",
+      threadId,
+      issued: yield* Clock.currentTimeMillis,
+    } as const;
+    yield* remote.manage({ ...reserve, id: before, friendId: oldFriend });
+    yield* sql`UPDATE friend_remote SET phase='ready',reported=1,controller='owner',generation='first' WHERE id=${before}`;
+    yield* remote.manage({ ...reserve, id, friendId });
+    silent = true;
+    yield* remote.recheck(new Set([oldFriend]));
+    assert.lengthOf((yield* remote.owner).remote, 2);
+    silent = false;
+    const confirm = { type: "confirm", ...target, id, replaces: before } as const;
+    yield* remote.manage(confirm);
+    yield* remote.manage(confirm);
+    const rows = (yield* remote.owner).remote;
+    assert.deepEqual(
+      rows.map((r) => [r.friendId, r.status]),
+      [[friendId, "checking"]],
+    );
+    assert.isEmpty(yield* remote.listing(oldFriend));
+    assert.lengthOf(
+      yield* sql`SELECT id FROM friend_remote WHERE id=${before} AND friend IS NULL AND ended IS NOT NULL`,
+      1,
+    );
+  }).pipe(Effect.provide(friendsFor(status)));
+});

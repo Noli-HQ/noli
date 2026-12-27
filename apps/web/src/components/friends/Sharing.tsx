@@ -16,7 +16,12 @@ import { T, useGT } from "gt-react";
 import { useState } from "react";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { offerShare } from "../../state/friendOffers";
-import { openFriends, useFriendAction, useFriendHosts } from "../../state/friends";
+import {
+  openFriends,
+  useFriendAction,
+  useFriendHosts,
+  useFriendsDialog,
+} from "../../state/friends";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
@@ -101,6 +106,7 @@ export function ShareThread({
       }))
     )
       return;
+    const dialog = useFriendsDialog.getState().surface;
     setBusy(true);
     const secret = friendId ? undefined : newSecret();
     const input = {
@@ -132,7 +138,19 @@ export function ShareThread({
           gt`Couldn’t update sharing. Check your access and try again.`,
         ))
       : await act({ type: "share", ...input, ...(secret ? { secret } : {}) });
-    if (shared && (!secret || (await copy(secret, title)))) openFriends(null);
+    if (shared) {
+      const currentDialog = () => useFriendsDialog.getState().surface === dialog;
+      const copied = secret && currentDialog() && (await copy(secret, title));
+      if (!currentDialog()) {
+        if (!copied)
+          toastManager.add({
+            type: "success",
+            title: secret
+              ? gt`Thread shared. Copy a new invite in Settings → Friends.`
+              : gt`Thread shared.`,
+          });
+      } else if (!secret || copied) openFriends(null);
+    }
     setBusy(false);
   };
   const problem =
@@ -539,7 +557,7 @@ export function RemoveFriend({
   const { act, operate } = useFriendAction(environmentId);
   const name = friend.name ?? gt`Invitation pending`;
   const waiting = state.shares.reduce(
-    (n, share) => (share.friendId === friend.id ? n + share.waiting : n),
+    (n, share) => (!share.gateway && share.friendId === friend.id ? n + share.waiting : n),
     0,
   );
   return (

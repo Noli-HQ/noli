@@ -162,7 +162,14 @@ export function useShareOffers(hosts: Hosts) {
               : step === "host"
                 ? host
                 : step === "confirm"
-                  ? { type: "confirm", id, machine, gateway, tailnet }
+                  ? {
+                      type: "confirm",
+                      id,
+                      machine,
+                      gateway,
+                      tailnet,
+                      ...(host.replaces ? { replaces: host.replaces } : {}),
+                    }
                   : step === "undo"
                     ? { type: "stop", threadId: host.threadId, shareId: GuestShareId.make(id) }
                     : { type: "cancel", gateway, id, ...(inviteHash ? { inviteHash } : {}) };
