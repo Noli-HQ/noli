@@ -212,7 +212,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     const next = delta
       ? (live.get(machine) ?? new Map<string, Summary>())
       : new Map<string, Summary>();
-    let notify = !!live.get(machine)?.size || statuses.get(machine) !== "ready";
+    const previous = delta ? next.get(delta) : undefined;
+    const refreshMachine = !!live.get(machine)?.size || statuses.get(machine) !== "ready";
+    let removed = false;
     let retry = false;
     for (const id of delta ? [delta] : new Set([...known.keys(), ...items.keys()])) {
       const row = known.get(id);
@@ -227,9 +229,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       if (!row) continue;
       if (decision === "delete") {
         const [gone] =
-          yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND friend IS ${row.friend} RETURNING id`;
+          yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND created=${row.created} AND friend IS ${row.friend} RETURNING id`;
         if (!gone) continue;
-        notify = true;
+        removed = true;
         savedAt.delete(id);
         store.disconnect(undefined, id);
         yield* wake;
@@ -248,7 +250,12 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       retryEnds.add(machine);
       yield* wake;
     }
-    if (notify || next.size) yield* store.changed;
+    if (delta) {
+      const friend = known.get(delta)?.friend;
+      const current = next.get(delta);
+      if (friend && (previous || current || removed))
+        yield* store.listChanged(friend, !previous || !current || previous.title !== current.title);
+    } else if (refreshMachine || removed || next.size) yield* store.changed;
   });
   const follow = Effect.fn("RemoteShares.follow")(function* (machine: string) {
     const requestedAt = yield* Clock.currentTimeMillis;
@@ -497,6 +504,10 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         if (row) {
           if (row.thread !== input.threadId || row.friend !== input.friendId)
             return yield* failure("changed");
+          // A saved offer may resume after the original grace period. Protect Host
+          // against an older List already in flight when this retry was accepted.
+          if (row.phase === "reserved" && now - row.created >= grace / 2)
+            yield* sql`UPDATE friend_remote SET created=${now} WHERE id=${row.id}`;
           return [];
         }
         if (
@@ -600,6 +611,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
   });
   return {
     owner,
+    count: readOnly(
+      sql<{ total: number }>`SELECT COUNT(*) AS total FROM friend_remote WHERE friend IS NOT NULL`,
+    ).pipe(Effect.map((rows) => rows[0]!.total)),
     view,
     manage,
     listing,

@@ -357,6 +357,19 @@ it.effect(
           })),
         };
       });
+      const exact = rows
+        .slice(0, 420)
+        .map((row) => ({ ...row, title: "x".repeat(200), answers: [] }));
+      const full = inventoryFrames()(exact);
+      assert.equal(Buffer.byteLength(full[0]!), 65534);
+      const exactInventory = inventory();
+      yield* decodeInventory(Stream.fromIterable(full)).pipe(
+        Stream.runForEach((change) =>
+          Effect.sync(() => {
+            assert.equal(exactInventory(change, 0)?.size, 420);
+          }),
+        ),
+      );
       const encode = inventoryFrames();
       const frames = encode(rows);
       assert.isTrue(frames.every((frame) => Buffer.byteLength(frame) <= 65536));

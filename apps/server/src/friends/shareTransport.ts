@@ -138,7 +138,7 @@ export function inventory() {
       if (rows) return null;
       rows = new Map(event.snapshot.map((r) => [r.shareId, r]));
       if (rows.size !== event.snapshot.length) return null;
-      size = event.snapshot.reduce((n, r) => n + bytes(r), 1);
+      size = event.snapshot.reduce((n, r) => n + bytes(r), 0);
     } else {
       if (!rows) return null;
       while (times.length && times[0]! <= now - 1000) times.shift();

@@ -1,5 +1,6 @@
 import {
   type FriendAssetInput,
+  type FriendsState,
   type EnvironmentId,
   type GuestShareId,
   type GuestMessageId,
@@ -22,6 +23,32 @@ import {
   createEnvironmentRpcQueryAtomFamily,
   followStreamInEnvironment,
 } from "./runtime.ts";
+
+type ShareRequest = "reserve" | "host" | "confirm" | "undo" | "cancel";
+export async function advanceShareOffer(
+  step: ShareRequest | "waiting",
+  status: NonNullable<FriendsState["mesh"]>["remote"][number]["status"] | undefined,
+  request: (action: ShareRequest) => Promise<"accepted" | "refused" | "retry">,
+) {
+  if (step === "waiting") {
+    if (!status || status === "checking") return null;
+    return status === "failed" ? "undo" : "done";
+  }
+  // A saved Host can outlive its reservation. Check with the gateway again
+  // before allowing the source to replace an existing friend's share.
+  if (step === "reserve" || step === "host") {
+    const reserved = await request("reserve");
+    if (reserved === "retry") return null;
+    if (reserved === "refused") return "cancel";
+    const hosted = await request("host");
+    if (hosted === "retry") return null;
+    return hosted === "accepted" ? "confirm" : "cancel";
+  }
+  const result = await request(step);
+  if (result === "retry") return null;
+  if (step === "confirm") return result === "accepted" ? "waiting" : "undo";
+  return step === "undo" ? "cancel" : "failed";
+}
 
 export interface FriendTarget {
   readonly environmentId: EnvironmentId;

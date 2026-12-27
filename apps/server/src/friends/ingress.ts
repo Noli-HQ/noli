@@ -44,14 +44,7 @@ import {
   resolveAttachmentPath,
   removeAttachmentFiles,
 } from "../attachmentStore.ts";
-import {
-  FriendStore,
-  Join,
-  attemptId,
-  initialAndChanges,
-  failure,
-  unavailable,
-} from "./FriendStore.ts";
+import { FriendStore, Join, attemptId, failure, unavailable } from "./FriendStore.ts";
 import type { RemoteShares } from "./RemoteShares.ts";
 import { forwardedLines, inventoryFrames } from "./shareTransport.ts";
 import { invitation, inviteHeaders } from "./invitation.ts";
@@ -308,7 +301,7 @@ export const bind = Effect.fn("Friends.bind")(function* (
     }
     if (gateway && route === "/list") {
       const encode = inventoryFrames();
-      const listing = initialAndChanges(store.updates, undefined).pipe(
+      const listing = store.listChanges(gateway).pipe(
         Stream.mapEffect(() => store.list(undefined, undefined, gateway)),
         Stream.takeUntil((rows) => rows.length === 0),
         Stream.flatMap((rows) => Stream.fromIterable(encode(rows))),
@@ -325,7 +318,7 @@ export const bind = Effect.fn("Friends.bind")(function* (
     }
     if (route === "/list") {
       yield* remote.view(friend);
-      yield* store.changed;
+      yield* store.ownerChanged;
       const listing = Effect.gen(function* () {
         const prefs = yield* store.settings;
         if (!prefs?.enabled) return yield* failure("unavailable");
@@ -345,7 +338,7 @@ export const bind = Effect.fn("Friends.bind")(function* (
         });
       });
       return yield* live(
-        initialAndChanges(store.updates, undefined).pipe(
+        store.listChanges(friend).pipe(
           Stream.mapEffect(() => listing),
           Stream.changes,
         ),
@@ -527,7 +520,7 @@ export const bind = Effect.fn("Friends.bind")(function* (
       pending.delete(socket);
       const listing = active.get(socket)?.route === "/list";
       active.delete(socket);
-      if (listing) run(store.changed);
+      if (listing && !privateRoute) run(store.ownerChanged);
     });
     socket.setTimeout(10000, () => socket.destroy());
     let data = Buffer.alloc(0);

@@ -22,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as DateTime from "effect/DateTime";
@@ -103,7 +104,39 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const updates = yield* PubSub.sliding<void>(1);
-  const changed = PubSub.publish(updates, undefined);
+  const ownerChanged = PubSub.publish(updates, undefined);
+  const listings = new Map<string, Set<() => void>>();
+  const listChanges = (key: string) =>
+    Stream.callback<void>(
+      (queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            const listeners = listings.get(key) ?? new Set<() => void>();
+            const notify = () => Queue.offerUnsafe(queue, undefined);
+            listings.set(key, listeners);
+            listeners.add(notify);
+            notify();
+            return notify;
+          }),
+          (notify) =>
+            Effect.sync(() => {
+              const listeners = listings.get(key);
+              listeners?.delete(notify);
+              if (!listeners?.size) listings.delete(key);
+            }),
+        ),
+      { bufferSize: 1, strategy: "sliding" },
+    );
+  const listChanged = (key?: string, owner = true) =>
+    Effect.suspend(() => {
+      if (key) {
+        for (const notify of listings.get(key) ?? []) notify();
+      } else {
+        for (const listeners of listings.values()) for (const notify of listeners) notify();
+      }
+      return owner ? ownerChanged : Effect.void;
+    });
+  const changed = listChanged();
   const credentials = new Map<string, string>();
   let removalRevision = 0;
   let stopRevision = 0;
@@ -128,9 +161,9 @@ const make = Effect.gen(function* () {
     active.delete(row.id);
     if (byThread.get(row.thread)?.id === row.id) byThread.delete(row.thread);
     disconnect(row.gateway ?? row.friend, row.id);
-    if (row.gateway) yield* state`DELETE FROM friend_host_grants WHERE id=${row.id}`;
+    if (row.gateway) yield* sql`DELETE FROM friend_host_grants WHERE id=${row.id}`;
     else yield* sql`DELETE FROM friend_shares WHERE id=${row.id}`;
-    yield* changed;
+    yield* listChanged(row.gateway ?? row.friend);
   });
   const track = (row: Share) => {
     active.set(row.id, row);
@@ -245,7 +278,7 @@ const make = Effect.gen(function* () {
     ) {
       // A queued older event may predate an immediately following replacement.
       if (!(yield* record(row))) yield* drop(row);
-    } else yield* changed;
+    } else yield* listChanged(row.gateway ?? row.friend);
   });
   yield* threads.streamDomainEvents.pipe(
     Stream.runForEach((event) => {
@@ -255,7 +288,7 @@ const make = Effect.gen(function* () {
           const activeRow = byThread.get(event.threadId);
           if (!activeRow) return Effect.void;
           summaries.delete(activeRow.id);
-          return changed.pipe(Effect.asVoid);
+          return listChanged(activeRow.gateway ?? activeRow.friend).pipe(Effect.asVoid);
         }
         case "thread.guest-share-updated":
         case "thread.archived":
@@ -272,7 +305,7 @@ const make = Effect.gen(function* () {
   );
   const shares = new Map((yield* readShares).map((row) => [row.id, row]));
   const hosted = new Map(
-    (yield* readOnly(state<Share>`SELECT * FROM friend_host_grants`)).map((row) => [row.id, row]),
+    (yield* readOnly(sql<Share>`SELECT * FROM friend_host_grants`)).map((row) => [row.id, row]),
   );
   for (const row of yield* projected()) {
     const source = row.host === "self" ? shares : hosted;
@@ -446,7 +479,7 @@ const make = Effect.gen(function* () {
             return;
           }
           const [saved] =
-            yield* state<Share>`INSERT INTO friend_host_grants(id,gateway,thread,friend,controller,generation,tailnet)
+            yield* sql<Share>`INSERT INTO friend_host_grants(id,gateway,thread,friend,controller,generation,tailnet)
             VALUES (${id},${action.gateway},${row.thread},${friend},${controller},${generation},${action.tailnet})
             ON CONFLICT(id) DO NOTHING RETURNING *`;
           if (!saved) return yield* failure("changed");
@@ -687,6 +720,9 @@ const make = Effect.gen(function* () {
       }
     }),
     changed,
+    listChanges,
+    listChanged,
+    ownerChanged,
     disconnect,
     subscribers,
     updates,

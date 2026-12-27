@@ -6,8 +6,8 @@ import {
   FriendsAction,
   FriendsError,
   GuestShareId,
-  type FriendsState,
 } from "@noli/contracts";
+import { advanceShareOffer } from "@noli/client-runtime/state/friends";
 import * as Schema from "effect/Schema";
 import * as Cause from "effect/Cause";
 import { useEffect } from "react";
@@ -30,7 +30,6 @@ type Offer = Omit<typeof saved.Type, "reserve" | "host"> & {
   host: Extract<FriendsAction, { type: "host" }>;
 };
 type Hosts = ReturnType<typeof useFriendHosts>;
-type Gateway = NonNullable<FriendsState["mesh"]>;
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(saved));
 const refusal = Schema.is(Schema.Union([FriendsError, EnvironmentAuthorizationError]));
 const key = "noli:friends:offer:";
@@ -110,26 +109,6 @@ export async function offerShare(
     return false;
   }
 }
-export function nextOfferStep(
-  step: Offer["step"],
-  status: Gateway["remote"][number]["status"] | undefined,
-  ok: boolean,
-) {
-  switch (step) {
-    case "reserve":
-      return ok ? "host" : "cancel";
-    case "host":
-      return ok ? "confirm" : "cancel";
-    case "confirm":
-      return ok ? "waiting" : "undo";
-    case "waiting":
-      return !status || status === "checking" ? "waiting" : status === "failed" ? "undo" : "done";
-    case "undo":
-      return "cancel";
-    case "cancel":
-      return "failed";
-  }
-}
 export function useShareOffers(hosts: Hosts) {
   const gt = useGT();
   const offers = useOffers((s) => s.offers);
@@ -154,14 +133,13 @@ export function useShareOffers(hosts: Hosts) {
       if (step === "waiting" && status === "checking") continue;
       running.add(id);
       const advance = async () => {
-        let ok = true;
-        if (step !== "waiting") {
+        const next = await advanceShareOffer(step, status, async (action) => {
           const input: FriendsAction =
-            step === "reserve"
+            action === "reserve"
               ? reserve
-              : step === "host"
+              : action === "host"
                 ? host
-                : step === "confirm"
+                : action === "confirm"
                   ? {
                       type: "confirm",
                       id,
@@ -170,11 +148,11 @@ export function useShareOffers(hosts: Hosts) {
                       tailnet,
                       ...(host.replaces ? { replaces: host.replaces } : {}),
                     }
-                  : step === "undo"
+                  : action === "undo"
                     ? { type: "stop", threadId: host.threadId, shareId: GuestShareId.make(id) }
                     : { type: "cancel", gateway, id, ...(inviteHash ? { inviteHash } : {}) };
           const result = await send({
-            environmentId: step === "host" || step === "undo" ? source : destination,
+            environmentId: action === "host" || action === "undo" ? source : destination,
             input,
           });
           if (result._tag === "Failure") {
@@ -184,12 +162,12 @@ export function useShareOffers(hosts: Hosts) {
               (error._tag === "FriendsError" &&
                 (error.reason === "unavailable" || error.reason === "offline"))
             )
-              return false;
-            ok = false;
+              return "retry";
+            return "refused";
           }
-        }
-        const next = nextOfferStep(step, status, ok);
-        if (next === "waiting" && step === "waiting") return false;
+          return "accepted";
+        });
+        if (!next) return false;
         running.delete(id);
         if (next === "done" || next === "failed") {
           save(id);

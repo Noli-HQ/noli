@@ -922,7 +922,18 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     } as const;
     yield* remote.manage({ ...reserve, id: before, friendId: oldFriend });
     yield* sql`UPDATE friend_remote SET phase='ready',reported=1,controller='owner',generation='first' WHERE id=${before}`;
+    const expired = { ...reserve, id: "61c3c2f3-d01a-484b-a3ea-92cc18a20a42", friendId };
+    yield* remote.manage(expired);
+    yield* sql`DELETE FROM friend_remote WHERE id=${expired.id}`;
+    assert.deepInclude(yield* Effect.flip(remote.manage(expired)), { reason: "changed" });
+    assert.equal(yield* remote.count, 1);
     yield* remote.manage({ ...reserve, id, friendId });
+    yield* sql`UPDATE friend_remote SET created=created-600000 WHERE id=${id}`;
+    yield* remote.manage({ ...reserve, id, friendId });
+    const [renewed] = yield* sql<{
+      created: number;
+    }>`SELECT created FROM friend_remote WHERE id=${id}`;
+    assert.isAtLeast(renewed!.created, reserve.issued);
     silent = true;
     yield* remote.recheck(new Set([oldFriend]));
     assert.lengthOf((yield* remote.owner).remote, 2);
@@ -931,6 +942,7 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     yield* remote.manage(confirm);
     yield* remote.manage(confirm);
     const rows = (yield* remote.owner).remote;
+    assert.equal(yield* remote.count, 1);
     assert.deepEqual(
       rows.map((r) => [r.friendId, r.status]),
       [[friendId, "checking"]],

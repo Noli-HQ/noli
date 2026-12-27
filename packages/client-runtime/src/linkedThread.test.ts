@@ -26,7 +26,7 @@ import {
   LINKED_THREAD_RETRY_MS,
   type LinkedThreadView,
 } from "./linkedThread.ts";
-import { trackSuggestions } from "./state/friends.ts";
+import { advanceShareOffer, trackSuggestions } from "./state/friends.ts";
 import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
 
 const snapshot = (
@@ -320,6 +320,21 @@ it.effect(
       );
     }).pipe(Effect.scoped),
 );
+
+it("revalidates a saved friend switch before replacing a share after a lost reply", async () => {
+  const calls: string[] = [];
+  const first = await advanceShareOffer("reserve", undefined, async (action) => {
+    calls.push(action);
+    return action === "reserve" ? "accepted" : "retry";
+  });
+  expect(first).toBeNull();
+  const resumed = await advanceShareOffer("host", undefined, async (action) => {
+    calls.push(action);
+    return "refused";
+  });
+  expect(resumed).toBe("cancel");
+  expect(calls).toEqual(["reserve", "host", "reserve"]);
+});
 
 it("retains an accepted suggestion until its turn appears, without reviving old sends on reconnect", () => {
   const tracker = trackSuggestions();

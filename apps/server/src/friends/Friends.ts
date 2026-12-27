@@ -261,7 +261,11 @@ const make = Effect.gen(function* () {
     const owner = Effect.gen(function* () {
       const local = manage ? yield* store.owner(details) : { friends: [], shares: [] };
       const info = details && manage ? yield* remote.owner : { disabled: [], remote: [] };
-      return { ...local, info, hosted: store.count() };
+      const remoteCount =
+        details && !manage && session.scopes.includes("orchestration:operate")
+          ? yield* remote.count
+          : info.remote.length;
+      return { ...local, info, hosted: store.count() + remoteCount };
     });
     return Stream.zipLatestAll(
       initialAndChanges(store.updates, undefined).pipe(Stream.mapEffect(() => owner)),
