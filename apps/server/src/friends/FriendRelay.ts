@@ -226,7 +226,17 @@ export const readMarkers = Effect.gen(function* () {
       ),
     );
   });
-  return { load, mark };
+  const end = Effect.fn("FriendRelay.endConnection")(function* (
+    address: string,
+    status: "removed" | "used",
+  ) {
+    yield* sql.withTransaction(
+      sql`UPDATE friend_connections SET status=${status} WHERE address=${address}`.pipe(
+        Effect.andThen(sql`DELETE FROM friend_opened WHERE address=${address}`),
+      ),
+    );
+  });
+  return { load, mark, end };
 });
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
@@ -330,11 +340,11 @@ const make = Effect.gen(function* () {
       if (!current) return;
       const status = terminalStatus(current.status, result.failure.reason);
       if (status) {
-        yield* sql`UPDATE friend_connections SET status=${status} WHERE address=${address}`;
-        yield* delivery.reconcile(address, []);
+        yield* markers.end(address, status);
         const latest = views.get(address);
         if (!latest) return;
-        views.set(address, { ...latest, status, threads: [], forwarded: undefined });
+        views.set(address, { ...latest, status, threads: [], opened: [], forwarded: undefined });
+        yield* delivery.reconcile(address, []);
         yield* PubSub.publish(changed, undefined);
         return;
       }
