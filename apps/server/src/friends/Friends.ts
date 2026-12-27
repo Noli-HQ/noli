@@ -290,6 +290,7 @@ const make = Effect.gen(function* () {
       operate ? relay.connections : Stream.succeed([]),
     ).pipe(
       Stream.map(([{ info, hosted, machine, ...data }, status, connections]): FriendsState => ({
+        ...(details && operate && !machine ? { hosted } : {}),
         ...(machine
           ? {
               mesh: {

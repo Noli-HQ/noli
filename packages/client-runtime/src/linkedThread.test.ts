@@ -26,7 +26,12 @@ import {
   LINKED_THREAD_RETRY_MS,
   type LinkedThreadView,
 } from "./linkedThread.ts";
-import { advanceShareOffer, trackSuggestions } from "./state/friends.ts";
+import {
+  advanceShareOffer,
+  canAdvanceShareOffer,
+  shareOfferRetryDelay,
+  trackSuggestions,
+} from "./state/friends.ts";
 import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
 
 const snapshot = (
@@ -320,6 +325,21 @@ it.effect(
       );
     }).pipe(Effect.scoped),
 );
+
+it("suspends admission with the gateway off while allowing each side to clean up independently", () => {
+  const online = { online: true };
+  const offline = { online: false };
+  for (const step of ["reserve", "host", "confirm", "waiting"] as const) {
+    expect(canAdvanceShareOffer(step, online, online, false)).toBe(false);
+    expect(canAdvanceShareOffer(step, online, offline, true)).toBe(false);
+    expect(canAdvanceShareOffer(step, offline, online, true)).toBe(false);
+    expect(canAdvanceShareOffer(step, online, online, true)).toBe(true);
+  }
+  expect(canAdvanceShareOffer("undo", offline, undefined, false)).toBe(true);
+  expect(canAdvanceShareOffer("cancel", undefined, offline, false)).toBe(true);
+  expect(shareOfferRetryDelay(shareOfferRetryDelay())).toBe(2000);
+  expect(shareOfferRetryDelay(60000)).toBe(60000);
+});
 
 it("revalidates a saved friend switch before replacing a share after a lost reply", async () => {
   const calls: string[] = [];

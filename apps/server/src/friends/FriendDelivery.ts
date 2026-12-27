@@ -7,6 +7,7 @@ import {
   type FriendsError,
 } from "@noli/contracts";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
 import * as Schedule from "effect/Schedule";
@@ -22,12 +23,14 @@ type Row = {
   text: string;
   title: string;
   status: FriendDelivery["status"];
+  forwarded: number;
 };
 type Key = Pick<Row, "address" | "share" | "id">;
 type Deliver = (
   address: string,
   share: string,
   suggestion: FriendSuggestion | null,
+  forwarded: boolean,
 ) => Effect.Effect<void, FriendsError>;
 
 export function deliveryStatus(row: Row, threads: FriendListing["threads"]) {
@@ -96,7 +99,10 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       row.address,
       row.share,
       row.id === "leave" ? null : { id: row.id, text: row.text, files },
+      !!row.forwarded,
     ).pipe(Effect.result);
+    if (row.forwarded && Result.isFailure(result) && result.failure.reason === "update")
+      return "wait";
     if (Result.isFailure(result) && result.failure.reason === "offline" && row.id !== "leave")
       return yield* result.failure;
     const ended =
@@ -114,21 +120,31 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     yield* sql.withTransaction(transition(row, next));
     yield* changed;
   });
+  // A rolled-back gateway cannot say whether a remote share ended. Subscribe
+  // before posting so a restored listing racing the 404 cannot be missed.
+  const listings = new Map<Row, Deferred.Deferred<void>>();
+  const upload = Effect.fn("FriendDelivery.upload")(function* (row: Row) {
+    for (;;) {
+      const ready = Deferred.makeUnsafe<void>();
+      if (row.forwarded) listings.set(row, ready);
+      if ((yield* slots.withPermits(1)(deliver(row))) !== "wait") return;
+      yield* Deferred.await(ready);
+    }
+  });
   const start = (r: Row) =>
     FiberMap.run(
       jobs,
       { address: r.address, share: r.share, id: r.id },
-      slots
-        .withPermits(1)(deliver(r))
-        .pipe(
-          Effect.interruptible,
-          Effect.retry({
-            schedule: Schedule.exponential("1 second"),
-            times: 6,
-            while: (e) => e._tag === "FriendsError" && e.reason === "offline",
-          }),
-          Effect.catch(() => transition(r, "failed").pipe(Effect.andThen(changed), Effect.ignore)),
-        ),
+      upload(r).pipe(
+        Effect.ensuring(Effect.sync(() => listings.delete(r))),
+        Effect.interruptible,
+        Effect.retry({
+          schedule: Schedule.exponential("1 second"),
+          times: 6,
+          while: (e) => e._tag === "FriendsError" && e.reason === "offline",
+        }),
+        Effect.catch(() => transition(r, "failed").pipe(Effect.andThen(changed), Effect.ignore)),
+      ),
     );
   const retry = (id: Key) =>
     sql<Row>`UPDATE friend_delivery SET status='pending' WHERE ${where(id)} AND status='failed' RETURNING *`;
@@ -137,6 +153,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       | Extract<FriendsAction, { type: "suggest" }>
       | { type: "leave"; address: string; shareId: GuestShareId },
     title: string,
+    forwarded = false,
   ) {
     const suggestion = a.type === "suggest" ? a.suggestion : null;
     const files = suggestion?.files ?? [];
@@ -150,6 +167,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       id: suggestion?.id ?? "leave",
       text: suggestion?.text ?? "",
       status: "pending",
+      forwarded: forwarded ? 1 : 0,
     };
     const inserted = yield* sql.withTransaction(
       Effect.gen(function* () {
@@ -162,7 +180,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
             yield* sql`SELECT 1 FROM friend_delivery WHERE address=${address} AND share=${share} LIMIT 1 OFFSET 2`;
           if (blocked) return yield* failure("busy");
         }
-        yield* sql`INSERT INTO friend_delivery(address,share,id,text,title,status) VALUES(${address},${share},${row.id},${row.text},${title},'pending')`;
+        yield* sql`INSERT INTO friend_delivery(address,share,id,text,title,status,forwarded) VALUES(${address},${share},${row.id},${row.text},${title},'pending',${row.forwarded})`;
         for (const [index, file] of files.entries())
           yield* sql`INSERT INTO friend_delivery_files(address,share,id,ordinal,name,mime,data) VALUES(${address},${share},${row.id},${index},${file.name},${file.mimeType},${file.data})`;
         return true;
@@ -200,14 +218,19 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     reconcile: Effect.fn("FriendDelivery.reconcile")(function* (
       address: string,
       threads: FriendListing["threads"],
+      includesForwarded = true,
     ) {
       const pending = yield* readOnly(
         sql<Row>`SELECT * FROM friend_delivery WHERE address=${address} AND status<>'unsent'`,
       );
       for (const row of pending) {
+        if (row.forwarded && !includesForwarded) continue;
         const next = deliveryStatus(row, threads);
         if (next !== row.status) yield* sql.withTransaction(transition(row, next));
       }
+      if (includesForwarded)
+        for (const [row, ready] of listings)
+          if (row.address === address) yield* Deferred.succeed(ready, undefined);
     }),
   };
 });

@@ -25,6 +25,22 @@ import {
 } from "./runtime.ts";
 
 type ShareRequest = "reserve" | "host" | "confirm" | "undo" | "cancel";
+type ShareMachine = Pick<NonNullable<FriendsState["mesh"]>, "online"> | undefined;
+
+export function canAdvanceShareOffer(
+  step: ShareRequest | "waiting",
+  source: ShareMachine,
+  gateway: ShareMachine,
+  accepting: boolean,
+) {
+  if (step === "undo") return !!source;
+  if (step === "cancel") return !!gateway;
+  return !!(accepting && source?.online && gateway?.online);
+}
+
+export const shareOfferRetryDelay = (previous = 0) =>
+  Math.min(60000, previous ? previous * 2 : 1000);
+
 export async function advanceShareOffer(
   step: ShareRequest | "waiting",
   status: NonNullable<FriendsState["mesh"]>["remote"][number]["status"] | undefined,

@@ -110,25 +110,27 @@ export const FriendDelivery = Schema.Struct({
   files: Schema.Array(Schema.String),
 });
 export type FriendDelivery = typeof FriendDelivery.Type;
+const listedThreads = Schema.Array(
+  Schema.Struct({
+    ...share,
+    title: Schema.String,
+    updatedAt: Schema.String,
+    unavailable: Schema.optionalKey(Schema.Boolean),
+    answers: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          status: Schema.Literals(["pending", "sent", "dismissed"]),
+        }),
+      ),
+    ),
+  }),
+);
 export const FriendListing = Schema.Struct({
   version: Schema.optionalKey(version),
   name: FriendName,
-  threads: Schema.Array(
-    Schema.Struct({
-      ...share,
-      title: Schema.String,
-      updatedAt: Schema.String,
-      unavailable: Schema.optionalKey(Schema.Boolean),
-      answers: Schema.optionalKey(
-        Schema.Array(
-          Schema.Struct({
-            id: Schema.String,
-            status: Schema.Literals(["pending", "sent", "dismissed"]),
-          }),
-        ),
-      ),
-    }),
-  ),
+  threads: listedThreads,
+  forwarded: Schema.optionalKey(listedThreads),
 });
 export type FriendListing = typeof FriendListing.Type;
 const machine = { machine: FriendCredential, label: Schema.String.check(Schema.isMaxLength(128)) };
@@ -139,6 +141,7 @@ const target = {
 };
 const offer = { ...target, id: uuid, threadId: ThreadId, friendId: uuid };
 export const FriendsState = Schema.Struct({
+  hosted: Schema.optionalKey(Schema.Number),
   mesh: Schema.optionalKey(
     Schema.Struct({
       key: FriendCredential,

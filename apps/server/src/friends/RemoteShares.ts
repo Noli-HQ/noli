@@ -75,19 +75,34 @@ type TitleRow = Pick<Row, "id" | "machine" | "title" | "reported">;
 export const makeRemoteTitles = Effect.fn("RemoteShares.makeTitles")(function* <E>(
   write: (row: TitleRow, title: string) => Effect.Effect<unknown, E>,
 ) {
-  const cache = new Map<string, { current: string; saved: string; at: number }>();
+  const cache = new Map<string, { current: string; saved: string; at: number; waiting: number }>();
   const jobs = yield* FiberMap.make<string, void, never>();
-  const report = Effect.fn("RemoteShares.reportTitle")(function* (row: TitleRow, title: string) {
+  const report = Effect.fn("RemoteShares.reportTitle")(function* (
+    row: TitleRow,
+    title: string,
+    pending = 0,
+  ) {
     if (!row.reported) {
       // The first report makes the share visible. Later renames can wait.
       yield* write(row, title);
-      cache.set(row.id, { current: title, saved: title, at: yield* Clock.currentTimeMillis });
+      cache.set(row.id, {
+        current: title,
+        saved: title,
+        waiting: pending,
+        at: yield* Clock.currentTimeMillis,
+      });
       return;
     }
-    const entry = cache.get(row.id) ?? { current: row.title, saved: row.title, at: -Infinity };
+    const entry = cache.get(row.id) ?? {
+      current: row.title,
+      saved: row.title,
+      waiting: 0,
+      at: -Infinity,
+    };
     entry.current = title;
-    if (entry.current === entry.saved) return;
+    entry.waiting = pending;
     cache.set(row.id, entry);
+    if (entry.current === entry.saved) return;
     const flush = Effect.gen(function* () {
       while (cache.get(row.id) === entry && entry.current !== entry.saved) {
         const wait = entry.at + 60000 - (yield* Clock.currentTimeMillis);
@@ -106,6 +121,7 @@ export const makeRemoteTitles = Effect.fn("RemoteShares.makeTitles")(function* <
   return {
     report,
     get: (row: TitleRow) => cache.get(row.id)?.current ?? row.title,
+    waiting: (row: TitleRow) => cache.get(row.id)?.waiting ?? 0,
     forget: Effect.fn("RemoteShares.forgetTitle")(function* (id: string) {
       if (cache.delete(id)) yield* FiberMap.remove(jobs, id);
     }),
@@ -190,7 +206,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         label: row.label,
         title: titles.get(row),
         status: readState(row),
-        waiting: waiting(live.get(row.machine)?.get(row.id)),
+        waiting: titles.waiting(row),
       });
     }
     return { disabled, remote };
@@ -293,7 +309,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         yield* titles.forget(id);
         yield* wake;
       } else if (decision === "show" && item) {
-        yield* titles.report(row, item.title);
+        yield* titles.report(row, item.title, waiting(item));
         next.set(id, item);
       }
     }
@@ -434,14 +450,11 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         });
       else if (row.phase !== "failed" && viewers.has(row.friend)) desired.add(row.machine);
     }
-    let clearWaiting = false;
     for (const [key] of Array.from(lists))
       if (!desired.has(key) || online.has(key)) {
         yield* FiberMap.remove(lists, key);
-        for (const item of live.get(key)?.values() ?? []) if (waiting(item)) clearWaiting = true;
         live.delete(key);
       }
-    if (clearWaiting) yield* store.ownerChanged;
     for (const key of desired)
       yield* FiberMap.run(lists, key, listen(key), { onlyIfMissing: true });
     for (const [key] of Array.from(endings))

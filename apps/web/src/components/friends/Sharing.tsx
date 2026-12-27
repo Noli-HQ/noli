@@ -697,7 +697,7 @@ function StopAll({ state, environmentId, hosts }: WithHosts) {
   const confirmStop = useConfirmStop(hosts, state);
   const gt = useGT();
   const { act, operate } = useFriendAction(environmentId);
-  if (!operate || !(state.mesh?.hosted || state.mesh?.remote.length)) return null;
+  if (!operate || !(state.hosted || state.mesh?.hosted || state.mesh?.remote.length)) return null;
   return (
     <SettingsRow
       title={gt`Stop all sharing`}

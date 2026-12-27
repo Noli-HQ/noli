@@ -85,6 +85,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
   path: string,
   credential: string | undefined,
   body?: string,
+  forwarded = false,
 ) {
   if (!validAddress(address)) return yield* failure("invalid");
   const response = yield* acquireResponse(
@@ -102,6 +103,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
           method: body === undefined ? "GET" : "POST",
           headers: {
             "noli-version": packageJson.version,
+            "noli-friend-mesh": "1",
             ...(credential ? { authorization: "Bearer " + credential } : {}),
             ...(body === undefined
               ? {}
@@ -137,6 +139,8 @@ const open = Effect.fn("FriendRelay.open")(function* (
     case 429:
       return yield* failure("busy");
     case 404:
+      if (forwarded && response.headers["noli-friend-mesh"] !== "1")
+        return yield* failure("update");
       return yield* failure("changed");
     default:
       return yield* failure("offline");
@@ -163,7 +167,9 @@ export async function* records(res: NodeHttp.IncomingMessage, limit = 16 * 1024 
   if (line) yield line;
 }
 
-type Connection = FriendsState["connections"][number];
+type Connection = FriendsState["connections"][number] & {
+  forwarded?: ReadonlySet<string> | undefined;
+};
 export function terminalStatus(status: Connection["status"], reason: FriendsError["reason"]) {
   if (reason === "removed") return "removed";
   if (status === "joining" && reason === "used") return "used";
@@ -203,13 +209,14 @@ const make = Effect.gen(function* () {
     return Buffer.from(value.value).toString("hex");
   });
   const delivery = yield* makeDelivery(
-    Effect.fn("FriendRelay.deliver")(function* (address, share, suggestion) {
+    Effect.fn("FriendRelay.deliver")(function* (address, share, suggestion, forwarded) {
       const token = yield* credential(address);
       yield* open(
         address,
         (suggestion ? "/suggest?" : "/leave?") + new URLSearchParams({ share }),
         token,
         suggestion ? yield* encodeSuggestion(suggestion) : "{}",
+        forwarded,
       ).pipe(Effect.scoped);
     }, Effect.mapError(unavailable)),
     PubSub.publish(changed, undefined),
@@ -238,14 +245,17 @@ const make = Effect.gen(function* () {
       Stream.runForEach((list) =>
         Effect.gen(function* () {
           if (!views.has(address)) return;
-          yield* delivery.reconcile(address, list.threads);
+          const threads = list.forwarded ? [...list.forwarded, ...list.threads] : list.threads;
+          yield* delivery.reconcile(address, threads, list.forwarded !== undefined);
           const latest = views.get(address);
           if (!latest) return;
-          const shared = new Set(list.threads.map((thread) => thread.shareId));
+          const shared = new Set(threads.map((thread) => thread.shareId));
           const opened = latest.opened.filter((id) => shared.has(id));
           views.set(address, {
             ...latest,
             ...list,
+            threads,
+            forwarded: new Set(list.forwarded?.map((thread) => thread.shareId)),
             localVersion: packageJson.version,
             status: "online",
             opened,
@@ -309,6 +319,7 @@ const make = Effect.gen(function* () {
         views.set(row.address, {
           ...row,
           threads: views.get(row.address)?.threads ?? [],
+          forwarded: views.get(row.address)?.forwarded,
           opened: opened
             .filter((o) => o.address === row.address)
             .map((o) => GuestShareId.make(o.share)),
@@ -319,7 +330,7 @@ const make = Effect.gen(function* () {
         Stream.mapEffect(() =>
           delivery.snapshot.pipe(
             Effect.map((all) =>
-              [...views.values()].map((c) => ({
+              [...views.values()].map(({ forwarded: _, ...c }) => ({
                 ...c,
                 deliveries: all.filter((r) => r.address === c.address).map((r) => r.delivery),
               })),
@@ -379,6 +390,7 @@ const make = Effect.gen(function* () {
     yield* delivery.enqueue(
       a.type === "suggest" ? a : { type: "leave", address, shareId },
       target.title,
+      current.forwarded?.has(shareId),
     );
   }, Effect.uninterruptible);
   const read = Effect.fn("FriendRelay.read")(function* (

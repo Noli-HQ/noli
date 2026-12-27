@@ -11,7 +11,7 @@ import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { assert, it } from "@effect/vitest";
 import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
-import { canManage, canOperate, initialAndChanges } from "./FriendStore.ts";
+import { canManage, canOperate, failure, initialAndChanges } from "./FriendStore.ts";
 import { stopEntrance } from "./Friends.ts";
 import { acquireResponse, publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
 import { ownsAttachment } from "./assets.ts";
@@ -194,6 +194,64 @@ it.effect(
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
+it.effect("an older gateway cannot retire forwarded deliveries or consume a staged file", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const address = "host.example.ts.net";
+    yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+    const shareId = GuestShareId.make("share:remote");
+    const suggestion = {
+      id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
+      text: "Please review",
+      files: [{ name: "demo.txt", mimeType: "text/plain", data: "eA==" }],
+    };
+    const input = { type: "suggest", address, shareId, suggestion } as const;
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const staged = yield* makeDelivery(() => Effect.never, Effect.void);
+        yield* staged.enqueue(input, "Review", true);
+      }),
+    );
+    const older = yield* Deferred.make<void>();
+    const replied = yield* Deferred.make<void>();
+    let attempts = 0;
+    const queue = yield* makeDelivery(
+      (_address, _id, body, forwarded) =>
+        Effect.gen(function* () {
+          assert.isTrue(forwarded);
+          assert.deepEqual(body, suggestion);
+          if (++attempts === 1) {
+            yield* Deferred.succeed(older, undefined);
+            return yield* failure("update");
+          }
+        }),
+      Deferred.succeed(replied, undefined),
+    );
+    yield* queue.resume;
+    yield* Deferred.await(older);
+    yield* queue.reconcile(address, [], false);
+    assert.equal((yield* queue.snapshot)[0]?.delivery.status, "pending");
+    assert.equal(attempts, 1);
+    const thread = { shareId, title: "Review", updatedAt: "now" };
+    yield* queue.reconcile(address, [thread], true);
+    yield* Deferred.await(replied);
+    yield* queue.reconcile(address, [], false);
+    assert.equal((yield* queue.snapshot)[0]?.delivery.status, "waiting");
+    yield* queue.reconcile(
+      address,
+      [
+        {
+          ...thread,
+          answers: [{ id: shareId + ":" + suggestion.id, status: "sent" }],
+        },
+      ],
+      true,
+    );
+    assert.isEmpty(yield* queue.snapshot);
+    assert.equal(attempts, 2);
+  }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
 it.effect("Forget aborts a stalled upload even when the listing already confirmed receipt", () =>
   Effect.gen(function* () {
     const { sql } = yield* FleetDatabase.FleetDatabase;
@@ -301,8 +359,9 @@ it.effect(
       yield* titles.report({ ...row, reported: 0 }, row.title);
       yield* titles.report(row, "Second");
       yield* TestClock.adjust("59 seconds");
-      yield* titles.report(row, "Last");
+      yield* titles.report(row, "Last", 1);
       assert.equal(titles.get(row), "Last");
+      assert.equal(titles.waiting(row), 1);
       assert.deepEqual(saved, ["First"]);
       yield* TestClock.adjust("1 second");
       assert.deepEqual(saved, ["First", "Last"]);
@@ -311,6 +370,7 @@ it.effect(
       yield* TestClock.adjust("1 second");
       assert.lengthOf(clock.stateUnsafe().sleeps, 1);
       yield* titles.forget(row.id);
+      assert.equal(titles.waiting(row), 0);
       assert.isEmpty(clock.stateUnsafe().sleeps);
       yield* TestClock.adjust("1 minute");
       assert.deepEqual(saved, ["First", "Last"]);

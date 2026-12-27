@@ -256,6 +256,8 @@ export const bind = Effect.fn("Friends.bind")(function* (
     } else if (!token) return answer(404);
     const friend = gateway ?? store.authenticate(token!);
     if (!friend) return answer(401);
+    const supportsForwarding = !privateRoute && req.headers["noli-friend-mesh"] === "1";
+    if (supportsForwarding) res.setHeader("noli-friend-mesh", "1");
     const params = new URLSearchParams(query);
     const share = route === "/list" ? "" : (params.get("share") ?? "");
     const other = [...active.values()].filter((r) => r.friend === friend);
@@ -323,18 +325,19 @@ export const bind = Effect.fn("Friends.bind")(function* (
         const prefs = yield* store.settings;
         if (!prefs?.enabled) return yield* failure("unavailable");
         const rows = yield* store.list(friend);
+        const forwarded = yield* remote.listing(friend);
+        const threads = rows.map(({ shareId, title, updatedAt, answers }) => ({
+          shareId,
+          title,
+          updatedAt,
+          ...(answers ? { answers } : {}),
+        }));
         return yield* encodeListing({
           version: packageJson.version,
           name: prefs.name,
-          threads: [
-            ...(yield* remote.listing(friend)),
-            ...rows.map(({ shareId, title, updatedAt, answers }) => ({
-              shareId,
-              title,
-              updatedAt,
-              ...(answers ? { answers } : {}),
-            })),
-          ],
+          ...(supportsForwarding
+            ? { threads, forwarded }
+            : { threads: [...forwarded, ...threads] }),
         });
       });
       return yield* live(

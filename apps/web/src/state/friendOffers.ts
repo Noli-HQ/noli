@@ -7,10 +7,15 @@ import {
   FriendsError,
   GuestShareId,
 } from "@noli/contracts";
-import { advanceShareOffer } from "@noli/client-runtime/state/friends";
+import {
+  advanceShareOffer,
+  canAdvanceShareOffer,
+  shareOfferRetryDelay,
+} from "@noli/client-runtime/state/friends";
 import * as Schema from "effect/Schema";
 import * as Cause from "effect/Cause";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { getDocumentActivity, subscribeDocumentActivity } from "../lib/documentActivity";
 import { create } from "zustand";
 import { useGT } from "gt-react";
 import { requestConfirmDialog } from "../confirmDialog";
@@ -35,6 +40,7 @@ const refusal = Schema.is(Schema.Union([FriendsError, EnvironmentAuthorizationEr
 const key = "noli:friends:offer:";
 const finish = new Map<string, (success: boolean) => void>();
 const running = new Set<string>();
+const retries = new Map<string, { at: number; delay: number }>();
 function readOffers() {
   const offers: Offer[] = [];
   try {
@@ -62,6 +68,9 @@ function readOffers() {
   return offers;
 }
 const useOffers = create<{ offers: Offer[] }>(() => ({ offers: readOffers() }));
+function wake() {
+  useOffers.setState(({ offers }) => ({ offers: offers.slice() }));
+}
 function save(id: string, next?: Offer) {
   if (next) localStorage.setItem(key + id, JSON.stringify(next));
   else localStorage.removeItem(key + id);
@@ -113,27 +122,48 @@ export function useShareOffers(hosts: Hosts) {
   const gt = useGT();
   const offers = useOffers((s) => s.offers);
   const send = useAtomCommand(friends.action, { reportFailure: false });
+  const visible = useSyncExternalStore(
+    subscribeDocumentActivity,
+    () => getDocumentActivity().visible,
+  );
   // oxlint-disable-next-line noli/no-unreasoned-state-sync -- replay interrupted requests when both signed-in connections are available
   useEffect(() => {
+    let earliest = Infinity;
     for (const offer of offers) {
       const { source, destination, reserve, host, step } = offer;
       const { id, machine, gateway, tailnet, inviteHash } = reserve;
       if (running.has(id)) continue;
       const origin = hosts.find((h) => h.environmentId === source && h.key === machine);
       const target = hosts.find((h) => h.environmentId === destination && h.key === gateway);
-      if (
-        step === "undo"
-          ? !origin?.state?.mesh
-          : step === "cancel"
-            ? !target?.state?.mesh
-            : !target?.state?.mesh || !origin?.state?.mesh
-      )
-        continue;
-      const status = target?.state?.mesh?.remote.find((r) => r.shareId === id)?.status;
+      const gatewayState = target?.state;
+      const status = gatewayState?.mesh?.remote.find((r) => r.shareId === id)?.status;
       if (step === "waiting" && status === "checking") continue;
+      const resolved = step === "waiting" && !!status;
+      if (
+        !resolved &&
+        !canAdvanceShareOffer(
+          step,
+          origin?.state?.mesh,
+          gatewayState?.mesh,
+          !!gatewayState?.enabled && gatewayState.entrance.state === "on",
+        )
+      ) {
+        retries.delete(id);
+        continue;
+      }
+      const retry = retries.get(id);
+      if (retry && !resolved) {
+        if (!visible) continue;
+        if (retry.at > Date.now()) {
+          earliest = Math.min(earliest, retry.at);
+          continue;
+        }
+      }
       running.add(id);
       const advance = async () => {
-        const next = await advanceShareOffer(step, status, async (action) => {
+        // The watch can trail Confirm. If the share stays missing, ask for a definitive answer.
+        const actionStep = step === "waiting" && !status && retry ? "confirm" : step;
+        const next = await advanceShareOffer(actionStep, status, async (action) => {
           const input: FriendsAction =
             action === "reserve"
               ? reserve
@@ -168,6 +198,7 @@ export function useShareOffers(hosts: Hosts) {
           return "accepted";
         });
         if (!next) return false;
+        retries.delete(id);
         running.delete(id);
         if (next === "done" || next === "failed") {
           save(id);
@@ -192,11 +223,14 @@ export function useShareOffers(hosts: Hosts) {
         .catch(() => false)
         .then((moved) => {
           if (moved) return;
-          setTimeout(() => {
-            running.delete(id);
-            useOffers.setState({ offers: readOffers() });
-          }, 3000);
+          const delay = shareOfferRetryDelay(retry?.delay);
+          retries.set(id, { at: Date.now() + delay, delay });
+          running.delete(id);
+          wake();
         });
     }
-  }, [hosts, offers, send, gt]);
+    if (earliest === Infinity) return;
+    const timer = setTimeout(wake, Math.max(0, earliest - Date.now()));
+    return () => clearTimeout(timer);
+  }, [hosts, offers, send, gt, visible]);
 }
