@@ -812,19 +812,30 @@ it.effect(
       gateway = "b".repeat(64),
       other = "c".repeat(64);
     const tailnet = "example.ts.net";
-    const status = Effect.succeed({
-      enabled: true,
-      state: "online",
-      instance_id: machine,
-      tailnet,
-      share_api: 1,
-      name: "Demo",
-      auth_url: null,
-      error: null,
-      peers: [],
-      servers: [],
-      pairings: [],
-      controllers: [],
+    const entered = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    let pause = false;
+    const status = Effect.suspend(() => {
+      const status = Effect.succeed({
+        enabled: true,
+        state: "online",
+        instance_id: machine,
+        tailnet,
+        share_api: 1,
+        name: "Demo",
+        auth_url: null,
+        error: null,
+        peers: [],
+        servers: [],
+        pairings: [],
+        controllers: [],
+      });
+      if (!pause) return status;
+      pause = false;
+      return Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+        Effect.andThen(status),
+      );
     });
     return Effect.gen(function* () {
       const store = yield* FriendStore.FriendStore;
@@ -842,7 +853,12 @@ it.effect(
       } as const;
       assert.isTrue(yield* Effect.isFailure(store.manage({ ...host, tailnet: "another.ts.net" })));
       yield* store.manage(host);
+      pause = true;
+      const listing = yield* Effect.forkChild(store.list(undefined, undefined, gateway));
+      yield* Deferred.await(entered);
       yield* store.manage(host);
+      yield* Deferred.succeed(release, undefined);
+      assert.lengthOf(yield* Fiber.join(listing), 1);
       assert.isEmpty(yield* store.list(host.friendId));
       assert.isEmpty(yield* store.list(undefined, undefined, other));
       assert.isTrue(yield* Effect.isFailure(store.admit(host.friendId, host.id)));

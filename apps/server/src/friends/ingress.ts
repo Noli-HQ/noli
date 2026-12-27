@@ -53,7 +53,7 @@ import {
   unavailable,
 } from "./FriendStore.ts";
 import type { RemoteShares } from "./RemoteShares.ts";
-import { forwardedLines, type Summary } from "./shareTransport.ts";
+import { forwardedLines, inventoryFrames } from "./shareTransport.ts";
 import { invitation, inviteHeaders } from "./invitation.ts";
 import { belongsToShare, sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
 
@@ -307,28 +307,18 @@ export const bind = Effect.fn("Friends.bind")(function* (
       return answer(204);
     }
     if (gateway && route === "/list") {
-      let previous: Map<string, string> | undefined;
+      const encode = inventoryFrames();
       const listing = initialAndChanges(store.updates, undefined).pipe(
         Stream.mapEffect(() => store.list(undefined, undefined, gateway)),
         Stream.takeUntil((rows) => rows.length === 0),
-        Stream.flatMap((rows) => {
-          const values: Summary[] = rows.map(({ shareId, title, updatedAt, answers }) => ({
-            shareId,
-            title: title.slice(0, 200),
-            updatedAt,
-            ...(answers ? { answers } : {}),
-          }));
-          const current = new Map(values.map((row) => [row.shareId, JSON.stringify(row)]));
-          const changes: string[] = [];
-          if (!previous) changes.push(JSON.stringify({ snapshot: values }));
-          else {
-            for (const id of previous.keys())
-              if (!current.has(id)) changes.push(JSON.stringify({ remove: id }));
-            for (const [id, value] of current)
-              if (previous.get(id) !== value) changes.push('{"update":' + value + "}");
-          }
-          previous = current;
-          return Stream.fromIterable(changes);
+        Stream.flatMap((rows) => Stream.fromIterable(encode(rows))),
+        Stream.rechunk(1),
+        Stream.throttle({
+          units: 1,
+          duration: "60 millis",
+          strategy: "shape",
+          cost: ([line]) =>
+            line.startsWith('{"update":') || line.startsWith('{"remove":') ? 1 : 0,
         }),
       );
       return yield* live(listing);

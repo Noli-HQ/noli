@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import {
   EnvironmentId,
   EnvironmentAuthorizationError,
@@ -84,12 +86,7 @@ export async function offerShare(
     if (previous && previous !== host.gateway && !(await requestConfirmDialog(changed)))
       return false;
     localStorage.setItem(pin, host.gateway);
-    const inviteHash = secret
-      ? Array.from(
-          new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret))),
-          (b) => b.toString(16).padStart(2, "0"),
-        ).join("")
-      : undefined;
+    const inviteHash = secret ? bytesToHex(sha256(utf8ToBytes(secret))) : undefined;
     const { id, threadId, friendId, machine, gateway, tailnet } = host;
     const reserve: Offer["reserve"] = {
       type: "reserve",

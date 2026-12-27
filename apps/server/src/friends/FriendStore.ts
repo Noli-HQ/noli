@@ -386,9 +386,15 @@ const make = Effect.gen(function* () {
         const id = action.friendId;
         // Delete the durable authority first. A concurrent Open has to confirm its row
         // after registering, and recovery closes any interrupted compensating close.
-        const [removed] = yield* sql<{
-          credential: string | null;
-        }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
+        const now = yield* Clock.currentTimeMillis;
+        const [removed] = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`UPDATE friend_remote SET ended=${now} WHERE friend=${id} AND ended IS NULL`;
+            return yield* sql<{
+              credential: string | null;
+            }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
+          }),
+        );
         if (removed) removalRevision++;
         if (removed?.credential) credentials.delete(removed.credential);
         disconnect(id);
@@ -420,21 +426,29 @@ const make = Effect.gen(function* () {
             current.friend !== friend)
         )
           return yield* failure("changed");
+        if (
+          current &&
+          (current.controller !== controller ||
+            current.generation !== generation ||
+            current.tailnet !== row.tailnet)
+        )
+          return yield* failure("changed");
         if (!current && Option.isSome(yield* receipts.getByCommandId(commandId)))
           return yield* failure("changed");
         if (action.type === "host") {
           const status = yield* inTailnet(action.tailnet);
           if (status.instance_id !== action.machine || action.machine === action.gateway)
             return yield* failure("changed");
+          if (current) {
+            if (!(yield* record(current)) || active.get(id) !== current)
+              return yield* failure("changed");
+            return;
+          }
           const [saved] =
             yield* state<Share>`INSERT INTO friend_host_grants(id,gateway,thread,friend,controller,generation,tailnet)
             VALUES (${id},${action.gateway},${row.thread},${friend},${controller},${generation},${action.tailnet})
             ON CONFLICT(id) DO NOTHING RETURNING *`;
-          if (
-            !saved &&
-            (!current || current.controller !== controller || current.generation !== generation)
-          )
-            return yield* failure("changed");
+          if (!saved) return yield* failure("changed");
         } else {
           yield* sql.withTransaction(
             Effect.gen(function* () {
@@ -489,7 +503,7 @@ const make = Effect.gen(function* () {
         }
         const old = byThread.get(row.thread);
         if (old && old.id !== id) yield* drop(old);
-        track(row);
+        if (!current) track(row);
         const [kept] = row.gateway
           ? [true]
           : yield* readOnly(

@@ -52,9 +52,18 @@ export function reconcileShare(
   if (!row) return present ? "end" : "ignore";
   if (!row.friend) return present ? "end" : now - row.created >= grace ? "delete" : "ignore";
   if (present) return row.phase === "ready" ? "show" : "ignore";
+  if (row.phase === "checking") return "ignore";
   return row.reported || now - row.created >= grace ? "delete" : "ignore";
 }
 
+// Ignore helper startup and its initial empty discovery. Count failures only
+// while Mesh can give a definite answer about this route.
+export function checkDecision(code: number | undefined, discovered: boolean, elapsed: number) {
+  if (code === 204) return "ready";
+  if (code === 404 || code === 403) return "failed";
+  if (code === 429 || code === 503) return "retry";
+  return elapsed >= (discovered ? 7000 : 45000) ? "failed" : "retry";
+}
 export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boolean) {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const store = yield* FriendStore;
@@ -70,7 +79,6 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
   const lists = yield* FiberMap.make<string, void, never>();
   const endings = yield* FiberMap.make<string, void, never>();
   const checks = yield* FiberMap.make<string, void, never>();
-  const expirations = yield* FiberMap.make<string, void, never>();
   const transitions = yield* PubSub.sliding<void>(1);
   const wake = PubSub.publish(transitions, undefined);
   const changed = store.changed.pipe(Effect.andThen(wake), Effect.asVoid);
@@ -109,11 +117,11 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
     };
   });
   const retire = Effect.fn("RemoteShares.retire")(function* (id: string) {
-    pending.delete((yield* one(id))?.machine ?? "");
     const now = yield* Clock.currentTimeMillis;
     const [old] =
-      yield* sql`UPDATE friend_remote SET friend=NULL,ended=${now} WHERE id=${id} AND friend IS NOT NULL RETURNING id`;
+      yield* sql<Row>`UPDATE friend_remote SET friend=NULL,ended=${now} WHERE id=${id} AND friend IS NOT NULL RETURNING machine`;
     if (old) {
+      pending.delete(old.machine);
       store.disconnect(undefined, id);
       yield* changed;
     }
@@ -166,9 +174,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
       sql<Row>`SELECT * FROM friend_remote WHERE machine=${machine} AND friend IS NULL`,
     );
     const now = yield* Clock.currentTimeMillis;
+    if (rows.some((r) => r.ended === null))
+      yield* sql`UPDATE friend_remote SET ended=${now} WHERE machine=${machine} AND friend IS NULL AND ended IS NULL`;
     for (const row of rows) {
-      if (!row.ended)
-        yield* sql`UPDATE friend_remote SET ended=${now} WHERE id=${row.id} AND ended IS NULL`;
       if (!row.ended || now - row.ended < retention) {
         yield* end(machine, row.id);
         if (now - row.created < grace) continue;
@@ -214,7 +222,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
       }
       if (!row) continue;
       if (decision === "delete") {
-        yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id}`;
+        const [gone] =
+          yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND friend IS ${row.friend} RETURNING id`;
+        if (!gone) continue;
         savedAt.delete(id);
         store.disconnect(undefined, id);
         yield* wake;
@@ -231,6 +241,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
     yield* store.changed;
   });
   const follow = Effect.fn("RemoteShares.follow")(function* (machine: string) {
+    const requestedAt = yield* Clock.currentTimeMillis;
     const response = yield* shareRequest(control, machine, "/list");
     if (response.statusCode !== 200) return yield* failure("offline");
     const accept = inventory();
@@ -243,7 +254,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
           yield* apply(
             machine,
             items,
-            now,
+            "snapshot" in event ? requestedAt : now,
             "snapshot" in event
               ? undefined
               : "remove" in event
@@ -270,15 +281,39 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
     }
   });
   const check = Effect.fn("RemoteShares.check")(function* (row: Row) {
-    const ready = yield* shareRequest(
-      control,
-      row.machine,
-      "/check?share=" + encodeURIComponent(row.id),
-    ).pipe(
-      Effect.map((r) => r.statusCode === 204),
-      Effect.scoped,
-      Effect.orElseSucceed(() => false),
-    );
+    let delay = 1000;
+    let onlineSince: number | undefined;
+    let ready = false;
+    while (true) {
+      const helper = yield* control.status.pipe(Effect.orElseSucceed(() => null));
+      if (
+        helper?.enabled &&
+        helper.state === "online" &&
+        helper.share_api === 1 &&
+        helper.tailnet
+      ) {
+        if (helper.instance_id !== row.gateway || helper.tailnet !== row.tailnet) break;
+        const now = yield* Clock.currentTimeMillis;
+        onlineSince ??= now;
+        const discovered = helper.peers.some((p) => p.instance_id === row.machine && p.online);
+        const code = yield* shareRequest(
+          control,
+          row.machine,
+          "/check?share=" + encodeURIComponent(row.id),
+        ).pipe(
+          Effect.map((r) => r.statusCode),
+          Effect.scoped,
+          Effect.orElseSucceed(() => undefined),
+        );
+        const decision = checkDecision(code, discovered, now - onlineSince);
+        if (decision !== "retry") {
+          ready = decision === "ready";
+          break;
+        }
+      } else onlineSince = undefined;
+      yield* Effect.sleep(delay);
+      delay = Math.min(10000, delay * 2);
+    }
     const [updated] =
       yield* sql`UPDATE friend_remote SET phase=${ready ? "ready" : "failed"} WHERE id=${row.id} AND friend IS NOT NULL AND phase='checking' RETURNING id`;
     if (updated) {
@@ -298,33 +333,18 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
     for (const key of statuses.keys()) if (!knownMachines.has(key)) statuses.delete(key);
     for (const key of live.keys()) if (!knownMachines.has(key)) live.delete(key);
     const toEnd = new Set<string>();
-    const now = yield* Clock.currentTimeMillis;
-    const outstanding = new Set<string>();
-    for (const row of rows) {
-      if (!row.friend || row.phase === "ready") continue;
-      outstanding.add(row.id);
-      const expire = Effect.gen(function* () {
-        yield* Effect.sleep(Math.max(0, row.created + grace - now));
-        const at = yield* Clock.currentTimeMillis;
-        const [expired] =
-          yield* sql<Row>`UPDATE friend_remote SET friend=NULL,ended=${at} WHERE id=${row.id} AND phase<>'ready' AND friend IS NOT NULL RETURNING *`;
-        if (expired) {
-          pending.delete(row.machine);
-          yield* changed;
-        }
-      });
-      yield* FiberMap.run(expirations, row.id, expire.pipe(Effect.ignore), { onlyIfMissing: true });
-    }
-    for (const [id] of Array.from(expirations))
-      if (!outstanding.has(id)) yield* FiberMap.remove(expirations, id);
-
+    const checking = new Set(
+      rows.filter((r) => r.friend && r.phase === "checking").map((r) => r.id),
+    );
+    for (const [id] of Array.from(checks))
+      if (!checking.has(id)) yield* FiberMap.remove(checks, id);
     for (const row of rows) {
       if (!row.friend) toEnd.add(row.machine);
       else if (row.phase === "checking")
         yield* FiberMap.run(checks, row.id, check(row).pipe(Effect.ignore), {
           onlyIfMissing: true,
         });
-      else if (row.phase === "ready" && viewers.has(row.friend)) desired.add(row.machine);
+      else if (row.phase !== "failed" && viewers.has(row.friend)) desired.add(row.machine);
     }
     for (const [key] of Array.from(lists))
       if (!desired.has(key) || online?.has(key)) {
@@ -505,11 +525,14 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
   }, Effect.uninterruptible);
   const recheck = Effect.fn("RemoteShares.recheck")(function* (readers: ReadonlySet<string>) {
     let status: MeshControl.HelperStatus | undefined;
-    for (const row of yield* all)
-      if (row.friend && readers.has(row.friend) && row.controller) {
-        status ??= yield* control.status;
-        yield* verify(row, status);
-      }
+    if (!readers.size) return;
+    const grants = yield* readOnly(
+      sql<Row>`SELECT * FROM friend_remote WHERE friend IN ${sql.in([...readers])} AND phase='ready' AND controller IS NOT NULL`,
+    );
+    for (const row of grants) {
+      status ??= yield* control.status;
+      yield* verify(row, status);
+    }
   });
   const forward = Effect.fn("RemoteShares.forward")(function* (
     friend: string,
@@ -523,7 +546,6 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (allowed: boo
     if (!row || row.friend !== friend || !row.reported || !(yield* verify(row)))
       return yield* failure("changed");
     if (route === "/leave") {
-      pending.delete(row.machine);
       yield* retire(id);
       return;
     }

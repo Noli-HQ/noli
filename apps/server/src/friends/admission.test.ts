@@ -1,5 +1,5 @@
-import { inventory, validateAssets } from "./shareTransport.ts";
-import { reconcileShare } from "./RemoteShares.ts";
+import { decodeInventory, inventory, inventoryFrames, validateAssets } from "./shareTransport.ts";
+import { checkDecision, reconcileShare } from "./RemoteShares.ts";
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -286,6 +286,11 @@ it("reconciles only authoritative lists and protects a just-checked share from a
   assert.equal(reconcileShare(ended, false, 1), "ignore");
   assert.equal(reconcileShare(ended, false, 600000), "delete");
   assert.equal(reconcileShare(row, true, 1), "show");
+  const reserved = { ...row, phase: "reserved" as const };
+  assert.equal(reconcileShare(reserved, true, 3600000), "ignore");
+  assert.equal(reconcileShare(reserved, false, 3600000), "delete");
+  assert.equal(reconcileShare({ ...row, phase: "checking" }, false, 3600000), "ignore");
+  assert.equal(reconcileShare(row, true, 3600000), "show");
   assert.equal(reconcileShare({ ...row, phase: "checking" }, true, 1), "ignore");
   assert.equal(reconcileShare(row, false, 599999), "ignore");
   assert.equal(reconcileShare(row, false, 600000), "delete");
@@ -315,7 +320,57 @@ it("requires a bounded snapshot before deltas and validates image bytes and type
   assert.equal(accept({ remove: "one" }, 1000)?.size, 0);
   assert.isFalse(validateAssets("viewed")("image/png", "PGh0bWw+"));
   assert.isFalse(validateAssets("attachment")("text/html", "PGh0bWw+"));
+  assert.isTrue(validateAssets("reply")("audio/ogg", "T2dnUw=="));
+  assert.isTrue(validateAssets("reply")("video/mp4", "AAAA"));
+  assert.isFalse(validateAssets("reply")("application/octet-stream", "AAAA"));
+  assert.isFalse(validateAssets("viewed")("video/mp4", "AAAA"));
   const valid = validateAssets("tool");
   assert.isTrue(valid("image/png", "iVBORw0KGgo="));
   assert.isFalse(valid("image/jpeg", "/9j/"));
 });
+
+it("lets discovery finish after a restart but treats a definitive refusal as final", () => {
+  assert.equal(checkDecision(undefined, false, 0), "retry");
+  assert.equal(checkDecision(undefined, false, 30000), "retry");
+  assert.equal(checkDecision(503, true, 60000), "retry");
+  assert.equal(checkDecision(204, true, 61000), "ready");
+  assert.equal(checkDecision(404, true, 0), "failed");
+  assert.equal(checkDecision(undefined, true, 8000), "failed");
+  assert.equal(checkDecision(undefined, false, 46000), "failed");
+});
+
+it.effect(
+  "reassembles a full private list with bounded titles and separate suggestion receipts",
+  () =>
+    Effect.gen(function* () {
+      const rows = Array.from({ length: 500 }, (_, n) => {
+        const shareId = "ff1defe2-d01a-484b-a3ea-" + String(n).padStart(12, "0");
+        return {
+          shareId,
+          title: "設定".repeat(100),
+          updatedAt: "2026-12-27T00:00:00.000Z",
+          answers: Array.from({ length: 20 }, (_, m) => ({
+            id: shareId + ":ff1defe2-d01a-484b-a3ea-" + String(m).padStart(12, "0"),
+            status: "sent" as const,
+          })),
+        };
+      });
+      const encode = inventoryFrames();
+      const frames = encode(rows);
+      assert.isTrue(frames.every((frame) => Buffer.byteLength(frame) <= 65536));
+      assert.isEmpty(encode(rows));
+      const accept = inventory();
+      let received = 0;
+      yield* decodeInventory(Stream.fromIterable(frames)).pipe(
+        Stream.runForEach((change) =>
+          Effect.sync(() => {
+            const items = accept(change, 0);
+            assert.equal(items?.size, 500);
+            assert.deepEqual(items?.get(rows[499]!.shareId)?.answers, rows[499]!.answers);
+            received++;
+          }),
+        ),
+      );
+      assert.equal(received, 1);
+    }),
+);

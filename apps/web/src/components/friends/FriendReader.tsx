@@ -280,11 +280,13 @@ const fileData = (file: File) =>
 type Draft = { text: string; files: File[]; id: string };
 const drafts = new Map<string, Draft>();
 function Suggest({
+  away,
   target,
   messages,
   deliveries,
 }: {
   target: FriendTarget;
+  away: boolean;
   deliveries: readonly FriendDelivery[];
   messages: ThreadGuestShare["messages"];
 }) {
@@ -321,6 +323,7 @@ function Suggest({
   const invalid =
     draft.files.length > 4 || draft.files.reduce((sum, f) => sum + f.size, 0) > 10485760;
   const submit = async () => {
+    if (away) return;
     setBusy(true);
     try {
       const files = await Promise.all(
@@ -424,7 +427,12 @@ function Suggest({
           ) : null}
           <Button
             disabled={
-              !operate || busy || invalid || (!draft.text.trim() && !draft.files.length) || full
+              !operate ||
+              away ||
+              busy ||
+              invalid ||
+              (!draft.text.trim() && !draft.files.length) ||
+              full
             }
             size="sm"
             onClick={submit}
@@ -576,6 +584,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
         >
           {() => (
             <Suggest
+              away={!!away || owner.status !== "online"}
               target={target}
               messages={view.suggestions}
               deliveries={owner.deliveries ?? []}

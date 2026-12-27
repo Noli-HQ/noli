@@ -1,6 +1,12 @@
 // oxlint-disable effecttsgo/node-builtin-import -- HTTP runs over an already authenticated Mesh socket.
 import * as NodeHttp from "node:http";
-import { FriendAssetChunk, FriendListing, GuestShareId, type FriendsError } from "@noli/contracts";
+import {
+  FriendAssetChunk,
+  GUEST_PENDING_MESSAGE_LIMIT,
+  GUEST_RESOLVED_MESSAGE_LIMIT,
+  GuestShareId,
+  type FriendsError,
+} from "@noli/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -9,19 +15,116 @@ import type { MeshControl } from "../mesh/MeshControl.ts";
 import { acquireResponse, records } from "./FriendRelay.ts";
 import { failure, unavailable } from "./FriendStore.ts";
 
-const summary = Schema.Struct({
-  shareId: Schema.String.check(Schema.isUUID()),
+const id = Schema.String.check(Schema.isUUID());
+const info = Schema.Struct({
+  shareId: id,
   title: Schema.String.check(Schema.isMaxLength(200)),
   updatedAt: Schema.String.check(Schema.isMaxLength(40)),
-  answers: FriendListing.fields.threads.value.fields.answers,
 });
+const answers = Schema.Array(
+  Schema.Struct({
+    id: Schema.String.check(Schema.isMaxLength(80)),
+    status: Schema.Literals(["pending", "sent", "dismissed"]),
+  }),
+).check(Schema.isMaxLength(GUEST_PENDING_MESSAGE_LIMIT + GUEST_RESOLVED_MESSAGE_LIMIT));
+const summary = Schema.Struct({ ...info.fields, answers: Schema.optionalKey(answers) });
 export type Summary = typeof summary.Type;
-const change = Schema.Union([
-  Schema.Struct({ snapshot: Schema.Array(summary).check(Schema.isMaxLength(500)) }),
+type Change = { snapshot: readonly Summary[] } | { update: Summary } | { remove: string };
+const wireChange = Schema.Union([
+  Schema.Struct({ receipts: id, answers }),
+  Schema.Struct({ snapshot: Schema.Array(info).check(Schema.isMaxLength(500)) }),
   Schema.Struct({ update: summary }),
-  Schema.Struct({ remove: Schema.String.check(Schema.isUUID()) }),
+  Schema.Struct({ remove: id }),
 ]);
-const decodeChange = Schema.decodeUnknownEffect(Schema.fromJsonString(change));
+const decodeChange = Schema.decodeUnknownEffect(Schema.fromJsonString(wireChange));
+const inventoryBytes = ({ shareId, title, updatedAt }: Summary) =>
+  Buffer.byteLength(JSON.stringify({ shareId, title, updatedAt })) + 1;
+const budget = 65536 - 16;
+
+// Keep every id in a full list, even when the titles cannot all fit.
+function boundedTitle(row: Summary, allowance: number) {
+  const title = row.title.slice(0, 200);
+  if (inventoryBytes({ ...row, title }) <= allowance) return title;
+  let left = allowance - inventoryBytes({ ...row, title: "" });
+  let result = "";
+  for (const char of title) {
+    left -= Buffer.byteLength(JSON.stringify(char)) - 2;
+    if (left < 0) break;
+    result += char;
+  }
+  return result;
+}
+export function inventoryFrames() {
+  let previous: Map<string, Summary> | undefined;
+  return (rows: readonly Summary[]) => {
+    const current = new Map<string, Summary>();
+    const frames: string[] = [];
+    const growth: string[] = [];
+    const allowance = Math.floor(budget / rows.length);
+    for (const row of rows) {
+      const value: Summary = {
+        shareId: row.shareId,
+        title: boundedTitle(row, allowance),
+        updatedAt: row.updatedAt,
+        ...(row.answers?.length ? { answers: row.answers } : {}),
+      };
+      current.set(value.shareId, value);
+    }
+    if (!previous) {
+      // Answer history has a separate bound per share. Finish assembling it
+      // before the first authoritative snapshot can cause removals.
+      const snapshot = [];
+      for (const { answers, ...item } of current.values()) {
+        if (answers) frames.push(JSON.stringify({ receipts: item.shareId, answers }));
+        snapshot.push(item);
+      }
+      frames.push(JSON.stringify({ snapshot }));
+    } else {
+      for (const key of previous.keys())
+        if (!current.has(key)) frames.push(JSON.stringify({ remove: key }));
+      for (const [key, value] of current) {
+        const prior = previous.get(key);
+        if (prior && JSON.stringify(prior) === JSON.stringify(value)) continue;
+        const out = prior && inventoryBytes(value) <= inventoryBytes(prior) ? frames : growth;
+        out.push(JSON.stringify({ update: value }));
+      }
+    }
+    previous = current;
+    return frames.concat(growth);
+  };
+}
+
+export function decodeInventory(lines: Stream.Stream<string, FriendsError>) {
+  const pending = new Map<string, typeof answers.Type>();
+  let started = false;
+  return lines.pipe(
+    Stream.mapEffect((line) =>
+      Effect.gen(function* () {
+        const frame = yield* decodeChange(line).pipe(Effect.mapError(() => failure("invalid")));
+        if ("receipts" in frame) {
+          if (started || pending.size >= 500 || pending.has(frame.receipts))
+            return yield* failure("invalid");
+          pending.set(frame.receipts, frame.answers);
+          return null;
+        }
+        if ("snapshot" in frame) {
+          if (started) return yield* failure("invalid");
+          started = true;
+          const snapshot = frame.snapshot.map((item) => {
+            const values = pending.get(item.shareId);
+            pending.delete(item.shareId);
+            return values ? { ...item, answers: values } : item;
+          });
+          if (pending.size) return yield* failure("invalid");
+          return { snapshot };
+        }
+        if (!started) return yield* failure("invalid");
+        return frame;
+      }),
+    ),
+    Stream.filter((frame) => frame !== null),
+  );
+}
 const encodeChunk = Schema.encodeEffect(Schema.fromJsonString(FriendAssetChunk));
 const decodeChunk = Schema.decodeUnknownEffect(Schema.fromJsonString(FriendAssetChunk));
 
@@ -29,8 +132,8 @@ export function inventory() {
   let rows: Map<string, Summary> | undefined;
   const times: number[] = [];
   let size = 0;
-  const bytes = (row: Summary) => Buffer.byteLength(JSON.stringify(row)) + 1;
-  return (event: typeof change.Type, now: number) => {
+  const bytes = inventoryBytes;
+  return (event: Change, now: number) => {
     if ("snapshot" in event) {
       if (rows) return null;
       rows = new Map(event.snapshot.map((r) => [r.shareId, r]));
@@ -49,15 +152,13 @@ export function inventory() {
         size += bytes(event.update);
       }
     }
-    if (rows.size > 500 || size > 65536) return null;
+    if (rows.size > 500 || size > budget) return null;
     return rows;
   };
 }
 
 export function inventoryStream(response: NodeHttp.IncomingMessage) {
-  return lines(response, 65536).pipe(
-    Stream.mapEffect((line) => decodeChange(line).pipe(Effect.mapError(() => failure("invalid")))),
-  );
+  return decodeInventory(lines(response, 65536));
 }
 
 export const shareRequest = Effect.fn("RemoteShares.request")(function* (
@@ -133,8 +234,9 @@ export function validateAssets(kind: string | null) {
       } else if (
         kind === "visual"
           ? mime !== "text/html"
-          : kind !== "attachment" ||
-            (mime !== "application/octet-stream" && !/^(audio|video)\/[a-zA-Z0-9.+-]+$/.test(mime))
+          : (kind !== "attachment" && kind !== "reply") ||
+            (!(kind === "attachment" && mime === "application/octet-stream") &&
+              !/^(audio|video)\/[a-zA-Z0-9.+-]+$/.test(mime))
       )
         return false;
       type = mime;
