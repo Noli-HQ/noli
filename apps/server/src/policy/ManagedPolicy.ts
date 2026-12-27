@@ -141,6 +141,7 @@ function summarizeLimits(
   const {
     maxRuntimeMode,
     clients,
+    connect,
     webhookTasks,
     browserCookieImport,
     previewTunnel,
@@ -150,6 +151,7 @@ function summarizeLimits(
   } = document.limits ?? {};
   return {
     ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+    ...(connect === undefined ? {} : { connect }),
     ...(clients === undefined ? {} : { clients }),
     ...(webhookTasks === undefined ? {} : { webhookTasks }),
     ...(browserCookieImport === undefined ? {} : { browserCookieImport }),

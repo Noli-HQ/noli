@@ -18,6 +18,20 @@ Mesh change how the client reaches the server; they do not introduce a different
 - Pull request routing trust covers the saved route set: adding or changing a route revokes trust;
   reordering does not.
 
+## Friends
+
+[Friends](../friends.md) is the only cross-user route. A friend joins one receiving server
+to a dedicated public entrance on the thread owner’s Mesh node through Tailscale Funnel.
+The friend never joins the fleet. Each side’s own clients still use ordinary sessions.
+Hosting and joining are local to a machine. Replicating either grant in fleet state would
+silently delegate it to every machine.
+
+Keep the [listener](../../apps/server/src/friends/ingress.ts) separate from Mesh ingress,
+the application router and peer links. The public routes resolve an active share to its
+thread on the server. A fork can display inherited entries, so an entry lookup must stay
+inside the shared timeline even when the source thread differs. Closing or replacing a
+share invalidates the old stream and every outstanding action naming it.
+
 ## Peer links
 
 A [peer link](../../apps/server/src/peer/PeerLinks.ts) lets one environment's agents work in another

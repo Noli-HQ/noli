@@ -1,3 +1,4 @@
+import * as Friends from "./friends/Friends.ts";
 import {
   AgentToolsListError,
   GitCommandError,
@@ -5193,6 +5194,7 @@ export const layer = Layer.unwrap(
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const friends = yield* Friends.Friends;
     const threadReferences = yield* ThreadReferences.ThreadReferences;
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
@@ -5234,7 +5236,12 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
-              Layer.provide(Layer.succeed(ThreadReferences.ThreadReferences, threadReferences)),
+              Layer.provide(
+                Layer.merge(
+                  Layer.succeed(Friends.Friends, friends),
+                  Layer.succeed(ThreadReferences.ThreadReferences, threadReferences),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

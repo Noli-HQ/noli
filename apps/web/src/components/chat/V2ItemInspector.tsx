@@ -1,4 +1,5 @@
-import { T, Var, useGT } from "gt-react";
+import { toolCallDiff } from "../../lib/toolCallDiff";
+import { T, Var, useGT, useMessages } from "gt-react";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type {
   EnvironmentId,
@@ -19,7 +20,7 @@ import {
 } from "@noli/client-runtime/work-log/item-detail";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { ExternalLinkIcon } from "lucide-react";
-import { memo, type ReactNode, Suspense, use } from "react";
+import { memo, type ReactNode, Suspense, use, useState } from "react";
 
 import { canOpenLinksInApp, resolveLinkTarget } from "../../browser/browserLinkTarget";
 import { useOpenLink } from "../../browser/useOpenLink";
@@ -160,6 +161,9 @@ function useFetchedTurnItem(
     output: {
       output: turnItemOutputText(item),
       images: turnItemOutputImages(item),
+      outputImage: source?.outputImage,
+      viewedMedia:
+        item.type === "dynamic_tool" && item.viewedImagePath ? source?.media?.(item) : null,
       environmentId,
       pending: item === wireItem && detail.isPending,
       error:
@@ -174,6 +178,8 @@ function useFetchedTurnItem(
 }
 
 interface ToolOutputState {
+  readonly outputImage?: TurnItemSource["outputImage"];
+  readonly viewedMedia?: ReactNode;
   readonly output: string | null;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
@@ -185,6 +191,9 @@ interface ToolOutputState {
 
 function ToolOutputImages(props: ToolOutputState) {
   const gt = useGT();
+  if (props.viewedMedia) return props.viewedMedia;
+  if (props.outputImage)
+    return props.images.map((resource) => props.outputImage?.(resource.itemId, resource.index));
   return props.images.map((resource) => (
     <ChatMarkdownAssetImage
       key={resource.index}
@@ -362,6 +371,81 @@ function ToolCallBody(
   );
 }
 
+function DiffPages({ text }: { text: string }) {
+  const [page, setPage] = useState(0);
+  const size = 64000;
+  const count = Math.ceil(text.length / size);
+  const current = Math.min(page, Math.max(0, count - 1));
+  return (
+    <>
+      <StructuredValue value={text.slice(current * size, (current + 1) * size)} />
+      {count > 1 ? (
+        <div className="flex items-center gap-2 text-xs">
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={!current}
+            onClick={() => setPage(current - 1)}
+          >
+            <T>Back</T>
+          </Button>
+          <span>
+            {current + 1} / {count}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={current + 1 >= count}
+            onClick={() => setPage(current + 1)}
+          >
+            <T>Next</T>
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+}
+function InlineDiff({
+  row,
+  source,
+  environmentId,
+}: {
+  row: OrchestrationV2ProjectedTurnItem;
+  source: TurnItemSource;
+  environmentId: EnvironmentId;
+}) {
+  const [show, setShow] = useState(false);
+  const m = useMessages();
+  const result = useTurnItemDetail(
+    show
+      ? {
+          environmentId,
+          threadId: row.sourceThreadId,
+          itemId: row.sourceItemId,
+          revision: turnItemDetailRevision(row.item),
+        }
+      : null,
+    source.detail,
+  );
+  const item = result.data?.item;
+  const diff = item?.type === "file_change" ? toolCallDiff(item, undefined, m) : null;
+  return (
+    <div>
+      <Button size="xs" variant="outline" onClick={() => setShow(!show)}>
+        {show ? <T>Close</T> : <T>Open diff</T>}
+      </Button>
+      {show ? (
+        diff ? (
+          <DiffPages text={diff.patch || diff.content.map((c) => c.text).join("\n")} />
+        ) : result.isPending ? (
+          <T>Loading…</T>
+        ) : (
+          <T>Diff unavailable</T>
+        )
+      ) : null}
+    </div>
+  );
+}
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
   const gt = useGT();
   const formatDiffCount = new Intl.NumberFormat(useFormattingLocale()).format;
@@ -487,6 +571,13 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
                 </Button>
               ) : null}
             </div>
+          ) : null}
+          {props.source?.inlineDiff ? (
+            <InlineDiff
+              row={props.projectedItem}
+              source={props.source}
+              environmentId={props.environmentId}
+            />
           ) : null}
           {item.status === "failed" && item.diffStr?.trim() ? (
             <StructuredValue value={item.diffStr} />

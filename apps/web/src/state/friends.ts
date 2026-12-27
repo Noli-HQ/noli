@@ -1,0 +1,73 @@
+import { base64Bytes } from "../lib/base64";
+import { useAtomValue } from "@effect/atom-react";
+import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
+import {
+  type EnvironmentId,
+  type FriendsAction,
+  type ScopedThreadRef,
+  type FriendInvite,
+  AuthOrchestrationReadScope,
+} from "@noli/contracts";
+import { AsyncResult } from "effect/reactivity";
+import { useGT } from "gt-react";
+import { create } from "zustand";
+import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { toastManager } from "../components/ui/toast";
+import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
+import { useEnvironments } from "./environments";
+import { useEnvironmentsWithScope } from "./session";
+import { useAtomCommand } from "./use-atom-command";
+
+export const friends = createFriendsAtoms(connectionAtomRuntime, base64Bytes);
+const states = environmentAtomList("friends", friends.watch);
+export function useFriendHosts() {
+  const { environments } = useEnvironments();
+  const supported = environments.filter(
+    (e) => e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
+  );
+  const readable = useEnvironmentsWithScope(supported, AuthOrchestrationReadScope);
+  const hosts = supported.filter((e) => readable.has(e.environmentId));
+  const results = useAtomValue(states(environmentIdsKey(hosts.map((e) => e.environmentId))));
+  return hosts.map(({ environmentId, label }, i) => ({
+    environmentId,
+    label,
+    state: AsyncResult.getOrElse(results[i]!, () => null),
+  }));
+}
+export function canShare(environmentId: EnvironmentId) {
+  const state = AsyncResult.getOrElse(
+    appAtomRegistry.get(friends.watch(environmentId)),
+    () => null,
+  );
+  return !!state?.enabled && state.manage;
+}
+export function useFriendAction(environmentId: EnvironmentId) {
+  const gt = useGT();
+  const operate = useAtomValue(friends.action.permissionAtom(environmentId));
+  const send = useAtomCommand(friends.action, { label: "friends", reportFailure: false });
+  const act = async (input: FriendsAction) => {
+    const result = await send({ environmentId, input });
+    if (result._tag === "Success") return true;
+    toastManager.add({
+      type: "error",
+      title:
+        input.type === "suggest"
+          ? gt`Couldn’t send your suggestion. Check the connection and file types, then try again.`
+          : gt`Couldn’t update sharing. Check your access and try again.`,
+    });
+    return false;
+  };
+  return { act, operate };
+}
+type Surface =
+  | { type: "share"; thread: ScopedThreadRef; title: string }
+  | { type: "join"; environmentId?: EnvironmentId; invite?: FriendInvite }
+  | { type: "read"; target: FriendTarget };
+export const useFriendsDialog = create<{ surface: Surface | null }>(() => ({ surface: null }));
+export function openFriends(surface: Surface | null) {
+  useFriendsDialog.setState({ surface });
+}
+export function shareWithFriend(thread: ScopedThreadRef, title: string) {
+  openFriends({ type: "share", thread, title });
+}

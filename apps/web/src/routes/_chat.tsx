@@ -1,3 +1,4 @@
+import { FriendsDialogs } from "../components/friends/FriendReader";
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
@@ -21,6 +22,7 @@ function ChatRouteLayout() {
         <Outlet />
       )}
       {modalOpen ? <Outlet /> : null}
+      <FriendsDialogs />
       <GlobalVoiceInputIndicator hidden={modalOpen} />
     </>
   );

@@ -12,6 +12,13 @@ The environment issues its own sessions and enforces their capabilities. See
   carries: a pairing link and an MCP sign-in approval. Revoking is not capped by the caller's
   scopes. The one exception is a peer link over Noli Mesh, approved by the linking machine's
   full-control Mesh grant ([peer links](./05_remote.md#peer-links)).
+- **Friends grants** are separate from environment sessions. Managing them requires
+  `settings:write`, `orchestration:operate` and either `access:write` or a full-control
+  Mesh pairing with a generation. A controller's shares and unused invites depend on
+  that generation. Joining or forgetting a friend requires local access management.
+  Reading a friend's thread and suggesting require read and operate. A person who can
+  operate the owner's thread can stop a share, dismiss a suggestion or send it. Keep
+  these operations out of MCP, peer links, schedules and the public dispatch union.
 - **Why the default grant includes management scopes.** `terminal:operate` and
   `orchestration:operate` already grant OS-user execution (which can invoke `noli auth session issue`),
   so withholding access management from the default grant would not be a real boundary.

@@ -1,0 +1,550 @@
+import { useAssetUrlState } from "../../assets/assetUrls";
+import type { ChatAttachment } from "@noli/contracts";
+import { randomUUID } from "../../lib/utils";
+import {
+  FriendName,
+  FriendPublicName,
+  friendInviteUrl,
+  type EnvironmentId,
+  type FriendsState,
+  type ScopedThreadRef,
+  type ThreadGuestShare,
+} from "@noli/contracts";
+import { Link } from "@tanstack/react-router";
+import * as Schema from "effect/Schema";
+import { T, useGT } from "gt-react";
+import { useState } from "react";
+import { requestConfirmDialog } from "../../confirmDialog";
+import { openFriends, useFriendAction, useFriendHosts } from "../../state/friends";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Switch } from "../ui/switch";
+import { DialogTitle } from "../ui/dialog";
+import { toastManager } from "../ui/toast";
+import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings/settingsLayout";
+import { useSettingsScope } from "../settings/SettingsScopeContext";
+
+const validName = Schema.is(FriendName);
+const validPublicName = Schema.is(FriendPublicName);
+type Machine = { environmentId: EnvironmentId; state: FriendsState };
+function newSecret() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) =>
+    v.toString(16).padStart(2, "0"),
+  ).join("");
+}
+function useCopyInvite(state: FriendsState) {
+  const gt = useGT();
+  const [fallback, setFallback] = useState("");
+  const copy = async (secret: string, title: string) => {
+    const address = state.entrance.address;
+    if (!address) return;
+    const url = friendInviteUrl({ address, name: state.name, title: title.slice(0, 256), secret });
+    try {
+      await navigator.clipboard.writeText(url);
+      setFallback("");
+      toastManager.add({ type: "success", title: gt`Invite copied. It expires in seven days.` });
+      return true;
+    } catch {
+      setFallback(url);
+      return false;
+    }
+  };
+  return {
+    copy,
+    link: fallback ? (
+      <Input
+        aria-label={gt`Copy this invite`}
+        readOnly
+        value={fallback}
+        onFocus={(e) => e.currentTarget.select()}
+      />
+    ) : null,
+  };
+}
+export function ShareThread({
+  thread,
+  title,
+  state,
+}: {
+  thread: ScopedThreadRef;
+  title: string;
+  state: FriendsState;
+}) {
+  const { act, operate } = useFriendAction(thread.environmentId);
+  const gt = useGT();
+  const { copy, link } = useCopyInvite(state);
+  const [busy, setBusy] = useState(false);
+  const current = state.shares.find((s) => s.threadId === thread.threadId);
+  const recipient =
+    state.friends.find((f) => f.id === current?.friendId)?.name ?? gt`your invited friend`;
+  const share = async (friendId?: string) => {
+    if (
+      current &&
+      !(await requestConfirmDialog(gt`Stop sharing with ${{ recipient }} and switch friends?`, {
+        confirmLabel: gt`Switch friends`,
+      }))
+    )
+      return;
+    setBusy(true);
+    const secret = friendId ? undefined : newSecret();
+    if (
+      await act({
+        type: "share",
+        threadId: thread.threadId,
+        id: randomUUID(),
+        friendId: friendId ?? randomUUID(),
+        ...(secret ? { secret } : {}),
+        ...(current ? { replaces: current.shareId } : {}),
+      })
+    ) {
+      if (!secret || (await copy(secret, title))) openFriends(null);
+    }
+    setBusy(false);
+  };
+  const disabled =
+    !operate || !state.manage || state.entrance.state !== "on" || busy || !!current?.waiting;
+  return (
+    <>
+      <DialogTitle>
+        <T>Share with a friend</T>
+      </DialogTitle>
+      <p className="line-clamp-2 text-sm font-medium">{title}</p>
+      <p className="text-sm text-muted-foreground">
+        <T>
+          Your friend can read the full history and live output, including files and anything
+          sensitive. Only you can send their suggestions to the agent. Anyone with the link can use
+          it first.
+        </T>
+      </p>
+      {current ? (
+        <p>
+          {current.waiting
+            ? gt`Send or dismiss waiting suggestions before switching friends.`
+            : gt`Shared with ${{ recipient }}`}
+        </p>
+      ) : null}
+      {state.entrance.state !== "on" ? (
+        <Link
+          to="/settings/friends"
+          search={{ machine: thread.environmentId }}
+          onClick={() => openFriends(null)}
+        >
+          <T>Check sharing in Settings</T>
+        </Link>
+      ) : null}
+      {state.friends.map((f) =>
+        f.name && f.id !== current?.friendId ? (
+          <Button variant="outline" key={f.id} disabled={disabled} onClick={() => share(f.id)}>
+            {f.name}
+          </Button>
+        ) : null,
+      )}
+      <Button disabled={disabled} onClick={() => share()}>
+        <T>Someone new · Copy invite</T>
+      </Button>
+      {link}
+    </>
+  );
+}
+function useStopSharing(environmentId: EnvironmentId) {
+  const gt = useGT();
+  const { act } = useFriendAction(environmentId);
+  return async (
+    threadId: ScopedThreadRef["threadId"],
+    shareId: ThreadGuestShare["id"],
+    waiting: boolean,
+  ) => {
+    if (
+      waiting &&
+      !(await requestConfirmDialog(gt`Stop sharing and discard waiting suggestions?`, {
+        confirmLabel: gt`Stop sharing`,
+      }))
+    )
+      return;
+    await act({ type: "stop", threadId, shareId });
+  };
+}
+function PendingFile({
+  file,
+  environmentId,
+}: {
+  file: ChatAttachment;
+  environmentId: EnvironmentId;
+}) {
+  const asset = useAssetUrlState(environmentId, {
+    _tag: "attachment",
+    attachmentId: file.id,
+    fileName: file.name,
+    mimeType: file.mimeType,
+    disposition: "attachment",
+  });
+  const label = (
+    <>
+      {file.name} · {file.sizeBytes.toLocaleString()} <T>bytes</T>
+    </>
+  );
+  return asset._tag === "Success" ? (
+    <a className="block truncate text-xs underline" href={asset.url} download={file.name}>
+      {label}
+    </a>
+  ) : (
+    <p className="truncate text-xs">{label}</p>
+  );
+}
+export function SharedWith({
+  thread,
+  share,
+  mode,
+}: {
+  thread: ScopedThreadRef;
+  share: ThreadGuestShare;
+  mode: string;
+}) {
+  const { act, operate } = useFriendAction(thread.environmentId);
+  const gt = useGT();
+  const [pending, setPending] = useState<string | null>(null);
+  const host = useFriendHosts().find((h) => h.environmentId === thread.environmentId);
+  const name =
+    share.guestName ??
+    host?.state?.friends.find((f) => f.id === share.friendId)?.name ??
+    gt`Invited friend`;
+  const ids = { threadId: thread.threadId, shareId: share.id };
+  const stop = useStopSharing(thread.environmentId);
+  return (
+    <div className="mb-2 max-h-[32vh] space-y-2 overflow-y-auto rounded-xl border bg-background p-3 text-sm">
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate">{gt`Shared with ${{ name }}`}</span>
+        {operate ? (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              stop(
+                thread.threadId,
+                share.id,
+                share.messages.some((m) => m.status === "pending"),
+              )
+            }
+          >
+            <T>Stop sharing</T>
+          </Button>
+        ) : null}
+      </div>
+      {share.messages
+        .filter((m) => m.status === "pending")
+        .map((m) => {
+          const resolve = async (type: "send" | "dismiss") => {
+            setPending(m.id);
+            await act({ type, ...ids, guestMessageId: m.id });
+            setPending(null);
+          };
+          return (
+            <div key={m.id} className="space-y-2 border-t pt-2">
+              <p dir="auto" className="break-words whitespace-pre-wrap">
+                {m.text}
+              </p>
+              {m.attachments?.map((file) => (
+                <PendingFile key={file.id} file={file} environmentId={thread.environmentId} />
+              ))}
+              {operate ? (
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <span className="me-auto text-xs text-muted-foreground">{mode}</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={pending !== null}
+                    onClick={() => resolve("dismiss")}
+                  >
+                    <T>Dismiss</T>
+                  </Button>
+                  <Button size="sm" disabled={pending !== null} onClick={() => resolve("send")}>
+                    <T>Send</T>
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+    </div>
+  );
+}
+function Entrance({
+  state,
+  label,
+  environmentId,
+  other,
+}: { label: string; other?: string | undefined } & Machine) {
+  const gt = useGT();
+  const { act, operate } = useFriendAction(environmentId);
+  const [settingUp, setSettingUp] = useState(false);
+  const [name, setName] = useState(state.name);
+  const [publicName, setPublicName] = useState(
+    state.entrance.public_name ??
+      label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .slice(0, 63)
+        .replace(/^-|-$/g, ""),
+  );
+  const { entrance } = state;
+  const status = {
+    off: gt`Off`,
+    needs_login: gt`Sign in to Tailscale to continue.`,
+    needs_approval: gt`Tailscale needs to allow Funnel once for your network.`,
+    not_allowed: gt`Ask your network admin to allow HTTPS and Funnel on port 443.`,
+    starting: gt`Getting a certificate and public address. This can take ten minutes.`,
+    certificate_error: gt`Tailscale could not issue or renew the certificate.`,
+    unavailable: gt`Check that this machine has a version of Noli Mesh that supports Friends.`,
+    on: gt`${{ connected: state.connected }} connected`,
+  }[entrance.state];
+  const enable = async () => {
+    if (await act({ type: "enable", name: name.trim(), publicName })) setSettingUp(false);
+  };
+  const url = entrance.approval_url;
+  return (
+    <>
+      <SettingsRow
+        title={gt`Share from ${{ label }}`}
+        description={other && !state.enabled ? gt`Sharing is already on at ${{ other }}.` : status}
+        control={
+          <Switch
+            aria-label={gt`Share from this machine`}
+            checked={state.enabled || settingUp}
+            disabled={!operate || (!!other && !state.enabled)}
+            onCheckedChange={(next) => {
+              if (state.enabled) void act({ type: "disable" });
+              else setSettingUp(next);
+            }}
+          />
+        }
+      />
+      {settingUp && !state.enabled ? (
+        <div className="space-y-3 py-3 text-sm">
+          <p>
+            <T>
+              The public name stays in public certificate records forever. Funnel approval can let
+              other devices on this Tailscale network publish services. Friends can connect only
+              while this machine is on.
+            </T>
+          </p>
+          <label className="grid gap-1">
+            <T>Your display name</T>
+            <Input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} />
+          </label>
+          <label className="grid gap-1">
+            <T>Public name</T>
+            <Input
+              disabled={state.friends.length > 0}
+              maxLength={63}
+              value={publicName}
+              onChange={(e) => setPublicName(e.target.value)}
+            />
+          </label>
+          {state.friends.length ? (
+            <p>
+              <T>Remove all friends before changing the public name.</T>
+            </p>
+          ) : null}
+          <Button
+            disabled={!validName(name.trim()) || !validPublicName(publicName)}
+            onClick={enable}
+          >
+            <T>Turn on sharing</T>
+          </Button>
+        </div>
+      ) : null}
+      {state.enabled && url?.startsWith("https://login.tailscale.com/") ? (
+        <Button render={<a href={url} target="_blank" rel="noreferrer" />}>
+          <T>Continue in Tailscale</T>
+        </Button>
+      ) : null}
+      {state.enabled &&
+      ["certificate_error", "unavailable", "not_allowed"].includes(entrance.state) ? (
+        <Button variant="outline" onClick={enable}>
+          <T>Try again</T>
+        </Button>
+      ) : null}
+      {entrance.address ? (
+        <p className="text-sm text-muted-foreground">
+          {entrance.address} ·{" "}
+          {entrance.check === "reachable"
+            ? gt`Reachable`
+            : entrance.check === "pending"
+              ? gt`Checking public address…`
+              : gt`Public address unverified`}
+        </p>
+      ) : null}
+    </>
+  );
+}
+function ManageFriends({ environmentId, state }: Machine) {
+  const stop = useStopSharing(environmentId);
+  const gt = useGT();
+  const { act, operate } = useFriendAction(environmentId);
+  const { copy, link } = useCopyInvite(state);
+  return (
+    <>
+      {state.friends.map((f) => {
+        const shares = state.shares.filter((s) => s.friendId === f.id);
+        const name = f.name ?? gt`Invitation pending`;
+        return (
+          <div key={f.id} className="space-y-2 border-t py-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="me-auto">
+                <strong>{name}</strong>
+                <div className="text-xs text-muted-foreground">
+                  {f.joinedAt
+                    ? gt`Joined ${{ date: new Date(f.joinedAt).toLocaleDateString() }}`
+                    : gt`Expires ${{ date: new Date(f.expiresAt).toLocaleDateString() }}`}
+                  {f.invitedBy ? gt` · Invited by ${{ by: f.invitedBy }}` : null}
+                </div>
+              </div>
+              {!f.joinedAt ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!operate || !state.entrance.address}
+                  onClick={async () => {
+                    const secret = newSecret();
+                    if (await act({ type: "renew", friendId: f.id, secret }))
+                      await copy(secret, shares[0]?.title ?? "");
+                  }}
+                >
+                  <T>Copy new invite</T>
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!operate}
+                onClick={async () => {
+                  if (
+                    await requestConfirmDialog(
+                      gt`Remove ${{ name }} and stop sharing their threads?`,
+                    )
+                  )
+                    await act({ type: "remove", friendId: f.id });
+                }}
+              >
+                <T>Remove</T>
+              </Button>
+            </div>
+            {shares.map((s) => (
+              <div key={s.shareId} className="flex items-center justify-between gap-2">
+                <span className="truncate">{s.title}</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!operate}
+                  onClick={() => stop(s.threadId, s.shareId, s.waiting > 0)}
+                >
+                  <T>Stop sharing</T>
+                </Button>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+      {link}
+    </>
+  );
+}
+function ConnectionList({ state, environmentId }: Machine) {
+  const gt = useGT();
+  const { act, operate } = useFriendAction(environmentId);
+  return (
+    <>
+      {state.connections.map((c) => (
+        <SettingsRow
+          key={c.address}
+          title={c.name}
+          description={
+            c.address +
+            " · " +
+            (c.status === "online"
+              ? gt`Connected`
+              : c.status === "joining"
+                ? gt`Waiting`
+                : c.status === "offline"
+                  ? gt`Offline`
+                  : gt`Ask for a new invite.`)
+          }
+          control={
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!operate || !state.join}
+              onClick={async () => {
+                if (
+                  await requestConfirmDialog(
+                    gt`Forget this connection? You will need a new invite.`,
+                  )
+                )
+                  await act({ type: "forget", address: c.address });
+              }}
+            >
+              <T>Remove</T>
+            </Button>
+          }
+        />
+      ))}
+    </>
+  );
+}
+export function FriendsSettings() {
+  const hosts = useFriendHosts();
+  const { scope } = useSettingsScope();
+  const gt = useGT();
+  const id =
+    scope.kind === "environment"
+      ? scope.environmentId
+      : scope.environmentIds.length === 1
+        ? scope.environmentIds[0]
+        : null;
+  const host = hosts.find((h) => h.environmentId === id);
+  const state = host?.state;
+  const other = hosts.find((h) => h.environmentId !== id && h.state?.enabled);
+  return (
+    <SettingsPageContainer>
+      <SettingsSection id="friends" title={gt`Friends`}>
+        {!id ? (
+          <p>
+            <T>Choose one machine to manage Friends.</T>
+          </p>
+        ) : !host || !state?.allowed ? (
+          <p>
+            <T>Friends is unavailable on this machine.</T>
+          </p>
+        ) : (
+          <>
+            <SettingsRow
+              title={gt`Join on ${{ machine: host.label }}`}
+              control={
+                <Button
+                  variant="outline"
+                  disabled={!state.join}
+                  onClick={() => openFriends({ type: "join", environmentId: id })}
+                >
+                  <T>Open an invite</T>
+                </Button>
+              }
+            />
+            <ConnectionList environmentId={id} state={state} />
+            {state.manage ? (
+              <>
+                <Entrance
+                  key={id + state.name}
+                  environmentId={id}
+                  label={host.label}
+                  state={state}
+                  other={other?.label}
+                />
+                <ManageFriends environmentId={id} state={state} />
+              </>
+            ) : null}
+          </>
+        )}
+      </SettingsSection>
+    </SettingsPageContainer>
+  );
+}

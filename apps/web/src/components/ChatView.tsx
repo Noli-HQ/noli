@@ -1,3 +1,5 @@
+import { canShare, shareWithFriend } from "../state/friends";
+import { SharedWith } from "./friends/Sharing";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -8,6 +10,7 @@ import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import {
   draftRuntimeModeLimitsInstance,
+  resolveRuntimeModeOption,
   draftSupportedRuntimeModes,
 } from "./chat/runtimeModeConfig";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
@@ -3429,6 +3432,16 @@ export default function ChatView(props: ChatViewProps) {
         if (!activeRightPanelSurface) return false;
         if (!event.repeat) closeActiveRightPanelSurfaceStable();
       },
+      "thread.shareFriend": ({ event }) => {
+        if (
+          !activeThreadRef ||
+          !serverProjection ||
+          !canShare(activeThreadRef.environmentId) ||
+          embedded
+        )
+          return false;
+        if (!event.repeat) shareWithFriend(activeThreadRef, serverProjection.thread.title);
+      },
       "thread.copyReference": ({ event }) => {
         if (!event.repeat) copyActiveThreadReference();
       },
@@ -4444,6 +4457,16 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {activeThreadRef && serverProjection?.thread.guestShare?.friendId ? (
+                      <SharedWith
+                        thread={activeThreadRef}
+                        share={serverProjection.thread.guestShare}
+                        mode={
+                          resolveRuntimeModeOption(serverProjection.thread.runtimeMode, messages)
+                            .label
+                        }
+                      />
+                    ) : null}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

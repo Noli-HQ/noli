@@ -1,0 +1,400 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Pin a checked address in the TLS connection while retaining the original certificate name.
+import * as NodeDns from "node:dns";
+import * as NodeHttps from "node:https";
+import type * as NodeHttp from "node:http";
+import {
+  FriendAddress,
+  FriendAssetChunk,
+  type FriendAssetInput,
+  FriendSuggestion,
+  FriendListing,
+  FriendsError,
+  GuestShareId,
+  OrchestrationV2GetTurnItemResult,
+  OrchestrationV2CommandOutputFrame,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  type FriendsAction,
+  type FriendsState,
+  type FriendHistoryInput,
+  type FriendItemInput,
+  type FriendThreadInput,
+} from "@noli/contracts";
+import { readOnly } from "@noli/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as FleetDatabase from "../fleet/FleetDatabase.ts";
+import { isGloballyRoutable } from "../mcp/McpWebhookTransport.ts";
+import { sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
+import { failure, unavailable, Join } from "./FriendStore.ts";
+
+const validAddress = Schema.is(FriendAddress);
+const encodePending = Schema.encodeEffect(Schema.fromJsonString(Join));
+const encodeSuggestion = Schema.encodeEffect(Schema.fromJsonString(FriendSuggestion));
+const decodePending = Schema.decodeUnknownEffect(Schema.fromJsonString(Join));
+const decodeListing = Schema.decodeUnknownEffect(Schema.fromJsonString(FriendListing));
+const decodeChunk = Schema.decodeUnknownEffect(Schema.fromJsonString(FriendAssetChunk));
+const decodeFrame = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2CommandOutputFrame),
+);
+const decodeEntry = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
+);
+const decodeHistory = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadHistoryPage)),
+);
+const decodeItem = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2GetTurnItemResult)),
+);
+const isFailure = Schema.is(FriendsError);
+
+const open = Effect.fn("FriendRelay.open")(function* (
+  address: string,
+  path: string,
+  credential: string | undefined,
+  body?: string,
+) {
+  if (!validAddress(address)) return yield* failure("invalid");
+  const response = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: async (signal) => {
+        const ips = await NodeDns.promises.lookup(address, { all: true });
+        if (!ips.length || !ips.every((ip) => isGloballyRoutable(ip.address)))
+          throw failure("invalid");
+        const { promise, resolve, reject } = Promise.withResolvers<NodeHttp.IncomingMessage>();
+        const req = NodeHttps.request(
+          {
+            hostname: address,
+            path,
+            agent: false,
+            signal,
+            method: body === undefined ? "GET" : "POST",
+            headers: {
+              ...(credential ? { authorization: "Bearer " + credential } : {}),
+              ...(body === undefined
+                ? {}
+                : {
+                    "content-type": "application/json",
+                    "content-length": Buffer.byteLength(body),
+                  }),
+            },
+            lookup: (_name, options, cb) =>
+              options.all ? cb(null, ips) : cb(null, ips[0]!.address, ips[0]!.family),
+          },
+          resolve,
+        );
+        req.once("error", reject);
+        req.setTimeout(75000, () => req.destroy());
+        req.end(body);
+        return await promise;
+      },
+      catch: (cause) => (isFailure(cause) ? cause : failure("offline")),
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: body && body.length > 4096 ? "75 seconds" : "10 seconds",
+        orElse: () => Effect.fail(failure("offline")),
+      }),
+    ),
+    (r) =>
+      Effect.sync(() => {
+        r.destroy();
+      }),
+  );
+  switch (response.statusCode) {
+    case 200:
+    case 204:
+      return response;
+    case 401:
+      return yield* failure("removed");
+    case 410:
+      return yield* failure("used");
+    case 409:
+      return yield* failure("known");
+    case 429:
+      return yield* failure("busy");
+    case 404:
+      return yield* failure("changed");
+    default:
+      return yield* failure("offline");
+  }
+});
+
+async function* records(res: NodeHttp.IncomingMessage) {
+  let line = "";
+  res.setEncoding("utf8");
+  for await (const chunk of res) {
+    const parts = String(chunk).split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      line += parts[i];
+      if (line.length > 16 * 1024 * 1024) throw failure("invalid");
+      if (i < parts.length - 1) {
+        if (line) yield line;
+        line = "";
+      }
+    }
+  }
+  if (line) yield line;
+}
+
+type Connection = FriendsState["connections"][number];
+const make = Effect.gen(function* () {
+  const { sql } = yield* FleetDatabase.FleetDatabase;
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const changed = yield* PubSub.sliding<void>(1);
+  const refresh = yield* PubSub.sliding<void>(1);
+  const views = new Map<string, Connection>();
+  const load = readOnly(
+    sql<{
+      address: string;
+      name: string;
+      status: Connection["status"];
+    }>`SELECT * FROM friend_connections`,
+  );
+  const credential = Effect.fn("FriendRelay.credential")(function* (address: string) {
+    const value = yield* secrets.get("friend-" + address);
+    if (Option.isNone(value)) return yield* failure("removed");
+    return Buffer.from(value.value).toString("hex");
+  });
+  const connect = Effect.fn("FriendRelay.connect")(function* (row: Connection) {
+    const address = row.address;
+    const token = yield* credential(address);
+    if (row.status === "joining") {
+      const pending = yield* secrets.get("joining-" + address);
+      if (Option.isNone(pending)) return yield* failure("invalid");
+      const data = yield* decodePending(Buffer.from(pending.value).toString());
+      yield* open(address, "/join", undefined, yield* encodePending(data)).pipe(
+        Effect.scoped,
+        Effect.catchIf(
+          (e) => e.reason === "known",
+          () => Effect.void,
+        ),
+      );
+      yield* sql`UPDATE friend_connections SET status='offline' WHERE address=${address} AND status='joining'`;
+      if (views.get(address) === row) views.set(address, { ...row, status: "offline" });
+      yield* secrets.remove("joining-" + address);
+    }
+    const res = yield* open(address, "/list", token);
+    yield* Stream.fromAsyncIterable(records(res), () => failure("offline")).pipe(
+      Stream.mapEffect((line) => decodeListing(line)),
+      Stream.runForEach((list) =>
+        Effect.gen(function* () {
+          const current = views.get(address);
+          if (!current) return;
+          const opened = current.opened.filter((id) =>
+            list.threads.some((thread) => thread.shareId === id),
+          );
+          if (opened.length !== current.opened.length) {
+            for (const id of current.opened)
+              if (!opened.includes(id))
+                yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${id}`;
+          }
+          views.set(address, { ...current, ...list, status: "online", opened });
+          yield* PubSub.publish(changed, undefined);
+        }),
+      ),
+    );
+    return yield* failure("offline");
+  });
+  const follow = Effect.fn("FriendRelay.follow")(function* (initial: Connection) {
+    let delay = 1;
+    const address = initial.address;
+    for (;;) {
+      const row = views.get(address);
+      if (!row || row.status === "removed" || row.status === "used") return;
+      const result = yield* connect(row).pipe(
+        Effect.scoped,
+        Effect.mapError(unavailable),
+        Effect.result,
+      );
+      if (Result.isSuccess(result)) return;
+      const current = views.get(address);
+      if (!current) return;
+      const reason = result.failure.reason;
+      if (reason === "removed" || reason === "used" || reason === "invalid") {
+        const status = reason === "removed" ? "removed" : "used";
+        yield* sql`UPDATE friend_connections SET status=${status} WHERE address=${address}`;
+        views.set(address, { ...current, status, threads: [] });
+        yield* PubSub.publish(changed, undefined);
+        return;
+      }
+      if (current.status === "online") delay = 1;
+      if (current.status !== "offline") {
+        views.set(address, {
+          ...current,
+          status: current.status === "joining" ? "joining" : "offline",
+        });
+        yield* PubSub.publish(changed, undefined);
+      }
+      yield* Effect.sleep(delay * 1000);
+      delay = Math.min(delay * 2, 300);
+    }
+  });
+  const lists = Stream.unwrap(
+    Effect.gen(function* () {
+      const rows = yield* load;
+      const opened = yield* readOnly(
+        sql<{ address: string; share: string }>`SELECT * FROM friend_opened`,
+      );
+      for (const address of views.keys())
+        if (!rows.some((r) => r.address === address)) views.delete(address);
+      for (const row of rows)
+        views.set(row.address, {
+          ...row,
+          threads: views.get(row.address)?.threads ?? [],
+          opened: opened
+            .filter((o) => o.address === row.address)
+            .map((o) => GuestShareId.make(o.share)),
+        });
+      yield* Effect.forEach([...views.values()], (row) => Effect.forkScoped(follow(row)));
+      return Stream.fromPubSub(changed).pipe(
+        Stream.prepend([undefined]),
+        Stream.map(() => [...views.values()]),
+      );
+    }),
+  );
+  const connections = yield* Stream.fromPubSub(refresh).pipe(
+    Stream.prepend([undefined]),
+    Stream.switchMap(() => lists),
+    Stream.share({ capacity: 1, strategy: "sliding", replay: 1, idleTimeToLive: "1 minute" }),
+  );
+  const action = Effect.fn("FriendRelay.action")(function* (a: FriendsAction) {
+    if (a.type === "join") {
+      const { address, secret, name } = a.invite;
+      const prior = (yield* load).find((row) => row.address === address);
+      if (prior && (prior.status === "offline" || prior.status === "online")) return;
+      const bytes = yield* secrets.getOrCreateRandom("friend-" + address, 32);
+      const pending = { secret, credential: Buffer.from(bytes).toString("hex"), name: a.name };
+      yield* secrets.set("joining-" + address, Buffer.from(yield* encodePending(pending)));
+      yield* sql`INSERT INTO friend_connections(address,name,status) VALUES(${address},${name},'joining') ON CONFLICT(address) DO UPDATE SET status='joining',name=excluded.name`;
+      yield* PubSub.publish(refresh, undefined);
+      return;
+    }
+    if (a.type === "forget") {
+      const { address } = a;
+      views.delete(address);
+      yield* sql`DELETE FROM friend_connections WHERE address=${address}`;
+      yield* PubSub.publish(refresh, undefined);
+      yield* secrets.remove("friend-" + address);
+      yield* secrets.remove("joining-" + address);
+      return;
+    }
+    if (a.type !== "suggest" && a.type !== "leave" && a.type !== "opened")
+      return yield* failure("denied");
+    const { address, shareId } = a;
+    const current = views.get(address);
+    if (!current?.threads.some((t) => t.shareId === shareId)) return yield* failure("changed");
+    if (a.type === "opened") {
+      if (!current.opened.includes(shareId)) {
+        yield* sql`INSERT OR IGNORE INTO friend_opened VALUES(${address},${shareId})`;
+        views.set(address, { ...current, opened: [...current.opened, shareId] });
+        yield* PubSub.publish(changed, undefined);
+      }
+      return;
+    }
+    const token = yield* credential(address);
+    yield* open(
+      address,
+      "/" + a.type + "?" + new URLSearchParams({ share: shareId }),
+      token,
+      a.type === "suggest" ? yield* encodeSuggestion(a.suggestion) : "{}",
+    ).pipe(Effect.scoped);
+  });
+  const read = Effect.fn("FriendRelay.read")(function* (
+    input: typeof FriendThreadInput.Type,
+    route: string,
+    params: Record<string, string> = {},
+  ) {
+    const current = views.get(input.address);
+    if (!current?.threads.some((t) => t.shareId === input.shareId))
+      return yield* failure("changed");
+    const token = yield* credential(input.address);
+    return yield* open(
+      input.address,
+      "/" + route + "?" + new URLSearchParams({ share: input.shareId, ...params }),
+      token,
+    );
+  });
+  const entries = (input: typeof FriendThreadInput.Type) =>
+    Stream.unwrap(
+      read(input, "thread").pipe(
+        Effect.map((res) => Stream.fromAsyncIterable(records(res), () => failure("offline"))),
+      ),
+    ).pipe(
+      Stream.filterMap((line) => {
+        const out = decodeEntry(line);
+        const entry = Option.isSome(out) ? sharedEntry(out.value) : null;
+        return entry ? Result.succeed(entry) : Result.failVoid;
+      }),
+      Stream.mapError(unavailable),
+    );
+  const detail = Effect.fn("FriendRelay.detail")(function* (
+    input: typeof FriendThreadInput.Type,
+    route: string,
+    params: Record<string, string>,
+  ) {
+    const res = yield* read(input, route, params);
+    const line = yield* Stream.fromAsyncIterable(records(res), () => failure("offline")).pipe(
+      Stream.runHead,
+    );
+    if (Option.isNone(line)) return yield* failure("invalid");
+    return line.value;
+  }, Effect.scoped);
+  return {
+    connections,
+    action,
+    entries,
+    asset: (input: typeof FriendAssetInput.Type) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const res = yield* read(input, "asset", {
+            item: input.itemId,
+            kind: input.kind,
+            source: input.source,
+          });
+          let length = 0;
+          return Stream.fromAsyncIterable(records(res), () => failure("offline")).pipe(
+            Stream.mapEffect((line) =>
+              Effect.gen(function* () {
+                const chunk = yield* decodeChunk(line);
+                length += Buffer.byteLength(chunk.data, "base64");
+                if (!chunk.data || length > 104857600) return yield* failure("invalid");
+                return chunk;
+              }),
+            ),
+          );
+        }),
+      ).pipe(Stream.mapError(unavailable)),
+    output: (input: typeof FriendItemInput.Type) =>
+      Stream.unwrap(
+        read(input, "output", { item: input.itemId }).pipe(
+          Effect.map((res) => Stream.fromAsyncIterable(records(res), () => failure("offline"))),
+        ),
+      ).pipe(
+        Stream.mapEffect((line) => decodeFrame(line)),
+        Stream.mapError(unavailable),
+      ),
+    history: (input: typeof FriendHistoryInput.Type) =>
+      detail(input, "history", { cursor: input.cursor }).pipe(
+        Effect.flatMap(decodeHistory),
+        Effect.map(sharedHistory),
+        Effect.mapError(unavailable),
+      ),
+    item: (input: typeof FriendItemInput.Type) =>
+      detail(input, "item", { item: input.itemId }).pipe(
+        Effect.flatMap(decodeItem),
+        Effect.map(({ item }) => ({ item: item ? sharedItem(item) : null })),
+        Effect.mapError(unavailable),
+      ),
+  };
+});
+export class FriendRelay extends Context.Service<FriendRelay, Effect.Success<typeof make>>()(
+  "noli/friends/FriendRelay",
+) {}
+export const layer = Layer.effect(FriendRelay, make);

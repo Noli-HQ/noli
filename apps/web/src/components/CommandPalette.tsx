@@ -1,3 +1,4 @@
+import { openFriends, canShare, shareWithFriend } from "../state/friends";
 import * as Option from "effect/Option";
 import { sourceControlInstallHintText } from "@noli/client-runtime/contract-labels";
 import { getPublishProviderReadiness } from "./GitActionsControl.logic";
@@ -1784,6 +1785,37 @@ function OpenCommandPaletteDialog(props: {
   if (portForwardItem) actionItems.push(portForwardItem);
   actionItems.push(...dockerItems);
 
+  actionItems.push({
+    kind: "action",
+    value: "action:friend-invite",
+    searchTerms: ["join", "friends"],
+    title: gt`Open an invite`,
+    icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+    run: async () =>
+      openFriends({
+        type: "join",
+        ...(activeThread ? { environmentId: activeThread.environmentId } : {}),
+      }),
+  });
+  if (
+    activeThread &&
+    canShare(activeThread.environmentId) &&
+    activeThread.lineage.relationshipToParent !== "subagent"
+  ) {
+    actionItems.push({
+      kind: "action",
+      value: "action:friend-share",
+      searchTerms: ["friends"],
+      title: gt`Share with a friend`,
+      shortcutCommand: "thread.shareFriend",
+      icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+      run: async () =>
+        shareWithFriend(
+          { environmentId: activeThread.environmentId, threadId: activeThread.id },
+          activeThread.title,
+        ),
+    });
+  }
   if (activeThreadReferenceCopyTarget !== null) {
     actionItems.push({
       kind: "action",

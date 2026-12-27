@@ -39,6 +39,9 @@ import { type HandoffTimelineRun } from "./V2LifecycleRow";
  * from the environment; the guest page reads them through its own routes.
  */
 export interface TurnItemSource {
+  readonly media?: (item: OrchestrationV2TurnItem) => ReactNode;
+  readonly outputImage?: (itemId: TurnItemId, index: number) => ReactNode;
+  readonly inlineDiff?: boolean;
   readonly detail: TurnItemDetailSource;
   /** Unset where output does not stream: a command row then shows the output its detail holds. */
   readonly commandOutput?: (target: {

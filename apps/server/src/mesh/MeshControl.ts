@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import {
+  FriendEntrance,
   type MeshControllerRole,
   MeshError,
   meshControllerOffersFleetSync,
@@ -120,8 +121,9 @@ const HelperPairing = Schema.Struct({
   error: Schema.NullOr(Schema.String),
 });
 
-/** The helper's control JSON (desktop_ipc contract 4). Unknown fields are ignored. */
+/** The helper's control JSON (desktop_ipc 4, with optional Friends from 5). Unknown fields are ignored. */
 export const HelperStatus = Schema.Struct({
+  friends: Schema.optionalKey(FriendEntrance),
   enabled: Schema.Boolean,
   state: Schema.String,
   auth_url: Schema.NullOr(Schema.String),
@@ -162,6 +164,8 @@ const HelperStatusWait = Schema.Struct({ seq: Schema.Number, status: Schema.Null
 export type HelperStatusWait = typeof HelperStatusWait.Type;
 
 export type HelperRequest =
+  | { readonly op: "friends_on"; readonly public_name: string }
+  | { readonly op: "friends_off"; readonly public_name?: string }
   | { readonly op: "status" | "login" | "disconnect" | "logout" | "discover" }
   | { readonly op: "pair_start"; readonly peer_id: string }
   | {

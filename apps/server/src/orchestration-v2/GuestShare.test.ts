@@ -16,6 +16,15 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 
+import * as Result from "effect/Result";
+import * as FriendStore from "../friends/FriendStore.ts";
+import * as FleetDatabase from "../fleet/FleetDatabase.ts";
+import * as MeshControl from "../mesh/MeshControl.ts";
+import * as MeshPaths from "../mesh/MeshPaths.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
+import { sharedProjection } from "../friends/timeline.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -143,6 +152,12 @@ it.effect("redeems a guest link once and sends each guest message once, with its
 
     yield* sendGuestMessage(orchestrator, "send-1");
     const projection = yield* projections.getThreadProjection(threadId);
+    const publicView = sharedProjection(projection);
+    assert.equal(publicView.thread.guestShare?.id, shareId);
+    assert.isUndefined(publicView.thread.guestShare?.friendId);
+    assert.notEqual(publicView.thread.projectId, projection.thread.projectId);
+    assert.isEmpty(publicView.providerSessions);
+    assert.deepEqual(sharedProjection(publicView), publicView);
     assert.deepEqual(
       projection.thread.guestShare?.messages.map((message) => message.status),
       ["sent"],
@@ -222,4 +237,73 @@ it.effect("brings a settled thread back when its guest sends a request", () =>
     assert.isNull(thread.settledOverride);
     assert.isNull(thread.settledAt);
   }).pipe(Effect.provide(layerTest)),
+);
+
+const layerFriends = FriendStore.layer.pipe(
+  Layer.provide(FleetDatabase.layerMemory),
+  Layer.provide(
+    MeshControl.layer.pipe(
+      Layer.provide(
+        Layer.succeed(
+          MeshPaths.MeshPaths,
+          MeshPaths.deriveMeshPaths({ stateDir: "friends-test", runtimeDir: undefined }),
+        ),
+      ),
+    ),
+  ),
+  Layer.provide(
+    ThreadManagement.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+    ),
+  ),
+  Layer.provideMerge(layerTest),
+  Layer.provide(NodeCrypto.layer),
+);
+
+it.effect(
+  "a renewed invitation admits one credential, permits its retry and revokes it on removal",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      yield* setup;
+      const friendId = "0ee5647a-8085-4eff-b30c-9a0815ab7c97";
+      const id = "21c3c2f3-d01a-484b-a3ea-92cc18a20a42";
+      const secret = "a".repeat(32);
+      const previous = "b".repeat(32);
+      const share = {
+        type: "share",
+        id,
+        secret: previous,
+        friendId,
+        threadId,
+        replaces: shareId,
+      } as const;
+      yield* store.manage(share);
+      yield* store.manage(share);
+      assert.lengthOf(yield* store.list(friendId), 1);
+      assert.isTrue(Result.isFailure(yield* Effect.result(store.admit("other", id))));
+      yield* store.manage({ type: "renew", friendId, secret });
+      const guests = ["c", "d"].map((value) => ({
+        name: "Sam",
+        credential: value.repeat(64),
+        secret,
+      }));
+      assert.isTrue(
+        Result.isFailure(yield* Effect.result(store.join({ ...guests[0]!, secret: previous }))),
+      );
+      const results = yield* Effect.forEach(guests, (guest) => Effect.result(store.join(guest)), {
+        concurrency: 2,
+      });
+      assert.lengthOf(results.filter(Result.isSuccess), 1);
+      const winner = guests[results.findIndex(Result.isSuccess)]!;
+      yield* store.join(winner);
+      assert.equal(store.authenticate(winner.credential), friendId);
+      for (const guest of guests)
+        if (guest !== winner) assert.isUndefined(store.authenticate(guest.credential));
+      yield* store.manage({ type: "remove", friendId });
+      assert.isUndefined(store.authenticate(winner.credential));
+      assert.isTrue(Result.isFailure(yield* Effect.result(store.admit(friendId, id))));
+      assert.isTrue(Result.isFailure(yield* Effect.result(store.join(winner))));
+    }).pipe(Effect.provide(layerFriends)),
 );

@@ -24,6 +24,7 @@ import Migration0013 from "./Migrations/013_AccountLimitReadings.ts";
 import Migration0014 from "./Migrations/014_RequeueOverlongUsage.ts";
 import Migration0015 from "./Migrations/015_AlignMachineGrants.ts";
 import Migration0016 from "./Migrations/016_KnownMachines.ts";
+import Migration0018 from "./Migrations/018_Friends.ts";
 import Migration0017 from "./Migrations/017_ThreadUsageTotals.ts";
 
 /**
@@ -55,6 +56,7 @@ const migrate = Migrator.make({})({
     "15_AlignMachineGrants": Migration0015,
     "16_KnownMachines": Migration0016,
     "17_ThreadUsageTotals": Migration0017,
+    "18_Friends": Migration0018,
   }),
   table: "fleet_migrations",
 });

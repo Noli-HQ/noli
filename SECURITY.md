@@ -36,6 +36,30 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
 | Managed policy                                                         | Admin-deployed file, read at startup                                     | Ceilings and locks the server enforces for every client.                                                                                                                                                                                                                                                                  |
 | Preview pages, HTML renders, file previews, agent output               | Rendered by clients                                                      | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.                                                                                                                                                                                                                            |
 
+## Friends
+
+Turning on Friends exposes a dedicated HTTP parser through Tailscale Funnel. TLS
+terminates at the Mesh helper. The public certificate can disclose the chosen name
+permanently. Anyone can reach the invitation page and submit a join request. The name
+and title in the fragment are unverified display text. The first receiving server to
+redeem an invitation binds its own credential to that friend. Forwarding the link
+can give someone else access. Revoking an ordinary owner session leaves grants it
+made intact. Revoking or downgrading a controller invalidates its shares and unused
+invites, including after re-pairing.
+
+The credential authorizes only explicitly shared timelines. Treat their full history,
+tool input and output, attachments and displayed media as disclosed. A friend may
+submit untrusted text and files. Sending them to the provider requires a separate
+human Send action. Review suggestions and files with the thread's permission mode in
+mind. Ending access cannot erase copies. Neither side should trust the other's
+content, redirects or claims about which machine, thread or local file it belongs to.
+
+The normal server, sessions, filesystem browser, terminals and agent controls must
+never be reachable through the Friends listener. A recipient's own agent tools must
+also have no route to shared content. The human-only controls are an application
+boundary. An operator with arbitrary code execution as the OS user already controls
+that user's computer.
+
 ## A real finding crosses one of these
 
 1. **No credential → session.** Any route or socket granting access without

@@ -1,0 +1,189 @@
+import * as Schema from "effect/Schema";
+import { GuestMessageId, GuestShareId, ThreadId, TurnItemId } from "./baseSchemas.ts";
+
+export const FriendName = Schema.String.check(
+  Schema.isPattern(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,40}$/u),
+  Schema.makeFilter((value) => value.trim() === value && value.length > 0),
+);
+export const FriendAddress = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]{1,63}\.ts\.net$/),
+);
+export const FriendPublicName = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/),
+);
+export const FriendSecret = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/));
+export const FriendCredential = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const uuid = Schema.String.check(Schema.isUUID());
+export const FriendInvite = Schema.Struct({
+  address: FriendAddress,
+  secret: FriendSecret,
+  name: FriendName,
+  title: Schema.String.check(Schema.isMaxLength(256)),
+});
+export type FriendInvite = typeof FriendInvite.Type;
+const isInvite = Schema.is(FriendInvite);
+export function parseFriendInvite(raw: string): FriendInvite | null {
+  if (raw.length > 4096) return null;
+  try {
+    const url = new URL(raw);
+    if (
+      url.username ||
+      url.password ||
+      url.port ||
+      url.search ||
+      (url.pathname !== "/join" && url.pathname !== "")
+    )
+      return null;
+    const params = new URLSearchParams(url.hash.slice(1));
+    const address =
+      url.protocol === "https:" && url.pathname === "/join"
+        ? url.hostname
+        : url.protocol === "noli:" && url.hostname === "join" && url.pathname === ""
+          ? params.get("address")
+          : null;
+    const value = {
+      address,
+      secret: params.get("secret"),
+      name: params.get("name"),
+      title: params.get("title"),
+    };
+    return isInvite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+export function friendInviteUrl({ address, ...params }: FriendInvite) {
+  return "https://" + address + "/join#" + new URLSearchParams(params).toString();
+}
+export const FriendEntrance = Schema.Struct({
+  state: Schema.Literals([
+    "off",
+    "needs_login",
+    "needs_approval",
+    "not_allowed",
+    "starting",
+    "on",
+    "certificate_error",
+    "unavailable",
+  ]),
+  public_name: Schema.optionalKey(Schema.String),
+  address: Schema.optionalKey(FriendAddress),
+  approval_url: Schema.optionalKey(Schema.String),
+  check: Schema.optionalKey(Schema.Literals(["pending", "reachable", "unverified"])),
+});
+export type FriendEntrance = typeof FriendEntrance.Type;
+const share = { shareId: GuestShareId };
+const remote = { ...share, address: FriendAddress };
+export const FriendThreadInput = Schema.Struct(remote);
+export const FriendHistoryInput = Schema.Struct({
+  ...remote,
+  cursor: Schema.String.check(Schema.isMaxLength(4096)),
+});
+export const FriendItemInput = Schema.Struct({ ...remote, itemId: TurnItemId });
+export const FriendAssetRequest = Schema.Struct({
+  itemId: TurnItemId,
+  kind: Schema.Literals(["attachment", "tool", "visual", "viewed", "reply"]),
+  source: Schema.String.check(Schema.isMaxLength(4096)),
+});
+export const FriendAssetInput = Schema.Struct({ ...remote, ...FriendAssetRequest.fields });
+export const FriendAssetChunk = Schema.Struct({
+  mimeType: Schema.String.check(Schema.isMaxLength(100)),
+  data: Schema.String.check(Schema.isMaxLength(90000)),
+});
+export const FriendListing = Schema.Struct({
+  name: FriendName,
+  threads: Schema.Array(
+    Schema.Struct({ ...share, title: Schema.String, updatedAt: Schema.String }),
+  ),
+});
+export type FriendListing = typeof FriendListing.Type;
+export const FriendsState = Schema.Struct({
+  allowed: Schema.Boolean,
+  manage: Schema.Boolean,
+  join: Schema.Boolean,
+  enabled: Schema.Boolean,
+  entrance: FriendEntrance,
+  name: Schema.String,
+  connected: Schema.Number,
+  friends: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      name: Schema.NullOr(Schema.String),
+      invitedBy: Schema.NullOr(Schema.String),
+      joinedAt: Schema.NullOr(Schema.Number),
+      expiresAt: Schema.Number,
+      seen: Schema.Boolean,
+    }),
+  ),
+  shares: Schema.Array(
+    Schema.Struct({
+      ...share,
+      threadId: ThreadId,
+      title: Schema.String,
+      friendId: Schema.String,
+      waiting: Schema.Number,
+      updatedAt: Schema.String,
+    }),
+  ),
+  connections: Schema.Array(
+    Schema.Struct({
+      address: FriendAddress,
+      name: FriendName,
+      status: Schema.Literals(["joining", "online", "offline", "removed", "used", "known"]),
+      threads: FriendListing.fields.threads,
+      opened: Schema.Array(GuestShareId),
+    }),
+  ),
+});
+export type FriendsState = typeof FriendsState.Type;
+export const FriendSuggestion = Schema.Struct({
+  id: uuid,
+  text: Schema.String.check(Schema.isMaxLength(4000)),
+  files: Schema.Array(
+    Schema.Struct({
+      name: Schema.String.check(Schema.isMaxLength(255)),
+      mimeType: Schema.String.check(Schema.isMaxLength(256)),
+      data: Schema.String.check(Schema.isMaxLength(14_000_000)),
+    }),
+  ).check(Schema.isMaxLength(4)),
+});
+export type FriendSuggestion = typeof FriendSuggestion.Type;
+export const FriendsAction = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("enable"), publicName: FriendPublicName, name: FriendName }),
+  Schema.Struct({ type: Schema.Literal("disable") }),
+  Schema.Struct({
+    type: Schema.Literal("share"),
+    threadId: ThreadId,
+    friendId: uuid,
+    id: uuid,
+    secret: Schema.optionalKey(FriendSecret),
+    replaces: Schema.optionalKey(GuestShareId),
+  }),
+  Schema.Struct({ type: Schema.Literal("renew"), friendId: uuid, secret: FriendSecret }),
+  Schema.Struct({ type: Schema.Literals(["remove", "seen"]), friendId: uuid }),
+  Schema.Struct({ type: Schema.Literal("stop"), ...share, threadId: ThreadId }),
+  Schema.Struct({
+    type: Schema.Literals(["send", "dismiss"]),
+    ...share,
+    threadId: ThreadId,
+    guestMessageId: GuestMessageId,
+  }),
+  Schema.Struct({ type: Schema.Literal("join"), invite: FriendInvite, name: FriendName }),
+  Schema.Struct({ type: Schema.Literal("forget"), address: FriendAddress }),
+  Schema.Struct({ type: Schema.Literals(["leave", "opened"]), ...remote }),
+  Schema.Struct({ type: Schema.Literal("suggest"), ...remote, suggestion: FriendSuggestion }),
+]);
+export type FriendsAction = typeof FriendsAction.Type;
+export class FriendsError extends Schema.TaggedError<FriendsError>()("FriendsError", {
+  reason: Schema.Literals([
+    "denied",
+    "unavailable",
+    "changed",
+    "offline",
+    "busy",
+    "invalid",
+    "used",
+    "known",
+    "removed",
+  ]),
+}) {}

@@ -2,6 +2,15 @@
 
 Written 2026-12-11 and revised the same day against Noli's `staging` branch. It plans the move of Noli's features onto the fork in this branch (`noli-t3-prototype`: T3 Code v0.1.15, commit `4a68c841`, with Noli Mesh as the only remote route). [REPORT.md](REPORT.md) describes what the prototype already does and what it left open.
 
+## Owner decision on Friends
+
+The dedicated Friends entrance may use Tailscale Funnel for a person outside the fleet.
+Keep the normal application and all paired-machine traffic on their existing routes.
+One friend may read a shared thread and suggest text and files. A person on the owner's
+side must press Send for each suggestion. Friends has no agent tools or automatic sends.
+A full-control Mesh controller can manage Friends on the machine that owns the thread.
+Its invites and shares depend on that pairing generation.
+
 ## How to read this
 
 - **Paths.** `noli:` is `Noli-HQ/noli` at `staging`, commit `3318f643` (0.1.2). `mesh-core:` is `Noli-HQ/noli-mesh-core`. `noli-mobile:` is `Noli-HQ/noli-mobile`. A path with no prefix is in this fork. `base:` means the file exists at `4a68c841` and the fork removed it; restore it with `git show 4a68c841:<path>`.

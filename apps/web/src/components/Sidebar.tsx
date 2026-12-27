@@ -1,3 +1,5 @@
+import { canShare, shareWithFriend } from "../state/friends";
+import { FriendsInbox } from "./friends/FriendReader";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
@@ -3389,6 +3391,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 isRunning: !threadRuntimeCanArchive(thread.runtime),
                 hasCompletedRun: canMarkLatestRunUnread(thread.latestRun, thread.source),
                 canMoveWorkspace: canMoveThreadWorkspace(thread),
+                canShare:
+                  thread.lineage.relationshipToParent !== "subagent" &&
+                  canShare(threadRef.environmentId),
                 canContinueElsewhere:
                   threadCanStartHandoff(thread.handoff) &&
                   readCanMoveThreads(threadRef.environmentId),
@@ -3525,6 +3530,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             if (thread.branch) {
               copyBranchToClipboard(thread.branch, { branch: thread.branch });
             }
+            return;
+          case "share-friend":
+            shareWithFriend(threadRef, thread.title);
             return;
           case "copy-thread":
             void copyThreadReference(threadChipCopyTarget(threadRef, thread.title, messages));
@@ -3786,6 +3794,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
+          {!isSearchingThreads ? <FriendsInbox /> : null}
           {showRecentSearches ? (
             <>
               <ul

@@ -1,0 +1,366 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Only fixed-size random invitation and credential bytes are hashed.
+import * as NodeCrypto from "node:crypto";
+import {
+  CommandId,
+  FriendCredential,
+  FriendName,
+  FriendSecret,
+  FriendsError,
+  GuestShareId,
+  MessageId,
+  ThreadId,
+  type FriendsAction,
+  type FriendsState,
+  type OrchestrationV2AppThread,
+  pendingGuestMessageCount,
+} from "@noli/contracts";
+import { readOnly } from "@noli/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import * as DateTime from "effect/DateTime";
+import * as Clock from "effect/Clock";
+import * as FleetDatabase from "../fleet/FleetDatabase.ts";
+import * as MeshControl from "../mesh/MeshControl.ts";
+import { meshRoleMayLink, type MeshPeer } from "../mesh/MeshIngress.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+
+export const Join = Schema.Struct({
+  secret: FriendSecret,
+  credential: FriendCredential,
+  name: FriendName,
+});
+const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+export const failure = (reason: FriendsError["reason"]) => new FriendsError({ reason });
+const isFriendsError = Schema.is(FriendsError);
+export const unavailable = (cause: unknown) =>
+  isFriendsError(cause) ? cause : failure("unavailable");
+export function canManage(session: AuthenticatedSession) {
+  const peer = session.meshController;
+  return (
+    session.subject !== "mcp-client" &&
+    session.scopes.includes("orchestration:operate") &&
+    session.scopes.includes("settings:write") &&
+    (peer
+      ? Boolean(peer.generation) && meshRoleMayLink(peer.role)
+      : session.scopes.includes("access:write"))
+  );
+}
+type Grant = { controller: string | null; generation: string | null };
+type Friend = Grant & {
+  id: string;
+  name: string | null;
+  credential: string | null;
+  invite: string | null;
+  expires: number;
+  joined: number | null;
+  seen: number;
+  invited_by: string | null;
+};
+type Share = Grant & { id: string; thread: string; friend: string };
+export type Preferences = { name: string; enabled: number; public_name: string };
+const make = Effect.gen(function* () {
+  const { sql } = yield* FleetDatabase.FleetDatabase;
+  const control = yield* MeshControl.MeshControl;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const updates = yield* PubSub.sliding<void>(1);
+  const changed = PubSub.publish(updates, undefined);
+  const credentials = new Map<string, string>();
+  const active = new Map<string, Share>();
+  const byThread = new Map<string, Share>();
+  const settings = readOnly(sql<Preferences>`SELECT * FROM friend_settings`).pipe(
+    Effect.map((rows) => rows[0]),
+  );
+  const readFriends = readOnly(sql<Friend>`SELECT * FROM friends`);
+  const readShares = readOnly(sql<Share>`SELECT * FROM friend_shares`);
+  for (const row of yield* readFriends) if (row.credential) credentials.set(row.credential, row.id);
+  const subscribers = new Set<(friend?: string, share?: string) => void>();
+  const disconnect = (friend?: string, share?: string) => {
+    for (const f of subscribers) f(friend, share);
+  };
+  const drop = Effect.fn("FriendStore.drop")(function* (row: Share) {
+    active.delete(row.id);
+    if (byThread.get(row.thread)?.id === row.id) byThread.delete(row.thread);
+    disconnect(row.friend, row.id);
+    yield* sql`DELETE FROM friend_shares WHERE id=${row.id}`;
+    yield* changed;
+  });
+  const track = (row: Share) => {
+    active.set(row.id, row);
+    byThread.set(row.thread, row);
+  };
+  const close = Effect.fn("FriendStore.close")(function* (row: Share) {
+    yield* threads.dispatch({
+      type: "thread.guest-share.close",
+      threadId: ThreadId.make(row.thread),
+      shareId: GuestShareId.make(row.id),
+      commandId: CommandId.make("friend-stop:" + row.id),
+    });
+    yield* drop(row);
+  });
+  const verify = Effect.fn("FriendStore.verify")(function* (grant: Grant) {
+    if (!grant.controller) return true;
+    const status = yield* control.status;
+    if (status.state !== "online" || !status.enabled) return yield* failure("unavailable");
+    if (
+      status.controllers.some(
+        (c) =>
+          c.controller_id === grant.controller &&
+          c.generation === grant.generation &&
+          meshRoleMayLink(c.role),
+      )
+    )
+      return true;
+    yield* sql`UPDATE friends SET invite=NULL WHERE controller=${grant.controller} AND generation=${grant.generation} AND joined IS NULL AND invite IS NOT NULL`;
+    for (const row of active.values())
+      if (row.controller === grant.controller && row.generation === grant.generation)
+        yield* close(row);
+    return false;
+  });
+  const record = Effect.fn("FriendStore.record")(function* (row: Share) {
+    const { thread } = yield* threads.getThreadRecords(ThreadId.make(row.thread), []);
+    return thread.guestShare?.id === row.id &&
+      thread.guestShare.friendId === row.friend &&
+      thread.guestShare.host === "self" &&
+      !thread.deletedAt &&
+      !thread.archivedAt &&
+      thread.handoff?.state !== "departed"
+      ? thread
+      : null;
+  });
+  const admit = Effect.fn("FriendStore.admit")(function* (friend: string, id: string) {
+    const row = active.get(id);
+    if (!row || row.friend !== friend || !(yield* verify(row))) return yield* failure("changed");
+    const thread = yield* record(row);
+    if (!thread || !active.has(id)) return yield* failure("changed");
+    return thread;
+  });
+  const changedThread = Effect.fn("FriendStore.threadChanged")(function* (
+    thread: OrchestrationV2AppThread,
+  ) {
+    const row = byThread.get(thread.id);
+    if (!row) return;
+    if (thread.guestShare?.id !== row.id) {
+      // A queued older event may predate an immediately following replacement.
+      if (!(yield* record(row))) yield* drop(row);
+    } else yield* changed;
+  });
+  yield* threads.streamDomainEvents.pipe(
+    Stream.runForEach((event) => {
+      switch (event.type) {
+        case "thread.guest-share-updated":
+        case "thread.archived":
+        case "thread.deleted":
+        case "thread.metadata-updated":
+          return byThread.has(event.threadId)
+            ? changedThread(event.payload).pipe(Effect.ignore)
+            : Effect.void;
+        default:
+          return Effect.void;
+      }
+    }),
+    Effect.forkScoped,
+  );
+  for (const row of yield* readShares) {
+    const current = yield* record(row).pipe(Effect.option);
+    if (current._tag === "Some" && !current.value) yield* drop(row);
+    else track(row);
+  }
+  const join = Effect.fn("FriendStore.join")(function* (input: typeof Join.Type) {
+    const token = digest(input.credential),
+      hash = digest(input.secret);
+    const [friend] = yield* readOnly(sql<Friend>`SELECT * FROM friends WHERE invite=${hash}`);
+    if (!friend) return yield* failure("used");
+    if (friend.credential === token) return;
+    if (credentials.has(token)) return yield* failure("known");
+    const now = yield* Clock.currentTimeMillis;
+    if (friend.joined !== null || friend.expires <= now || !(yield* verify(friend)))
+      return yield* failure("used");
+    const [won] =
+      yield* sql`UPDATE friends SET credential=${token},name=${input.name},joined=${now} WHERE id=${friend.id} AND invite=${hash} AND joined IS NULL AND expires>${now} RETURNING id`;
+    if (!won) {
+      const [same] = yield* readOnly(
+        sql`SELECT id FROM friends WHERE id=${friend.id} AND credential=${token} AND invite=${hash}`,
+      );
+      if (!same) return yield* failure("used");
+    }
+    credentials.set(token, friend.id);
+    yield* changed;
+  });
+  const manage = Effect.fn("FriendStore.manage")(function* (
+    action: FriendsAction,
+    peer?: MeshPeer,
+  ) {
+    const controller = peer?.controllerId ?? null,
+      generation = peer?.generation ?? null;
+    const invitedBy = peer
+      ? (yield* control.status).controllers.find(
+          (c) =>
+            c.controller_id === controller &&
+            c.generation === generation &&
+            meshRoleMayLink(c.role),
+        )?.name
+      : null;
+    if (peer && !invitedBy) return yield* failure("denied");
+    const expires = (yield* Clock.currentTimeMillis) + 7 * 86400000;
+    switch (action.type) {
+      case "enable": {
+        const previous = yield* settings;
+        if (previous && previous.public_name !== action.publicName && (yield* readFriends).length)
+          return yield* failure("changed");
+        yield* sql`INSERT INTO friend_settings VALUES(1,1,${action.name},${action.publicName}) ON CONFLICT(singleton) DO UPDATE SET enabled=1,name=excluded.name,public_name=excluded.public_name WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name`;
+        break;
+      }
+      case "disable":
+        disconnect();
+        yield* sql`UPDATE friend_settings SET enabled=0 WHERE enabled=1`;
+        break;
+      case "seen":
+        yield* sql`UPDATE friends SET seen=1 WHERE id=${action.friendId} AND seen=0`;
+        break;
+      case "renew": {
+        const [updated] =
+          yield* sql`UPDATE friends SET invite=${digest(action.secret)},expires=${expires},controller=${controller},generation=${generation},invited_by=${invitedBy} WHERE id=${action.friendId} AND joined IS NULL RETURNING id`;
+        if (!updated) return yield* failure("changed");
+        break;
+      }
+      case "remove": {
+        const id = action.friendId;
+        const [friend] = yield* readOnly(sql<Friend>`SELECT * FROM friends WHERE id=${id}`);
+        if (!friend) return;
+        if (friend.credential) credentials.delete(friend.credential);
+        disconnect(id);
+        for (const row of active.values()) if (row.friend === id) yield* close(row);
+        const [removed] = yield* sql<{
+          credential: string | null;
+        }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
+        if (removed?.credential) credentials.delete(removed.credential);
+        disconnect(id);
+        break;
+      }
+      case "share": {
+        const id = action.id,
+          friend = action.friendId;
+        const [existing] = yield* readOnly(sql<Friend>`SELECT * FROM friends WHERE id=${friend}`);
+        if (existing && action.secret && existing.invite !== digest(action.secret))
+          return yield* failure("changed");
+        if (!action.secret && !existing?.joined) return yield* failure("changed");
+        if (action.secret)
+          yield* sql`INSERT INTO friends(id,invite,expires,controller,generation,invited_by) VALUES(${friend},${digest(action.secret)},${expires},${controller},${generation},${invitedBy}) ON CONFLICT(id) DO NOTHING`;
+        const row = { id, friend, thread: action.threadId, controller, generation };
+        yield* sql`INSERT INTO friend_shares(id,thread,friend,controller,generation) VALUES(${id},${action.threadId},${friend},${controller},${generation}) ON CONFLICT(id) DO NOTHING`;
+        const [saved] = yield* readOnly(sql<Share>`SELECT * FROM friend_shares WHERE id=${id}`);
+        if (
+          !saved ||
+          saved.friend !== friend ||
+          saved.thread !== action.threadId ||
+          saved.controller !== controller ||
+          saved.generation !== generation
+        )
+          return yield* failure("changed");
+        yield* threads
+          .dispatch({
+            type: "thread.guest-share.open",
+            commandId: CommandId.make("friend-open:" + id),
+            threadId: action.threadId,
+            shareId: GuestShareId.make(id),
+            friendId: friend,
+            host: "self",
+            expiresAt: "9999-12-31T23:59:59.000Z",
+            ...(action.replaces ? { replaces: action.replaces } : {}),
+            ...(invitedBy ? { invitedBy } : {}),
+          })
+          .pipe(
+            Effect.tapError(() =>
+              Effect.gen(function* () {
+                if (!active.has(row.id)) yield* drop(row);
+                if (action.secret && !existing)
+                  yield* sql`DELETE FROM friends WHERE id=${friend} AND joined IS NULL AND NOT EXISTS (SELECT 1 FROM friend_shares WHERE friend=${friend})`;
+              }),
+            ),
+            Effect.mapError(() => failure("changed")),
+          );
+        if (!(yield* record(row))) {
+          yield* drop(row);
+          return yield* failure("changed");
+        }
+        const old = byThread.get(row.thread);
+        if (old && old.id !== id) yield* drop(old);
+        track(row);
+        break;
+      }
+      default:
+        return yield* failure("denied");
+    }
+    yield* changed;
+  });
+  const resolve = Effect.fn("FriendStore.resolve")(function* (
+    a: Extract<FriendsAction, { type: "send" | "dismiss" | "stop" }>,
+  ) {
+    const row = active.get(a.shareId);
+    if (!row || row.thread !== a.threadId) return yield* failure("changed");
+    if (a.type === "stop") return yield* close(row);
+    if (!(yield* verify(row))) return yield* failure("changed");
+    const id = "friend-" + a.type + ":" + a.shareId + ":" + a.guestMessageId;
+    const base = {
+      threadId: a.threadId,
+      shareId: a.shareId,
+      guestMessageId: a.guestMessageId,
+      commandId: CommandId.make(id),
+    };
+    yield* threads.dispatch(
+      a.type === "send"
+        ? { ...base, type: "thread.guest-message.send", messageId: MessageId.make(id) }
+        : { ...base, type: "thread.guest-message.dismiss" },
+    );
+  });
+  const list = Effect.fn("FriendStore.list")(function* (friend?: string) {
+    const shares: FriendsState["shares"][number][] = [];
+    for (const row of active.values()) {
+      if (friend && row.friend !== friend) continue;
+      if (!(yield* verify(row))) continue;
+      const thread = yield* record(row);
+      if (thread && active.has(row.id))
+        shares.push({
+          threadId: thread.id,
+          shareId: GuestShareId.make(row.id),
+          friendId: row.friend,
+          title: thread.title,
+          updatedAt: DateTime.formatIso(thread.updatedAt),
+          waiting: pendingGuestMessageCount(thread.guestShare),
+        });
+    }
+    return shares;
+  });
+  return {
+    settings,
+    readFriends,
+    manage,
+    resolve,
+    admit,
+    list,
+    join,
+    recheck: Effect.fn("FriendStore.recheck")(function* (friend: string) {
+      const checked = new Map<string, string | null>();
+      for (const row of active.values()) {
+        if (row.friend !== friend || !row.controller) continue;
+        if (checked.get(row.controller) === row.generation) continue;
+        checked.set(row.controller, row.generation);
+        yield* verify(row);
+      }
+    }),
+    changed,
+    disconnect,
+    subscribers,
+    updates,
+    authenticate: (token: string) => credentials.get(digest(token)),
+  };
+});
+export class FriendStore extends Context.Service<FriendStore, Effect.Success<typeof make>>()(
+  "noli/friends/FriendStore",
+) {}
+export const layer = Layer.effect(FriendStore, make);

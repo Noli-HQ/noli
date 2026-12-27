@@ -47,6 +47,7 @@ export * from "./orchestrationDispatch.ts";
 export * from "./orchestrationProject.ts";
 export * from "./orchestrationV2.ts";
 export * from "./guestShare.ts";
+export * from "./friends.ts";
 export * from "./mesh.ts";
 export * from "./meshPresence.ts";
 export * from "./threadReferences.ts";
