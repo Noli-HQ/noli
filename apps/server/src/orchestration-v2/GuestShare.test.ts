@@ -875,25 +875,28 @@ const target = {
   tailnet: "example.ts.net",
 };
 const controller = { controllerId: "c".repeat(64), generation: "one", role: "control" };
-function pausedLookup(key: string) {
-  const entered = Deferred.makeUnsafe<void>();
-  const resume = Deferred.makeUnsafe<void>();
-  const status = Deferred.succeed(entered, undefined).pipe(
-    Effect.andThen(Deferred.await(resume)),
-    Effect.andThen(onlineMesh(key)),
+const controlledMesh = (key: string, role = controller.role) =>
+  onlineMesh(key).pipe(
     Effect.map((current) => ({
       ...current,
       controllers: [
         {
           controller_id: controller.controllerId,
           generation: controller.generation,
-          role: controller.role,
+          role,
           name: "Controller",
           created_ms: 0,
           request_id: "one",
         },
       ],
     })),
+  );
+function pausedLookup(key: string) {
+  const entered = Deferred.makeUnsafe<void>();
+  const resume = Deferred.makeUnsafe<void>();
+  const status = Deferred.succeed(entered, undefined).pipe(
+    Effect.andThen(Deferred.await(resume)),
+    Effect.andThen(controlledMesh(key)),
   );
   return { entered: Deferred.await(entered), resume: Deferred.succeed(resume, undefined), status };
 }
@@ -1194,6 +1197,50 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
     }).pipe(Effect.provide(friendsFor(status)));
   },
 );
+
+it.effect("gateway settings recheck all ready shares once even without a connected friend", () => {
+  let reads = 0;
+  let role = "control";
+  const status = Effect.suspend(() => {
+    reads++;
+    return role
+      ? controlledMesh(target.gateway, role)
+      : Effect.fail(new MeshControl.MeshHelperUnavailableError({}));
+  });
+  return Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const remote = yield* makeRemote(null).pipe(
+      Effect.updateService(MeshControl.MeshControl, (control) => ({ ...control, status })),
+    );
+    const { friendId } = invitation;
+    yield* sql`INSERT INTO friends(id,expires,joined) VALUES(${friendId},0,1)`;
+    for (const id of [invitation.id, "61c3c2f3-d01a-484b-a3ea-92cc18a20a42"]) {
+      yield* remote.manage(
+        {
+          type: "reserve",
+          ...target,
+          id,
+          friendId,
+          label: "Source",
+          title: "Thread",
+          threadId,
+          issued: yield* Clock.currentTimeMillis,
+        },
+        controller,
+      );
+      yield* sql`UPDATE friend_remote SET phase='ready' WHERE id=${id}`;
+    }
+    for (role of ["control", "", "chat"]) {
+      reads = 0;
+      assert.lengthOf((yield* remote.owner).remote, role === "chat" ? 0 : 2);
+      assert.equal(reads, 1);
+    }
+    assert.equal(yield* remote.count, 0);
+    reads = 0;
+    assert.isEmpty((yield* remote.owner).remote);
+    assert.equal(reads, 0);
+  }).pipe(Effect.provide(friendsFor(status)));
+});
 
 it.effect("a confirmed friend switch retires the old gateway grant without a live list", () => {
   let silent = false;

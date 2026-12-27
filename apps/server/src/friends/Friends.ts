@@ -259,6 +259,20 @@ const make = Effect.gen(function* () {
     const join = allowed && human(session) && session.scopes.includes("access:write");
     const details = acceptMesh && allowed && human(session);
     const operate = allowed && canOperate(session);
+    const identity = (details ? mesh.helperChanges : Stream.succeed(null)).pipe(
+      Stream.map((helper) => ({
+        machine:
+          helper?.share_api === 1
+            ? {
+                key: helper.instance_id,
+                tailnet: helper.tailnet ?? "",
+                online: helper.enabled && helper.state === "online" && !!helper.tailnet,
+              }
+            : null,
+        controllers: manage ? helper?.controllers : undefined,
+      })),
+      Stream.changes,
+    );
     const owner = Effect.gen(function* () {
       const local = manage ? yield* store.owner(details) : { friends: [], shares: [] };
       const info = details && manage ? yield* remote.owner : { disabled: [], remote: [] };
@@ -266,18 +280,20 @@ const make = Effect.gen(function* () {
       return { ...local, info, hosted: store.count() + remoteCount };
     });
     return Stream.zipLatestAll(
-      initialAndChanges(store.updates, undefined).pipe(Stream.mapEffect(() => owner)),
+      initialAndChanges(store.updates, undefined).pipe(
+        Stream.zipLatest(identity),
+        Stream.mapEffect(([, { machine }]) =>
+          owner.pipe(Effect.map((data) => ({ ...data, machine }))),
+        ),
+      ),
       SubscriptionRef.changes(entrance),
-      details ? mesh.helperChanges : Stream.succeed(null),
       operate ? relay.connections : Stream.succeed([]),
     ).pipe(
-      Stream.map(([{ info, hosted, ...data }, status, helper, connections]): FriendsState => ({
-        ...(helper?.share_api === 1
+      Stream.map(([{ info, hosted, machine, ...data }, status, connections]): FriendsState => ({
+        ...(machine
           ? {
               mesh: {
-                key: helper.instance_id,
-                tailnet: helper.tailnet ?? "",
-                online: helper.enabled && helper.state === "online" && !!helper.tailnet,
+                ...machine,
                 hosted: operate ? hosted : 0,
                 ...info,
               },

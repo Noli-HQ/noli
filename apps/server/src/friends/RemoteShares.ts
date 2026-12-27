@@ -146,30 +146,6 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       : row.phase !== "ready"
         ? "checking"
         : (statuses.get(row.machine) ?? "ready");
-  const owner = Effect.gen(function* () {
-    const rows = yield* all;
-    const disabled = yield* readOnly(
-      sql<State["disabled"][number]>`SELECT friend AS friendId,machine,label FROM friend_disabled`,
-    );
-    return {
-      disabled,
-      remote: rows.flatMap((r) =>
-        r.friend
-          ? [
-              {
-                friendId: r.friend,
-                shareId: GuestShareId.make(r.id),
-                machine: r.machine,
-                label: r.label,
-                title: titles.get(r),
-                status: readState(r),
-                waiting: waiting(live.get(r.machine)?.get(r.id)),
-              },
-            ]
-          : [],
-      ),
-    };
-  });
   const retire = Effect.fn("RemoteShares.retire")(function* (id: string) {
     const now = yield* Clock.currentTimeMillis;
     const [old] =
@@ -190,6 +166,34 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       return false;
     }
     return true;
+  });
+  const owner = Effect.gen(function* () {
+    const rows = yield* all;
+    const disabled = yield* readOnly(
+      sql<State["disabled"][number]>`SELECT friend AS friendId,machine,label FROM friend_disabled`,
+    );
+    const remote: State["remote"][number][] = [];
+    let snapshot: MeshControl.HelperStatus | null | undefined;
+    for (const row of rows) {
+      if (!row.friend) continue;
+      if (row.controller && row.phase === "ready") {
+        // A delayed status event may predate a new grant. Verify once against the current helper.
+        if (snapshot === undefined)
+          snapshot = yield* control.status.pipe(Effect.orElseSucceed(() => null));
+        if (snapshot?.enabled && snapshot.state === "online" && !(yield* verify(row, snapshot)))
+          continue;
+      }
+      remote.push({
+        friendId: row.friend,
+        shareId: GuestShareId.make(row.id),
+        machine: row.machine,
+        label: row.label,
+        title: titles.get(row),
+        status: readState(row),
+        waiting: waiting(live.get(row.machine)?.get(row.id)),
+      });
+    }
+    return { disabled, remote };
   });
   const listing = Effect.fn("RemoteShares.listing")(function* (friend: string) {
     const rows = yield* readOnly(
