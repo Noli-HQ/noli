@@ -869,41 +869,125 @@ const onlineMesh = (instance_id: string) =>
     controllers: [],
   });
 
-it.effect(
-  "forgetting the gateway before the grant write also blocks a replay without an Open receipt",
-  () => {
-    const machine = "a".repeat(64),
-      gateway = "b".repeat(64);
-    const entered = Deferred.makeUnsafe<void>(),
-      resume = Deferred.makeUnsafe<void>();
-    const online = onlineMesh(machine);
-    const status = Deferred.succeed(entered, undefined).pipe(
-      Effect.andThen(Deferred.await(resume)),
-      Effect.andThen(online),
-    );
+const target = {
+  gateway: "b".repeat(64),
+  machine: "a".repeat(64),
+  tailnet: "example.ts.net",
+};
+const controller = { controllerId: "c".repeat(64), generation: "one", role: "control" };
+function pausedLookup(key: string) {
+  const entered = Deferred.makeUnsafe<void>();
+  const resume = Deferred.makeUnsafe<void>();
+  const status = Deferred.succeed(entered, undefined).pipe(
+    Effect.andThen(Deferred.await(resume)),
+    Effect.andThen(onlineMesh(key)),
+    Effect.map((current) => ({
+      ...current,
+      controllers: [
+        {
+          controller_id: controller.controllerId,
+          generation: controller.generation,
+          role: controller.role,
+          name: "Controller",
+          created_ms: 0,
+          request_id: "one",
+        },
+      ],
+    })),
+  );
+  return { entered: Deferred.await(entered), resume: Deferred.succeed(resume, undefined), status };
+}
+
+it.effect.each(["local", "gateway", "controller", "all", "interrupted"] as const)(
+  "Host is cancellable from its first Mesh lookup (%s)",
+  (stop) => {
+    const lookup = pausedLookup(target.machine);
+    const peer = stop === "local" ? undefined : controller;
     return Effect.gen(function* () {
       const store = yield* FriendStore.FriendStore;
       const orchestrator = yield* setup;
       const host = {
+        ...target,
         type: "host",
         id: invitation.id,
         threadId,
         friendId: invitation.friendId,
         replaces: shareId,
-        machine,
-        gateway,
-        tailnet: "example.ts.net",
       } as const;
-      const open = yield* Effect.forkChild(Effect.result(store.manage(host)));
-      yield* Deferred.await(entered);
-      yield* store.stopAll(gateway).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+      const request = store.manage(host, peer);
+      const open = yield* Effect.forkChild(Effect.result(request));
+      yield* lookup.entered;
+      if (stop === "interrupted") {
+        yield* Fiber.interrupt(open);
+        yield* lookup.resume;
+        yield* request;
+        assert.isTrue(store.has(host.id, target.gateway));
+        return;
+      }
+      const key =
+        stop === "controller"
+          ? controller.controllerId
+          : stop === "all"
+            ? undefined
+            : target.gateway;
+      yield* store.stopAll(key).pipe(Effect.ensuring(lookup.resume));
       assert.isTrue(Result.isFailure(yield* Fiber.join(open)));
-      assert.deepInclude(yield* Effect.flip(store.manage(host)), { reason: "changed" });
+      assert.deepInclude(yield* Effect.flip(request), { reason: "changed" });
       assert.equal(
         (yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare?.id,
         shareId,
       );
-    }).pipe(Effect.provide(friendsFor(status)));
+    }).pipe(Effect.provide(friendsFor(lookup.status)));
+  },
+);
+
+it.effect.each(["machine", "controller", "all", "unrelated"] as const)(
+  "a pending Reserve only survives removal of an unrelated machine (%s)",
+  (stop) => {
+    const lookup = pausedLookup(target.gateway);
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const remote = yield* makeRemote(null).pipe(
+        Effect.updateService(MeshControl.MeshControl, (control) => ({
+          ...control,
+          status: lookup.status,
+        })),
+      );
+      const request = remote.manage(
+        {
+          ...target,
+          type: "reserve",
+          id: invitation.id,
+          friendId: invitation.friendId,
+          inviteHash: "e".repeat(64),
+          label: "Source",
+          title: "Thread",
+          threadId,
+          issued: yield* Clock.currentTimeMillis,
+        },
+        controller,
+      );
+      const reserve = yield* Effect.forkChild(Effect.result(request));
+      yield* lookup.entered;
+      const key = {
+        machine: target.machine,
+        controller: controller.controllerId,
+        all: undefined,
+        unrelated: "d".repeat(64),
+      }[stop];
+      yield* remote.stopAll(key).pipe(Effect.ensuring(lookup.resume));
+      const result = yield* Fiber.join(reserve);
+      if (stop === "unrelated") {
+        assert.isTrue(Result.isSuccess(result));
+        yield* request;
+        assert.lengthOf((yield* remote.owner).remote, 1);
+        return;
+      }
+      assert.isTrue(Result.isFailure(result));
+      assert.deepInclude(yield* Effect.flip(request), { reason: "changed" });
+      assert.isEmpty(yield* store.readFriends);
+      assert.isEmpty((yield* remote.owner).remote);
+    }).pipe(Effect.provide(friendsFor(lookup.status)));
   },
 );
 
@@ -1054,11 +1138,6 @@ it.effect(
   },
 );
 
-const target = {
-  gateway: "b".repeat(64),
-  machine: "a".repeat(64),
-  tailnet: "example.ts.net",
-};
 it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
   "only a successful Check releases a new friend's invite (%s)",
   (phase) => {

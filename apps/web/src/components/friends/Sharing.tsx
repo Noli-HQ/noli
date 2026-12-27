@@ -549,18 +549,41 @@ function Entrance({
     </>
   );
 }
+type WithHosts = Machine & { hosts: ReturnType<typeof useFriendHosts> };
+function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
+  const gt = useGT();
+  return (
+    question: string,
+    remote: NonNullable<FriendsState["mesh"]>["remote"],
+    local: FriendsState["shares"] = [],
+  ) => {
+    let waiting = local.reduce((n, share) => n + share.waiting, 0);
+    // Prefer the source's current count when we also have a direct connection.
+    const counts = new Map<string, number>();
+    for (const host of hosts) {
+      if (!host.key || !host.state) continue;
+      for (const share of host.state.shares) {
+        if (share.gateway && share.gateway === state.mesh?.key)
+          counts.set(host.key + share.shareId + share.friendId, share.waiting);
+      }
+    }
+    for (const row of remote)
+      waiting += counts.get(row.machine + row.shareId + row.friendId) ?? row.waiting ?? 0;
+    return requestConfirmDialog(
+      question + (waiting ? "\n" + gt`Waiting suggestions to discard · ${{ waiting }}` : ""),
+    );
+  };
+}
 export function RemoveFriend({
   environmentId,
   state,
   friend,
-}: Machine & { friend: FriendsState["friends"][number] }) {
+  hosts,
+}: WithHosts & { friend: FriendsState["friends"][number] }) {
   const gt = useGT();
   const { act, operate } = useFriendAction(environmentId);
   const name = friend.name ?? gt`Invitation pending`;
-  const waiting = state.shares.reduce(
-    (n, share) => (!share.gateway && share.friendId === friend.id ? n + share.waiting : n),
-    0,
-  );
+  const confirmStop = useConfirmStop(hosts, state);
   return (
     <Button
       size="sm"
@@ -568,9 +591,10 @@ export function RemoveFriend({
       disabled={!operate}
       onClick={async () => {
         if (
-          await requestConfirmDialog(
-            gt`Remove ${{ name }} and stop sharing their threads?` +
-              (waiting ? "\n" + gt`Waiting suggestions to discard · ${{ waiting }}` : ""),
+          await confirmStop(
+            gt`Remove ${{ name }} and stop sharing their threads?`,
+            state.mesh?.remote.filter((row) => row.friendId === friend.id) ?? [],
+            state.shares.filter((share) => !share.gateway && share.friendId === friend.id),
           )
         )
           await act({ type: "remove", friendId: friend.id });
@@ -580,10 +604,15 @@ export function RemoveFriend({
     </Button>
   );
 }
-function MachineAccess({ state, environmentId, friendId }: Machine & { friendId: string }) {
+function MachineAccess({
+  state,
+  environmentId,
+  friendId,
+  hosts,
+}: WithHosts & { friendId: string }) {
   const gt = useGT();
   const { act, operate } = useFriendAction(environmentId);
-  const hosts = useFriendHosts();
+  const confirmStop = useConfirmStop(hosts, state);
   const mesh = state.mesh;
   if (!mesh) return null;
   const sources = new Map<string, string>();
@@ -613,8 +642,9 @@ function MachineAccess({ state, environmentId, friendId }: Machine & { friendId:
                   if (
                     !allowed &&
                     shares.length &&
-                    !(await requestConfirmDialog(
+                    !(await confirmStop(
                       gt`Stop sharing these threads and block this machine?`,
+                      shares,
                     ))
                   )
                     return;
@@ -649,7 +679,7 @@ function MachineAccess({ state, environmentId, friendId }: Machine & { friendId:
                   size="sm"
                   disabled={!operate}
                   onClick={async () => {
-                    if (await requestConfirmDialog(gt`Stop sharing this thread?`))
+                    if (await confirmStop(gt`Stop sharing this thread?`, [row]))
                       await act({ type: "cancel", gateway: mesh.key, id: row.shareId });
                   }}
                 >
@@ -663,7 +693,8 @@ function MachineAccess({ state, environmentId, friendId }: Machine & { friendId:
     </>
   );
 }
-function StopAll({ state, environmentId }: Machine) {
+function StopAll({ state, environmentId, hosts }: WithHosts) {
+  const confirmStop = useConfirmStop(hosts, state);
   const gt = useGT();
   const { act, operate } = useFriendAction(environmentId);
   if (!operate || !(state.mesh?.hosted || state.mesh?.remote.length)) return null;
@@ -675,7 +706,13 @@ function StopAll({ state, environmentId }: Machine) {
         <Button
           variant="outline"
           onClick={async () => {
-            if (await requestConfirmDialog(gt`Stop sharing every thread on this machine?`))
+            if (
+              await confirmStop(
+                gt`Stop sharing every thread on this machine?`,
+                state.mesh?.remote ?? [],
+                state.shares,
+              )
+            )
               await act({ type: "stopAll" });
           }}
         >
@@ -685,7 +722,7 @@ function StopAll({ state, environmentId }: Machine) {
     />
   );
 }
-function ManageFriends({ environmentId, state }: Machine) {
+function ManageFriends({ environmentId, state, hosts }: WithHosts) {
   const stop = useStopSharing(environmentId);
   const gt = useGT();
   const { act, operate } = useFriendAction(environmentId);
@@ -733,9 +770,14 @@ function ManageFriends({ environmentId, state }: Machine) {
                   <T>Copy new invite</T>
                 </Button>
               ) : null}
-              <RemoveFriend environmentId={environmentId} state={state} friend={f} />
+              <RemoveFriend hosts={hosts} environmentId={environmentId} state={state} friend={f} />
             </div>
-            <MachineAccess state={state} environmentId={environmentId} friendId={f.id} />
+            <MachineAccess
+              hosts={hosts}
+              state={state}
+              environmentId={environmentId}
+              friendId={f.id}
+            />
             {shares.map((s) => (
               <div key={s.shareId} className="flex items-center justify-between gap-2">
                 <span className="truncate">{s.title}</span>
@@ -837,7 +879,7 @@ export function FriendsSettings() {
               }
             />
             <ConnectionList environmentId={id} state={state} />
-            <StopAll environmentId={id} state={state} />
+            <StopAll hosts={hosts} environmentId={id} state={state} />
             {state.manage ? (
               <>
                 <Entrance
@@ -847,7 +889,7 @@ export function FriendsSettings() {
                   state={state}
                   other={other?.label}
                 />
-                <ManageFriends environmentId={id} state={state} />
+                <ManageFriends hosts={hosts} environmentId={id} state={state} />
               </>
             ) : null}
           </>

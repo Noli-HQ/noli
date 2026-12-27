@@ -152,6 +152,7 @@ export const FriendsState = Schema.Struct({
           ...share,
           friendId: uuid,
           title: Schema.String,
+          waiting: Schema.optionalKey(Schema.Number),
           status: Schema.Literals(["checking", "ready", "away", "update", "attention", "failed"]),
         }),
       ),

@@ -94,7 +94,11 @@ function DeliveryRow({
     </div>
   );
 }
-function InboxRows({ environmentId, state }: Host) {
+function InboxRows({
+  environmentId,
+  state,
+  hosts,
+}: Host & { hosts: ReturnType<typeof useFriendHosts> }) {
   const gt = useGT();
   const open = openThreadOn(environmentId);
   const { act } = useFriendAction(environmentId);
@@ -108,7 +112,7 @@ function InboxRows({ environmentId, state }: Host) {
             <Button size="sm" variant="ghost" onClick={() => act({ type: "seen", friendId: f.id })}>
               <T>Yes</T>
             </Button>
-            <RemoveFriend environmentId={environmentId} state={state} friend={f} />
+            <RemoveFriend hosts={hosts} environmentId={environmentId} state={state} friend={f} />
           </div>
         ))}
       {state.connections.map((c) =>
@@ -160,6 +164,7 @@ export function FriendsInbox() {
       {hosts.map((h) =>
         h.state ? (
           <InboxRows
+            hosts={hosts}
             key={h.environmentId}
             environmentId={h.environmentId}
             label={h.label}

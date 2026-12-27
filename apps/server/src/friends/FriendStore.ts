@@ -400,13 +400,14 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.uninterruptible, switches.withPermits(1));
   });
   // The two local databases and the live share indexes must agree even if the
-  // caller disconnects after Open commits. Check Mesh before entering this region.
+  // caller disconnects after Open commits. Only the initial lookup is interruptible.
   const commit = Effect.fn("FriendStore.commit")(function* (
     action: FriendsAction,
     peer: MeshPeer | undefined,
-    invitedBy: string | null,
     pending?: { stopped: boolean },
   ) {
+    const invitedBy = yield* Effect.interruptible(manager(peer));
+    if (pending?.stopped) return yield* failure("changed");
     const controller = peer?.controllerId ?? null,
       generation = peer?.generation ?? null;
     const expires = (yield* Clock.currentTimeMillis) + 7 * 86400000;
@@ -575,14 +576,12 @@ const make = Effect.gen(function* () {
     action: FriendsAction,
     peer?: MeshPeer,
   ) {
-    const invitedBy = yield* Effect.interruptible(manager(peer));
-    if (action.type !== "share" && action.type !== "host")
-      return yield* commit(action, peer, invitedBy);
-    // Remove can win while Open is still pending and has no receipt yet.
+    if (action.type !== "share" && action.type !== "host") return yield* commit(action, peer);
+    // Stop must be able to cancel an Open even during the first controller lookup.
     const pending = opening.get(action.id);
     if (pending) {
       yield* Deferred.await(pending.done);
-      return yield* commit(action, peer, invitedBy);
+      return yield* commit(action, peer);
     }
     const done = Deferred.makeUnsafe<void, CommitError>();
     const attempt = {
@@ -593,8 +592,9 @@ const make = Effect.gen(function* () {
       stopped: false,
     };
     opening.set(action.id, attempt);
-    yield* Deferred.into(commit(action, peer, invitedBy, attempt), done);
-    opening.delete(action.id);
+    yield* Deferred.into(commit(action, peer, attempt), done).pipe(
+      Effect.ensuring(Effect.sync(() => opening.delete(action.id))),
+    );
     return yield* Deferred.await(done);
   }, Effect.uninterruptible);
   const cancelPending = Effect.fn("FriendStore.cancelPending")(function* (ids: string[]) {

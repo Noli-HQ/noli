@@ -5,6 +5,7 @@ import {
   type FriendListing,
 } from "@noli/contracts";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
+import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -48,6 +49,8 @@ type Row = {
 type State = NonNullable<FriendsState["mesh"]>;
 type Status = State["remote"][number]["status"];
 const grace = 600000;
+const waiting = (item: Summary | undefined) =>
+  item?.answers?.reduce((n, answer) => (answer.status === "pending" ? n + 1 : n), 0) ?? 0;
 export function reconcileShare(
   row: Pick<Row, "friend" | "created" | "reported" | "phase"> | undefined,
   present: boolean,
@@ -160,6 +163,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
                 label: r.label,
                 title: titles.get(r),
                 status: readState(r),
+                waiting: waiting(live.get(r.machine)?.get(r.id)),
               },
             ]
           : [],
@@ -300,7 +304,13 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       const friend = known.get(delta)?.friend;
       const current = next.get(delta);
       if (friend && (previous || current || removed))
-        yield* store.listChanged(friend, !previous || !current || previous.title !== current.title);
+        yield* store.listChanged(
+          friend,
+          !previous ||
+            !current ||
+            previous.title !== current.title ||
+            waiting(previous) !== waiting(current),
+        );
     } else if (refreshMachine || removed || next.size) yield* store.changed;
   });
   const follow = Effect.fn("RemoteShares.follow")(function* (machine: string) {
@@ -420,11 +430,14 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         });
       else if (row.phase !== "failed" && viewers.has(row.friend)) desired.add(row.machine);
     }
+    let clearWaiting = false;
     for (const [key] of Array.from(lists))
       if (!desired.has(key) || online.has(key)) {
         yield* FiberMap.remove(lists, key);
+        for (const item of live.get(key)?.values() ?? []) if (waiting(item)) clearWaiting = true;
         live.delete(key);
       }
+    if (clearWaiting) yield* store.ownerChanged;
     for (const key of desired)
       yield* FiberMap.run(lists, key, listen(key), { onlyIfMissing: true });
     for (const [key] of Array.from(endings))
@@ -496,16 +509,14 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
             );
         }),
     );
-  const manage = Effect.fn("RemoteShares.manage")(function* (
-    input: Extract<FriendsAction, { type: "reserve" | "confirm" | "cancel" | "allowMachine" }>,
-    peer?: MeshPeer,
-  ) {
-    const invitedBy = yield* store.manager(peer);
+  type Change = Extract<FriendsAction, { type: "reserve" | "confirm" | "cancel" | "allowMachine" }>;
+  const change = Effect.fn("RemoteShares.change")(function* (input: Change, peer?: MeshPeer) {
+    const invitedBy = yield* Effect.interruptible(store.manager(peer));
     const controller = peer?.controllerId ?? null;
     const generation = peer?.generation ?? null;
     const now = yield* Clock.currentTimeMillis;
     if (input.type === "reserve" || input.type === "confirm") {
-      const status = yield* store.inTailnet(input.tailnet);
+      const status = yield* Effect.interruptible(store.inTailnet(input.tailnet));
       if (status.instance_id !== input.gateway || input.gateway === input.machine)
         return yield* failure("changed");
     }
@@ -595,11 +606,32 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       store.disconnect(undefined, row.id);
     }
     yield* changed;
+  });
+  const reserving = new Set<{ id: string; machine: string; controller: string | undefined }>();
+  const manage = Effect.fn("RemoteShares.manage")(function* (input: Change, peer?: MeshPeer) {
+    if (input.type !== "reserve") return yield* change(input, peer);
+    const attempt = { id: input.id, machine: input.machine, controller: peer?.controllerId };
+    reserving.add(attempt);
+    yield* change(input, peer).pipe(Effect.ensuring(Effect.sync(() => reserving.delete(attempt))));
   }, Effect.uninterruptible);
   const stopAll = Effect.fn("RemoteShares.stopAll")(function* (key: string | undefined) {
     const now = yield* Clock.currentTimeMillis;
-    const ended =
-      yield* sql<Row>`UPDATE friend_remote SET friend=NULL,ended=${now} WHERE friend IS NOT NULL ${key ? sql`AND (machine=${key} OR controller=${key})` : sql``} RETURNING *`;
+    const pending: { id: string; created: number }[] = [];
+    for (const attempt of reserving)
+      if (!key || attempt.machine === key || attempt.controller === key)
+        pending.push({ id: attempt.id, created: now });
+    const end = sql<Row>`UPDATE friend_remote SET friend=NULL,ended=${now} WHERE friend IS NOT NULL ${key ? sql`AND (machine=${key} OR controller=${key})` : sql``} RETURNING *`;
+    // Consume in-flight reserve IDs in the same write that ends existing reservations.
+    const ended = yield* pending.length
+      ? sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM friend_attempts WHERE created<${now - attemptRetention}`;
+            for (const batch of Arr.chunksOf(pending, 500))
+              yield* sql`INSERT INTO friend_attempts ${sql.insert(batch)} ON CONFLICT DO NOTHING`;
+            return yield* end;
+          }),
+        )
+      : end;
     for (const row of ended) {
       retryEnds.add(row.machine);
       store.disconnect(undefined, row.id);
