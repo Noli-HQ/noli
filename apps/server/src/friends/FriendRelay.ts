@@ -351,7 +351,8 @@ const make = Effect.gen(function* () {
           });
           if (opened.length !== latest.opened.length) {
             const retired = latest.opened.filter((id) => !shared.has(id));
-            yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share IN ${sql.in(retired)}`;
+            for (const batch of Arr.chunksOf(retired, 500))
+              yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share IN ${sql.in(batch)}`;
           }
           yield* PubSub.publish(changed, undefined);
         }),
