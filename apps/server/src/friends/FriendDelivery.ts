@@ -10,6 +10,7 @@ import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as RcMap from "effect/RcMap";
 import * as Schedule from "effect/Schedule";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
@@ -50,6 +51,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const jobs = yield* FiberMap.make<Key, void, never>();
   const slots = yield* Semaphore.make(4);
+  const uploads = yield* RcMap.make({ lookup: (_address: string) => Semaphore.make(1) });
   const where = ({ address, share, id }: Key) =>
     sql`address=${address} AND share=${share} AND id=${id}`;
   const rows = readOnly(sql<Row>`SELECT * FROM friend_delivery`);
@@ -124,6 +126,13 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     yield* sql.withTransaction(transition(row, next));
     yield* changed;
   });
+  const attempt = Effect.fn("FriendDelivery.attempt")(function* (row: Row) {
+    const run = slots.withPermits(1)(deliver(row));
+    if (row.id === "leave") return yield* run;
+    // Each gateway admits one suggestion per friend. Wait before taking a global slot.
+    const gateway = yield* RcMap.get(uploads, row.address);
+    return yield* gateway.withPermits(1)(run);
+  }, Effect.scoped);
   // A rolled-back gateway cannot say whether a remote share ended. Subscribe
   // before posting so a restored listing racing the 404 cannot be missed.
   const listings = new Map<Row, Deferred.Deferred<void>>();
@@ -131,7 +140,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     for (;;) {
       const ready = Deferred.makeUnsafe<void>();
       listings.set(row, ready);
-      if ((yield* slots.withPermits(1)(deliver(row))) !== "wait") return;
+      if ((yield* attempt(row)) !== "wait") return;
       yield* Deferred.await(ready);
     }
   });

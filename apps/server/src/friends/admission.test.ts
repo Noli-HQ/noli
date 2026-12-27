@@ -200,6 +200,53 @@ it.effect(
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
+it.effect(
+  "resumed suggestions share one upload slot per gateway without blocking other friends",
+  () =>
+    Effect.gen(function* () {
+      const { sql } = yield* FleetDatabase.FleetDatabase;
+      const address = "host.example.ts.net";
+      const other = "other.example.ts.net";
+      yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','online'),(${other},'Sam','online')`;
+      for (let i = 0; i < 4; i++)
+        yield* sql`INSERT INTO friend_delivery(address,share,id,text,title,status)
+        VALUES(${address},${"share:" + i},'one','Check','Review','pending')`;
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const sent = yield* Deferred.make<void>();
+      let active = 0;
+      let peak = 0;
+      let completed = 0;
+      const queue = yield* makeDelivery(
+        (target) =>
+          Effect.gen(function* () {
+            if (target === other) {
+              yield* Deferred.succeed(release, undefined);
+              return;
+            }
+            peak = Math.max(peak, ++active);
+            if (yield* Deferred.succeed(entered, undefined)) yield* Deferred.await(release);
+            active--;
+            if (++completed === 4) yield* Deferred.succeed(sent, undefined);
+          }),
+        Effect.void,
+      );
+      yield* queue.resume;
+      yield* Deferred.await(entered);
+      yield* queue.enqueue(
+        {
+          type: "suggest",
+          address: other,
+          shareId: GuestShareId.make("share:other"),
+          suggestion: { id: "two", text: "Check", files: [] },
+        },
+        "Review",
+      );
+      yield* Deferred.await(sent);
+      assert.equal(peak, 1);
+    }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
 it.effect("a restarted reader recognizes forwarded reads until the share or connection ends", () =>
   Effect.gen(function* () {
     const { sql } = yield* FleetDatabase.FleetDatabase;
