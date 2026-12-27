@@ -168,7 +168,7 @@ export async function* records(res: NodeHttp.IncomingMessage, limit = 16 * 1024 
 }
 
 type Connection = FriendsState["connections"][number] & {
-  forwarded?: ReadonlySet<string> | undefined;
+  forwarded?: ReadonlySet<GuestShareId> | undefined;
 };
 export function terminalStatus(status: Connection["status"], reason: FriendsError["reason"]) {
   if (reason === "removed") return "removed";
@@ -250,12 +250,17 @@ const make = Effect.gen(function* () {
           const latest = views.get(address);
           if (!latest) return;
           const shared = new Set(threads.map((thread) => thread.shareId));
+          // A Part 1 gateway cannot confirm the end of a forwarded thread.
+          if (!list.forwarded && latest.forwarded)
+            for (const id of latest.forwarded) shared.add(id);
           const opened = latest.opened.filter((id) => shared.has(id));
           views.set(address, {
             ...latest,
             ...list,
             threads,
-            forwarded: new Set(list.forwarded?.map((thread) => thread.shareId)),
+            forwarded: list.forwarded
+              ? new Set(list.forwarded.map((thread) => thread.shareId))
+              : latest.forwarded,
             localVersion: packageJson.version,
             status: "online",
             opened,

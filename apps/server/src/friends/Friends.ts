@@ -3,6 +3,7 @@ import {
   type FriendsState,
   type FriendEntrance,
   managedCapabilityDenial,
+  waitingSuggestions,
 } from "@noli/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -52,7 +53,11 @@ const make = Effect.gen(function* () {
     !managedCapabilityDenial(policy, "connect") &&
     !managedCapabilityDenial(policy, "remoteClients");
   const mesh = yield* Mesh;
-  const remote = yield* makeRemote(allowed ? mesh.helperChanges : null);
+  let prefs = yield* store.settings;
+  let enabled = allowed && prefs?.enabled === 1;
+  const remote = yield* makeRemote(
+    allowed ? { helperChanges: mesh.helperChanges, enabled: () => enabled } : null,
+  );
   const sessions = yield* MeshSessions;
   const endMachine = (key: string) => remote.stopAll(key).pipe(Effect.mapError(unavailable));
   sessions.beforeRemoval.add(endMachine);
@@ -69,8 +74,6 @@ const make = Effect.gen(function* () {
       ),
     );
   }
-  let prefs = yield* store.settings;
-  let enabled = allowed && prefs?.enabled === 1;
   const entrance = yield* SubscriptionRef.make<FriendEntrance>({
     state: enabled ? "starting" : "off",
   });
@@ -238,7 +241,9 @@ const make = Effect.gen(function* () {
                 prefs?.public_name === input.publicName &&
                 prefs.name !== input.name;
               prefs = saved ?? prefs;
+              const wasEnabled = enabled;
               enabled = input.type === "enable";
+              if (wasEnabled !== enabled) yield* remote.sharingChanged;
               if (!enabled) {
                 publicListener?.disconnect();
                 yield* SubscriptionRef.set(entrance, { state: "stopping" });
@@ -274,8 +279,22 @@ const make = Effect.gen(function* () {
     const owner = Effect.gen(function* () {
       const local = manage ? yield* store.owner(details) : { friends: [], shares: [] };
       const info = details && manage ? yield* remote.owner : { disabled: [], remote: [] };
-      const remoteCount = details && !manage && operate ? yield* remote.count : info.remote.length;
-      return { ...local, info, hosted: store.count() + remoteCount };
+      if (details && !manage && operate) {
+        // A chat-only operator can stop all shares, but cannot see any individual grant.
+        const totals = yield* remote.totals;
+        const shares = yield* store.list(undefined, undefined, "*");
+        const hosted = store.count() + totals.hosted;
+        return {
+          ...local,
+          info,
+          hosted,
+          waiting: {
+            count: waitingSuggestions(shares).count + totals.waiting.count,
+            uncertain: totals.waiting.uncertain || shares.length !== store.count(),
+          },
+        };
+      }
+      return { ...local, info, hosted: store.count() + info.remote.length };
     });
     return Stream.zipLatestAll(
       initialAndChanges(store.updates, undefined).pipe(
@@ -289,6 +308,7 @@ const make = Effect.gen(function* () {
     ).pipe(
       Stream.map(([{ info, hosted, machine, ...data }, status, connections]): FriendsState => ({
         ...(details && operate && !machine ? { hosted } : {}),
+        ...(!machine && info.remote.length ? { offlineShares: info.remote } : {}),
         ...(machine
           ? {
               mesh: {

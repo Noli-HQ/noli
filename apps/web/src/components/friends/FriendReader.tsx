@@ -600,6 +600,16 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
     </div>
   );
 }
+function temporarilyUnavailable(owner: Connection | undefined | null, id: FriendTarget["shareId"]) {
+  if (!owner || (owner.status !== "online" && owner.status !== "offline")) return false;
+  return (
+    owner.opened.includes(id) ||
+    owner.deliveries?.some(
+      (item) => item.shareId === id && (item.status === "pending" || item.status === "waiting"),
+    )
+  );
+}
+
 export function FriendsDialogs() {
   const surface = useFriendsDialog((s) => s.surface);
   const hosts = useFriendHosts();
@@ -616,11 +626,7 @@ export function FriendsDialogs() {
   const state = host?.state;
   const owner =
     surface.type === "read"
-      ? state?.connections.find(
-          (c) =>
-            c.address === surface.target.address &&
-            c.threads.some((t) => t.shareId === surface.target.shareId),
-        )
+      ? state?.connections.find((c) => c.address === surface.target.address)
       : null;
   return (
     <Dialog
@@ -651,8 +657,12 @@ export function FriendsDialogs() {
               label={host.label}
               invite={surface.invite}
             />
-          ) : owner ? (
+          ) : owner?.threads.some((t) => t.shareId === surface.target.shareId) ? (
             <FriendThread target={surface.target} owner={owner} key={surface.target.shareId} />
+          ) : temporarilyUnavailable(owner, surface.target.shareId) ? (
+            <DialogTitle>
+              <T>Not available right now</T>
+            </DialogTitle>
           ) : (
             <DialogTitle>
               <T>This thread is no longer shared.</T>

@@ -140,7 +140,20 @@ const target = {
   machine: FriendCredential,
 };
 const offer = { ...target, id: uuid, threadId: ThreadId, friendId: uuid };
+const remoteShares = Schema.Array(
+  Schema.Struct({
+    ...machine,
+    ...share,
+    friendId: uuid,
+    title: Schema.String,
+    waiting: Schema.optionalKey(Schema.Number),
+    waitingStale: Schema.optionalKey(Schema.Boolean),
+    status: Schema.Literals(["checking", "ready", "away", "update", "attention", "failed"]),
+  }),
+);
 export const FriendsState = Schema.Struct({
+  offlineShares: Schema.optionalKey(remoteShares),
+  waiting: Schema.optionalKey(Schema.Struct({ count: Schema.Number, uncertain: Schema.Boolean })),
   hosted: Schema.optionalKey(Schema.Number),
   mesh: Schema.optionalKey(
     Schema.Struct({
@@ -149,16 +162,7 @@ export const FriendsState = Schema.Struct({
       online: Schema.Boolean,
       hosted: Schema.Number,
       disabled: Schema.Array(Schema.Struct({ ...machine, friendId: uuid })),
-      remote: Schema.Array(
-        Schema.Struct({
-          ...machine,
-          ...share,
-          friendId: uuid,
-          title: Schema.String,
-          waiting: Schema.optionalKey(Schema.Number),
-          status: Schema.Literals(["checking", "ready", "away", "update", "attention", "failed"]),
-        }),
-      ),
+      remote: remoteShares,
     }),
   ),
   allowed: Schema.Boolean,
@@ -204,6 +208,19 @@ export const FriendsState = Schema.Struct({
   ),
 });
 export type FriendsState = typeof FriendsState.Type;
+
+export function waitingSuggestions(
+  shares: ReadonlyArray<{ waiting?: number; waitingStale?: boolean }>,
+) {
+  let count = 0;
+  let uncertain = false;
+  for (const share of shares) {
+    count += share.waiting ?? 0;
+    if (share.waiting === undefined || share.waitingStale) uncertain = true;
+  }
+  return { count, uncertain };
+}
+
 export const FriendSuggestion = Schema.Struct({
   id: uuid,
   text: Schema.String.check(Schema.isMaxLength(4000)),

@@ -5,6 +5,7 @@ import {
   FriendName,
   FriendPublicName,
   friendInviteUrl,
+  waitingSuggestions,
   type EnvironmentId,
   type FriendsState,
   type ScopedThreadRef,
@@ -550,6 +551,7 @@ function Entrance({
   );
 }
 type WithHosts = Machine & { hosts: ReturnType<typeof useFriendHosts> };
+const remoteShares = (state: FriendsState) => state.mesh?.remote ?? state.offlineShares ?? [];
 function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
   const gt = useGT();
   return (
@@ -557,7 +559,6 @@ function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
     remote: NonNullable<FriendsState["mesh"]>["remote"],
     local: FriendsState["shares"] = [],
   ) => {
-    let waiting = local.reduce((n, share) => n + share.waiting, 0);
     // Prefer the source's current count when we also have a direct connection.
     const counts = new Map<string, number>();
     for (const host of hosts) {
@@ -567,11 +568,20 @@ function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
           counts.set(host.key + share.shareId + share.friendId, share.waiting);
       }
     }
-    for (const row of remote)
-      waiting += counts.get(row.machine + row.shareId + row.friendId) ?? row.waiting ?? 0;
-    return requestConfirmDialog(
-      question + (waiting ? "\n" + gt`Waiting suggestions to discard · ${{ waiting }}` : ""),
-    );
+    const { count: waiting, uncertain } =
+      state.waiting ??
+      waitingSuggestions([
+        ...local,
+        ...remote.map((row) => {
+          const current = counts.get(row.machine + row.shareId + row.friendId);
+          return current === undefined ? row : { waiting: current };
+        }),
+      ]);
+    const lines = [question];
+    if (waiting) lines.push(gt`Waiting suggestions to discard · ${{ waiting }}`);
+    if (uncertain || (!state.manage && !state.waiting))
+      lines.push(gt`The count may be out of date. Any waiting suggestions will be discarded.`);
+    return requestConfirmDialog(lines.join("\n"));
   };
 }
 export function RemoveFriend({
@@ -593,7 +603,7 @@ export function RemoveFriend({
         if (
           await confirmStop(
             gt`Remove ${{ name }} and stop sharing their threads?`,
-            state.mesh?.remote.filter((row) => row.friendId === friend.id) ?? [],
+            remoteShares(state).filter((row) => row.friendId === friend.id),
             state.shares.filter((share) => !share.gateway && share.friendId === friend.id),
           )
         )
@@ -709,7 +719,7 @@ function StopAll({ state, environmentId, hosts }: WithHosts) {
             if (
               await confirmStop(
                 gt`Stop sharing every thread on this machine?`,
-                state.mesh?.remote ?? [],
+                remoteShares(state),
                 state.shares,
               )
             )
@@ -731,7 +741,7 @@ function ManageFriends({ environmentId, state, hosts }: WithHosts) {
     <>
       {state.friends.map((f) => {
         const shares = state.shares.filter((s) => !s.gateway && s.friendId === f.id);
-        const remote = state.mesh?.remote.find((r) => r.friendId === f.id);
+        const remote = remoteShares(state).find((r) => r.friendId === f.id);
         const name = f.name ?? gt`Invitation pending`;
         return (
           <div key={f.id} className="space-y-2 border-t py-3 text-sm">

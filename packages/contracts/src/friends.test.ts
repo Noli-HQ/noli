@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { friendInviteUrl, parseFriendInvite } from "./friends.ts";
+import { friendInviteUrl, parseFriendInvite, waitingSuggestions } from "./friends.ts";
 
 const invite = {
   address: "example.demo.ts.net",
@@ -28,4 +28,13 @@ it("accepts only a complete invitation to a Funnel address", () => {
     url.replace(invite.name, "Ada%0A"),
   ])
     expect(parseFriendInvite(invalid)).toBeNull();
+});
+
+it("keeps known waiting counts and flags missing or stale reports before a stop", () => {
+  expect(waitingSuggestions([{ waiting: 1 }, { waiting: 2, waitingStale: true }])).toEqual({
+    count: 3,
+    uncertain: true,
+  });
+  expect(waitingSuggestions([{}])).toEqual({ count: 0, uncertain: true });
+  expect(waitingSuggestions([{ waiting: 0 }])).toEqual({ count: 0, uncertain: false });
 });

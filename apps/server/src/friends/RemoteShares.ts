@@ -1,5 +1,6 @@
 import {
   GuestShareId,
+  waitingSuggestions,
   type FriendsAction,
   type FriendsState,
   type FriendListing,
@@ -121,7 +122,7 @@ export const makeRemoteTitles = Effect.fn("RemoteShares.makeTitles")(function* <
   return {
     report,
     get: (row: TitleRow) => cache.get(row.id)?.current ?? row.title,
-    waiting: (row: TitleRow) => cache.get(row.id)?.waiting ?? 0,
+    waiting: (row: Pick<TitleRow, "id">) => cache.get(row.id)?.waiting ?? 0,
     forget: Effect.fn("RemoteShares.forgetTitle")(function* (id: string) {
       if (cache.delete(id)) yield* FiberMap.remove(jobs, id);
     }),
@@ -129,7 +130,10 @@ export const makeRemoteTitles = Effect.fn("RemoteShares.makeTitles")(function* <
 });
 
 export const makeRemote = Effect.fn("RemoteShares.make")(function* (
-  helperChanges: Stream.Stream<MeshControl.HelperStatus | null> | null,
+  gateway: {
+    helperChanges: Stream.Stream<MeshControl.HelperStatus | null>;
+    enabled: () => boolean;
+  } | null,
 ) {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const store = yield* FriendStore;
@@ -183,6 +187,10 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     }
     return true;
   });
+  const pending = (row: Pick<Row, "id" | "machine" | "phase">) => ({
+    waiting: titles.waiting(row),
+    ...(row.phase === "ready" && !live.get(row.machine)?.has(row.id) ? { waitingStale: true } : {}),
+  });
   const owner = Effect.gen(function* () {
     const rows = yield* all;
     const disabled = yield* readOnly(
@@ -206,7 +214,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         label: row.label,
         title: titles.get(row),
         status: readState(row),
-        waiting: titles.waiting(row),
+        ...pending(row),
       });
     }
     return { disabled, remote };
@@ -387,8 +395,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     let delay = 1000;
     let onlineSince: number | undefined;
     let ready = false;
-    while (true) {
+    while (gateway?.enabled()) {
       const helper = yield* control.status.pipe(Effect.orElseSucceed(() => null));
+      if (!gateway.enabled()) return;
       if (
         helper?.enabled &&
         helper.state === "online" &&
@@ -417,6 +426,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       yield* Effect.sleep(delay);
       delay = Math.min(10000, delay * 2);
     }
+    if (!gateway?.enabled()) return;
     const [updated] =
       yield* sql`UPDATE friend_remote SET phase=${ready ? "ready" : "failed"} WHERE id=${row.id} AND friend IS NOT NULL AND phase='checking' RETURNING id`;
     if (updated) {
@@ -440,8 +450,9 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     for (const key of statuses.keys()) if (!knownMachines.has(key)) statuses.delete(key);
     for (const key of live.keys()) if (!knownMachines.has(key)) live.delete(key);
     const toEnd = new Set<string>();
+    const enabled = gateway?.enabled();
     const checking = new Set(
-      rows.filter((r) => r.friend && r.phase === "checking").map((r) => r.id),
+      rows.filter((r) => enabled && r.friend && r.phase === "checking").map((r) => r.id),
     );
     for (const [id] of Array.from(checks))
       if (!checking.has(id)) yield* FiberMap.remove(checks, id);
@@ -449,7 +460,8 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       if (!row.friend) {
         yield* titles.forget(row.id);
         toEnd.add(row.machine);
-      } else if (row.phase === "checking")
+      } else if (!enabled) continue;
+      else if (row.phase === "checking")
         yield* FiberMap.run(checks, row.id, check(row).pipe(Effect.ignore), {
           onlyIfMissing: true,
         });
@@ -458,7 +470,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     for (const [key] of Array.from(lists))
       if (!desired.has(key) || online.has(key)) {
         yield* FiberMap.remove(lists, key);
-        live.delete(key);
+        if (live.delete(key)) yield* store.ownerChanged;
       }
     for (const key of desired)
       yield* FiberMap.run(lists, key, listen(key), { onlyIfMissing: true });
@@ -469,7 +481,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       yield* FiberMap.run(endings, key, deliverEnds(key), { onlyIfMissing: true });
     return desired.size + toEnd.size;
   });
-  if (helperChanges) {
+  if (gateway) {
     let watching = false;
     const observations = yield* FiberMap.make<string, void, never>();
     yield* initialAndChanges(transitions, undefined).pipe(
@@ -486,7 +498,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
             yield* FiberMap.run(
               observations,
               "mesh",
-              helperChanges.pipe(
+              gateway.helperChanges.pipe(
                 Stream.runForEach((status) => {
                   const current = new Set(
                     status?.peers.filter((p) => p.online).map((p) => p.instance_id),
@@ -720,9 +732,16 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
   });
   return {
     owner,
-    count: readOnly(
-      sql<{ total: number }>`SELECT COUNT(*) AS total FROM friend_remote WHERE friend IS NOT NULL`,
-    ).pipe(Effect.map((rows) => rows[0]!.total)),
+    totals: readOnly(
+      sql<
+        Pick<Row, "id" | "machine" | "phase">
+      >`SELECT id,machine,phase FROM friend_remote WHERE friend IS NOT NULL`,
+    ).pipe(
+      Effect.map((rows) => ({
+        hosted: rows.length,
+        waiting: waitingSuggestions(rows.map(pending)),
+      })),
+    ),
     view,
     manage,
     listing,
@@ -730,6 +749,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     forward,
     stopAll,
     changed,
+    sharingChanged: wake,
     removed: Effect.suspend(() => {
       for (const [key] of endings) retryEnds.add(key);
       return changed;

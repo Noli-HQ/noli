@@ -1,4 +1,5 @@
 import * as Clock from "effect/Clock";
+import * as TestClock from "effect/testing/TestClock";
 import { makeRemote } from "../friends/RemoteShares.ts";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -1215,6 +1216,56 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
   },
 );
 
+it.effect("Off suspends Check across restarts while End still runs", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const { id, friendId } = invitation;
+    yield* sql`INSERT INTO friends(id,expires,joined) VALUES(${friendId},0,1)`;
+    yield* sql`INSERT INTO friend_remote(id,machine,label,thread,friend,title,created,gateway,tailnet,phase)
+      VALUES(${id},${target.machine},'Source',${threadId},${friendId},'Thread',0,${target.gateway},${target.tailnet},'checking')`;
+    let enabled = true;
+    let checks = 0;
+    const started = yield* Deferred.make<void>();
+    const stopped = yield* Deferred.make<void>();
+    const resumed = yield* Deferred.make<void>();
+    const end = yield* Deferred.make<void>();
+    const gateway = makeRemote({ helperChanges: Stream.never, enabled: () => enabled }).pipe(
+      Effect.updateService(MeshControl.MeshControl, (control) => ({
+        ...control,
+        status: Effect.gen(function* () {
+          checks++;
+          yield* Deferred.succeed(checks === 1 ? started : resumed, undefined);
+          return yield* Effect.never;
+        }).pipe(Effect.onInterrupt(() => Deferred.succeed(stopped, undefined))),
+        shareDial: () => Deferred.succeed(end, undefined).pipe(Effect.andThen(Effect.never)),
+      })),
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const remote = yield* gateway;
+        yield* Deferred.await(started);
+        enabled = false;
+        yield* remote.sharingChanged;
+        yield* Deferred.await(stopped);
+        yield* TestClock.adjust("1 minute");
+        assert.equal(checks, 1);
+      }),
+    );
+    const now = yield* Clock.currentTimeMillis;
+    yield* sql`INSERT INTO friend_remote(id,machine,label,thread,title,created,gateway,tailnet,ended)
+      VALUES('ended',${target.machine},'Source','other','Other',${now},${target.gateway},${target.tailnet},${now})`;
+    const restarted = yield* gateway;
+    yield* Deferred.await(end);
+    yield* TestClock.adjust("1 minute");
+    assert.equal(checks, 1);
+    assert.equal((yield* restarted.owner).remote[0]?.status, "checking");
+    enabled = true;
+    yield* restarted.sharingChanged;
+    yield* Deferred.await(resumed);
+    assert.equal(checks, 2);
+  }).pipe(Effect.provide(friendsFor())),
+);
+
 it.effect("gateway settings recheck all ready shares once even without a connected friend", () => {
   let reads = 0;
   let role = "control";
@@ -1249,10 +1300,16 @@ it.effect("gateway settings recheck all ready shares once even without a connect
     }
     for (role of ["control", "", "chat"]) {
       reads = 0;
-      assert.lengthOf((yield* remote.owner).remote, role === "chat" ? 0 : 2);
+      const rows = (yield* remote.owner).remote;
+      assert.lengthOf(rows, role === "chat" ? 0 : 2);
+      assert.isTrue(rows.every((row) => row.waitingStale));
+      assert.deepEqual(yield* remote.totals, {
+        hosted: rows.length,
+        waiting: { count: 0, uncertain: rows.length > 0 },
+      });
       assert.equal(reads, 1);
     }
-    assert.equal(yield* remote.count, 0);
+    assert.equal((yield* remote.totals).hosted, 0);
     reads = 0;
     assert.isEmpty((yield* remote.owner).remote);
     assert.equal(reads, 0);
@@ -1292,7 +1349,7 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     yield* sql`UPDATE friend_attempts SET created=${reserve.issued} WHERE id=${expired.id}`;
     yield* sql`DELETE FROM friend_remote WHERE id=${expired.id}`;
     assert.deepInclude(yield* Effect.flip(remote.manage(expired)), { reason: "changed" });
-    assert.equal(yield* remote.count, 1);
+    assert.equal((yield* remote.totals).hosted, 1);
     yield* remote.manage({ ...reserve, id, friendId });
     yield* sql`UPDATE friend_remote SET created=created-600000 WHERE id=${id}`;
     yield* remote.manage({ ...reserve, id, friendId });
@@ -1308,7 +1365,7 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     yield* remote.manage(confirm);
     yield* remote.manage(confirm);
     const rows = (yield* remote.owner).remote;
-    assert.equal(yield* remote.count, 1);
+    assert.equal((yield* remote.totals).hosted, 1);
     assert.deepEqual(
       rows.map((r) => [r.friendId, r.status]),
       [[friendId, "checking"]],
