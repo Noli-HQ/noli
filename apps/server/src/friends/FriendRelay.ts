@@ -344,8 +344,8 @@ const make = Effect.gen(function* () {
     if (a.type === "forget") {
       const { address } = a;
       views.delete(address);
-      yield* delivery.forget(address);
       yield* sql`DELETE FROM friend_connections WHERE address=${address}`;
+      yield* delivery.forget(address);
       yield* PubSub.publish(refresh, undefined);
       yield* secrets.remove("friend-" + address);
       yield* secrets.remove("joining-" + address);

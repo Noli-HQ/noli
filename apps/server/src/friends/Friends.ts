@@ -211,8 +211,14 @@ const make = Effect.gen(function* () {
               if (!renameOnly) yield* PubSub.publish(switchChanged, enabled);
             }),
           );
-        yield* store.manage(input, session.meshController);
-        if (!enabled && input.type === "remove") yield* PubSub.publish(switchChanged, false);
+        return yield* store.manage(input, session.meshController).pipe(
+          Effect.tap(() =>
+            input.type === "remove" && !enabled
+              ? PubSub.publish(switchChanged, false)
+              : Effect.void,
+          ),
+          Effect.uninterruptible,
+        );
     }
   }, Effect.mapError(unavailable));
   const watch = (session: AuthenticatedSession) => {

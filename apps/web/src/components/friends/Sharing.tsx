@@ -304,15 +304,16 @@ function Entrance({
   const { act, operate } = useFriendAction(environmentId);
   const [settingUp, setSettingUp] = useState(false);
   const [name, setName] = useState(state.name);
-  const [publicName, setPublicName] = useState(
-    state.entrance.public_name ??
-      label
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .slice(0, 63)
-        .replace(/^-|-$/g, ""),
-  );
+  const [publicNameDraft, setPublicNameDraft] = useState<string>();
   const { entrance } = state;
+  const publicName =
+    (!state.enabled && !state.friends.length ? publicNameDraft : undefined) ??
+    entrance.public_name ??
+    label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .slice(0, 63)
+      .replace(/^-|-$/g, "");
   const status = {
     off: gt`Off`,
     stopping: gt`Closing the public address…`,
@@ -326,7 +327,10 @@ function Entrance({
     on: gt`${{ connected: state.connected }} connected`,
   }[entrance.state];
   const enable = async () => {
-    if (await act({ type: "enable", name: name.trim(), publicName })) setSettingUp(false);
+    if (await act({ type: "enable", name: name.trim(), publicName })) {
+      setPublicNameDraft(undefined);
+      setSettingUp(false);
+    }
   };
   const url = entrance.approval_url;
   return (
@@ -369,7 +373,7 @@ function Entrance({
               disabled={state.friends.length > 0}
               maxLength={63}
               value={publicName}
-              onChange={(e) => setPublicName(e.target.value)}
+              onChange={(e) => setPublicNameDraft(e.target.value)}
             />
           </label>
           {state.friends.length ? (

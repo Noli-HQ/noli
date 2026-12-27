@@ -179,7 +179,7 @@ it.effect(
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
-it.effect("forgetting a connection aborts an upload before the server replies", () =>
+it.effect("Forget aborts a stalled upload even when the listing already confirmed receipt", () =>
   Effect.gen(function* () {
     const { sql } = yield* FleetDatabase.FleetDatabase;
     const address = "host.example.ts.net";
@@ -201,7 +201,17 @@ it.effect("forgetting a connection aborts an upload before the server replies", 
     const shareId = GuestShareId.make("share:one");
     yield* queue.enqueue({ type: "suggest", address, shareId, suggestion }, "Review");
     const signal = yield* Deferred.await(entered);
+    yield* queue.reconcile(address, [
+      {
+        shareId,
+        title: "Review",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        answers: [{ id: shareId + ":" + suggestion.id, status: "pending" }],
+      },
+    ]);
+    assert.equal((yield* queue.snapshot)[0]?.delivery.status, "waiting");
     assert.isFalse(signal.aborted);
+    yield* sql`DELETE FROM friend_connections WHERE address=${address}`;
     yield* queue.forget(address);
     assert.isTrue(signal.aborted);
   }).pipe(Effect.provide(FleetDatabase.layerMemory)),

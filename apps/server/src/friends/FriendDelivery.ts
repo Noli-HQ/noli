@@ -28,7 +28,6 @@ type Deliver = (
   share: string,
   suggestion: FriendSuggestion | null,
 ) => Effect.Effect<void, FriendsError>;
-const key = (row: Key) => JSON.stringify([row.address, row.share, row.id]);
 
 export function deliveryStatus(row: Row, threads: FriendListing["threads"]) {
   const remote = threads.find((t) => t.shareId === row.share);
@@ -43,7 +42,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
   changed: Effect.Effect<unknown>,
 ) {
   const { sql } = yield* FleetDatabase.FleetDatabase;
-  const jobs = yield* FiberMap.make<string, void, never>();
+  const jobs = yield* FiberMap.make<Key, void, never>();
   const slots = yield* Semaphore.make(4);
   const where = ({ address, share, id }: Key) =>
     sql`address=${address} AND share=${share} AND id=${id}`;
@@ -63,7 +62,9 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
         title: r.title,
         status: r.status,
         text: r.text,
-        files: files.filter((f) => key(f) === key(r)).map((f) => f.name),
+        files: files
+          .filter((f) => f.address === r.address && f.share === r.share && f.id === r.id)
+          .map((f) => f.name),
       },
     }));
   });
@@ -113,7 +114,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
   const start = (r: Row) =>
     FiberMap.run(
       jobs,
-      key(r),
+      { address: r.address, share: r.share, id: r.id },
       slots.withPermits(1)(
         deliver(r).pipe(
           Effect.interruptible,
@@ -184,10 +185,9 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       for (const row of yield* rows) if (row.status === "pending") yield* start(row);
     }),
     forget: Effect.fn("FriendDelivery.forget")(function* (address: string) {
-      for (const row of yield* readOnly(
-        sql<Row>`SELECT * FROM friend_delivery WHERE address=${address} AND status='pending'`,
-      ))
-        yield* FiberMap.remove(jobs, key(row));
+      // A listing can confirm or retire a delivery before its HTTP reply arrives.
+      for (const [key] of Array.from(jobs))
+        if (key.address === address) yield* FiberMap.remove(jobs, key);
     }),
     reconcile: Effect.fn("FriendDelivery.reconcile")(function* (
       address: string,
