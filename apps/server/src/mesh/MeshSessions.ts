@@ -72,10 +72,10 @@ export class MeshSessions extends Context.Service<
       peer: MeshIngress.MeshPeer,
       kind?: MeshClientKind,
     ) => Effect.Effect<string, MeshSessionError>;
-    /** Ends a controller's session and closes its live connections now. Its grant is the caller's business. */
     readonly beforeRemoval: Set<
       (key: string) => Effect.Effect<void, import("@noli/contracts").FriendsError>
     >;
+    /** Ends a controller's session and closes its live connections now. Its grant is the caller's business. */
     readonly end: (controllerId: string) => Effect.Effect<void>;
   }
 >()("noli/mesh/MeshSessions") {}

@@ -226,8 +226,8 @@ export class MeshControl extends Context.Service<
     ) => Effect.Effect<NodeNet.Socket, MeshControlError>;
     /** The SSH host key a paired server's helper serves, checked by the helper against its pin. */
     readonly sshInfo: (instanceId: string) => Effect.Effect<string, MeshControlError>;
-    /** Like `dial`, to the paired server's SSH service. A chat-only grant refuses it. */
     readonly shareDial: (instanceId: string) => Effect.Effect<NodeNet.Socket, MeshControlError>;
+    /** Like `dial`, to the paired server's SSH service. A chat-only grant refuses it. */
     readonly sshDial: (instanceId: string) => Effect.Effect<NodeNet.Socket, MeshControlError>;
     /**
      * The status once its sequence number differs from `afterSeq` (0 answers at once), or
