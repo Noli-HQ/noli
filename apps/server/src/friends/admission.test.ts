@@ -13,7 +13,13 @@ import { assert, it } from "@effect/vitest";
 import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
 import { canManage, canOperate, failure, initialAndChanges } from "./FriendStore.ts";
 import { stopEntrance } from "./Friends.ts";
-import { acquireResponse, publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
+import {
+  acquireResponse,
+  publicAnswers,
+  terminalStatus,
+  readerEntries,
+  readMarkers,
+} from "./FriendRelay.ts";
 import { ownsAttachment } from "./assets.ts";
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 
@@ -192,6 +198,28 @@ it.effect(
       yield* recovered.edit({ type: "discard", address, shareId, id: suggestion.id });
       assert.isEmpty(yield* recovered.snapshot);
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
+it.effect("a restarted reader recognizes forwarded reads until the share or connection ends", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const address = "host.example.ts.net";
+    yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+    const remote = GuestShareId.make("share:remote");
+    const local = GuestShareId.make("share:local");
+    const markers = yield* readMarkers;
+    yield* markers.mark(address, remote, true);
+    yield* sql`INSERT INTO friend_opened VALUES(${address},${local})`;
+    const restarted = yield* readMarkers;
+    const saved = (yield* restarted.load).get(address)!;
+    assert.sameMembers(saved.opened, [local, remote]);
+    assert.deepEqual([...saved.forwarded], [remote]);
+    yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${remote}`;
+    yield* markers.mark(address, remote, false);
+    assert.isEmpty([...(yield* restarted.load).get(address)!.forwarded]);
+    yield* sql`DELETE FROM friend_connections WHERE address=${address}`;
+    assert.isFalse((yield* restarted.load).has(address));
+  }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
 it.effect("an older gateway cannot retire forwarded deliveries or consume a staged file", () =>

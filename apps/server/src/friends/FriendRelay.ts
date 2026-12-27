@@ -190,8 +190,47 @@ export const readerEntries = (stream: Stream.Stream<string, FriendsError>) =>
       Stream.concat(Stream.fail(failure("offline"))),
     );
   });
+export const readMarkers = Effect.gen(function* () {
+  const { sql } = yield* FleetDatabase.FleetDatabase;
+  const load = Effect.gen(function* () {
+    const rows = yield* readOnly(
+      sql<{ address: string; share: string; forwarded: number }>`
+        SELECT o.address,o.share,f.share IS NOT NULL AS forwarded
+        FROM friend_opened o LEFT JOIN friend_forwarded_reads f USING(address,share)`,
+    );
+    const result = new Map<string, { opened: GuestShareId[]; forwarded: Set<GuestShareId> }>();
+    for (const row of rows) {
+      let saved = result.get(row.address);
+      if (!saved) {
+        saved = { opened: [], forwarded: new Set() };
+        result.set(row.address, saved);
+      }
+      const id = GuestShareId.make(row.share);
+      saved.opened.push(id);
+      if (row.forwarded) saved.forwarded.add(id);
+    }
+    return result;
+  });
+  const mark = Effect.fn("FriendRelay.markOpened")(function* (
+    address: string,
+    id: GuestShareId,
+    forwarded: boolean,
+  ) {
+    const insert = sql`INSERT OR IGNORE INTO friend_opened(address,share) VALUES(${address},${id})`;
+    if (!forwarded) return yield* insert;
+    return yield* sql.withTransaction(
+      insert.pipe(
+        Effect.andThen(
+          sql`INSERT OR IGNORE INTO friend_forwarded_reads(address,share) VALUES(${address},${id})`,
+        ),
+      ),
+    );
+  });
+  return { load, mark };
+});
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
+  const markers = yield* readMarkers;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const changed = yield* PubSub.sliding<void>(1);
   const refresh = yield* PubSub.sliding<void>(1);
@@ -295,7 +334,7 @@ const make = Effect.gen(function* () {
         yield* delivery.reconcile(address, []);
         const latest = views.get(address);
         if (!latest) return;
-        views.set(address, { ...latest, status, threads: [] });
+        views.set(address, { ...latest, status, threads: [], forwarded: undefined });
         yield* PubSub.publish(changed, undefined);
         return;
       }
@@ -315,19 +354,15 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const updates = yield* PubSub.subscribe(changed);
       const rows = yield* load;
-      const opened = yield* readOnly(
-        sql<{ address: string; share: string }>`SELECT * FROM friend_opened`,
-      );
+      const opened = yield* markers.load;
       for (const address of views.keys())
         if (!rows.some((r) => r.address === address)) views.delete(address);
       for (const row of rows)
         views.set(row.address, {
           ...row,
           threads: views.get(row.address)?.threads ?? [],
-          forwarded: views.get(row.address)?.forwarded,
-          opened: opened
-            .filter((o) => o.address === row.address)
-            .map((o) => GuestShareId.make(o.share)),
+          forwarded: views.get(row.address)?.forwarded ?? opened.get(row.address)?.forwarded,
+          opened: opened.get(row.address)?.opened ?? [],
         });
       yield* Effect.forEach([...views.values()], (row) => Effect.forkScoped(follow(row)));
       return Stream.fromSubscription(updates).pipe(
@@ -380,9 +415,13 @@ const make = Effect.gen(function* () {
     if (!current || !target) return yield* failure("changed");
     if (a.type === "opened") {
       if (!current.opened.includes(shareId)) {
-        yield* sql`INSERT OR IGNORE INTO friend_opened VALUES(${address},${shareId})`;
+        yield* markers.mark(address, shareId, !!current.forwarded?.has(shareId));
         const latest = views.get(address);
-        if (!latest?.threads.some((thread) => thread.shareId === shareId)) {
+        if (
+          !latest ||
+          (!latest.forwarded?.has(shareId) &&
+            !latest.threads.some((thread) => thread.shareId === shareId))
+        ) {
           yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${shareId}`;
           return;
         }

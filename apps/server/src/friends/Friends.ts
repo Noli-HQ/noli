@@ -277,9 +277,9 @@ const make = Effect.gen(function* () {
       })),
       Stream.changes,
     );
-    const owner = Effect.gen(function* () {
+    const owner = Effect.fn("Friends.owner")(function* (key?: string) {
       const local = manage ? yield* store.owner(details) : { friends: [], shares: [] };
-      const info = details && manage ? yield* remote.owner : { disabled: [], remote: [] };
+      const info = details && manage ? yield* remote.owner(key) : { disabled: [], remote: [] };
       if (details && !manage && operate) {
         // A chat-only operator can stop all shares, but cannot see any individual grant.
         const totals = yield* remote.totals;
@@ -301,7 +301,7 @@ const make = Effect.gen(function* () {
       initialAndChanges(store.updates, undefined).pipe(
         Stream.zipLatest(identity),
         Stream.mapEffect(([, { machine }]) =>
-          owner.pipe(Effect.map((data) => ({ ...data, machine }))),
+          owner(machine?.key).pipe(Effect.map((data) => ({ ...data, machine }))),
         ),
       ),
       SubscriptionRef.changes(entrance),
@@ -309,7 +309,9 @@ const make = Effect.gen(function* () {
     ).pipe(
       Stream.map(([{ info, hosted, machine, ...data }, status, connections]): FriendsState => ({
         ...(details && operate && !machine ? { hosted } : {}),
-        ...(!machine && info.remote.length ? { offlineShares: info.remote } : {}),
+        ...(!machine && (info.remote.length || info.disabled.length)
+          ? { offlineAccess: info }
+          : {}),
         ...(machine
           ? {
               mesh: {

@@ -145,14 +145,19 @@ const remoteShares = Schema.Array(
     ...machine,
     ...share,
     friendId: uuid,
+    gateway: Schema.optionalKey(FriendCredential),
     title: Schema.String,
     waiting: Schema.optionalKey(Schema.Number),
     waitingStale: Schema.optionalKey(Schema.Boolean),
     status: Schema.Literals(["checking", "ready", "away", "update", "attention", "failed"]),
   }),
 );
+const machineAccess = {
+  disabled: Schema.Array(Schema.Struct({ ...machine, friendId: uuid })),
+  remote: remoteShares,
+};
 export const FriendsState = Schema.Struct({
-  offlineShares: Schema.optionalKey(remoteShares),
+  offlineAccess: Schema.optionalKey(Schema.Struct(machineAccess)),
   waiting: Schema.optionalKey(Schema.Struct({ count: Schema.Number, uncertain: Schema.Boolean })),
   hosted: Schema.optionalKey(Schema.Number),
   mesh: Schema.optionalKey(
@@ -161,8 +166,7 @@ export const FriendsState = Schema.Struct({
       tailnet: Schema.String,
       online: Schema.Boolean,
       hosted: Schema.Number,
-      disabled: Schema.Array(Schema.Struct({ ...machine, friendId: uuid })),
-      remote: remoteShares,
+      ...machineAccess,
     }),
   ),
   allowed: Schema.Boolean,

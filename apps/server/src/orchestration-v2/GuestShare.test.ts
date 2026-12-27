@@ -985,13 +985,13 @@ it.effect.each(["machine", "controller", "all", "unrelated"] as const)(
       if (stop === "unrelated") {
         assert.isTrue(Result.isSuccess(result));
         yield* request;
-        assert.lengthOf((yield* remote.owner).remote, 1);
+        assert.lengthOf((yield* remote.owner()).remote, 1);
         return;
       }
       assert.isTrue(Result.isFailure(result));
       assert.deepInclude(yield* Effect.flip(request), { reason: "changed" });
       assert.isEmpty(yield* store.readFriends);
-      assert.isEmpty((yield* remote.owner).remote);
+      assert.isEmpty((yield* remote.owner()).remote);
     }).pipe(Effect.provide(friendsFor(lookup.status)));
   },
 );
@@ -1258,11 +1258,68 @@ it.effect("Off suspends Check across restarts while End still runs", () =>
     yield* Deferred.await(end);
     yield* TestClock.adjust("1 minute");
     assert.equal(checks, 1);
-    assert.equal((yield* restarted.owner).remote[0]?.status, "checking");
+    assert.equal((yield* restarted.owner()).remote[0]?.status, "checking");
     enabled = true;
     yield* restarted.sharingChanged;
     yield* Deferred.await(resumed);
     assert.equal(checks, 2);
+  }).pipe(Effect.provide(friendsFor())),
+);
+
+it.effect("an offline gateway can block one source and retry End without affecting the other", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const { friendId } = invitation;
+    const other = "e".repeat(64);
+    yield* sql`INSERT INTO friends(id,expires,joined) VALUES(${friendId},0,1)`;
+    const now = yield* Clock.currentTimeMillis;
+    for (const [machine, label, id] of [
+      [target.machine, "Studio", invitation.id],
+      [other, "Office", "61c3c2f3-d01a-484b-a3ea-92cc18a20a42"],
+    ] as const) {
+      yield* sql`INSERT INTO friend_remote(id,machine,label,thread,friend,title,created,gateway,tailnet,phase,reported)
+        VALUES(${id},${machine},${label},${threadId},${friendId},'Thread',${now},${target.gateway},${target.tailnet},'ready',1)`;
+    }
+    const first = yield* Deferred.make<string>();
+    const retry = yield* Deferred.make<string>();
+    let online = false;
+    const remote = yield* makeRemote({ helperChanges: Stream.never, enabled: () => true }).pipe(
+      Effect.updateService(MeshControl.MeshControl, (control) => ({
+        ...control,
+        status: Effect.fail(new MeshControl.MeshHelperUnavailableError({})),
+        shareDial: (key) =>
+          online
+            ? Deferred.succeed(retry, key).pipe(Effect.andThen(Effect.never))
+            : Deferred.succeed(first, key).pipe(
+                Effect.andThen(Effect.fail(new MeshControl.MeshHelperUnavailableError({}))),
+              ),
+      })),
+    );
+    const block = {
+      type: "allowMachine",
+      friendId,
+      machine: target.machine,
+      label: "Studio",
+    } as const;
+    yield* remote.manage({ ...block, allowed: false });
+    assert.equal(yield* Deferred.await(first), target.machine);
+    const offline = yield* remote.owner();
+    assert.deepEqual(offline.disabled, [{ friendId, machine: target.machine, label: "Studio" }]);
+    assert.deepEqual(
+      offline.remote.map((r) => [r.machine, r.gateway]),
+      [[other, target.gateway]],
+    );
+    online = true;
+    yield* TestClock.adjust("1 second");
+    assert.equal(yield* Deferred.await(retry), target.machine);
+    yield* remote.manage({ ...block, allowed: true });
+    const restored = yield* remote.owner(target.gateway);
+    assert.isEmpty(restored.disabled);
+    assert.deepEqual(
+      restored.remote.map((r) => r.machine),
+      [other],
+    );
+    assert.isUndefined(restored.remote[0]?.gateway);
   }).pipe(Effect.provide(friendsFor())),
 );
 
@@ -1300,7 +1357,7 @@ it.effect("gateway settings recheck all ready shares once even without a connect
     }
     for (role of ["control", "", "chat"]) {
       reads = 0;
-      const rows = (yield* remote.owner).remote;
+      const rows = (yield* remote.owner()).remote;
       assert.lengthOf(rows, role === "chat" ? 0 : 2);
       assert.isTrue(rows.every((row) => row.waitingStale));
       assert.deepEqual(yield* remote.totals, {
@@ -1311,7 +1368,7 @@ it.effect("gateway settings recheck all ready shares once even without a connect
     }
     assert.equal((yield* remote.totals).hosted, 0);
     reads = 0;
-    assert.isEmpty((yield* remote.owner).remote);
+    assert.isEmpty((yield* remote.owner()).remote);
     assert.equal(reads, 0);
   }).pipe(Effect.provide(friendsFor(status)));
 });
@@ -1359,12 +1416,12 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     assert.isAtLeast(renewed!.created, reserve.issued);
     silent = true;
     yield* remote.recheck(new Set([oldFriend]));
-    assert.lengthOf((yield* remote.owner).remote, 2);
+    assert.lengthOf((yield* remote.owner()).remote, 2);
     silent = false;
     const confirm = { type: "confirm", ...target, id, replaces: before } as const;
     yield* remote.manage(confirm);
     yield* remote.manage(confirm);
-    const rows = (yield* remote.owner).remote;
+    const rows = (yield* remote.owner()).remote;
     assert.equal((yield* remote.totals).hosted, 1);
     assert.deepEqual(
       rows.map((r) => [r.friendId, r.status]),

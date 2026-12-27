@@ -551,7 +551,7 @@ function Entrance({
   );
 }
 type WithHosts = Machine & { hosts: ReturnType<typeof useFriendHosts> };
-const remoteShares = (state: FriendsState) => state.mesh?.remote ?? state.offlineShares ?? [];
+const remoteShares = (state: FriendsState) => (state.mesh ?? state.offlineAccess)?.remote ?? [];
 function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
   const gt = useGT();
   return (
@@ -564,8 +564,8 @@ function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
     for (const host of hosts) {
       if (!host.key || !host.state) continue;
       for (const share of host.state.shares) {
-        if (share.gateway && share.gateway === state.mesh?.key)
-          counts.set(host.key + share.shareId + share.friendId, share.waiting);
+        if (share.gateway)
+          counts.set(share.gateway + host.key + share.shareId + share.friendId, share.waiting);
       }
     }
     const { count: waiting, uncertain } =
@@ -573,8 +573,9 @@ function useConfirmStop(hosts: WithHosts["hosts"], state: FriendsState) {
       waitingSuggestions([
         ...local,
         ...remote.map((row) => {
-          const current = counts.get(row.machine + row.shareId + row.friendId);
-          return current === undefined ? row : { waiting: current };
+          const gateway = row.gateway ?? state.mesh?.key;
+          const current = gateway && counts.get(gateway + row.machine + row.shareId + row.friendId);
+          return typeof current === "number" ? { waiting: current } : row;
         }),
       ]);
     const lines = [question];
@@ -623,21 +624,22 @@ function MachineAccess({
   const gt = useGT();
   const { act, operate } = useFriendAction(environmentId);
   const confirmStop = useConfirmStop(hosts, state);
-  const mesh = state.mesh;
-  if (!mesh) return null;
+  const access = state.mesh ?? state.offlineAccess;
+  if (!access) return null;
   const sources = new Map<string, string>();
-  for (const row of [...mesh.remote, ...mesh.disabled])
+  for (const row of [...access.remote, ...access.disabled])
     if (row.friendId === friendId) sources.set(row.machine, row.label);
-  for (const h of hosts)
-    if (h.key && h.key !== mesh.key && h.state?.mesh && h.state.allowed)
-      sources.set(h.key, h.label);
+  if (state.mesh)
+    for (const h of hosts)
+      if (h.key && h.key !== state.mesh.key && h.state?.mesh && h.state.allowed)
+        sources.set(h.key, h.label);
   return (
     <>
       {Array.from(sources, ([machine, label]) => {
-        const blocked = mesh.disabled.some(
+        const blocked = access.disabled.some(
           (row) => row.machine === machine && row.friendId === friendId,
         );
-        const shares = mesh.remote.filter(
+        const shares = access.remote.filter(
           (row) => row.friendId === friendId && row.machine === machine,
         );
         return (
@@ -668,35 +670,38 @@ function MachineAccess({
                 }}
               />
             </div>
-            {shares.map((row) => (
-              <div key={row.shareId} className="flex items-center gap-2 ps-3 text-xs">
-                <span className="me-auto truncate">{row.title}</span>
-                <span className="text-muted-foreground">
-                  {row.status === "checking"
-                    ? gt`Checking…`
-                    : row.status === "away"
-                      ? gt`Away`
-                      : row.status === "attention"
-                        ? gt`Needs attention`
-                        : row.status === "update"
-                          ? gt`Update required`
-                          : row.status === "failed"
-                            ? gt`Connection failed`
-                            : gt`Ready`}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={!operate}
-                  onClick={async () => {
-                    if (await confirmStop(gt`Stop sharing this thread?`, [row]))
-                      await act({ type: "cancel", gateway: mesh.key, id: row.shareId });
-                  }}
-                >
-                  <T>Stop sharing</T>
-                </Button>
-              </div>
-            ))}
+            {shares.map((row) => {
+              const gateway = row.gateway ?? state.mesh?.key;
+              return (
+                <div key={row.shareId} className="flex items-center gap-2 ps-3 text-xs">
+                  <span className="me-auto truncate">{row.title}</span>
+                  <span className="text-muted-foreground">
+                    {row.status === "checking"
+                      ? gt`Checking…`
+                      : row.status === "away" || (row.status === "ready" && !state.mesh?.online)
+                        ? gt`Away`
+                        : row.status === "attention"
+                          ? gt`Needs attention`
+                          : row.status === "update"
+                            ? gt`Update required`
+                            : row.status === "failed"
+                              ? gt`Connection failed`
+                              : gt`Ready`}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={!operate || !gateway}
+                    onClick={async () => {
+                      if (gateway && (await confirmStop(gt`Stop sharing this thread?`, [row])))
+                        await act({ type: "cancel", gateway, id: row.shareId });
+                    }}
+                  >
+                    <T>Stop sharing</T>
+                  </Button>
+                </div>
+              );
+            })}
           </div>
         );
       })}

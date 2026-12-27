@@ -191,7 +191,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     waiting: titles.waiting(row),
     ...(row.phase === "ready" && !live.get(row.machine)?.has(row.id) ? { waitingStale: true } : {}),
   });
-  const owner = Effect.gen(function* () {
+  const owner = Effect.fn("RemoteShares.owner")(function* (currentKey?: string) {
     const rows = yield* all;
     const disabled = yield* readOnly(
       sql<State["disabled"][number]>`SELECT friend AS friendId,machine,label FROM friend_disabled`,
@@ -210,6 +210,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       remote.push({
         friendId: row.friend,
         shareId: GuestShareId.make(row.id),
+        ...(currentKey !== row.gateway ? { gateway: row.gateway } : {}),
         machine: row.machine,
         label: row.label,
         title: titles.get(row),
