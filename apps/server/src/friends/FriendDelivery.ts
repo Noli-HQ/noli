@@ -30,7 +30,6 @@ type Deliver = (
   address: string,
   share: string,
   suggestion: FriendSuggestion | null,
-  forwarded: boolean,
 ) => Effect.Effect<void, FriendsError>;
 
 export function deliveryStatus(row: Row, threads: FriendListing["threads"]) {
@@ -99,15 +98,15 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
       row.address,
       row.share,
       row.id === "leave" ? null : { id: row.id, text: row.text, files },
-      !!row.forwarded,
     ).pipe(Effect.result);
-    if (row.forwarded && Result.isFailure(result) && result.failure.reason === "update")
-      return "wait";
+    const legacyMiss = Result.isFailure(result) && result.failure.reason === "update";
+    if (legacyMiss && row.forwarded) return "wait";
     if (Result.isFailure(result) && result.failure.reason === "offline" && row.id !== "leave")
       return yield* result.failure;
     const ended =
-      Result.isFailure(result) &&
-      (result.failure.reason === "removed" || result.failure.reason === "changed");
+      legacyMiss ||
+      (Result.isFailure(result) &&
+        (result.failure.reason === "removed" || result.failure.reason === "changed"));
     const next = ended
       ? row.id === "leave"
         ? null
@@ -117,7 +116,19 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
         : row.id === "leave"
           ? null
           : "waiting";
-    yield* sql.withTransaction(transition(row, next));
+    const wait = yield* sql.withTransaction(
+      Effect.gen(function* () {
+        // A split listing may have identified this older delivery while its upload was in flight.
+        if (legacyMiss) {
+          const [forwarded] = yield* sql`SELECT 1 FROM friend_delivery
+            WHERE ${where(row)} AND status='pending' AND forwarded=1`;
+          if (forwarded) return true;
+        }
+        yield* transition(row, next);
+        return false;
+      }),
+    );
+    if (wait) return "wait";
     yield* changed;
   });
   // A rolled-back gateway cannot say whether a remote share ended. Subscribe
@@ -126,7 +137,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
   const upload = Effect.fn("FriendDelivery.upload")(function* (row: Row) {
     for (;;) {
       const ready = Deferred.makeUnsafe<void>();
-      if (row.forwarded) listings.set(row, ready);
+      listings.set(row, ready);
       if ((yield* slots.withPermits(1)(deliver(row))) !== "wait") return;
       yield* Deferred.await(ready);
     }
@@ -218,17 +229,23 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     reconcile: Effect.fn("FriendDelivery.reconcile")(function* (
       address: string,
       threads: FriendListing["threads"],
-      includesForwarded = true,
+      forwarded: ReadonlySet<string> | undefined,
     ) {
       const pending = yield* readOnly(
         sql<Row>`SELECT * FROM friend_delivery WHERE address=${address} AND status<>'unsent'`,
       );
+      if (forwarded?.size) {
+        const learned = pending.filter((r) => !r.forwarded && forwarded.has(r.share));
+        if (learned.length)
+          yield* sql`UPDATE friend_delivery SET forwarded=1 WHERE address=${address}
+            AND forwarded=0 AND share IN ${sql.in(learned.map((r) => r.share))}`;
+      }
       for (const row of pending) {
-        if (row.forwarded && !includesForwarded) continue;
+        if (row.forwarded && !forwarded) continue;
         const next = deliveryStatus(row, threads);
         if (next !== row.status) yield* sql.withTransaction(transition(row, next));
       }
-      if (includesForwarded)
+      if (forwarded)
         for (const [row, ready] of listings)
           if (row.address === address) yield* Deferred.succeed(ready, undefined);
     }),

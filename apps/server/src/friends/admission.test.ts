@@ -190,7 +190,7 @@ it.effect(
       yield* recovered.resume;
       yield* Deferred.await(sent);
       assert.equal((yield* recovered.snapshot)[0]?.delivery.status, "waiting");
-      yield* recovered.reconcile(address, []);
+      yield* recovered.reconcile(address, [], new Set());
       assert.deepInclude((yield* recovered.snapshot)[0]?.delivery, {
         status: "unsent",
         text: suggestion.text,
@@ -241,62 +241,75 @@ it.effect("a restarted reader recognizes forwarded reads until the share or conn
   }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
-it.effect("an older gateway cannot retire forwarded deliveries or consume a staged file", () =>
-  Effect.gen(function* () {
-    const { sql } = yield* FleetDatabase.FleetDatabase;
-    const address = "host.example.ts.net";
-    yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
-    const shareId = GuestShareId.make("share:remote");
-    const suggestion = {
-      id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
-      text: "Please review",
-      files: [{ name: "demo.txt", mimeType: "text/plain", data: "eA==" }],
-    };
-    const input = { type: "suggest", address, shareId, suggestion } as const;
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        const staged = yield* makeDelivery(() => Effect.never, Effect.void);
-        yield* staged.enqueue(input, "Review", true);
-      }),
-    );
-    const older = yield* Deferred.make<void>();
-    const replied = yield* Deferred.make<void>();
-    let attempts = 0;
-    const queue = yield* makeDelivery(
-      (_address, _id, body, forwarded) =>
+it.effect.each(["current", "legacy failed", "legacy in flight"] as const)(
+  "an older gateway preserves a %s forwarded delivery and its staged file",
+  (mode) =>
+    Effect.gen(function* () {
+      const { sql } = yield* FleetDatabase.FleetDatabase;
+      const address = "host.example.ts.net";
+      yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+      const shareId = GuestShareId.make("share:remote");
+      const suggestion = {
+        id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
+        text: "Please review",
+        files: [{ name: "demo.txt", mimeType: "text/plain", data: "eA==" }],
+      };
+      const input = { type: "suggest", address, shareId, suggestion } as const;
+      const thread = { shareId, title: "Review", updatedAt: "now" };
+      const forwarded = new Set([shareId]);
+      yield* Effect.scoped(
         Effect.gen(function* () {
-          assert.isTrue(forwarded);
-          assert.deepEqual(body, suggestion);
-          if (++attempts === 1) {
-            yield* Deferred.succeed(older, undefined);
-            return yield* failure("update");
+          const staged = yield* makeDelivery(() => Effect.never, Effect.void);
+          yield* staged.enqueue(input, "Review", mode === "current");
+          if (mode === "legacy failed") {
+            yield* sql`UPDATE friend_delivery SET status='failed' WHERE address=${address}`;
+            yield* staged.reconcile(address, [thread], forwarded);
+            yield* staged.reconcile(address, [], undefined);
+            assert.equal((yield* staged.snapshot)[0]?.delivery.status, "failed");
+            yield* staged.edit({ type: "retry", address, shareId, id: suggestion.id });
           }
         }),
-      Deferred.succeed(replied, undefined),
-    );
-    yield* queue.resume;
-    yield* Deferred.await(older);
-    yield* queue.reconcile(address, [], false);
-    assert.equal((yield* queue.snapshot)[0]?.delivery.status, "pending");
-    assert.equal(attempts, 1);
-    const thread = { shareId, title: "Review", updatedAt: "now" };
-    yield* queue.reconcile(address, [thread], true);
-    yield* Deferred.await(replied);
-    yield* queue.reconcile(address, [], false);
-    assert.equal((yield* queue.snapshot)[0]?.delivery.status, "waiting");
-    yield* queue.reconcile(
-      address,
-      [
-        {
-          ...thread,
-          answers: [{ id: shareId + ":" + suggestion.id, status: "sent" }],
-        },
-      ],
-      true,
-    );
-    assert.isEmpty(yield* queue.snapshot);
-    assert.equal(attempts, 2);
-  }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+      );
+      const older = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const replied = yield* Deferred.make<void>();
+      let attempts = 0;
+      const queue = yield* makeDelivery(
+        (_address, _id, body) =>
+          Effect.gen(function* () {
+            assert.deepEqual(body, suggestion);
+            if (++attempts === 1) {
+              yield* Deferred.succeed(older, undefined);
+              if (mode === "legacy in flight") yield* Deferred.await(release);
+              return yield* failure("update");
+            }
+          }),
+        Deferred.succeed(replied, undefined),
+      );
+      yield* queue.resume;
+      yield* Deferred.await(older);
+      if (mode === "legacy in flight") yield* queue.reconcile(address, [thread], forwarded);
+      yield* queue.reconcile(address, [], undefined);
+      assert.equal((yield* queue.snapshot)[0]?.delivery.status, "pending");
+      assert.equal(attempts, 1);
+      yield* Deferred.succeed(release, undefined);
+      yield* queue.reconcile(address, [thread], forwarded);
+      yield* Deferred.await(replied);
+      yield* queue.reconcile(address, [], undefined);
+      assert.equal((yield* queue.snapshot)[0]?.delivery.status, "waiting");
+      yield* queue.reconcile(
+        address,
+        [
+          {
+            ...thread,
+            answers: [{ id: shareId + ":" + suggestion.id, status: "sent" }],
+          },
+        ],
+        forwarded,
+      );
+      assert.isEmpty(yield* queue.snapshot);
+      assert.equal(attempts, 2);
+    }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
 it.effect("Forget aborts a stalled upload even when the listing already confirmed receipt", () =>
@@ -321,14 +334,18 @@ it.effect("Forget aborts a stalled upload even when the listing already confirme
     const shareId = GuestShareId.make("share:one");
     yield* queue.enqueue({ type: "suggest", address, shareId, suggestion }, "Review");
     const signal = yield* Deferred.await(entered);
-    yield* queue.reconcile(address, [
-      {
-        shareId,
-        title: "Review",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        answers: [{ id: shareId + ":" + suggestion.id, status: "pending" }],
-      },
-    ]);
+    yield* queue.reconcile(
+      address,
+      [
+        {
+          shareId,
+          title: "Review",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          answers: [{ id: shareId + ":" + suggestion.id, status: "pending" }],
+        },
+      ],
+      new Set(),
+    );
     assert.equal((yield* queue.snapshot)[0]?.delivery.status, "waiting");
     assert.isFalse(signal.aborted);
     yield* sql`DELETE FROM friend_connections WHERE address=${address}`;

@@ -86,7 +86,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
   path: string,
   credential: string | undefined,
   body?: string,
-  forwarded = false,
+  purpose?: "delivery",
 ) {
   if (!validAddress(address)) return yield* failure("invalid");
   const response = yield* acquireResponse(
@@ -140,7 +140,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
     case 429:
       return yield* failure("busy");
     case 404:
-      if (forwarded && response.headers["noli-friend-mesh"] !== "1")
+      if (purpose === "delivery" && response.headers["noli-friend-mesh"] !== "1")
         return yield* failure("update");
       return yield* failure("changed");
     default:
@@ -268,14 +268,14 @@ const make = Effect.gen(function* () {
     return Buffer.from(value.value).toString("hex");
   });
   const delivery = yield* makeDelivery(
-    Effect.fn("FriendRelay.deliver")(function* (address, share, suggestion, forwarded) {
+    Effect.fn("FriendRelay.deliver")(function* (address, share, suggestion) {
       const token = yield* credential(address);
       yield* open(
         address,
         (suggestion ? "/suggest?" : "/leave?") + new URLSearchParams({ share }),
         token,
         suggestion ? yield* encodeSuggestion(suggestion) : "{}",
-        forwarded,
+        "delivery",
       ).pipe(Effect.scoped);
     }, Effect.mapError(unavailable)),
     PubSub.publish(changed, undefined),
@@ -313,7 +313,7 @@ const make = Effect.gen(function* () {
             classifyReads = false;
           }
           const threads = list.forwarded ? [...list.forwarded, ...list.threads] : list.threads;
-          yield* delivery.reconcile(address, threads, list.forwarded !== undefined);
+          yield* delivery.reconcile(address, threads, forwarded);
           const latest = views.get(address);
           if (!latest) return;
           const shared = new Set(threads.map((thread) => thread.shareId));
@@ -360,7 +360,7 @@ const make = Effect.gen(function* () {
         const latest = views.get(address);
         if (!latest) return;
         views.set(address, { ...latest, status, threads: [], opened: [], forwarded: undefined });
-        yield* delivery.reconcile(address, []);
+        yield* delivery.reconcile(address, [], new Set());
         yield* PubSub.publish(changed, undefined);
         return;
       }
