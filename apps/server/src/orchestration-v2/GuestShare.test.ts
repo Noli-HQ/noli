@@ -8,6 +8,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnItemId,
 } from "@noli/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -25,7 +26,8 @@ import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { sharedProjection } from "../friends/timeline.ts";
+import { guestShareAfterCancelledSend } from "./GuestShareDecider.ts";
+import { sharedProjection, sharedItem } from "../friends/timeline.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -163,6 +165,40 @@ it.effect("redeems a guest link once and sends each guest message once, with its
       projection.thread.guestShare?.messages.map((message) => message.status),
       ["sent"],
     );
+    const cancelled = guestShareAfterCancelledSend(
+      projection.thread,
+      { shareId, guestMessageId },
+      now,
+    );
+    assert.equal(cancelled.guestShare?.messages[0]?.status, "dismissed");
+    assert.equal(
+      guestShareAfterCancelledSend(cancelled, { shareId, guestMessageId }, now),
+      cancelled,
+    );
+    const secret = sharedItem({
+      id: TurnItemId.make("owner-secret"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      parentItemId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      ordinal: 0,
+      status: "pending",
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "secret_request",
+      delivery: "file",
+      label: "Private",
+      reason: "Owner only",
+      secretStatus: "pending",
+      url: "https://example.invalid/private",
+    });
+    assert.equal(secret.type, "system_notice");
+    assert.notInclude(JSON.stringify(secret), "private");
     const sent = projection.messages.find((message) => message.id === MessageId.make("send-1"));
     assert.equal(
       sent?.text,
@@ -271,27 +307,31 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
 );
 
-const layerFriends = FriendStore.layer.pipe(
-  Layer.provide(FleetDatabase.layerMemory),
-  Layer.provide(
-    MeshControl.layer.pipe(
-      Layer.provide(
-        Layer.succeed(
-          MeshPaths.MeshPaths,
-          MeshPaths.deriveMeshPaths({ stateDir: "friends-test", runtimeDir: undefined }),
+const friendsFor = (status?: MeshControl.MeshControl["Service"]["status"]) =>
+  FriendStore.layer.pipe(
+    Layer.updateService(MeshControl.MeshControl, (control) =>
+      status ? { ...control, status } : control,
+    ),
+    Layer.provide(FleetDatabase.layerMemory),
+    Layer.provide(
+      MeshControl.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            MeshPaths.MeshPaths,
+            MeshPaths.deriveMeshPaths({ stateDir: "friends-test", runtimeDir: undefined }),
+          ),
         ),
       ),
     ),
-  ),
-  Layer.provide(
-    ThreadManagement.layer.pipe(
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+    Layer.provide(
+      ThreadManagement.layer.pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      ),
     ),
-  ),
-  Layer.provideMerge(layerTest),
-  Layer.provide(NodeCrypto.layer),
-);
+    Layer.provideMerge(layerTest),
+    Layer.provide(NodeCrypto.layer),
+  );
 
 it.effect(
   "a renewed invitation admits one credential, permits its retry and revokes it on removal",
@@ -337,5 +377,80 @@ it.effect(
       assert.isUndefined(store.authenticate(winner.credential));
       assert.isTrue(Result.isFailure(yield* Effect.result(store.admit(friendId, id))));
       assert.isTrue(Result.isFailure(yield* Effect.result(store.join(winner))));
-    }).pipe(Effect.provide(layerFriends)),
+    }).pipe(Effect.provide(friendsFor())),
+);
+
+it.effect("Stop closes a share after a separate restore loses its fleet row", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    const orchestrator = yield* setup;
+    yield* store.resolve({ type: "stop", threadId, shareId });
+    assert.isNull((yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare);
+  }).pipe(Effect.provide(friendsFor())),
+);
+
+it.effect.each(["removed", "repaired", "chat-only"] as const)(
+  "a quiet helper preserves the grant, then revokes it when %s",
+  (change) => {
+    const peer = { controllerId: "a".repeat(64), generation: "one", role: "control" };
+    const granted = {
+      controller_id: peer.controllerId,
+      generation: peer.generation,
+      role: peer.role,
+      name: "Controller",
+      created_ms: 0,
+      request_id: "one",
+    };
+    let controllers = [granted];
+    let silent = false;
+    const status = Effect.suspend(() =>
+      silent
+        ? Effect.fail(new MeshControl.MeshHelperUnavailableError({}))
+        : Effect.succeed({
+            enabled: true,
+            state: "online",
+            instance_id: "demo",
+            name: "Demo",
+            auth_url: null,
+            error: null,
+            peers: [],
+            servers: [],
+            pairings: [],
+            controllers,
+          }),
+    );
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      yield* setup;
+      const id = "21c3c2f3-d01a-484b-a3ea-92cc18a20a42";
+      const friendId = "0ee5647a-8085-4eff-b30c-9a0815ab7c97";
+      yield* store.manage(
+        { type: "share", id, friendId, threadId, secret: "a".repeat(32), replaces: shareId },
+        peer,
+      );
+      const dropped = new Set<string>();
+      store.subscribers.add((_, share) => {
+        if (share) dropped.add(share);
+      });
+      silent = true;
+      assert.isTrue(Result.isFailure(yield* Effect.result(store.admit(friendId, id))));
+      assert.isEmpty(dropped);
+      assert.lengthOf(yield* store.list(), 1);
+      silent = false;
+      yield* store.admit(friendId, id);
+      controllers =
+        change === "removed"
+          ? []
+          : [
+              {
+                ...granted,
+                ...(change === "repaired" ? { generation: "two" } : { role: "chat" }),
+              },
+            ];
+      yield* store.recheck(friendId);
+      assert.isTrue(dropped.has(id));
+      assert.isEmpty(yield* store.list());
+      assert.isNull((yield* store.readFriends)[0]?.invite);
+    }).pipe(Effect.provide(friendsFor(status)));
+  },
 );

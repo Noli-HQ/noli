@@ -184,10 +184,34 @@ export function sharedItem(item: Item): Item {
     case "assistant_message":
       return { ...item, ...base, attachments: item.attachments?.map(sharedAttachment) };
     case "notification":
+      return {
+        ...item,
+        ...base,
+        source: "childThreadId" in item.source ? { kind: "subagent" } : item.source,
+      };
+    case "user_input_request": {
+      const answer = item.questionAnswer;
+      return {
+        ...item,
+        ...base,
+        ...(answer
+          ? {
+              questionAnswer: {
+                ...answer,
+                attachmentsByQuestionId: Object.fromEntries(
+                  Object.entries(answer.attachmentsByQuestionId).map(([id, files]) => [
+                    id,
+                    files.map(({ source: _source, ...attachment }) => attachment),
+                  ]),
+                ),
+              },
+            }
+          : {}),
+      };
+    }
     case "reasoning":
     case "proposed_plan":
     case "todo_list":
-    case "user_input_request":
     case "file_change":
     case "command_execution":
     case "file_search":

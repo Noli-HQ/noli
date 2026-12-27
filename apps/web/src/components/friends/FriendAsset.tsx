@@ -132,14 +132,23 @@ export function FriendMedia({
         name={gt`Viewed image`}
       />
     );
-  if (item.type !== "user_message" && item.type !== "assistant_message") return null;
+  if (
+    item.type !== "user_message" &&
+    item.type !== "assistant_message" &&
+    item.type !== "user_input_request"
+  )
+    return null;
+  const attachments =
+    item.type === "user_input_request"
+      ? Object.values(item.questionAnswer?.attachmentsByQuestionId ?? {}).flat()
+      : item.attachments;
   const sources =
     item.type === "assistant_message" && !item.streaming && item.text.length < 120000
       ? chatMarkdownImageSources(item.text).filter((s) => !/^https?:|^data:/i.test(s))
       : [];
   return (
     <>
-      {item.attachments?.map((file) => (
+      {attachments?.map((file) => (
         <FriendAsset
           key={file.id}
           target={target}

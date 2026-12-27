@@ -381,8 +381,15 @@ export function ViewedImagesTimelineRow({
 }: {
   row: Extract<TimelineRow, { kind: "viewed-images" }>;
 }) {
-  const { threadRef, workspaceRoot, onImageExpand } = use(TimelineRowCtx);
-  if (!threadRef) return null;
+  const { threadRef, workspaceRoot, onImageExpand, turnItemSource } = use(TimelineRowCtx);
+  if (!threadRef)
+    return turnItemSource?.media ? (
+      <div className="flex flex-wrap items-start gap-2 px-0.5">
+        {row.images.map(({ item, pending }) =>
+          item && !pending ? turnItemSource.media?.(item) : null,
+        )}
+      </div>
+    ) : null;
   return (
     <div className="flex flex-wrap items-start gap-2 px-0.5" data-image-gallery>
       {row.images.map(({ path, pending }) => {
@@ -666,17 +673,26 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     item !== undefined &&
     (turnItemNeedsDetailFetch(item) ||
       (fileRead && item.type === "dynamic_tool" && item.output != null));
+  const remoteImage = viewedImagePath && ctx.turnItemSource?.media && item;
   const canExpandProjectedItem = labelOnly
     ? expanded || labelCutOff
     : plainOutput !== undefined
-      ? Boolean(plainOutput || viewedImage || workEntry.questionAnswer || showsPlainToolOutput)
+      ? Boolean(
+          plainOutput ||
+          remoteImage ||
+          viewedImage ||
+          workEntry.questionAnswer ||
+          showsPlainToolOutput,
+        )
       : item === undefined
         ? canExpand
         : isReasoning
           ? Boolean(
               workEntry.detail?.trim() || (item.type === "reasoning" && item.textOmitted === true),
             )
-          : Boolean(viewedImage || workEntry.questionAnswer || inspectorHasDetail(item));
+          : Boolean(
+              remoteImage || viewedImage || workEntry.questionAnswer || inspectorHasDetail(item),
+            );
   const iconWrapperClass = cn(
     "flex size-4 items-center justify-center",
     showWarningIndicator
@@ -891,6 +907,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       {(expanded || ctx.findActive) && workEntry.questionAnswer ? (
         <QuestionAnswerHistory
           answer={workEntry.questionAnswer}
+          remote={item ? ctx.turnItemSource?.media?.(item) : undefined}
           questions={userInputRequestQuestions(workEntry.structuredPayload)}
           hidden={!expanded}
           revealRef={findRevealRef(() => {
@@ -941,11 +958,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
 }
 
 function QuestionAnswerHistory({
+  remote,
   answer,
   questions,
   hidden,
   revealRef,
 }: {
+  remote: import("react").ReactNode;
   answer: import("@noli/contracts").UserInputAttachmentAnswerPayload;
   questions: ReturnType<typeof userInputRequestQuestions>;
   hidden: boolean;
@@ -958,7 +977,7 @@ function QuestionAnswerHistory({
     _tag: "attachment" as const,
     attachmentId: attachment.id,
   }));
-  const urls = useAssetUrls(activeThreadEnvironmentId, resources);
+  const urls = useAssetUrls(activeThreadEnvironmentId, remote ? [] : resources);
   return (
     // Mounted while find is open so a collapsed card's matches exist; `beforematch` does not bubble.
     <div
@@ -968,6 +987,7 @@ function QuestionAnswerHistory({
       onClick={stopRowToggle}
       data-thread-find-text="true"
     >
+      {remote}
       {entries.map((entry) => {
         return (
           <div key={entry.id} className="space-y-1">
@@ -980,28 +1000,29 @@ function QuestionAnswerHistory({
               <p className="ms-3 whitespace-pre-wrap text-sm text-muted-foreground">{entry.text}</p>
             ) : null}
             <div className="flex flex-wrap gap-2">
-              {entry.attachments.map((attachment) => {
-                const url = urls[attachments.indexOf(attachment)];
-                return (
-                  <a
-                    key={attachment.id}
-                    href={url ?? undefined}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-sm underline"
-                  >
-                    {attachment.type === "image" && url ? (
-                      <img
-                        src={url}
-                        alt={attachment.name}
-                        className="h-20 max-w-32 rounded object-contain"
-                      />
-                    ) : (
-                      attachment.name
-                    )}
-                  </a>
-                );
-              })}
+              {!remote &&
+                entry.attachments.map((attachment) => {
+                  const url = urls[attachments.indexOf(attachment)];
+                  return (
+                    <a
+                      key={attachment.id}
+                      href={url ?? undefined}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-sm underline"
+                    >
+                      {attachment.type === "image" && url ? (
+                        <img
+                          src={url}
+                          alt={attachment.name}
+                          className="h-20 max-w-32 rounded object-contain"
+                        />
+                      ) : (
+                        attachment.name
+                      )}
+                    </a>
+                  );
+                })}
             </div>
           </div>
         );

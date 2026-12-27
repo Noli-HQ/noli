@@ -191,9 +191,13 @@ interface ToolOutputState {
 
 function ToolOutputImages(props: ToolOutputState) {
   const gt = useGT();
-  if (props.viewedMedia) return props.viewedMedia;
-  if (props.outputImage)
-    return props.images.map((resource) => props.outputImage?.(resource.itemId, resource.index));
+  if (props.viewedMedia || props.outputImage)
+    return (
+      <>
+        {props.viewedMedia}
+        {props.images.map((resource) => props.outputImage?.(resource.itemId, resource.index))}
+      </>
+    );
   return props.images.map((resource) => (
     <ChatMarkdownAssetImage
       key={resource.index}
@@ -275,7 +279,7 @@ export function FetchedToolOutput(props: {
     props.source,
   );
   const excerpt =
-    props.fileRead && !props.showsViewedImage && output.images.length === 0
+    props.fileRead && !props.showsViewedImage && !output.viewedMedia && output.images.length === 0
       ? fileReadExcerpt(item)
       : null;
   if (excerpt) return <FileReadResult excerpt={excerpt} workspaceRoot={props.workspaceRoot} />;

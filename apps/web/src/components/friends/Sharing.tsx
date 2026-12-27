@@ -152,13 +152,18 @@ function useStopSharing(environmentId: EnvironmentId) {
   return async (
     threadId: ScopedThreadRef["threadId"],
     shareId: ThreadGuestShare["id"],
-    waiting: boolean,
+    waiting: number,
   ) => {
     if (
       waiting &&
-      !(await requestConfirmDialog(gt`Stop sharing and discard waiting suggestions?`, {
-        confirmLabel: gt`Stop sharing`,
-      }))
+      !(await requestConfirmDialog(
+        gt`Stop sharing and discard waiting suggestions?` +
+          "\n" +
+          gt`Waiting suggestions to discard · ${{ waiting }}`,
+        {
+          confirmLabel: gt`Stop sharing`,
+        },
+      ))
     )
       return;
     await act({ type: "stop", threadId, shareId });
@@ -231,7 +236,7 @@ export function SharedWith({
               stop(
                 thread.threadId,
                 share.id,
-                share.messages.some((m) => m.status === "pending"),
+                share.messages.filter((m) => m.status === "pending").length,
               )
             }
           >
@@ -374,26 +379,64 @@ function Entrance({
           </Button>
         </div>
       ) : null}
-      {state.enabled && url?.startsWith("https://login.tailscale.com/") ? (
-        <Button render={<a href={url} target="_blank" rel="noreferrer" />}>
-          <T>Continue in Tailscale</T>
-        </Button>
+      {state.enabled ? (
+        <SettingsRow
+          title={gt`Your display name`}
+          control={
+            <div className="flex items-center gap-2">
+              <Input
+                aria-label={gt`Your display name`}
+                maxLength={40}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+              <Button
+                disabled={!operate || !validName(name.trim()) || name.trim() === state.name}
+                onClick={enable}
+              >
+                <T>Save</T>
+              </Button>
+            </div>
+          }
+        />
       ) : null}
       {state.enabled &&
-      ["certificate_error", "unavailable", "not_allowed"].includes(entrance.state) ? (
-        <Button variant="outline" onClick={enable}>
-          <T>Try again</T>
-        </Button>
-      ) : null}
-      {entrance.address ? (
-        <p className="text-sm text-muted-foreground">
-          {entrance.address} ·{" "}
-          {entrance.check === "reachable"
-            ? gt`Reachable`
-            : entrance.check === "pending"
-              ? gt`Checking public address…`
-              : gt`Public address unverified`}
-        </p>
+      (entrance.address ||
+        url ||
+        ["certificate_error", "unavailable", "not_allowed"].includes(entrance.state)) ? (
+        <SettingsRow
+          title={gt`Public name`}
+          description={
+            entrance.address ? (
+              <span className="break-all">
+                {entrance.address} ·{" "}
+                {entrance.check === "reachable"
+                  ? gt`Reachable`
+                  : entrance.check === "pending"
+                    ? gt`Checking public address…`
+                    : gt`Public address unverified`}
+              </span>
+            ) : (
+              publicName
+            )
+          }
+          control={
+            url?.startsWith("https://login.tailscale.com/") ? (
+              <Button render={<a href={url} target="_blank" rel="noreferrer" />}>
+                <T>Continue in Tailscale</T>
+              </Button>
+            ) : ["certificate_error", "unavailable", "not_allowed"].includes(entrance.state) ||
+              entrance.check === "unverified" ? (
+              <Button
+                variant="outline"
+                disabled={!operate}
+                onClick={() => act({ type: "enable", name: state.name, publicName })}
+              >
+                <T>Try again</T>
+              </Button>
+            ) : null
+          }
+        />
       ) : null}
     </>
   );
@@ -407,6 +450,7 @@ function ManageFriends({ environmentId, state }: Machine) {
     <>
       {state.friends.map((f) => {
         const shares = state.shares.filter((s) => s.friendId === f.id);
+        const waiting = shares.reduce((n, share) => n + share.waiting, 0);
         const name = f.name ?? gt`Invitation pending`;
         return (
           <div key={f.id} className="space-y-2 border-t py-3 text-sm">
@@ -418,6 +462,12 @@ function ManageFriends({ environmentId, state }: Machine) {
                     ? gt`Joined ${{ date: new Date(f.joinedAt).toLocaleDateString() }}`
                     : gt`Expires ${{ date: new Date(f.expiresAt).toLocaleDateString() }}`}
                   {f.invitedBy ? gt` · Invited by ${{ by: f.invitedBy }}` : null}
+                  {f.unpaired ? (
+                    <>
+                      {" "}
+                      · <T>No longer paired</T>
+                    </>
+                  ) : null}
                 </div>
               </div>
               {!f.joinedAt ? (
@@ -441,7 +491,8 @@ function ManageFriends({ environmentId, state }: Machine) {
                 onClick={async () => {
                   if (
                     await requestConfirmDialog(
-                      gt`Remove ${{ name }} and stop sharing their threads?`,
+                      gt`Remove ${{ name }} and stop sharing their threads?` +
+                        (waiting ? "\n" + gt`Waiting suggestions to discard · ${{ waiting }}` : ""),
                     )
                   )
                     await act({ type: "remove", friendId: f.id });
@@ -457,7 +508,7 @@ function ManageFriends({ environmentId, state }: Machine) {
                   size="sm"
                   variant="ghost"
                   disabled={!operate}
-                  onClick={() => stop(s.threadId, s.shareId, s.waiting > 0)}
+                  onClick={() => stop(s.threadId, s.shareId, s.waiting)}
                 >
                   <T>Stop sharing</T>
                 </Button>

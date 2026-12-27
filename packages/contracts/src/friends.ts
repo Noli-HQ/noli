@@ -110,6 +110,7 @@ export const FriendsState = Schema.Struct({
       id: Schema.String,
       name: Schema.NullOr(Schema.String),
       invitedBy: Schema.NullOr(Schema.String),
+      unpaired: Schema.optionalKey(Schema.Boolean),
       joinedAt: Schema.NullOr(Schema.Number),
       expiresAt: Schema.Number,
       seen: Schema.Boolean,

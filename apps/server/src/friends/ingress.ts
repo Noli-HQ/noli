@@ -1,3 +1,4 @@
+import { readerCredential, roomForRequest, joinLimiter } from "./admission.ts";
 // oxlint-disable effecttsgo/node-builtin-import -- Mesh Core passes one prefaced HTTP connection over a private socket.
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
 import { readAsset } from "./assets.ts";
@@ -147,7 +148,7 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
   const run = yield* FiberSet.runtime(jobs)<never>();
   const pending = new Set<NodeNet.Socket>();
   const active = new Map<NodeNet.Socket, { friend: string; share: string; route: string }>();
-  const attempts = new Map<string, { until: number; count: number }>();
+  const admitJoin = joinLimiter();
   const caller = new WeakMap<NodeNet.Socket, string>();
   const disconnect = (friend?: string, share?: string) => {
     for (const [socket, row] of active)
@@ -158,7 +159,7 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
         socket.destroy();
     if (!friend) for (const socket of pending) socket.destroy();
   };
-  store.subscribers.add(disconnect);
+
   const deadlines = new WeakMap<NodeNet.Socket, () => void>();
   const handle = Effect.fn("Friends.http")(function* (
     req: NodeHttp.IncomingMessage,
@@ -184,16 +185,7 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
     if (req.headers.origin || req.headers.expect) return answer(404);
     if (route === "/join" && req.method === "POST") {
       const now = yield* Clock.currentTimeMillis;
-      let a = attempts.get(ip);
-      if (!a || a.until <= now) {
-        if (attempts.size >= 2048) {
-          for (const [key, bucket] of attempts) if (bucket.until <= now) attempts.delete(key);
-          if (attempts.size >= 2048) return answer(429);
-        }
-        a = { until: now + 60000, count: 0 };
-        attempts.set(ip, a);
-      }
-      if (++a.count > 5) return answer(429);
+      if (!admitJoin(ip, now)) return answer(429);
       const input = yield* body(req, 4096).pipe(
         Effect.timeout("10 seconds"),
         Effect.flatMap(decodeJoin),
@@ -202,32 +194,17 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
       yield* store.join(input);
       return answer(204);
     }
-    if (
-      !route ||
-      ![
-        "/list",
-        "/thread",
-        "/history",
-        "/asset",
-        "/item",
-        "/output",
-        "/leave",
-        "/suggest",
-      ].includes(route) ||
-      req.method !== (route === "/suggest" || route === "/leave" ? "POST" : "GET")
-    )
-      return answer(404);
-    const token = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization ?? "")?.[1];
-    if (!token) return answer(404);
+    const token = readerCredential(route, req.method, req.headers.authorization);
+    if (!token || !route) return answer(404);
     const friend = store.authenticate(token);
     if (!friend) return answer(401);
     const params = new URLSearchParams(query);
     const share = route === "/list" ? "" : (params.get("share") ?? "");
-    const other = [...active.values()].filter((r) => r.friend === friend);
     if (
-      other.length >= 16 ||
-      (route === "/thread" && other.filter((r) => r.route === route).length >= 4) ||
-      (route === "/suggest" && other.some((r) => r.route === route))
+      !roomForRequest(
+        [...active.values()].filter((r) => r.friend === friend),
+        route,
+      )
     )
       return answer(429);
     pending.delete(socket);
@@ -459,5 +436,7 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
         http.close();
       }),
   );
+  yield* files.chmod(path, 0o600);
+  store.subscribers.add(disconnect);
   return () => new Set([...active.values()].map((v) => v.friend)).size;
 });

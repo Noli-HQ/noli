@@ -231,6 +231,7 @@ function Suggest({
     setDraft(next);
     setFailed(false);
   };
+  const full = messages.filter((m) => m.status === "pending").length >= 3;
   const invalid =
     draft.files.length > 4 || draft.files.reduce((sum, f) => sum + f.size, 0) > 10485760;
   const submit = async () => {
@@ -280,6 +281,11 @@ function Suggest({
           value={draft.text}
           onChange={(e) => update(e.target.value, draft.files)}
         />
+        {full ? (
+          <p className="text-xs text-muted-foreground">
+            <T>You have three suggestions waiting. The owner needs to send or dismiss one first.</T>
+          </p>
+        ) : null}
         {failed || invalid ? (
           <p role="alert">
             <T>Choose up to four readable files, 10 MB total.</T>
@@ -292,7 +298,7 @@ function Suggest({
             type="file"
             multiple
             onChange={(e) => {
-              update(draft.text, Array.from(e.target.files ?? []));
+              update(draft.text, [...draft.files, ...Array.from(e.target.files ?? [])]);
               e.target.value = "";
             }}
           />
@@ -319,11 +325,7 @@ function Suggest({
           ) : null}
           <Button
             disabled={
-              !operate ||
-              busy ||
-              invalid ||
-              (!draft.text.trim() && !draft.files.length) ||
-              messages.filter((m) => m.status === "pending").length >= 3
+              !operate || busy || invalid || (!draft.text.trim() && !draft.files.length) || full
             }
             size="sm"
             onClick={submit}

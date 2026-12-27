@@ -36,6 +36,8 @@ import { sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
 import { failure, unavailable, Join } from "./FriendStore.ts";
 
 const validAddress = Schema.is(FriendAddress);
+export const publicAnswers = (ips: readonly { address: string }[]) =>
+  ips.length > 0 && ips.every((ip) => isGloballyRoutable(ip.address));
 const encodePending = Schema.encodeEffect(Schema.fromJsonString(Join));
 const encodeSuggestion = Schema.encodeEffect(Schema.fromJsonString(FriendSuggestion));
 const decodePending = Schema.decodeUnknownEffect(Schema.fromJsonString(Join));
@@ -66,8 +68,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
     Effect.tryPromise({
       try: async (signal) => {
         const ips = await NodeDns.promises.lookup(address, { all: true });
-        if (!ips.length || !ips.every((ip) => isGloballyRoutable(ip.address)))
-          throw failure("invalid");
+        if (!publicAnswers(ips)) throw failure("offline");
         const { promise, resolve, reject } = Promise.withResolvers<NodeHttp.IncomingMessage>();
         const req = NodeHttps.request(
           {
@@ -144,6 +145,11 @@ async function* records(res: NodeHttp.IncomingMessage) {
 }
 
 type Connection = FriendsState["connections"][number];
+export function terminalStatus(status: Connection["status"], reason: FriendsError["reason"]) {
+  if (reason === "removed") return "removed";
+  if (status === "joining" && reason === "used") return "used";
+  return null;
+}
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -216,9 +222,8 @@ const make = Effect.gen(function* () {
       if (Result.isSuccess(result)) return;
       const current = views.get(address);
       if (!current) return;
-      const reason = result.failure.reason;
-      if (reason === "removed" || reason === "used" || reason === "invalid") {
-        const status = reason === "removed" ? "removed" : "used";
+      const status = terminalStatus(current.status, result.failure.reason);
+      if (status) {
         yield* sql`UPDATE friend_connections SET status=${status} WHERE address=${address}`;
         views.set(address, { ...current, status, threads: [] });
         yield* PubSub.publish(changed, undefined);

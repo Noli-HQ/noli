@@ -1,4 +1,4 @@
-import { openFriends, canShare, shareWithFriend } from "../state/friends";
+import { openFriends, useFriendHosts, shareWithFriend } from "../state/friends";
 import * as Option from "effect/Option";
 import { sourceControlInstallHintText } from "@noli/client-runtime/contract-labels";
 import { getPublishProviderReadiness } from "./GitActionsControl.logic";
@@ -526,6 +526,7 @@ function OpenCommandPaletteDialog(props: {
   const highlightClearedRef = useRef(viewStack.length > 0);
   // Entering or leaving browse mode remounts the input; carry the caret across it.
   const remountSelectionRef = useRef<PendingInputSelection | null>(null);
+  const friendHosts = useFriendHosts();
   function clearTypedHighlight(): void {
     highlightClearedRef.current = true;
     setHighlightedItemValue(null);
@@ -1799,7 +1800,9 @@ function OpenCommandPaletteDialog(props: {
   });
   if (
     activeThread &&
-    canShare(activeThread.environmentId) &&
+    friendHosts.some(
+      (h) => h.environmentId === activeThread.environmentId && h.state?.enabled && h.state.manage,
+    ) &&
     activeThread.lineage.relationshipToParent !== "subagent"
   ) {
     actionItems.push({

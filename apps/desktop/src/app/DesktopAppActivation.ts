@@ -59,7 +59,9 @@ export function receiveInvite(raw: string, platform: NodeJS.Platform) {
   else queuedInvite = request;
   return true;
 }
-export const forwardPending = Effect.fn("DesktopAppActivation.forwardPending")(function* () {
+export const forwardPending = Effect.fn("DesktopAppActivation.forwardPending")(function* (
+  retryMs = 30000,
+) {
   const request = queuedInvite;
   if (!request) return null;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -73,13 +75,18 @@ export const forwardPending = Effect.fn("DesktopAppActivation.forwardPending")(f
     joinPath: path.join,
   });
   return yield* Effect.tryPromise({
-    try: () => sendDesktopAppActivationRequest({ address, userId, request }, 30000),
-    catch: () => false,
+    try: () => sendDesktopAppActivationRequest({ address, userId, request }, retryMs),
+    catch: (cause) =>
+      cause instanceof Error &&
+      "code" in cause &&
+      (cause.code === "ENOENT" || cause.code === "ECONNREFUSED")
+        ? ("absent" as const)
+        : ("failed" as const),
   }).pipe(
     Effect.map(
       (response) => response.ok && "type" in response && response.type === "invite-opened",
     ),
-    Effect.orElseSucceed(() => false),
+    Effect.catch((cause) => Effect.succeed(retryMs === 0 && cause === "absent" ? null : false)),
   );
 });
 

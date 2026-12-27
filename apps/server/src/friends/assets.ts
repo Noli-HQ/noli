@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as Path from "effect/Path";
 import type {
   FriendAssetRequest,
@@ -43,6 +44,19 @@ export function below(path: Path.Path, root: string, file: string) {
     !path.isAbsolute(relative)
   );
 }
+export function stepNamesFile(step: OrchestrationV2TurnItem, file: string) {
+  if (step.type === "dynamic_tool") {
+    if (step.viewedImagePath === file || step.input === file) return true;
+    if (typeof step.input !== "object" || !step.input) return false;
+    return Object.values(step.input).includes(file);
+  }
+  if (step.type !== "command_execution") return false;
+  return step.input.split(/[\s"'`;&|<>()=]+/u).includes(file);
+}
+export function ownsAttachment(threadId: string, id: string) {
+  const segment = toSafeThreadAttachmentSegment(threadId);
+  return !!segment && parseThreadSegmentFromAttachmentId(id) === segment;
+}
 export const readAsset = Effect.fn("Friends.readAsset")(function* (
   thread: OrchestrationV2AppThread,
   visible: OrchestrationV2TurnItem,
@@ -57,17 +71,15 @@ export const readAsset = Effect.fn("Friends.readAsset")(function* (
   let root = attachmentsDir;
   let file: string | null = null;
   let mimeType = "application/octet-stream";
-  if (
-    input.kind === "attachment" &&
-    (item.type === "user_message" || item.type === "assistant_message")
-  ) {
-    const match = item.attachments?.find((a) => a.id === input.source);
-    if (
-      !match ||
-      !toSafeThreadAttachmentSegment(item.threadId) ||
-      parseThreadSegmentFromAttachmentId(match.id) !== toSafeThreadAttachmentSegment(item.threadId)
-    )
-      return yield* failure("invalid");
+  if (input.kind === "attachment") {
+    const files =
+      item.type === "user_message" || item.type === "assistant_message"
+        ? item.attachments
+        : item.type === "user_input_request" && item.questionAnswer
+          ? Object.values(item.questionAnswer.attachmentsByQuestionId).flat()
+          : [];
+    const match = files?.find((a) => a.id === input.source);
+    if (!match || !ownsAttachment(item.threadId, match.id)) return yield* failure("invalid");
     file = resolveAttachmentPath({ attachmentsDir, attachment: match });
     mimeType =
       match.type === "image"
@@ -105,9 +117,14 @@ export const readAsset = Effect.fn("Friends.readAsset")(function* (
     }
     if (!source || isNetworkPath(source) || /^[a-z]+:\/\//i.test(source))
       return yield* failure("invalid");
-    const project = yield* (yield* ProjectService.ProjectService).getById(thread.projectId);
-    const cwd = thread.worktreePath ?? Option.getOrNull(project)?.workspaceRoot;
-    if (!cwd || isNetworkPath(cwd) || item.threadId !== thread.id) return yield* failure("invalid");
+    // The caller resolved the entry through the shared fork's visible timeline.
+    const origin =
+      item.threadId === thread.id
+        ? thread
+        : (yield* orchestrator.getThreadRecords(item.threadId, [])).thread;
+    const project = yield* (yield* ProjectService.ProjectService).getById(origin.projectId);
+    const cwd = origin.worktreePath ?? Option.getOrNull(project)?.workspaceRoot;
+    if (!cwd || isNetworkPath(cwd)) return yield* failure("invalid");
     root = cwd;
     file = path.resolve(root, source);
     const type =
@@ -118,7 +135,22 @@ export const readAsset = Effect.fn("Friends.readAsset")(function* (
   }
   if (!file) return yield* failure("invalid");
   const canonical = yield* fs.realPath(file);
-  if (!below(path, yield* fs.realPath(root), canonical)) return yield* failure("invalid");
+  const attachmentRoot = yield* fs.realPath(attachmentsDir).pipe(Effect.orElseSucceed(() => null));
+  if (attachmentRoot && below(path, attachmentRoot, canonical)) {
+    const id = path.basename(canonical, path.extname(canonical));
+    if (path.dirname(canonical) !== attachmentRoot || !ownsAttachment(item.threadId, id))
+      return yield* failure("invalid");
+  } else if (root === attachmentsDir) return yield* failure("invalid");
+  else if (!below(path, yield* fs.realPath(root), canonical)) {
+    if (!item.runId || !below(path, yield* fs.realPath(NodeOS.tmpdir()), canonical))
+      return yield* failure("invalid");
+    const { turnItems } = yield* orchestrator.getThreadRecords(item.threadId, ["turnItems"], {
+      runIds: [item.runId],
+      turnItemTypes: ["command_execution", "dynamic_tool"],
+    });
+    if (!turnItems.some((step) => step.runId === item.runId && stepNamesFile(step, file)))
+      return yield* failure("invalid");
+  }
   const stat = yield* fs.stat(canonical);
   if (stat.type !== "File" || stat.size <= 0 || stat.size > maxBytes)
     return yield* failure("invalid");

@@ -1,3 +1,4 @@
+import { FriendsDialogs } from "../components/friends/FriendReader";
 import { useBroadcastMode } from "~/hooks/useBroadcastMode";
 import { type ServerLifecycleWelcomePayload } from "@noli/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@noli/client-runtime/environment";
@@ -153,6 +154,7 @@ function RootRouteBranch() {
       <ReopenClosedViewShortcut />
       {/* Each of these draws in the window the user works in when it opens: see DialogWindow. */}
       <ConfirmDialogHost />
+      <FriendsDialogs />
       <WorktreeLayoutApprovalDialogHost />
       <CustomSnoozeDialogHost />
       <ThreadGroupDialogHost />

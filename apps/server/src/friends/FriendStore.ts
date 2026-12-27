@@ -22,7 +22,9 @@ import * as Schema from "effect/Schema";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import * as DateTime from "effect/DateTime";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Clock from "effect/Clock";
+import { MCP_APPROVAL_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
 import { meshRoleMayLink, type MeshPeer } from "../mesh/MeshIngress.ts";
@@ -39,10 +41,13 @@ export const failure = (reason: FriendsError["reason"]) => new FriendsError({ re
 const isFriendsError = Schema.is(FriendsError);
 export const unavailable = (cause: unknown) =>
   isFriendsError(cause) ? cause : failure("unavailable");
-export function canManage(session: AuthenticatedSession) {
+type Permissions = Pick<AuthenticatedSession, "subject" | "meshController" | "scopes">;
+export const human = (session: Pick<AuthenticatedSession, "subject">) =>
+  session.subject !== "mcp-client" && !session.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX);
+export function canManage(session: Permissions) {
   const peer = session.meshController;
   return (
-    session.subject !== "mcp-client" &&
+    human(session) &&
     session.scopes.includes("orchestration:operate") &&
     session.scopes.includes("settings:write") &&
     (peer
@@ -65,6 +70,7 @@ type Share = Grant & { id: string; thread: string; friend: string };
 export type Preferences = { name: string; enabled: number; public_name: string };
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
+  const state = yield* SqlClient.SqlClient;
   const control = yield* MeshControl.MeshControl;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const updates = yield* PubSub.sliding<void>(1);
@@ -93,28 +99,53 @@ const make = Effect.gen(function* () {
     active.set(row.id, row);
     byThread.set(row.thread, row);
   };
+  // The fleet and thread databases can be restored independently. The partial index
+  // limits startup recovery to shared threads even on a machine with a large history.
+  const projected = (threadId?: string) =>
+    readOnly(state<{ thread: string; id: string; friend: string; host: string }>`
+    SELECT thread_id AS thread, json_extract(payload_json, '$.guestShare.id') AS id,
+           json_extract(payload_json, '$.guestShare.friendId') AS friend,
+           json_extract(payload_json, '$.guestShare.host') AS host
+    FROM orchestration_v2_projection_threads
+    WHERE json_extract(payload_json, '$.guestShare.friendId') IS NOT NULL
+    ${threadId ? state`AND thread_id=${threadId}` : state``}
+  `);
+  const end = Effect.fn("FriendStore.end")(function* (thread: string, id: string) {
+    yield* threads
+      .dispatch({
+        type: "thread.guest-share.close",
+        threadId: ThreadId.make(thread),
+        shareId: GuestShareId.make(id),
+        commandId: CommandId.make("friend-stop:" + id),
+      })
+      .pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if ((yield* projected(thread)).some((row) => row.id === id)) return yield* error;
+          }),
+        ),
+      );
+  });
   const close = Effect.fn("FriendStore.close")(function* (row: Share) {
-    yield* threads.dispatch({
-      type: "thread.guest-share.close",
-      threadId: ThreadId.make(row.thread),
-      shareId: GuestShareId.make(row.id),
-      commandId: CommandId.make("friend-stop:" + row.id),
-    });
+    disconnect(row.friend, row.id);
+    yield* end(row.thread, row.id);
     yield* drop(row);
   });
-  const verify = Effect.fn("FriendStore.verify")(function* (grant: Grant) {
+  const paired = (grant: Grant, status: MeshControl.HelperStatus) =>
+    status.controllers.some(
+      (c) =>
+        c.controller_id === grant.controller &&
+        c.generation === grant.generation &&
+        meshRoleMayLink(c.role),
+    );
+  const verify = Effect.fn("FriendStore.verify")(function* (
+    grant: Grant,
+    snapshot?: MeshControl.HelperStatus,
+  ) {
     if (!grant.controller) return true;
-    const status = yield* control.status;
+    const status = snapshot ?? (yield* control.status);
     if (status.state !== "online" || !status.enabled) return yield* failure("unavailable");
-    if (
-      status.controllers.some(
-        (c) =>
-          c.controller_id === grant.controller &&
-          c.generation === grant.generation &&
-          meshRoleMayLink(c.role),
-      )
-    )
-      return true;
+    if (paired(grant, status)) return true;
     yield* sql`UPDATE friends SET invite=NULL WHERE controller=${grant.controller} AND generation=${grant.generation} AND joined IS NULL AND invite IS NOT NULL`;
     for (const row of active.values())
       if (row.controller === grant.controller && row.generation === grant.generation)
@@ -165,11 +196,16 @@ const make = Effect.gen(function* () {
     }),
     Effect.forkScoped,
   );
-  for (const row of yield* readShares) {
-    const current = yield* record(row).pipe(Effect.option);
-    if (current._tag === "Some" && !current.value) yield* drop(row);
-    else track(row);
+  const shares = new Map((yield* readShares).map((row) => [row.id, row]));
+  for (const row of yield* projected()) {
+    if (row.host !== "self") continue;
+    const saved = shares.get(row.id);
+    if (saved && saved.thread === row.thread && saved.friend === row.friend) {
+      track(saved);
+      shares.delete(saved.id);
+    } else yield* end(row.thread, row.id);
   }
+  for (const row of shares.values()) yield* drop(row);
   const join = Effect.fn("FriendStore.join")(function* (input: typeof Join.Type) {
     const token = digest(input.credential),
       hash = digest(input.secret);
@@ -302,6 +338,11 @@ const make = Effect.gen(function* () {
     a: Extract<FriendsAction, { type: "send" | "dismiss" | "stop" }>,
   ) {
     const row = active.get(a.shareId);
+    if (a.type === "stop" && !row) {
+      const [orphan] = yield* projected(a.threadId);
+      if (orphan?.id === a.shareId && orphan.host === "self") yield* end(a.threadId, a.shareId);
+      return;
+    }
     if (!row || row.thread !== a.threadId) return yield* failure("changed");
     if (a.type === "stop") return yield* close(row);
     if (!(yield* verify(row))) return yield* failure("changed");
@@ -318,11 +359,20 @@ const make = Effect.gen(function* () {
         : { ...base, type: "thread.guest-message.dismiss" },
     );
   });
-  const list = Effect.fn("FriendStore.list")(function* (friend?: string) {
+  const fetchStatus = control.status.pipe(Effect.orElseSucceed(() => null));
+  const list = Effect.fn("FriendStore.list")(function* (
+    friend?: string,
+    snapshot?: MeshControl.HelperStatus | null,
+  ) {
     const shares: FriendsState["shares"][number][] = [];
     for (const row of active.values()) {
       if (friend && row.friend !== friend) continue;
-      if (!(yield* verify(row))) continue;
+      if (row.controller) {
+        if (snapshot === undefined) snapshot = yield* fetchStatus;
+        if (!snapshot || !snapshot.enabled || snapshot.state !== "online") {
+          if (friend) return yield* failure("unavailable");
+        } else if (!(yield* verify(row, snapshot))) continue;
+      }
       const thread = yield* record(row);
       if (thread && active.has(row.id))
         shares.push({
@@ -339,6 +389,23 @@ const make = Effect.gen(function* () {
   return {
     settings,
     readFriends,
+    owner: Effect.gen(function* () {
+      const rows = yield* readFriends;
+      const snapshot = rows.some((row) => row.controller) ? yield* fetchStatus : undefined;
+      const shares = yield* list(undefined, snapshot);
+      const friends = rows.map((f) => ({
+        id: f.id,
+        name: f.name,
+        invitedBy: f.invited_by,
+        ...(f.controller && snapshot?.enabled && snapshot.state === "online" && !paired(f, snapshot)
+          ? { unpaired: true }
+          : {}),
+        joinedAt: f.joined,
+        expiresAt: f.expires,
+        seen: !!f.seen,
+      }));
+      return { friends, shares };
+    }),
     manage,
     resolve,
     admit,

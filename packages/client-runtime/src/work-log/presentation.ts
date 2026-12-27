@@ -580,6 +580,7 @@ export function workEntriesViewedImagePaths(
 }
 
 export interface ViewedImage {
+  readonly item?: OrchestrationV2TurnItem;
   readonly path: string;
   /** Only running Reads opened it, so its file may not exist yet; show a placeholder, not a request. */
   readonly pending: boolean;
@@ -589,15 +590,17 @@ export interface ViewedImage {
 export function workEntriesViewedImages(
   entries: ReadonlyArray<WorkLogPresentationEntry>,
 ): ViewedImage[] {
-  const pendingByPath = new Map<string, boolean>();
+  const images = new Map<string, ViewedImage>();
   for (const entry of entries) {
     if (entry.toolLifecycleStatus === "failed") continue;
     const path = viewedImagePathOf(entry);
     if (path === null) continue;
     const pending = entry.toolLifecycleStatus === "inProgress";
-    pendingByPath.set(path, (pendingByPath.get(path) ?? true) && pending);
+    if (images.get(path)?.pending === false) continue;
+    const item = entry.structuredPayload;
+    images.set(path, { path, pending, ...(item ? { item } : {}) });
   }
-  return [...pendingByPath].map(([path, pending]) => ({ path, pending }));
+  return [...images.values()];
 }
 
 export interface ViewedImageAsset {
