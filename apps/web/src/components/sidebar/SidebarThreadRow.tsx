@@ -1878,6 +1878,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const topTokens = tokensFor("top").filter((token) => token !== slotTime);
   // The pin sits after a leading project icon, where it sat before the line could be arranged.
   const leadingTopTokens = topTokens[0]?.id === "projectIcon" ? 1 : 0;
+  // Keep the share icon with the project name when hover controls take space from the spacer.
+  const sharedAfter = props.shared
+    ? topTokens.findIndex((token) => token.id === "projectName") + 1
+    : 0;
   const metaLine = bottomFolds ? null : (
     <div
       className={cn(
@@ -2033,7 +2037,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               </span>
             )}
             {outline ? projectFavicon : null}
-            {sharedIndicator}
             {draftIndicator}
             {title}
             {outline ? (
@@ -2044,6 +2047,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : multiline ? (
               titleLineItems
             ) : null}
+            {sharedIndicator}
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
@@ -2268,14 +2272,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 LINE_BADGE_ROOM_CLASS_NAME,
               )}
             >
-              {sharedIndicator}
               {draftIndicator}
               {renderLine("top", topTokens.slice(0, leadingTopTokens))}
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
               {pinIndicator}
               {hostPressureIcon}
-              {renderLine("top", topTokens.slice(leadingTopTokens))}
+              {renderLine("top", topTokens.slice(leadingTopTokens, sharedAfter || undefined))}
+              {sharedIndicator}
+              {sharedAfter ? renderLine("top", topTokens.slice(sharedAfter)) : null}
             </div>
             {sortable?.isDragging ? (
               dragDestination
