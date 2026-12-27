@@ -256,34 +256,50 @@ const make = Effect.gen(function* () {
       }),
     );
   });
+  const manager = Effect.fn("FriendStore.manager")(function* (peer?: MeshPeer) {
+    if (!peer) return null;
+    const controller = (yield* control.status).controllers.find(
+      (c) =>
+        c.controller_id === peer.controllerId &&
+        c.generation === peer.generation &&
+        meshRoleMayLink(c.role),
+    );
+    if (!controller?.name) return yield* failure("denied");
+    return controller.name;
+  });
+  const setSharing = Effect.fn("FriendStore.setSharing")(function* (
+    action: Extract<FriendsAction, { type: "enable" | "disable" }>,
+    peer: MeshPeer | undefined,
+    publish: (saved: Preferences | undefined) => Effect.Effect<void>,
+  ) {
+    yield* manager(peer);
+    if (action.type === "enable") {
+      const previous = yield* settings;
+      if (previous && previous.public_name !== action.publicName && (yield* readFriends).length)
+        return yield* failure("changed");
+    }
+    // Losing the RPC reply must not separate a committed Off from closing
+    // admission. Only the local write and publication are masked.
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const [saved] =
+          action.type === "enable"
+            ? yield* sql<Preferences>`INSERT INTO friend_settings(singleton,enabled,name,public_name) VALUES(1,1,${action.name},${action.publicName}) ON CONFLICT(singleton) DO UPDATE SET enabled=1,name=excluded.name,public_name=excluded.public_name WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name RETURNING *`
+            : yield* sql<Preferences>`UPDATE friend_settings SET enabled=0 WHERE enabled=1 RETURNING *`;
+        yield* publish(saved);
+        yield* changed;
+      }),
+    );
+  });
   const manage = Effect.fn("FriendStore.manage")(function* (
     action: FriendsAction,
     peer?: MeshPeer,
   ) {
     const controller = peer?.controllerId ?? null,
       generation = peer?.generation ?? null;
-    const invitedBy = peer
-      ? (yield* control.status).controllers.find(
-          (c) =>
-            c.controller_id === controller &&
-            c.generation === generation &&
-            meshRoleMayLink(c.role),
-        )?.name
-      : null;
-    if (peer && !invitedBy) return yield* failure("denied");
+    const invitedBy = yield* manager(peer);
     const expires = (yield* Clock.currentTimeMillis) + 7 * 86400000;
     switch (action.type) {
-      case "enable": {
-        const previous = yield* settings;
-        if (previous && previous.public_name !== action.publicName && (yield* readFriends).length)
-          return yield* failure("changed");
-        yield* sql`INSERT INTO friend_settings(singleton,enabled,name,public_name) VALUES(1,1,${action.name},${action.publicName}) ON CONFLICT(singleton) DO UPDATE SET enabled=1,name=excluded.name,public_name=excluded.public_name WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name`;
-        break;
-      }
-      case "disable":
-        disconnect();
-        yield* sql`UPDATE friend_settings SET enabled=0 WHERE enabled=1`;
-        break;
       case "seen":
         yield* sql`UPDATE friends SET seen=1 WHERE id=${action.friendId} AND seen=0`;
         break;
@@ -458,6 +474,7 @@ const make = Effect.gen(function* () {
       return { friends, shares };
     }),
     manage,
+    setSharing,
     resolve,
     admit,
     list,

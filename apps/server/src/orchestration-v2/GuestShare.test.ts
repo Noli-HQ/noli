@@ -5,6 +5,7 @@ import {
   CommandId,
   EnvironmentId,
   GUEST_PENDING_MESSAGE_LIMIT,
+  GUEST_RESOLVED_MESSAGE_LIMIT,
   GuestMessageId,
   GuestShareId,
   MessageId,
@@ -30,7 +31,7 @@ import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { guestShareAfterCancelledSend } from "./GuestShareDecider.ts";
+import { decideGuestShareCommand, guestShareAfterCancelledSend } from "./GuestShareDecider.ts";
 import { sharedProjection, sharedItem } from "../friends/timeline.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
@@ -223,6 +224,46 @@ it.effect("redeems a guest link once and sends each guest message once, with its
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("answering the oldest pending suggestion retains the new answer at the limit", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* setup;
+    const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
+    const now = yield* DateTime.now;
+    const message = {
+      id: guestMessageId,
+      text: "Earlier",
+      status: "pending" as const,
+      submittedAt: DateTime.formatIso(now),
+    };
+    const answered = Array.from({ length: GUEST_RESOLVED_MESSAGE_LIMIT }, (_, i) => ({
+      ...message,
+      id: GuestMessageId.make("newer:" + i),
+      status: "dismissed" as const,
+    }));
+    const result = decideGuestShareCommand({
+      thread: {
+        ...thread,
+        guestShare: { ...thread.guestShare!, messages: [message, ...answered] },
+      },
+      command: {
+        type: "thread.guest-message.dismiss",
+        threadId,
+        shareId,
+        guestMessageId,
+        commandId: CommandId.make("dismiss-old"),
+      },
+      now,
+    });
+    assert.isTrue(Result.isSuccess(result));
+    if (Result.isSuccess(result)) {
+      const messages = result.success.guestShare!.messages;
+      assert.lengthOf(messages, GUEST_RESOLVED_MESSAGE_LIMIT);
+      assert.deepEqual(messages.at(-1), { ...message, status: "dismissed" });
+      assert.equal(messages[0]?.id, answered[1]?.id);
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("rejects guest messages until the link is redeemed and after archive", () =>
   Effect.gen(function* () {
     const orchestrator = yield* setup;
@@ -351,6 +392,35 @@ const friendsFor = (
     Layer.provideMerge(layerTest),
     Layer.provide(NodeCrypto.layer),
   );
+
+it.effect("a disconnected caller cannot interrupt Off after the settings write", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    yield* store.setSharing(
+      { type: "enable", publicName: "demo", name: "Alex" },
+      undefined,
+      () => Effect.void,
+    );
+    const committed = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    let published = false;
+    const request = yield* Effect.forkChild(
+      store.setSharing({ type: "disable" }, undefined, (saved) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(committed, undefined);
+          yield* Deferred.await(resume);
+          published = saved?.enabled === 0;
+        }),
+      ),
+    );
+    yield* Deferred.await(committed);
+    request.interruptUnsafe();
+    yield* Deferred.succeed(resume, undefined);
+    yield* Fiber.await(request);
+    assert.equal((yield* store.settings)?.enabled, 0);
+    assert.isTrue(published);
+  }).pipe(Effect.provide(friendsFor())),
+);
 
 it.effect(
   "a renewed invitation admits one credential, permits its retry and revokes it on removal",

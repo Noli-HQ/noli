@@ -127,7 +127,10 @@ const suggest = Effect.fn("Friends.suggest")(function* (
   yield* transferUploads(
     Effect.gen(function* () {
       for (const draft of classified.attachments) {
-        const id = createAttachmentId(thread.id, attachmentFileExtension(draft.name));
+        const id = createAttachmentId(
+          thread.id,
+          draft.type === "file" ? attachmentFileExtension(draft.name) : undefined,
+        );
         if (!id) return yield* failure("invalid");
         const attachment = { ...draft, id };
         const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });

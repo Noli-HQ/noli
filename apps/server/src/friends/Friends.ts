@@ -21,9 +21,11 @@ import { bind } from "./ingress.ts";
 
 const { failure, unavailable, canManage, human, initialAndChanges } = FriendStore;
 export const stopEntrance = Effect.fn("Friends.stopEntrance")(function* (
-  control: Pick<MeshControl.MeshControl["Service"], "statusAfter" | "statusWait">,
+  control: Pick<MeshControl.MeshControl["Service"], "status" | "statusAfter" | "statusWait">,
   forgetName: boolean,
 ) {
+  // IPC 4 has no public listener or friends_off operation.
+  if (!(yield* control.status).friends) return;
   const response = yield* control.statusAfter({
     op: "friends_off",
     ...(forgetName ? { public_name: "" } : {}),
@@ -189,26 +191,25 @@ const make = Effect.gen(function* () {
           (!enabled || (yield* SubscriptionRef.get(entrance)).state !== "on")
         )
           return yield* failure("unavailable");
+        if (input.type === "enable" || input.type === "disable")
+          return yield* store.setSharing(input, session.meshController, (saved) =>
+            Effect.gen(function* () {
+              const renameOnly =
+                enabled &&
+                input.type === "enable" &&
+                prefs?.public_name === input.publicName &&
+                prefs.name !== input.name;
+              prefs = saved ?? prefs;
+              enabled = input.type === "enable";
+              if (!enabled) {
+                store.disconnect();
+                yield* SubscriptionRef.set(entrance, { state: "stopping" });
+              }
+              if (!renameOnly) yield* PubSub.publish(switchChanged, enabled);
+            }),
+          );
         yield* store.manage(input, session.meshController);
-        if (
-          input.type === "enable" ||
-          input.type === "disable" ||
-          (!enabled && input.type === "remove")
-        ) {
-          const renameOnly =
-            enabled &&
-            input.type === "enable" &&
-            prefs?.public_name === input.publicName &&
-            prefs.name !== input.name;
-          prefs = yield* store.settings;
-          enabled = prefs?.enabled === 1;
-          if (!enabled) {
-            store.disconnect();
-            yield* SubscriptionRef.set(entrance, { state: "stopping" });
-          }
-          if (!renameOnly) yield* PubSub.publish(switchChanged, input.type === "enable");
-          yield* store.changed;
-        }
+        if (!enabled && input.type === "remove") yield* PubSub.publish(switchChanged, false);
     }
   }, Effect.mapError(unavailable));
   const watch = (session: AuthenticatedSession) => {

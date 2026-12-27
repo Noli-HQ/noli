@@ -101,6 +101,7 @@ it.effect("disabling waits for confirmed cleanup and reports a failed shutdown",
     const close = (state: "off" | "unavailable") =>
       stopEntrance(
         {
+          status: Effect.succeed({ ...status, friends: { state: "on" as const } }),
           statusAfter: (request) => {
             assert.deepEqual(request, { op: "friends_off", public_name: "" });
             return Effect.succeed({ ...status, friends: { state: "stopping" as const } });
@@ -111,6 +112,14 @@ it.effect("disabling waits for confirmed cleanup and reports a failed shutdown",
       );
     yield* close("off");
     assert.equal((yield* Effect.flip(close("unavailable")))._tag, "FriendsError");
+    yield* stopEntrance(
+      {
+        status: Effect.succeed(status),
+        statusAfter: () => Effect.die("IPC 4 does not have friends_off"),
+        statusWait: () => Effect.die("IPC 4 cannot report Friends status"),
+      },
+      true,
+    );
   }),
 );
 

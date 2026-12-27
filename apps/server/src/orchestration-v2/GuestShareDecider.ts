@@ -88,11 +88,11 @@ const resolveMessage = (
   }
   return Result.succeed({
     ...share,
-    messages: trimResolved(
-      share.messages.map((candidate) =>
-        candidate.id === guestMessageId ? { ...candidate, status } : candidate,
-      ),
-    ),
+    // Keep the most recent answers even when the owner resolves an old suggestion last.
+    messages: trimResolved([
+      ...share.messages.filter((candidate) => candidate.id !== guestMessageId),
+      { ...message, status },
+    ]),
   });
 };
 
