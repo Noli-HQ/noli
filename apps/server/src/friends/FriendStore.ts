@@ -15,6 +15,7 @@ import {
   pendingGuestMessageCount,
 } from "@noli/contracts";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
+import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -41,6 +42,8 @@ export const Join = Schema.Struct({
   credential: FriendCredential,
   name: FriendName,
 });
+export const attemptRetention = 30 * 86400000;
+const stoppedAttempt = (id: string) => "stop:" + id;
 export const attemptId = () => CommandId.make(NodeCrypto.randomUUID());
 
 export const initialAndChanges = <A>(source: PubSub.PubSub<A>, initial: A) =>
@@ -481,12 +484,15 @@ const make = Effect.gen(function* () {
           }
           const [saved] =
             yield* sql<Share>`INSERT INTO friend_host_grants(id,gateway,thread,friend,controller,generation,tailnet)
-            VALUES (${id},${action.gateway},${row.thread},${friend},${controller},${generation},${action.tailnet})
+            SELECT ${id},${action.gateway},${row.thread},${friend},${controller},${generation},${action.tailnet}
+            WHERE NOT EXISTS (SELECT 1 FROM friend_attempts WHERE id=${stoppedAttempt(id)})
             ON CONFLICT(id) DO NOTHING RETURNING *`;
           if (!saved) return yield* failure("changed");
         } else {
           yield* sql.withTransaction(
             Effect.gen(function* () {
+              if ((yield* sql`SELECT 1 FROM friend_attempts WHERE id=${stoppedAttempt(id)}`).length)
+                return yield* failure("changed");
               const [existing] = yield* sql<Friend>`SELECT * FROM friends WHERE id=${friend}`;
               if (existing && action.secret && existing.invite !== digest(action.secret))
                 return yield* failure("changed");
@@ -509,36 +515,35 @@ const make = Effect.gen(function* () {
             }),
           );
         }
-        yield* threads
-          .dispatch({
-            type: "thread.guest-share.open",
-            commandId,
-            threadId: action.threadId,
-            shareId: GuestShareId.make(id),
-            friendId: friend,
-            host: row.gateway ?? "self",
-            ...(action.type === "host" && action.name ? { guestName: action.name } : {}),
-            expiresAt: "9999-12-31T23:59:59.000Z",
-            ...(action.replaces ? { replaces: action.replaces } : {}),
-            ...(invitedBy ? { invitedBy } : {}),
-          })
-          .pipe(
-            Effect.tapError(() =>
-              Effect.gen(function* () {
-                if (!active.has(row.id)) yield* drop(row);
-                if (created)
-                  yield* sql`DELETE FROM friends WHERE id=${friend} AND joined IS NULL AND NOT EXISTS (SELECT 1 FROM friend_shares WHERE friend=${friend}) AND NOT EXISTS (SELECT 1 FROM friend_remote WHERE friend=${friend})`;
-              }),
-            ),
-            Effect.mapError(() => failure("changed")),
-          );
+        const open = threads.dispatch({
+          type: "thread.guest-share.open",
+          commandId,
+          threadId: action.threadId,
+          shareId: GuestShareId.make(id),
+          friendId: friend,
+          host: row.gateway ?? "self",
+          ...(action.type === "host" && action.name ? { guestName: action.name } : {}),
+          expiresAt: "9999-12-31T23:59:59.000Z",
+          ...(action.replaces ? { replaces: action.replaces } : {}),
+          ...(invitedBy ? { invitedBy } : {}),
+        });
+        yield* Effect.andThen(pending?.stopped ? failure("changed") : Effect.void, open).pipe(
+          Effect.tapError(() =>
+            Effect.gen(function* () {
+              if (!active.has(row.id)) yield* drop(row);
+              if (created)
+                yield* sql`DELETE FROM friends WHERE id=${friend} AND joined IS NULL AND NOT EXISTS (SELECT 1 FROM friend_shares WHERE friend=${friend}) AND NOT EXISTS (SELECT 1 FROM friend_remote WHERE friend=${friend})`;
+            }),
+          ),
+          Effect.mapError(() => failure("changed")),
+        );
         if (!(yield* record(row))) {
           yield* drop(row);
           return yield* failure("changed");
         }
         const old = byThread.get(row.thread);
         if (old && old.id !== id) yield* drop(old);
-        if (!current) track(row);
+        if (!current && !pending?.stopped) track(row);
         const [kept] = row.gateway
           ? [true]
           : yield* readOnly(
@@ -560,6 +565,7 @@ const make = Effect.gen(function* () {
     string,
     {
       done: Deferred.Deferred<void, CommitError>;
+      thread: string;
       gateway: string | undefined;
       controller: string | undefined;
       stopped: boolean;
@@ -581,6 +587,7 @@ const make = Effect.gen(function* () {
     const done = Deferred.makeUnsafe<void, CommitError>();
     const attempt = {
       done,
+      thread: action.threadId,
       gateway: action.type === "host" ? action.gateway : undefined,
       controller: peer?.controllerId,
       stopped: false,
@@ -590,9 +597,35 @@ const make = Effect.gen(function* () {
     opening.delete(action.id);
     return yield* Deferred.await(done);
   }, Effect.uninterruptible);
+  const cancelPending = Effect.fn("FriendStore.cancelPending")(function* (ids: string[]) {
+    const cancelled: string[] = [];
+    for (const id of ids) {
+      const pending = opening.get(id);
+      if (!pending || active.has(id)) continue;
+      pending.stopped = true;
+      cancelled.push(id);
+    }
+    if (!cancelled.length) return;
+    // A crash may leave Open committed but not yet registered. Remove its
+    // recovery grant and bar a delayed grant insert or retry in the same write.
+    const created = yield* Clock.currentTimeMillis;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`DELETE FROM friend_attempts WHERE created<${created - attemptRetention}`;
+        for (const batch of Arr.chunksOf(cancelled, 500)) {
+          const stops = Arr.map(batch, (id) => ({ id: stoppedAttempt(id), created }));
+          yield* sql`INSERT INTO friend_attempts ${sql.insert(stops)} ON CONFLICT DO NOTHING`;
+          yield* sql`DELETE FROM friend_host_grants WHERE id IN ${sql.in(batch)}`;
+          yield* sql`DELETE FROM friend_shares WHERE id IN ${sql.in(batch)}`;
+        }
+      }),
+    );
+  }, Effect.uninterruptible);
   const resolve = Effect.fn("FriendStore.resolve")(function* (
     a: Extract<FriendsAction, { type: "send" | "dismiss" | "stop" }>,
   ) {
+    if (a.type === "stop" && opening.get(a.shareId)?.thread === a.threadId)
+      yield* cancelPending([a.shareId]);
     const row = active.get(a.shareId);
     if (a.type === "stop" && !row) {
       const [orphan] = yield* projected(a.threadId);
@@ -710,15 +743,15 @@ const make = Effect.gen(function* () {
     count: () => active.size,
     has: (id: string, gateway?: string) => active.get(id)?.gateway === gateway && active.has(id),
     stop: Effect.fn("FriendStore.stop")(function* (id: string, gateway: string) {
-      const pending = opening.get(id);
-      if (pending?.gateway === gateway) pending.stopped = true;
+      if (opening.get(id)?.gateway === gateway) yield* cancelPending([id]);
       const row = active.get(id);
       if (row?.gateway === gateway) yield* close(row);
     }, Effect.uninterruptible),
     stopAll: Effect.fn("FriendStore.stopAll")(function* (machine: string | undefined) {
-      for (const pending of opening.values())
-        if (!machine || pending.gateway === machine || pending.controller === machine)
-          pending.stopped = true;
+      const ids: string[] = [];
+      for (const [id, pending] of opening)
+        if (!machine || pending.gateway === machine || pending.controller === machine) ids.push(id);
+      yield* cancelPending(ids);
       for (const row of active.values())
         if (!machine || row.gateway === machine || row.controller === machine) yield* close(row);
     }, Effect.uninterruptible),

@@ -14,7 +14,13 @@ import * as Stream from "effect/Stream";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
 import type { MeshPeer } from "../mesh/MeshIngress.ts";
-import { FriendStore, failure, initialAndChanges, unavailable } from "./FriendStore.ts";
+import {
+  attemptRetention,
+  FriendStore,
+  failure,
+  initialAndChanges,
+  unavailable,
+} from "./FriendStore.ts";
 import {
   inventory,
   inventoryStream,
@@ -42,7 +48,6 @@ type Row = {
 type State = NonNullable<FriendsState["mesh"]>;
 type Status = State["remote"][number]["status"];
 const grace = 600000;
-const retention = 30 * 86400000;
 export function reconcileShare(
   row: Pick<Row, "friend" | "created" | "reported" | "phase"> | undefined,
   present: boolean,
@@ -220,7 +225,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     if (rows.some((r) => r.ended === null))
       yield* sql`UPDATE friend_remote SET ended=${now} WHERE machine=${machine} AND friend IS NULL AND ended IS NULL`;
     for (const row of rows) {
-      if (!row.ended || now - row.ended < retention) {
+      if (!row.ended || now - row.ended < attemptRetention) {
         yield* end(machine, row.id);
         if (now - row.created < grace) continue;
       }
@@ -543,10 +548,15 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         if (row) {
           if (row.thread !== input.threadId || row.friend !== input.friendId)
             return yield* failure("changed");
-          // A saved offer may resume after the original grace period. Protect Host
-          // against an older List already in flight when this retry was accepted.
-          if (row.phase === "reserved" && now - row.created >= grace / 2)
-            yield* sql`UPDATE friend_remote SET created=${now} WHERE id=${row.id}`;
+          if (row.phase === "reserved") {
+            // A saved offer cannot outlive the source's cancellation record.
+            const [attempt] =
+              yield* sql`SELECT 1 FROM friend_attempts WHERE id=${row.id} AND created>=${now - attemptRetention}`;
+            if (!attempt) return yield* failure("changed");
+            // Protect Host against an older List in flight when this retry was accepted.
+            if (now - row.created >= grace / 2)
+              yield* sql`UPDATE friend_remote SET created=${now} WHERE id=${row.id}`;
+          }
           return [];
         }
         if (
@@ -558,7 +568,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
             .length
         )
           return yield* failure("denied");
-        yield* sql`DELETE FROM friend_attempts WHERE created<${now - retention}`;
+        yield* sql`DELETE FROM friend_attempts WHERE created<${now - attemptRetention}`;
         const [fresh] =
           yield* sql`INSERT INTO friend_attempts(id,created) VALUES(${input.id},${now}) ON CONFLICT DO NOTHING RETURNING id`;
         if (!fresh) return yield* failure("changed");

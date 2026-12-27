@@ -395,7 +395,7 @@ const friendsFor = (
         ),
       ),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       ThreadManagement.layer.pipe(
         Layer.provide(ServerSettings.layerTest()),
         Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
@@ -869,6 +869,92 @@ const onlineMesh = (instance_id: string) =>
     controllers: [],
   });
 
+it.effect(
+  "forgetting the gateway before the grant write also blocks a replay without an Open receipt",
+  () => {
+    const machine = "a".repeat(64),
+      gateway = "b".repeat(64);
+    const entered = Deferred.makeUnsafe<void>(),
+      resume = Deferred.makeUnsafe<void>();
+    const online = onlineMesh(machine);
+    const status = Deferred.succeed(entered, undefined).pipe(
+      Effect.andThen(Deferred.await(resume)),
+      Effect.andThen(online),
+    );
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const orchestrator = yield* setup;
+      const host = {
+        type: "host",
+        id: invitation.id,
+        threadId,
+        friendId: invitation.friendId,
+        replaces: shareId,
+        machine,
+        gateway,
+        tailnet: "example.ts.net",
+      } as const;
+      const open = yield* Effect.forkChild(Effect.result(store.manage(host)));
+      yield* Deferred.await(entered);
+      yield* store.stopAll(gateway).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+      assert.isTrue(Result.isFailure(yield* Fiber.join(open)));
+      assert.deepInclude(yield* Effect.flip(store.manage(host)), { reason: "changed" });
+      assert.equal(
+        (yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare?.id,
+        shareId,
+      );
+    }).pipe(Effect.provide(friendsFor(status)));
+  },
+);
+
+it.effect.each(["gateway", "all", "end", "local"] as const)(
+  "recovery cannot restore a cancelled Open committed before acknowledgement (%s)",
+  (stop) => {
+    const machine = "a".repeat(64),
+      gateway = "b".repeat(64);
+    const committed = Deferred.makeUnsafe<void>(),
+      resume = Deferred.makeUnsafe<void>();
+    const after = Deferred.succeed(committed, undefined).pipe(
+      Effect.andThen(Deferred.await(resume)),
+    );
+    const status = onlineMesh(machine);
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const orchestrator = yield* setup;
+      const host = {
+        type: "host",
+        id: invitation.id,
+        threadId,
+        friendId: invitation.friendId,
+        replaces: shareId,
+        name: "Kim",
+        machine,
+        gateway,
+        tailnet: "example.ts.net",
+      } as const;
+      const action = stop === "local" ? invitation : host;
+      const open = yield* Effect.forkChild(Effect.result(store.manage(action)));
+      yield* Deferred.await(committed);
+      yield* Effect.gen(function* () {
+        if (stop === "end") yield* store.stop(host.id, gateway);
+        else yield* store.stopAll(stop === "gateway" ? gateway : undefined);
+        assert.equal(
+          (yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare?.id,
+          action.id,
+        );
+        // Start a second store on the same databases before the old Open can compensate.
+        yield* Effect.gen(function* () {
+          const recovered = yield* FriendStore.FriendStore;
+          assert.equal(recovered.count(), 0);
+          assert.isNull((yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare);
+          assert.deepInclude(yield* Effect.flip(recovered.manage(action)), { reason: "changed" });
+        }).pipe(Effect.provide(Layer.fresh(FriendStore.layer)));
+      }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+      assert.isTrue(Result.isFailure(yield* Fiber.join(open)));
+    }).pipe(Effect.provide(friendsFor(status, { after })));
+  },
+);
+
 it.effect.each(["unrelated", "gateway", "all", "end"] as const)(
   "a pending switch only stops for a matching cancellation (%s)",
   (stop) => {
@@ -1058,6 +1144,9 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     yield* sql`UPDATE friend_remote SET phase='ready',reported=1,controller='owner',generation='first' WHERE id=${before}`;
     const expired = { ...reserve, id: "61c3c2f3-d01a-484b-a3ea-92cc18a20a42", friendId };
     yield* remote.manage(expired);
+    yield* sql`UPDATE friend_attempts SET created=created-${31 * 86400000} WHERE id=${expired.id}`;
+    assert.deepInclude(yield* Effect.flip(remote.manage(expired)), { reason: "changed" });
+    yield* sql`UPDATE friend_attempts SET created=${reserve.issued} WHERE id=${expired.id}`;
     yield* sql`DELETE FROM friend_remote WHERE id=${expired.id}`;
     assert.deepInclude(yield* Effect.flip(remote.manage(expired)), { reason: "changed" });
     assert.equal(yield* remote.count, 1);
