@@ -63,6 +63,45 @@ export function checkDecision(code: number | undefined, discovered: boolean, ela
   if (code === 429 || code === 503) return "retry";
   return elapsed >= (discovered ? 7000 : 45000) ? "failed" : "retry";
 }
+type TitleRow = Pick<Row, "id" | "machine" | "title" | "reported">;
+export const makeRemoteTitles = Effect.fn("RemoteShares.makeTitles")(function* <E>(
+  write: (row: TitleRow, title: string) => Effect.Effect<unknown, E>,
+) {
+  const cache = new Map<string, { current: string; saved: string; at: number }>();
+  const jobs = yield* FiberMap.make<string, void, never>();
+  const report = Effect.fn("RemoteShares.reportTitle")(function* (row: TitleRow, title: string) {
+    if (!row.reported) {
+      // The first report makes the share visible. Later renames can wait.
+      yield* write(row, title);
+      cache.set(row.id, { current: title, saved: title, at: yield* Clock.currentTimeMillis });
+      return;
+    }
+    const entry = cache.get(row.id) ?? { current: row.title, saved: row.title, at: -Infinity };
+    entry.current = title;
+    if (entry.current === entry.saved) return;
+    cache.set(row.id, entry);
+    const flush = Effect.gen(function* () {
+      while (cache.get(row.id) === entry && entry.current !== entry.saved) {
+        const wait = entry.at + 60000 - (yield* Clock.currentTimeMillis);
+        if (wait > 0) {
+          yield* Effect.sleep(wait);
+          continue;
+        }
+        const latest = entry.current;
+        yield* write(row, latest);
+        entry.saved = latest;
+        entry.at = yield* Clock.currentTimeMillis;
+      }
+    });
+    yield* FiberMap.run(jobs, row.id, flush.pipe(Effect.ignore), { onlyIfMissing: true });
+  });
+  return {
+    report,
+    get: (row: TitleRow) => cache.get(row.id)?.current ?? row.title,
+    forget: (id: string) => cache.delete(id),
+  };
+});
+
 export const makeRemote = Effect.fn("RemoteShares.make")(function* (
   helperChanges: Stream.Stream<MeshControl.HelperStatus | null> | null,
 ) {
@@ -84,7 +123,10 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
   const changed = store.changed.pipe(Effect.andThen(wake), Effect.asVoid);
   const statuses = new Map<string, Status>();
   const live = new Map<string, Map<string, Summary>>();
-  const savedAt = new Map<string, number>();
+  const titles = yield* makeRemoteTitles(
+    (row, title) =>
+      sql`UPDATE friend_remote SET reported=1,title=${title} WHERE id=${row.id} AND machine=${row.machine} AND friend IS NOT NULL AND (reported=0 OR title IS NOT ${title})`,
+  );
   const retryEnds = new Set<string>();
   const newlyOnline = new Set<string>();
   const active = new Map<string, number>();
@@ -109,7 +151,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
                 shareId: GuestShareId.make(r.id),
                 machine: r.machine,
                 label: r.label,
-                title: live.get(r.machine)?.get(r.id)?.title ?? r.title,
+                title: titles.get(r),
                 status: readState(r),
               },
             ]
@@ -153,7 +195,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
           ? summaryThread(item)
           : {
               shareId: GuestShareId.make(row.id),
-              title: row.title,
+              title: titles.get(row),
               updatedAt: DateTime.formatIso(DateTime.makeUnsafe(row.created)),
               unavailable: true,
             },
@@ -183,7 +225,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         if (now - row.created < grace) continue;
       }
       yield* sql`DELETE FROM friend_remote WHERE id=${row.id} AND machine=${machine} AND friend IS NULL`;
-      savedAt.delete(row.id);
+      titles.forget(row.id);
     }
     return rows.some((row) => now - row.created < grace) ? 1 : 0;
   });
@@ -232,14 +274,11 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
           yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND created=${row.created} AND friend IS ${row.friend} RETURNING id`;
         if (!gone) continue;
         removed = true;
-        savedAt.delete(id);
+        titles.forget(id);
         store.disconnect(undefined, id);
         yield* wake;
       } else if (decision === "show" && item) {
-        if (!row.reported || (item.title !== row.title && now - (savedAt.get(id) ?? 0) >= 60000)) {
-          yield* sql`UPDATE friend_remote SET reported=1,title=${item.title} WHERE id=${id} AND machine=${machine} AND friend IS NOT NULL`;
-          savedAt.set(id, now);
-        }
+        yield* titles.report(row, item.title);
         next.set(id, item);
       }
     }
@@ -475,7 +514,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         if (input.type === "cancel") {
           if (!row?.friend || input.gateway !== row.gateway) return [];
           yield* sql`UPDATE friend_remote SET friend=NULL,ended=${now} WHERE id=${row.id}`;
-          if (input.inviteHash)
+          if (row.phase === "ready" && input.inviteHash)
             yield* sql`DELETE FROM friends WHERE id=${row.friend} AND invite=${input.inviteHash} AND joined IS NULL
           AND NOT EXISTS (SELECT 1 FROM friend_shares WHERE friend=${row.friend})
           AND NOT EXISTS (SELECT 1 FROM friend_remote WHERE friend=${row.friend})`;

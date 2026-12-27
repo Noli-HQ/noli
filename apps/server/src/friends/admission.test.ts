@@ -1,5 +1,6 @@
 import { decodeInventory, inventory, inventoryFrames, validateAssets } from "./shareTransport.ts";
-import { checkDecision, reconcileShare } from "./RemoteShares.ts";
+import * as TestClock from "effect/testing/TestClock";
+import { checkDecision, makeRemoteTitles, reconcileShare } from "./RemoteShares.ts";
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -288,6 +289,28 @@ it.effect("a lost reply after the command commits never reclaims the attachment"
     yield* transferUploads(Effect.void, () => Effect.succeed({ storedEvents: [] }), cleanup);
     assert.equal(released, 3);
   }),
+);
+
+it.effect(
+  "a disconnected source keeps its last title and writes only the final rename in a minute",
+  () =>
+    Effect.gen(function* () {
+      const saved: string[] = [];
+      const titles = yield* makeRemoteTitles((_row, title) => Effect.sync(() => saved.push(title)));
+      const row = { id: "one", machine: "source", title: "First", reported: 1 };
+      yield* titles.report({ ...row, reported: 0 }, row.title);
+      yield* titles.report(row, "Second");
+      yield* TestClock.adjust("59 seconds");
+      yield* titles.report(row, "Last");
+      assert.equal(titles.get(row), "Last");
+      assert.deepEqual(saved, ["First"]);
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(saved, ["First", "Last"]);
+      yield* titles.report(row, "Removed");
+      titles.forget(row.id);
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(saved, ["First", "Last"]);
+    }),
 );
 
 it("reconciles only authoritative lists and protects a just-checked share from an older snapshot", () => {

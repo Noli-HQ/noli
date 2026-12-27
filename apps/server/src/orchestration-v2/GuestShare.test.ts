@@ -853,6 +853,63 @@ it.effect("a local share's timed check makes no thread reads or Mesh requests", 
   );
 });
 
+const onlineMesh = (instance_id: string) =>
+  Effect.succeed({
+    enabled: true,
+    state: "online",
+    instance_id,
+    tailnet: "example.ts.net",
+    share_api: 1,
+    name: "Demo",
+    auth_url: null,
+    error: null,
+    peers: [],
+    servers: [],
+    pairings: [],
+    controllers: [],
+  });
+
+it.effect.each(["unrelated", "gateway", "all", "end"] as const)(
+  "a pending switch only stops for a matching cancellation (%s)",
+  (stop) => {
+    const gateway = "b".repeat(64),
+      machine = "a".repeat(64);
+    const entered = Deferred.makeUnsafe<void>(),
+      resume = Deferred.makeUnsafe<void>();
+    const before = Deferred.succeed(entered, undefined).pipe(
+      Effect.andThen(Deferred.await(resume)),
+    );
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const orchestrator = yield* setup;
+      const host = {
+        type: "host",
+        id: invitation.id,
+        threadId,
+        friendId: invitation.friendId,
+        replaces: shareId,
+        name: "Kim",
+        machine,
+        gateway,
+        tailnet: "example.ts.net",
+      } as const;
+      const open = yield* Effect.forkChild(Effect.result(store.manage(host)));
+      yield* Deferred.await(entered);
+      if (stop === "end") yield* store.stop(host.id, gateway);
+      else
+        yield* store.stopAll(
+          stop === "all" ? undefined : stop === "gateway" ? gateway : "c".repeat(64),
+        );
+      yield* Deferred.succeed(resume, undefined);
+      const kept = stop === "unrelated";
+      assert.equal(Result.isSuccess(yield* Fiber.join(open)), kept);
+      assert.equal(store.has(host.id, gateway), kept);
+      const projection = yield* orchestrator.getThreadRecords(threadId, []);
+      assert.equal(projection.thread.guestShare?.id, kept ? host.id : undefined);
+    }).pipe(Effect.provide(friendsFor(onlineMesh(machine), { before })));
+  },
+);
+
 it.effect(
   "only the designated gateway sees a hosted share and a delayed Open cannot undo Stop",
   () => {
@@ -864,20 +921,7 @@ it.effect(
     const release = Deferred.makeUnsafe<void>();
     let pause = false;
     const status = Effect.suspend(() => {
-      const status = Effect.succeed({
-        enabled: true,
-        state: "online",
-        instance_id: machine,
-        tailnet,
-        share_api: 1,
-        name: "Demo",
-        auth_url: null,
-        error: null,
-        peers: [],
-        servers: [],
-        pairings: [],
-        controllers: [],
-      });
+      const status = onlineMesh(machine);
       if (!pause) return status;
       pause = false;
       return Deferred.succeed(entered, undefined).pipe(
@@ -924,30 +968,74 @@ it.effect(
   },
 );
 
+const target = {
+  gateway: "b".repeat(64),
+  machine: "a".repeat(64),
+  tailnet: "example.ts.net",
+};
+it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
+  "only a successful Check releases a new friend's invite (%s)",
+  (phase) => {
+    const status = onlineMesh(target.gateway);
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const { sql } = yield* FleetDatabase.FleetDatabase;
+      const remote = yield* makeRemote(null).pipe(
+        Effect.updateService(MeshControl.MeshControl, (control) => ({ ...control, status })),
+      );
+      const { id, friendId } = invitation;
+      const initial = "e".repeat(32);
+      const inviteHash = "dfb417454d7432715ecfaa33d89abdaba4457c3b2cbd85a4a20620d0cd806da6";
+      const renew = store.manage({ type: "renew", friendId, secret: invitation.secret });
+      yield* remote.manage({
+        ...target,
+        type: "reserve",
+        id,
+        friendId,
+        inviteHash,
+        label: "Source",
+        title: "Thread",
+        threadId,
+        issued: yield* Clock.currentTimeMillis,
+      });
+      assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });
+      if (phase === "expired") {
+        yield* sql`DELETE FROM friend_remote WHERE id=${id}`;
+        assert.isEmpty(yield* store.readFriends);
+        return;
+      }
+      yield* remote.manage({ ...target, type: "confirm", id });
+      if (phase === "stopped") {
+        yield* remote.manage({ type: "cancel", id, gateway: target.gateway });
+        assert.isEmpty(yield* store.readFriends);
+        return;
+      }
+      assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });
+      assert.isTrue(
+        yield* Effect.isFailure(
+          store.join({ name: "Kim", secret: initial, credential: "c".repeat(64) }),
+        ),
+      );
+      yield* sql`UPDATE friend_remote SET phase=${phase} WHERE id=${id}`;
+      if (phase === "failed") {
+        assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });
+        yield* remote.manage({ type: "cancel", id, gateway: target.gateway, inviteHash });
+        assert.isEmpty(yield* store.readFriends);
+      } else {
+        yield* renew;
+        yield* store.join({ name: "Kim", secret: invitation.secret, credential: "c".repeat(64) });
+        assert.equal((yield* store.readFriends)[0]?.name, "Kim");
+      }
+    }).pipe(Effect.provide(friendsFor(status)));
+  },
+);
+
 it.effect("a confirmed friend switch retires the old gateway grant without a live list", () => {
-  const target = {
-    gateway: "b".repeat(64),
-    machine: "a".repeat(64),
-    tailnet: "example.ts.net",
-  };
   let silent = false;
   const status = Effect.suspend(() =>
     silent
       ? Effect.fail(new MeshControl.MeshHelperUnavailableError({}))
-      : Effect.succeed({
-          enabled: true,
-          state: "online",
-          instance_id: target.gateway,
-          tailnet: target.tailnet,
-          share_api: 1,
-          name: "Gateway",
-          auth_url: null,
-          error: null,
-          peers: [],
-          servers: [],
-          pairings: [],
-          controllers: [],
-        }),
+      : onlineMesh(target.gateway),
   );
   return Effect.gen(function* () {
     const { sql } = yield* FleetDatabase.FleetDatabase;

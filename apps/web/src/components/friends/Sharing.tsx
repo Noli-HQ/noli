@@ -694,6 +694,7 @@ function ManageFriends({ environmentId, state }: Machine) {
     <>
       {state.friends.map((f) => {
         const shares = state.shares.filter((s) => !s.gateway && s.friendId === f.id);
+        const remote = state.mesh?.remote.find((r) => r.friendId === f.id);
         const name = f.name ?? gt`Invitation pending`;
         return (
           <div key={f.id} className="space-y-2 border-t py-3 text-sm">
@@ -717,16 +718,16 @@ function ManageFriends({ environmentId, state }: Machine) {
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!operate || !state.entrance.address}
+                  disabled={
+                    !operate ||
+                    !state.entrance.address ||
+                    remote?.status === "checking" ||
+                    remote?.status === "failed"
+                  }
                   onClick={async () => {
                     const secret = newSecret();
                     if (await act({ type: "renew", friendId: f.id, secret }))
-                      await copy(
-                        secret,
-                        shares[0]?.title ??
-                          state.mesh?.remote.find((r) => r.friendId === f.id)?.title ??
-                          "",
-                      );
+                      await copy(secret, shares[0]?.title ?? remote?.title ?? "");
                   }}
                 >
                   <T>Copy new invite</T>

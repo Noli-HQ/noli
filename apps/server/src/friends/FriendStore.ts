@@ -140,7 +140,6 @@ const make = Effect.gen(function* () {
   const changed = listChanged();
   const credentials = new Map<string, string>();
   let removalRevision = 0;
-  let stopRevision = 0;
   type Summary = Pick<OrchestrationV2AppThread, "id" | "title" | "updatedAt" | "guestShare">;
   const summaries = new WeakMap<Share, { current?: Summary }>();
   const active = new Map<string, Share>();
@@ -320,6 +319,9 @@ const make = Effect.gen(function* () {
     } else yield* end(row.thread, row.id);
   }
   for (const row of [...shares.values(), ...hosted.values()]) yield* drop(row);
+  // An invitation for a new remote friend stays provisional until Check succeeds.
+  const checked = (friend: string) =>
+    sql`NOT EXISTS (SELECT 1 FROM friend_remote WHERE friend=${friend} AND phase<>'ready')`;
   const join = Effect.fn("FriendStore.join")(function* (input: typeof Join.Type) {
     const token = digest(input.credential),
       hash = digest(input.secret);
@@ -338,7 +340,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const [won] = retry
           ? []
-          : yield* sql`UPDATE friends SET credential=${token},name=${input.name},joined=${now} WHERE id=${friend.id} AND invite=${hash} AND joined IS NULL AND expires>${now} RETURNING id`;
+          : yield* sql`UPDATE friends SET credential=${token},name=${input.name},joined=${now} WHERE id=${friend.id} AND invite=${hash} AND joined IS NULL AND expires>${now} AND ${checked(friend.id)} RETURNING id`;
         if (!won || revision !== removalRevision) {
           const before = removalRevision;
           const [same] = yield* readOnly(
@@ -400,8 +402,8 @@ const make = Effect.gen(function* () {
     action: FriendsAction,
     peer: MeshPeer | undefined,
     invitedBy: string | null,
+    pending?: { stopped: boolean },
   ) {
-    const revision = stopRevision;
     const controller = peer?.controllerId ?? null,
       generation = peer?.generation ?? null;
     const expires = (yield* Clock.currentTimeMillis) + 7 * 86400000;
@@ -411,7 +413,7 @@ const make = Effect.gen(function* () {
         break;
       case "renew": {
         const [updated] =
-          yield* sql`UPDATE friends SET invite=${digest(action.secret)},expires=${expires},controller=${controller},generation=${generation},invited_by=${invitedBy} WHERE id=${action.friendId} AND joined IS NULL RETURNING id`;
+          yield* sql`UPDATE friends SET invite=${digest(action.secret)},expires=${expires},controller=${controller},generation=${generation},invited_by=${invitedBy} WHERE id=${action.friendId} AND joined IS NULL AND ${checked(action.friendId)} RETURNING id`;
         if (!updated) return yield* failure("changed");
         break;
       }
@@ -542,7 +544,7 @@ const make = Effect.gen(function* () {
           : yield* readOnly(
               sql`SELECT 1 FROM friend_shares WHERE id=${id} AND thread=${row.thread} AND friend=${friend}`,
             );
-        if (!kept || !active.has(id) || revision !== stopRevision) {
+        if (!kept || !active.has(id) || pending?.stopped) {
           yield* close(row);
           return yield* failure("changed");
         }
@@ -554,22 +556,37 @@ const make = Effect.gen(function* () {
     yield* changed;
   });
   type CommitError = Effect.Error<ReturnType<typeof commit>>;
-  const opening = new Map<string, Deferred.Deferred<void, CommitError>>();
+  const opening = new Map<
+    string,
+    {
+      done: Deferred.Deferred<void, CommitError>;
+      gateway: string | undefined;
+      controller: string | undefined;
+      stopped: boolean;
+    }
+  >();
   const manage = Effect.fn("FriendStore.manage")(function* (
     action: FriendsAction,
     peer?: MeshPeer,
   ) {
-    const request = commit(action, peer, yield* Effect.interruptible(manager(peer)));
-    if (action.type !== "share" && action.type !== "host") return yield* request;
+    const invitedBy = yield* Effect.interruptible(manager(peer));
+    if (action.type !== "share" && action.type !== "host")
+      return yield* commit(action, peer, invitedBy);
     // Remove can win while Open is still pending and has no receipt yet.
     const pending = opening.get(action.id);
     if (pending) {
-      yield* Deferred.await(pending);
-      return yield* request;
+      yield* Deferred.await(pending.done);
+      return yield* commit(action, peer, invitedBy);
     }
     const done = Deferred.makeUnsafe<void, CommitError>();
-    opening.set(action.id, done);
-    yield* Deferred.into(request, done);
+    const attempt = {
+      done,
+      gateway: action.type === "host" ? action.gateway : undefined,
+      controller: peer?.controllerId,
+      stopped: false,
+    };
+    opening.set(action.id, attempt);
+    yield* Deferred.into(commit(action, peer, invitedBy, attempt), done);
     opening.delete(action.id);
     return yield* Deferred.await(done);
   }, Effect.uninterruptible);
@@ -693,11 +710,15 @@ const make = Effect.gen(function* () {
     count: () => active.size,
     has: (id: string, gateway?: string) => active.get(id)?.gateway === gateway && active.has(id),
     stop: Effect.fn("FriendStore.stop")(function* (id: string, gateway: string) {
+      const pending = opening.get(id);
+      if (pending?.gateway === gateway) pending.stopped = true;
       const row = active.get(id);
       if (row?.gateway === gateway) yield* close(row);
     }, Effect.uninterruptible),
     stopAll: Effect.fn("FriendStore.stopAll")(function* (machine: string | undefined) {
-      stopRevision++;
+      for (const pending of opening.values())
+        if (!machine || pending.gateway === machine || pending.controller === machine)
+          pending.stopped = true;
       for (const row of active.values())
         if (!machine || row.gateway === machine || row.controller === machine) yield* close(row);
     }, Effect.uninterruptible),
