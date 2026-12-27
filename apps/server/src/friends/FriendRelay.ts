@@ -195,20 +195,24 @@ export const readMarkers = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const load = Effect.gen(function* () {
     const rows = yield* readOnly(
-      sql<{ address: string; share: string; forwarded: number }>`
-        SELECT o.address,o.share,f.share IS NOT NULL AS forwarded
+      sql<{ address: string; share: string; forwarded: number | null }>`
+        SELECT o.address,o.share,f.forwarded
         FROM friend_opened o LEFT JOIN friend_forwarded_reads f USING(address,share)`,
     );
-    const result = new Map<string, { opened: GuestShareId[]; forwarded: Set<GuestShareId> }>();
+    const result = new Map<
+      string,
+      { opened: GuestShareId[]; forwarded: Set<GuestShareId>; unknown: Set<GuestShareId> }
+    >();
     for (const row of rows) {
       let saved = result.get(row.address);
       if (!saved) {
-        saved = { opened: [], forwarded: new Set() };
+        saved = { opened: [], forwarded: new Set(), unknown: new Set() };
         result.set(row.address, saved);
       }
       const id = GuestShareId.make(row.share);
       saved.opened.push(id);
-      if (row.forwarded) saved.forwarded.add(id);
+      if (row.forwarded === null) saved.unknown.add(id);
+      else if (row.forwarded) saved.forwarded.add(id);
     }
     return result;
   });
@@ -218,23 +222,38 @@ export const readMarkers = Effect.gen(function* () {
     forwarded: boolean,
   ) {
     const insert = sql`INSERT OR IGNORE INTO friend_opened(address,share) VALUES(${address},${id})`;
-    if (!forwarded) return yield* insert;
     return yield* sql.withTransaction(
       insert.pipe(
         Effect.andThen(
-          sql`INSERT OR IGNORE INTO friend_forwarded_reads(address,share) VALUES(${address},${id})`,
+          sql`INSERT OR IGNORE INTO friend_forwarded_reads(address,share,forwarded)
+            VALUES(${address},${id},${forwarded ? 1 : 0})`,
         ),
       ),
     );
   });
   const classify = Effect.fn("FriendRelay.classifyReads")(function* (
-    row: Pick<Connection, "address" | "opened" | "forwarded">,
-    forwarded: ReadonlySet<GuestShareId>,
+    address: string,
+    unknown: Set<GuestShareId>,
+    shared: ReadonlySet<GuestShareId>,
+    forwarded: ReadonlySet<GuestShareId> | undefined,
   ) {
-    const learned = row.opened.filter((id) => forwarded.has(id) && !row.forwarded?.has(id));
-    for (const batch of Arr.chunksOf(learned, 500))
-      yield* sql`INSERT OR IGNORE INTO friend_forwarded_reads(address,share)
-        SELECT address,share FROM friend_opened WHERE address=${row.address} AND share IN ${sql.in(batch)}`;
+    const local: GuestShareId[] = [];
+    const remote: GuestShareId[] = [];
+    for (const id of unknown) {
+      if (forwarded?.has(id)) remote.push(id);
+      else if (shared.has(id)) local.push(id);
+    }
+    for (const [ids, flag] of [
+      [local, 0],
+      [remote, 1],
+    ] as const) {
+      for (const batch of Arr.chunksOf(ids, 500)) {
+        yield* sql`INSERT OR IGNORE INTO friend_forwarded_reads(address,share,forwarded)
+          SELECT address,share,${flag} FROM friend_opened WHERE address=${address} AND share IN ${sql.in(batch)}`;
+        for (const id of batch) unknown.delete(id);
+      }
+    }
+    if (forwarded) unknown.clear();
   });
   const end = Effect.fn("FriendRelay.endConnection")(function* (
     address: string,
@@ -280,7 +299,10 @@ const make = Effect.gen(function* () {
     }, Effect.mapError(unavailable)),
     PubSub.publish(changed, undefined),
   );
-  const connect = Effect.fn("FriendRelay.connect")(function* (row: Connection) {
+  const connect = Effect.fn("FriendRelay.connect")(function* (
+    row: Connection,
+    unknown: Set<GuestShareId>,
+  ) {
     const address = row.address;
     const token = yield* credential(address);
     if (row.status === "joining") {
@@ -299,8 +321,6 @@ const make = Effect.gen(function* () {
       yield* secrets.remove("joining-" + address);
     }
     const res = yield* open(address, "/list", token);
-    // After an upgrade, the first split listing identifies which earlier reads were forwarded.
-    let classifyReads = row.opened.length > 0;
     yield* Stream.fromAsyncIterable(records(res), () => failure("offline")).pipe(
       Stream.mapEffect((line) => decodeListing(line)),
       Stream.runForEach((list) =>
@@ -308,18 +328,17 @@ const make = Effect.gen(function* () {
           if (!views.has(address)) return;
           const forwarded =
             list.forwarded && new Set(list.forwarded.map((thread) => thread.shareId));
-          if (classifyReads && forwarded) {
-            yield* markers.classify(row, forwarded);
-            classifyReads = false;
-          }
           const threads = list.forwarded ? [...list.forwarded, ...list.threads] : list.threads;
           yield* delivery.reconcile(address, threads, forwarded);
+          const shared = new Set(threads.map((thread) => thread.shareId));
+          if (unknown.size) yield* markers.classify(address, unknown, shared, forwarded);
           const latest = views.get(address);
           if (!latest) return;
-          const shared = new Set(threads.map((thread) => thread.shareId));
-          // A Part 1 gateway cannot confirm the end of a forwarded thread.
-          if (!list.forwarded && latest.forwarded)
-            for (const id of latest.forwarded) shared.add(id);
+          // A legacy gateway cannot confirm the end of a share that might be forwarded.
+          if (!forwarded) {
+            for (const id of unknown) shared.add(id);
+            if (latest.forwarded) for (const id of latest.forwarded) shared.add(id);
+          }
           const opened = latest.opened.filter((id) => shared.has(id));
           views.set(address, {
             ...latest,
@@ -340,13 +359,16 @@ const make = Effect.gen(function* () {
     );
     return yield* failure("offline");
   });
-  const follow = Effect.fn("FriendRelay.follow")(function* (initial: Connection) {
+  const follow = Effect.fn("FriendRelay.follow")(function* (
+    initial: Connection,
+    unknown: Set<GuestShareId>,
+  ) {
     let delay = 1;
     const address = initial.address;
     for (;;) {
       const row = views.get(address);
       if (!row || row.status === "removed" || row.status === "used") return;
-      const result = yield* connect(row).pipe(
+      const result = yield* connect(row, unknown).pipe(
         Effect.scoped,
         Effect.mapError(unavailable),
         Effect.result,
@@ -390,7 +412,9 @@ const make = Effect.gen(function* () {
           forwarded: views.get(row.address)?.forwarded ?? opened.get(row.address)?.forwarded,
           opened: opened.get(row.address)?.opened ?? [],
         });
-      yield* Effect.forEach([...views.values()], (row) => Effect.forkScoped(follow(row)));
+      yield* Effect.forEach([...views.values()], (row) =>
+        Effect.forkScoped(follow(row, opened.get(row.address)?.unknown ?? new Set())),
+      );
       return Stream.fromSubscription(updates).pipe(
         Stream.prepend([undefined]),
         Stream.mapEffect(() =>

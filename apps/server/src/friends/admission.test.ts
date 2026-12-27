@@ -215,12 +215,19 @@ it.effect("a restarted reader recognizes forwarded reads until the share or conn
     assert.sameMembers(saved.opened, [local, remote]);
     assert.deepEqual([...saved.forwarded], [remote]);
     yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${remote}`;
-    yield* markers.mark(address, remote, false);
+    yield* sql`INSERT INTO friend_opened VALUES(${address},${remote})`;
     const legacy = (yield* restarted.load).get(address)!;
     assert.isEmpty([...legacy.forwarded]);
+    yield* restarted.classify(address, legacy.unknown, new Set([local]), undefined);
+    assert.deepEqual([...legacy.unknown], [remote]);
+    const beforeSplit = (yield* restarted.load).get(address)!;
+    assert.deepEqual([...beforeSplit.unknown], [remote]);
+    const forwarded = new Set([remote, GuestShareId.make("share:unopened")]);
     yield* restarted.classify(
-      { address, ...legacy },
-      new Set([remote, GuestShareId.make("share:unopened")]),
+      address,
+      beforeSplit.unknown,
+      new Set([local, ...forwarded]),
+      forwarded,
     );
     const upgraded = (yield* restarted.load).get(address)!;
     assert.sameMembers(upgraded.opened, [local, remote]);
