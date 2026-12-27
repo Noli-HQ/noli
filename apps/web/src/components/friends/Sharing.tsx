@@ -61,6 +61,14 @@ function useCopyInvite(state: FriendsState) {
     ) : null,
   };
 }
+function AddressCheck({ check }: { check: FriendsState["entrance"]["check"] }) {
+  const gt = useGT();
+  if (check === "reachable") return gt`Reachable`;
+  return check === "pending"
+    ? gt`Checking the public address. Friends may not be able to connect yet.`
+    : gt`Noli couldn’t verify that friends can reach this address.`;
+}
+
 export function ShareThread({
   thread,
   title,
@@ -131,6 +139,10 @@ export function ShareThread({
         >
           <T>Check sharing in Settings</T>
         </Link>
+      ) : state.entrance.check !== "reachable" ? (
+        <p role="status" className="text-sm">
+          <AddressCheck check={state.entrance.check} />
+        </p>
       ) : null}
       {state.friends.map((f) =>
         f.name && f.id !== current?.friendId ? (
@@ -427,12 +439,7 @@ function Entrance({
           description={
             entrance.address ? (
               <span className="break-all">
-                {entrance.address} ·{" "}
-                {entrance.check === "reachable"
-                  ? gt`Reachable`
-                  : entrance.check === "pending"
-                    ? gt`Checking public address…`
-                    : gt`Public address unverified`}
+                {entrance.address} · <AddressCheck check={entrance.check} />
               </span>
             ) : (
               publicName
