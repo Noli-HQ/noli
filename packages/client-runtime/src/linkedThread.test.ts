@@ -328,12 +328,20 @@ it("revalidates a saved friend switch before replacing a share after a lost repl
     return action === "reserve" ? "accepted" : "retry";
   });
   expect(first).toBeNull();
-  const resumed = await advanceShareOffer("host", undefined, async (action) => {
-    calls.push(action);
-    return "refused";
-  });
-  expect(resumed).toBe("cancel");
-  expect(calls).toEqual(["reserve", "host", "reserve"]);
+  expect(calls).toEqual(["reserve", "host"]);
+  for (const step of ["reserve", "host"] as const) {
+    calls.length = 0;
+    const replay = async (action: string) => {
+      calls.push(action);
+      return action === "reserve" ? ("refused" as const) : ("accepted" as const);
+    };
+    const resumed = await advanceShareOffer(step, undefined, replay);
+    expect(resumed).toBe("undo");
+    const next = await advanceShareOffer("undo", undefined, replay);
+    expect(next).toBe("cancel");
+    expect(await advanceShareOffer("cancel", undefined, replay)).toBe("failed");
+    expect(calls).toEqual(["reserve", "undo", "cancel"]);
+  }
 });
 
 it("retains an accepted suggestion until its turn appears, without reviving old sends on reconnect", () => {

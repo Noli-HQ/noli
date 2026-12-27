@@ -39,7 +39,9 @@ export async function advanceShareOffer(
   if (step === "reserve" || step === "host") {
     const reserved = await request("reserve");
     if (reserved === "retry") return null;
-    if (reserved === "refused") return "cancel";
+    // Either saved step can follow a lost Host reply. Stop only this offer's
+    // share id, which is a no-op if the source never opened it.
+    if (reserved === "refused") return "undo";
     const hosted = await request("host");
     if (hosted === "retry") return null;
     return hosted === "accepted" ? "confirm" : "cancel";

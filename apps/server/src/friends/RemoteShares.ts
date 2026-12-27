@@ -103,7 +103,9 @@ export const makeRemoteTitles = Effect.fn("RemoteShares.makeTitles")(function* <
   return {
     report,
     get: (row: TitleRow) => cache.get(row.id)?.current ?? row.title,
-    forget: (id: string) => cache.delete(id),
+    forget: Effect.fn("RemoteShares.forgetTitle")(function* (id: string) {
+      if (cache.delete(id)) yield* FiberMap.remove(jobs, id);
+    }),
   };
 });
 
@@ -230,7 +232,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         if (now - row.created < grace) continue;
       }
       yield* sql`DELETE FROM friend_remote WHERE id=${row.id} AND machine=${machine} AND friend IS NULL`;
-      titles.forget(row.id);
+      yield* titles.forget(row.id);
     }
     return rows.some((row) => now - row.created < grace) ? 1 : 0;
   });
@@ -279,8 +281,8 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
           yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND created=${row.created} AND friend IS ${row.friend} RETURNING id`;
         if (!gone) continue;
         removed = true;
-        titles.forget(id);
         store.disconnect(undefined, id);
+        yield* titles.forget(id);
         yield* wake;
       } else if (decision === "show" && item) {
         yield* titles.report(row, item.title);
@@ -409,8 +411,10 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
     for (const [id] of Array.from(checks))
       if (!checking.has(id)) yield* FiberMap.remove(checks, id);
     for (const row of rows) {
-      if (!row.friend) toEnd.add(row.machine);
-      else if (row.phase === "checking")
+      if (!row.friend) {
+        yield* titles.forget(row.id);
+        toEnd.add(row.machine);
+      } else if (row.phase === "checking")
         yield* FiberMap.run(checks, row.id, check(row).pipe(Effect.ignore), {
           onlyIfMissing: true,
         });

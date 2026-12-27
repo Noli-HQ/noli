@@ -307,7 +307,11 @@ it.effect(
       yield* TestClock.adjust("1 second");
       assert.deepEqual(saved, ["First", "Last"]);
       yield* titles.report(row, "Removed");
-      titles.forget(row.id);
+      const clock = yield* TestClock.testClockWith(Effect.succeed);
+      yield* TestClock.adjust("1 second");
+      assert.lengthOf(clock.stateUnsafe().sleeps, 1);
+      yield* titles.forget(row.id);
+      assert.isEmpty(clock.stateUnsafe().sleeps);
       yield* TestClock.adjust("1 minute");
       assert.deepEqual(saved, ["First", "Last"]);
     }),
