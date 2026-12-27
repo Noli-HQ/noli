@@ -233,19 +233,12 @@ const make = Effect.gen(function* () {
       Stream.mapEffect((line) => decodeListing(line)),
       Stream.runForEach((list) =>
         Effect.gen(function* () {
-          const current = views.get(address);
-          if (!current) return;
-          const opened = current.opened.filter((id) =>
-            list.threads.some((thread) => thread.shareId === id),
-          );
-          if (opened.length !== current.opened.length) {
-            for (const id of current.opened)
-              if (!opened.includes(id))
-                yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${id}`;
-          }
+          if (!views.has(address)) return;
           yield* delivery.reconcile(address, list.threads);
           const latest = views.get(address);
           if (!latest) return;
+          const shared = new Set(list.threads.map((thread) => thread.shareId));
+          const opened = latest.opened.filter((id) => shared.has(id));
           views.set(address, {
             ...latest,
             ...list,
@@ -253,6 +246,10 @@ const make = Effect.gen(function* () {
             status: "online",
             opened,
           });
+          if (opened.length !== latest.opened.length) {
+            const retired = latest.opened.filter((id) => !shared.has(id));
+            yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share IN ${sql.in(retired)}`;
+          }
           yield* PubSub.publish(changed, undefined);
         }),
       ),
@@ -277,7 +274,9 @@ const make = Effect.gen(function* () {
       if (status) {
         yield* sql`UPDATE friend_connections SET status=${status} WHERE address=${address}`;
         yield* delivery.reconcile(address, []);
-        views.set(address, { ...current, status, threads: [] });
+        const latest = views.get(address);
+        if (!latest) return;
+        views.set(address, { ...latest, status, threads: [] });
         yield* PubSub.publish(changed, undefined);
         return;
       }
@@ -362,7 +361,13 @@ const make = Effect.gen(function* () {
     if (a.type === "opened") {
       if (!current.opened.includes(shareId)) {
         yield* sql`INSERT OR IGNORE INTO friend_opened VALUES(${address},${shareId})`;
-        views.set(address, { ...current, opened: [...current.opened, shareId] });
+        const latest = views.get(address);
+        if (!latest?.threads.some((thread) => thread.shareId === shareId)) {
+          yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${shareId}`;
+          return;
+        }
+        if (latest.opened.includes(shareId)) return;
+        views.set(address, { ...latest, opened: [...latest.opened, shareId] });
         yield* PubSub.publish(changed, undefined);
       }
       return;

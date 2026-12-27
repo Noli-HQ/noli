@@ -16,8 +16,10 @@ import {
 } from "@noli/contracts";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as PubSub from "effect/PubSub";
 import * as Semaphore from "effect/Semaphore";
@@ -29,6 +31,7 @@ import { MCP_APPROVAL_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts"
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
 import { meshRoleMayLink, type MeshPeer } from "../mesh/MeshIngress.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 
@@ -92,6 +95,7 @@ const make = Effect.gen(function* () {
   const state = yield* SqlClient.SqlClient;
   const control = yield* MeshControl.MeshControl;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const updates = yield* PubSub.sliding<void>(1);
   const changed = PubSub.publish(updates, undefined);
   const credentials = new Map<string, string>();
@@ -339,12 +343,18 @@ const make = Effect.gen(function* () {
       case "share": {
         const id = action.id,
           friend = action.friendId;
+        const commandId = CommandId.make("friend-open:" + id);
         const [existing] = yield* readOnly(sql<Friend>`SELECT * FROM friends WHERE id=${friend}`);
         if (existing && action.secret && existing.invite !== digest(action.secret))
           return yield* failure("changed");
         if (!action.secret && !existing?.joined) return yield* failure("changed");
-        if (action.secret)
+        if (action.secret && !existing) {
+          // Remove deletes the invitation, but the original Open receipt survives.
+          // A failed receipt read must also leave the invitation absent.
+          if (Option.isSome(yield* receipts.getByCommandId(commandId)))
+            return yield* failure("changed");
           yield* sql`INSERT INTO friends(id,invite,expires,controller,generation,invited_by) VALUES(${friend},${digest(action.secret)},${expires},${controller},${generation},${invitedBy}) ON CONFLICT(id) DO NOTHING`;
+        }
         const row = { id, friend, thread: action.threadId, controller, generation };
         yield* sql`INSERT INTO friend_shares(id,thread,friend,controller,generation) VALUES(${id},${action.threadId},${friend},${controller},${generation}) ON CONFLICT(id) DO NOTHING`;
         const [saved] = yield* readOnly(sql<Share>`SELECT * FROM friend_shares WHERE id=${id}`);
@@ -359,7 +369,7 @@ const make = Effect.gen(function* () {
         yield* threads
           .dispatch({
             type: "thread.guest-share.open",
-            commandId: CommandId.make("friend-open:" + id),
+            commandId,
             threadId: action.threadId,
             shareId: GuestShareId.make(id),
             friendId: friend,
@@ -398,13 +408,24 @@ const make = Effect.gen(function* () {
         return yield* failure("denied");
     }
     yield* changed;
-  }, Effect.uninterruptible);
+  });
+  type CommitError = Effect.Error<ReturnType<typeof commit>>;
+  const opening = new Map<string, Deferred.Deferred<void, CommitError>>();
   const manage = Effect.fn("FriendStore.manage")(function* (
     action: FriendsAction,
     peer?: MeshPeer,
   ) {
-    yield* commit(action, peer, yield* manager(peer));
-  });
+    const request = commit(action, peer, yield* Effect.interruptible(manager(peer)));
+    if (action.type !== "share" || !action.secret) return yield* request;
+    // Remove can win while Open is still pending and has no receipt yet.
+    const pending = opening.get(action.id);
+    if (pending) return yield* Deferred.await(pending);
+    const done = Deferred.makeUnsafe<void, CommitError>();
+    opening.set(action.id, done);
+    yield* Deferred.into(request, done);
+    opening.delete(action.id);
+    return yield* Deferred.await(done);
+  }, Effect.uninterruptible);
   const resolve = Effect.fn("FriendStore.resolve")(function* (
     a: Extract<FriendsAction, { type: "send" | "dismiss" | "stop" }>,
   ) {
@@ -524,4 +545,4 @@ const make = Effect.gen(function* () {
 export class FriendStore extends Context.Service<FriendStore, Effect.Success<typeof make>>()(
   "noli/friends/FriendStore",
 ) {}
-export const layer = Layer.effect(FriendStore, make);
+export const layer = Layer.effect(FriendStore, make).pipe(Layer.provide(CommandReceiptStore.layer));

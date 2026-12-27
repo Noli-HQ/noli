@@ -533,6 +533,22 @@ const invitation = {
   replaces: shareId,
 } as const;
 
+it.effect("retrying Share after Remove cannot restore the friend or the invitation", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    yield* setup;
+    yield* store.manage(invitation);
+    const guest = { name: "Sam", credential: "c".repeat(64), secret: invitation.secret };
+    yield* store.join(guest);
+    yield* store.manage({ type: "remove", friendId: invitation.friendId });
+    assert.deepInclude(yield* Effect.flip(store.manage(invitation)), { reason: "changed" });
+    assert.isEmpty(yield* store.readFriends);
+    assert.isEmpty(yield* store.list());
+    assert.deepInclude(yield* Effect.flip(store.join(guest)), { reason: "used" });
+    assert.isUndefined(store.authenticate(guest.credential));
+  }).pipe(Effect.provide(friendsFor())),
+);
+
 it.effect("Join repairs admission when redemption committed but the caller disconnected", () =>
   Effect.gen(function* () {
     const store = yield* FriendStore.FriendStore;
@@ -748,23 +764,15 @@ it.effect("Remove wins while a new share is between the two databases", () =>
     yield* Effect.gen(function* () {
       const store = yield* FriendStore.FriendStore;
       const orchestrator = yield* setup;
-      const friendId = "0ee5647a-8085-4eff-b30c-9a0815ab7c97";
-      const open = yield* Effect.forkChild(
-        Effect.result(
-          store.manage({
-            type: "share",
-            id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
-            friendId,
-            threadId,
-            replaces: shareId,
-            secret: "a".repeat(32),
-          }),
-        ),
-      );
+      const open = yield* Effect.forkChild(Effect.result(store.manage(invitation)));
       yield* Deferred.await(entered);
-      yield* store.manage({ type: "remove", friendId });
+      yield* store.manage({ type: "remove", friendId: invitation.friendId });
+      const replay = yield* Effect.forkChild(Effect.result(store.manage(invitation)), {
+        startImmediately: true,
+      });
       yield* Deferred.succeed(resume, undefined);
       assert.isTrue(Result.isFailure(yield* Fiber.join(open)));
+      assert.isTrue(Result.isFailure(yield* Fiber.join(replay)));
       assert.isEmpty(yield* store.readFriends);
       assert.isNull((yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare);
     }).pipe(Effect.provide(friendsFor(undefined, { before: pause })));
