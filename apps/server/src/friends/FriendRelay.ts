@@ -59,6 +59,27 @@ const decodeItem = Schema.decodeUnknownEffect(
 );
 const isFailure = Schema.is(FriendsError);
 
+export const acquireResponse = (
+  request: (signal: AbortSignal) => Promise<NodeHttp.IncomingMessage>,
+  duration: "75 seconds" | "10 seconds",
+) =>
+  Effect.acquireRelease(
+    Effect.tryPromise({
+      try: request,
+      catch: (cause) => (isFailure(cause) ? cause : failure("offline")),
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration,
+        orElse: () => Effect.fail(failure("offline")),
+      }),
+    ),
+    (response) =>
+      Effect.sync(() => {
+        response.destroy();
+      }),
+    { interruptible: true },
+  );
+
 const open = Effect.fn("FriendRelay.open")(function* (
   address: string,
   path: string,
@@ -66,50 +87,40 @@ const open = Effect.fn("FriendRelay.open")(function* (
   body?: string,
 ) {
   if (!validAddress(address)) return yield* failure("invalid");
-  const response = yield* Effect.acquireRelease(
-    Effect.tryPromise({
-      try: async (signal) => {
-        const ips = await NodeDns.promises.lookup(address, { all: true });
-        if (!publicAnswers(ips)) throw failure("offline");
-        const { promise, resolve, reject } = Promise.withResolvers<NodeHttp.IncomingMessage>();
-        const req = NodeHttps.request(
-          {
-            hostname: address,
-            path,
-            agent: false,
-            signal,
-            method: body === undefined ? "GET" : "POST",
-            headers: {
-              "noli-version": packageJson.version,
-              ...(credential ? { authorization: "Bearer " + credential } : {}),
-              ...(body === undefined
-                ? {}
-                : {
-                    "content-type": "application/json",
-                    "content-length": Buffer.byteLength(body),
-                  }),
-            },
-            lookup: (_name, options, cb) =>
-              options.all ? cb(null, ips) : cb(null, ips[0]!.address, ips[0]!.family),
+  const response = yield* acquireResponse(
+    async (signal) => {
+      const ips = await NodeDns.promises.lookup(address, { all: true });
+      signal.throwIfAborted();
+      if (!publicAnswers(ips)) throw failure("offline");
+      const { promise, resolve, reject } = Promise.withResolvers<NodeHttp.IncomingMessage>();
+      const req = NodeHttps.request(
+        {
+          hostname: address,
+          path,
+          agent: false,
+          signal,
+          method: body === undefined ? "GET" : "POST",
+          headers: {
+            "noli-version": packageJson.version,
+            ...(credential ? { authorization: "Bearer " + credential } : {}),
+            ...(body === undefined
+              ? {}
+              : {
+                  "content-type": "application/json",
+                  "content-length": Buffer.byteLength(body),
+                }),
           },
-          resolve,
-        );
-        req.once("error", reject);
-        req.setTimeout(75000, () => req.destroy());
-        req.end(body);
-        return await promise;
-      },
-      catch: (cause) => (isFailure(cause) ? cause : failure("offline")),
-    }).pipe(
-      Effect.timeoutOrElse({
-        duration: body && body.length > 4096 ? "75 seconds" : "10 seconds",
-        orElse: () => Effect.fail(failure("offline")),
-      }),
-    ),
-    (r) =>
-      Effect.sync(() => {
-        r.destroy();
-      }),
+          lookup: (_name, options, cb) =>
+            options.all ? cb(null, ips) : cb(null, ips[0]!.address, ips[0]!.family),
+        },
+        resolve,
+      );
+      req.once("error", reject);
+      req.setTimeout(75000, () => req.destroy());
+      req.end(body);
+      return await promise;
+    },
+    body && body.length > 4096 ? "75 seconds" : "10 seconds",
   );
   switch (response.statusCode) {
     case 200:
@@ -360,7 +371,7 @@ const make = Effect.gen(function* () {
       a.type === "suggest" ? a : { type: "leave", address, shareId },
       target.title,
     );
-  });
+  }, Effect.uninterruptible);
   const read = Effect.fn("FriendRelay.read")(function* (
     input: typeof FriendThreadInput.Type,
     route: string,

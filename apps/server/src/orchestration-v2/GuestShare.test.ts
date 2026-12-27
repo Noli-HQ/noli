@@ -354,7 +354,7 @@ it.effect(
 
 const friendsFor = (
   status?: MeshControl.MeshControl["Service"]["status"],
-  beforeOpen: Effect.Effect<void> = Effect.void,
+  open: { before?: Effect.Effect<void>; after?: Effect.Effect<void> } = {},
   onRead: () => void = () => undefined,
 ) =>
   FriendStore.layer.pipe(
@@ -362,7 +362,10 @@ const friendsFor = (
       ...threads,
       dispatch: (command) =>
         command.type === "thread.guest-share.open"
-          ? beforeOpen.pipe(Effect.andThen(threads.dispatch(command)))
+          ? (open.before ?? Effect.void).pipe(
+              Effect.andThen(threads.dispatch(command)),
+              Effect.tap(() => open.after ?? Effect.void),
+            )
           : threads.dispatch(command),
       getThreadRecords: (...args) => {
         onRead();
@@ -683,6 +686,28 @@ it.effect.each(["removed", "repaired", "chat-only"] as const)(
   },
 );
 
+it.effect("a disconnect after Open commits leaves the share visible to both sides", () =>
+  Effect.gen(function* () {
+    const committed = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const after = Deferred.succeed(committed, undefined).pipe(
+      Effect.andThen(Deferred.await(resume)),
+    );
+    yield* Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      yield* setup;
+      const request = yield* Effect.forkChild(store.manage(invitation));
+      yield* Deferred.await(committed);
+      request.interruptUnsafe();
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.await(request);
+      assert.equal((yield* store.owner).shares[0]?.shareId, invitation.id);
+      assert.equal((yield* store.list(invitation.friendId))[0]?.shareId, invitation.id);
+      yield* store.admit(invitation.friendId, invitation.id);
+    }).pipe(Effect.provide(friendsFor(undefined, { after })));
+  }),
+);
+
 it.effect("Remove wins while a new share is between the two databases", () =>
   Effect.gen(function* () {
     const entered = yield* Deferred.make<void>();
@@ -710,7 +735,7 @@ it.effect("Remove wins while a new share is between the two databases", () =>
       assert.isTrue(Result.isFailure(yield* Fiber.join(open)));
       assert.isEmpty(yield* store.readFriends);
       assert.isNull((yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare);
-    }).pipe(Effect.provide(friendsFor(undefined, pause)));
+    }).pipe(Effect.provide(friendsFor(undefined, { before: pause })));
   }),
 );
 
@@ -733,7 +758,7 @@ it.effect("a local share's timed check makes no thread reads or Mesh requests", 
     assert.equal(reads, before);
   }).pipe(
     Effect.provide(
-      friendsFor(Effect.die("unexpected helper request"), Effect.void, () => {
+      friendsFor(Effect.die("unexpected helper request"), {}, () => {
         reads++;
       }),
     ),

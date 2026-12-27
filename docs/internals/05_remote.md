@@ -172,14 +172,19 @@ it pairs with and, per machine, the categories it shares with it.
 A full-control controller runs that machine as if seated there: threads, terminals, files,
 settings, its provider and forge accounts (add, sign in, remove) and its managed tools (install,
 update, roll back). Accounts are not withheld because its terminal can already run any command
-there. Who may reach that machine is not its to change: Mesh pairing and approval, fleet grants
-and keys, peer links and Mesh status stay behind `access:write`, which no Mesh session holds
+there. Mesh pairing and approval, fleet grants and keys, peer links and Mesh status stay
+behind `access:write`, which no Mesh session holds
 ([`meshControllerScopes`](../../apps/server/src/mesh/MeshSessions.ts)). A chat-only controller
 gets neither accounts nor tools.
 
-An agent's link request on a thread there is the one exception, because a headless machine has
-no one at it to answer. Any session that runs threads may decline it. A full-control controller
-may answer it by linking that machine to the controller's own (`link-controller`): the answer
+There are two exceptions for a full-control controller.
+A person using the controller can enable [Friends](#friends), share a thread and invite a
+friend. The server ties those invitations and shares to the current controller grant.
+Agents cannot manage Friends or send a friend's suggestion.
+
+On a headless machine, no one is there to answer an agent's link request. Any session that
+runs threads may decline it. A full-control controller may answer it by linking that
+machine to the controller's own (`link-controller`). The answer
 names no machine, and the server takes the target from the ingress peer, so a controller can
 never extend that machine's reach to a third one. The consent that matters is the controller
 machine's, and its owner gives it twice: only a session there with `access:write` gets the

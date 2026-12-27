@@ -10,7 +10,7 @@ import { assert, it } from "@effect/vitest";
 import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
 import { canManage, initialAndChanges } from "./FriendStore.ts";
 import { stopEntrance } from "./Friends.ts";
-import { publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
+import { acquireResponse, publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
 import { ownsAttachment } from "./assets.ts";
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 
@@ -177,6 +177,34 @@ it.effect(
       yield* recovered.edit({ type: "discard", address, shareId, id: suggestion.id });
       assert.isEmpty(yield* recovered.snapshot);
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
+it.effect("forgetting a connection aborts an upload before the server replies", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const address = "host.example.ts.net";
+    yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+    const entered = yield* Deferred.make<AbortSignal>();
+    const queue = yield* makeDelivery(
+      () =>
+        acquireResponse((signal) => {
+          Deferred.doneUnsafe(entered, Effect.succeed(signal));
+          return new Promise<never>(() => {});
+        }, "75 seconds").pipe(Effect.scoped, Effect.asVoid),
+      Effect.void,
+    );
+    const suggestion = {
+      id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
+      text: "Please review",
+      files: [{ name: "demo.txt", mimeType: "text/plain", data: "eA==" }],
+    };
+    const shareId = GuestShareId.make("share:one");
+    yield* queue.enqueue({ type: "suggest", address, shareId, suggestion }, "Review");
+    const signal = yield* Deferred.await(entered);
+    assert.isFalse(signal.aborted);
+    yield* queue.forget(address);
+    assert.isTrue(signal.aborted);
+  }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
 it.effect("choosing Leave again retries the failed delivery for the same share", () =>

@@ -300,13 +300,15 @@ const make = Effect.gen(function* () {
       }),
     );
   });
-  const manage = Effect.fn("FriendStore.manage")(function* (
+  // The two local databases and the live share indexes must agree even if the
+  // caller disconnects after Open commits. Check Mesh before entering this region.
+  const commit = Effect.fn("FriendStore.commit")(function* (
     action: FriendsAction,
-    peer?: MeshPeer,
+    peer: MeshPeer | undefined,
+    invitedBy: string | null,
   ) {
     const controller = peer?.controllerId ?? null,
       generation = peer?.generation ?? null;
-    const invitedBy = yield* manager(peer);
     const expires = (yield* Clock.currentTimeMillis) + 7 * 86400000;
     switch (action.type) {
       case "seen":
@@ -322,20 +324,16 @@ const make = Effect.gen(function* () {
         const id = action.friendId;
         // Delete the durable authority first. A concurrent Open has to confirm its row
         // after registering, and recovery closes any interrupted compensating close.
-        yield* Effect.uninterruptible(
-          Effect.gen(function* () {
-            const [removed] = yield* sql<{
-              credential: string | null;
-            }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
-            if (removed) removalRevision++;
-            if (removed?.credential) credentials.delete(removed.credential);
-            disconnect(id);
-            if (removed)
-              yield* sql`UPDATE friend_settings SET cleanup_pending=1
-              WHERE enabled=0 AND cleanup_pending=0 AND NOT EXISTS (SELECT 1 FROM friends)`;
-            for (const row of active.values()) if (row.friend === id) yield* close(row);
-          }),
-        );
+        const [removed] = yield* sql<{
+          credential: string | null;
+        }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
+        if (removed) removalRevision++;
+        if (removed?.credential) credentials.delete(removed.credential);
+        disconnect(id);
+        if (removed)
+          yield* sql`UPDATE friend_settings SET cleanup_pending=1
+            WHERE enabled=0 AND cleanup_pending=0 AND NOT EXISTS (SELECT 1 FROM friends)`;
+        for (const row of active.values()) if (row.friend === id) yield* close(row);
         break;
       }
       case "share": {
@@ -400,6 +398,12 @@ const make = Effect.gen(function* () {
         return yield* failure("denied");
     }
     yield* changed;
+  }, Effect.uninterruptible);
+  const manage = Effect.fn("FriendStore.manage")(function* (
+    action: FriendsAction,
+    peer?: MeshPeer,
+  ) {
+    yield* commit(action, peer, yield* manager(peer));
   });
   const resolve = Effect.fn("FriendStore.resolve")(function* (
     a: Extract<FriendsAction, { type: "send" | "dismiss" | "stop" }>,
