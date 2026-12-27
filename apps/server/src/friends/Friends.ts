@@ -19,7 +19,25 @@ import * as FriendRelay from "./FriendRelay.ts";
 import * as FriendStore from "./FriendStore.ts";
 import { bind } from "./ingress.ts";
 
-const { failure, unavailable, canManage, human } = FriendStore;
+const { failure, unavailable, canManage, human, initialAndChanges } = FriendStore;
+export const stopEntrance = Effect.fn("Friends.stopEntrance")(function* (
+  control: Pick<MeshControl.MeshControl["Service"], "statusAfter" | "statusWait">,
+  forgetName: boolean,
+) {
+  const response = yield* control.statusAfter({
+    op: "friends_off",
+    ...(forgetName ? { public_name: "" } : {}),
+  });
+  let status = response.friends;
+  let seq = 0;
+  while (status?.state === "stopping") {
+    const reply = yield* control.statusWait(seq, MeshControl.MAX_STATUS_WAIT_MS);
+    if (!reply.status) return yield* failure("unavailable");
+    status = reply.status.friends;
+    seq = reply.seq;
+  }
+  if (status?.state !== "off") return yield* failure("unavailable");
+});
 const make = Effect.gen(function* () {
   const store = yield* FriendStore.FriendStore;
   const relay = yield* FriendRelay.FriendRelay;
@@ -51,14 +69,19 @@ const make = Effect.gen(function* () {
   });
   const follow = Effect.fn("Friends.follow")(function* (explicit: boolean) {
     if (!enabled || !prefs) {
+      if (prefs && allowed) {
+        yield* SubscriptionRef.set(entrance, { state: "stopping" });
+        const forgetName = !(yield* store.readFriends).length;
+        let delay = 1000;
+        while (!enabled) {
+          const stopped = yield* stopEntrance(control, forgetName).pipe(Effect.result);
+          if (stopped._tag === "Success") break;
+          yield* SubscriptionRef.set(entrance, { state: "cleanup_failed" });
+          yield* Effect.sleep(delay);
+          delay = Math.min(delay * 2, 60000);
+        }
+      }
       yield* SubscriptionRef.set(entrance, { state: "off" });
-      if (prefs && allowed)
-        yield* control
-          .request({
-            op: "friends_off",
-            ...((yield* store.readFriends).length ? {} : { public_name: "" }),
-          })
-          .pipe(Effect.ignore);
       return;
     }
     count = yield* bind(() => enabled);
@@ -107,8 +130,9 @@ const make = Effect.gen(function* () {
       seq = result.value.seq;
     }
   });
-  if (allowed)
-    yield* Stream.fromPubSub(switchChanged).pipe(
+  if (allowed) {
+    const switches = yield* PubSub.subscribe(switchChanged);
+    yield* Stream.fromSubscription(switches).pipe(
       Stream.prepend([false]),
       Stream.switchMap((explicit) =>
         Stream.fromEffect(
@@ -123,6 +147,7 @@ const make = Effect.gen(function* () {
       Stream.runDrain,
       Effect.forkScoped,
     );
+  }
   const action = Effect.fn("Friends.action")(function* (
     session: AuthenticatedSession,
     input: FriendsAction,
@@ -170,7 +195,10 @@ const make = Effect.gen(function* () {
             prefs.name !== input.name;
           prefs = yield* store.settings;
           enabled = prefs?.enabled === 1;
-          if (!enabled) store.disconnect();
+          if (!enabled) {
+            store.disconnect();
+            yield* SubscriptionRef.set(entrance, { state: "stopping" });
+          }
           if (!renameOnly) yield* PubSub.publish(switchChanged, input.type === "enable");
           yield* store.changed;
         }
@@ -181,10 +209,7 @@ const make = Effect.gen(function* () {
     const join = allowed && human(session) && session.scopes.includes("access:write");
     const owner = manage ? store.owner : Effect.succeed({ friends: [], shares: [] });
     return Stream.zipLatestAll(
-      Stream.fromPubSub(store.updates).pipe(
-        Stream.prepend([undefined]),
-        Stream.mapEffect(() => owner),
-      ),
+      initialAndChanges(store.updates, undefined).pipe(Stream.mapEffect(() => owner)),
       SubscriptionRef.changes(entrance),
       allowed && human(session) && session.scopes.includes("orchestration:operate")
         ? relay.connections

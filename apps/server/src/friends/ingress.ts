@@ -41,7 +41,14 @@ import {
   resolveAttachmentPath,
   removeAttachmentFiles,
 } from "../attachmentStore.ts";
-import { FriendStore, Join, failure, unavailable } from "./FriendStore.ts";
+import {
+  FriendStore,
+  Join,
+  attemptId,
+  initialAndChanges,
+  failure,
+  unavailable,
+} from "./FriendStore.ts";
 import { invitation, inviteHeaders } from "./invitation.ts";
 import { belongsToShare, sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
 
@@ -135,7 +142,7 @@ const suggest = Effect.fn("Friends.suggest")(function* (
       threads.dispatch({
         ...base,
         type: "thread.guest-message.submit",
-        commandId: CommandId.make("friend-suggest:" + guestMessageId),
+        commandId: attemptId(),
         guestMessageId,
         text: input.text,
         attachments: files,
@@ -268,8 +275,7 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
         });
       });
       return yield* live(
-        Stream.fromPubSub(store.updates).pipe(
-          Stream.prepend([undefined]),
+        initialAndChanges(store.updates, undefined).pipe(
           Stream.mapEffect(() => listing),
           Stream.changes,
         ),

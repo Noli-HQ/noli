@@ -35,7 +35,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { isGloballyRoutable } from "../mcp/McpWebhookTransport.ts";
 import { sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
-import { failure, unavailable, Join } from "./FriendStore.ts";
+import { initialAndChanges, failure, unavailable, Join } from "./FriendStore.ts";
 
 const validAddress = Schema.is(FriendAddress);
 export const publicAnswers = (ips: readonly { address: string }[]) =>
@@ -282,6 +282,7 @@ const make = Effect.gen(function* () {
   });
   const lists = Stream.unwrap(
     Effect.gen(function* () {
+      const updates = yield* PubSub.subscribe(changed);
       const rows = yield* load;
       const opened = yield* readOnly(
         sql<{ address: string; share: string }>`SELECT * FROM friend_opened`,
@@ -297,7 +298,7 @@ const make = Effect.gen(function* () {
             .map((o) => GuestShareId.make(o.share)),
         });
       yield* Effect.forEach([...views.values()], (row) => Effect.forkScoped(follow(row)));
-      return Stream.fromPubSub(changed).pipe(
+      return Stream.fromSubscription(updates).pipe(
         Stream.prepend([undefined]),
         Stream.mapEffect(() =>
           delivery.snapshot.pipe(
@@ -312,8 +313,7 @@ const make = Effect.gen(function* () {
       );
     }),
   );
-  const connections = yield* Stream.fromPubSub(refresh).pipe(
-    Stream.prepend([undefined]),
+  const connections = yield* initialAndChanges(refresh, undefined).pipe(
     Stream.switchMap(() => lists),
     Stream.share({ capacity: 1, strategy: "sliding", replay: 1, idleTimeToLive: "1 minute" }),
   );

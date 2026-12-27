@@ -33,7 +33,7 @@ import { Dialog, DialogContent, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
 import { SidebarMenuButton } from "../ui/sidebar";
-import { ShareThread } from "./Sharing";
+import { RemoveFriend, ShareThread } from "./Sharing";
 
 const validName = Schema.is(FriendName);
 const isFriendsError = Schema.is(FriendsError);
@@ -107,13 +107,7 @@ function InboxRows({ environmentId, state }: Host) {
             <Button size="sm" variant="ghost" onClick={() => act({ type: "seen", friendId: f.id })}>
               <T>Yes</T>
             </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => act({ type: "remove", friendId: f.id })}
-            >
-              <T>Remove</T>
-            </Button>
+            <RemoveFriend environmentId={environmentId} state={state} friend={f} />
           </div>
         ))}
       {state.connections.map((c) =>

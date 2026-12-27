@@ -3,6 +3,7 @@ import * as Fiber from "effect/Fiber";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   GuestMessageId,
   GuestShareId,
   MessageId,
@@ -329,7 +330,7 @@ const friendsFor = (
     Layer.updateService(MeshControl.MeshControl, (control) =>
       status ? { ...control, status } : control,
     ),
-    Layer.provide(FleetDatabase.layerMemory),
+    Layer.provideMerge(FleetDatabase.layerMemory),
     Layer.provide(
       MeshControl.layer.pipe(
         Layer.provide(
@@ -395,6 +396,81 @@ it.effect(
       assert.isTrue(Result.isFailure(yield* Effect.result(store.admit(friendId, id))));
       assert.isTrue(Result.isFailure(yield* Effect.result(store.join(winner))));
     }).pipe(Effect.provide(friendsFor())),
+);
+
+const invitation = {
+  type: "share",
+  id: GuestShareId.make("21c3c2f3-d01a-484b-a3ea-92cc18a20a42"),
+  friendId: "0ee5647a-8085-4eff-b30c-9a0815ab7c97",
+  secret: "a".repeat(32),
+  threadId,
+  replaces: shareId,
+} as const;
+
+it.effect("Join repairs admission when redemption committed but the caller disconnected", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    yield* setup;
+    yield* store.manage(invitation);
+    const guest = { name: "Sam", credential: "c".repeat(64), secret: invitation.secret };
+    // Reproduce the boundary between the durable write and the in-memory update.
+    const digest = "52b6419d27bd7f547cee3b92f8c17a908b8a49601ecbec161e5030de1dfe9e0a";
+    yield* sql`UPDATE friends SET credential=${digest},joined=1,name='Sam' WHERE id=${invitation.friendId}`;
+    assert.isUndefined(store.authenticate(guest.credential));
+    yield* store.join(guest);
+    assert.equal(store.authenticate(guest.credential), invitation.friendId);
+    yield* store.manage({ type: "remove", friendId: invitation.friendId });
+    assert.isTrue(Result.isFailure(yield* Effect.result(store.join(guest))));
+    assert.isUndefined(store.authenticate(guest.credential));
+  }).pipe(Effect.provide(friendsFor())),
+);
+
+it.effect("an owner can retry Send once a move that prevented it is cancelled", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    const orchestrator = yield* setup;
+    yield* store.manage(invitation);
+    const share = { threadId, shareId: invitation.id };
+    yield* orchestrator.dispatch({
+      ...share,
+      type: "thread.guest-share.redeem",
+      guestName: "Sam",
+      commandId: CommandId.make("redeem"),
+    });
+    yield* orchestrator.dispatch({
+      ...share,
+      type: "thread.guest-message.submit",
+      guestMessageId,
+      text: "retry",
+      commandId: FriendStore.attemptId(),
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.handoff.update",
+      threadId,
+      commandId: CommandId.make("moving"),
+      expected: null,
+      handoff: {
+        handoffId: "test-move",
+        environmentId: EnvironmentId.make("box"),
+        label: "Box",
+        state: "departing",
+        projectId: ProjectId.make("project:guest-share"),
+      },
+    });
+    const action = { type: "send", ...share, guestMessageId } as const;
+    assert.isTrue(Result.isFailure(yield* Effect.result(store.resolve(action))));
+    yield* orchestrator.dispatch({
+      type: "thread.handoff.update",
+      threadId,
+      commandId: CommandId.make("cancel"),
+      expected: "departing",
+      handoff: null,
+    });
+    yield* store.resolve(action);
+    assert.isTrue(Result.isFailure(yield* Effect.result(store.resolve(action))));
+    assert.lengthOf((yield* orchestrator.getThreadRecords(threadId, ["runs"])).runs, 1);
+  }).pipe(Effect.provide(friendsFor())),
 );
 
 it.effect("Stop closes a share after a separate restore loses its fleet row", () =>

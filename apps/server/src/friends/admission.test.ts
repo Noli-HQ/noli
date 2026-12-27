@@ -1,13 +1,15 @@
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
+import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import { GuestShareId } from "@noli/contracts";
 import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { assert, it } from "@effect/vitest";
 import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
-import { canManage } from "./FriendStore.ts";
+import { canManage, initialAndChanges } from "./FriendStore.ts";
+import { stopEntrance } from "./Friends.ts";
 import { publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
 import { ownsAttachment } from "./assets.ts";
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
@@ -69,6 +71,48 @@ it("resolves a fork's attachments against the thread that contributed the row", 
   assert.isFalse(ownsAttachment("fork", id));
   assert.isFalse(ownsAttachment("source", "../" + id));
 });
+
+it.effect("a change during the first read reaches the same subscriber", () =>
+  Effect.gen(function* () {
+    const signals = yield* PubSub.sliding<number>(1);
+    const events = yield* initialAndChanges(signals, 1).pipe(
+      Stream.tap((value) => (value === 1 ? PubSub.publish(signals, 2) : Effect.void)),
+      Stream.take(2),
+      Stream.runCollect,
+    );
+    assert.deepEqual(Array.from(events), [1, 2]);
+  }),
+);
+
+it.effect("disabling waits for confirmed cleanup and reports a failed shutdown", () =>
+  Effect.gen(function* () {
+    const status = {
+      enabled: true,
+      state: "online",
+      name: "Demo",
+      instance_id: "one",
+      auth_url: null,
+      error: null,
+      peers: [],
+      servers: [],
+      controllers: [],
+      pairings: [],
+    };
+    const close = (state: "off" | "unavailable") =>
+      stopEntrance(
+        {
+          statusAfter: (request) => {
+            assert.deepEqual(request, { op: "friends_off", public_name: "" });
+            return Effect.succeed({ ...status, friends: { state: "stopping" as const } });
+          },
+          statusWait: () => Effect.succeed({ seq: 1, status: { ...status, friends: { state } } }),
+        },
+        true,
+      );
+    yield* close("off");
+    assert.equal((yield* Effect.flip(close("unavailable")))._tag, "FriendsError");
+  }),
+);
 
 it.effect("an unreadable initial snapshot fails with an update hint", () =>
   Effect.gen(function* () {
@@ -153,5 +197,7 @@ it.effect("a lost reply after the command commits never reclaims the attachment"
       ),
     );
     assert.equal(released, 2);
+    yield* transferUploads(Effect.void, () => Effect.succeed({ storedEvents: [] }), cleanup);
+    assert.equal(released, 3);
   }),
 );

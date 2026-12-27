@@ -15600,6 +15600,8 @@
   "d4345c90894a3220": "Öppna keybindings.json",
   "e56a8d51219efaa0": "Inga kortkommandon matchar sökningen.",
   "30744965b7824336": "Av",
+  "3441699d802d9380": "Stänger den offentliga adressen…",
+  "7fe7358bea591a34": "Delningen är pausad. Noli fortsätter att försöka stänga den offentliga adressen.",
   "31c42f864c259c85": "Logga in på Tailscale för att fortsätta.",
   "6415aed5a3156850": "Tailscale behöver tillåta Funnel en gång för ditt nätverk.",
   "6a62bc0ceda73bf1": "Be nätverksadministratören tillåta HTTPS och Funnel på port 443.",

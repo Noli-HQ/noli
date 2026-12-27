@@ -15514,6 +15514,8 @@
   "d4345c90894a3220": "Open keybindings.json",
   "e56a8d51219efaa0": "No keybindings match your search.",
   "30744965b7824336": "Off",
+  "3441699d802d9380": "Closing the public address…",
+  "7fe7358bea591a34": "Sharing is paused. Noli will keep trying to close the public address.",
   "31c42f864c259c85": "Sign in to Tailscale to continue.",
   "6415aed5a3156850": "Tailscale needs to allow Funnel once for your network.",
   "6a62bc0ceda73bf1": "Ask your network admin to allow HTTPS and Funnel on port 443.",

@@ -15730,6 +15730,8 @@
   "d4345c90894a3220": "Ouvrir keybindings.json",
   "e56a8d51219efaa0": "Aucun raccourci clavier ne correspond à votre recherche.",
   "30744965b7824336": "Désactivé",
+  "3441699d802d9380": "Fermeture de l’adresse publique…",
+  "7fe7358bea591a34": "Le partage est en pause. Noli va continuer à essayer de fermer l’adresse publique.",
   "31c42f864c259c85": "Connectez-vous à Tailscale pour continuer.",
   "6415aed5a3156850": "Tailscale doit autoriser Funnel une fois pour votre réseau.",
   "6a62bc0ceda73bf1": "Demandez à l’administrateur réseau d’autoriser HTTPS et Funnel sur le port 443.",

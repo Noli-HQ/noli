@@ -49,7 +49,13 @@ export const transferUploads = Effect.fn("Friends.transferUploads")(function* <
   R3,
 >(
   stage: Effect.Effect<A, E, R>,
-  commit: (value: A) => Effect.Effect<{ readonly replayed?: true }, E2, R2>,
+  commit: (
+    value: A,
+  ) => Effect.Effect<
+    { readonly replayed?: true; readonly storedEvents?: readonly unknown[] },
+    E2,
+    R2
+  >,
   release: Effect.Effect<unknown, never, R3>,
 ) {
   const staged = yield* stage.pipe(Effect.onError(() => release));
@@ -60,7 +66,9 @@ export const transferUploads = Effect.fn("Friends.transferUploads")(function* <
         ? release
         : Effect.void,
     ),
-    Effect.tap((result) => (result.replayed ? release : Effect.void)),
+    Effect.tap((result) =>
+      result.replayed || result.storedEvents?.length === 0 ? release : Effect.void,
+    ),
     Effect.uninterruptible,
   );
 });

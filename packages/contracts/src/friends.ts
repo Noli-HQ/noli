@@ -58,6 +58,8 @@ export function friendInviteUrl({ address, ...params }: FriendInvite) {
 export const FriendEntrance = Schema.Struct({
   state: Schema.Literals([
     "off",
+    "stopping",
+    "cleanup_failed",
     "needs_login",
     "needs_approval",
     "not_allowed",

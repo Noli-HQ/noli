@@ -15708,6 +15708,8 @@
   "d4345c90894a3220": "Abrir keybindings.json",
   "e56a8d51219efaa0": "Nenhum atalho de teclado corresponde à sua pesquisa.",
   "30744965b7824336": "Desativado",
+  "3441699d802d9380": "Fechando o endereço público…",
+  "7fe7358bea591a34": "O compartilhamento está pausado. O Noli continuará tentando fechar o endereço público.",
   "31c42f864c259c85": "Entre no Tailscale para continuar.",
   "6415aed5a3156850": "O Tailscale precisa autorizar o Funnel uma vez para sua rede.",
   "6a62bc0ceda73bf1": "Peça ao administrador da rede para permitir HTTPS e Funnel na porta 443.",

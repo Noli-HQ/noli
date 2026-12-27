@@ -36,6 +36,17 @@ export const Join = Schema.Struct({
   credential: FriendCredential,
   name: FriendName,
 });
+export const attemptId = () => CommandId.make(NodeCrypto.randomUUID());
+
+export const initialAndChanges = <A>(source: PubSub.PubSub<A>, initial: A) =>
+  Stream.unwrap(
+    PubSub.subscribe(source).pipe(
+      Effect.map((subscription) =>
+        Stream.fromSubscription(subscription).pipe(Stream.prepend([initial])),
+      ),
+    ),
+  );
+
 const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 export const failure = (reason: FriendsError["reason"]) => new FriendsError({ reason });
 const isFriendsError = Schema.is(FriendsError);
@@ -82,6 +93,7 @@ const make = Effect.gen(function* () {
   const updates = yield* PubSub.sliding<void>(1);
   const changed = PubSub.publish(updates, undefined);
   const credentials = new Map<string, string>();
+  let removalRevision = 0;
   const active = new Map<string, Share>();
   const byThread = new Map<string, Share>();
   const settings = readOnly(sql<Preferences>`SELECT * FROM friend_settings`).pipe(
@@ -215,23 +227,34 @@ const make = Effect.gen(function* () {
   const join = Effect.fn("FriendStore.join")(function* (input: typeof Join.Type) {
     const token = digest(input.credential),
       hash = digest(input.secret);
+    const revision = removalRevision;
     const [friend] = yield* readOnly(sql<Friend>`SELECT * FROM friends WHERE invite=${hash}`);
     if (!friend) return yield* failure("used");
-    if (friend.credential === token) return;
-    if (credentials.has(token)) return yield* failure("known");
+    const retry = friend.credential === token;
+    if (retry && credentials.get(token) === friend.id) return;
+    if (!retry && credentials.has(token)) return yield* failure("known");
     const now = yield* Clock.currentTimeMillis;
-    if (friend.joined !== null || friend.expires <= now || !(yield* verify(friend)))
+    if (!retry && (friend.joined !== null || friend.expires <= now || !(yield* verify(friend))))
       return yield* failure("used");
-    const [won] =
-      yield* sql`UPDATE friends SET credential=${token},name=${input.name},joined=${now} WHERE id=${friend.id} AND invite=${hash} AND joined IS NULL AND expires>${now} RETURNING id`;
-    if (!won) {
-      const [same] = yield* readOnly(
-        sql`SELECT id FROM friends WHERE id=${friend.id} AND credential=${token} AND invite=${hash}`,
-      );
-      if (!same) return yield* failure("used");
-    }
-    credentials.set(token, friend.id);
-    yield* changed;
+    // A disconnected caller can lose its reply but must never strand a committed
+    // redemption outside the admission cache. A concurrent removal always wins.
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const [won] = retry
+          ? []
+          : yield* sql`UPDATE friends SET credential=${token},name=${input.name},joined=${now} WHERE id=${friend.id} AND invite=${hash} AND joined IS NULL AND expires>${now} RETURNING id`;
+        if (!won || revision !== removalRevision) {
+          const before = removalRevision;
+          const [same] = yield* readOnly(
+            sql`SELECT id FROM friends WHERE id=${friend.id} AND credential=${token} AND invite=${hash}`,
+          );
+          if (!same) return yield* failure("used");
+          if (before !== removalRevision) return yield* failure("unavailable");
+        }
+        credentials.set(token, friend.id);
+        yield* changed;
+      }),
+    );
   });
   const manage = Effect.fn("FriendStore.manage")(function* (
     action: FriendsAction,
@@ -279,6 +302,7 @@ const make = Effect.gen(function* () {
             const [removed] = yield* sql<{
               credential: string | null;
             }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
+            if (removed) removalRevision++;
             if (removed?.credential) credentials.delete(removed.credential);
             disconnect(id);
             for (const row of active.values()) if (row.friend === id) yield* close(row);
@@ -366,7 +390,7 @@ const make = Effect.gen(function* () {
       threadId: a.threadId,
       shareId: a.shareId,
       guestMessageId: a.guestMessageId,
-      commandId: CommandId.make(id),
+      commandId: attemptId(),
     };
     yield* threads.dispatch(
       a.type === "send"

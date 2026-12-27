@@ -15711,6 +15711,8 @@
   "d4345c90894a3220": "keybindings.json öffnen",
   "e56a8d51219efaa0": "Keine Tastenkürzel entsprechen deiner Suche.",
   "30744965b7824336": "Aus",
+  "3441699d802d9380": "Öffentliche Adresse wird geschlossen…",
+  "7fe7358bea591a34": "Die Freigabe ist pausiert. Noli versucht weiterhin, die öffentliche Adresse zu schließen.",
   "31c42f864c259c85": "Melde dich bei Tailscale an, um fortzufahren.",
   "6415aed5a3156850": "Tailscale muss Funnel einmal für dein Netzwerk zulassen.",
   "6a62bc0ceda73bf1": "Bitte die Netzwerkverwaltung, HTTPS und Funnel auf Port 443 zuzulassen.",

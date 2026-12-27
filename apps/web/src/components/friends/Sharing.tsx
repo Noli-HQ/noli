@@ -315,6 +315,8 @@ function Entrance({
   const { entrance } = state;
   const status = {
     off: gt`Off`,
+    stopping: gt`Closing the public address…`,
+    cleanup_failed: gt`Sharing is paused. Noli will keep trying to close the public address.`,
     needs_login: gt`Sign in to Tailscale to continue.`,
     needs_approval: gt`Tailscale needs to allow Funnel once for your network.`,
     not_allowed: gt`Ask your network admin to allow HTTPS and Funnel on port 443.`,
@@ -331,7 +333,11 @@ function Entrance({
     <>
       <SettingsRow
         title={gt`Share from ${{ label }}`}
-        description={other && !state.enabled ? gt`Sharing is already on at ${{ other }}.` : status}
+        description={
+          other && !state.enabled && entrance.state === "off"
+            ? gt`Sharing is already on at ${{ other }}.`
+            : status
+        }
         control={
           <Switch
             aria-label={gt`Share from this machine`}
@@ -450,6 +456,37 @@ function Entrance({
     </>
   );
 }
+export function RemoveFriend({
+  environmentId,
+  state,
+  friend,
+}: Machine & { friend: FriendsState["friends"][number] }) {
+  const gt = useGT();
+  const { act, operate } = useFriendAction(environmentId);
+  const name = friend.name ?? gt`Invitation pending`;
+  const waiting = state.shares.reduce(
+    (n, share) => (share.friendId === friend.id ? n + share.waiting : n),
+    0,
+  );
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={!operate}
+      onClick={async () => {
+        if (
+          await requestConfirmDialog(
+            gt`Remove ${{ name }} and stop sharing their threads?` +
+              (waiting ? "\n" + gt`Waiting suggestions to discard · ${{ waiting }}` : ""),
+          )
+        )
+          await act({ type: "remove", friendId: friend.id });
+      }}
+    >
+      <T>Remove</T>
+    </Button>
+  );
+}
 function ManageFriends({ environmentId, state }: Machine) {
   const stop = useStopSharing(environmentId);
   const gt = useGT();
@@ -459,7 +496,6 @@ function ManageFriends({ environmentId, state }: Machine) {
     <>
       {state.friends.map((f) => {
         const shares = state.shares.filter((s) => s.friendId === f.id);
-        const waiting = shares.reduce((n, share) => n + share.waiting, 0);
         const name = f.name ?? gt`Invitation pending`;
         return (
           <div key={f.id} className="space-y-2 border-t py-3 text-sm">
@@ -493,22 +529,7 @@ function ManageFriends({ environmentId, state }: Machine) {
                   <T>Copy new invite</T>
                 </Button>
               ) : null}
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!operate}
-                onClick={async () => {
-                  if (
-                    await requestConfirmDialog(
-                      gt`Remove ${{ name }} and stop sharing their threads?` +
-                        (waiting ? "\n" + gt`Waiting suggestions to discard · ${{ waiting }}` : ""),
-                    )
-                  )
-                    await act({ type: "remove", friendId: f.id });
-                }}
-              >
-                <T>Remove</T>
-              </Button>
+              <RemoveFriend environmentId={environmentId} state={state} friend={f} />
             </div>
             {shares.map((s) => (
               <div key={s.shareId} className="flex items-center justify-between gap-2">
