@@ -204,10 +204,10 @@ type Draft = { text: string; files: File[]; id: string };
 const drafts = new Map<string, Draft>();
 function Suggest({
   target,
-  share,
+  messages,
 }: {
   target: FriendTarget;
-  share: ThreadGuestShare | null | undefined;
+  messages: ThreadGuestShare["messages"];
 }) {
   const gt = useGT();
   const { act, operate } = useFriendAction(target.environmentId);
@@ -254,7 +254,6 @@ function Suggest({
       setBusy(false);
     }
   };
-  const messages = share?.messages ?? [];
   return (
     <div className="chat-composer-lane shrink-0 py-2">
       <div className="chat-content-lane space-y-2">
@@ -455,7 +454,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
               : undefined
           }
         >
-          {() => <Suggest target={target} share={projection.thread.guestShare} />}
+          {() => <Suggest target={target} messages={view.suggestions} />}
         </ReadOnlyThreadTimeline>
       )}
     </div>

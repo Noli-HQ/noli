@@ -2,9 +2,14 @@ import {
   type FriendAssetInput,
   type EnvironmentId,
   type GuestShareId,
+  type GuestMessageId,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2ThreadStreamItem,
+  type ThreadGuestShare,
   WS_METHODS,
 } from "@noli/contracts";
 import { applyCommandOutputFrame, EMPTY_COMMAND_OUTPUT } from "./commandOutput.ts";
+import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -24,6 +29,42 @@ export interface FriendTarget {
   readonly shareId: GuestShareId;
 }
 
+// A bounded snapshot omits old turns. Only show resolutions this reader saw waiting,
+// or a queued message that has yet to get a timeline row.
+export function trackSuggestions() {
+  const waiting = new Set<GuestMessageId>();
+  const placed = (item: OrchestrationV2TurnItem) => {
+    if (item.type === "user_message" && item.context?.guest)
+      waiting.delete(item.context.guest.guestMessageId);
+  };
+  const pending = (share: ThreadGuestShare | null | undefined) => {
+    const messages = share?.messages ?? [];
+    for (const id of waiting) if (!messages.some((m) => m.id === id)) waiting.delete(id);
+    for (const m of messages) if (m.status === "pending") waiting.add(m.id);
+  };
+  return {
+    entry(item: OrchestrationV2ThreadStreamItem) {
+      if (item.kind === "snapshot") {
+        const p = item.projection;
+        pending(p.thread.guestShare);
+        const queued = new Set(p.runs.filter((r) => r.status === "queued").map((r) => r.id));
+        for (const m of p.messages)
+          if (m.context?.guest && m.runId && queued.has(m.runId))
+            waiting.add(m.context.guest.guestMessageId);
+        for (const row of p.visibleTurnItems) placed(row.item);
+      } else if (item.kind === "event") {
+        const e = item.event;
+        if (e.type === "thread.guest-share-updated") pending(e.payload.guestShare);
+        if (e.type === "turn-item.updated") placed(e.payload);
+      }
+      return item;
+    },
+    placed,
+    remaining: (share: ThreadGuestShare | null | undefined) =>
+      share?.messages.filter((m) => m.status === "pending" || waiting.has(m.id)) ?? [],
+  };
+}
+
 export function createFriendsAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   decodeBytes: (encoded: string) => Uint8Array<ArrayBuffer>,
@@ -39,13 +80,27 @@ export function createFriendsAtoms<R, E>(
       .atom(() =>
         followStreamInEnvironment(
           environmentId,
-          Stream.suspend(() =>
-            followLinkedThread({
-              items: () => subscribe(WS_METHODS.friendsThread, { address, shareId }),
+          Stream.suspend(() => {
+            const suggestions = trackSuggestions();
+            return followLinkedThread({
+              items: () =>
+                subscribe(WS_METHODS.friendsThread, { address, shareId }).pipe(
+                  Stream.map(suggestions.entry),
+                ),
               historyPage: (cursor) =>
-                request(WS_METHODS.friendsHistory, { address, shareId, cursor }),
-            }),
-          ),
+                request(WS_METHODS.friendsHistory, { address, shareId, cursor }).pipe(
+                  Effect.map((page) => {
+                    for (const row of page.items) suggestions.placed(row.item);
+                    return page;
+                  }),
+                ),
+            }).pipe(
+              Stream.map((view) => ({
+                ...view,
+                suggestions: suggestions.remaining(view.thread.projection?.thread.guestShare),
+              })),
+            );
+          }),
         ),
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel("friends:thread"));

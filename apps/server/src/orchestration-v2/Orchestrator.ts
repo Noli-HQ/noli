@@ -4631,7 +4631,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   const ensureLaunchWorktree = Effect.fn("Orchestrator.ensureLaunchWorktree")(function* (
-    command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
+    command: Extract<
+      DispatchCommand,
+      { readonly type: "message.dispatch" | "thread.guest-message.send" }
+    >,
   ) {
     yield* awaitLaunchWorktree(command.threadId);
     const failure = yield* worktreeSetupTracker.workspaceFailure(command.threadId);
@@ -20138,6 +20141,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Invalidate before planning: a turn may start while this command holds the lock.
     if (
       command.type === "message.dispatch" ||
+      command.type === "thread.guest-message.send" ||
       command.type === "queued-message.promote-to-steer" ||
       command.type === "thread.delete"
     ) {
@@ -20197,13 +20201,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
-      command.type === "message.dispatch" &&
-      !carriesOn &&
-      command.restartContinuationOfRunId === undefined &&
-      command.steerFollowUpOfRunId === undefined &&
-      (command.dispatchMode.type === "start_immediately" ||
-        command.dispatchMode.type === "queue_after_active" ||
-        command.dispatchMode.type === "defer_start")
+      command.type === "thread.guest-message.send" ||
+      (command.type === "message.dispatch" &&
+        !carriesOn &&
+        command.restartContinuationOfRunId === undefined &&
+        command.steerFollowUpOfRunId === undefined &&
+        (command.dispatchMode.type === "start_immediately" ||
+          command.dispatchMode.type === "queue_after_active" ||
+          command.dispatchMode.type === "defer_start"))
     ) {
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
@@ -20455,6 +20460,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "notification.delivery.accept" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
       ((command.type === "message.dispatch" ||
+        command.type === "thread.guest-message.send" ||
         command.type === "queued-message.promote-to-steer") &&
         committed.storedEvents.some(
           ({ event }) =>
@@ -20549,9 +20555,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* awaitLatestRunCapture(command.sourceThreadId);
     }
     if (
-      command.type === "message.dispatch" &&
-      (command.dispatchMode.type === "start_immediately" ||
-        command.dispatchMode.type === "queue_after_active")
+      command.type === "thread.guest-message.send" ||
+      (command.type === "message.dispatch" &&
+        (command.dispatchMode.type === "start_immediately" ||
+          command.dispatchMode.type === "queue_after_active"))
     ) {
       yield* ensureLaunchWorktree(command);
     }

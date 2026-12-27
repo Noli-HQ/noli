@@ -180,7 +180,7 @@ function PendingFile({
   });
   const label = (
     <>
-      {file.name} · {file.sizeBytes.toLocaleString()} <T>bytes</T>
+      {displaySuggestion(file.name)} · {file.sizeBytes.toLocaleString()} <T>bytes</T>
     </>
   );
   return asset._tag === "Success" ? (
@@ -191,6 +191,14 @@ function PendingFile({
     <p className="truncate text-xs">{label}</p>
   );
 }
+function displaySuggestion(text: string) {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu, (c) =>
+    c === "\n" || c === "\t"
+      ? c
+      : "⟦U+" + c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0") + "⟧",
+  );
+}
+
 export function SharedWith({
   thread,
   share,
@@ -203,6 +211,7 @@ export function SharedWith({
   const { act, operate } = useFriendAction(thread.environmentId);
   const gt = useGT();
   const [pending, setPending] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const host = useFriendHosts().find((h) => h.environmentId === thread.environmentId);
   const name =
     share.guestName ??
@@ -233,6 +242,9 @@ export function SharedWith({
       {share.messages
         .filter((m) => m.status === "pending")
         .map((m) => {
+          const body = displaySuggestion(m.text);
+          const lines = body.split("\n", 6);
+          const collapsed = expanded !== m.id && (body.length > 480 || lines.length > 5);
           const resolve = async (type: "send" | "dismiss") => {
             setPending(m.id);
             await act({ type, ...ids, guestMessageId: m.id });
@@ -241,8 +253,13 @@ export function SharedWith({
           return (
             <div key={m.id} className="space-y-2 border-t pt-2">
               <p dir="auto" className="break-words whitespace-pre-wrap">
-                {m.text}
+                {collapsed ? lines.slice(0, 5).join("\n").slice(0, 480) + "…" : body}
               </p>
+              {collapsed ? (
+                <Button size="sm" variant="outline" onClick={() => setExpanded(m.id)}>
+                  <T>Show full message</T>
+                </Button>
+              ) : null}
               {m.attachments?.map((file) => (
                 <PendingFile key={file.id} file={file} environmentId={thread.environmentId} />
               ))}
@@ -257,7 +274,11 @@ export function SharedWith({
                   >
                     <T>Dismiss</T>
                   </Button>
-                  <Button size="sm" disabled={pending !== null} onClick={() => resolve("send")}>
+                  <Button
+                    size="sm"
+                    disabled={pending !== null || collapsed}
+                    onClick={() => resolve("send")}
+                  >
                     <T>Send</T>
                   </Button>
                 </div>

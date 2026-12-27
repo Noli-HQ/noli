@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 
 import * as Result from "effect/Result";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as FriendStore from "../friends/FriendStore.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
@@ -237,6 +238,37 @@ it.effect("brings a settled thread back when its guest sends a request", () =>
     assert.isNull(thread.settledOverride);
     assert.isNull(thread.settledAt);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a failed worktree launch keeps a guest suggestion pending and never runs it in the checkout",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* setup;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      yield* orchestrator.dispatch({
+        type: "thread.guest-share.redeem",
+        commandId: CommandId.make("guest:redeem"),
+        threadId,
+        shareId,
+        guestName: "Sam",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.guest-message.submit",
+        commandId: CommandId.make("guest:submit"),
+        threadId,
+        shareId,
+        guestMessageId,
+        text: "Review this checkout",
+      });
+      yield* tracker.failWorkspace(threadId, "Worktree unavailable");
+      const result = yield* Effect.result(sendGuestMessage(orchestrator, "guest:send"));
+      assert.isTrue(Result.isFailure(result));
+      const projection = yield* projections.getThreadProjection(threadId);
+      assert.isEmpty(projection.runs);
+      assert.equal(projection.thread.guestShare?.messages[0]?.status, "pending");
+    }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
 );
 
 const layerFriends = FriendStore.layer.pipe(

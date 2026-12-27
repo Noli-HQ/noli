@@ -1,5 +1,8 @@
 import {
   EventId,
+  GuestMessageId,
+  GuestShareId,
+  type ThreadGuestShare,
   MessageId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ThreadHistoryPage,
@@ -23,7 +26,8 @@ import {
   LINKED_THREAD_RETRY_MS,
   type LinkedThreadView,
 } from "./linkedThread.ts";
-import { v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
+import { trackSuggestions } from "./state/friends.ts";
+import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
 
 const snapshot = (
   snapshotSequence: number,
@@ -314,3 +318,44 @@ it.effect(
       );
     }).pipe(Effect.scoped),
 );
+
+it("retains an accepted suggestion until its turn appears, without reviving old sends on reconnect", () => {
+  const tracker = trackSuggestions();
+  const shareId = GuestShareId.make("share-1");
+  const guestMessageId = GuestMessageId.make("suggestion-1");
+  const date = DateTime.formatIso(v2Now);
+  const share = (status: "pending" | "sent"): ThreadGuestShare => ({
+    id: shareId,
+    host: "self",
+    guestName: "Sam",
+    createdAt: date,
+    expiresAt: date,
+    messages: [{ id: guestMessageId, status, submittedAt: date, text: "Hello" }],
+  });
+  const refresh = (status: "pending" | "sent") =>
+    tracker.entry({
+      kind: "snapshot",
+      snapshotSequence: 1,
+      hasMoreHistory: true,
+      historyCursor: "older",
+      projection: {
+        ...v2Projection,
+        thread: { ...v2Projection.thread, guestShare: share(status) },
+      },
+    });
+  refresh("pending");
+  refresh("sent");
+  expect(tracker.remaining(share("sent"))).toHaveLength(1);
+  const { item } = v2MessageRow("Hello", 1);
+  if (item.type !== "user_message") throw new Error("Expected a user message");
+  tracker.placed({
+    ...item,
+    context: {
+      version: 1,
+      records: [],
+      guest: { name: "Sam", text: "Hello", shareId, guestMessageId },
+    },
+  });
+  refresh("sent");
+  expect(tracker.remaining(share("sent"))).toHaveLength(0);
+});
