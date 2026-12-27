@@ -14,7 +14,7 @@ the other machine over Mesh. They do not need to be paired with each other.
 Check the gateway shown in the Share dialog before continuing.
 
 Open the thread menu and choose **Share with a friend**. Select an existing friend or
-**Someone new**. Send the copied link privately. The link contains your display name and
+**Copy invite link**. Send the copied link privately. The link contains your display name and
 the thread title. The first person to use it within seven days can become your friend.
 Check the join notice. Remove the friend immediately if someone unexpected joins.
 
@@ -27,16 +27,18 @@ anything already seen or downloaded.
 Open the link in Noli or paste it under **Settings → Friends → Open an invite**.
 Check the address and the machine you are joining from, enter your display name and choose
 **Join**. The connection belongs to that machine. You do not need your own Tailscale account.
-Look for shared threads in the sidebar. If a thread becomes unavailable, what you
-were reading stays on screen until its machine reconnects.
+Look for the people icon and the owner’s name in the inbox. If the thread becomes
+unavailable, what you were reading stays on screen until its machine reconnects.
 
-Use **Suggest** to propose a message with up to four files totaling 10 MB. The owner
-can inspect the files, then choose **Send** or **Dismiss**. Only Send puts the message
-and its attachments into the agent conversation. Up to three suggestions can wait at once.
+Type or dictate a message in the usual composer. You can attach up to four files totaling
+10 MB. Use the send arrow to suggest the message to the owner. They can read it in the
+timeline, inspect the files and choose **Send** or **Dismiss**. Only **Send** puts the message
+and files into the agent conversation. Up to three suggestions can wait at once.
 
 ## End access
 
-- **Stop sharing** or **Leave** ends one share. The owner can invite that friend again.
+- Owners can open the friend’s menu in the thread header and choose **Stop sharing**.
+  Guests can choose **Leave**. The owner can invite that friend again.
 - Turning sharing off disconnects everyone. Turning it back on restores existing shares.
 - In **Settings → Friends** on the gateway, switch off a machine under a friend to
   end its shares with them. Switching it back on allows new shares only.

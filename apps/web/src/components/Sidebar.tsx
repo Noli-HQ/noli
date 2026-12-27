@@ -1,5 +1,6 @@
-import { canShare, shareWithFriend } from "../state/friends";
-import { FriendsInbox } from "./friends/FriendReader";
+import { canShare, friendLocation, shareWithFriend } from "../state/friends";
+import { FriendsNotices } from "./friends/FriendReader";
+import { FriendInboxRow, useFriendInbox, type SharedInboxThread } from "./friends/FriendInbox";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
@@ -226,6 +227,7 @@ import {
   threadShortcutContext,
   useThreadJumpHintsVisible,
   type SidebarListItem,
+  placeSharedRows,
   type SidebarSection,
 } from "./Sidebar.logic";
 import {
@@ -1521,6 +1523,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       settledThreads,
       loadedThreads: threads,
     });
+  const { rows: sharedRows, outgoing } = useFriendInbox(
+    excludedEnvironmentIds,
+    scopedProjectKeys === null,
+  );
+  const sharedByKey = new Map(sharedRows.map((row) => [row.sharedKey, row]));
+  const activeOrder = new Map<string, string>();
+  if (sharedRows.length && projectFolders === null) {
+    const keys = activeSortKeys(
+      activeThreads,
+      workingShelfEnabled ? inboxActiveOrder(inboxReturnAt) : undefined,
+      visibleThreads,
+    );
+    for (const [thread, key] of keys) {
+      const id = threadShellKey(thread);
+      const first = outlines.get(id)?.members[0];
+      activeOrder.set(id, (first && keys.get(first)) ?? key);
+    }
+  }
+  const sharedPlacement = placeSharedRows(
+    sharedRows,
+    orderedThreadKeys,
+    sectionByThreadKey,
+    activeOrder,
+  );
   // Unpin group also covers pinned members the outline hides (other projects, snoozed, settled),
   // since any of them would bring the group back to Pinned.
   const pinnedThreadsByGroup = threadGroups(
@@ -1595,7 +1621,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.
       titleLimit: 50,
     });
-  const threadSearchResults = [...threadTitleResults, ...threadContentResults];
+  const sharedQuery = foldSearchQuery(threadSearchQuery);
+  const sharedMatches = isSearchingThreads
+    ? sharedRows
+        .filter((row) => foldSearchQuery(row.title + " " + row.name).includes(sharedQuery))
+        .slice(0, 50)
+    : [];
+  const threadSearchResults = [...threadTitleResults, ...sharedMatches, ...threadContentResults];
   // Only rows listed for their messages show one, and open find on it.
   const threadSearchMatchByKey = new Map(
     threadContentResults.flatMap((thread) => {
@@ -1610,7 +1642,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const searchResultKeys = showRecentSearches
     ? recentSearches
     : threadSearchResults.map((thread) =>
-        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        "sharedKey" in thread
+          ? thread.sharedKey
+          : scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
       );
 
   // The highlight follows its thread, so rows that arrive late do not move
@@ -1645,9 +1679,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Search hides them, so they drop out while it is open.
   const listedDraftIds = showThreadList ? draftIds : EMPTY_DRAFT_IDS;
   const draftIdByRowKey = new Map<string, DraftId>(listedDraftIds.map((id) => [`draft:${id}`, id]));
-  const orderedRowKeys = [...draftIdByRowKey.keys(), ...orderedThreadKeys];
+  const orderedRowKeys = [...draftIdByRowKey.keys(), ...sharedPlacement.ordered];
   const routeDraftRowKey = `draft:${routeDraftIdForRows}`;
-  const routeRowKey = draftIdByRowKey.has(routeDraftRowKey) ? routeDraftRowKey : routeRowThreadKey;
+  const routeRowKey = draftIdByRowKey.has(routeDraftRowKey)
+    ? routeDraftRowKey
+    : (routeRowThreadKey ?? sharedRows.find((r) => r.active)?.sharedKey ?? null);
 
   const jumpLabelByKey = (() => {
     const mapping = new Map<string, string>();
@@ -1674,6 +1710,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     });
   };
 
+  const navigateToFriend = useStableCallback((row: SharedInboxThread) => {
+    clearSelection();
+    if (isMobile) setOpenMobile(false);
+    void router.navigate(friendLocation(row.target));
+  });
   const navigateToDraft = (draftId: DraftId, state?: HistoryState) => {
     clearSelection();
     if (isMobile) {
@@ -1733,8 +1774,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     changeThreadSearch("");
   };
-  const selectThreadSearchResult = (thread: EnvironmentThreadShell) => {
+  const selectThreadSearchResult = (thread: EnvironmentThreadShell | SharedInboxThread) => {
     useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
+    if ("sharedKey" in thread) return navigateToFriend(thread);
     const ref = scopeThreadRef(thread.environmentId, thread.id);
     // A row listed for a message match opens find on it, as the palette does.
     const match = threadSearchMatchByKey.get(
@@ -2450,6 +2492,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const canShowEmptyState =
     showThreadList &&
     draftIds.length === 0 &&
+    sharedRows.length === 0 &&
     !hasProjectFolders &&
     pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
       0 &&
@@ -2500,6 +2543,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       });
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
     if (
+      sharedRows.length === 0 &&
       !hasProjectFolders &&
       pinnedThreads.length +
         activeThreads.length +
@@ -3621,12 +3665,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       });
       const navigateToRowKey = (targetRowKey: string | null) => {
         if (!targetRowKey) return false;
+        const shared = sharedByKey.get(targetRowKey);
         const targetDraftId = draftIdByRowKey.get(targetRowKey);
         const targetThread = threadByKey.get(targetRowKey);
-        if (targetDraftId === undefined && !targetThread) return false;
+        if (targetDraftId === undefined && !targetThread && !shared) return false;
         event.preventDefault();
         event.stopPropagation();
-        if (targetDraftId !== undefined) navigateToDraft(targetDraftId);
+        if (shared) navigateToFriend(shared);
+        else if (targetDraftId !== undefined) navigateToDraft(targetDraftId);
         else if (targetThread)
           navigateToThread(scopeThreadRef(targetThread.environmentId, targetThread.id));
         return true;
@@ -3660,6 +3706,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     };
   }, [
     draftIdByRowKey,
+    sharedByKey,
+    navigateToFriend,
     keybindings,
     navigateToDraft,
     navigateToThread,
@@ -3792,7 +3840,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
-          {!isSearchingThreads ? <FriendsInbox /> : null}
+          {!isSearchingThreads ? <FriendsNotices /> : null}
           {showRecentSearches ? (
             <>
               <ul
@@ -3885,6 +3933,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   className="flex flex-col gap-px"
                 >
                   {threadSearchResults.map((thread, index) => {
+                    if ("sharedKey" in thread) {
+                      const highlighted = activeSearchResultIndex === index;
+                      return (
+                        <FriendInboxRow
+                          row={thread}
+                          machine={
+                            environmentMachineById.get(thread.target.environmentId) ?? "server"
+                          }
+                          key={thread.sharedKey}
+                          onOpen={() => selectThreadSearchResult(thread)}
+                          search={{
+                            id: threadSearchResultId(index),
+                            highlighted,
+                            reveal: highlighted && scrollActiveSearchResult,
+                            highlight: () => {
+                              if (!highlighted) highlightSearchResult(index, false);
+                            },
+                          }}
+                        />
+                      );
+                    }
                     const threadKey = scopedThreadKey(
                       scopeThreadRef(thread.environmentId, thread.id),
                     );
@@ -4128,6 +4197,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           isActive={routeRowThreadKey === threadKey}
                           revealRef={routeRowThreadKey === threadKey ? revealActiveRow : undefined}
                           isRouteThread={routeThreadKey === threadKey}
+                          shared={outgoing.has(threadKey)}
                           readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
                           jumpLabel={showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null}
                           environmentLabel={environmentLabelById.get(thread.environmentId) ?? null}
@@ -4189,6 +4259,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onFileDropDraft={handleFileDrop}
                       />,
                     ];
+                    const appendShares = (anchor: string | null) => {
+                      for (const row of sharedPlacement.after.get(anchor) ?? [])
+                        items.push(
+                          <FriendInboxRow
+                            key={row.sharedKey}
+                            row={row}
+                            machine={
+                              environmentMachineById.get(row.target.environmentId) ?? "server"
+                            }
+                            onOpen={() => navigateToFriend(row)}
+                            jumpLabel={
+                              showJumpHints ? jumpLabelByKey.get(row.sharedKey) : undefined
+                            }
+                          />,
+                        );
+                    };
                     for (const item of sidebarListItems) {
                       if (item.kind === "group") {
                         const outline = groupOutlines.get(item.key);
@@ -4277,8 +4363,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       if (item.kind === "thread") {
                         // Folders draw active rows in their own place below.
                         if (projectFolders !== null && item.section === "active") continue;
-                        if (!item.hidden)
+                        if (!item.hidden) {
                           items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
+                          appendShares(item.key);
+                        }
                         continue;
                       }
                       if (projectFolders !== null && item.marker === "active-placeholder") {
@@ -4359,6 +4447,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               isDropTarget={dragTargetSection === "active"}
                             />,
                           );
+                          appendShares(null);
                           break;
                         case "active-placeholder":
                           items.push(

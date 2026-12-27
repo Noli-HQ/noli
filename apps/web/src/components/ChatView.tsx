@@ -1,5 +1,5 @@
 import { canShare, shareWithFriend } from "../state/friends";
-import { SharedWith } from "./friends/Sharing";
+import { FriendReview, ShareControl } from "./friends/Sharing";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -3964,8 +3964,25 @@ export default function ChatView(props: ChatViewProps) {
       .join(" · ") || null;
   // The end of the timeline holds the thread's present and next turns: what it is doing now,
   // its lifecycle status, then your queued messages.
+  const share = serverProjection?.thread.guestShare;
+  const friendReview =
+    activeThreadRef &&
+    serverProjection &&
+    share?.friendId &&
+    share.messages.some((m) => m.status === "pending") ? (
+      <FriendReview
+        key={share.id}
+        thread={activeThreadRef}
+        share={share}
+        mode={resolveRuntimeModeOption(serverProjection.thread.runtimeMode, messages).label}
+      />
+    ) : null;
   const timelineFooter =
-    !hasThreadNow && threadStatusLine === null && !hasQueuedTurns && missingWorkspace === null ? (
+    !friendReview &&
+    !hasThreadNow &&
+    threadStatusLine === null &&
+    !hasQueuedTurns &&
+    missingWorkspace === null ? (
       pendingHandoff
     ) : (
       <>
@@ -3981,6 +3998,7 @@ export default function ChatView(props: ChatViewProps) {
             onCheck={workspaceRecovery.refresh}
           />
         ) : null}
+        {friendReview}
       </>
     );
 
@@ -4207,6 +4225,16 @@ export default function ChatView(props: ChatViewProps) {
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
             <ChatHeader
+              sharing={
+                activeThreadRef && share?.friendId ? (
+                  <ShareControl
+                    thread={activeThreadRef}
+                    share={share}
+                    title={activeThread.title}
+                    jumpToReview={() => scrollToEnd(true)}
+                  />
+                ) : null
+              }
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}
@@ -4457,16 +4485,6 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
-                    {activeThreadRef && serverProjection?.thread.guestShare?.friendId ? (
-                      <SharedWith
-                        thread={activeThreadRef}
-                        share={serverProjection.thread.guestShare}
-                        mode={
-                          resolveRuntimeModeOption(serverProjection.thread.runtimeMode, messages)
-                            .label
-                        }
-                      />
-                    ) : null}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

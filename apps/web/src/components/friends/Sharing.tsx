@@ -15,10 +15,13 @@ import { Link } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
+import { UsersIcon, LinkIcon, ChevronDownIcon } from "lucide-react";
+import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../ui/menu";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { offerShare } from "../../state/friendOffers";
 import {
   openFriends,
+  shareWithFriend,
   useFriendAction,
   useFriendHosts,
   useFriendsDialog,
@@ -175,8 +178,14 @@ export function ShareThread({
       <DialogTitle>
         <T>Share with a friend</T>
       </DialogTitle>
-      <p className="line-clamp-2 text-sm font-medium">{title}</p>
-      {gateway ? <p className="text-sm">{gt`Gateway · ${{ machine: gateway.label }}`}</p> : null}
+      <div>
+        <p className="line-clamp-2 text-sm font-medium wrap-anywhere" dir="auto">
+          {title}
+        </p>
+        {gateway ? (
+          <p className="mt-0.5 truncate text-xs text-secondary-label">{gt`Gateway · ${{ machine: gateway.label }}`}</p>
+        ) : null}
+      </div>
       {problem ? (
         <p role="alert" className="text-sm">
           {problem}
@@ -184,9 +193,8 @@ export function ShareThread({
       ) : null}
       <p className="text-sm text-muted-foreground">
         <T>
-          Your friend can read the full history and live output, including files and anything
-          sensitive. Only you can send their suggestions to the agent. Anyone with the link can use
-          it first.
+          Your friend sees the full history, live output and files, including sensitive content. You
+          decide which suggestions to send to the agent.
         </T>
       </p>
       {current ? (
@@ -209,27 +217,42 @@ export function ShareThread({
           <AddressCheck check={state.entrance.check} />
         </p>
       ) : null}
-      {state.friends.map((f) =>
-        f.name && f.id !== current?.friendId ? (
-          <Button
-            variant="outline"
-            key={f.id}
-            disabled={
-              disabled ||
-              !!state.mesh?.disabled.some((r) => r.machine === source?.key && r.friendId === f.id)
-            }
-            onClick={() => share(f.id)}
-          >
-            {f.name}
-            {state.mesh?.disabled.some((r) => r.machine === source?.key && r.friendId === f.id)
-              ? gt` · Blocked on this machine`
-              : null}
-          </Button>
-        ) : null,
-      )}
-      <Button disabled={disabled} onClick={() => share()}>
-        <T>Someone new · Copy invite</T>
-      </Button>
+      <div className="grid gap-1 empty:hidden">
+        {state.friends.map((f) =>
+          f.name && f.id !== current?.friendId ? (
+            <Button
+              variant="ghost"
+              key={f.id}
+              disabled={
+                disabled ||
+                !!state.mesh?.disabled.some((r) => r.machine === source?.key && r.friendId === f.id)
+              }
+              onClick={() => share(f.id)}
+            >
+              <UsersIcon />
+              <span className="me-auto truncate">{f.name}</span>
+              {state.mesh?.disabled.some(
+                (r) => r.machine === source?.key && r.friendId === f.id,
+              ) ? (
+                gt` · Blocked on this machine`
+              ) : (
+                <span className="text-xs text-secondary-label">
+                  <T>Share</T>
+                </span>
+              )}
+            </Button>
+          ) : null,
+        )}
+      </div>
+      <div className="grid gap-1.5">
+        <Button disabled={disabled} onClick={() => share()}>
+          <LinkIcon />
+          <T>Copy invite link</T>
+        </Button>
+        <p className="text-xs text-secondary-label">
+          <T>The first person to use the link can join. It expires in seven days.</T>
+        </p>
+      </div>
       {busy && remote ? (
         <p role="status" className="text-sm">
           <T>Checking the connection to the thread…</T>
@@ -297,7 +320,61 @@ function displaySuggestion(text: string) {
   );
 }
 
-export function SharedWith({
+type SharedThreadProps = { thread: ScopedThreadRef; share: ThreadGuestShare };
+
+function useRecipient({ thread, share }: SharedThreadProps) {
+  const gt = useGT();
+  const host = useFriendHosts().find((h) =>
+    share.host === "self" ? h.environmentId === thread.environmentId : h.key === share.host,
+  );
+  return (
+    share.guestName ??
+    host?.state?.friends.find((f) => f.id === share.friendId)?.name ??
+    gt`Invited friend`
+  );
+}
+export function ShareControl({
+  thread,
+  share,
+  title,
+  jumpToReview,
+}: SharedThreadProps & { title: string; jumpToReview: () => void }) {
+  const name = useRecipient({ thread, share });
+  const gt = useGT();
+  const stop = useStopSharing(thread.environmentId);
+  const { operate } = useFriendAction(thread.environmentId);
+  const waiting = share.messages.filter((m) => m.status === "pending").length;
+  const label = gt`Shared with ${{ name }}`;
+  return (
+    <div className="shrink-0 [-webkit-app-region:no-drag]">
+      <Menu>
+        <MenuTrigger
+          render={<Button variant="ghost" size="sm" aria-label={label} disabled={!operate} />}
+        >
+          <UsersIcon />
+          <span className="hidden max-w-36 truncate sm:inline">{name}</span>
+          <ChevronDownIcon className="hidden sm:block" />
+        </MenuTrigger>
+        <MenuPopup align="end">
+          <p className="max-w-64 truncate px-2 py-1.5 text-xs text-secondary-label">{label}</p>
+          {waiting > 0 ? (
+            <MenuItem onClick={jumpToReview}>
+              <T>Jump to suggestions</T>
+            </MenuItem>
+          ) : null}
+          <MenuItem onClick={() => shareWithFriend(thread, title)}>
+            <T>Switch friends</T>
+          </MenuItem>
+          <MenuItem onClick={() => stop(thread.threadId, share.id, waiting)}>
+            <T>Stop sharing</T>
+          </MenuItem>
+        </MenuPopup>
+      </Menu>
+    </div>
+  );
+}
+
+export function FriendReview({
   thread,
   share,
   mode,
@@ -310,82 +387,66 @@ export function SharedWith({
   const gt = useGT();
   const [pending, setPending] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const host = useFriendHosts().find((h) =>
-    share.host === "self" ? h.environmentId === thread.environmentId : h.key === share.host,
-  );
-  const name =
-    share.guestName ??
-    host?.state?.friends.find((f) => f.id === share.friendId)?.name ??
-    gt`Invited friend`;
+  const name = useRecipient({ thread, share });
   const ids = { threadId: thread.threadId, shareId: share.id };
-  const stop = useStopSharing(thread.environmentId);
   return (
-    <div className="mb-2 max-h-[32vh] space-y-2 overflow-y-auto rounded-xl border bg-background p-3 text-sm">
-      <div className="flex items-center justify-between gap-2">
-        <span className="truncate">{gt`Shared with ${{ name }}`}</span>
-        {operate ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() =>
-              stop(
-                thread.threadId,
-                share.id,
-                share.messages.filter((m) => m.status === "pending").length,
-              )
-            }
-          >
-            <T>Stop sharing</T>
-          </Button>
-        ) : null}
-      </div>
-      {share.messages
-        .filter((m) => m.status === "pending")
-        .map((m) => {
-          const body = displaySuggestion(m.text);
-          const lines = body.split("\n", 6);
-          const collapsed = expanded !== m.id && (body.length > 480 || lines.length > 5);
-          const resolve = async (type: "send" | "dismiss") => {
-            setPending(m.id);
-            await act({ type, ...ids, guestMessageId: m.id });
-            setPending(null);
-          };
-          return (
-            <div key={m.id} className="space-y-2 border-t pt-2">
-              <p dir="auto" className="break-words whitespace-pre-wrap">
-                {collapsed ? lines.slice(0, 5).join("\n").slice(0, 480) + "…" : body}
-              </p>
-              {collapsed ? (
-                <Button size="sm" variant="outline" onClick={() => setExpanded(m.id)}>
-                  <T>Show full message</T>
-                </Button>
-              ) : null}
-              {m.attachments?.map((file) => (
-                <PendingFile key={file.id} file={file} environmentId={thread.environmentId} />
-              ))}
-              {operate ? (
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <span className="me-auto text-xs text-muted-foreground">{mode}</span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={pending !== null}
-                    onClick={() => resolve("dismiss")}
-                  >
-                    <T>Dismiss</T>
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={pending !== null || collapsed}
-                    onClick={() => resolve("send")}
-                  >
-                    <T>Send</T>
-                  </Button>
+    <div className="messages-timeline-row-frame">
+      <div className="chat-content-lane space-y-3 py-2 text-sm">
+        {share.messages
+          .filter((m) => m.status === "pending")
+          .map((m) => {
+            const body = displaySuggestion(m.text);
+            const lines = body.split("\n", 6);
+            const collapsed = expanded !== m.id && (body.length > 480 || lines.length > 5);
+            const resolve = async (type: "send" | "dismiss") => {
+              setPending(m.id);
+              await act({ type, ...ids, guestMessageId: m.id });
+              setPending(null);
+            };
+            return (
+              <div key={m.id} className="space-y-2 border-s-2 border-border ps-3">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-secondary-label">
+                  <UsersIcon className="size-3.5 shrink-0" />
+                  <span className="truncate">{gt`Suggestion from ${{ name }}`}</span>
                 </div>
-              ) : null}
-            </div>
-          );
-        })}
+                <p
+                  dir="auto"
+                  className="select-text whitespace-pre-wrap wrap-anywhere empty:hidden"
+                >
+                  {collapsed ? lines.slice(0, 5).join("\n").slice(0, 480) + "…" : body}
+                </p>
+                {collapsed ? (
+                  <Button size="sm" variant="outline" onClick={() => setExpanded(m.id)}>
+                    <T>Show full message</T>
+                  </Button>
+                ) : null}
+                {m.attachments?.map((file) => (
+                  <PendingFile key={file.id} file={file} environmentId={thread.environmentId} />
+                ))}
+                {operate ? (
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <span className="me-auto text-xs text-muted-foreground">{mode}</span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={pending !== null}
+                      onClick={() => resolve("dismiss")}
+                    >
+                      <T>Dismiss</T>
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={pending !== null || collapsed}
+                      onClick={() => resolve("send")}
+                    >
+                      <T>Send</T>
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+      </div>
     </div>
   );
 }
@@ -450,7 +511,7 @@ function Entrance({
         }
       />
       {settingUp && !state.enabled ? (
-        <div className="space-y-3 py-3 text-sm">
+        <div className="space-y-3 px-3 py-3 text-sm sm:px-4">
           <p>
             <T>
               The public name stays in public certificate records forever. Funnel approval can let
@@ -749,7 +810,7 @@ function ManageFriends({ environmentId, state, hosts }: WithHosts) {
         const remote = remoteShares(state).find((r) => r.friendId === f.id);
         const name = f.name ?? gt`Invitation pending`;
         return (
-          <div key={f.id} className="space-y-2 border-t py-3 text-sm">
+          <div key={f.id} className="space-y-2 px-3 py-3 text-sm sm:px-4">
             <div className="flex flex-wrap items-center gap-2">
               <div className="me-auto">
                 <strong>{name}</strong>
@@ -870,7 +931,7 @@ export function FriendsSettings() {
   const other = hosts.find((h) => h.environmentId !== id && h.state?.enabled);
   return (
     <SettingsPageContainer>
-      <SettingsSection id="friends" title={gt`Friends`}>
+      <SettingsSection id="friends" title={gt`Shared with me`}>
         {!id ? (
           <p>
             <T>Choose one machine to manage Friends.</T>
@@ -894,22 +955,29 @@ export function FriendsSettings() {
               }
             />
             <ConnectionList environmentId={id} state={state} />
-            <StopAll hosts={hosts} environmentId={id} state={state} />
-            {state.manage ? (
-              <>
-                <Entrance
-                  key={id + state.name}
-                  environmentId={id}
-                  label={host.label}
-                  state={state}
-                  other={other?.label}
-                />
-                <ManageFriends hosts={hosts} environmentId={id} state={state} />
-              </>
-            ) : null}
           </>
         )}
       </SettingsSection>
+      {id &&
+      host &&
+      state?.allowed &&
+      (state.manage || state.hosted || state.mesh?.hosted || !!state.mesh?.remote.length) ? (
+        <SettingsSection id="friends-sharing" title={gt`Sharing`}>
+          {state.manage ? (
+            <>
+              <Entrance
+                key={id + state.name}
+                environmentId={id}
+                label={host.label}
+                state={state}
+                other={other?.label}
+              />
+              <ManageFriends hosts={hosts} environmentId={id} state={state} />
+            </>
+          ) : null}
+          <StopAll hosts={hosts} environmentId={id} state={state} />
+        </SettingsSection>
+      ) : null}
     </SettingsPageContainer>
   );
 }

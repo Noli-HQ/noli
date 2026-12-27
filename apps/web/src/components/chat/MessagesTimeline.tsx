@@ -383,6 +383,7 @@ interface MessagesTimelineProps {
   hideEmptyPlaceholder?: boolean;
   /** Composer space to center the empty state against; held steady through collapse. */
   emptyPlaceholderInset: number;
+  emptyDescription?: ReactNode;
   topFadeEnabled?: boolean;
   historyControls?: MessagesTimelineHistoryControls | undefined;
   findExpanded?: boolean;
@@ -502,6 +503,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onFooterGrow,
   hideEmptyPlaceholder = false,
   emptyPlaceholderInset,
+  emptyDescription,
   topFadeEnabled = false,
   historyControls,
 }: MessagesTimelineProps) {
@@ -1917,7 +1919,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                   <T>No messages yet</T>
                 </EmptyTitle>
                 <EmptyDescription>
-                  <T>Send a message to start the conversation.</T>
+                  {emptyDescription ?? <T>Send a message to start the conversation.</T>}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>

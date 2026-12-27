@@ -1,3 +1,4 @@
+import * as Hash from "effect/Hash";
 import { base64Bytes } from "../lib/base64";
 import { useAtomValue } from "@effect/atom-react";
 import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
@@ -83,12 +84,25 @@ export function useFriendAction(environmentId: EnvironmentId) {
 }
 type Surface =
   | { type: "share"; thread: ScopedThreadRef; title: string }
-  | { type: "join"; environmentId?: EnvironmentId; invite?: FriendInvite; requestId?: string }
-  | { type: "read"; target: FriendTarget };
+  | { type: "join"; environmentId?: EnvironmentId; invite?: FriendInvite; requestId?: string };
 export const useFriendsDialog = create<{ surface: Surface | null }>(() => ({ surface: null }));
 export function openFriends(surface: Surface | null) {
   useFriendsDialog.setState({ surface });
 }
 export function shareWithFriend(thread: ScopedThreadRef, title: string) {
   openFriends({ type: "share", thread, title });
+}
+
+// A share id is scoped to its host. Keep hostnames and invitation credentials out of navigation.
+export function friendRouteId(address: string, shareId: string) {
+  return Hash.string(address).toString(36) + "." + shareId;
+}
+export function friendLocation(target: FriendTarget) {
+  return {
+    to: "/shared/$viaEnvironmentId/$sharedId" as const,
+    params: {
+      viaEnvironmentId: target.environmentId,
+      sharedId: friendRouteId(target.address, target.shareId),
+    },
+  };
 }

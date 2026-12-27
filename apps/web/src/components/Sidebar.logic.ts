@@ -211,6 +211,40 @@ export const animateSidebarLayoutChanges: AnimateLayoutChanges = (args) =>
 
 export type SidebarSection = ThreadListSection;
 
+// Guests have no local thread id. Merge them into the visible order without making them drag targets.
+export function placeSharedRows<T extends { sharedKey: string; order: string }>(
+  rows: readonly T[],
+  keys: readonly string[],
+  section: ReadonlyMap<string, SidebarSection>,
+  activeOrder: ReadonlyMap<string, string>,
+) {
+  const after = new Map<string | null, T[]>();
+  if (!rows.length) return { after, ordered: keys };
+  const ordered: string[] = [];
+  let index = 0;
+  let anchor: string | null = null;
+  const insert = (before?: string) => {
+    const start = index;
+    while (index < rows.length && (before === undefined || rows[index]!.order < before)) {
+      ordered.push(rows[index++]!.sharedKey);
+    }
+    if (index !== start) after.set(anchor, rows.slice(start, index));
+  };
+  let previousOrder: string | undefined;
+  for (const key of keys) {
+    const shelf = section.get(key);
+    if (shelf === "active" && activeOrder.has(key)) {
+      const order = activeOrder.get(key);
+      if (order !== previousOrder) insert(order);
+      previousOrder = order;
+      anchor = key;
+    } else if (shelf !== "pinned") insert();
+    ordered.push(key);
+  }
+  insert();
+  return { after, ordered };
+}
+
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
 export type SidebarListMarker =

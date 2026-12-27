@@ -25,6 +25,7 @@ import {
   planSidebarGroupMove,
   planSidebarThreadDrop,
   applySidebarThreadDrop,
+  placeSharedRows,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   shouldNavigateAfterThreadPark,
@@ -1151,5 +1152,49 @@ describe("applySidebarThreadDrop", () => {
         (thread) => thread.id,
       ),
     ).toEqual(["b1", "a2"]);
+  });
+});
+
+describe("shared threads in the inbox", () => {
+  it("uses the same order for keyboard navigation and rendering, without splitting groups", () => {
+    const rows = [
+      { sharedKey: "new", order: "a" },
+      { sharedKey: "middle", order: "c" },
+      { sharedKey: "old", order: "f" },
+    ];
+    const placement = placeSharedRows(
+      rows,
+      ["pin", "a", "b", "c", "done"],
+      new Map([
+        ["pin", "pinned"],
+        ["a", "active"],
+        ["b", "active"],
+        ["c", "active"],
+        ["done", "settled"],
+      ]),
+      new Map([
+        ["a", "b"],
+        ["b", "b"],
+        ["c", "d"],
+      ]),
+    );
+    expect(placement.ordered).toEqual(["pin", "new", "a", "b", "middle", "c", "old", "done"]);
+    expect([...placement.after]).toEqual([
+      [null, [rows[0]]],
+      ["b", [rows[1]]],
+      ["c", [rows[2]]],
+    ]);
+    expect(placeSharedRows(rows, [], new Map(), new Map()).after.get(null)).toEqual(rows);
+    const folders = placeSharedRows(
+      rows,
+      ["pin", "folder-thread"],
+      new Map([
+        ["pin", "pinned"],
+        ["folder-thread", "active"],
+      ]),
+      new Map(),
+    );
+    expect(folders.ordered).toEqual(["pin", "new", "middle", "old", "folder-thread"]);
+    expect(folders.after.get(null)).toEqual(rows);
   });
 });
