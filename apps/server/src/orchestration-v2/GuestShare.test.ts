@@ -1,3 +1,5 @@
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -307,8 +309,23 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
 );
 
-const friendsFor = (status?: MeshControl.MeshControl["Service"]["status"]) =>
+const friendsFor = (
+  status?: MeshControl.MeshControl["Service"]["status"],
+  beforeOpen: Effect.Effect<void> = Effect.void,
+  onRead: () => void = () => undefined,
+) =>
   FriendStore.layer.pipe(
+    Layer.updateService(ThreadManagement.ThreadManagementService, (threads) => ({
+      ...threads,
+      dispatch: (command) =>
+        command.type === "thread.guest-share.open"
+          ? beforeOpen.pipe(Effect.andThen(threads.dispatch(command)))
+          : threads.dispatch(command),
+      getThreadRecords: (...args) => {
+        onRead();
+        return threads.getThreadRecords(...args);
+      },
+    })),
     Layer.updateService(MeshControl.MeshControl, (control) =>
       status ? { ...control, status } : control,
     ),
@@ -454,3 +471,60 @@ it.effect.each(["removed", "repaired", "chat-only"] as const)(
     }).pipe(Effect.provide(friendsFor(status)));
   },
 );
+
+it.effect("Remove wins while a new share is between the two databases", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const pause = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume)));
+    yield* Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const orchestrator = yield* setup;
+      const friendId = "0ee5647a-8085-4eff-b30c-9a0815ab7c97";
+      const open = yield* Effect.forkChild(
+        Effect.result(
+          store.manage({
+            type: "share",
+            id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
+            friendId,
+            threadId,
+            replaces: shareId,
+            secret: "a".repeat(32),
+          }),
+        ),
+      );
+      yield* Deferred.await(entered);
+      yield* store.manage({ type: "remove", friendId });
+      yield* Deferred.succeed(resume, undefined);
+      assert.isTrue(Result.isFailure(yield* Fiber.join(open)));
+      assert.isEmpty(yield* store.readFriends);
+      assert.isNull((yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare);
+    }).pipe(Effect.provide(friendsFor(undefined, pause)));
+  }),
+);
+
+it.effect("a local share's timed check makes no thread reads or Mesh requests", () => {
+  let reads = 0;
+  return Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    yield* setup;
+    const friendId = "0ee5647a-8085-4eff-b30c-9a0815ab7c97";
+    yield* store.manage({
+      type: "share",
+      id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
+      friendId,
+      threadId,
+      replaces: shareId,
+      secret: "a".repeat(32),
+    });
+    const before = reads;
+    yield* store.recheck(new Set([friendId]));
+    assert.equal(reads, before);
+  }).pipe(
+    Effect.provide(
+      friendsFor(Effect.die("unexpected helper request"), Effect.void, () => {
+        reads++;
+      }),
+    ),
+  );
+});

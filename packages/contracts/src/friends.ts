@@ -69,6 +69,7 @@ export const FriendEntrance = Schema.Struct({
   public_name: Schema.optionalKey(Schema.String),
   address: Schema.optionalKey(FriendAddress),
   approval_url: Schema.optionalKey(Schema.String),
+  previousAddress: Schema.optionalKey(FriendAddress),
   check: Schema.optionalKey(Schema.Literals(["pending", "reachable", "unverified"])),
 });
 export type FriendEntrance = typeof FriendEntrance.Type;
@@ -90,10 +91,33 @@ export const FriendAssetChunk = Schema.Struct({
   mimeType: Schema.String.check(Schema.isMaxLength(100)),
   data: Schema.String.check(Schema.isMaxLength(90000)),
 });
+const version = Schema.String.check(Schema.isMaxLength(100));
+export const FriendDelivery = Schema.Struct({
+  ...share,
+  id: Schema.String,
+  text: Schema.String,
+  title: Schema.String,
+  status: Schema.Literals(["pending", "failed", "waiting", "unsent"]),
+  files: Schema.Array(Schema.String),
+});
+export type FriendDelivery = typeof FriendDelivery.Type;
 export const FriendListing = Schema.Struct({
+  version: Schema.optionalKey(version),
   name: FriendName,
   threads: Schema.Array(
-    Schema.Struct({ ...share, title: Schema.String, updatedAt: Schema.String }),
+    Schema.Struct({
+      ...share,
+      title: Schema.String,
+      updatedAt: Schema.String,
+      answers: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            status: Schema.Literals(["pending", "sent", "dismissed"]),
+          }),
+        ),
+      ),
+    }),
   ),
 });
 export type FriendListing = typeof FriendListing.Type;
@@ -132,6 +156,9 @@ export const FriendsState = Schema.Struct({
       name: FriendName,
       status: Schema.Literals(["joining", "online", "offline", "removed", "used", "known"]),
       threads: FriendListing.fields.threads,
+      version: Schema.optionalKey(version),
+      localVersion: Schema.optionalKey(version),
+      deliveries: Schema.optionalKey(Schema.Array(FriendDelivery)),
       opened: Schema.Array(GuestShareId),
     }),
   ),
@@ -172,11 +199,17 @@ export const FriendsAction = Schema.Union([
   Schema.Struct({ type: Schema.Literal("join"), invite: FriendInvite, name: FriendName }),
   Schema.Struct({ type: Schema.Literal("forget"), address: FriendAddress }),
   Schema.Struct({ type: Schema.Literals(["leave", "opened"]), ...remote }),
+  Schema.Struct({
+    type: Schema.Literals(["retry", "discard"]),
+    ...remote,
+    id: Schema.String.check(Schema.isMaxLength(64)),
+  }),
   Schema.Struct({ type: Schema.Literal("suggest"), ...remote, suggestion: FriendSuggestion }),
 ]);
 export type FriendsAction = typeof FriendsAction.Type;
 export class FriendsError extends Schema.TaggedError<FriendsError>()("FriendsError", {
   reason: Schema.Literals([
+    "update",
     "denied",
     "unavailable",
     "changed",

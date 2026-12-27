@@ -400,10 +400,18 @@ function Entrance({
           }
         />
       ) : null}
+      {state.enabled && entrance.previousAddress && entrance.address ? (
+        <p
+          role="alert"
+          className="py-2 text-sm"
+        >{gt`Your address changed from ${{ old: entrance.previousAddress }}. Send your friends new invites.`}</p>
+      ) : null}
       {state.enabled &&
       (entrance.address ||
         url ||
-        ["certificate_error", "unavailable", "not_allowed"].includes(entrance.state)) ? (
+        ["certificate_error", "unavailable", "not_allowed", "needs_login"].includes(
+          entrance.state,
+        )) ? (
         <SettingsRow
           title={gt`Public name`}
           description={
@@ -425,8 +433,9 @@ function Entrance({
               <Button render={<a href={url} target="_blank" rel="noreferrer" />}>
                 <T>Continue in Tailscale</T>
               </Button>
-            ) : ["certificate_error", "unavailable", "not_allowed"].includes(entrance.state) ||
-              entrance.check === "unverified" ? (
+            ) : ["certificate_error", "unavailable", "not_allowed", "needs_login"].includes(
+                entrance.state,
+              ) || entrance.check === "unverified" ? (
               <Button
                 variant="outline"
                 disabled={!operate}

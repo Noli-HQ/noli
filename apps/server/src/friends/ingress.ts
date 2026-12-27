@@ -1,4 +1,5 @@
-import { readerCredential, roomForRequest, joinLimiter } from "./admission.ts";
+import packageJson from "../../package.json" with { type: "json" };
+import { transferUploads, readerCredential, roomForRequest, joinLimiter } from "./admission.ts";
 // oxlint-disable effecttsgo/node-builtin-import -- Mesh Core passes one prefaced HTTP connection over a private socket.
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
 import { readAsset } from "./assets.ts";
@@ -6,12 +7,15 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as Clock from "effect/Clock";
 import * as NodePath from "node:path";
-import * as NodeCrypto from "node:crypto";
+
 import {
   CommandId,
   FriendSuggestion,
+  FriendListing,
   FriendAssetRequest,
   GuestMessageId,
+  GUEST_PENDING_ATTACHMENT_BYTES_LIMIT,
+  GUEST_PENDING_MESSAGE_LIMIT,
   GuestShareId,
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
@@ -47,6 +51,7 @@ const preface = Schema.decodeUnknownOption(
 const assetInput = Schema.decodeUnknownOption(FriendAssetRequest);
 const decodeJoin = Schema.decodeUnknownEffect(Schema.fromJsonString(Join));
 const decodeSuggestion = Schema.decodeUnknownEffect(Schema.fromJsonString(FriendSuggestion));
+const encodeListing = Schema.encodeEffect(Schema.fromJsonString(FriendListing));
 const encodeEntry = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
 );
@@ -96,6 +101,13 @@ const suggest = Effect.fn("Friends.suggest")(function* (
   if (!classified.ok) return yield* failure("invalid");
   const attachments: ChatAttachment[] = [];
   const paths: string[] = [];
+  const waiting = share.messages.filter((m) => m.status === "pending");
+  const total = [...waiting.flatMap((m) => m.attachments ?? []), ...classified.attachments].reduce(
+    (n, f) => n + f.sizeBytes,
+    0,
+  );
+  if (waiting.length >= GUEST_PENDING_MESSAGE_LIMIT || total > GUEST_PENDING_ATTACHMENT_BYTES_LIMIT)
+    return yield* failure("busy");
   const base = { threadId: thread.id, shareId: share.id };
   if (!share.guestName)
     yield* threads.dispatch({
@@ -104,33 +116,34 @@ const suggest = Effect.fn("Friends.suggest")(function* (
       guestName: name,
       commandId: CommandId.make("friend-redeem:" + share.id),
     });
-  yield* Effect.gen(function* () {
-    for (const draft of classified.attachments) {
-      const id = createAttachmentId(thread.id, attachmentFileExtension(draft.name));
-      if (!id) return yield* failure("invalid");
-      const attachment = { ...draft, id };
-      const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
-      if (!path) return yield* failure("invalid");
-      yield* fs.makeDirectory(NodePath.dirname(path), { recursive: true });
-      paths.push(path);
-      yield* fs.writeFile(path, bytes[attachments.length]!, { flag: "wx", mode: 0o600 });
-      attachments.push(attachment);
-    }
-    yield* threads
-      .dispatch({
+  yield* transferUploads(
+    Effect.gen(function* () {
+      for (const draft of classified.attachments) {
+        const id = createAttachmentId(thread.id, attachmentFileExtension(draft.name));
+        if (!id) return yield* failure("invalid");
+        const attachment = { ...draft, id };
+        const path = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+        if (!path) return yield* failure("invalid");
+        yield* fs.makeDirectory(NodePath.dirname(path), { recursive: true });
+        paths.push(path);
+        yield* fs.writeFile(path, bytes[attachments.length]!, { flag: "wx", mode: 0o600 });
+        attachments.push(attachment);
+      }
+      return attachments;
+    }),
+    (files) =>
+      threads.dispatch({
         ...base,
         type: "thread.guest-message.submit",
-        commandId: CommandId.make(NodeCrypto.randomUUID()),
+        commandId: CommandId.make("friend-suggest:" + guestMessageId),
         guestMessageId,
         text: input.text,
-        attachments,
-      })
-      .pipe(Effect.mapError(() => failure("busy")));
-  }).pipe(
-    Effect.onError(() =>
+        attachments: files,
+      }),
+    Effect.suspend(() =>
       Effect.forEach(paths, (p) => removeAttachmentFiles(fs, p).pipe(Effect.ignore)),
     ),
-  );
+  ).pipe(Effect.mapError(() => failure("busy")));
 });
 
 export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean) {
@@ -149,6 +162,11 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
   const pending = new Set<NodeNet.Socket>();
   const active = new Map<NodeNet.Socket, { friend: string; share: string; route: string }>();
   const admitJoin = joinLimiter();
+  const grants = yield* Stream.tick("30 seconds").pipe(
+    Stream.drop(1),
+    Stream.mapEffect(() => store.recheck(new Set([...active.values()].map((r) => r.friend)))),
+    Stream.share({ capacity: 1, strategy: "sliding", idleTimeToLive: 0 }),
+  );
   const caller = new WeakMap<NodeNet.Socket, string>();
   const disconnect = (friend?: string, share?: string) => {
     for (const [socket, row] of active)
@@ -212,9 +230,9 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
     const live = Effect.fn("Friends.stream")(function* <E>(stream: Stream.Stream<string, E>) {
       res.writeHead(200, { "content-type": "application/x-ndjson" });
       res.flushHeaders();
-      const recheck = share ? Effect.asVoid(store.admit(friend, share)) : store.recheck(friend);
+
       yield* stream.pipe(
-        Stream.interruptWhen(recheck.pipe(Effect.delay("30 seconds"), Effect.forever)),
+        Stream.interruptWhen(Stream.runDrain(grants)),
         Stream.merge(Stream.tick("20 seconds").pipe(Stream.map(() => "")), {
           haltStrategy: "left",
         }),
@@ -234,20 +252,21 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
     });
     if (route === "/list") {
       yield* store.changed;
-      const prefs = yield* store.settings;
-      if (!prefs?.enabled) return answer(503);
-      const listing = store.list(friend).pipe(
-        Effect.map((rows) =>
-          JSON.stringify({
-            name: prefs.name,
-            threads: rows.map((r) => ({
-              shareId: r.shareId,
-              title: r.title,
-              updatedAt: r.updatedAt,
-            })),
-          }),
-        ),
-      );
+      const listing = Effect.gen(function* () {
+        const prefs = yield* store.settings;
+        if (!prefs?.enabled) return yield* failure("unavailable");
+        const rows = yield* store.list(friend);
+        return yield* encodeListing({
+          version: packageJson.version,
+          name: prefs.name,
+          threads: rows.map(({ shareId, title, updatedAt, answers }) => ({
+            shareId,
+            title,
+            updatedAt,
+            ...(answers ? { answers } : {}),
+          })),
+        });
+      });
       return yield* live(
         Stream.fromPubSub(store.updates).pipe(
           Stream.prepend([undefined]),

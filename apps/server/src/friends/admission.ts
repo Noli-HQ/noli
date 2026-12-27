@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 export function joinLimiter() {
   const attempts = new Map<string, { until: number; count: number }>();
   return (ip: string, now: number) => {
@@ -36,3 +37,30 @@ export function roomForRequest(other: readonly { route: string }[], route: strin
     (route === "/suggest" && other.some((r) => r.route === route))
   );
 }
+
+// A transport interruption can lose the reply to a committed command. Only a
+// confirmed rejection or replay leaves these newly staged files unclaimed.
+export const transferUploads = Effect.fn("Friends.transferUploads")(function* <
+  A,
+  E,
+  E2 extends { _tag: string },
+  R,
+  R2,
+  R3,
+>(
+  stage: Effect.Effect<A, E, R>,
+  commit: (value: A) => Effect.Effect<{ readonly replayed?: true }, E2, R2>,
+  release: Effect.Effect<unknown, never, R3>,
+) {
+  const staged = yield* stage.pipe(Effect.onError(() => release));
+  yield* commit(staged).pipe(
+    Effect.tapError((e) =>
+      e._tag === "OrchestratorCommandRejectedError" ||
+      e._tag === "OrchestratorCommandPreviouslyRejectedError"
+        ? release
+        : Effect.void,
+    ),
+    Effect.tap((result) => (result.replayed ? release : Effect.void)),
+    Effect.uninterruptible,
+  );
+});

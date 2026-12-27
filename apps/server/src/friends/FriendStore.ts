@@ -67,7 +67,13 @@ type Friend = Grant & {
   invited_by: string | null;
 };
 type Share = Grant & { id: string; thread: string; friend: string };
-export type Preferences = { name: string; enabled: number; public_name: string };
+export type Preferences = {
+  name: string;
+  enabled: number;
+  public_name: string;
+  issued_address: string | null;
+  prior_address: string | null;
+};
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const state = yield* SqlClient.SqlClient;
@@ -248,7 +254,7 @@ const make = Effect.gen(function* () {
         const previous = yield* settings;
         if (previous && previous.public_name !== action.publicName && (yield* readFriends).length)
           return yield* failure("changed");
-        yield* sql`INSERT INTO friend_settings VALUES(1,1,${action.name},${action.publicName}) ON CONFLICT(singleton) DO UPDATE SET enabled=1,name=excluded.name,public_name=excluded.public_name WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name`;
+        yield* sql`INSERT INTO friend_settings(singleton,enabled,name,public_name) VALUES(1,1,${action.name},${action.publicName}) ON CONFLICT(singleton) DO UPDATE SET enabled=1,name=excluded.name,public_name=excluded.public_name WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name`;
         break;
       }
       case "disable":
@@ -266,16 +272,18 @@ const make = Effect.gen(function* () {
       }
       case "remove": {
         const id = action.friendId;
-        const [friend] = yield* readOnly(sql<Friend>`SELECT * FROM friends WHERE id=${id}`);
-        if (!friend) return;
-        if (friend.credential) credentials.delete(friend.credential);
-        disconnect(id);
-        for (const row of active.values()) if (row.friend === id) yield* close(row);
-        const [removed] = yield* sql<{
-          credential: string | null;
-        }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
-        if (removed?.credential) credentials.delete(removed.credential);
-        disconnect(id);
+        // Delete the durable authority first. A concurrent Open has to confirm its row
+        // after registering, and recovery closes any interrupted compensating close.
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const [removed] = yield* sql<{
+              credential: string | null;
+            }>`DELETE FROM friends WHERE id=${id} RETURNING credential`;
+            if (removed?.credential) credentials.delete(removed.credential);
+            disconnect(id);
+            for (const row of active.values()) if (row.friend === id) yield* close(row);
+          }),
+        );
         break;
       }
       case "share": {
@@ -327,6 +335,13 @@ const make = Effect.gen(function* () {
         const old = byThread.get(row.thread);
         if (old && old.id !== id) yield* drop(old);
         track(row);
+        const [kept] = yield* readOnly(
+          sql`SELECT 1 FROM friend_shares WHERE id=${id} AND thread=${row.thread} AND friend=${friend}`,
+        );
+        if (!kept || !active.has(id)) {
+          yield* close(row);
+          return yield* failure("changed");
+        }
         break;
       }
       default:
@@ -364,7 +379,9 @@ const make = Effect.gen(function* () {
     friend?: string,
     snapshot?: MeshControl.HelperStatus | null,
   ) {
-    const shares: FriendsState["shares"][number][] = [];
+    const shares: (FriendsState["shares"][number] & {
+      answers?: { id: string; status: "pending" | "sent" | "dismissed" }[];
+    })[] = [];
     for (const row of active.values()) {
       if (friend && row.friend !== friend) continue;
       if (row.controller) {
@@ -382,12 +399,22 @@ const make = Effect.gen(function* () {
           title: thread.title,
           updatedAt: DateTime.formatIso(thread.updatedAt),
           waiting: pendingGuestMessageCount(thread.guestShare),
+          ...(friend
+            ? {
+                answers:
+                  thread.guestShare?.messages.map((m) => ({ id: m.id, status: m.status })) ?? [],
+              }
+            : {}),
         });
     }
     return shares;
   });
   return {
     settings,
+    noteAddress: Effect.fn("FriendStore.noteAddress")(function* (address: string) {
+      yield* sql`UPDATE friend_settings SET prior_address=issued_address, issued_address=${address} WHERE issued_address IS NOT ${address}`;
+      return yield* settings;
+    }),
     readFriends,
     owner: Effect.gen(function* () {
       const rows = yield* readFriends;
@@ -411,13 +438,19 @@ const make = Effect.gen(function* () {
     admit,
     list,
     join,
-    recheck: Effect.fn("FriendStore.recheck")(function* (friend: string) {
+    recheck: Effect.fn("FriendStore.recheck")(function* (friend: string | ReadonlySet<string>) {
       const checked = new Map<string, string | null>();
+      let snapshot: MeshControl.HelperStatus | undefined;
       for (const row of active.values()) {
-        if (row.friend !== friend || !row.controller) continue;
+        if (
+          !row.controller ||
+          (typeof friend === "string" ? row.friend !== friend : !friend.has(row.friend))
+        )
+          continue;
         if (checked.get(row.controller) === row.generation) continue;
         checked.set(row.controller, row.generation);
-        yield* verify(row);
+        snapshot ??= yield* control.status;
+        yield* verify(row, snapshot);
       }
     }),
     changed,

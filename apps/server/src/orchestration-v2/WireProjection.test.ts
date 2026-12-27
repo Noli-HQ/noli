@@ -1,3 +1,4 @@
+import { sharedItem } from "../friends/timeline.ts";
 import {
   CheckpointId,
   CheckpointRef,
@@ -752,6 +753,12 @@ describe("compactItemBodies wire projection", () => {
   it("compacts settled subagent prompts and results while preserving fallback previews and active subagents", () => {
     const settled = makeSubagentItem();
     const compacted = projectTurnItemForWire(settled, { compactItemBodies: true });
+    expect(sharedItem(sharedItem(compacted))).toMatchObject({
+      type: "subagent",
+      promptOmitted: true,
+      resultOmitted: true,
+      childThreadId: null,
+    });
     expect(compacted.type).toBe("subagent");
     if (compacted.type !== "subagent") return;
     expect(compacted.prompt).toBe("");

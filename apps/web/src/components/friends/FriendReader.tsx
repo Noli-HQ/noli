@@ -5,6 +5,8 @@ import { useAtomValue } from "@effect/atom-react";
 import type { FriendTarget } from "@noli/client-runtime/state/friends";
 import {
   FriendName,
+  FriendsError,
+  type FriendDelivery,
   parseFriendInvite,
   type EnvironmentId,
   type FriendInvite,
@@ -34,6 +36,7 @@ import { SidebarMenuButton } from "../ui/sidebar";
 import { ShareThread } from "./Sharing";
 
 const validName = Schema.is(FriendName);
+const isFriendsError = Schema.is(FriendsError);
 type Host = { environmentId: EnvironmentId; label: string; state: FriendsState };
 type Connection = FriendsState["connections"][number];
 
@@ -41,6 +44,54 @@ function openThreadOn(environmentId: EnvironmentId) {
   return (address: string, shareId: FriendTarget["shareId"]) => {
     openFriends({ type: "read", target: { environmentId, address, shareId } });
   };
+}
+function DeliveryRow({
+  item,
+  environmentId,
+  address,
+}: {
+  item: FriendDelivery;
+  environmentId: EnvironmentId;
+  address: string;
+}) {
+  const { act, operate } = useFriendAction(environmentId);
+  const gt = useGT();
+  const key = { address, shareId: item.shareId, id: item.id };
+  const failed = item.status === "failed";
+  return (
+    <div className="min-w-0 space-y-1 px-2 py-1 text-xs">
+      <p className="truncate font-medium">{item.id === "leave" ? gt`Leave` : item.title}</p>
+      <p className="text-muted-foreground" role="status">
+        {failed || item.status === "unsent" ? gt`Not sent` : gt`Waiting`}
+      </p>
+      {item.text ? (
+        <p className="max-h-24 select-text overflow-y-auto whitespace-pre-wrap wrap-anywhere">
+          {item.text}
+        </p>
+      ) : null}
+      {item.files.length ? <p className="truncate">{item.files.join(", ")}</p> : null}
+      {failed ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!operate}
+          onClick={() => act({ type: "retry", ...key })}
+        >
+          <T>Retry</T>
+        </Button>
+      ) : null}
+      {failed || item.status === "unsent" ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!operate}
+          onClick={() => act({ type: "discard", ...key })}
+        >
+          <T>Dismiss</T>
+        </Button>
+      ) : null}
+    </div>
+  );
 }
 function InboxRows({ environmentId, state }: Host) {
   const gt = useGT();
@@ -66,19 +117,41 @@ function InboxRows({ environmentId, state }: Host) {
           </div>
         ))}
       {state.connections.map((c) =>
-        c.threads.map((t) => (
-          <SidebarMenuButton key={c.address + t.shareId} onClick={() => open(c.address, t.shareId)}>
-            <span className="min-w-0 truncate">
-              {!c.opened.includes(t.shareId) ? <strong>● </strong> : null}
-              {t.title}
-            </span>
-            <span className="truncate text-xs text-muted-foreground">
-              {c.status === "online"
-                ? gt`Shared by ${{ name: c.name }}`
-                : gt`${{ name: c.name }} · Offline`}
-            </span>
-          </SidebarMenuButton>
-        )),
+        c.deliveries
+          ?.filter((d) => d.status === "unsent" || d.status === "failed" || d.id === "leave")
+          .map((d) => (
+            <DeliveryRow
+              key={c.address + d.shareId + d.id}
+              item={d}
+              environmentId={environmentId}
+              address={c.address}
+            />
+          )),
+      )}
+      {state.connections.map((c) =>
+        c.threads
+          .filter(
+            (t) =>
+              !c.deliveries?.some(
+                (d) => d.shareId === t.shareId && d.id === "leave" && d.status === "pending",
+              ),
+          )
+          .map((t) => (
+            <SidebarMenuButton
+              key={c.address + t.shareId}
+              onClick={() => open(c.address, t.shareId)}
+            >
+              <span className="min-w-0 truncate">
+                {!c.opened.includes(t.shareId) ? <strong>● </strong> : null}
+                {t.title}
+              </span>
+              <span className="truncate text-xs text-muted-foreground">
+                {c.status === "online"
+                  ? gt`Shared by ${{ name: c.name }}`
+                  : gt`${{ name: c.name }} · Offline`}
+              </span>
+            </SidebarMenuButton>
+          )),
       )}
     </>
   );
@@ -205,8 +278,10 @@ const drafts = new Map<string, Draft>();
 function Suggest({
   target,
   messages,
+  deliveries,
 }: {
   target: FriendTarget;
+  deliveries: readonly FriendDelivery[];
   messages: ThreadGuestShare["messages"];
 }) {
   const gt = useGT();
@@ -231,7 +306,14 @@ function Suggest({
     setDraft(next);
     setFailed(false);
   };
-  const full = messages.filter((m) => m.status === "pending").length >= 3;
+  const outstanding = deliveries.filter(
+    (d) =>
+      d.shareId === target.shareId &&
+      d.id !== "leave" &&
+      d.status !== "unsent" &&
+      !messages.some((m) => m.id === target.shareId + ":" + d.id),
+  );
+  const full = messages.filter((m) => m.status === "pending").length + outstanding.length >= 3;
   const invalid =
     draft.files.length > 4 || draft.files.reduce((sum, f) => sum + f.size, 0) > 10485760;
   const submit = async () => {
@@ -259,6 +341,19 @@ function Suggest({
     <div className="chat-composer-lane shrink-0 py-2">
       <div className="chat-content-lane space-y-2">
         <div className="max-h-24 overflow-y-auto text-xs text-muted-foreground">
+          {busy && !outstanding.some((d) => d.id === draft.id) ? (
+            <p role="status" className="truncate">
+              {gt`Waiting`} · {draft.text || draft.files[0]?.name}
+            </p>
+          ) : null}
+          {outstanding.map((d) => (
+            <DeliveryRow
+              key={d.id}
+              item={d}
+              environmentId={target.environmentId}
+              address={target.address}
+            />
+          ))}
           {messages.map((m) => (
             <div key={m.id} className="flex gap-2">
               <span>
@@ -382,6 +477,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
     void act({ type: "opened", address, shareId });
   }, [opened, loaded, act, address, shareId]);
   const view = query.data;
+  const needsUpdate = isFriendsError(query.failure) && query.failure.reason === "update";
   const projection = view?.thread.projection;
   const source = friendSource(target, gt`Tool output image`);
   return (
@@ -411,15 +507,28 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
           <T>Leave</T>
         </Button>
       </div>
-      {query.error || view?.error ? (
+      {needsUpdate ? (
+        <div role="alert">
+          <p>
+            <T>Update Noli to see this thread.</T>
+          </p>
+          {owner.version && owner.localVersion ? (
+            <p className="text-sm text-muted-foreground">
+              {owner.name} · {owner.version} / {gt`You`} · {owner.localVersion}
+            </p>
+          ) : null}
+        </div>
+      ) : query.error || view?.error ? (
         <Button variant="outline" onClick={query.refresh}>
           <T>Connection lost · Try again</T>
         </Button>
       ) : null}
       {!projection ? (
-        <p role="status">
-          <T>Waiting for the thread…</T>
-        </p>
+        needsUpdate || query.error ? null : (
+          <p role="status">
+            <T>Waiting for the thread…</T>
+          </p>
+        )
       ) : (
         <ReadOnlyThreadTimeline
           threadKey={"friend-" + encodeURIComponent(JSON.stringify(target))}
@@ -456,7 +565,13 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
               : undefined
           }
         >
-          {() => <Suggest target={target} messages={view.suggestions} />}
+          {() => (
+            <Suggest
+              target={target}
+              messages={view.suggestions}
+              deliveries={owner.deliveries ?? []}
+            />
+          )}
         </ReadOnlyThreadTimeline>
       )}
     </div>

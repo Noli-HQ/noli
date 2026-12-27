@@ -1,4 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Pin a checked address in the TLS connection while retaining the original certificate name.
+import packageJson from "../../package.json" with { type: "json" };
+import { makeDelivery } from "./FriendDelivery.ts";
 import * as NodeDns from "node:dns";
 import * as NodeHttps from "node:https";
 import type * as NodeHttp from "node:http";
@@ -78,6 +80,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
             signal,
             method: body === undefined ? "GET" : "POST",
             headers: {
+              "noli-version": packageJson.version,
               ...(credential ? { authorization: "Bearer " + credential } : {}),
               ...(body === undefined
                 ? {}
@@ -150,6 +153,20 @@ export function terminalStatus(status: Connection["status"], reason: FriendsErro
   if (status === "joining" && reason === "used") return "used";
   return null;
 }
+export const readerEntries = (stream: Stream.Stream<string, FriendsError>) =>
+  Stream.suspend(() => {
+    let started = false;
+    return stream.pipe(
+      Stream.mapEffect((line) => {
+        const out = decodeEntry(line);
+        const entry = Option.isSome(out) ? sharedEntry(out.value) : null;
+        if (entry?.kind === "snapshot") started = true;
+        if (!started) return Effect.fail(failure("update"));
+        return Effect.succeed(entry);
+      }),
+      Stream.filterMap((entry) => (entry ? Result.succeed(entry) : Result.failVoid)),
+    );
+  });
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -168,6 +185,18 @@ const make = Effect.gen(function* () {
     if (Option.isNone(value)) return yield* failure("removed");
     return Buffer.from(value.value).toString("hex");
   });
+  const delivery = yield* makeDelivery(
+    Effect.fn("FriendRelay.deliver")(function* (address, share, suggestion) {
+      const token = yield* credential(address);
+      yield* open(
+        address,
+        (suggestion ? "/suggest?" : "/leave?") + new URLSearchParams({ share }),
+        token,
+        suggestion ? yield* encodeSuggestion(suggestion) : "{}",
+      ).pipe(Effect.scoped);
+    }, Effect.mapError(unavailable)),
+    PubSub.publish(changed, undefined),
+  );
   const connect = Effect.fn("FriendRelay.connect")(function* (row: Connection) {
     const address = row.address;
     const token = yield* credential(address);
@@ -201,7 +230,16 @@ const make = Effect.gen(function* () {
               if (!opened.includes(id))
                 yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${id}`;
           }
-          views.set(address, { ...current, ...list, status: "online", opened });
+          yield* delivery.reconcile(address, list.threads);
+          const latest = views.get(address);
+          if (!latest) return;
+          views.set(address, {
+            ...latest,
+            ...list,
+            localVersion: packageJson.version,
+            status: "online",
+            opened,
+          });
           yield* PubSub.publish(changed, undefined);
         }),
       ),
@@ -225,6 +263,7 @@ const make = Effect.gen(function* () {
       const status = terminalStatus(current.status, result.failure.reason);
       if (status) {
         yield* sql`UPDATE friend_connections SET status=${status} WHERE address=${address}`;
+        yield* delivery.reconcile(address, []);
         views.set(address, { ...current, status, threads: [] });
         yield* PubSub.publish(changed, undefined);
         return;
@@ -260,7 +299,16 @@ const make = Effect.gen(function* () {
       yield* Effect.forEach([...views.values()], (row) => Effect.forkScoped(follow(row)));
       return Stream.fromPubSub(changed).pipe(
         Stream.prepend([undefined]),
-        Stream.map(() => [...views.values()]),
+        Stream.mapEffect(() =>
+          delivery.snapshot.pipe(
+            Effect.map((all) =>
+              [...views.values()].map((c) => ({
+                ...c,
+                deliveries: all.filter((r) => r.address === c.address).map((r) => r.delivery),
+              })),
+            ),
+          ),
+        ),
       );
     }),
   );
@@ -284,17 +332,20 @@ const make = Effect.gen(function* () {
     if (a.type === "forget") {
       const { address } = a;
       views.delete(address);
+      yield* delivery.forget(address);
       yield* sql`DELETE FROM friend_connections WHERE address=${address}`;
       yield* PubSub.publish(refresh, undefined);
       yield* secrets.remove("friend-" + address);
       yield* secrets.remove("joining-" + address);
       return;
     }
+    if (a.type === "retry" || a.type === "discard") return yield* delivery.edit(a);
     if (a.type !== "suggest" && a.type !== "leave" && a.type !== "opened")
       return yield* failure("denied");
     const { address, shareId } = a;
     const current = views.get(address);
-    if (!current?.threads.some((t) => t.shareId === shareId)) return yield* failure("changed");
+    const target = current?.threads.find((t) => t.shareId === shareId);
+    if (!current || !target) return yield* failure("changed");
     if (a.type === "opened") {
       if (!current.opened.includes(shareId)) {
         yield* sql`INSERT OR IGNORE INTO friend_opened VALUES(${address},${shareId})`;
@@ -303,13 +354,10 @@ const make = Effect.gen(function* () {
       }
       return;
     }
-    const token = yield* credential(address);
-    yield* open(
-      address,
-      "/" + a.type + "?" + new URLSearchParams({ share: shareId }),
-      token,
-      a.type === "suggest" ? yield* encodeSuggestion(a.suggestion) : "{}",
-    ).pipe(Effect.scoped);
+    yield* delivery.enqueue(
+      a.type === "suggest" ? a : { type: "leave", address, shareId },
+      target.title,
+    );
   });
   const read = Effect.fn("FriendRelay.read")(function* (
     input: typeof FriendThreadInput.Type,
@@ -329,16 +377,11 @@ const make = Effect.gen(function* () {
   const entries = (input: typeof FriendThreadInput.Type) =>
     Stream.unwrap(
       read(input, "thread").pipe(
-        Effect.map((res) => Stream.fromAsyncIterable(records(res), () => failure("offline"))),
+        Effect.map((res) =>
+          readerEntries(Stream.fromAsyncIterable(records(res), () => failure("offline"))),
+        ),
       ),
-    ).pipe(
-      Stream.filterMap((line) => {
-        const out = decodeEntry(line);
-        const entry = Option.isSome(out) ? sharedEntry(out.value) : null;
-        return entry ? Result.succeed(entry) : Result.failVoid;
-      }),
-      Stream.mapError(unavailable),
-    );
+    ).pipe(Stream.mapError(unavailable));
   const detail = Effect.fn("FriendRelay.detail")(function* (
     input: typeof FriendThreadInput.Type,
     route: string,
@@ -353,6 +396,7 @@ const make = Effect.gen(function* () {
   }, Effect.scoped);
   return {
     connections,
+    resume: delivery.resume,
     action,
     entries,
     asset: (input: typeof FriendAssetInput.Type) =>

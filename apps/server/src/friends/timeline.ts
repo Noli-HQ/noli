@@ -96,6 +96,8 @@ const subagent = (s: Projection["subagents"][number]): Projection["subagents"][n
   childThreadId: null,
   nativeTaskRef: null,
   prompt: s.prompt,
+  ...(s.promptOmitted ? { promptOmitted: true } : {}),
+  ...(s.resultOmitted ? { resultOmitted: true } : {}),
   title: s.title,
   model: s.model,
   status: s.status,
@@ -178,6 +180,8 @@ export function sharedItem(item: Item): Item {
         origin: item.origin,
         subagentId: item.subagentId,
         prompt: item.prompt,
+        ...(item.promptOmitted ? { promptOmitted: true } : {}),
+        ...(item.resultOmitted ? { resultOmitted: true } : {}),
         progress: item.progress,
         result: item.result,
       };

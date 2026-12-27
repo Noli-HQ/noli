@@ -28,18 +28,28 @@ const make = Effect.gen(function* () {
   const allowed =
     !managedCapabilityDenial(policy, "connect") &&
     !managedCapabilityDenial(policy, "remoteClients");
+  if (allowed) yield* relay.resume;
   let prefs = yield* store.settings;
   let enabled = allowed && prefs?.enabled === 1;
   const entrance = yield* SubscriptionRef.make<FriendEntrance>({
     state: enabled ? "starting" : "off",
   });
-  const switchChanged = yield* PubSub.sliding<void>(1);
+  const switchChanged = yield* PubSub.sliding<boolean>(1);
   let count = () => 0;
   const display = (status: MeshControl.HelperStatus): FriendEntrance =>
     status.friends?.state === "needs_login" && status.auth_url
       ? { ...status.friends, approval_url: status.auth_url }
       : (status.friends ?? { state: "unavailable" });
-  const follow = Effect.gen(function* () {
+  const show = Effect.fn("Friends.show")(function* (status: MeshControl.HelperStatus) {
+    const next = display(status);
+    if (next.address && next.address !== prefs?.issued_address)
+      prefs = yield* store.noteAddress(next.address);
+    yield* SubscriptionRef.set(entrance, {
+      ...next,
+      ...(prefs?.prior_address ? { previousAddress: prefs.prior_address } : {}),
+    });
+  });
+  const follow = Effect.fn("Friends.follow")(function* (explicit: boolean) {
     if (!enabled || !prefs) {
       yield* SubscriptionRef.set(entrance, { state: "off" });
       if (prefs && allowed)
@@ -57,6 +67,7 @@ const make = Effect.gen(function* () {
         count = () => 0;
       }),
     );
+    let loginRequested = explicit;
     let seq = 0;
     let delay = 250;
     while (enabled) {
@@ -74,7 +85,9 @@ const make = Effect.gen(function* () {
       if (!status) continue;
       if (!status.friends) {
         yield* SubscriptionRef.set(entrance, { state: "unavailable" });
-      } else if (seq === 0 || status.friends.state === "off") {
+      } else if (!status.enabled && !loginRequested) {
+        yield* SubscriptionRef.set(entrance, { state: "needs_login" });
+      } else if (seq === 0 || status.friends.state === "off" || loginRequested) {
         const started = yield* control
           .statusAfter({ op: "friends_on", public_name: prefs.public_name })
           .pipe(Effect.option);
@@ -85,20 +98,21 @@ const make = Effect.gen(function* () {
           seq = 0;
           continue;
         }
-        if (!started.value.enabled || started.value.state === "needs_login")
+        if (loginRequested && (!started.value.enabled || started.value.state === "needs_login"))
           yield* control.request({ op: "login" }).pipe(Effect.ignore);
-        yield* SubscriptionRef.set(entrance, display(started.value));
-      } else yield* SubscriptionRef.set(entrance, display(status));
+        loginRequested = false;
+        yield* show(started.value);
+      } else yield* show(status);
       delay = 250;
       seq = result.value.seq;
     }
   });
   if (allowed)
     yield* Stream.fromPubSub(switchChanged).pipe(
-      Stream.prepend([undefined]),
-      Stream.switchMap(() =>
+      Stream.prepend([false]),
+      Stream.switchMap((explicit) =>
         Stream.fromEffect(
-          follow.pipe(
+          follow(explicit).pipe(
             Effect.scoped,
             Effect.tapError(() => SubscriptionRef.set(entrance, { state: "unavailable" })),
             Effect.retry({ schedule: Schedule.spaced("30 seconds"), times: 3 }),
@@ -129,6 +143,8 @@ const make = Effect.gen(function* () {
         )
           return yield* failure("invalid");
         return yield* relay.action(input);
+      case "retry":
+      case "discard":
       case "suggest":
       case "leave":
       case "opened":
@@ -155,7 +171,7 @@ const make = Effect.gen(function* () {
           prefs = yield* store.settings;
           enabled = prefs?.enabled === 1;
           if (!enabled) store.disconnect();
-          if (!renameOnly) yield* PubSub.publish(switchChanged, undefined);
+          if (!renameOnly) yield* PubSub.publish(switchChanged, input.type === "enable");
           yield* store.changed;
         }
     }

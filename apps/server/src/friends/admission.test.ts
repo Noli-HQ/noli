@@ -1,7 +1,14 @@
+import * as Fiber from "effect/Fiber";
+import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Stream from "effect/Stream";
+import { GuestShareId } from "@noli/contracts";
+import { makeDelivery } from "./FriendDelivery.ts";
+import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { assert, it } from "@effect/vitest";
-import { readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
+import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
 import { canManage } from "./FriendStore.ts";
-import { publicAnswers, terminalStatus } from "./FriendRelay.ts";
+import { publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
 import { ownsAttachment } from "./assets.ts";
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 
@@ -62,3 +69,89 @@ it("resolves a fork's attachments against the thread that contributed the row", 
   assert.isFalse(ownsAttachment("fork", id));
   assert.isFalse(ownsAttachment("source", "../" + id));
 });
+
+it.effect("an unreadable initial snapshot fails with an update hint", () =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      Stream.runDrain(readerEntries(Stream.succeed('{"kind":"snapshot","projection":{}}'))),
+    );
+    assert.equal(error.reason, "update");
+  }),
+);
+
+it.effect(
+  "accepts once before delivery, resumes the staged files after shutdown, and preserves unclaimed text",
+  () =>
+    Effect.gen(function* () {
+      const { sql } = yield* FleetDatabase.FleetDatabase;
+      const address = "host.example.ts.net";
+      yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+      const shareId = GuestShareId.make("share:one");
+      const suggestion = {
+        id: "21c3c2f3-d01a-484b-a3ea-92cc18a20a42",
+        text: "Please review",
+        files: [{ name: "demo.txt", mimeType: "text/plain", data: "eA==" }],
+      };
+      const entered = yield* Deferred.make<void>();
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const queue = yield* makeDelivery(
+            () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+            Effect.void,
+          );
+          yield* queue.enqueue({ type: "suggest", address, shareId, suggestion }, "Review");
+          yield* Deferred.await(entered);
+          yield* queue.enqueue({ type: "suggest", address, shareId, suggestion }, "Review");
+          assert.lengthOf(yield* queue.snapshot, 1);
+        }),
+      );
+      const sent = yield* Deferred.make<void>();
+      const recovered = yield* makeDelivery(
+        (_address, _share, body) =>
+          Effect.sync(() => {
+            assert.deepEqual(body, suggestion);
+          }),
+        Deferred.succeed(sent, undefined),
+      );
+      yield* recovered.resume;
+      yield* Deferred.await(sent);
+      assert.equal((yield* recovered.snapshot)[0]?.delivery.status, "waiting");
+      yield* recovered.reconcile(address, []);
+      assert.deepInclude((yield* recovered.snapshot)[0]?.delivery, {
+        status: "unsent",
+        text: suggestion.text,
+      });
+      yield* recovered.edit({ type: "discard", address, shareId, id: suggestion.id });
+      assert.isEmpty(yield* recovered.snapshot);
+    }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
+it.effect("a lost reply after the command commits never reclaims the attachment", () =>
+  Effect.gen(function* () {
+    let released = 0;
+    const cleanup = Effect.sync(() => {
+      released++;
+    });
+    const committed = yield* Deferred.make<void>();
+    const lost = yield* Effect.forkChild(
+      transferUploads(
+        Effect.void,
+        () => Deferred.succeed(committed, undefined).pipe(Effect.andThen(Effect.interrupt)),
+        cleanup,
+      ),
+    );
+    yield* Deferred.await(committed);
+    yield* Fiber.await(lost);
+    assert.equal(released, 0);
+    yield* transferUploads(Effect.void, () => Effect.succeed({ replayed: true as const }), cleanup);
+    assert.equal(released, 1);
+    yield* Effect.ignore(
+      transferUploads(
+        Effect.void,
+        () => Effect.fail({ _tag: "OrchestratorCommandRejectedError" }),
+        cleanup,
+      ),
+    );
+    assert.equal(released, 2);
+  }),
+);
