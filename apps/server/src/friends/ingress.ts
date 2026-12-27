@@ -563,5 +563,8 @@ export const bind = Effect.fn("Friends.bind")(function* (
   );
   yield* files.chmod(path, 0o600);
   store.subscribers.add(disconnect);
-  return () => new Set([...active.values()].map((v) => v.friend)).size;
+  return {
+    count: () => new Set([...active.values()].map((v) => v.friend)).size,
+    disconnect: () => disconnect(),
+  };
 });

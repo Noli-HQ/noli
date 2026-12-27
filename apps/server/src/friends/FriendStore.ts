@@ -151,7 +151,7 @@ const make = Effect.gen(function* () {
   const readShares = readOnly(sql<Share>`SELECT * FROM friend_shares`);
   for (const row of yield* readFriends) if (row.credential) credentials.set(row.credential, row.id);
   const subscribers = new Set<(friend?: string, share?: string) => void>();
-  const disconnect = (friend?: string, share?: string) => {
+  const disconnect = (friend: string | undefined, share?: string) => {
     for (const f of subscribers) f(friend, share);
   };
   const drop = Effect.fn("FriendStore.drop")(function* (row: Share) {

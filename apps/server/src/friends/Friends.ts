@@ -75,7 +75,7 @@ const make = Effect.gen(function* () {
     state: enabled ? "starting" : "off",
   });
   const switchChanged = yield* PubSub.sliding<boolean>(1);
-  let count = () => 0;
+  let publicListener: Effect.Success<ReturnType<typeof bind>> | undefined;
   const display = (status: MeshControl.HelperStatus): FriendEntrance =>
     status.friends?.state === "needs_login" && status.auth_url
       ? { ...status.friends, approval_url: status.auth_url }
@@ -109,10 +109,10 @@ const make = Effect.gen(function* () {
       yield* SubscriptionRef.set(entrance, { state: "off" });
       return;
     }
-    count = yield* bind(() => enabled, remote);
+    publicListener = yield* bind(() => enabled, remote);
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
-        count = () => 0;
+        publicListener = undefined;
       }),
     );
     let loginRequested = explicit === true;
@@ -237,7 +237,7 @@ const make = Effect.gen(function* () {
               prefs = saved ?? prefs;
               enabled = input.type === "enable";
               if (!enabled) {
-                store.disconnect();
+                publicListener?.disconnect();
                 yield* SubscriptionRef.set(entrance, { state: "stopping" });
               }
               if (!renameOnly) yield* PubSub.publish(switchChanged, enabled);
@@ -291,7 +291,7 @@ const make = Effect.gen(function* () {
           ? { ...status, ...(prefs?.public_name ? { public_name: prefs.public_name } : {}) }
           : { state: "off" },
         name: manage ? (prefs?.name ?? "") : "",
-        connected: manage ? count() : 0,
+        connected: manage ? (publicListener?.count() ?? 0) : 0,
         ...data,
         connections,
       })),
