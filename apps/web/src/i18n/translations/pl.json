@@ -9599,7 +9599,7 @@
   "8911e168161fd65e": "Stan WSL desktopa jest niedostępny.",
   "540fd44cfe628730": "Nie udało się wczytać stanu WSL.",
   "857a246a038cdef7": "Projekt nie pojawił się w aplikacji desktopowej.",
-  "56ed2a23a1bea317": "Brama nie mogła połączyć się z tym wątkiem. Sprawdź Mesh i ustawienia udostępniania na obu urządzeniach.",
+  "be2cc9b8aab080e3": "Wątek nie został udostępniony. Jeśli udostępnianie nie zostało anulowane, sprawdź Mesh i ustawienia udostępniania na obu urządzeniach.",
   "c09771bf26b63e6c": "Udostępniono wątek. Skopiuj nowe zaproszenie w sekcji Ustawienia → Znajomi.",
   "4f0bc57bf652d195": "Udostępniono wątek.",
   "e348c91ec042b5e7": "Nie udało się wysłać sugestii. Sprawdź połączenie i typy plików i spróbuj ponownie.",

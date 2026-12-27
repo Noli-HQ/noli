@@ -8591,7 +8591,7 @@
   "8911e168161fd65e": "El estado de WSL del escritorio no está disponible.",
   "540fd44cfe628730": "No se pudo cargar el estado de WSL.",
   "857a246a038cdef7": "El proyecto no apareció en la app de escritorio.",
-  "56ed2a23a1bea317": "La puerta de enlace no pudo acceder al hilo. Revisa Mesh y los ajustes para compartir en ambos equipos.",
+  "be2cc9b8aab080e3": "No se compartió este hilo. Si no cancelaste la solicitud, revisa Mesh y los ajustes para compartir en ambos equipos.",
   "c09771bf26b63e6c": "Hilo compartido. Copia una nueva invitación en Ajustes → Amigos.",
   "4f0bc57bf652d195": "Hilo compartido.",
   "e348c91ec042b5e7": "No se pudo enviar la sugerencia. Comprueba la conexión y los tipos de archivo y vuelve a intentarlo.",

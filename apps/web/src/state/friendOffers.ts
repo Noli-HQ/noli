@@ -205,7 +205,7 @@ export function useShareOffers(hosts: Hosts) {
           if (next === "failed")
             toastManager.add({
               type: "error",
-              title: gt`The gateway couldn’t reach this thread. Check Mesh and the sharing settings on both machines.`,
+              title: gt`This thread wasn’t shared. If you didn’t cancel, check Mesh and sharing on both machines.`,
             });
           else if (!finish.has(id))
             toastManager.add({

@@ -8485,7 +8485,7 @@
   "8911e168161fd65e": "Desktop WSL state is unavailable.",
   "540fd44cfe628730": "Failed to load WSL state.",
   "857a246a038cdef7": "The project did not appear in the desktop app.",
-  "56ed2a23a1bea317": "The gateway couldn’t reach this thread. Check Mesh and the sharing settings on both machines.",
+  "be2cc9b8aab080e3": "This thread wasn’t shared. If you didn’t cancel, check Mesh and sharing on both machines.",
   "c09771bf26b63e6c": "Thread shared. Copy a new invite in Settings → Friends.",
   "4f0bc57bf652d195": "Thread shared.",
   "e348c91ec042b5e7": "Couldn’t send your suggestion. Check the connection and file types, then try again.",

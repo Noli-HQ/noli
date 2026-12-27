@@ -8633,7 +8633,7 @@
   "8911e168161fd65e": "Der WSL-Status des Desktops ist nicht verfügbar.",
   "540fd44cfe628730": "Der WSL-Status konnte nicht geladen werden.",
   "857a246a038cdef7": "Das Projekt ist nicht in der Desktop-App erschienen.",
-  "56ed2a23a1bea317": "Das Gateway konnte diesen Thread nicht erreichen. Prüfe Mesh und die Freigabeeinstellungen auf beiden Geräten.",
+  "be2cc9b8aab080e3": "Dieser Thread wurde nicht geteilt. Wenn du den Vorgang nicht abgebrochen hast, prüfe Mesh und die Freigabeeinstellungen auf beiden Geräten.",
   "c09771bf26b63e6c": "Thread geteilt. Kopiere eine neue Einladung unter Einstellungen → Freunde.",
   "4f0bc57bf652d195": "Thread geteilt.",
   "e348c91ec042b5e7": "Vorschlag konnte nicht gesendet werden. Prüfe Verbindung und Dateitypen und versuche es erneut.",

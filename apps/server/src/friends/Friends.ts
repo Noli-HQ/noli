@@ -89,26 +89,29 @@ const make = Effect.gen(function* () {
       ...(prefs?.prior_address ? { previousAddress: prefs.prior_address } : {}),
     });
   });
-  const follow = Effect.fn("Friends.follow")(function* (explicit: boolean | null) {
-    if (!enabled || !prefs) {
-      if (prefs && allowed && (explicit !== null || prefs.cleanup_pending)) {
-        yield* SubscriptionRef.set(entrance, { state: "stopping" });
-        const forgetName = !(yield* store.readFriends).length;
-        let delay = 1000;
-        while (!enabled) {
-          const stopped = yield* stopEntrance(control, forgetName).pipe(Effect.result);
-          if (stopped._tag === "Success") {
-            yield* store.confirmCleanup;
-            break;
-          }
-          yield* SubscriptionRef.set(entrance, { state: "cleanup_failed" });
-          yield* Effect.sleep(delay);
-          delay = Math.min(delay * 2, 60000);
-        }
+  const cleanup = Effect.gen(function* () {
+    let delay = 1000;
+    while (!enabled) {
+      const forgetName = yield* store.pendingCleanup;
+      if (forgetName === undefined) break;
+      if (delay === 1000) yield* SubscriptionRef.set(entrance, { state: "stopping" });
+      const stopped = yield* stopEntrance(control, forgetName).pipe(Effect.result);
+      if (stopped._tag === "Success") {
+        yield* store.confirmCleanup(forgetName);
+        break;
       }
-      yield* SubscriptionRef.set(entrance, { state: "off" });
-      return;
+      yield* SubscriptionRef.set(entrance, { state: "cleanup_failed" });
+      yield* Effect.sleep(delay);
+      delay = Math.min(delay * 2, 60000);
     }
+    if (!enabled) yield* SubscriptionRef.set(entrance, { state: "off" });
+  });
+  const follow = Effect.fn("Friends.follow")(function* (explicit: boolean | null) {
+    if (!prefs) return yield* SubscriptionRef.set(entrance, { state: "off" });
+    if (!enabled)
+      return yield* initialAndChanges(store.removals, undefined).pipe(
+        Stream.runForEach(() => cleanup),
+      );
     publicListener = yield* bind(() => enabled, remote);
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
@@ -245,11 +248,6 @@ const make = Effect.gen(function* () {
           );
         return yield* store.manage(input, session.meshController).pipe(
           Effect.tap(() => (input.type === "remove" ? remote.removed : Effect.void)),
-          Effect.tap(() =>
-            input.type === "remove" && !enabled
-              ? PubSub.publish(switchChanged, false)
-              : Effect.void,
-          ),
           Effect.uninterruptible,
         );
     }

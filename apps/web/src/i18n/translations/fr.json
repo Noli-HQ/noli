@@ -8627,7 +8627,7 @@
   "8911e168161fd65e": "L’état WSL de l’app desktop n’est pas disponible.",
   "540fd44cfe628730": "Échec du chargement de l’état WSL.",
   "857a246a038cdef7": "Le projet n’est pas apparu dans l’app desktop.",
-  "56ed2a23a1bea317": "La passerelle ne peut pas accéder à ce fil. Vérifiez Mesh et les paramètres de partage sur les deux appareils.",
+  "be2cc9b8aab080e3": "Ce fil n’a pas été partagé. Si vous n’avez pas annulé le partage, vérifiez Mesh et les paramètres de partage sur les deux appareils.",
   "c09771bf26b63e6c": "Fil partagé. Copiez une nouvelle invitation dans Paramètres → Amis.",
   "4f0bc57bf652d195": "Fil partagé.",
   "e348c91ec042b5e7": "Impossible d’envoyer la suggestion. Vérifiez la connexion et les types de fichiers, puis réessayez.",

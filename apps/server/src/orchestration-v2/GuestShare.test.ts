@@ -432,8 +432,9 @@ it.effect("a disconnected caller cannot interrupt Off after the settings write",
     assert.equal((yield* store.settings)?.enabled, 0);
     assert.equal((yield* store.settings)?.cleanup_pending, 1);
     assert.isTrue(published);
-    yield* store.confirmCleanup;
-    assert.equal((yield* store.settings)?.cleanup_pending, 0);
+    assert.isTrue(yield* store.pendingCleanup);
+    yield* store.confirmCleanup(true);
+    assert.isUndefined(yield* store.pendingCleanup);
   }).pipe(Effect.provide(friendsFor())),
 );
 
@@ -901,11 +902,11 @@ function pausedLookup(key: string) {
   return { entered: Deferred.await(entered), resume: Deferred.succeed(resume, undefined), status };
 }
 
-it.effect.each(["local", "gateway", "controller", "all", "interrupted"] as const)(
+it.effect.each(["local", "gateway", "controller", "all", "interrupted", "tailnet"] as const)(
   "Host is cancellable from its first Mesh lookup (%s)",
   (stop) => {
     const lookup = pausedLookup(target.machine);
-    const peer = stop === "local" ? undefined : controller;
+    const peer = stop === "local" || stop === "tailnet" ? undefined : controller;
     return Effect.gen(function* () {
       const store = yield* FriendStore.FriendStore;
       const orchestrator = yield* setup;
@@ -920,7 +921,7 @@ it.effect.each(["local", "gateway", "controller", "all", "interrupted"] as const
       const request = store.manage(host, peer);
       const open = yield* Effect.forkChild(Effect.result(request));
       yield* lookup.entered;
-      if (stop === "interrupted") {
+      if (stop === "interrupted" || stop === "tailnet") {
         yield* Fiber.interrupt(open);
         yield* lookup.resume;
         yield* request;
@@ -1155,6 +1156,11 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
       const initial = "e".repeat(32);
       const inviteHash = "dfb417454d7432715ecfaa33d89abdaba4457c3b2cbd85a4a20620d0cd806da6";
       const renew = store.manage({ type: "renew", friendId, secret: invitation.secret });
+      yield* store.setSharing(
+        { type: "enable", publicName: "demo", name: "Alex" },
+        undefined,
+        () => Effect.void,
+      );
       yield* remote.manage({
         ...target,
         type: "reserve",
@@ -1167,15 +1173,26 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
         issued: yield* Clock.currentTimeMillis,
       });
       assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });
+      if (phase === "expired" || phase === "stopped") {
+        yield* store.setSharing({ type: "disable" }, undefined, () => Effect.void);
+        assert.isFalse(yield* store.pendingCleanup);
+      }
       if (phase === "expired") {
+        yield* store.confirmCleanup(false);
+        assert.isUndefined(yield* store.pendingCleanup);
         yield* sql`DELETE FROM friend_remote WHERE id=${id}`;
         assert.isEmpty(yield* store.readFriends);
+        assert.isTrue(yield* store.pendingCleanup);
         return;
       }
       yield* remote.manage({ ...target, type: "confirm", id });
       if (phase === "stopped") {
         yield* remote.manage({ type: "cancel", id, gateway: target.gateway });
         assert.isEmpty(yield* store.readFriends);
+        yield* store.confirmCleanup(false);
+        assert.isTrue(yield* store.pendingCleanup);
+        yield* store.confirmCleanup(true);
+        assert.isUndefined(yield* store.pendingCleanup);
         return;
       }
       assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });

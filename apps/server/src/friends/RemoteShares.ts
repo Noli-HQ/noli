@@ -302,7 +302,12 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       if (!row) continue;
       if (decision === "delete") {
         const [gone] =
-          yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND created=${row.created} AND friend IS ${row.friend} RETURNING id`;
+          yield* sql`DELETE FROM friend_remote WHERE machine=${machine} AND id=${id} AND phase=${row.phase} AND created=${row.created} AND friend IS ${row.friend} RETURNING id`.pipe(
+            Effect.tap(([deleted]) =>
+              deleted && row.friend && row.phase !== "ready" ? store.friendRemoved : Effect.void,
+            ),
+            Effect.uninterruptible,
+          );
         if (!gone) continue;
         removed = true;
         store.disconnect(undefined, id);
@@ -618,6 +623,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
         return [];
       }),
     );
+    if (ended.length) yield* store.friendRemoved;
     for (const row of ended) {
       retryEnds.add(row.machine);
       store.disconnect(undefined, row.id);
@@ -649,6 +655,7 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
           }),
         )
       : end;
+    if (ended.length) yield* store.friendRemoved;
     for (const row of ended) {
       retryEnds.add(row.machine);
       store.disconnect(undefined, row.id);

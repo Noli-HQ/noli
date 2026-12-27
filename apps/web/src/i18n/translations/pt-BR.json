@@ -8636,7 +8636,7 @@
   "8911e168161fd65e": "O estado do WSL do desktop não está disponível.",
   "540fd44cfe628730": "Falha ao carregar o estado do WSL.",
   "857a246a038cdef7": "O projeto não apareceu no app para desktop.",
-  "56ed2a23a1bea317": "O gateway não conseguiu acessar esta conversa. Verifique o Mesh e as configurações de compartilhamento nas duas máquinas.",
+  "be2cc9b8aab080e3": "Esta conversa não foi compartilhada. Se você não cancelou o compartilhamento, verifique o Mesh e as configurações de compartilhamento nas duas máquinas.",
   "c09771bf26b63e6c": "Conversa compartilhada. Copie um novo convite em Configurações → Amigos.",
   "4f0bc57bf652d195": "Conversa compartilhada.",
   "e348c91ec042b5e7": "Não foi possível enviar a sugestão. Verifique a conexão e os tipos de arquivo e tente de novo.",

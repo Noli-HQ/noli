@@ -109,6 +109,8 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const updates = yield* PubSub.sliding<void>(1);
   const ownerChanged = PubSub.publish(updates, undefined);
+  const removals = yield* PubSub.sliding<void>(1);
+  const friendRemoved = PubSub.publish(removals, undefined);
   const listings = new Map<string, Set<() => void>>();
   const listChanges = (key: string) =>
     Stream.callback<void>(
@@ -400,7 +402,7 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.uninterruptible, switches.withPermits(1));
   });
   // The two local databases and the live share indexes must agree even if the
-  // caller disconnects after Open commits. Only the initial lookup is interruptible.
+  // caller disconnects after Open commits. Only pre-write Mesh lookups are interruptible.
   const commit = Effect.fn("FriendStore.commit")(function* (
     action: FriendsAction,
     peer: MeshPeer | undefined,
@@ -437,9 +439,7 @@ const make = Effect.gen(function* () {
         if (removed) removalRevision++;
         if (removed?.credential) credentials.delete(removed.credential);
         disconnect(id);
-        if (removed)
-          yield* sql`UPDATE friend_settings SET cleanup_pending=1
-            WHERE enabled=0 AND cleanup_pending=0 AND NOT EXISTS (SELECT 1 FROM friends)`;
+        if (removed) yield* friendRemoved;
         for (const row of active.values()) if (!row.gateway && row.friend === id) yield* close(row);
         break;
       }
@@ -475,7 +475,7 @@ const make = Effect.gen(function* () {
         if (!current && Option.isSome(yield* receipts.getByCommandId(commandId)))
           return yield* failure("changed");
         if (action.type === "host") {
-          const status = yield* inTailnet(action.tailnet);
+          const status = yield* Effect.interruptible(inTailnet(action.tailnet));
           if (status.instance_id !== action.machine || action.machine === action.gateway)
             return yield* failure("changed");
           if (current) {
@@ -532,8 +532,10 @@ const make = Effect.gen(function* () {
           Effect.tapError(() =>
             Effect.gen(function* () {
               if (!active.has(row.id)) yield* drop(row);
-              if (created)
+              if (created) {
                 yield* sql`DELETE FROM friends WHERE id=${friend} AND joined IS NULL AND NOT EXISTS (SELECT 1 FROM friend_shares WHERE friend=${friend}) AND NOT EXISTS (SELECT 1 FROM friend_remote WHERE friend=${friend})`;
+                yield* friendRemoved;
+              }
             }),
           ),
           Effect.mapError(() => failure("changed")),
@@ -709,10 +711,16 @@ const make = Effect.gen(function* () {
   });
   return {
     settings,
-    confirmCleanup:
-      sql`UPDATE friend_settings SET cleanup_pending=0 WHERE enabled=0 AND cleanup_pending=1`.pipe(
-        Effect.asVoid,
-      ),
+    friendRemoved,
+    removals,
+    pendingCleanup: readOnly(
+      sql<{ forget: number }>`SELECT NOT EXISTS (SELECT 1 FROM friends) AS forget
+        FROM friend_settings WHERE enabled=0 AND cleanup_pending=1`,
+    ).pipe(Effect.map(([row]) => (row ? !!row.forget : undefined))),
+    // A stop that kept the name cannot acknowledge the last friend's concurrent removal.
+    confirmCleanup: (forgot: boolean) =>
+      sql`UPDATE friend_settings SET cleanup_pending=0 WHERE enabled=0 AND cleanup_pending=1
+        AND (${forgot ? 1 : 0} OR EXISTS (SELECT 1 FROM friends))`.pipe(Effect.asVoid),
     noteAddress: Effect.fn("FriendStore.noteAddress")(function* (address: string) {
       yield* sql`UPDATE friend_settings SET prior_address=issued_address, issued_address=${address} WHERE issued_address IS NOT ${address}`;
       return yield* settings;
