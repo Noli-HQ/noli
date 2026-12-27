@@ -3436,7 +3436,7 @@ export default function ChatView(props: ChatViewProps) {
         if (
           !activeThreadRef ||
           !serverProjection ||
-          !canShare(activeThreadRef.environmentId) ||
+          !canShare(activeThreadRef.environmentId, serverProjection.thread.lineage) ||
           embedded
         )
           return false;

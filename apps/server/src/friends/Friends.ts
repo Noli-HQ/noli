@@ -69,15 +69,18 @@ const make = Effect.gen(function* () {
       ...(prefs?.prior_address ? { previousAddress: prefs.prior_address } : {}),
     });
   });
-  const follow = Effect.fn("Friends.follow")(function* (explicit: boolean) {
+  const follow = Effect.fn("Friends.follow")(function* (explicit: boolean | null) {
     if (!enabled || !prefs) {
-      if (prefs && allowed) {
+      if (prefs && allowed && (explicit !== null || prefs.cleanup_pending)) {
         yield* SubscriptionRef.set(entrance, { state: "stopping" });
         const forgetName = !(yield* store.readFriends).length;
         let delay = 1000;
         while (!enabled) {
           const stopped = yield* stopEntrance(control, forgetName).pipe(Effect.result);
-          if (stopped._tag === "Success") break;
+          if (stopped._tag === "Success") {
+            yield* store.confirmCleanup;
+            break;
+          }
           yield* SubscriptionRef.set(entrance, { state: "cleanup_failed" });
           yield* Effect.sleep(delay);
           delay = Math.min(delay * 2, 60000);
@@ -92,7 +95,7 @@ const make = Effect.gen(function* () {
         count = () => 0;
       }),
     );
-    let loginRequested = explicit;
+    let loginRequested = explicit === true;
     let seq = 0;
     let delay = 250;
     while (enabled) {
@@ -142,7 +145,7 @@ const make = Effect.gen(function* () {
   if (allowed) {
     const switches = yield* PubSub.subscribe(switchChanged);
     yield* Stream.fromSubscription(switches).pipe(
-      Stream.prepend([false]),
+      Stream.prepend([null]),
       Stream.switchMap((explicit) =>
         Stream.fromEffect(
           follow(explicit).pipe(

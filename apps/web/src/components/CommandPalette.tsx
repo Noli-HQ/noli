@@ -50,6 +50,7 @@ import {
 } from "@noli/client-runtime/state/runtime";
 import {
   forgejoDefaultKey,
+  canShareThreadLineage,
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
@@ -1803,7 +1804,7 @@ function OpenCommandPaletteDialog(props: {
     friendHosts.some(
       (h) => h.environmentId === activeThread.environmentId && h.state?.enabled && h.state.manage,
     ) &&
-    activeThread.lineage.relationshipToParent !== "subagent"
+    canShareThreadLineage(activeThread.lineage)
   ) {
     actionItems.push({
       kind: "action",

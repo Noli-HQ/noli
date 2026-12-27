@@ -429,8 +429,9 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
     socket.once("close", () => {
       deadline.interruptUnsafe();
       pending.delete(socket);
-      if (active.get(socket)?.route === "/list") run(store.changed);
+      const listing = active.get(socket)?.route === "/list";
       active.delete(socket);
+      if (listing) run(store.changed);
     });
     socket.setTimeout(10000, () => socket.destroy());
     let data = Buffer.alloc(0);

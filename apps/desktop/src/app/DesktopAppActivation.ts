@@ -403,7 +403,6 @@ export const make = Effect.gen(function* () {
     detachRendererListeners?.();
     detachRendererListeners = null;
     registeredWebContents = null;
-    showInvite = undefined;
     broker.clearRenderer();
   };
 
@@ -429,7 +428,13 @@ export const make = Effect.gen(function* () {
           Effect.catchCause((cause) =>
             logWarning("failed to close the desktop app control socket", { cause }),
           ),
-          Effect.ensuring(Effect.sync(() => broker.close())),
+          Effect.ensuring(
+            Effect.sync(() => {
+              showInvite = undefined;
+              clearRegisteredRenderer();
+              broker.close();
+            }),
+          ),
         ),
     ).pipe(Effect.asVoid),
     setRendererReady: Effect.fn("DesktopAppActivation.setRendererReady")(function* (ready) {
@@ -464,6 +469,8 @@ export const make = Effect.gen(function* () {
       broker.registerRenderer((request) => {
         webContents.send(DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL, request);
       });
+      // macOS can deliver open-url while the last window is closed. Keep
+      // the broker available after the first renderer until app shutdown.
       showInvite = (request) => {
         void broker.request(request);
       };

@@ -2,6 +2,8 @@ import { base64Bytes } from "../lib/base64";
 import { useAtomValue } from "@effect/atom-react";
 import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
 import {
+  canShareThreadLineage,
+  type OrchestrationV2AppThreadLineage,
   type EnvironmentId,
   type FriendsAction,
   type ScopedThreadRef,
@@ -35,7 +37,8 @@ export function useFriendHosts() {
     state: AsyncResult.getOrElse(results[i]!, () => null),
   }));
 }
-export function canShare(environmentId: EnvironmentId) {
+export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2AppThreadLineage) {
+  if (!canShareThreadLineage(lineage)) return false;
   const state = AsyncResult.getOrElse(
     appAtomRegistry.get(friends.watch(environmentId)),
     () => null,

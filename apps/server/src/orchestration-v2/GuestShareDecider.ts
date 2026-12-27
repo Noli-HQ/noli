@@ -1,4 +1,5 @@
 import {
+  canShareThreadLineage,
   GUEST_PENDING_ATTACHMENT_BYTES_LIMIT,
   GUEST_PENDING_MESSAGE_LIMIT,
   GUEST_RESOLVED_MESSAGE_LIMIT,
@@ -115,8 +116,7 @@ export function decideGuestShareCommand(input: {
       if (
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
-        thread.lineage.sideChat === true ||
-        thread.lineage.relationshipToParent === "subagent" ||
+        !canShareThreadLineage(thread.lineage) ||
         thread.handoff?.state === "departing" ||
         thread.handoff?.state === "departed"
       )

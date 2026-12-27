@@ -3391,9 +3391,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 isRunning: !threadRuntimeCanArchive(thread.runtime),
                 hasCompletedRun: canMarkLatestRunUnread(thread.latestRun, thread.source),
                 canMoveWorkspace: canMoveThreadWorkspace(thread),
-                canShare:
-                  thread.lineage.relationshipToParent !== "subagent" &&
-                  canShare(threadRef.environmentId),
+                canShare: canShare(threadRef.environmentId, thread.lineage),
                 canContinueElsewhere:
                   threadCanStartHandoff(thread.handoff) &&
                   readCanMoveThreads(threadRef.environmentId),

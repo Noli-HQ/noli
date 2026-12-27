@@ -418,7 +418,27 @@ it.effect("a disconnected caller cannot interrupt Off after the settings write",
     yield* Deferred.succeed(resume, undefined);
     yield* Fiber.await(request);
     assert.equal((yield* store.settings)?.enabled, 0);
+    assert.equal((yield* store.settings)?.cleanup_pending, 1);
     assert.isTrue(published);
+    yield* store.confirmCleanup;
+    assert.equal((yield* store.settings)?.cleanup_pending, 0);
+  }).pipe(Effect.provide(friendsFor())),
+);
+
+it.effect("only a deliberate public name change clears the previous address warning", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    const configure = (publicName: string, name: string) =>
+      store.setSharing({ type: "enable", publicName, name }, undefined, () => Effect.void);
+    yield* configure("demo", "Alex");
+    yield* store.noteAddress("demo.example.ts.net");
+    yield* store.noteAddress("demo-2.example.ts.net");
+    yield* configure("demo", "Sam");
+    assert.equal((yield* store.settings)?.prior_address, "demo.example.ts.net");
+    yield* configure("other", "Sam");
+    const prefs = yield* store.noteAddress("other.example.ts.net");
+    assert.isNull(prefs?.prior_address);
+    assert.equal(prefs?.issued_address, "other.example.ts.net");
   }).pipe(Effect.provide(friendsFor())),
 );
 

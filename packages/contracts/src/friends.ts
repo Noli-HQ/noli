@@ -1,5 +1,12 @@
 import * as Schema from "effect/Schema";
 import { GuestMessageId, GuestShareId, ThreadId, TurnItemId } from "./baseSchemas.ts";
+import type { OrchestrationV2AppThreadLineage } from "./orchestrationV2.ts";
+
+export function canShareThreadLineage(
+  lineage: Pick<OrchestrationV2AppThreadLineage, "relationshipToParent" | "sideChat">,
+) {
+  return lineage.relationshipToParent !== "subagent" && lineage.sideChat !== true;
+}
 
 export const FriendName = Schema.String.check(
   Schema.isPattern(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,40}$/u),

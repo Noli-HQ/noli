@@ -81,6 +81,7 @@ type Share = Grant & { id: string; thread: string; friend: string };
 export type Preferences = {
   name: string;
   enabled: number;
+  cleanup_pending: number;
   public_name: string;
   issued_address: string | null;
   prior_address: string | null;
@@ -284,8 +285,16 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const [saved] =
           action.type === "enable"
-            ? yield* sql<Preferences>`INSERT INTO friend_settings(singleton,enabled,name,public_name) VALUES(1,1,${action.name},${action.publicName}) ON CONFLICT(singleton) DO UPDATE SET enabled=1,name=excluded.name,public_name=excluded.public_name WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name RETURNING *`
-            : yield* sql<Preferences>`UPDATE friend_settings SET enabled=0 WHERE enabled=1 RETURNING *`;
+            ? yield* sql<Preferences>`
+                INSERT INTO friend_settings(singleton,enabled,name,public_name)
+                VALUES(1,1,${action.name},${action.publicName})
+                ON CONFLICT(singleton) DO UPDATE SET
+                  enabled=1, cleanup_pending=0, name=excluded.name, public_name=excluded.public_name,
+                  issued_address=CASE WHEN public_name=excluded.public_name THEN issued_address END,
+                  prior_address=CASE WHEN public_name=excluded.public_name THEN prior_address END
+                WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name
+                RETURNING *`
+            : yield* sql<Preferences>`UPDATE friend_settings SET enabled=0, cleanup_pending=1 WHERE enabled=1 RETURNING *`;
         yield* publish(saved);
         yield* changed;
       }),
@@ -321,6 +330,9 @@ const make = Effect.gen(function* () {
             if (removed) removalRevision++;
             if (removed?.credential) credentials.delete(removed.credential);
             disconnect(id);
+            if (removed)
+              yield* sql`UPDATE friend_settings SET cleanup_pending=1
+              WHERE enabled=0 AND cleanup_pending=0 AND NOT EXISTS (SELECT 1 FROM friends)`;
             for (const row of active.values()) if (row.friend === id) yield* close(row);
           }),
         );
@@ -451,6 +463,10 @@ const make = Effect.gen(function* () {
   });
   return {
     settings,
+    confirmCleanup:
+      sql`UPDATE friend_settings SET cleanup_pending=0 WHERE enabled=0 AND cleanup_pending=1`.pipe(
+        Effect.asVoid,
+      ),
     noteAddress: Effect.fn("FriendStore.noteAddress")(function* (address: string) {
       yield* sql`UPDATE friend_settings SET prior_address=issued_address, issued_address=${address} WHERE issued_address IS NOT ${address}`;
       return yield* settings;

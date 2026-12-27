@@ -172,8 +172,7 @@ export function useThreadActionMenu(input: {
           thread.lineage.relationshipToParent !== "subagent" &&
           threadCanStartHandoff(thread.handoff) &&
           readCanMoveThreadWorkspace(threadRef.environmentId),
-        canShare:
-          thread.lineage.relationshipToParent !== "subagent" && canShare(threadRef.environmentId),
+        canShare: canShare(threadRef.environmentId, thread.lineage),
         canContinueElsewhere:
           threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
