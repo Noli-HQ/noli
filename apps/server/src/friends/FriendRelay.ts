@@ -23,6 +23,7 @@ import {
   type FriendThreadInput,
 } from "@noli/contracts";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
+import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -226,6 +227,15 @@ export const readMarkers = Effect.gen(function* () {
       ),
     );
   });
+  const classify = Effect.fn("FriendRelay.classifyReads")(function* (
+    row: Pick<Connection, "address" | "opened" | "forwarded">,
+    forwarded: ReadonlySet<GuestShareId>,
+  ) {
+    const learned = row.opened.filter((id) => forwarded.has(id) && !row.forwarded?.has(id));
+    for (const batch of Arr.chunksOf(learned, 500))
+      yield* sql`INSERT OR IGNORE INTO friend_forwarded_reads(address,share)
+        SELECT address,share FROM friend_opened WHERE address=${row.address} AND share IN ${sql.in(batch)}`;
+  });
   const end = Effect.fn("FriendRelay.endConnection")(function* (
     address: string,
     status: "removed" | "used",
@@ -236,7 +246,7 @@ export const readMarkers = Effect.gen(function* () {
       ),
     );
   });
-  return { load, mark, end };
+  return { load, mark, classify, end };
 });
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
@@ -289,11 +299,19 @@ const make = Effect.gen(function* () {
       yield* secrets.remove("joining-" + address);
     }
     const res = yield* open(address, "/list", token);
+    // After an upgrade, the first split listing identifies which earlier reads were forwarded.
+    let classifyReads = row.opened.length > 0;
     yield* Stream.fromAsyncIterable(records(res), () => failure("offline")).pipe(
       Stream.mapEffect((line) => decodeListing(line)),
       Stream.runForEach((list) =>
         Effect.gen(function* () {
           if (!views.has(address)) return;
+          const forwarded =
+            list.forwarded && new Set(list.forwarded.map((thread) => thread.shareId));
+          if (classifyReads && forwarded) {
+            yield* markers.classify(row, forwarded);
+            classifyReads = false;
+          }
           const threads = list.forwarded ? [...list.forwarded, ...list.threads] : list.threads;
           yield* delivery.reconcile(address, threads, list.forwarded !== undefined);
           const latest = views.get(address);
@@ -307,9 +325,7 @@ const make = Effect.gen(function* () {
             ...latest,
             ...list,
             threads,
-            forwarded: list.forwarded
-              ? new Set(list.forwarded.map((thread) => thread.shareId))
-              : latest.forwarded,
+            forwarded: forwarded ?? latest.forwarded,
             localVersion: packageJson.version,
             status: "online",
             opened,

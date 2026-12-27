@@ -216,11 +216,18 @@ it.effect("a restarted reader recognizes forwarded reads until the share or conn
     assert.deepEqual([...saved.forwarded], [remote]);
     yield* sql`DELETE FROM friend_opened WHERE address=${address} AND share=${remote}`;
     yield* markers.mark(address, remote, false);
-    assert.isEmpty([...(yield* restarted.load).get(address)!.forwarded]);
+    const legacy = (yield* restarted.load).get(address)!;
+    assert.isEmpty([...legacy.forwarded]);
+    yield* restarted.classify(
+      { address, ...legacy },
+      new Set([remote, GuestShareId.make("share:unopened")]),
+    );
+    const upgraded = (yield* restarted.load).get(address)!;
+    assert.sameMembers(upgraded.opened, [local, remote]);
+    assert.deepEqual([...upgraded.forwarded], [remote]);
     const other = "other.example.ts.net";
     yield* sql`INSERT INTO friend_connections VALUES(${other},'Kim','offline')`;
     yield* markers.mark(other, remote, true);
-    yield* markers.mark(address, remote, true);
     yield* markers.end(address, "removed");
     assert.deepEqual(yield* sql`SELECT status FROM friend_connections WHERE address=${address}`, [
       { status: "removed" },
