@@ -428,6 +428,38 @@ it.effect("a disconnected caller cannot interrupt Off after the settings write",
   }).pipe(Effect.provide(friendsFor())),
 );
 
+it.effect("a second client's Off cannot overtake publication of On", () =>
+  Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    const committed = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const published: number[] = [];
+    const enable = yield* Effect.forkChild(
+      store.setSharing({ type: "enable", publicName: "demo", name: "Alex" }, undefined, (saved) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(committed, undefined);
+          yield* Deferred.await(resume);
+          if (saved) published.push(saved.enabled);
+        }),
+      ),
+    );
+    yield* Deferred.await(committed);
+    const disable = yield* Effect.forkChild(
+      store.setSharing({ type: "disable" }, undefined, (saved) =>
+        Effect.sync(() => {
+          if (saved) published.push(saved.enabled);
+        }),
+      ),
+      { startImmediately: true },
+    );
+    yield* Deferred.succeed(resume, undefined);
+    yield* Fiber.join(enable);
+    yield* Fiber.join(disable);
+    assert.deepEqual(published, [1, 0]);
+    assert.equal((yield* store.settings)?.enabled, 0);
+  }).pipe(Effect.provide(friendsFor())),
+);
+
 it.effect("only a deliberate public name change clears the previous address warning", () =>
   Effect.gen(function* () {
     const store = yield* FriendStore.FriendStore;

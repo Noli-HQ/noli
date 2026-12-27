@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as PubSub from "effect/PubSub";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as DateTime from "effect/DateTime";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -268,6 +269,7 @@ const make = Effect.gen(function* () {
     if (!controller?.name) return yield* failure("denied");
     return controller.name;
   });
+  const switches = yield* Semaphore.make(1);
   const setSharing = Effect.fn("FriendStore.setSharing")(function* (
     action: Extract<FriendsAction, { type: "enable" | "disable" }>,
     peer: MeshPeer | undefined,
@@ -279,13 +281,12 @@ const make = Effect.gen(function* () {
       if (previous && previous.public_name !== action.publicName && (yield* readFriends).length)
         return yield* failure("changed");
     }
-    // Losing the RPC reply must not separate a committed Off from closing
-    // admission. Only the local write and publication are masked.
-    yield* Effect.uninterruptible(
-      Effect.gen(function* () {
-        const [saved] =
-          action.type === "enable"
-            ? yield* sql<Preferences>`
+    // Publish in commit order even if another client toggles sharing or the
+    // caller disconnects. Mesh checks and listener changes run outside the permit.
+    yield* Effect.gen(function* () {
+      const [saved] =
+        action.type === "enable"
+          ? yield* sql<Preferences>`
                 INSERT INTO friend_settings(singleton,enabled,name,public_name)
                 VALUES(1,1,${action.name},${action.publicName})
                 ON CONFLICT(singleton) DO UPDATE SET
@@ -294,11 +295,10 @@ const make = Effect.gen(function* () {
                   prior_address=CASE WHEN public_name=excluded.public_name THEN prior_address END
                 WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name
                 RETURNING *`
-            : yield* sql<Preferences>`UPDATE friend_settings SET enabled=0, cleanup_pending=1 WHERE enabled=1 RETURNING *`;
-        yield* publish(saved);
-        yield* changed;
-      }),
-    );
+          : yield* sql<Preferences>`UPDATE friend_settings SET enabled=0, cleanup_pending=1 WHERE enabled=1 RETURNING *`;
+      yield* publish(saved);
+      yield* changed;
+    }).pipe(Effect.uninterruptible, switches.withPermits(1));
   });
   // The two local databases and the live share indexes must agree even if the
   // caller disconnects after Open commits. Check Mesh before entering this region.
