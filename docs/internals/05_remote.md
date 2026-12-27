@@ -190,6 +190,10 @@ A person using the controller can enable [Friends](#friends), share a thread and
 friend. Each server ties invitations and shares to the controller grant used there.
 This authority extends only to the selected thread and friend, including when the
 controller designates a gateway it also controls.
+Ending access follows thread permissions. A signed-in person with
+`orchestration:operate` can stop one share or all sharing on the selected
+machine, including shares it relays. This allows a chat-only controller to
+end access without seeing the gateway’s friend list or granting access.
 Agents cannot manage Friends or send a friend's suggestion.
 
 On a headless machine, no one is there to answer an agent's link request. Any session that

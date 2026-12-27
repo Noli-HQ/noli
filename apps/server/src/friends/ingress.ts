@@ -308,7 +308,7 @@ export const bind = Effect.fn("Friends.bind")(function* (
         Stream.rechunk(1),
         Stream.throttle({
           units: 1,
-          duration: "60 millis",
+          duration: "75 millis",
           strategy: "shape",
           cost: ([line]) =>
             line.startsWith('{"update":') || line.startsWith('{"remove":') ? 1 : 0,

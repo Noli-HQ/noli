@@ -86,9 +86,10 @@ export function ShareThread({
 }) {
   const hosts = useFriendHosts();
   const source = hosts.find((h) => h.environmentId === thread.environmentId);
+  const gateways = hosts.filter((h) => h.state?.enabled && h.state.mesh);
   const gateway = sourceState.enabled
     ? source
-    : hosts.find((h) => h.state?.enabled && h.state.mesh);
+    : (gateways.find((h) => h.state?.mesh?.tailnet === sourceState.mesh?.tailnet) ?? gateways[0]);
   const state = gateway?.state ?? sourceState;
   const remote = gateway?.environmentId !== thread.environmentId;
   const { act, operate } = useFriendAction(thread.environmentId);

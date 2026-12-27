@@ -60,11 +60,12 @@ export const unavailable = (cause: unknown) =>
 type Permissions = Pick<AuthenticatedSession, "subject" | "meshController" | "scopes">;
 export const human = (session: Pick<AuthenticatedSession, "subject">) =>
   session.subject !== "mcp-client" && !session.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX);
+export const canOperate = (session: Permissions) =>
+  human(session) && session.scopes.includes("orchestration:operate");
 export function canManage(session: Permissions) {
   const peer = session.meshController;
   return (
-    human(session) &&
-    session.scopes.includes("orchestration:operate") &&
+    canOperate(session) &&
     session.scopes.includes("settings:write") &&
     (peer
       ? Boolean(peer.generation) && meshRoleMayLink(peer.role)
@@ -140,10 +141,8 @@ const make = Effect.gen(function* () {
   const credentials = new Map<string, string>();
   let removalRevision = 0;
   let stopRevision = 0;
-  const summaries = new Map<
-    string,
-    Pick<OrchestrationV2AppThread, "id" | "title" | "updatedAt" | "guestShare">
-  >();
+  type Summary = Pick<OrchestrationV2AppThread, "id" | "title" | "updatedAt" | "guestShare">;
+  const summaries = new WeakMap<Share, { current?: Summary }>();
   const active = new Map<string, Share>();
   const byThread = new Map<string, Share>();
   const settings = readOnly(sql<Preferences>`SELECT * FROM friend_settings`).pipe(
@@ -157,7 +156,7 @@ const make = Effect.gen(function* () {
     for (const f of subscribers) f(friend, share);
   };
   const drop = Effect.fn("FriendStore.drop")(function* (row: Share) {
-    summaries.delete(row.id);
+    summaries.delete(row);
     active.delete(row.id);
     if (byThread.get(row.thread)?.id === row.id) byThread.delete(row.thread);
     disconnect(row.gateway ?? row.friend, row.id);
@@ -269,7 +268,7 @@ const make = Effect.gen(function* () {
   ) {
     const row = byThread.get(thread.id);
     if (!row) return;
-    summaries.delete(row.id);
+    summaries.delete(row);
     if (
       thread.guestShare?.id !== row.id ||
       thread.deletedAt ||
@@ -287,7 +286,7 @@ const make = Effect.gen(function* () {
         case "run.updated": {
           const activeRow = byThread.get(event.threadId);
           if (!activeRow) return Effect.void;
-          summaries.delete(activeRow.id);
+          summaries.delete(activeRow);
           return listChanged(activeRow.gateway ?? activeRow.friend).pipe(Effect.asVoid);
         }
         case "thread.guest-share-updated":
@@ -627,15 +626,18 @@ const make = Effect.gen(function* () {
           if (friend || (gateway && gateway !== "*")) return yield* failure("unavailable");
         } else if (!(yield* verify(row, snapshot))) continue;
       }
-      const thread = summaries.get(row.id) ?? (yield* record(row));
+      // An event during the read detaches this slot, so a late result cannot
+      // refill the cache after invalidation.
+      const slot = summaries.get(row) ?? {};
+      if (!slot.current) summaries.set(row, slot);
+      const thread = slot.current ?? (yield* record(row));
       if (thread && active.get(row.id) === row) {
-        if (!summaries.has(row.id))
-          summaries.set(row.id, {
-            id: thread.id,
-            title: thread.title,
-            updatedAt: thread.updatedAt,
-            guestShare: thread.guestShare,
-          });
+        slot.current ??= {
+          id: thread.id,
+          title: thread.title,
+          updatedAt: thread.updatedAt,
+          guestShare: thread.guestShare,
+        };
         shares.push({
           threadId: thread.id,
           shareId: GuestShareId.make(row.id),

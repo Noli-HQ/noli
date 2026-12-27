@@ -10,7 +10,7 @@ import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { assert, it } from "@effect/vitest";
 import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
-import { canManage, initialAndChanges } from "./FriendStore.ts";
+import { canManage, canOperate, initialAndChanges } from "./FriendStore.ts";
 import { stopEntrance } from "./Friends.ts";
 import { acquireResponse, publicAnswers, terminalStatus, readerEntries } from "./FriendRelay.ts";
 import { ownsAttachment } from "./assets.ts";
@@ -48,9 +48,19 @@ it("requires a human manager and a current full-control grant on Mesh", () => {
     scopes: ["orchestration:operate", "settings:write", "access:write"],
   } as const;
   assert.isTrue(canManage(session));
-  for (const subject of ["mcp-client", "mcp-approval:control", "mcp-approval:peer-link:control"])
+  for (const subject of ["mcp-client", "mcp-approval:control", "mcp-approval:peer-link:control"]) {
+    assert.isFalse(canOperate({ ...session, subject }));
     assert.isFalse(canManage({ ...session, subject }));
+  }
   const peer = { controllerId: "c".repeat(64), role: "control", generation: "one" };
+  const chat = {
+    ...session,
+    meshController: { ...peer, role: "control_no_ssh" },
+    scopes: ["orchestration:operate"],
+  } as const;
+  assert.isTrue(canOperate(chat));
+  assert.isFalse(canManage(chat));
+  assert.isFalse(canOperate({ ...chat, scopes: ["orchestration:read"] }));
   assert.isTrue(canManage({ ...session, meshController: peer }));
   assert.isFalse(canManage({ ...session, meshController: { ...peer, role: "chat" } }));
   assert.isFalse(canManage({ ...session, meshController: { ...peer, generation: "" } }));

@@ -41,6 +41,7 @@ and its attachments into the agent conversation. Up to three suggestions can wai
 - In **Settings → Friends** on the gateway, switch off a machine under a friend to
   end its shares with them. Switching it back on allows new shares only.
 - **Stop all sharing** ends every share from or through the selected machine.
+  People with chat-only access can also stop sharing on that machine.
   Use it on each source if you lose the gateway. Revoking or forgetting a machine
   in Noli ends its shares first. The Mesh command line only changes the pairing.
 - **Remove** on the host ends all shares for that friend. On the receiving machine it

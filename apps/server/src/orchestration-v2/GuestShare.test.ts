@@ -2,6 +2,7 @@ import * as Clock from "effect/Clock";
 import { makeRemote } from "../friends/RemoteShares.ts";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -356,7 +357,11 @@ it.effect(
 
 const friendsFor = (
   status?: MeshControl.MeshControl["Service"]["status"],
-  open: { before?: Effect.Effect<void>; after?: Effect.Effect<void> } = {},
+  open: {
+    before?: Effect.Effect<void>;
+    after?: Effect.Effect<void>;
+    afterRead?: Effect.Effect<void>;
+  } = {},
   onRead: () => void = () => undefined,
 ) =>
   FriendStore.layer.pipe(
@@ -371,7 +376,9 @@ const friendsFor = (
           : threads.dispatch(command),
       getThreadRecords: (...args) => {
         onRead();
-        return threads.getThreadRecords(...args);
+        return threads
+          .getThreadRecords(...args)
+          .pipe(Effect.tap(() => open.afterRead ?? Effect.void));
       },
     })),
     Layer.updateService(MeshControl.MeshControl, (control) =>
@@ -605,6 +612,45 @@ it.effect("a suggestion refused at capacity can be retried without duplicating i
     assert.isEmpty((yield* submit(guestMessageId)).storedEvents);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("a late thread read cannot cache the list from before a suggestion", () => {
+  const reading = Deferred.makeUnsafe<void>();
+  const resume = Deferred.makeUnsafe<void>();
+  let pause = false;
+  const afterRead = Effect.suspend(() => {
+    if (!pause) return Effect.void;
+    pause = false;
+    return Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(resume)));
+  });
+  return Effect.gen(function* () {
+    const store = yield* FriendStore.FriendStore;
+    const orchestrator = yield* setup;
+    yield* store.manage(invitation);
+    const share = { threadId, shareId: invitation.id };
+    yield* orchestrator.dispatch({
+      ...share,
+      type: "thread.guest-share.redeem",
+      guestName: "Sam",
+      commandId: FriendStore.attemptId(),
+    });
+    const pull = yield* Stream.toPull(store.listChanges(invitation.friendId));
+    yield* pull;
+    pause = true;
+    const listing = yield* Effect.forkChild(store.list(invitation.friendId));
+    yield* Deferred.await(reading);
+    yield* orchestrator.dispatch({
+      ...share,
+      type: "thread.guest-message.submit",
+      guestMessageId,
+      text: "Another suggestion",
+      commandId: FriendStore.attemptId(),
+    });
+    yield* pull;
+    yield* Deferred.succeed(resume, undefined);
+    assert.equal((yield* Fiber.join(listing))[0]?.waiting, 0);
+    assert.equal((yield* store.list(invitation.friendId))[0]?.waiting, 1);
+  }).pipe(Effect.provide(friendsFor(undefined, { afterRead })));
+});
 
 it.effect("an owner can retry Send once a move that prevented it is cancelled", () =>
   Effect.gen(function* () {

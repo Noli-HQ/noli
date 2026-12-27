@@ -22,7 +22,7 @@ import * as FriendRelay from "./FriendRelay.ts";
 import * as FriendStore from "./FriendStore.ts";
 import { bind } from "./ingress.ts";
 
-const { failure, unavailable, canManage, human, initialAndChanges } = FriendStore;
+const { failure, unavailable, canManage, canOperate, human, initialAndChanges } = FriendStore;
 export const stopEntrance = Effect.fn("Friends.stopEntrance")(function* (
   control: Pick<MeshControl.MeshControl["Service"], "status" | "statusAfter" | "statusWait">,
   forgetName: boolean,
@@ -184,9 +184,9 @@ const make = Effect.gen(function* () {
     session: AuthenticatedSession,
     input: FriendsAction,
   ) {
-    if (!allowed || !human(session) || !session.scopes.includes("orchestration:operate"))
-      return yield* failure("denied");
+    if (!allowed || !canOperate(session)) return yield* failure("denied");
     switch (input.type) {
+      // A person who can stop a thread can also end all sharing on this machine.
       case "stopAll":
         return yield* remote.stopAll(undefined);
       case "send":
@@ -258,22 +258,18 @@ const make = Effect.gen(function* () {
     const manage = allowed && human(session) && canManage(session);
     const join = allowed && human(session) && session.scopes.includes("access:write");
     const details = acceptMesh && allowed && human(session);
+    const operate = allowed && canOperate(session);
     const owner = Effect.gen(function* () {
       const local = manage ? yield* store.owner(details) : { friends: [], shares: [] };
       const info = details && manage ? yield* remote.owner : { disabled: [], remote: [] };
-      const remoteCount =
-        details && !manage && session.scopes.includes("orchestration:operate")
-          ? yield* remote.count
-          : info.remote.length;
+      const remoteCount = details && !manage && operate ? yield* remote.count : info.remote.length;
       return { ...local, info, hosted: store.count() + remoteCount };
     });
     return Stream.zipLatestAll(
       initialAndChanges(store.updates, undefined).pipe(Stream.mapEffect(() => owner)),
       SubscriptionRef.changes(entrance),
       details ? mesh.helperChanges : Stream.succeed(null),
-      allowed && human(session) && session.scopes.includes("orchestration:operate")
-        ? relay.connections
-        : Stream.succeed([]),
+      operate ? relay.connections : Stream.succeed([]),
     ).pipe(
       Stream.map(([{ info, hosted, ...data }, status, helper, connections]): FriendsState => ({
         ...(helper?.share_api === 1
@@ -282,7 +278,7 @@ const make = Effect.gen(function* () {
                 key: helper.instance_id,
                 tailnet: helper.tailnet ?? "",
                 online: helper.enabled && helper.state === "online" && !!helper.tailnet,
-                hosted: session.scopes.includes("orchestration:operate") ? hosted : 0,
+                hosted: operate ? hosted : 0,
                 ...info,
               },
             }
@@ -307,10 +303,7 @@ const make = Effect.gen(function* () {
     action,
     relay,
     mayRead: (session: AuthenticatedSession) =>
-      allowed &&
-      human(session) &&
-      session.scopes.includes("orchestration:operate") &&
-      session.scopes.includes("orchestration:read"),
+      allowed && canOperate(session) && session.scopes.includes("orchestration:read"),
   };
 });
 export class Friends extends Context.Service<Friends, Effect.Success<typeof make>>()(
