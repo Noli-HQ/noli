@@ -462,18 +462,18 @@ const make = Effect.gen(function* () {
     admit,
     list,
     join,
-    recheck: Effect.fn("FriendStore.recheck")(function* (friend: string | ReadonlySet<string>) {
-      const checked = new Map<string, string | null>();
-      let snapshot: MeshControl.HelperStatus | undefined;
+    recheck: Effect.fn("FriendStore.recheck")(function* (readers: ReadonlySet<string>) {
+      const checked = new Set<string>();
+      let snapshot: MeshControl.HelperStatus | null | undefined;
       for (const row of active.values()) {
-        if (
-          !row.controller ||
-          (typeof friend === "string" ? row.friend !== friend : !friend.has(row.friend))
-        )
-          continue;
-        if (checked.get(row.controller) === row.generation) continue;
-        checked.set(row.controller, row.generation);
-        snapshot ??= yield* control.status;
+        if (!row.controller || !readers.has(row.friend)) continue;
+        // This tick is shared by every live reader. Only an authoritative
+        // controller list can revoke a grant. New requests still require verify.
+        snapshot ??= yield* fetchStatus;
+        if (!snapshot?.enabled || snapshot.state !== "online") return;
+        const key = row.controller + "\0" + row.generation;
+        if (checked.has(key)) continue;
+        checked.add(key);
         yield* verify(row, snapshot);
       }
     }),

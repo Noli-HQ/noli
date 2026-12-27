@@ -615,7 +615,7 @@ export function FriendsDialogs() {
             <ShareThread thread={surface.thread} title={surface.title} state={state} />
           ) : surface.type === "join" ? (
             <Join
-              key={id}
+              key={surface.requestId ?? id}
               environmentId={host.environmentId}
               state={state}
               label={host.label}

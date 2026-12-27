@@ -115,6 +115,8 @@ const open = Effect.fn("FriendRelay.open")(function* (
     case 200:
     case 204:
       return response;
+    case 400:
+      return yield* failure("invalid");
     case 401:
       return yield* failure("removed");
     case 410:

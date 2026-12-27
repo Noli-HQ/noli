@@ -33,6 +33,7 @@ import * as Result from "effect/Result";
 import * as ServerConfig from "../config.ts";
 import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { projectTurnItemForDetail } from "../orchestration-v2/WireProjection.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
 import { classifyGuestUploads } from "../guest/guestAttachments.ts";
 import {
@@ -311,11 +312,12 @@ export const bind = Effect.fn("Friends.bind")(function* (enabled: () => boolean)
       const key = params.get("item");
       if (!key) return answer(404);
       const itemId = TurnItemId.make(key);
-      const item =
-        (yield* threads.getTurnItem({ threadId, itemId })).item ??
-        (thread.forkedFrom
-          ? (yield* threads.getTimelinePage(threadId, { itemId, limit: 1 })).items[0]?.item
-          : null);
+      let { item } = yield* threads.getTurnItem({ threadId, itemId });
+      if (!item && thread.forkedFrom) {
+        const source = (yield* threads.getTimelinePage(threadId, { itemId, limit: 1 })).items[0]
+          ?.item;
+        if (source?.id === itemId) item = projectTurnItemForDetail(source);
+      }
       if (route === "/asset") {
         const input = assetInput({
           itemId,

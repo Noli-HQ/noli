@@ -170,6 +170,33 @@ it.effect(
     }).pipe(Effect.provide(FleetDatabase.layerMemory)),
 );
 
+it.effect("choosing Leave again retries the failed delivery for the same share", () =>
+  Effect.gen(function* () {
+    const { sql } = yield* FleetDatabase.FleetDatabase;
+    const address = "host.example.ts.net";
+    const shareId = GuestShareId.make("share:one");
+    yield* sql`INSERT INTO friend_connections VALUES(${address},'Alex','offline')`;
+    yield* sql`INSERT INTO friend_delivery(address,share,id,text,title,status)
+      VALUES(${address},${shareId},'leave','','Demo','failed')`;
+    const started = yield* Deferred.make<void>();
+    const queue = yield* makeDelivery(
+      (_, share, body) =>
+        Effect.gen(function* () {
+          assert.equal(share, shareId);
+          assert.isNull(body);
+          yield* Deferred.succeed(started, undefined);
+          return yield* Effect.never;
+        }),
+      Effect.void,
+    );
+    yield* queue.enqueue({ type: "leave", address, shareId }, "Demo");
+    const rows = yield* queue.snapshot;
+    assert.lengthOf(rows, 1);
+    assert.equal(rows[0]?.delivery.status, "pending");
+    yield* Deferred.await(started);
+  }).pipe(Effect.provide(FleetDatabase.layerMemory)),
+);
+
 it.effect("a lost reply after the command commits never reclaims the attachment", () =>
   Effect.gen(function* () {
     let released = 0;

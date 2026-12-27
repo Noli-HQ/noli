@@ -110,7 +110,11 @@ const make = Effect.gen(function* () {
         yield* SubscriptionRef.set(entrance, { state: "unavailable" });
       } else if (!status.enabled && !loginRequested) {
         yield* SubscriptionRef.set(entrance, { state: "needs_login" });
-      } else if (seq === 0 || status.friends.state === "off" || loginRequested) {
+      } else if (
+        seq === 0 ||
+        status.friends.state === "off" ||
+        (loginRequested && status.state !== "starting")
+      ) {
         const started = yield* control
           .statusAfter({ op: "friends_on", public_name: prefs.public_name })
           .pipe(Effect.option);
@@ -123,7 +127,10 @@ const make = Effect.gen(function* () {
         }
         if (loginRequested && (!started.value.enabled || started.value.state === "needs_login"))
           yield* control.request({ op: "login" }).pipe(Effect.ignore);
-        loginRequested = false;
+        // Renaming restarts tsnet non-interactively. Wait for the new run to
+        // report whether it needs login before consuming the user's request.
+        loginRequested =
+          loginRequested && started.value.enabled && started.value.state === "starting";
         yield* show(started.value);
       } else yield* show(status);
       delay = 250;

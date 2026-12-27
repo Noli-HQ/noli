@@ -62,7 +62,7 @@ export function useFriendAction(environmentId: EnvironmentId) {
 }
 type Surface =
   | { type: "share"; thread: ScopedThreadRef; title: string }
-  | { type: "join"; environmentId?: EnvironmentId; invite?: FriendInvite }
+  | { type: "join"; environmentId?: EnvironmentId; invite?: FriendInvite; requestId?: string }
   | { type: "read"; target: FriendTarget };
 export const useFriendsDialog = create<{ surface: Surface | null }>(() => ({ surface: null }));
 export function openFriends(surface: Surface | null) {

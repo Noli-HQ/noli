@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  GUEST_PENDING_MESSAGE_LIMIT,
   GuestMessageId,
   GuestShareId,
   MessageId,
@@ -426,6 +427,42 @@ it.effect("Join repairs admission when redemption committed but the caller disco
   }).pipe(Effect.provide(friendsFor())),
 );
 
+it.effect("a suggestion refused at capacity can be retried without duplicating it", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* setup;
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.redeem",
+      threadId,
+      shareId,
+      guestName: "Sam",
+      commandId: CommandId.make("redeem"),
+    });
+    const submit = (id: GuestMessageId) =>
+      orchestrator.dispatch({
+        type: "thread.guest-message.submit",
+        threadId,
+        shareId,
+        guestMessageId: id,
+        text: "Please review",
+        commandId: FriendStore.attemptId(),
+      });
+    const pending = Array.from({ length: GUEST_PENDING_MESSAGE_LIMIT }, (_, index) =>
+      GuestMessageId.make("queued:" + index),
+    );
+    yield* Effect.forEach(pending, submit);
+    assert.isTrue(Result.isFailure(yield* Effect.result(submit(guestMessageId))));
+    yield* orchestrator.dispatch({
+      type: "thread.guest-message.dismiss",
+      threadId,
+      shareId,
+      guestMessageId: pending[0]!,
+      commandId: FriendStore.attemptId(),
+    });
+    assert.isNotEmpty((yield* submit(guestMessageId)).storedEvents);
+    assert.isEmpty((yield* submit(guestMessageId)).storedEvents);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("an owner can retry Send once a move that prevented it is cancelled", () =>
   Effect.gen(function* () {
     const store = yield* FriendStore.FriendStore;
@@ -496,12 +533,13 @@ it.effect.each(["removed", "repaired", "chat-only"] as const)(
     };
     let controllers = [granted];
     let silent = false;
+    let online = true;
     const status = Effect.suspend(() =>
       silent
         ? Effect.fail(new MeshControl.MeshHelperUnavailableError({}))
         : Effect.succeed({
             enabled: true,
-            state: "online",
+            state: online ? "online" : "starting",
             instance_id: "demo",
             name: "Demo",
             auth_url: null,
@@ -527,9 +565,16 @@ it.effect.each(["removed", "repaired", "chat-only"] as const)(
       });
       silent = true;
       assert.isTrue(Result.isFailure(yield* Effect.result(store.admit(friendId, id))));
+      const readers = new Set([friendId, "other"]);
+      yield* store.recheck(readers);
       assert.isEmpty(dropped);
       assert.lengthOf(yield* store.list(), 1);
       silent = false;
+      online = false;
+      yield* store.recheck(readers);
+      assert.isTrue(Result.isFailure(yield* Effect.result(store.admit(friendId, id))));
+      assert.isEmpty(dropped);
+      online = true;
       yield* store.admit(friendId, id);
       controllers =
         change === "removed"
@@ -540,7 +585,7 @@ it.effect.each(["removed", "repaired", "chat-only"] as const)(
                 ...(change === "repaired" ? { generation: "two" } : { role: "chat" }),
               },
             ];
-      yield* store.recheck(friendId);
+      yield* store.recheck(readers);
       assert.isTrue(dropped.has(id));
       assert.isEmpty(yield* store.list());
       assert.isNull((yield* store.readFriends)[0]?.invite);

@@ -120,8 +120,9 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
           Effect.catch(() => transition(r, "failed").pipe(Effect.andThen(changed), Effect.ignore)),
         ),
       ),
-      { onlyIfMissing: true },
     );
+  const retry = (id: Key) =>
+    sql<Row>`UPDATE friend_delivery SET status='pending' WHERE ${where(id)} AND status='failed' RETURNING *`;
   const enqueue = Effect.fn("FriendDelivery.enqueue")(function* (
     a:
       | Extract<FriendsAction, { type: "suggest" }>
@@ -144,7 +145,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     const inserted = yield* sql.withTransaction(
       Effect.gen(function* () {
         const [exists] = yield* sql`SELECT 1 FROM friend_delivery WHERE ${where(row)}`;
-        if (exists) return false;
+        if (exists) return !suggestion && (yield* retry(row)).length > 0;
         const [full] = yield* sql`SELECT 1 FROM friend_delivery LIMIT 1 OFFSET 31`;
         if (full) return yield* failure("busy");
         if (suggestion) {
@@ -170,8 +171,7 @@ export const makeDelivery = Effect.fn("FriendDelivery.make")(function* (
     if (a.type === "discard") {
       yield* sql`DELETE FROM friend_delivery WHERE ${where(id)} AND status IN ('unsent','failed')`;
     } else {
-      const [row] =
-        yield* sql<Row>`UPDATE friend_delivery SET status='pending' WHERE ${where(id)} AND status='failed' RETURNING *`;
+      const [row] = yield* retry(id);
       if (row) yield* start(row);
     }
     yield* changed;

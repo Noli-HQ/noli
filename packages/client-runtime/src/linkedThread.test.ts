@@ -55,44 +55,46 @@ const retitled = (sequence: number, title: string): OrchestrationV2ThreadStreamI
 const failure = (reason: string) => ({ _tag: "PeerLinkThreadReadError", reason });
 const titleOf = (view: LinkedThreadView) => view.thread.projection?.thread.title ?? null;
 
-it.effect("keeps what it read while a linked environment is out of reach, and asks it again", () =>
-  Effect.gen(function* () {
-    const attempts = [
-      Stream.make(snapshot(1), retitled(2, "Renamed")).pipe(
-        Stream.concat(Stream.fail(failure("unreachable"))),
-      ),
-      Stream.make(snapshot(5)).pipe(Stream.concat(Stream.fail(failure("expired")))),
-    ];
-    let opened = 0;
-    const views = yield* Queue.unbounded<LinkedThreadView>();
-    const following = yield* followLinkedThread({
-      items: () => Stream.suspend(() => attempts[opened++]!),
-      historyPage: () => Effect.die("unused"),
-    }).pipe(
-      Stream.runForEach((view) => Queue.offer(views, view)),
-      Effect.flip,
-      Effect.forkChild,
-    );
+it.effect.each([failure("unreachable"), { _tag: "FriendsError", reason: "offline" }])(
+  "keeps what it read on $reason and asks again",
+  (transient) =>
+    Effect.gen(function* () {
+      const attempts = [
+        Stream.make(snapshot(1), retitled(2, "Renamed")).pipe(
+          Stream.concat(Stream.fail(transient)),
+        ),
+        Stream.make(snapshot(5)).pipe(Stream.concat(Stream.fail(failure("expired")))),
+      ];
+      let opened = 0;
+      const views = yield* Queue.unbounded<LinkedThreadView>();
+      const following = yield* followLinkedThread({
+        items: () => Stream.suspend(() => attempts[opened++]!),
+        historyPage: () => Effect.die("unused"),
+      }).pipe(
+        Stream.runForEach((view) => Queue.offer(views, view)),
+        Effect.flip,
+        Effect.forkChild,
+      );
 
-    expect(titleOf(yield* Queue.take(views))).toBe(v2Projection.thread.title);
-    expect(titleOf(yield* Queue.take(views))).toBe("Renamed");
-    // Out of reach: the thread stays as read, with the reason beside it.
-    const waiting = yield* Queue.take(views);
-    expect([titleOf(waiting), waiting.error]).toEqual(["Renamed", failure("unreachable")]);
-    expect(opened).toBe(1);
+      expect(titleOf(yield* Queue.take(views))).toBe(v2Projection.thread.title);
+      expect(titleOf(yield* Queue.take(views))).toBe("Renamed");
+      // Out of reach: the thread stays as read, with the reason beside it.
+      const waiting = yield* Queue.take(views);
+      expect([titleOf(waiting), waiting.error]).toEqual(["Renamed", transient]);
+      expect(opened).toBe(1);
 
-    yield* TestClock.adjust(LINKED_THREAD_RETRY_MS);
-    // It answers again: its snapshot replaces the thread and clears the reason.
-    const back = yield* Queue.take(views);
-    expect([titleOf(back), back.error, back.thread.sequence]).toEqual([
-      v2Projection.thread.title,
-      null,
-      5,
-    ]);
-    // A link that expired cannot come back by waiting, so the stream ends with it.
-    expect(yield* Fiber.join(following)).toEqual(failure("expired"));
-    expect(opened).toBe(2);
-  }),
+      yield* TestClock.adjust(LINKED_THREAD_RETRY_MS);
+      // It answers again: its snapshot replaces the thread and clears the reason.
+      const back = yield* Queue.take(views);
+      expect([titleOf(back), back.error, back.thread.sequence]).toEqual([
+        v2Projection.thread.title,
+        null,
+        5,
+      ]);
+      // A link that expired cannot come back by waiting, so the stream ends with it.
+      expect(yield* Fiber.join(following)).toEqual(failure("expired"));
+      expect(opened).toBe(2);
+    }),
 );
 
 it.effect("loads the turns before a snapshot's window once per request", () =>
