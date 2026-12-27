@@ -100,8 +100,9 @@ const make = Effect.gen(function* () {
       if (delay === 1000) yield* SubscriptionRef.set(entrance, { state: "stopping" });
       const stopped = yield* stopEntrance(control, forgetName).pipe(Effect.result);
       if (stopped._tag === "Success") {
-        yield* store.confirmCleanup(forgetName);
-        break;
+        if (yield* store.confirmCleanup(forgetName)) break;
+        delay = 1000;
+        continue;
       }
       yield* SubscriptionRef.set(entrance, { state: "cleanup_failed" });
       yield* Effect.sleep(delay);

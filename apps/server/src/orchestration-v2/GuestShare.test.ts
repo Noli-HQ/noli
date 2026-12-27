@@ -434,7 +434,7 @@ it.effect("a disconnected caller cannot interrupt Off after the settings write",
     assert.equal((yield* store.settings)?.cleanup_pending, 1);
     assert.isTrue(published);
     assert.isTrue(yield* store.pendingCleanup);
-    yield* store.confirmCleanup(true);
+    assert.isTrue(yield* store.confirmCleanup(true));
     assert.isUndefined(yield* store.pendingCleanup);
   }).pipe(Effect.provide(friendsFor())),
 );
@@ -1179,7 +1179,7 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
         assert.isFalse(yield* store.pendingCleanup);
       }
       if (phase === "expired") {
-        yield* store.confirmCleanup(false);
+        assert.isTrue(yield* store.confirmCleanup(false));
         assert.isUndefined(yield* store.pendingCleanup);
         yield* sql`DELETE FROM friend_remote WHERE id=${id}`;
         assert.isEmpty(yield* store.readFriends);
@@ -1190,9 +1190,9 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
       if (phase === "stopped") {
         yield* remote.manage({ type: "cancel", id, gateway: target.gateway });
         assert.isEmpty(yield* store.readFriends);
-        yield* store.confirmCleanup(false);
+        assert.isFalse(yield* store.confirmCleanup(false));
         assert.isTrue(yield* store.pendingCleanup);
-        yield* store.confirmCleanup(true);
+        assert.isTrue(yield* store.confirmCleanup(true));
         assert.isUndefined(yield* store.pendingCleanup);
         return;
       }

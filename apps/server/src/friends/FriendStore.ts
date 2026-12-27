@@ -720,7 +720,9 @@ const make = Effect.gen(function* () {
     // A stop that kept the name cannot acknowledge the last friend's concurrent removal.
     confirmCleanup: (forgot: boolean) =>
       sql`UPDATE friend_settings SET cleanup_pending=0 WHERE enabled=0 AND cleanup_pending=1
-        AND (${forgot ? 1 : 0} OR EXISTS (SELECT 1 FROM friends))`.pipe(Effect.asVoid),
+        AND (${forgot ? 1 : 0} OR EXISTS (SELECT 1 FROM friends)) RETURNING singleton`.pipe(
+        Effect.map((rows) => rows.length > 0),
+      ),
     noteAddress: Effect.fn("FriendStore.noteAddress")(function* (address: string) {
       yield* sql`UPDATE friend_settings SET prior_address=issued_address, issued_address=${address} WHERE issued_address IS NOT ${address}`;
       return yield* settings;
