@@ -420,6 +420,44 @@ describe("sidebar drag projection", () => {
     },
   );
 
+  it("keeps another group together when a returning group is dragged over its members", () => {
+    const items: SidebarListItem[] = [
+      pinnedHeader,
+      divider,
+      { kind: "group", key: "heading", section: "active", group: "H" },
+      { kind: "thread", key: "first", section: "active", group: "H" },
+      { kind: "thread", key: "second", section: "active", group: "H" },
+      marker("friend:demo"),
+      settledHeader,
+      { kind: "group", key: "parked", section: "settled", group: "G" },
+      { kind: "thread", key: "returning", section: "settled", group: "G" },
+    ];
+    for (const over of ["first", "second"]) {
+      const result = preview(
+        {
+          items,
+          settledOrder: [],
+          settledExpanded: true,
+          previewDrop: () => ({
+            hideActive: false,
+            sharedRows: [{ sharedKey: "friend:demo", order: "3" }],
+            activeOrder: new Map([
+              ["first", "1"],
+              ["second", "1"],
+              ["returning", over === "first" ? "0" : "2"],
+            ]),
+          }),
+        },
+        "returning",
+        over,
+      );
+      for (const key of ["heading", "first", "second"]) {
+        expect(result.get(key)?.y).toBe(over === "first" ? 74 : 0);
+      }
+      expect(result.get(sidebarMarkerId("friend:demo"))?.y).toBe(74);
+    }
+  });
+
   it("keeps the pinned header above the gap when a lower pin moves to the top", () => {
     const result = preview(
       { items: pinned, settledOrder: [], settledExpanded: true },

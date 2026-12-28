@@ -294,8 +294,17 @@ export function createSidebarSortingStrategy(input: {
       !group.some((row) => row.kind === "group" && row.group === returningGroup) &&
       !groups.pinned.some((row) => row.kind === "group" && row.group === returningGroup)
     ) {
-      const loose = group.findIndex((row) => row.kind === "thread" && row.group === undefined);
-      if (loose >= 0) index = Math.min(index, loose);
+      // A restored thread keeps its own group. The hovered group stays together at its first member.
+      if (target.group) {
+        const start = group.findIndex((row) => row.kind === "group" && row.group === target.group);
+        if (start >= 0) {
+          index = start;
+          if (target.above?.length) while (group[index]?.group === target.group) index++;
+        }
+      } else {
+        const loose = group.findIndex((row) => row.kind === "thread" && row.group === undefined);
+        if (loose >= 0) index = Math.min(index, loose);
+      }
       group.splice(index, 0, {
         kind: "group",
         key: sidebarGroupRowId("active", returningGroup),
