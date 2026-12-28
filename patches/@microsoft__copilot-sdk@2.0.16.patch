@@ -12,6 +12,20 @@ index cf42853e728489b5ff8bdf48340895b6247173eb..314244bff8d02c43e8f8411f1c0ab072
        let stdout = "";
        let resolved = false;
        if (this.connectionConfig.kind === "spawned-stdio") {
+diff --git a/dist/ffiRuntimeHost.js b/dist/ffiRuntimeHost.js
+index 13a5f9639fc2b01dfa340432cc14d0fe94b7205d..e398b90d198ba3834891f3b4fb545ea6a747c31f 100644
+--- a/dist/ffiRuntimeHost.js
++++ b/dist/ffiRuntimeHost.js
+@@ -1,7 +1,8 @@
+ import { existsSync } from "node:fs";
+-import koffi from "koffi";
++import { createRequire } from "node:module";
+ import { resolve } from "node:path";
+ import { PassThrough, Writable } from "node:stream";
++const koffi = createRequire(import.meta.url)("koffi");
+ const SYMBOL_PREFIX = "copilot_runtime_";
+ const KEEP_ALIVE_INTERVAL_MS = 1 << 30;
+ const CLEANUP_RETRY_INTERVAL_MS = 100;
 diff --git a/dist/types.d.ts b/dist/types.d.ts
 index d99215693e9fb513357a604812d1a1f25fc40f1f..3f43b5ff1ef788aca089b158cdad948395cb2ff7 100644
 --- a/dist/types.d.ts

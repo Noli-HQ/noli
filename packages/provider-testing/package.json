@@ -18,10 +18,10 @@
   "dependencies": {
     "@effect/platform-node": "catalog:",
     "@noli/contracts": "workspace:*",
+    "@noli/provider-acp": "workspace:*",
     "@noli/provider-core": "workspace:*",
     "@noli/shared": "workspace:*",
     "effect": "catalog:",
-    "@noli/provider-acp": "workspace:*",
     "effect-acp": "workspace:*"
   },
   "devDependencies": {
