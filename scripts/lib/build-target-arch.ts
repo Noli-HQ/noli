@@ -6,6 +6,17 @@ import * as Option from "effect/Option";
 export type BuildArch = "arm64" | "x64" | "universal";
 export type BuildPlatform = "mac" | "linux" | "win";
 
+export function cliArchivePlatformKey(platform: BuildPlatform, arch: BuildArch): string {
+  const nodePlatform = platform === "mac" ? "darwin" : platform === "win" ? "win32" : "linux";
+  return `${nodePlatform}-${arch}`;
+}
+
+// Installed headless updaters require this exact versioned folder inside the archive, including
+// the Linux archive that Windows embeds for WSL.
+export function cliArchiveStem(version: string, platform: BuildPlatform, arch: BuildArch): string {
+  return `noli-${version}-${cliArchivePlatformKey(platform, arch)}`;
+}
+
 interface PlatformConfig {
   readonly archChoices: ReadonlyArray<BuildArch>;
 }

@@ -33,8 +33,8 @@ import {
   STAGE_INSTALL_ARGS,
   stageMeshHelperResource,
   pruneCursorSdkBuilds,
-  wslRuntimeArchiveStem,
 } from "./build-desktop-artifact.ts";
+import { cliArchivePlatformKey, cliArchiveStem } from "./lib/build-target-arch.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
 import { signWithJsign } from "./lib/windows-jsign.ts";
@@ -97,20 +97,6 @@ export class CliArchiveInputMissingError extends Schema.TaggedError<CliArchiveIn
   override get message(): string {
     return `Missing ${this.inputPath}. ${this.hint}`;
   }
-}
-
-export function cliArchivePlatformKey(platform: BuildPlatform, arch: BuildArch): string {
-  const nodePlatform = platform === "mac" ? "darwin" : platform === "win" ? "win32" : "linux";
-  return `${nodePlatform}-${arch}`;
-}
-
-export function cliArchiveStem(version: string, platform: BuildPlatform, arch: BuildArch): string {
-  return `noli-${version}-${cliArchivePlatformKey(platform, arch)}`;
-}
-
-export function cliArchiveFileName(version: string, platform: BuildPlatform, arch: BuildArch) {
-  // Minimal hosts may lack xz, but tar and Node zlib handle gzip without it.
-  return `${cliArchiveStem(version, platform, arch)}.${platform === "win" ? "zip" : "tar.gz"}`;
 }
 
 const runCommand = Effect.fn("runCommand")(function* (
@@ -647,10 +633,6 @@ const changesEveryRelease = (name: string) =>
     (!HASHED_WEB_ASSET.test(name) || /\.(js|css|json)$/.test(name)));
 const changesOften = (name: string) => /^node_modules\/@cursor(\/|$)/.test(name);
 
-/**
- * gzip repeats the previous release's bytes only up to the first difference, so files that change
- * often go last and Windows updates reuse everything before them.
- */
 export const writeLinuxCliArchive = Effect.fn("writeLinuxCliArchive")(function* (input: {
   readonly stageRoot: string;
   readonly stem: string;
@@ -753,10 +735,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
     "Build the resource monitor or pass --resource-monitor-dir.",
   );
 
-  const stem =
-    input.platform === "linux"
-      ? wslRuntimeArchiveStem(input.arch)
-      : cliArchiveStem(input.version, input.platform, input.arch);
+  const stem = cliArchiveStem(input.version, input.platform, input.arch);
   const stageRoot = yield* fs.makeTempDirectoryScoped({ prefix: "noli-cli-archive-" });
   const contentDir = path.join(stageRoot, stem);
   yield* fs.makeDirectory(contentDir, { recursive: true });
@@ -802,7 +781,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* fs.makeDirectory(input.outputDir, { recursive: true });
   const archivePath = path.join(
     input.outputDir,
-    cliArchiveFileName(input.version, input.platform, input.arch),
+    `${stem}.${input.platform === "win" ? "zip" : "tar.gz"}`,
   );
   yield* fs.remove(archivePath, { force: true });
   if (input.platform === "win" && hostPlatform !== "win32") {

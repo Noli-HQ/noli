@@ -49,12 +49,11 @@ import {
   WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE,
   WSL_RUNTIME_ARCHIVE_HASH_NAME,
   WSL_RUNTIME_ARCHIVE_NAME,
-  wslRuntimeArchiveStem,
 } from "./build-desktop-artifact.ts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { symlinksSupported } from "@noli/shared/testing/symlinks";
 
-// Keeps pnpm from auto-installing TypeScript, a types-only peer, into the app.
+const WINDOWS_PAYLOAD_FIXTURE_VERSION = "1.2.3";
 
 const makeLinuxCliArchiveFixture = Effect.fn("test.makeLinuxCliArchiveFixture")(function* (input: {
   readonly root: string;
@@ -135,7 +134,7 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   yield* fs.writeFileString(path.join(packagedAppDir, "chrome_crashpad_handler.exe"), "crashpad");
 
   if (input.wslRuntime !== undefined) {
-    const stem = wslRuntimeArchiveStem(input.targetArch ?? "x64");
+    const stem = `noli-${WINDOWS_PAYLOAD_FIXTURE_VERSION}-linux-${input.targetArch ?? "x64"}`;
     const sourceArchivePath =
       input.wslRuntime === "loose-server-tree"
         ? yield* makeLinuxCliArchiveFixture({
@@ -590,6 +589,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const result = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
           appExecutableName: fixture.appExecutableName,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
           targetArch: "x64",
         });
 
@@ -626,6 +626,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           const result = yield* validateWindowsPackagedPayload({
             stageDistDir: fixture.stageDistDir,
             appExecutableName: fixture.appExecutableName,
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
             targetArch,
             expectWslRuntime: true,
           });
@@ -649,6 +650,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           const error = yield* validateWindowsPackagedPayload({
             stageDistDir: fixture.stageDistDir,
             appExecutableName: fixture.appExecutableName,
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
             targetArch,
             expectWslRuntime: true,
           }).pipe(Effect.flip);
@@ -666,6 +668,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
           appExecutableName: fixture.appExecutableName,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
           targetArch: "x64",
           expectWslRuntime: true,
         }).pipe(Effect.flip);
@@ -686,6 +689,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
           appExecutableName: fixture.appExecutableName,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
           targetArch: "x64",
           expectWslRuntime: true,
         }).pipe(Effect.flip);
@@ -693,8 +697,8 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.instanceOf(error, WindowsPackagedPayloadValidationError);
         assert.equal(error.reason, "wsl-runtime-invalid");
         assert.deepStrictEqual(error.missingFiles, [
-          `${wslRuntimeArchiveStem("x64")}/node_modules/node-pty/build/Release/pty.node`,
-          `${wslRuntimeArchiveStem("x64")}/node_modules/node-pty/prebuilds/linux-x64/pty.node`,
+          `noli-${WINDOWS_PAYLOAD_FIXTURE_VERSION}-linux-x64/node_modules/node-pty/build/Release/pty.node`,
+          `noli-${WINDOWS_PAYLOAD_FIXTURE_VERSION}-linux-x64/node_modules/node-pty/prebuilds/linux-x64/pty.node`,
         ]);
       }),
     ),
@@ -707,6 +711,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
           appExecutableName: fixture.appExecutableName,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
           targetArch: "x64",
         }).pipe(Effect.flip);
 
@@ -726,6 +731,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
           appExecutableName: fixture.appExecutableName,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
           targetArch: "x64",
           fileLimit: 2,
         }).pipe(Effect.flip);
