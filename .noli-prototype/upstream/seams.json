@@ -16,12 +16,12 @@
   },
   {
     "file": "apps/server/src/binCli.ts",
-    "symbol": "meshCommand",
-    "purpose": "Register the `noli mesh` CLI subcommand"
+    "symbol": "meshCommand, m.mcpCommand",
+    "purpose": "Register the Mesh and MCP commands, including noli mcp url"
   },
   {
     "file": "apps/server/src/server.ts",
-    "symbol": "NoliServerLayers.layerFleetPolicy, NoliServerLayers.layerMeshTransport, NoliServerLayers.provideRouting, NoliServerLayers.layerServices, NoliServerLayers.provideFleetAndMesh, NoliServerLayers.provideAccountsAndForge, NoliServerLayers.provideManagedToolStore, NoliServerLayers.layerHeadlessUpdate, NoliServerLayers.layerRoutes, NoliServerLayers.layerMeshHelper, MeshHttp.layerIngressGate, MeshIngress.MeshIngress, ForgeAgentReach.layer",
+    "symbol": "NoliServerLayers.layerFleetPolicy, NoliServerLayers.layerMeshTransport, NoliServerLayers.provideRouting, NoliServerLayers.layerServices, NoliServerLayers.provideFleetAndMesh, NoliServerLayers.provideAccountsAndForge, NoliServerLayers.provideManagedToolStore, NoliServerLayers.layerHeadlessUpdate, NoliServerLayers.layerRoutes, NoliServerLayers.layerMeshHelper, MeshHttp.layerIngressGate, MeshIngress.MeshIngress, ForgeAgentReach.layer, Friends.layer",
     "purpose": "Provide Noli's Mesh, Fleet, Accounts, Forge, ManagedTools and routing layers from apps/server/src/noliServerLayers.ts, each hook at its place in the provide order; attach the Mesh ingress to the HTTP server and gate routes on it"
   },
   {
@@ -36,7 +36,7 @@
   },
   {
     "file": "apps/server/src/ws.ts",
-    "symbol": "makeNoliWsHandlers",
+    "symbol": "makeNoliWsHandlers, Friends.Friends",
     "purpose": "Spread the Mesh, Fleet, Accounts, forge and ManagedTools RPC handlers from apps/server/src/noliWsHandlers.ts into the WebSocket handler object"
   },
   {
@@ -217,5 +217,10 @@
     "file": "packages/source-control-github/src/server/GitHubRequestPolicy.ts",
     "symbol": "GitHubCheckout, withGitHubCheckouts",
     "purpose": "Read a repository with its project's account: the credential is keyed by checkout path, a branded type, never by owner/name as upstream does"
+  },
+  {
+    "file": "apps/web/src/components/ChatView.tsx",
+    "symbol": "FriendReview, ShareControl, shareWithFriend",
+    "purpose": "Keep Friends sharing and review in the human client"
   }
 ]
