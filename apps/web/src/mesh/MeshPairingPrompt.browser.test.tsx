@@ -1,14 +1,16 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  EnvironmentId,
   type MeshCommand,
-  MeshError,
   type MeshPairing,
   type MeshStatus,
-} from "@noli/contracts";
+  MeshError,
+} from "@noli/contracts/mesh";
 import { comparisonEmoji } from "@noli/shared/meshComparison";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

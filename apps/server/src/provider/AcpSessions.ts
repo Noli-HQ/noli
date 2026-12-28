@@ -1,14 +1,11 @@
 import {
   AcpOperationError,
-  CommandId,
-  ThreadId,
   type AcpImportSessionInput,
   type AcpImportSessionResult,
-  type Project,
-  type ProjectId,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-} from "@noli/contracts";
+} from "@noli/contracts/acpSessions";
+import { CommandId, ThreadId, type ProjectId } from "@noli/contracts/baseSchemas";
+import type { Project } from "@noli/contracts/project";
+import type { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import type { ProviderInstance } from "@noli/provider-core/server/driver";
 import * as Context from "effect/Context";

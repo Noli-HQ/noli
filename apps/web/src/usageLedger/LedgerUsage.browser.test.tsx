@@ -1,7 +1,8 @@
 import "~/index.css";
 
 import type { FleetLedger, FleetLedgerGroup } from "@noli/client-runtime/state/fleet-ledger";
-import { EnvironmentId, type FleetUsageSummary } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetUsageSummary } from "@noli/contracts/fleetUsage";
 import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

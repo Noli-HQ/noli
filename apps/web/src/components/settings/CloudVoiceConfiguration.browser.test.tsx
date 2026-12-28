@@ -1,9 +1,9 @@
 import { PrimaryConnectionTarget } from "@noli/client-runtime/connection";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
   DEFAULT_READ_ALOUD_SETTINGS,
   EMPTY_SPEECH_SYNTHESIS_CATALOG,
-  EnvironmentId,
-} from "@noli/contracts";
+} from "@noli/contracts/readAloud";
 import * as Option from "effect/Option";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

@@ -1,15 +1,17 @@
+import { type MessageId, ThreadId, TurnItemId } from "@noli/contracts/baseSchemas";
 import {
   isProviderSendTurnSupportedImageMimeType,
-  type MessageId,
-  OrchestratorMcpThreadTimelineItem,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2Run,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-  ThreadId,
+} from "@noli/contracts/chatAttachment";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
+} from "@noli/contracts/orchestrationV2";
+import { OrchestratorMcpThreadTimelineItem } from "@noli/contracts/orchestratorMcp";
+import {
   type ThreadReferenceEndpoint,
   ThreadReferenceError,
-  TurnItemId,
-} from "@noli/contracts";
+} from "@noli/contracts/threadReferences";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -93,6 +95,9 @@ const IMAGE_ENTRY_BYTES = 256;
 const UNSUPPORTED_IMAGE = "Invalid or unsupported history image";
 const IMAGE_LIMIT = "History image transport limit exceeded; request fewer items";
 const IMAGE_UNAVAILABLE = "History image is unavailable";
+const decodeReferenceItems = Schema.decodeUnknownEffect(
+  Schema.Array(OrchestratorMcpThreadTimelineItem),
+);
 const encodeReadResult = Schema.encodeEffect(Schema.fromJsonString(ThreadReferenceReadResult));
 
 /** Only the structured records the user sent carry authority, never the message text. */
@@ -299,7 +304,7 @@ const make = Effect.gen(function* () {
         );
         const page = {
           thread: { threadId: result.thread.threadId, title: result.thread.title },
-          items: result.items,
+          items: yield* decodeReferenceItems(result.items).pipe(Effect.orDie),
           before:
             result.earlierPosition === undefined || result.earlierPosition === null
               ? null

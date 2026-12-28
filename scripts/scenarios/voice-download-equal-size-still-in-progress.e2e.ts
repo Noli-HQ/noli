@@ -1,4 +1,4 @@
-import type { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "@noli/contracts";
+import type { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "@noli/contracts/speech";
 import { expect } from "e2e";
 
 import { test, WEB } from "./noli.ts";

@@ -1,4 +1,4 @@
-import type { SpeechSynthesisLevel, SpeechSynthesisWord } from "@noli/contracts";
+import type { SpeechSynthesisLevel, SpeechSynthesisWord } from "@noli/contracts/readAloud";
 import { READ_ALOUD_LEVEL_INTERVAL_MS, readAloudLevel } from "@noli/shared/read-aloud";
 
 /** Players keep lame's encoder delay at the start of each MP3 stream the PCM becomes. */

@@ -1,6 +1,5 @@
 import {
   AuthAccessWriteScope,
-  type AuthEnvironmentScope,
   AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -10,8 +9,10 @@ import {
   AuthStandardClientScopes,
   AuthTerminalOperateScope,
   AuthTerminalReadScope,
-} from "@noli/contracts";
-import type { AuthSessionId, MeshClientKind } from "@noli/contracts";
+  type AuthEnvironmentScope,
+} from "@noli/contracts/auth";
+import type { AuthSessionId } from "@noli/contracts/baseSchemas";
+import type { MeshClientKind } from "@noli/contracts/meshPresence";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -73,7 +74,7 @@ export class MeshSessions extends Context.Service<
       kind?: MeshClientKind,
     ) => Effect.Effect<string, MeshSessionError>;
     readonly beforeRemoval: Set<
-      (key: string) => Effect.Effect<void, import("@noli/contracts").FriendsError>
+      (key: string) => Effect.Effect<void, import("@noli/contracts/friends").FriendsError>
     >;
     /** Ends a controller's session and closes its live connections now. Its grant is the caller's business. */
     readonly end: (controllerId: string) => Effect.Effect<void>;

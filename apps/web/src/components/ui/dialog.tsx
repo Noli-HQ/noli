@@ -175,7 +175,7 @@ function DialogPopup({
           showCloseButton && "[--dialog-close-clearance:--spacing(8)]",
           className,
         )}
-        data-slot="dialog-popup"
+        data-slot={variant === "media" ? "media-dialog-popup" : "dialog-popup"}
         initialFocus={initialFocus}
         finalFocus={fallbackFinalFocus}
         render={renderRetainedPopup}

@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 
 import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "../components/CommandPalette.logic";
 import { useRoleActions } from "./useRoleActions";

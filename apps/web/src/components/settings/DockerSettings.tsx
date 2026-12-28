@@ -1,10 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthSettingsWriteScope,
-  type DockerResourceScope,
-  type DockerSummary,
-  type EnvironmentId,
-} from "@noli/contracts";
+import { AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DockerResourceScope, DockerSummary } from "@noli/contracts/docker";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";

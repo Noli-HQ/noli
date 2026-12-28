@@ -3,7 +3,8 @@ import {
   isAtomCommandInterrupted,
   runAtomCommand,
 } from "@noli/client-runtime/state/runtime";
-import type { EnvironmentId, PullRequestFilesViewedResult, PullRequestRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestFilesViewedResult, PullRequestRef } from "@noli/contracts/pullRequest";
 
 import { getMessages, msg } from "gt-react";
 

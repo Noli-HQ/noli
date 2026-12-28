@@ -1,14 +1,16 @@
 import {
   defaultInstanceIdForDriver,
-  isProviderWorkspaceSnapshotCurrent,
-  isProviderWorkspaceSnapshotPending,
   ProviderDriverKind,
   type ProviderInstanceId,
+} from "@noli/contracts/providerInstance";
+import type { SecretReference } from "@noli/contracts/secretReference";
+import {
+  isProviderWorkspaceSnapshotCurrent,
+  isProviderWorkspaceSnapshotPending,
   type ProviderRuntimeModeLimit,
-  type SecretReference,
   type ServerProvider,
   type ServerProviderUpdateState,
-} from "@noli/contracts";
+} from "@noli/contracts/server";
 import type { ProviderDriverError } from "./Errors.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";

@@ -1,4 +1,4 @@
-import { CommandId } from "@noli/contracts";
+import { CommandId } from "@noli/contracts/baseSchemas";
 import { randomUuidV4 } from "@noli/provider-core/server/randomUuid";
 import * as KeyedLock from "@noli/shared/KeyedLock";
 import * as DateTime from "effect/DateTime";

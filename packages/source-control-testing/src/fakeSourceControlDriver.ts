@@ -1,8 +1,8 @@
-import {
-  SourceControlProviderKind,
-  type PullRequestReviewCapabilities,
-  type PullRequestReviewerCapabilities,
-} from "@noli/contracts";
+import type {
+  PullRequestReviewCapabilities,
+  PullRequestReviewerCapabilities,
+} from "@noli/contracts/pullRequest";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import {
   providerAuth,
   type SourceControlProviderDiscoverySpec,

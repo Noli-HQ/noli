@@ -1,7 +1,8 @@
 import * as NodeUtil from "node:util";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ClaudeSettings, ProviderInstanceId } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ClaudeSettings } from "@noli/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

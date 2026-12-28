@@ -2,7 +2,7 @@ import type {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadStreamItem,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import { boundedSnapshotProjection } from "@noli/shared/orchestrationV2BoundedSnapshot";
 
 import {

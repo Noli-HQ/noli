@@ -1,5 +1,6 @@
 import { resolveSubagentMetadata } from "@noli/client-runtime/state/subagent-display";
-import { ProviderDriverKind, type ServerProvider } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

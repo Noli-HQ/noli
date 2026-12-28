@@ -1,11 +1,7 @@
-import {
-  ProviderDriverKind,
-  type AcpOperationError,
-  type AcpProbeModel,
-  type CustomModelSetting,
-  type ServerProvider,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import type { AcpOperationError, AcpProbeModel } from "@noli/contracts/acpSessions";
+import type { CustomModelSetting } from "@noli/contracts/model";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@noli/contracts/server";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { createModelCapabilities } from "@noli/shared/model";
 import * as Clock from "effect/Clock";

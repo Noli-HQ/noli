@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts";
+import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts/orchestrationV2";
 import { AcpProviderCapabilities } from "@noli/provider-acp/server/capabilities";
 import type { AcpSessionModeState } from "@noli/provider-acp/server/sessionConfig";
 import type * as EffectAcpSchema from "effect-acp/compat";

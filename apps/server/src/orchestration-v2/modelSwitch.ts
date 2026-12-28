@@ -1,10 +1,10 @@
+import { pickedRunModelSelection } from "@noli/contracts/autoSelection";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
   isCompactionCommandMessage,
-  type ModelSelection,
-  pickedRunModelSelection,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import { modelSelectionsEqual } from "@noli/shared/model";
 import { runRanAfter } from "@noli/shared/orchestrationV2ThreadError";
 

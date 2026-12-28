@@ -1,7 +1,8 @@
 import { type ConnectionTarget, meshInstanceId } from "@noli/client-runtime/connection";
-import { AuthAccessWriteScope, type EditorId, MESH_SSH_EDITOR_IDS } from "@noli/contracts";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
+import { type EditorId, MESH_SSH_EDITOR_IDS } from "@noli/contracts/editor";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { useAtomValue } from "@effect/atom-react";
 
 import type { RemoteOpenResolution, RemoteOpenState } from "~/remoteOpen";

@@ -1,5 +1,6 @@
-import type { DockerCleanupPreset, DockerResourceScope, EnvironmentId } from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DockerCleanupPreset, DockerResourceScope } from "@noli/contracts/docker";
+import * as Atom from "effect/reactivity/Atom";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 

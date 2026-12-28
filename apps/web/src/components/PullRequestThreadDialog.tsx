@@ -1,4 +1,5 @@
-import { AuthOrchestrationOperateScope, type EnvironmentId, type ThreadId } from "@noli/contracts";
+import { AuthOrchestrationOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,

@@ -8,15 +8,14 @@ import {
   type SubagentShellTimingSource,
 } from "@noli/client-runtime/state/thread-subagents";
 import { resolveActiveThreadRun } from "@noli/client-runtime/state/thread-workflows";
+import type { NodeId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
-  type NodeId,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 export type PanelSubagentStopTarget = OverviewSubagentStopTarget;

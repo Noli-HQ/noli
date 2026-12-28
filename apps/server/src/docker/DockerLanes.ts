@@ -1,3 +1,4 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_LANES_PER_KIND,
   DOCKER_SNAPSHOT_BUDGET_BYTES,
@@ -15,8 +16,7 @@ import {
   type DockerResourcesEvent,
   type DockerResourcesSubscribeInput,
   type DockerResourceScope,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 

@@ -1,4 +1,5 @@
-import { ProviderDriverKind, ProviderInstanceId, RoutingPolicy } from "@noli/contracts";
+import { RoutingPolicy } from "@noli/contracts/accountRouting";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

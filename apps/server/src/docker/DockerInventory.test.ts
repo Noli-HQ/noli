@@ -1,12 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import {
-  DockerEngineId,
-  DockerRequestError,
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  type ServerSettings as ServerSettingsValue,
-} from "@noli/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { DockerEngineId, DockerRequestError } from "@noli/contracts/docker";
+import type { ServerSettings as ServerSettingsValue } from "@noli/contracts/settings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

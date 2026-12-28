@@ -1,4 +1,5 @@
-import type { EnvironmentId, PullRequestRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestRef } from "@noli/contracts/pullRequest";
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages, msg } from "gt-react";

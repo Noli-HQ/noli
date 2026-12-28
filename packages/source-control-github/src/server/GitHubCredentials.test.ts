@@ -5,15 +5,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import * as HttpClient from "effect/http/HttpClient";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import {
-  DEFAULT_SERVER_SETTINGS,
-  SecretProviderId,
-  SecretProviderKind,
-  VcsProcessTimeoutError,
-} from "@noli/contracts";
+import { SecretProviderId } from "@noli/contracts/secretReference";
+import { DEFAULT_SERVER_SETTINGS, SecretProviderKind } from "@noli/contracts/settings";
+import { VcsProcessTimeoutError } from "@noli/contracts/vcs";
 import type * as ManagedCli from "@noli/source-control-core/server/ManagedCli";
 import type * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
 import { applyServerSettingsPatch } from "@noli/shared/serverSettings";

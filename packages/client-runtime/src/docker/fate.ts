@@ -1,4 +1,4 @@
-import type { DockerCleanupRules } from "@noli/contracts";
+import type { DockerCleanupRules } from "@noli/contracts/docker";
 
 /** The four kinds a deletion rule covers. */
 export type DockerFateKind = "containers" | "networks" | "volumes" | "images";

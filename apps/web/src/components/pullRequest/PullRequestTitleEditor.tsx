@@ -1,5 +1,6 @@
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
-import type { EnvironmentId, PullRequestDetail, PullRequestRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestDetail, PullRequestRef } from "@noli/contracts/pullRequest";
 import { useMessages, msg, T, useGT, select } from "gt-react";
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";

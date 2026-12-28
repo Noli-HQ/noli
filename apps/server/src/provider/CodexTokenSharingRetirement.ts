@@ -1,4 +1,5 @@
-import { accountIdOfInstance, type ProviderInstanceId } from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

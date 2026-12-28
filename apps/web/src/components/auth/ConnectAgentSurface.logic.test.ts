@@ -1,5 +1,6 @@
 import { expect, it } from "vite-plus/test";
-import { AuthMcpClientAccess, RuntimeMode } from "@noli/contracts";
+import { AuthMcpClientAccess } from "@noli/contracts/auth";
+import { RuntimeMode } from "@noli/contracts/providerPolicy";
 
 import {
   agentRedirectUrl,

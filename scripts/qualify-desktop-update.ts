@@ -17,7 +17,7 @@ import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
-import type { DesktopUpdateView } from "@noli/contracts";
+import type { DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import {
   MANIFEST_ASSET,
   UPDATE_REPOSITORY,

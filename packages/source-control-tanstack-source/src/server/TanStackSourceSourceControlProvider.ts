@@ -1,10 +1,10 @@
+import { requireSettingsSecretLiteral } from "@noli/contracts/settingsSecretValue";
 import {
-  requireSettingsSecretLiteral,
   SourceControlProviderError,
   type ChangeRequest,
   type SourceControlProviderAuth,
   type SourceControlProviderDiscoveryItem,
-} from "@noli/contracts";
+} from "@noli/contracts/sourceControl";
 import * as HostProcess from "@noli/shared/HostProcess";
 import {
   isExecutableOnPath,

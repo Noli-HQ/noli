@@ -1,11 +1,8 @@
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ManagedToolsState,
-  type ProviderAuthState,
-  type ServerProvider,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedToolsState } from "@noli/contracts/managedTools";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderAuthState } from "@noli/contracts/providerSetup";
+import type { ServerProvider } from "@noli/contracts/server";
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -120,7 +117,6 @@ function section(options: SectionOptions = {}) {
       provider={options.provider ?? provider}
       enabled={options.enabled ?? true}
       readOnly={options.readOnly ?? false}
-      onEnable={vi.fn()}
       displayName="Antigravity"
     />
   );

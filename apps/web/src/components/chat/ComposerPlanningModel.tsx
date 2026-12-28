@@ -1,11 +1,9 @@
-import {
-  AuthSettingsWriteScope,
-  PREWALK_PLANNER_DRIVERS,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProviderInstanceId,
-  type ResolvedKeybindingsConfig,
-} from "@noli/contracts";
+import { AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ResolvedKeybindingsConfig } from "@noli/contracts/keybindings";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { PREWALK_PLANNER_DRIVERS } from "@noli/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { useAtomValue } from "@effect/atom-react";
 import { formatModelSlugName, modelSelectionsEqual, pickModelSelection } from "@noli/shared/model";
 import { useGT } from "gt-react";

@@ -1,13 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import {
-  DockerEngineId,
-  DockerEngineUnavailable,
-  EnvironmentId,
-  ProjectId,
-  ThreadId,
-  type RuntimeMode,
-} from "@noli/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { DockerEngineId, DockerEngineUnavailable } from "@noli/contracts/docker";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import * as AgentThreadEnvironment from "@noli/provider-core/server/AgentThreadEnvironment";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";

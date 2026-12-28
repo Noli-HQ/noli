@@ -3,25 +3,29 @@ import {
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
   type AuthEnvironmentScope,
+} from "@noli/contracts/auth";
+import { FLEET_REPLICA_PATH } from "@noli/contracts/fleet";
+import {
   MeshCommand,
-  type MeshError,
   MeshOpenInEditorInput,
   MeshOpenTerminalInput,
   MeshOpenRouteInput,
-  type MeshSessionGrant,
-  type MeshSessionRefusal,
   MeshSessionRequest,
   MeshUpdateRequest,
   meshServedProtocolVersions,
   meshUpdateRunning,
   selectMeshProtocolVersion,
-  FLEET_REPLICA_PATH,
-} from "@noli/contracts";
+  type MeshError,
+  type MeshSessionGrant,
+  type MeshSessionRefusal,
+} from "@noli/contracts/mesh";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import packageJson from "../../package.json" with { type: "json" };
 

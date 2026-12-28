@@ -1,16 +1,19 @@
+import type { AuthMcpClientAccess } from "@noli/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
-  type AuthMcpClientAccess,
-  type EnvironmentId,
-  McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegationModelRole,
+} from "@noli/contracts/orchestratorMcp";
+import type {
+  OrchestrationV2LinkedSender,
+  OrchestrationV2ThreadReference,
+} from "@noli/contracts/orchestrationV2";
+import {
+  McpCapabilityUnavailableError,
   PreviewAutomationUnavailableError,
-  type ProviderInstanceId,
-  type ProviderInteractionMode,
-  type OrchestrationV2LinkedSender,
-  type RuntimeMode,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/previewAutomation";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@noli/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -181,6 +184,17 @@ export interface McpInvocationScope {
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
 
+/** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
+export const callerThread = (
+  scope: Pick<McpInvocationScope, "thread" | "client">,
+): OrchestrationV2ThreadReference | undefined =>
+  scope.thread === undefined ? scope.client?.senderThread : { threadId: scope.thread.threadId };
+
+/**
+ * Noli renders `noli-thread://` links as thread chips. Other MCP clients cannot open them, so
+ * they get the hosted link Copy thread copies, which opens the thread in either app or a browser.
+ * A known `title` labels the chip for clients that cannot load this environment's threads.
+ */
 export const threadLinkFor = (
   scope: Pick<McpInvocationScope, "environmentId">,
   threadId: ThreadId,

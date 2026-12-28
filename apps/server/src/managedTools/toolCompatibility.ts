@@ -4,7 +4,7 @@
  * manifest rates it `broken` or `unsupported`. Nothing caps a tool at a qualified version. The
  * profile CLIs, whose sources name no latest release, pin theirs as a closed supported range.
  */
-import type { ManagedToolKey } from "@noli/contracts";
+import type { ManagedToolKey } from "@noli/contracts/managedTools";
 import { compareSemverVersions } from "@noli/shared/semver";
 import * as Schema from "effect/Schema";
 

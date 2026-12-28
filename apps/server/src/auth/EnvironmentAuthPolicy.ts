@@ -1,4 +1,4 @@
-import type { ServerAuthDescriptor, ServerAuthPolicy } from "@noli/contracts";
+import type { ServerAuthDescriptor, ServerAuthPolicy } from "@noli/contracts/auth";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

@@ -1,5 +1,6 @@
 import { serviceTierSpeed } from "@noli/client-runtime/model-traits";
-import type { ProviderDriverKind, ProviderOptionDescriptor } from "@noli/contracts";
+import type { ProviderOptionDescriptor } from "@noli/contracts/model";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { getProviderOptionCurrentValue } from "@noli/shared/model";
 import { mSource, msg, T } from "gt-react";
 import { ZapIcon } from "lucide-react";

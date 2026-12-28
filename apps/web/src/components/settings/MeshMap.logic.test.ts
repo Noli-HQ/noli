@@ -1,4 +1,5 @@
-import type { FleetPeerStatus, FleetView, MeshStatus } from "@noli/contracts";
+import type { FleetPeerStatus, FleetView } from "@noli/contracts/fleet";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildMeshMap } from "./MeshMap.logic";

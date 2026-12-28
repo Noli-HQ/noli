@@ -1,12 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import {
-  AccountId,
-  type AccountRecord,
-  accountInstanceId,
-  CodexSettings,
-  ProviderDriverKind,
-} from "@noli/contracts";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { CodexSettings } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

@@ -2,7 +2,7 @@ import {
   workflowMemberCachedLabel,
   type RuntimeSubagent,
 } from "@noli/client-runtime/state/subagentRuntime";
-import { isOrchestrationV2WorkActive } from "@noli/contracts";
+import { isOrchestrationV2WorkActive } from "@noli/contracts/orchestrationV2";
 import { deriveSubagentElapsedMs } from "@noli/shared/orchestrationTiming";
 import { msg, useMessages } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";

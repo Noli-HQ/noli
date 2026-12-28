@@ -1,5 +1,9 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import { MeshError, type MeshOpenInEditorInput, type MeshOpenTerminalInput } from "@noli/contracts";
+import {
+  MeshError,
+  type MeshOpenInEditorInput,
+  type MeshOpenTerminalInput,
+} from "@noli/contracts/mesh";
 import * as Cause from "effect/Cause";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

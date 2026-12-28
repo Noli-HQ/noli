@@ -1,10 +1,6 @@
-import {
-  type EnvironmentId,
-  type ManagedToolKey,
-  type ManagedToolsState,
-  type MeshUpdateStatus,
-  meshUpdateRunning,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedToolKey, ManagedToolsState } from "@noli/contracts/managedTools";
+import { type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts/mesh";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";

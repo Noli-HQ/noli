@@ -1,16 +1,18 @@
 import {
   EventId,
   NodeId,
-  OrchestrationV2TurnItem,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+} from "@noli/contracts/baseSchemas";
+import {
+  OrchestrationV2TurnItem,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";

@@ -1,27 +1,33 @@
+import type {
+  DisabledSkills,
+  DisabledSkillsProjectOverride,
+  McpServerConfig,
+  McpServerProjectOverrides,
+  McpServers,
+} from "@noli/contracts/agentTools";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
 import {
   DEFAULT_DOCKER_CLEANUP_RULES,
   DOCKER_CLEANUP_OFF,
-  type DisabledSkills,
   type DockerCleanupRules,
-  type DisabledSkillsProjectOverride,
-  type McpServerConfig,
-  type McpServerProjectOverrides,
-  type McpServers,
-  type ModelSelection,
-  PROJECT_FILE_BACKED_SETTINGS,
+} from "@noli/contracts/docker";
+import type { ThreadEnvMode } from "@noli/contracts/environment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import {
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
-  type ProjectFileBackedSettingKey,
-  type ProjectId,
-  type ProjectScopedServerSettingKey,
-  type ProjectSettingsOverrides,
   resolveProjectProviderInstanceEnabled,
   resolveTextGenerationSelectionEnabled,
-  type ResolvedServerSettings,
+  type ProjectScopedServerSettingKey,
+  type ProjectSettingsOverrides,
   type ServerSettings,
-  type NoliProjectFile,
-  type ThreadEnvMode,
   type WorktreeCleanupRules,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import {
+  PROJECT_FILE_BACKED_SETTINGS,
+  type ProjectFileBackedSettingKey,
+  type ResolvedServerSettings,
+  type NoliProjectFile,
+} from "@noli/contracts/noliProjectFile";
 import { readCustomModelEntries } from "./model.ts";
 import { isWindowsAbsolutePath, normalizeProjectPathForComparison } from "./path.ts";
 import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
@@ -162,11 +168,14 @@ function resolveProjectOverrides(
       continue;
     }
     if (
-      (key === "textGenerationModelSelection" || key === "defaultModelSelection") &&
+      (key === "textGenerationModelSelection" ||
+        key === "sourceControlWriterModelSelection" ||
+        key === "reviewGuideModelSelection" ||
+        key === "defaultModelSelection") &&
       value !== undefined &&
       value !== null &&
       !(
-        key === "textGenerationModelSelection"
+        key === "textGenerationModelSelection" || key === "sourceControlWriterModelSelection"
           ? resolveTextGenerationSelectionEnabled
           : resolveProjectProviderInstanceEnabled
       )(settings, projectId, (value as ModelSelection).instanceId)

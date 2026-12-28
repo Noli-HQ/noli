@@ -15,27 +15,25 @@ import {
   dockerResourcesInput,
   type DockerResourcesState,
 } from "@noli/client-runtime/state/docker";
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_LIST_PAGE_MAX,
   DOCKER_STATS_LANES_MAX,
+  dockerLaneId,
   type DockerAdoptInput,
   type DockerDiskUse,
   type DockerEndpointSource,
   type DockerEngineStatus,
-  dockerLaneId,
   type DockerLane,
   type DockerResource,
   type DockerResourceCounts,
   type DockerResourceScope,
   type DockerSummary,
-  type EnvironmentId,
-  type ProjectId,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { Link, useNavigate } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   BrushCleaningIcon,

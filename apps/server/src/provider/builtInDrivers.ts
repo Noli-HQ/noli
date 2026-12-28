@@ -2,10 +2,11 @@ import {
   AcpRegistryDriver,
   type AcpRegistryDriverEnv,
 } from "@noli/provider-acp-registry/server/driver";
-import { qualifiedOnly } from "@noli/contracts";
+import { qualifiedOnly } from "@noli/contracts/qualifiedDrivers";
 import { AntigravityDriver, type AntigravityDriverEnv } from "./Drivers/AntigravityDriver.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
+import { CopilotDriver, type CopilotDriverEnv } from "@noli/provider-copilot/server";
 import { CursorDriver, type CursorDriverEnv } from "@noli/provider-cursor/server";
 import { FxDriver, type FxDriverEnv } from "@noli/provider-fx/server";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "./Drivers/OpenCodeDriver.ts";
@@ -19,6 +20,7 @@ export type BuiltInDriversEnv =
   | AntigravityDriverEnv
   | ClaudeDriverEnv
   | CodexDriverEnv
+  | CopilotDriverEnv
   | CursorDriverEnv
   | FxDriverEnv
   | KiroDriverEnv
@@ -32,6 +34,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   CursorDriver,
   FxDriver,
   OpenCodeDriver,
+  CopilotDriver,
   AntigravityDriver,
   KiroDriver,
   PiDriver,
@@ -46,6 +49,7 @@ export type BuiltInUsageReadersEnv =
   | ProviderUsageReaderEnv<typeof AntigravityDriver>
   | ProviderUsageReaderEnv<typeof CursorDriver>
   | ProviderUsageReaderEnv<typeof PiDriver>
+  | ProviderUsageReaderEnv<typeof CopilotDriver>
   | ProviderUsageReaderEnv<typeof MuseDriver>;
 
 /** Order matters: aggregation keeps the first duplicate record. */
@@ -55,6 +59,7 @@ export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<
   ClaudeDriver,
   CodexDriver,
   PiDriver,
+  CopilotDriver,
   OpenCodeDriver,
   MuseDriver,
   AntigravityDriver,

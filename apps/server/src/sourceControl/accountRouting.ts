@@ -1,13 +1,12 @@
+import { forgeAuthority, type AccountId } from "@noli/contracts/accounts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationProjectShell } from "@noli/contracts/orchestrationProject";
 import {
   FORGEJO_MACHINE_LOGIN,
   forgejoDefaultKey,
-  forgeAuthority,
-  type AccountId,
-  type ProjectId,
-  type OrchestrationProjectShell,
   type ServerSettings,
   type ServerSettingsError,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 
 import { isSshRemoteUrl } from "@noli/shared/sourceControl";
 import {

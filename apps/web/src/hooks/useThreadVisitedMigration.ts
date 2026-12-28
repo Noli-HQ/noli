@@ -1,7 +1,7 @@
 import { scopeThreadRef, scopedThreadKey } from "@noli/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/shell";
 import { runAtomCommand } from "@noli/client-runtime/state/runtime";
-import type { AtomRegistry } from "effect/reactivity";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { environmentThreadShells, threadEnvironment } from "../state/threads";
 import { useUiStateStore } from "../uiStateStore";

@@ -1,4 +1,4 @@
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as FeatureFlags from "@noli/shared/FeatureFlags";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -35,34 +35,21 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import type { ApplicationStoredEvent } from "@noli/contracts/applicationEvent";
+import { AUTO_EFFORT_CHOICE_ID, withAutoEffortChoice } from "@noli/contracts/autoSelection";
 import {
-  AccountId,
-  type AccountRecord,
-  accountInstanceId,
-  AUTO_EFFORT_CHOICE_ID,
-  type ApplicationStoredEvent,
-  type ServerProvider,
   CheckpointId,
   CheckpointRef,
   CommandId,
-  ComposerContextId,
   EnvironmentId,
   EventId,
   MessageId,
   NodeId,
-  orchestrationV2RunInteractionMode,
   PlanId,
   RuntimeRequestId,
   TurnItemId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2Run,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2DomainEvent,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -70,8 +57,19 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
-  withAutoEffortChoice,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import { ComposerContextId } from "@noli/contracts/composerContext";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import {
+  orchestrationV2RunInteractionMode,
+  type OrchestrationV2Command,
+  type OrchestrationV2Run,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2DomainEvent,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -3835,7 +3833,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const settled = yield* orchestrator
         .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "thread.settled" })
         .pipe(Stream.runHead, Effect.forkChild);
-      const result = yield* threadManagement.settleThread({
+      const result = yield* threadManagement.closeThread({
+        action: "settle",
         threadId,
         commandId: CommandId.make("runtime-layer-settle-after-run-settle"),
         byOwnAgent: true,
@@ -4921,6 +4920,7 @@ const SCRATCH_PROJECT_ID = ProjectId.make("runtime-layer-promotion-scratch");
 const layerScratchPromotionTest = ThreadWorkspaceService.layer.pipe(
   Layer.provide(
     Layer.succeed(ManagedProjectFolders.ManagedProjectFolders, {
+      relocateScratchProject: Effect.void,
       scratchRoot: Effect.succeedSome(SCRATCH_ROOT),
       settledScratchRoot: Effect.succeedSome(SCRATCH_ROOT),
       ensureScratchProject: Effect.succeed({ projectId: SCRATCH_PROJECT_ID }),

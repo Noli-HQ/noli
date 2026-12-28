@@ -3,7 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import type { SkillOperation, SkillsState } from "@noli/contracts";
+import type { SkillOperation, SkillsState } from "@noli/contracts/skills";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

@@ -1,13 +1,10 @@
 import { formatModelSlugName } from "@noli/shared/model";
-import {
-  accountIdOfInstance,
-  ANTIGRAVITY_DEFAULT_MODEL,
-  type ProviderInstanceId,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProviderDriverKind,
-  type ResolvedKeybindingsConfig,
-} from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ResolvedKeybindingsConfig } from "@noli/contracts/keybindings";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@noli/contracts/model";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ProviderInstanceId, ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { T, useGT, plural, part } from "gt-react";
 import { createContext, memo, type ReactNode, useRef, useState } from "react";
 import { Badge } from "../ui/badge";

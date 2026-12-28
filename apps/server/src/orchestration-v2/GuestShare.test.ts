@@ -8,17 +8,18 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
-  GUEST_PENDING_MESSAGE_LIMIT,
-  GUEST_RESOLVED_MESSAGE_LIMIT,
   GuestMessageId,
   GuestShareId,
   MessageId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ThreadId,
   TurnItemId,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import {
+  GUEST_PENDING_MESSAGE_LIMIT,
+  GUEST_RESOLVED_MESSAGE_LIMIT,
+} from "@noli/contracts/guestShare";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

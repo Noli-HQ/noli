@@ -1,28 +1,31 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@noli/contracts/environment";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import {
-  ProviderDriverKind,
-  ProviderInstanceId,
   ServerLifecycleStreamEvent,
-  ServerSettings,
+  type ServerConfig,
+  type ServerLifecycleStreamEvent as ServerLifecycleStreamEventType,
+} from "@noli/contracts/server";
+import { ServerSettings } from "@noli/contracts/settings";
+import {
   USAGE_CONTRACT_VERSION,
   UsageDay,
   UsagePricing,
   UsageReadError,
   UsageSummary,
   UsageSummaryInput,
-  WS_METHODS,
-  type EnvironmentId,
-  type ExecutionEnvironmentDescriptor,
-  type ServerConfig,
-  type ServerLifecycleStreamEvent as ServerLifecycleStreamEventType,
   type UsageSource,
-} from "@noli/contracts";
+} from "@noli/contracts/usage";
 import { expect } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { vi } from "vite-plus/test";
 
 import { bumpMcpGatewayRevision } from "../../src/state/mcpGatewayRevision.ts";

@@ -1,4 +1,7 @@
-import { DOCKER_VOLUME_LIST_ENTRIES_MAX, DOCKER_VOLUME_PREVIEW_BYTES_MAX } from "@noli/contracts";
+import {
+  DOCKER_VOLUME_LIST_ENTRIES_MAX,
+  DOCKER_VOLUME_PREVIEW_BYTES_MAX,
+} from "@noli/contracts/docker";
 import { describe, expect, it } from "@effect/vitest";
 
 import { isDockerHelperContainer } from "./DockerResources.ts";

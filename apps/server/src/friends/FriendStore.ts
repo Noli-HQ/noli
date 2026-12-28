@@ -1,19 +1,16 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Only fixed-size random invitation and credential bytes are hashed.
 import * as NodeCrypto from "node:crypto";
+import { CommandId, GuestShareId, MessageId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
-  CommandId,
   FriendCredential,
   FriendName,
   FriendSecret,
   FriendsError,
-  GuestShareId,
-  MessageId,
-  ThreadId,
   type FriendsAction,
   type FriendsState,
-  type OrchestrationV2AppThread,
-  pendingGuestMessageCount,
-} from "@noli/contracts";
+} from "@noli/contracts/friends";
+import { pendingGuestMessageCount } from "@noli/contracts/guestShare";
+import type { OrchestrationV2AppThread } from "@noli/contracts/orchestrationV2";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";

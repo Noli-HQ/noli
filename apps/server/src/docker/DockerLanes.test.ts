@@ -1,14 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_LANES_PER_KIND,
   DOCKER_MODULES_PER_LANE,
   DOCKER_SNAPSHOT_BUDGET_BYTES,
   DockerEngineId,
   DockerResourcesEvent,
-  ProjectId,
-  ThreadId,
   dockerLaneId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as Schema from "effect/Schema";
 
 import type { DockerEntry, DockerInventoryView } from "./DockerInventory.ts";

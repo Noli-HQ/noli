@@ -4,7 +4,7 @@
  * account's `auth.json` in a shadow home, Antigravity a private profile per instance, and
  * OpenCode, whose accounts are pinned to their own endpoints, a private home per instance.
  */
-import type { ProviderInstanceId } from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type * as Path from "effect/Path";
 
 /** `CLAUDE_CONFIG_DIR` for every Claude instance. */

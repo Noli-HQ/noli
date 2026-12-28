@@ -1,12 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   type FleetDesiredValue,
   type FleetPeerStatus,
   type FleetView,
   fleetMachineTransports,
   fleetPeerProblemExcludes,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import { Link } from "@tanstack/react-router";
 import { Num, part, Plural, plural, T, useGT, Var } from "gt-react";
 import { useState } from "react";

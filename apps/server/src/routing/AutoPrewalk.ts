@@ -3,15 +3,14 @@
  * OMP's three routes; a `prewalk` route at 0.70 or more arms the turn as Plan first would, or
  * offers Plan first in `suggest`. A manual choice and Antigravity are never armed.
  */
+import type { AutoPrewalkMode, PrewalkPolicy } from "@noli/contracts/accountRouting";
+import { AUTO_EFFORT_CHOICE_ID } from "@noli/contracts/autoSelection";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
-  AUTO_EFFORT_CHOICE_ID,
-  type AutoPrewalkMode,
-  type ModelSelection,
   type OrchestrationV2Run,
   type OrchestrationV2RunPrewalk,
   PREWALK_PLANNER_DRIVERS,
-  type PrewalkPolicy,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import { modelSelectionsEqual } from "@noli/shared/model";
 
 /** OMP's auto-prewalk threshold; below it the turn runs as sent. */

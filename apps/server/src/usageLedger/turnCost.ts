@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderTurn } from "@noli/contracts";
+import type { OrchestrationV2ProviderTurn } from "@noli/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import type * as SqlError from "effect/sql/SqlError";
 

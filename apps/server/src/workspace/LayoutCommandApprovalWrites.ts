@@ -1,4 +1,5 @@
-import type { ProjectId, TaskFolderError, WorktreeLayoutCommandKind } from "@noli/contracts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { TaskFolderError, WorktreeLayoutCommandKind } from "@noli/contracts/workspaceFolders";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";

@@ -6,6 +6,14 @@
 import {
   ACCOUNT_ENDPOINT_MAX_MODELS,
   AccountId,
+  AccountRecords,
+  FORGE_DEFAULT_HOSTS,
+  forgeAuthority,
+  accountDriverKind,
+  accountInstanceId,
+  isAccountApiKeyKind,
+  isAccountForgeKind,
+  isMachineLocalAccountEndpoint,
   type AccountAddInput,
   type AccountApiKeyKind,
   type AccountEndpoint,
@@ -13,20 +21,12 @@ import {
   type AccountIdentity,
   type AccountKind,
   type AccountRecord,
-  AccountRecords,
   type AccountUpdateInput,
   type AccountVendorApiKeyKind,
-  FORGE_DEFAULT_HOSTS,
-  forgeAuthority,
   type FleetAccountFields,
-  PROVIDER_DISPLAY_NAMES,
-  accountDriverKind,
-  accountInstanceId,
-  canonicalJson,
-  isAccountApiKeyKind,
-  isAccountForgeKind,
-  isMachineLocalAccountEndpoint,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
+import { canonicalJson } from "@noli/contracts/fleet";
+import { PROVIDER_DISPLAY_NAMES } from "@noli/contracts/model";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -41,7 +41,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";

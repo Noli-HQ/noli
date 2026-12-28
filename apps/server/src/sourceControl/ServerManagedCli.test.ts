@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { AccountId } from "@noli/contracts";
+import { AccountId } from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as ManagedCli from "@noli/source-control-core/server/ManagedCli";
 import type * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";

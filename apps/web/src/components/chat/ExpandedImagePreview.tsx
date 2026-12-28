@@ -1,13 +1,10 @@
-import type { SnapShotSource } from "@noli/contracts";
+import type { AssetCreateUrlResult, AssetResource } from "@noli/contracts/assets";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SnapShotSource } from "@noli/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 
 import type { ComposerFileAttachment } from "../../composerDraftStore";
 import { type ChatFileAttachment, type ChatImageAttachment, isVideoAttachment } from "../../types";
-import type {
-  AssetCreateUrlResult,
-  AssetResource,
-  EnvironmentId,
-  ScopedThreadRef,
-} from "@noli/contracts";
 import { imageMimeType } from "@noli/shared/image";
 import { videoMimeType } from "@noli/shared/video";
 import { getMessages, msg } from "gt-react";

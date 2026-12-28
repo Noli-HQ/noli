@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import { runAtomCommand, squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
-import type { PreviewViewportSetting, ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { PreviewViewportSetting } from "@noli/contracts/preview";
 import * as Schema from "effect/Schema";
 import { getMessages, msg } from "gt-react";
 

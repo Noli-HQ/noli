@@ -8,9 +8,12 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { type ModelSelection, TextGenerationError, type UsageTokenTotals } from "@noli/contracts";
+import { TextGenerationError } from "@noli/contracts/git";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { UsageTokenTotals } from "@noli/contracts/usage";
 import type { ClaudeRuntimeSettings } from "../managedTools/managedExecutable.ts";
 import { imageMimeTypeFromBytes } from "@noli/shared/image";
 import { resolveSpawnCommand } from "@noli/shared/shell";
@@ -42,8 +45,10 @@ import {
   makeClaudeEnvironment,
   withClaudeLaunchAccess,
 } from "../provider/Drivers/ClaudeHome.ts";
-import { readClaudeUserSettings } from "../provider/Drivers/ClaudeSkills.ts";
-import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import {
+  readClaudeLaunchArgSettings,
+  readClaudeUserSettings,
+} from "../provider/Drivers/ClaudeSkills.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 

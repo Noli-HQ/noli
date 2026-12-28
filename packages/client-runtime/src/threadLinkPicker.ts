@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { normalizeSearchText } from "@noli/shared/searchRanking";
 
 /** Matches a thread link picker's query in the reader's locale, or with accents folded away. */

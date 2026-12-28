@@ -1,5 +1,5 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
-import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import { useNavigate } from "@tanstack/react-router";
 
 import { type DockerSurfaceScope, useRightPanelStore } from "../../rightPanelStore";

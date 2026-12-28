@@ -15,12 +15,10 @@ import {
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
 import { canSnooze, effectiveSnoozed } from "@noli/client-runtime/state/thread-settled";
-import {
-  AuthOrchestrationOperateScope,
-  type ScopedThreadRef,
-  type ThreadId,
-  type ContextMenuSource,
-} from "@noli/contracts";
+import { AuthOrchestrationOperateScope } from "@noli/contracts/auth";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ContextMenuSource } from "@noli/contracts/ipc";
 import { useRouter } from "@tanstack/react-router";
 import { type M, useMessages, msg } from "gt-react";
 
@@ -41,7 +39,7 @@ import { closeThreadPopout, isThreadPoppedOut, threadPopoutsSupported } from "..
 import { buildThreadRouteParams } from "../threadRoutes";
 import { threadChipCopyTarget } from "@noli/client-runtime/thread-reference";
 import { threadCanStartHandoff } from "@noli/client-runtime/state/peerLinks";
-import { openThreadWorkspaceDialog, readCanMoveThreadWorkspace } from "../state/threadWorkspace";
+import { canMoveThreadWorkspace, openThreadWorkspaceDialog } from "../state/threadWorkspace";
 import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHandoff";
 import { threadEnvironment } from "../state/threads";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -79,6 +77,7 @@ function failureToast(title: string, error: unknown, m: M) {
 
 export function useThreadActionMenu(input: {
   readonly threadRef: ScopedThreadRef | null;
+  /** Null where the caller has no project at hand; the thread's own is then looked up. */
   readonly projectCwd: string | null;
   /** Omitted where no inline title editor is rendered; the rename item is then disabled. */
   readonly onStartRename?: (() => void) | undefined;
@@ -168,10 +167,7 @@ export function useThreadActionMenu(input: {
         hasCompletedRun: canMarkLatestRunUnread(thread.latestRun, thread.source),
         supports,
         snoozePresets,
-        canMoveWorkspace:
-          thread.lineage.relationshipToParent !== "subagent" &&
-          threadCanStartHandoff(thread.handoff) &&
-          readCanMoveThreadWorkspace(threadRef.environmentId),
+        canMoveWorkspace: canMoveThreadWorkspace(thread),
         canShare: canShare(threadRef.environmentId, thread.lineage),
         canContinueElsewhere:
           threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
@@ -358,7 +354,14 @@ export function useThreadActionMenu(input: {
           return;
         }
         case "copy-path": {
-          const workspacePath = thread.worktreePath ?? projectCwd;
+          const workspacePath =
+            thread.worktreePath ??
+            projectCwd ??
+            readProjects().find(
+              (candidate) =>
+                candidate.environmentId === thread.environmentId &&
+                candidate.id === thread.projectId,
+            )?.workspaceRoot;
           if (!workspacePath) {
             toastManager.add(
               stackedThreadToast({

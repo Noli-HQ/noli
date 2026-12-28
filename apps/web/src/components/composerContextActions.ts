@@ -1,4 +1,5 @@
-import type { EnvironmentId, IssueContextRecord, ProjectId } from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { IssueContextRecord } from "@noli/contracts/composerContext";
 import { createContext, type MouseEvent } from "react";
 
 export interface ComposerContextActions {

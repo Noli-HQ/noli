@@ -1,7 +1,8 @@
 import { isClientHostEnvironment } from "./clientHostEnvironment";
 import { PrimaryConnectionTarget } from "@noli/client-runtime/connection";
-import { EnvironmentId } from "@noli/contracts";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createLocalEnvironmentIdAtom } from "./primaryEnvironment";

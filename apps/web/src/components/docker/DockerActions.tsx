@@ -5,7 +5,7 @@ import {
   type DockerAdoptOwner,
   type DockerResource,
   type DockerResourceScope,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   EllipsisIcon,

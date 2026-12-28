@@ -1,7 +1,11 @@
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
+import {
+  OrchestrationV2StopWorkflowInput,
+  OrchestrationV2ForceStopThreadResult,
+} from "@noli/contracts/orchestrationV2";
 import {
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
-  OrchestrationV2StopWorkflowInput,
   OrchestratorMcpEnvironmentLinkInput,
   OrchestratorMcpEnvironmentLinkResult,
   OrchestratorMcpEnvironmentLinksResult,
@@ -27,26 +31,25 @@ import {
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
   OrchestratorMcpTaskStatusInput,
-  OrchestrationV2ForceStopThreadResult,
   OrchestratorMcpThreadForceStopInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListInput,
   OrchestratorMcpThreadListResult,
-  OrchestratorMcpThreadDetail,
   OrchestratorMcpThreadReadInput,
-  OrchestratorMcpThreadReadResult,
+  OrchestratorMcpThreadReadPage,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
+} from "@noli/contracts/orchestratorMcp";
+import {
   ThreadMetadataMcpUpdateInput,
   ThreadMetadataMcpUpdateResult,
-  NonNegativeInt,
-  ThreadId,
-  TrimmedNonEmptyString,
-} from "@noli/contracts";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+} from "@noli/contracts/threadMetadataMcp";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
@@ -263,7 +266,7 @@ const CreateThreadsTool = Tool.make("create_threads", {
 
 const ThreadListTool = Tool.make("noli_thread_list", {
   description:
-    "Newest first by project or `allProjects`. Page with `cursor`. `clientRequestId` finds your active launch (a miss may be in flight).",
+    "Newest first by project or `allProjects`. `clientRequestId` finds your active launch (a miss may be in flight).",
   parameters: OrchestratorMcpThreadListInput,
   success: OrchestratorMcpThreadListResult,
   failure: OrchestratorMcpFailure,
@@ -277,14 +280,14 @@ const ThreadListTool = Tool.make("noli_thread_list", {
 
 // A referenced read answers with its thread's id and title only, read-only, and its images.
 const ThreadReadResult = Schema.Struct({
-  ...OrchestratorMcpThreadReadResult.fields,
+  ...OrchestratorMcpThreadReadPage.fields,
   thread: Schema.Union([
-    OrchestratorMcpThreadDetail,
+    OrchestratorMcpThreadReadPage.fields.thread,
     Schema.Struct({ threadId: ThreadId, title: Schema.String, readOnly: Schema.Literal(true) }),
   ]),
-  recentRuns: Schema.optional(OrchestratorMcpThreadReadResult.fields.recentRuns),
-  nextPosition: Schema.optional(OrchestratorMcpThreadReadResult.fields.nextPosition),
-  hasMore: Schema.optional(OrchestratorMcpThreadReadResult.fields.hasMore),
+  recentRuns: Schema.optional(OrchestratorMcpThreadReadPage.fields.recentRuns),
+  nextPosition: Schema.optional(OrchestratorMcpThreadReadPage.fields.nextPosition),
+  hasMore: Schema.optional(OrchestratorMcpThreadReadPage.fields.hasMore),
   images: Schema.optional(
     Schema.Array(
       ThreadReferenceImage.mapFields(

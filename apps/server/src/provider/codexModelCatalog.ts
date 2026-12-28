@@ -1,11 +1,11 @@
-import type { ServerProviderUpdateRequiredModel } from "@noli/contracts";
+import { TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
+import type { ServerProviderUpdateRequiredModel } from "@noli/contracts/server";
 import * as ModelCatalog from "@noli/provider-core/server/ModelCatalog";
 import type { ServerProviderDraft } from "@noli/provider-core/server/snapshotProbe";
 import { codexModelFamily } from "@noli/shared/model";
 import { compareSemverVersions, parseSemver } from "@noli/shared/semver";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString } from "@noli/contracts";
 
 const CODEX_MATCHING: ModelCatalog.CatalogMatching = { family: codexModelFamily };
 

@@ -10,7 +10,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import type { HttpServerRequest } from "effect/http";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import { listenAtMeshEndpoint } from "./meshEndpoint.ts";
 import * as MeshPaths from "./MeshPaths.ts";

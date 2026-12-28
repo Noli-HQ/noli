@@ -4,14 +4,15 @@ import {
   BearerConnectionRegistration,
   BearerConnectionTarget,
 } from "@noli/client-runtime/connection";
-import { EnvironmentId, MeshError, type MeshStatus, type MeshStatusUpdate } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { MeshError, type MeshStatus, type MeshStatusUpdate } from "@noli/contracts/mesh";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import type { LaunchMeshServers } from "./launch.logic";
 import { makeMeshRouteFollower, type MeshRouteSource } from "./routes";

@@ -1,8 +1,8 @@
+import type { ServerSettings } from "@noli/contracts/settings";
 import {
   requireSettingsSecretLiteral,
-  type ServerSettings,
   SettingsSecretUnresolvedError,
-} from "@noli/contracts";
+} from "@noli/contracts/settingsSecretValue";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { normalizeHost } from "@noli/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";

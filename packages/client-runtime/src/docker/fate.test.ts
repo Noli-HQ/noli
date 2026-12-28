@@ -1,4 +1,4 @@
-import { DEFAULT_DOCKER_CLEANUP_RULES } from "@noli/contracts";
+import { DEFAULT_DOCKER_CLEANUP_RULES } from "@noli/contracts/docker";
 import { describe, expect, it } from "@effect/vitest";
 
 import {

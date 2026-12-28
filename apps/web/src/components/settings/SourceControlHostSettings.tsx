@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { SourceControlDefinition } from "@noli/client-runtime/source-control-clients";
 import * as Equal from "effect/Equal";
 import { T } from "gt-react";
@@ -46,10 +46,10 @@ export function SourceControlHostSettings({
     // Locked while saving, so an edit made mid-request is not overwritten by the saved value.
     <fieldset disabled={saving} className="contents">
       <ProviderSettingsForm
+        variant="settings"
         definition={formDefinition}
         value={saved ?? {}}
         idPrefix={`source-control-${definition.kind}-${environmentId}`}
-        variant="settings"
         environmentId={environmentId}
         onChange={(next) => {
           const fields = next ?? {};

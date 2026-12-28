@@ -2,8 +2,8 @@
 import type {
   ProviderInstanceConfigMap,
   ProviderInstanceId,
-  SecretReference,
-} from "@noli/contracts";
+} from "@noli/contracts/providerInstance";
+import type { SecretReference } from "@noli/contracts/secretReference";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 

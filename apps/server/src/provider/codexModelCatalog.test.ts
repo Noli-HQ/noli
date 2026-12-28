@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { ServerProviderModel } from "@noli/contracts";
+import type { ServerProviderModel } from "@noli/contracts/server";
 import type * as ModelCatalog from "@noli/provider-core/server/ModelCatalog";
 
 import { applyCodexModelCatalog } from "./codexModelCatalog.ts";

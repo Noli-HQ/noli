@@ -3,10 +3,10 @@ import {
   type McpServerConfig,
   type McpServerTransport,
   type McpServerVariable,
-} from "@noli/contracts";
+} from "@noli/contracts/agentTools";
 import * as Schema from "effect/Schema";
 
-import { isWebUrl } from "../../browser/webUrl";
+import { isWebUrl } from "@noli/shared/url";
 
 /** An environment variable or header being edited. */
 export interface McpVariableDraft {

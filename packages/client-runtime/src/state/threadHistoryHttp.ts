@@ -1,4 +1,4 @@
-import type { ThreadId } from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import { restoreHistoryPageBodies } from "@noli/shared/orchestrationV2DedupedBodies";
 import * as Effect from "effect/Effect";
 

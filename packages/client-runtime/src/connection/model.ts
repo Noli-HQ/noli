@@ -1,4 +1,5 @@
-import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@noli/contracts/environment";
 import * as Schema from "effect/Schema";
 
 import { MarkedText } from "../errors/translatable.ts";

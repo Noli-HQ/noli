@@ -1,4 +1,4 @@
-import { AuthMcpClientAccess } from "@noli/contracts";
+import { AuthMcpClientAccess } from "@noli/contracts/auth";
 import { T, useMessages } from "gt-react";
 import { useId } from "react";
 

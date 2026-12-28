@@ -1,18 +1,14 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
 import type { AtomCommandResult } from "@noli/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/shell";
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type ServerProvider,
-} from "@noli/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@noli/contracts/settings";
 import { createModelSelection } from "@noli/shared/model";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 

@@ -7,7 +7,7 @@
  */
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";

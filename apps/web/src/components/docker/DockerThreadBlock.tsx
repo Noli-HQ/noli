@@ -5,16 +5,14 @@ import {
 } from "@noli/client-runtime/docker/thread-block";
 import { dockerResourceName } from "@noli/client-runtime/docker/stack-map";
 import { dockerResourcesInput } from "@noli/client-runtime/state/docker";
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   dockerLaneId,
   type DockerAccessEntry,
   type DockerLaneId,
   type DockerResource,
   type DockerResourceScope,
-  type EnvironmentId,
-  type ProjectId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import { LockIcon } from "lucide-react";
 import { use, useEffect, useEffectEvent, useRef, useState } from "react";

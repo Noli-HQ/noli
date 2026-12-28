@@ -1,8 +1,5 @@
-import {
-  ProviderSetupError,
-  type ProviderAuthState,
-  type ProviderInstanceId,
-} from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ProviderSetupError, type ProviderAuthState } from "@noli/contracts/providerSetup";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";

@@ -1,4 +1,5 @@
-import type { AccountEndpoint, OrchestrationV2ProviderFailure } from "@noli/contracts";
+import type { AccountEndpoint } from "@noli/contracts/accounts";
+import type { OrchestrationV2ProviderFailure } from "@noli/contracts/orchestrationV2";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";

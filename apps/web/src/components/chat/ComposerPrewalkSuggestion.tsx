@@ -1,11 +1,7 @@
-import {
-  type ChatAttachment,
-  type MessageId,
-  type OrchestrationMessageContext,
-  type OrchestrationV2Run,
-  type RunId,
-  type ThreadId,
-} from "@noli/contracts";
+import type { MessageId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type { OrchestrationMessageContext } from "@noli/contracts/composerContext";
+import type { OrchestrationV2Run } from "@noli/contracts/orchestrationV2";
 import type { ThreadStructure } from "@noli/client-runtime/state/models";
 import { mSource, msg } from "gt-react";
 import { ListChecksIcon } from "lucide-react";

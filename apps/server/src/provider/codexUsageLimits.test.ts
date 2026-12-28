@@ -1,5 +1,5 @@
 import * as DateTime from "effect/DateTime";
-import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { exhaustedUsageWindow } from "@noli/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 

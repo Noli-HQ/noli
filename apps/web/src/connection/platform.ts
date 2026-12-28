@@ -21,11 +21,11 @@ import {
 import { bootstrapRemoteBearerSession } from "@noli/client-runtime/authorization";
 import { fetchRemoteEnvironmentDescriptor } from "@noli/client-runtime/environment";
 import { clearIssueCommentDraftsEnvironment } from "@noli/client-runtime/state/issues";
+import { AuthStandardClientScopes } from "@noli/contracts/auth";
 import {
-  AuthStandardClientScopes,
   type DesktopEnvironmentBootstrap,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
-} from "@noli/contracts";
+} from "@noli/contracts/ipc";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -34,7 +34,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { APP_VERSION } from "../branding";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";

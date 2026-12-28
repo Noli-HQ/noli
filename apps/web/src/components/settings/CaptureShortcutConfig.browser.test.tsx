@@ -1,8 +1,5 @@
-import {
-  DEFAULT_CLIENT_SETTINGS,
-  type DesktopCaptureConfigPreview,
-  type DesktopSnapShotState,
-} from "@noli/contracts";
+import type { DesktopCaptureConfigPreview, DesktopSnapShotState } from "@noli/contracts/ipc";
+import { DEFAULT_CLIENT_SETTINGS } from "@noli/contracts/settings";
 import { userEvent } from "vite-plus/test/browser";
 import { expect, it, vi } from "vite-plus/test";
 

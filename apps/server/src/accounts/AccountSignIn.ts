@@ -1,4 +1,4 @@
-import { accountIdOfInstance } from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";

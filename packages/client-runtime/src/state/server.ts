@@ -1,27 +1,32 @@
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { WS_METHODS } from "@noli/contracts/rpc";
+import type { ServerConfig, ServerFeatureFlags } from "@noli/contracts/server";
 import {
-  type EnvironmentId,
-  type ProjectId,
-  ProviderInstanceId,
   SERVER_SETTINGS_DEFAULTS_DIGEST,
-  type ServerConfig,
-  type ServerFeatureFlags,
-  applyWorkflowRunsUpdate,
   resolveProviderInstanceEnabledFor,
+  canReclaimDatabase,
   shouldRecommendDatabaseCompaction,
+} from "@noli/contracts/settings";
+import {
   USAGE_CONTRACT_VERSION,
   UsageSummary,
   type UsageSummaryInput,
+} from "@noli/contracts/usage";
+import {
+  applyWorkflowRunsUpdate,
   type WorkflowRunsAboutInput,
   type WorkflowRunsSnapshot,
-  WS_METHODS,
-} from "@noli/contracts";
+} from "@noli/contracts/workflow";
 import { KEYBINDINGS_DEFAULTS_DIGEST, mergeWithDefaultKeybindings } from "@noli/shared/keybindings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import {
   createAtomCommandScheduler,
@@ -528,7 +533,6 @@ export function createServerEnvironmentAtoms<R, E>(
     Atom.make((get) => {
       const settings = get(settingsValueAtom(environmentId));
       return {
-        enabled: settings?.mcpGatewayEnabled ?? false,
         mcpServers: settings?.mcpServers ?? null,
         secretProviders: settings?.secretProviders ?? null,
         revision: get(mcpGatewayRevision(environmentId)),
@@ -595,6 +599,11 @@ export function createServerEnvironmentAtoms<R, E>(
     tag: WS_METHODS.serverGetDatabaseStorage,
     idleTtlMs: 0,
   });
+  const reclaimDatabaseSpace = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:server:reclaim-database-space",
+    tag: WS_METHODS.serverReclaimDatabaseSpace,
+    concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
+  });
   // Keyed by a JSON array of environment ids so one notice can list every machine.
   const databaseCompactionRecommendations = Atom.family((environmentIdsKey: string) => {
     const sources = (JSON.parse(environmentIdsKey) as EnvironmentId[]).map((environmentId) => ({
@@ -608,7 +617,16 @@ export function createServerEnvironmentAtoms<R, E>(
           return result._tag === "Success" &&
             result.value !== null &&
             shouldRecommendDatabaseCompaction(result.value)
-            ? [{ environmentId, status: result.value }]
+            ? [
+                {
+                  environmentId,
+                  status: result.value,
+                  /** This client can start the repair. Otherwise the user runs the command. */
+                  reclaimable:
+                    canReclaimDatabase(result.value) &&
+                    get(reclaimDatabaseSpace.permissionAtom(environmentId)),
+                },
+              ]
             : [];
         })
         .sort((left, right) => right.status.reclaimableBytes - left.status.reclaimableBytes),
@@ -753,11 +771,7 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     databaseStorage,
     databaseCompactionRecommendations,
-    reclaimDatabaseSpace: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:reclaim-database-space",
-      tag: WS_METHODS.serverReclaimDatabaseSpace,
-      concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
-    }),
+    reclaimDatabaseSpace,
     storageCleanupReport: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:storage-cleanup-report",
       tag: WS_METHODS.serverGetStorageCleanupReport,
@@ -774,7 +788,7 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.toolsList,
       refreshTrigger: ({ environmentId }) => toolsListInputs(environmentId),
     }),
-    /** The environment's MCP servers, or a project's own, as the Labs gateway sees them. */
+    /** The environment's MCP servers, or a project's own, as the gateway sees them. */
     mcpGatewayServers: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:mcp-gateway-servers",
       tag: WS_METHODS.mcpGatewayServers,
@@ -1016,6 +1030,7 @@ export function createServerEnvironmentAtoms<R, E>(
         );
       }),
     }),
+    /** A finished year, so a saved answer is never read again. */
     resourceTelemetry: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:resource-telemetry",
       tag: WS_METHODS.subscribeResourceTelemetry,

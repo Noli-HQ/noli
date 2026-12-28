@@ -1,12 +1,12 @@
 // Agent steps in a linked environment: the same three operations, as that environment's Noli tools.
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitResult,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestratorMcp";
 import {
   fileBasename,
   isWindowsDrivePath,

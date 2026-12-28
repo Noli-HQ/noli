@@ -3,13 +3,10 @@ import type {
   AtomCommandOptions,
   AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
-import {
-  AuthOrchestrationOperateScope,
-  EnvironmentAuthorizationError,
-  type EnvironmentId,
-} from "@noli/contracts";
+import { AuthOrchestrationOperateScope, EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useMessages, msg } from "gt-react";
 
 import { readEnvironmentScope, readEnvironmentScopeDenied } from "./session";

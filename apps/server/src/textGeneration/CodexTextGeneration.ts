@@ -5,15 +5,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import {
-  DEFAULT_TEXT_GENERATION_REASONING_EFFORT,
-  type ModelSelection,
-  type ServerProvider,
-  TextGenerationError,
-  type UsageTokenTotals,
-} from "@noli/contracts";
+import { TextGenerationError } from "@noli/contracts/git";
+import { DEFAULT_TEXT_GENERATION_REASONING_EFFORT } from "@noli/contracts/model";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { UsageTokenTotals } from "@noli/contracts/usage";
 import type { CodexRuntimeSettings } from "../managedTools/managedExecutable.ts";
 import { resolveSpawnCommand } from "@noli/shared/shell";
 import { compareSemverVersions, parseSemver } from "@noli/shared/semver";

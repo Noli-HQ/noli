@@ -1,5 +1,6 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
-import { EnvironmentId, ProviderDriverKind, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
 import { composerTargetKey, useComposerDraftStore } from "../../composerDraftStore";

@@ -1,4 +1,5 @@
-import { CommandId, MessageId, type OrchestrationV2Command } from "@noli/contracts";
+import { CommandId, MessageId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2Command } from "@noli/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -24,7 +25,10 @@ export function limitRecoveryCommand(
   // An already-expired window reported with a fresh failure cannot start a retry loop.
   if (
     !Number.isFinite(resetMs) ||
-    resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt)
+    resetMs <=
+      DateTime.toEpochMillis(
+        thread.latestRunCompletedAt ?? thread.latestRunRequestedAt ?? thread.updatedAt,
+      )
   )
     return null;
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;

@@ -1,11 +1,7 @@
 import { pullRequestFilterProjects } from "@noli/client-runtime/pull-request-project-filter";
 import type { EnvironmentProject } from "@noli/client-runtime/state/models";
-import {
-  ISSUE_LIST_MAX_EXCLUDED_PROJECTS,
-  type EnvironmentId,
-  type IssueListInput,
-  type ProjectId,
-} from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { ISSUE_LIST_MAX_EXCLUDED_PROJECTS, type IssueListInput } from "@noli/contracts/issue";
 import type { IssueListTarget } from "@noli/client-runtime/state/issues";
 
 import { boundIssueFilterText } from "./issueListPreferences";

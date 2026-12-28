@@ -1,11 +1,11 @@
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerSettings } from "@noli/contracts/settings";
 import type {
-  ProviderInstanceId,
-  ServerSettings,
   UsageProviderKind,
   UsageReadError,
   UsageSource,
   UsageTokenTotals,
-} from "@noli/contracts";
+} from "@noli/contracts/usage";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
 

@@ -4,7 +4,7 @@ import {
   isModifierPairShortcut,
   type SnapShotModifier,
   type SnapShotShortcut,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 import { parseKeybindingShortcut } from "@noli/shared/keybindings";
 import { useMessages, useGT } from "gt-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";

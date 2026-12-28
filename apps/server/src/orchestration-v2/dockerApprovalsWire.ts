@@ -2,7 +2,7 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   DOCKER_APPROVAL_ASKS_CAPABILITY,
   DOCKER_APPROVALS_CAPABILITY,
-} from "@noli/contracts";
+} from "@noli/contracts/environment";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2ProjectedTurnItem,
@@ -12,7 +12,7 @@ import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 

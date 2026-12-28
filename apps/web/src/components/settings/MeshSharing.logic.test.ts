@@ -1,4 +1,4 @@
-import type { FleetPeerStatus, FleetView } from "@noli/contracts";
+import type { FleetPeerStatus, FleetView } from "@noli/contracts/fleet";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

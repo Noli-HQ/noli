@@ -5,16 +5,16 @@
  * keep the release they started on, which its lease keeps on disk.
  */
 import {
-  isQualifiedDriver,
   type ManagedToolInstallPhase,
   type ManagedToolKey,
   type ManagedToolOperation,
-  ManagedToolsError,
   type ManagedToolsInstallInput,
   type ManagedToolsState,
   type ManagedToolStatus,
-  type ProviderInstanceId,
-} from "@noli/contracts";
+  ManagedToolsError,
+} from "@noli/contracts/managedTools";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { isQualifiedDriver } from "@noli/contracts/qualifiedDrivers";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { configuredFeed } from "@noli/shared/updateFeed";
 import * as Cause from "effect/Cause";

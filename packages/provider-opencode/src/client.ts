@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { defineProviderClient } from "@noli/provider-core/client";
 
 import { OpenCodeSettings } from "./settings.ts";

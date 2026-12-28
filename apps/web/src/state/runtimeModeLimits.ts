@@ -1,4 +1,6 @@
-import type { EnvironmentId, ProviderInstanceId, ProviderRuntimeModeLimit } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderRuntimeModeLimit } from "@noli/contracts/server";
 import { createContext } from "react";
 
 import { useEnvironmentQuery } from "./query";

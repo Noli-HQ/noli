@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId, UsageDay } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { UsageDay } from "@noli/contracts/usage";
 import * as Effect from "effect/Effect";
 
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";

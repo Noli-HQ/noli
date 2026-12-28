@@ -1,4 +1,4 @@
-import type { ThreadId } from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 
 import { isBuiltInNetwork, isWithin } from "./DockerPolicy.ts";
 import { windowsSource } from "./DockerWindowsPaths.ts";

@@ -1,9 +1,7 @@
-import {
-  type FleetView,
-  type MeshPresence,
-  type MeshStatus,
-  resolveEnvironmentMachineKind,
-} from "@noli/contracts";
+import type { FleetView } from "@noli/contracts/fleet";
+import type { MeshStatus } from "@noli/contracts/mesh";
+import type { MeshPresence } from "@noli/contracts/meshPresence";
+import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 import { useGT } from "gt-react";
 import { useId, useState } from "react";
 

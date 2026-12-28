@@ -1,8 +1,6 @@
-import {
-  resolveOfficialAcpRegistryIconUrl,
-  type EnvironmentId,
-  type ProviderDriverKind,
-} from "@noli/contracts";
+import { resolveOfficialAcpRegistryIconUrl } from "@noli/contracts/acpRegistry";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import {

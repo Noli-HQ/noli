@@ -1,14 +1,16 @@
 import {
-  FORGEJO_MACHINE_LOGIN,
   canonicalForgeHosts,
+  type AccountId,
+  type SourceControlProfileKind,
+} from "@noli/contracts/accounts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import {
+  FORGEJO_MACHINE_LOGIN,
   forgejoDefaultKey,
   SourceControlProfileId,
   type ServerSettings,
-  type ProjectId,
-  type AccountId,
   type ServerSettingsPatch,
-  type SourceControlProfileKind,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 
 import { hostSecretReferences } from "./sourceControlHostSecrets.ts";
 import * as Context from "effect/Context";

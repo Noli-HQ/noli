@@ -1,6 +1,6 @@
 import { useMessages } from "gt-react";
 import { useLayoutEffect } from "react";
-import type { RunId } from "@noli/contracts";
+import type { RunId } from "@noli/contracts/baseSchemas";
 import type { ToolCallVisibility } from "@noli/contracts/settings";
 import type { TimelineEntry } from "../../session-logic";
 import {

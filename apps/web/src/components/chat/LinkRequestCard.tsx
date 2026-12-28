@@ -15,11 +15,9 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
-import type {
-  AuthMcpClientAccess,
-  EnvironmentId,
-  OrchestrationV2ProjectedTurnItem,
-} from "@noli/contracts";
+import type { AuthMcpClientAccess } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@noli/contracts/orchestrationV2";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, LinkIcon, MinusIcon, XIcon } from "lucide-react";
 import { useState } from "react";

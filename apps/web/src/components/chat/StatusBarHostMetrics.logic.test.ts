@@ -1,4 +1,4 @@
-import { CALM_HOST_PRESSURE } from "@noli/contracts";
+import { CALM_HOST_PRESSURE } from "@noli/contracts/resourceTelemetry";
 import { describe, expect, it } from "vite-plus/test";
 
 import { HOST_NETWORK_TRACE_FLOOR_BYTES } from "@noli/shared/brand/meter";

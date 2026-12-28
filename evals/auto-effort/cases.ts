@@ -1,4 +1,4 @@
-import type { EffortScaleLevel } from "@noli/contracts";
+import type { EffortScaleLevel } from "@noli/contracts/autoSelection";
 
 export interface AutoEffortCase {
   readonly id: string;

@@ -10,18 +10,18 @@ import {
   type VoiceInputState,
 } from "@noli/client-runtime/voice-input";
 import type { PreparedConnection } from "@noli/client-runtime/connection";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { EnvironmentInternalError } from "@noli/contracts/environmentHttp";
+import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@noli/contracts/settings";
 import type {
   CloudSpeechModelId,
   CloudSpeechProvider,
-  ClientSettings,
-  EnvironmentId,
   EnvironmentSpeechStatus,
   SpeechCustomWords,
   SpeechPostProcessingOptions,
   SpeechStreamText,
   SpeechTranscriptionOptions,
-} from "@noli/contracts";
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentInternalError } from "@noli/contracts";
+} from "@noli/contracts/speech";
 import { resolveSpeechVocabulary } from "@noli/shared/speech";
 import * as Schema from "effect/Schema";
 import { useEffect, useSyncExternalStore } from "react";

@@ -1,4 +1,5 @@
-import { type OrchestrationV2UserInputQuestion, TrimmedNonEmptyString } from "@noli/contracts";
+import { TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2UserInputQuestion } from "@noli/contracts/orchestrationV2";
 import type { AcpAdapterFlavor } from "@noli/provider-acp/server/adapter";
 import * as Schema from "effect/Schema";
 

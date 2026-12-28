@@ -1,4 +1,6 @@
-import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 
 import { FIRST_RUN_HARNESSES } from "./firstRunSteps.logic";
 

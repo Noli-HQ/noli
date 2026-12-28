@@ -7,6 +7,7 @@
 import {
   FLEET_USAGE_MAX_ROWS,
   FLEET_USAGE_PERIOD_MS,
+  FleetUsageError,
   type FleetUsageBucket,
   type FleetUsageCost,
   type FleetUsageCostKind,
@@ -15,8 +16,7 @@ import {
   type FleetUsageQuery,
   type FleetUsageSummary,
   type FleetUsageTokens,
-  FleetUsageError,
-} from "@noli/contracts";
+} from "@noli/contracts/fleetUsage";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import { planValues } from "@noli/shared/planValue";
 import * as Clock from "effect/Clock";

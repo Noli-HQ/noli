@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, ManagedToolKey } from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedToolKey } from "@noli/contracts/managedTools";
+import * as Atom from "effect/reactivity/Atom";
 import { useMessages } from "gt-react";
 
 import { environmentAtomList } from "../state/environmentAtomList";

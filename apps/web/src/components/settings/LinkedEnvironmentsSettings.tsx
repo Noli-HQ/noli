@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import type { EnvironmentId, PeerLinkSummary } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PeerLinkSummary } from "@noli/contracts/peerLink";
 import {
   isAtomCommandInterrupted,
   atomCommandFailureMessage,

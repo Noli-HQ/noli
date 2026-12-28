@@ -65,7 +65,6 @@ export const FLEET_PORTABLE_SETTINGS = [
   "workflowSkippedRunsKept",
   "promptSuggestionsEnabled",
   "backgroundCompactionEnabled",
-  "mcpGatewayEnabled",
   "disabledAgentMcpServers",
   "backgroundActivity",
   "backgroundActivityProfile",

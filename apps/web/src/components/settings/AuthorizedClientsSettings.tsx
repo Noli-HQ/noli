@@ -1,9 +1,9 @@
-import type { AuthClientMetadata, AuthEnvironmentScope } from "@noli/contracts";
+import type { AuthClientMetadata, AuthEnvironmentScope } from "@noli/contracts/auth";
 import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { memo } from "react";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useNowSecond } from "../../hooks/useNowSecond";
-import { formatElapsedDurationLabel } from "../../timestampFormat";
+import { formatCompactRelativeTime } from "@noli/client-runtime/relative-time";
 import type { ServerClientSessionRecord } from "~/environments/primary";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -78,7 +78,7 @@ function ConnectedDurationTooltip({ lastConnectedAt }: { lastConnectedAt: string
   const gt = useGT();
   const m = useMessages();
   const nowMs = useNowSecond();
-  return gt`Connected for ${{ duration: formatElapsedDurationLabel(lastConnectedAt, nowMs, m) }}`;
+  return gt`Connected for ${{ duration: formatCompactRelativeTime(lastConnectedAt, m, nowMs) }}`;
 }
 
 type ConnectedClientListRowProps = {

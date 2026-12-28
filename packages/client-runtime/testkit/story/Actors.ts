@@ -1,4 +1,5 @@
-import { EnvironmentId, type ServerConfigStreamEvent } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ServerConfigStreamEvent } from "@noli/contracts/server";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

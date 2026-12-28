@@ -3,20 +3,17 @@ import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import { PrimaryConnectionTarget } from "@noli/client-runtime/connection";
 import { chooseLoadBalancedEnvironment } from "@noli/client-runtime/load-balancing";
 import * as Option from "effect/Option";
-import type { VcsListRefsInput, VcsRef } from "@noli/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { VcsListRefsInput, VcsRef } from "@noli/contracts/git";
+import type { ProjectReadFileResult } from "@noli/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import type { EnvironmentPresentation } from "../../state/environments";
-import type { ProjectReadFileResult, ServerProvider } from "@noli/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
 import { createModelSelection } from "@noli/shared/model";
 import { DEFAULT_UNIFIED_SETTINGS } from "@noli/contracts/settings";
-import {
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-} from "@noli/contracts";
 import { threadContextRecord } from "@noli/shared/composerContextReferences";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -386,6 +383,38 @@ it.each([
     expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
   },
 );
+
+it("sends a fresh draft when the picker fills its base during the wait", async () => {
+  const { a, draftId, input, store } = fanoutSetup();
+  store.clearDraftThread(draftId);
+  store.setProjectDraftThreadId(scopeProjectRef(a, input.draftThread!.projectId), draftId, {
+    envMode: "worktree",
+  });
+  const page = Atom.make<AsyncResult.AsyncResult<{ refs: VcsRef[] }>>(AsyncResult.initial());
+  resources.listRefs.mockReturnValue(page);
+  const prepared = vi.fn();
+  await using screen = await render(
+    <Harness
+      input={{ ...input, automaticEnvironment: false, draftThread: store.getDraftSession(draftId) }}
+      onPrepared={prepared}
+    />,
+  );
+  await screen.getByRole("button", { name: "Send" }).click();
+  expect(prepared).not.toHaveBeenCalled();
+  await act(async () =>
+    store.setDraftThreadContext(draftId, { branch: "main", environmentSelection: "auto" }),
+  );
+  await act(async () =>
+    appAtomRegistry.set(
+      page,
+      AsyncResult.success({
+        refs: [{ name: "main", current: true, isDefault: true, worktreePath: null }],
+      }),
+    ),
+  );
+  await vi.waitFor(() => expect(prepared).toHaveBeenCalled());
+  expect(prepared).toHaveBeenCalledWith(true);
+});
 
 it("keeps a base picked before the draft rerenders", async () => {
   const { draftId, input, store } = fanoutSetup();

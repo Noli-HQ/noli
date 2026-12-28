@@ -3,12 +3,8 @@
  * binary). A session leases the active release for its whole life; probes and other short
  * work use the store's `current` path, which follows the active release across updates.
  */
-import type {
-  ClaudeSettings,
-  CodexSettings,
-  ManagedToolKey,
-  ManagedToolsState,
-} from "@noli/contracts";
+import type { ManagedToolKey, ManagedToolsState } from "@noli/contracts/managedTools";
+import type { ClaudeSettings, CodexSettings } from "@noli/contracts/settings";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

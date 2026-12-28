@@ -1,12 +1,12 @@
 import type { EnvironmentConnectionPhase } from "@noli/client-runtime/connection";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import {
   type MeshControllerPresence,
   type MeshPresence,
   type MeshServerReach,
-  type MeshStatus,
   meshControllerRole,
   meshServerReach,
-} from "@noli/contracts";
+} from "@noli/contracts/meshPresence";
 
 /**
  * What this machine saw of a controller. Without its server's presence (still loading, or an

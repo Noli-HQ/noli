@@ -3,7 +3,7 @@ import type {
   PullRequestReviewGuideExcerpt,
   PullRequestReviewGuideResult,
   PullRequestReviewGuideStop,
-} from "@noli/contracts";
+} from "@noli/contracts/pullRequestReviewGuide";
 import { quoteGitPatchPath } from "@noli/shared/gitPatchPath";
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";

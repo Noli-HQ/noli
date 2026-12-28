@@ -1,14 +1,12 @@
-import {
-  type AccountRecord,
-  AccountId,
-  type ManagedToolKey,
-  type ManagedToolOperation,
-  type ManagedToolStatus,
-  type MeshStatus,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import { type AccountRecord, AccountId } from "@noli/contracts/accounts";
+import type {
+  ManagedToolKey,
+  ManagedToolOperation,
+  ManagedToolStatus,
+} from "@noli/contracts/managedTools";
+import type { MeshStatus } from "@noli/contracts/mesh";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

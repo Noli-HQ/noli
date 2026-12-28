@@ -1,5 +1,5 @@
 import { rankComposerModelMentions } from "@noli/client-runtime/composer-model-mentions";
-import type { ProviderInstanceId } from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";

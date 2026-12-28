@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@noli/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import {
   dismissProviderStatusBannerForSession,
   getProviderStatusBannerKey,
@@ -105,5 +106,17 @@ describe("welcomeSetupFor", () => {
     expect(
       welcomeSetupFor({ ...antigravity, ...signedOut, status: "warning", setup: canSetUp }),
     ).toBe("signIn");
+  });
+
+  it("does not offer setup before the provider's first check has finished", () => {
+    const notCheckedYet = {
+      installed: false,
+      version: null,
+      status: "warning",
+      auth: { status: "unknown" },
+      message: "Claude provider status has not been checked in this session yet.",
+      setup: { canInstall: true, canAuthenticate: true },
+    } as const;
+    expect(welcomeSetupFor({ ...provider, ...notCheckedYet })).toBe(null);
   });
 });

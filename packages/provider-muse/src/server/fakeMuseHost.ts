@@ -1,12 +1,8 @@
 import type { ProcessExit } from "@muse-code/sdk";
-import {
-  type ModelSelection,
-  type OrchestrationV2ProviderThread,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ThreadId,
-} from "@noli/contracts";
+import { ProviderSessionId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { OrchestrationV2ProviderThread } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as AdapterHarness from "@noli/provider-testing/adapterHarness";
 import * as HostProcess from "@noli/shared/HostProcess";

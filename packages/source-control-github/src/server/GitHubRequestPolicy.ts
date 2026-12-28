@@ -1,5 +1,5 @@
 import { normalizeHost } from "@noli/source-control-core/server/pullRequestUtils";
-import { SourceControlProviderKind } from "@noli/contracts";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

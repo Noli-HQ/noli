@@ -11,17 +11,9 @@ import {
   CheckpointScopeId,
   ContextHandoffId,
   MessageId,
-  type ModelSelection,
-  type OrchestrationV2DelegatedFrom,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadShellSnapshot,
   NodeId,
   PlanId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -30,9 +22,18 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+} from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import {
+  type OrchestrationV2DelegatedFrom,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadShellSnapshot,
   isLiveSubagentShell,
   isListedThreadLineage,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
@@ -12739,7 +12740,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           projectionStore,
           (yield* projectionStore.getThreadRecords(targetThreadId, [])).thread,
         );
-        assert.deepEqual(visibleTexts(handoff.map((item) => ({ item }))), expected.slice(0, -1));
+        assert.deepEqual(
+          visibleTexts(handoff.flatMap((item) => ("unread" in item ? [] : [{ item }]))),
+          expected.slice(0, -1),
+        );
         const target = yield* projectionStore.getThreadProjection(targetThreadId);
         assert.deepEqual(visibleTexts(target.visibleTurnItems), expected);
         const page = yield* projectionStore.getTimelinePage(targetThreadId, {

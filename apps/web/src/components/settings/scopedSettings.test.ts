@@ -1,13 +1,12 @@
+import { EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { FleetView } from "@noli/contracts/fleet";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
-  EnvironmentAuthorizationError,
-  EnvironmentId,
-  type FleetView,
-  ProjectId,
-  ProviderInstanceId,
   type ServerSettings,
   type ServerSettingsPatch,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { applyServerSettingsPatch } from "@noli/shared/serverSettings";
 import * as Cause from "effect/Cause";
@@ -155,6 +154,20 @@ describe("scoped settings targets", () => {
       serverWrites: [],
       unavailableReason: "Connect Offline to save this setting.",
     });
+  });
+
+  it("reports config pending only until a selected environment has its first config", () => {
+    const pending = (target: Parameters<typeof selectScopedSettingsEnvironments>[1][number]) =>
+      selectScopedSettingsEnvironments(
+        resolveSettingsScope({ machine: target.environmentId }, [], [target]),
+        [target],
+        null,
+      ).configPending;
+    expect(pending(loading)).toBe(true);
+    expect(pending({ ...offline, connection: { phase: "connecting" } })).toBe(true);
+    expect(pending({ ...loading, connection: { phase: "reconnecting" } })).toBe(false);
+    expect(pending(offline)).toBe(false);
+    expect(selectScopedSettingsEnvironments(all, environments, null).configPending).toBe(false);
   });
 
   it("resolves each member's effective settings and source at project scope", () => {

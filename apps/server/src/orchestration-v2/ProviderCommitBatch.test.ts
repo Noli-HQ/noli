@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import { MessageId, ProviderDriverKind, ProviderTurnId, ThreadId } from "@noli/contracts";
+import { MessageId, ProviderTurnId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import * as KeyedLock from "@noli/shared/KeyedLock";
 import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";

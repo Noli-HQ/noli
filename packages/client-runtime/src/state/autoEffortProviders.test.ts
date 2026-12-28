@@ -1,13 +1,11 @@
-import {
-  AUTO_EFFORT_CHOICE_ID,
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerConfig,
-} from "@noli/contracts";
+import { AUTO_EFFORT_CHOICE_ID } from "@noli/contracts/autoSelection";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerConfig } from "@noli/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { autoEffortProvidersAtom } from "./autoEffortProviders.ts";
 

@@ -3,11 +3,8 @@
  * cools the run's account as its reason says, and a run that completes clears it. A credential
  * that changes lifts the account's refused sign-in.
  */
-import {
-  type AccountId,
-  accountIdOfInstance,
-  type OrchestrationV2DomainEvent,
-} from "@noli/contracts";
+import { type AccountId, accountIdOfInstance } from "@noli/contracts/accounts";
+import type { OrchestrationV2DomainEvent } from "@noli/contracts/orchestrationV2";
 import { sameModelNames } from "@noli/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

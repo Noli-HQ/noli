@@ -1,4 +1,5 @@
-import { ProviderDriverKind, type ServerProvider } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Effect from "effect/Effect";

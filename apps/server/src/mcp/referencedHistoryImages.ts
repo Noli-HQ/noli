@@ -1,10 +1,10 @@
-import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@noli/contracts";
+import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@noli/contracts/chatAttachment";
 import { imageMimeTypeFromBytes } from "@noli/shared/image";
 import * as Base64 from "effect/encoding/Base64";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { McpSchema } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
 
 /** The bound on one result frame, as on a prompt. */
 const MAX_FRAME_BYTES = 30 * 1024 * 1024;

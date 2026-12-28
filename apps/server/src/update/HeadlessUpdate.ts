@@ -7,11 +7,8 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
-import {
-  type DesktopAppUpdateStatus,
-  type MeshUpdateStatus,
-  meshUpdateRunning,
-} from "@noli/contracts";
+import { type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts/mesh";
+import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { extractUpdateArchive, isUpdateArchiveError } from "@noli/shared/updateArchive";
@@ -38,7 +35,8 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";

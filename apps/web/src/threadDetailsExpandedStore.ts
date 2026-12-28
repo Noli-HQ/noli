@@ -1,5 +1,5 @@
 import { scopedThreadKey } from "@noli/client-runtime/environment";
-import type { ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { useSyncExternalStore } from "react";
 
 import { createMemoryStorage } from "./lib/storage";

@@ -3,15 +3,14 @@
  * this machine's `fleet.secrets` grant and carry no veto from an authorised signer. The lease is
  * data only here; its holder's refresher acts on it.
  */
+import { AccountId, AccountKind } from "@noli/contracts/accounts";
 import {
-  AccountId,
-  AccountKind,
   FLEET_MAX_PAGE_OPS,
   FLEET_SECRETS_DOMAIN,
+  canonicalJson,
   type FleetOpId,
   type FleetOperation,
-  canonicalJson,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

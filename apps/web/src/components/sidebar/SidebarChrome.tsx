@@ -7,6 +7,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentStageLabel } from "../../environmentStageLabel";
 import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
+
 import { shortcutLabelForCommand } from "../../keybindings";
 import {
   navigateHistory,
@@ -176,7 +177,8 @@ function SidebarUtilityItem({
   onClick: () => void;
 }) {
   return (
-    <SidebarMenuItem className="shrink-0">
+    // Shrinks only when the footer row runs out of room.
+    <SidebarMenuItem className="min-w-0 *:max-w-full">
       <SharedTooltipTrigger
         render={
           <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">

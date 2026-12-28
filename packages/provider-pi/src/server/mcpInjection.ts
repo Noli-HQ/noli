@@ -1,4 +1,4 @@
-import { trimUnescapedCliArgEdges } from "@noli/contracts";
+import { trimUnescapedCliArgEdges } from "@noli/contracts/baseSchemas";
 import { tokenizeCliArgs } from "@noli/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

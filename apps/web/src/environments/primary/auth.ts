@@ -8,14 +8,17 @@ import type {
   AuthClientMetadata,
   AuthEnvironmentScope,
   ServerAuthSessionMethod,
-  AuthSessionId,
   AuthSessionState,
-} from "@noli/contracts";
-import { EnvironmentHttpCommonError, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@noli/contracts";
-import type { EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType } from "@noli/contracts";
+} from "@noli/contracts/auth";
+import type { AuthSessionId } from "@noli/contracts/baseSchemas";
+import {
+  EnvironmentHttpCommonError,
+  type EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType,
+} from "@noli/contracts/environmentHttp";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@noli/contracts/ipc";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { HttpClientError } from "effect/http";
+import * as HttpClientError from "effect/http/HttpClientError";
 
 import {
   getPairingTokenFromUrl,

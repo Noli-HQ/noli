@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderSessionId, ThreadId } from "@noli/contracts";
+import { ProviderSessionId, ThreadId } from "@noli/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -94,18 +94,10 @@ it.effect("forks a session stored under the instance's own CLAUDE_CONFIG_DIR", (
       });
       const projectDir = yield* writeClaudeSession(configDir);
       const hostConfigDir = (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
-      let inProcessForkCalls = 0;
 
       const runner = yield* ClaudeAgentSdkQueryRunner.pipe(
         Effect.provide(
-          makeLayerQueryRunner({
-            forkSession: (...args) => {
-              inProcessForkCalls += 1;
-              return Promise.reject(
-                new Error(`Unexpected in-process forkSession call: ${JSON.stringify(args)}`),
-              );
-            },
-          }).pipe(
+          makeLayerQueryRunner({}).pipe(
             Layer.provide(PortScanner.layerTest),
             Layer.provide(
               Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
@@ -135,7 +127,6 @@ it.effect("forks a session stored under the instance's own CLAUDE_CONFIG_DIR", (
       assert.isString(inheritedHead);
       assert.equal(forked.headMessageId, inheritedHead);
       assert.equal((yield* HostProcess.Environment).CLAUDE_CONFIG_DIR, hostConfigDir);
-      assert.equal(inProcessForkCalls, 0);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

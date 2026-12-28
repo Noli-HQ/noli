@@ -1,11 +1,13 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+} from "@noli/contracts/orchestrationV2";
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderSession,
   type ProviderInstanceId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/providerInstance";
 import type * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
@@ -15,7 +17,7 @@ import type * as CodexClient from "effect-codex-app-server/client";
 import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
-import type * as FileSystem from "effect/FileSystem";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -156,6 +158,8 @@ export interface CodexAppServerClientFactoryShape {
   readonly open: (input: CodexAppServerClientOpenInput) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"] & {
       readonly windowsShellThreads?: Effect.Effect<ReadonlyArray<string>>;
+      /** Remembers the running program's file. The inner effect tells whether it is gone since. */
+      readonly watchProgram?: Effect.Effect<Effect.Effect<boolean>>;
     },
     ProviderAdapter.ProviderAdapterOpenSessionError,
     Scope.Scope
@@ -196,6 +200,7 @@ export const layerAppServerClientFactory: Layer.Layer<
   CodexAppServerClientFactory,
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const fileSystem = yield* FileSystem.FileSystem;
     const eventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
@@ -229,6 +234,7 @@ export const layerAppServerClientFactory: Layer.Layer<
         ).pipe(
           Effect.provideService(ManagedToolStore.ManagedToolStore, store),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(ProviderEventLoggers.ProviderEventLoggers, eventLoggers),
           Effect.provideService(AgentScope, agentScope),
           Effect.provideService(PortScanner.PortDiscovery, portDiscovery),
@@ -237,3 +243,9 @@ export const layerAppServerClientFactory: Layer.Layer<
     });
   }),
 );
+
+export function enabledSkillNames(
+  skills: ReadonlyArray<{ readonly name: string; readonly enabled: boolean }>,
+): ReadonlySet<string> {
+  return new Set(skills.flatMap((skill) => (skill.enabled ? [skill.name] : [])));
+}

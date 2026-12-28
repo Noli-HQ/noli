@@ -1,9 +1,6 @@
-import {
-  ENVIRONMENT_NAME_MAX_LENGTH,
-  EnvironmentId,
-  PeerLinkError,
-  type PeerLinkSummary,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ENVIRONMENT_NAME_MAX_LENGTH } from "@noli/contracts/environment";
+import { PeerLinkError, type PeerLinkSummary } from "@noli/contracts/peerLink";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

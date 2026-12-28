@@ -1,16 +1,13 @@
 import { assert, it } from "@effect/vitest";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
 import {
-  AccountId,
-  type AccountRecord,
-  accountInstanceId,
-  ProviderDriverKind,
-  type ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
   ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

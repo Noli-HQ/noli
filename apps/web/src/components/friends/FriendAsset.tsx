@@ -1,5 +1,7 @@
 import type { FriendTarget } from "@noli/client-runtime/state/friends";
-import type { FriendAssetInput, OrchestrationV2TurnItem, TurnItemId } from "@noli/contracts";
+import type { TurnItemId } from "@noli/contracts/baseSchemas";
+import type { FriendAssetInput } from "@noli/contracts/friends";
+import type { OrchestrationV2TurnItem } from "@noli/contracts/orchestrationV2";
 import { imageMimeTypeFromBytes } from "@noli/shared/image";
 import { chatMarkdownImageSources } from "@noli/shared/markdownPipeline";
 import { useState, useEffect, useRef } from "react";

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { DEFAULT_TERMINAL_ID } from "@noli/contracts";
+import { DEFAULT_TERMINAL_ID } from "@noli/contracts/terminal";
 
 import { nextTerminalId } from "./terminalLabels.ts";
 

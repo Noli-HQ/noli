@@ -1,4 +1,4 @@
-import type { UsageProviderKind } from "@noli/contracts";
+import type { UsageProviderKind } from "@noli/contracts/usage";
 import type { TranscriptUsageFormat } from "@noli/provider-core/server/usage";
 import { piUsageFormat } from "@noli/provider-pi/server/usage";
 import { grokUsageFormat } from "./grokTranscriptUsage.ts";

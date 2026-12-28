@@ -1,4 +1,4 @@
-import type { CreditBalance } from "@noli/contracts";
+import type { CreditBalance } from "@noli/contracts/creditBalance";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

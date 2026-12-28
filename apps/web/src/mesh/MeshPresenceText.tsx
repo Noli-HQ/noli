@@ -1,12 +1,12 @@
 import { type EnvironmentPresentation } from "@noli/client-runtime/connection";
-import {
-  type EnvironmentMachineKind,
-  type MeshControllerPresence,
-  type MeshDeviceRole,
-  type MeshPresence,
-  type MeshStatus,
-  resolveEnvironmentMachineKind,
-} from "@noli/contracts";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { MeshStatus } from "@noli/contracts/mesh";
+import type {
+  MeshControllerPresence,
+  MeshDeviceRole,
+  MeshPresence,
+} from "@noli/contracts/meshPresence";
+import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 import { msg, useGT, useMessages } from "gt-react";
 import { SmartphoneIcon, type LucideProps } from "lucide-react";
 

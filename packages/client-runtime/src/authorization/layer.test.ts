@@ -1,4 +1,5 @@
-import { EnvironmentId, ORCHESTRATION_PROTOCOL_VERSION } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@noli/contracts/environment";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

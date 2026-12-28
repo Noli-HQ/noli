@@ -2,7 +2,7 @@ import {
   type DpopVerificationFailureCode as DpopVerificationFailureCodeType,
   verifyDpopProof,
 } from "@noli/shared/dpop";
-import type { DpopFailureReason } from "@noli/contracts";
+import type { DpopFailureReason } from "@noli/contracts/baseSchemas";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

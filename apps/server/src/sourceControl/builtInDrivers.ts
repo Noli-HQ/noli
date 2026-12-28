@@ -1,6 +1,6 @@
 import { routeDriver } from "./routeDriver.ts";
 import * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
-import type { SourceControlProviderKind } from "@noli/contracts";
+import type { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import type {
   SourceControlDriver,
   SourceControlDriverInstance,

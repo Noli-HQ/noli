@@ -1,8 +1,5 @@
-import type {
-  ClientConnectionMethod,
-  EnvironmentId,
-  ExecutionEnvironmentDescriptor,
-} from "@noli/contracts";
+import type { ClientConnectionMethod, EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@noli/contracts/environment";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

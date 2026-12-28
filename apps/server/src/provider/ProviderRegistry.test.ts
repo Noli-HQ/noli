@@ -21,18 +21,17 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
-  EnvironmentId,
-  ClaudeSettings,
-  CodexSettings,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ServerProvider,
   type ServerProviderSlashCommand,
   type ServerProviderUpdateState,
-} from "@noli/contracts";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+} from "@noli/contracts/server";
+import { ClaudeSettings, CodexSettings } from "@noli/contracts/settings";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { WindowsShellEnvironment } from "@noli/shared/shell";
 import { createModelCapabilities } from "@noli/shared/model";

@@ -1,10 +1,8 @@
 import { resolveProviderProbeTimeoutMs } from "@noli/provider-core/server/snapshotProbe";
-import {
-  CodexSettings,
-  ProviderDriverKind,
-  ProviderSetupError,
-  TextGenerationError,
-} from "@noli/contracts";
+import { TextGenerationError } from "@noli/contracts/git";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
+import { CodexSettings } from "@noli/contracts/settings";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -20,8 +18,8 @@ import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
-import { HttpClient } from "effect/http";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HttpClient from "effect/http/HttpClient";
 
 import type * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
@@ -33,6 +31,7 @@ import { turnScopedSelectionTransition } from "@noli/provider-core/server/select
 import {
   codexViewedIdlePolicy,
   CodexProviderCapabilities,
+  enabledSkillNames,
   type CodexAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -78,6 +77,7 @@ import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
+  withCodexSqliteHome,
 } from "./CodexHomeLayout.ts";
 import { makeCodexCliAuth } from "../CodexCliAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
@@ -151,9 +151,10 @@ export const CodexDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
     // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
-    const processEnv = stripAppImageRuntimeEnv(yield* HostProcess.Environment);
+    const hostEnv = stripAppImageRuntimeEnv(yield* HostProcess.Environment);
     const stateDir = (yield* ServerConfig.ServerConfig).stateDir;
     const homeLayout = yield* resolveCodexHomeLayout(stateDir, instanceId);
+    const processEnv = withCodexSqliteHome(homeLayout, hostEnv);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
     const continuationIdentity = codexContinuationIdentity(homeLayout);
     const accountApiKey = yield* readAccountApiKey(CODEX_API_KEY_NAMESPACE, instanceId).pipe(
@@ -241,6 +242,7 @@ export const CodexDriver: ProviderDriver<
         makeManualOnlyProviderMaintenanceCapabilities({ provider: DRIVER_KIND, packageName: null }),
       );
 
+    const skillNamesByCwd = new Map<string, ReadonlySet<string>>();
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
@@ -248,6 +250,7 @@ export const CodexDriver: ProviderDriver<
       viewedIdlePolicy: () => codexViewedIdlePolicy(Deferred.await(login.changed)),
       getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+      hasNeedsOwnTurn: true,
       loadModule: () => import("../../orchestration-v2/Adapters/CodexAdapter.ts"),
       create: ({ createCodexAdapter }) =>
         createCodexAdapter(
@@ -281,6 +284,7 @@ export const CodexDriver: ProviderDriver<
                   ),
                 }
               : {}),
+            skillNamesByCwd,
           },
         ),
     });
@@ -422,6 +426,9 @@ export const CodexDriver: ProviderDriver<
                   cwd,
                   environment: processEnv,
                 }),
+              ),
+              Effect.tap((skills) =>
+                Effect.sync(() => skillNamesByCwd.set(cwd, enabledSkillNames(skills))),
               ),
               Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv)),
             ),

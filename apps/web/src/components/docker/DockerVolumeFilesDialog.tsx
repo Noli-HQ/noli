@@ -4,7 +4,7 @@ import type {
   DockerVolumeFile,
   DockerVolumeListing,
   DockerVolumeRef,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as DateTime from "effect/DateTime";
 import { T, useGT, Var } from "gt-react";
 import {

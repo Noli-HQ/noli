@@ -7,7 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { DesktopUpdateInstallChannel } from "@noli/contracts";
+import type { DesktopUpdateInstallChannel } from "@noli/contracts/desktopUpdate";
 import { currentUpdateTarget, type UpdateTarget } from "@noli/shared/updateManifest";
 import { msg } from "gt-i18n";
 

@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
 
 /** A machine's first-run choices, kept per client like the Welcome page's project choices. */

@@ -2,18 +2,13 @@
  * Noli once offered "Auto" as a thread's model. An older client, a saved default or a thread that
  * never ran can still name it; each runs on the default model.
  */
-import {
-  ANY_ACCOUNT_DRIVERS,
-  anyAccountInstanceId,
-  isProviderAvailable,
-  type ModelSelection,
-  type OrchestrationV2ServerCommand,
-  type ProjectId,
-  RETIRED_AUTO_MODEL_INSTANCE_ID,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsValue,
-  type ThreadId,
-} from "@noli/contracts";
+import { ANY_ACCOUNT_DRIVERS, anyAccountInstanceId } from "@noli/contracts/accountRouting";
+import { RETIRED_AUTO_MODEL_INSTANCE_ID } from "@noli/contracts/autoSelection";
+import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { OrchestrationV2ServerCommand } from "@noli/contracts/orchestrationV2";
+import { isProviderAvailable, type ServerProvider } from "@noli/contracts/server";
+import type { ServerSettings as ServerSettingsValue } from "@noli/contracts/settings";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

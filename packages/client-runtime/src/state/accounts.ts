@@ -1,12 +1,11 @@
-import {
-  forgejoDefaultKey,
-  isSourceControlProfileKind,
-  type EnvironmentId,
-  type ServerConfig,
-  WS_METHODS,
-} from "@noli/contracts";
+import { isSourceControlProfileKind } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { WS_METHODS } from "@noli/contracts/rpc";
+import type { ServerConfig } from "@noli/contracts/server";
+import { forgejoDefaultKey } from "@noli/contracts/settings";
 import * as Equal from "effect/Equal";
-import { Atom, AsyncResult } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import {

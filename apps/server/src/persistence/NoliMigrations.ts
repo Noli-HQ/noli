@@ -15,6 +15,7 @@ import Migration0004 from "./NoliMigrations/004_DockerAccess.ts";
 import Migration0005 from "./NoliMigrations/005_DockerLifecycle.ts";
 import Migration0006 from "./NoliMigrations/006_DockerImageIntermediates.ts";
 import Migration0007 from "./NoliMigrations/007_DockerHelpers.ts";
+import Migration0008 from "./NoliMigrations/008_SharedThreads.ts";
 import { backupBeforeMigrating, releaseBackup, reuseBackup } from "./PreMigrationBackup.ts";
 
 /**
@@ -30,6 +31,7 @@ const noliMigrationEntries = [
   [5, "DockerLifecycle", Migration0005],
   [6, "DockerImageIntermediates", Migration0006],
   [7, "DockerHelpers", Migration0007],
+  [8, "SharedThreads", Migration0008],
 ] as const;
 
 export const noliMigrationManifest = noliMigrationEntries.map(([id, name]) => [id, name] as const);
@@ -42,14 +44,21 @@ const latestNoliMigrationId = Math.max(...noliMigrationManifest.map(([id]) => id
  * upstream v0.1.17 uses for other migrations. Closed: a new migration never joins this list.
  */
 const LEGACY_ID_OFFSET = 135;
-const LEGACY_ROWS = noliMigrationManifest
+const PRE_SPLIT_ROWS = noliMigrationManifest
   .slice(0, 7)
   .map(([id, name]) => ({ id: id + LEGACY_ID_OFFSET, name }));
 
+// Staging used 165 for the Friends index. Run the idempotent step in order even if
+// this database has yet to run the earlier Noli steps.
+const SHARED_THREADS_ROW = { id: 165, name: "SharedThreads" };
+
 type MigrationRow = { readonly id: number; readonly name: string };
 
+const isPreSplitRow = (row: MigrationRow) =>
+  PRE_SPLIT_ROWS.some((legacy) => legacy.id === row.id && legacy.name === row.name);
+
 const isLegacyRow = (row: MigrationRow) =>
-  LEGACY_ROWS.some((legacy) => legacy.id === row.id && legacy.name === row.name);
+  isPreSplitRow(row) || (row.id === SHARED_THREADS_ROW.id && row.name === SHARED_THREADS_ROW.name);
 
 const recordedIn = Effect.fn("NoliMigrations.recordedIn")(function* (table: string) {
   const sql = yield* SqlClient.SqlClient;
@@ -76,7 +85,11 @@ const adoptLegacyRows = Effect.fn("NoliMigrations.adoptLegacyRows")(function* ()
     Effect.gen(function* () {
       // An empty run only creates the ledger.
       yield* runNoli({ loader: Migrator.fromRecord({}), table: LEDGER });
-      for (const { id, name } of LEGACY_ROWS) {
+      yield* sql`
+        DELETE FROM effect_sql_migrations
+        WHERE migration_id = ${SHARED_THREADS_ROW.id} AND name = ${SHARED_THREADS_ROW.name}
+      `;
+      for (const { id, name } of PRE_SPLIT_ROWS) {
         yield* sql`
           INSERT INTO ${sql(LEDGER)} (migration_id, created_at, name)
           SELECT migration_id - ${LEGACY_ID_OFFSET}, created_at, name FROM effect_sql_migrations
@@ -191,7 +204,7 @@ const pendingWork = Effect.fn("NoliMigrations.pendingWork")(function* (through?:
   const recorded = yield* recordedIn("effect_sql_migrations");
   const noliId = highest(yield* recordedIn(LEDGER));
   const adopt = recorded.some(isLegacyRow);
-  const adoptedId = Math.max(noliId, highest(recorded.filter(isLegacyRow)) - LEGACY_ID_OFFSET);
+  const adoptedId = Math.max(noliId, highest(recorded.filter(isPreSplitRow)) - LEGACY_ID_OFFSET);
   const toUpstream = through ?? Migrations.BUILD_MIGRATION_HEAD;
   return {
     recorded,

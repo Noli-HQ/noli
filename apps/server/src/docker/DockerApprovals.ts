@@ -1,23 +1,27 @@
 // oxlint-disable effecttsgo/node-builtin-import -- request and item IDs are random UUIDs.
 import {
   CommandId,
-  DockerApprovalUnavailable,
   NodeId,
   RuntimeRequestId,
   TurnItemId,
+  type ProjectId,
+  type RunId,
+  type ThreadId,
+} from "@noli/contracts/baseSchemas";
+import {
+  DockerApprovalUnavailable,
   type DockerApprovalAnswer,
   type DockerApprovalDetail,
   type DockerPolicy,
   type DockerPolicyRule,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2ExecutionNode,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2TurnItem,
-  type ProjectId,
-  type ProviderApprovalDecision,
-  type RunId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
+import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

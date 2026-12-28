@@ -1,10 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import type {
-  EnvironmentId,
-  ThreadId,
-  ThreadReferenceId,
-  ThreadReferenceState,
-} from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ThreadReferenceId, ThreadReferenceState } from "@noli/contracts/threadReferences";
 import { useGT } from "gt-react";
 import { RadioIcon } from "lucide-react";
 import { use, useRef, useState } from "react";

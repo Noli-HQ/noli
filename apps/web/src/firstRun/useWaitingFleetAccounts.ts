@@ -1,11 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  type AccountRecord,
-  accountInstanceId,
-  type EnvironmentId,
-  type ServerProvider,
-} from "@noli/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { type AccountRecord, accountInstanceId } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ServerProvider } from "@noli/contracts/server";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { fleet } from "../mesh/fleet";
 import { accounts } from "../state/accounts";

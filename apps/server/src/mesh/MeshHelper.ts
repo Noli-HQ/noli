@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- resolves the bundled helper path synchronously, before any layer runs.
 import * as NodePath from "node:path";
 
-import { managedCapabilityDenial } from "@noli/contracts";
+import { managedCapabilityDenial } from "@noli/contracts/managedPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { compareSemverVersions } from "@noli/shared/semver";
 import * as Context from "effect/Context";

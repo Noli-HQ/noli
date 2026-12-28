@@ -1,4 +1,4 @@
-import { ThreadReferenceError } from "@noli/contracts";
+import { ThreadReferenceError } from "@noli/contracts/threadReferences";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

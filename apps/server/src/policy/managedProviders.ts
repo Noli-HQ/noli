@@ -1,20 +1,25 @@
+import type {
+  ManagedProviderInstance,
+  ManagedProviderLimits,
+  ManagedPolicySummary,
+} from "@noli/contracts/managedPolicy";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type ProviderInstanceConfig,
+  type ProviderInstanceId,
+} from "@noli/contracts/providerInstance";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import {
   AntigravitySettings,
   ClaudeSettings,
   CodexSettings,
-  defaultInstanceIdForDriver,
   disallowedProviderMessage,
-  type ManagedProviderInstance,
-  type ManagedProviderLimits,
-  type ManagedPolicySummary,
-  ProviderDriverKind,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
   resolveProviderInstanceEnabled,
-  type RuntimeMode,
   type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 import { acpRegistryClient } from "@noli/provider-acp-registry/client";
+import { copilotClient } from "@noli/provider-copilot/client";
 import { cursorClient } from "@noli/provider-cursor/client";
 import { fxClient } from "@noli/provider-fx/client";
 import { kiroClient } from "@noli/provider-kiro/client";
@@ -42,6 +47,7 @@ const known = (
   ] as const;
 
 const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
+  copilotClient,
   cursorClient,
   fxClient,
   kiroClient,
@@ -308,6 +314,12 @@ export function makeManagedProviders(
         : null,
       reviewGuideModelSelection: allowedSelection(settings, settings.reviewGuideModelSelection)
         ? settings.reviewGuideModelSelection
+        : null,
+      speechPostProcessingModelSelection: allowedSelection(
+        settings,
+        settings.speechPostProcessingModelSelection,
+      )
+        ? settings.speechPostProcessingModelSelection
         : null,
     };
     cache.set(settings, result);

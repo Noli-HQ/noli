@@ -1,4 +1,5 @@
-import { ANY_ACCOUNT_DRIVERS, ProviderDriverKind, ProviderInstanceId } from "@noli/contracts";
+import { ANY_ACCOUNT_DRIVERS } from "@noli/contracts/accountRouting";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

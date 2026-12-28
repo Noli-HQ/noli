@@ -1,5 +1,5 @@
 import { pullRequestChecksRefreshIntervalMs } from "@noli/client-runtime/pull-request-checks";
-import type { PullRequestCheck } from "@noli/contracts";
+import type { PullRequestCheck } from "@noli/contracts/pullRequest";
 
 import { useLiveRefresh } from "./useLiveRefresh";
 

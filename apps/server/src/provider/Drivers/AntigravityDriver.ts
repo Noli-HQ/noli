@@ -1,14 +1,12 @@
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
-import {
-  accountIdOfInstance,
-  ANTIGRAVITY_DEFAULT_MODEL,
-  AntigravitySettings,
-  ProviderDriverKind,
-  ProviderSetupError,
-  RuntimeMode,
-  type ServerProviderUsageLimits,
-  settingsSecretLiteral,
-} from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@noli/contracts/model";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { RuntimeMode } from "@noli/contracts/providerPolicy";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
+import { AntigravitySettings } from "@noli/contracts/settings";
+import { settingsSecretLiteral } from "@noli/contracts/settingsSecretValue";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSelfInvocation } from "@noli/shared/nodeRuntime";
@@ -171,7 +169,6 @@ export const AntigravityDriver: ProviderDriver<
     config,
   }) {
     const digest = yield* Digest.Digest;
-    const random = yield* SecureRandom.SecureRandom;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -516,7 +513,7 @@ export const AntigravityDriver: ProviderDriver<
         childProcessSpawner: spawner,
         spawn,
         profileMcpNames,
-      }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+      });
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         const refused = yield* runtimeIncompatibility(
           (yield* runtime.initialize()).agentInfo?.version,
@@ -925,9 +922,11 @@ export const AntigravityDriver: ProviderDriver<
         return yield* makeAntigravityAdapter({
           instanceId,
           selfInvocation,
+          environment: processEnvironment,
           makeRuntime,
           withProcess: authFlow.withProcess,
           defaultModel,
+          models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
           supportsNativeGoals,
           profileDirectory,
           // Only a quota failure reads usage, so a refused prompt does not cool the account.

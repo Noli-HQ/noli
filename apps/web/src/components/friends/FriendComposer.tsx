@@ -1,14 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { FriendTarget } from "@noli/client-runtime/state/friends";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FriendDelivery } from "@noli/contracts/friends";
 import {
   GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
   GUEST_MESSAGE_MAX_ATTACHMENTS,
   GUEST_MESSAGE_MAX_LENGTH,
   GUEST_PENDING_MESSAGE_LIMIT,
-  type EnvironmentId,
-  type FriendDelivery,
   type ThreadGuestShare,
-} from "@noli/contracts";
+} from "@noli/contracts/guestShare";
 import { T, useGT } from "gt-react";
 import { XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";

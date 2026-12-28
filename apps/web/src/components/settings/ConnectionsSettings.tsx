@@ -2,10 +2,10 @@ import {
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
-  EnvironmentId,
-  resolveEnvironmentMachineKind,
-  type DesktopWslState,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DesktopWslState } from "@noli/contracts/ipc";
+import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import {
   isAtomCommandInterrupted,

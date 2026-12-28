@@ -1,10 +1,10 @@
 import {
   anyAccountDriverOf,
-  type ModelSelection,
   resolveRoutingRole,
   type RoutingPolicy,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/accountRouting";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ServerProvider } from "@noli/contracts/server";
 
 /** The turns that start a review or a council on the open thread. */
 export const ROLE_ACTIONS = ["review", "council"] as const;

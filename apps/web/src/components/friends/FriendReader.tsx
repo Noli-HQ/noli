@@ -20,14 +20,14 @@ import {
 } from "./FriendComposer";
 import { useAtomValue } from "@effect/atom-react";
 import type { FriendTarget } from "@noli/client-runtime/state/friends";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
   FriendName,
   FriendsError,
   parseFriendInvite,
-  type EnvironmentId,
   type FriendInvite,
   type FriendsState,
-} from "@noli/contracts";
+} from "@noli/contracts/friends";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
 import { useRef, useState, useEffect } from "react";

@@ -1,4 +1,5 @@
-import { DEFAULT_SERVER_SETTINGS, EnvironmentId, ProjectId } from "@noli/contracts";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
 import { describe, expect, it } from "vite-plus/test";
 

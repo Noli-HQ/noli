@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { makeProviderFailure } from "@noli/provider-core/server/failure";
 
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";

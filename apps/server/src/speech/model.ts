@@ -1,4 +1,4 @@
-import type { EnvironmentSpeechModel } from "@noli/contracts";
+import type { EnvironmentSpeechModel } from "@noli/contracts/speech";
 import catalog from "./catalog.json" with { type: "json" };
 
 export type SpeechModel = {

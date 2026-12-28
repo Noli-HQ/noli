@@ -1,6 +1,6 @@
 import { FriendsDialogs } from "../components/friends/FriendReader";
 import { useBroadcastMode } from "~/hooks/useBroadcastMode";
-import { type ServerLifecycleWelcomePayload } from "@noli/contracts";
+import type { ServerLifecycleWelcomePayload } from "@noli/contracts/server";
 import { scopedProjectKey, scopeProjectRef } from "@noli/client-runtime/environment";
 import {
   Outlet,

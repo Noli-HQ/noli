@@ -1,4 +1,5 @@
-import { EDITORS, type EditorId, type LaunchEditorInput, MeshError } from "@noli/contracts";
+import { EDITORS, type EditorId, type LaunchEditorInput } from "@noli/contracts/editor";
+import { MeshError } from "@noli/contracts/mesh";
 import { stripAppImageRuntimeEnv } from "@noli/shared/appImageRuntimeEnv";
 import { resolveEditorCommand } from "@noli/shared/editor";
 import * as HostProcess from "@noli/shared/HostProcess";

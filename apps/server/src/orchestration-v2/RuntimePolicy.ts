@@ -1,13 +1,9 @@
-import {
-  isRuntimeModeAbove,
-  managedRuntimeModeCeilingMessage,
-  ModelSelection,
-  OrchestrationV2AppThread,
-  ProjectId,
-  ProviderInstanceId,
-  RuntimeMode,
-  ThreadId,
-} from "@noli/contracts";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { managedRuntimeModeCeilingMessage } from "@noli/contracts/managedPolicy";
+import { ModelSelection } from "@noli/contracts/modelSelection";
+import { OrchestrationV2AppThread } from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { isRuntimeModeAbove, RuntimeMode } from "@noli/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -190,7 +186,7 @@ export const layerFromProjectStore: Layer.Layer<
         if (input.includeWorkspace === false)
           return ProviderAdapter.ProviderAdapterRuntimePolicy.make(policy);
         // The turn can still run in its own cwd, as a single-folder thread does.
-        const workspace = yield* workspaceFolders
+        const readWorkspace = workspaceFolders
           .forThread({
             projectId: input.thread.projectId,
             worktreePath: input.thread.worktreePath,
@@ -202,6 +198,7 @@ export const layerFromProjectStore: Layer.Layer<
               ),
             ),
           );
+        const workspace = yield* readWorkspace;
         const environment = yield* agentEnvironment.forCheckout(cwd);
         return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           ...policy,

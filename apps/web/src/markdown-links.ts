@@ -1,4 +1,4 @@
-import { isLocalEditorFileUrl } from "@noli/contracts";
+import { isLocalEditorFileUrl } from "@noli/contracts/editor";
 import { fileBasename, isAbsolutePath, workspaceRelativeFilePath } from "@noli/shared/path";
 import {
   inlineCodeFilePathCandidate,

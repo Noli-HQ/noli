@@ -1,10 +1,9 @@
+import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type {
   DockerCleanupRules,
   DockerProjectVolumesRemoval,
   DockerScheduleRemovalInput,
-  ProjectId,
-  ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

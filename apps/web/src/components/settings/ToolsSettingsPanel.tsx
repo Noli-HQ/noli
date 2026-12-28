@@ -1,18 +1,15 @@
+import type { McpServerConfig } from "@noli/contracts/agentTools";
+import { AuthAccessReadScope, AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 import {
-  AuthAccessReadScope,
-  AuthSettingsWriteScope,
-  codexMcpToolApprovalKey,
   fleetSettingProvenance,
   isMachineLocalMcpServer,
-  isManagedSettingPath,
   isPrivateNetworkMcpServer,
   mcpServerMissingSecrets,
-  type EnvironmentId,
-  type McpGatewayServer,
-  type McpServerConfig,
-  type ProjectId,
-  type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import { isManagedSettingPath } from "@noli/contracts/managedPolicy";
+import type { McpGatewayServer } from "@noli/contracts/provider";
+import { codexMcpToolApprovalKey, type ServerSettings } from "@noli/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
 import { NOLI_TOOLS_TITLE, alwaysAllowedCount } from "@noli/client-runtime/state/shared-settings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";

@@ -10,27 +10,27 @@ import { makeManualOnlyProviderMaintenanceCapabilities } from "@noli/provider-co
 import { fromRunner } from "@noli/provider-core/server/textGenerationOperations";
 import * as FeatureFlags from "@noli/shared/FeatureFlags";
 import * as SourceControlRateLimit from "@noli/source-control-core/server/SourceControlRateLimit";
+import { AuthEnvironmentScope } from "@noli/contracts/auth";
 import {
-  AuthEnvironmentScope,
   AuthSessionId,
-  CALM_HOST_PRESSURE,
   EventId,
   NodeId,
-  ORCHESTRATION_PROTOCOL_VERSION,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
   TurnItemId,
-  VcsProcessSpawnError,
   type EnvironmentId,
-  type ProjectEntry,
-  type PullRequestDiffResult,
+} from "@noli/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@noli/contracts/environment";
+import type { VcsStatusLocalResult, VcsStatusRemoteResult } from "@noli/contracts/git";
+import type { ProjectEntry } from "@noli/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { PullRequestDiffResult } from "@noli/contracts/pullRequest";
+import {
+  CALM_HOST_PRESSURE,
   type ResourceMonitorSnapshotEvent,
-  type ReviewDiffPreviewResult,
-  type ServerProvider,
-  type VcsStatusLocalResult,
-  type VcsStatusRemoteResult,
-} from "@noli/contracts";
+} from "@noli/contracts/resourceTelemetry";
+import type { ReviewDiffPreviewResult } from "@noli/contracts/review";
+import type { ServerProvider } from "@noli/contracts/server";
+import { VcsProcessSpawnError } from "@noli/contracts/vcs";
 import * as Clock from "effect/Clock";
 import type * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

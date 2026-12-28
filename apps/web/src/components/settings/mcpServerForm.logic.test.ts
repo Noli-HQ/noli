@@ -1,4 +1,4 @@
-import type { McpServerConfig } from "@noli/contracts";
+import type { McpServerConfig } from "@noli/contracts/agentTools";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { configOf, draftMachineOnly, draftOf, draftProblem } from "./mcpServerForm.logic";

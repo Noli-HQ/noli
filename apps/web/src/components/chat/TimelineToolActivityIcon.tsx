@@ -1,6 +1,7 @@
 import type { WorkEntryIconName } from "@noli/client-runtime/work-log/entry-icon";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { type RunId, type ToolActivityIcon } from "@noli/contracts";
+import type { RunId } from "@noli/contracts/baseSchemas";
+import type { ToolActivityIcon } from "@noli/contracts/providerRuntime";
 import { getProjectFaviconCacheKey } from "@noli/shared/projectFavicon";
 import { use, useState, useSyncExternalStore } from "react";
 import { NoliWordmark } from "../NoliWordmark";

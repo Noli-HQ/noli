@@ -16,7 +16,7 @@ import type {
   IssueReaction,
   IssueReactionContent,
   IssueState,
-} from "@noli/contracts";
+} from "@noli/contracts/issue";
 import { decodeJsonResult } from "@noli/shared/schemaJson";
 import type { TrackerIssueSummary } from "@noli/source-control-core/server/IssueTracker";
 

@@ -5,11 +5,11 @@ import {
   deriveThreadStructureRuntime,
 } from "@noli/client-runtime/state/thread-execution";
 import { createQuestionHistoryProjector } from "@noli/client-runtime/state/thread-requests";
-import {
-  EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ThreadProjection,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
 import { useRef, useState, type ReactNode } from "react";
 
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
@@ -17,6 +17,8 @@ import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEnt
 import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useTheme } from "~/hooks/useTheme";
+import { cn } from "~/lib/utils";
+import { TIMELINE_SELECTION_DRAG_LOCK_CLASS } from "~/lib/timelineSelectionDragLock";
 import { deriveActiveWorkStartedAt, derivePhase } from "~/session-logic";
 import type { ChatFileAttachment } from "~/types";
 
@@ -64,6 +66,7 @@ export function ReadOnlyThreadTimeline(props: {
 }) {
   const { threadKey, projection } = props;
   const listRef = useRef<LegendListRef | null>(null);
+  const composerSlotRef = useRef<HTMLDivElement | null>(null);
   const { resolvedTheme } = useTheme();
   // The rest is what ChatView derives from the same projection.
   const [projectQuestionHistory] = useState(() => createQuestionHistoryProjector());
@@ -90,7 +93,9 @@ export function ReadOnlyThreadTimeline(props: {
     activeThreadKey: threadKey,
     // Not a server thread: new turns follow the end instead of anchoring near the top.
     isServerThread: false,
-    serverProjection: null,
+    detailLoaded: false,
+    conversationRows: [],
+    workRows: [],
     threadStatus: "live",
     activeActivityRun: activityRun,
     activeRunningTurnId: runningRunId,
@@ -150,7 +155,9 @@ export function ReadOnlyThreadTimeline(props: {
           <ScrollToEndButton summary={null} bottom={4} onScrollToEnd={scrollToEnd} />
         ) : null}
       </div>
-      {props.children({ scrollToEnd, scrollToEndShown: follow.showScrollToBottom })}
+      <div ref={composerSlotRef} className={cn("contents", TIMELINE_SELECTION_DRAG_LOCK_CLASS)}>
+        {props.children({ scrollToEnd, scrollToEndShown: follow.showScrollToBottom })}
+      </div>
     </>
   );
 }

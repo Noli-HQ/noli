@@ -1,35 +1,34 @@
 import { firstRunChoicesKey, StoredFirstRunChoices } from "../../firstRun/firstRunState";
 import { SetupTerminal, type AgentTerminalSession } from "./SetupTerminal";
 import { useAtomValue } from "@effect/atom-react";
-import type {
-  AgentSessionProjectCandidate,
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  ScopedProjectRef,
-  ServerConfig,
-  ServerProvider,
-} from "@noli/contracts";
+import {
+  type AgentSessionProjectCandidate,
+  AgentSessionSource,
+} from "@noli/contracts/agentSessions";
+import {
+  AuthProvidersManageScope,
+  AuthTerminalOperateScope,
+  AuthOrchestrationOperateScope,
+} from "@noli/contracts/auth";
+import { type EnvironmentId, type ProjectId, CommandId } from "@noli/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
+import { isManagedDriverAllowed } from "@noli/contracts/managedPolicy";
+import {
+  type ProviderInstanceId,
+  ProviderDriverKind,
+  withProviderUsageAccess,
+} from "@noli/contracts/providerInstance";
+import type { ServerConfig, ServerProvider } from "@noli/contracts/server";
 import { scopeProjectRef } from "@noli/client-runtime/environment";
 import { resolveProviderInstanceDisplayName as agentName } from "@noli/client-runtime/state/provider-instance-display";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
-import {
-  AgentSessionSource,
-  AuthProvidersManageScope,
-  AuthTerminalOperateScope,
-  CommandId,
-  AuthOrchestrationOperateScope,
-  isManagedDriverAllowed,
-  ProviderDriverKind,
-  withProviderUsageAccess,
-} from "@noli/contracts";
 import { Link, useBlocker } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -105,7 +104,7 @@ import { SidebarInset } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { cn } from "../../lib/utils";
-import { formatRelativeTime } from "../../timestampFormat";
+import { formatCompactRelativeTime } from "@noli/client-runtime/relative-time";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const SCAN_LIMIT_MESSAGE = msg(
@@ -1700,16 +1699,8 @@ function ImportRowMeta({
   readonly threadCount: number;
   readonly lastActiveAt: string | null;
 }) {
-  const gt = useGT();
   const messages = useMessages();
-  const relative =
-    lastActiveAt === null ? null : formatRelativeTime(lastActiveAt, undefined, messages);
-  const age =
-    relative === null
-      ? ""
-      : relative.suffix === null
-        ? gt({ context: "relative time" })`now`
-        : relative.value;
+  const age = lastActiveAt === null ? "" : formatCompactRelativeTime(lastActiveAt, messages);
   return (
     <span className="ml-auto grid shrink-0 grid-cols-[1rem_1rem_1rem_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
       {AgentSessionSource.literals.map((source) => (

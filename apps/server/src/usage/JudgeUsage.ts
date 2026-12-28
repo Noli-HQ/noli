@@ -2,13 +2,13 @@
  * Judge calls in usage (plan §6.7 item 6). A judge call spends its source's allowance but leaves
  * no transcript for the usage scan to read, so the judge records each call here as it is made.
  */
-import {
-  ProviderInstanceId,
-  type UsageJudgeOutcome,
-  type UsageJudgeSource,
-  type UsageSummaryInput,
-  type UsageTokenTotals,
-} from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type {
+  UsageJudgeOutcome,
+  UsageJudgeSource,
+  UsageSummaryInput,
+  UsageTokenTotals,
+} from "@noli/contracts/usage";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

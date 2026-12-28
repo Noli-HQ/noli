@@ -3,7 +3,7 @@ import {
   unpinThreadRepository,
   type PinnedThreadRepository,
 } from "@noli/client-runtime/state/thread-repositories";
-import type { ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { create } from "zustand";
 
 const NO_PINS: ReadonlyArray<PinnedThreadRepository> = Object.freeze([]);

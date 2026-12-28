@@ -1,6 +1,6 @@
 import { loadProviderModule } from "@noli/provider-core/server/lazyAdapter";
 import type { SettingSource, Settings as ClaudeSdkSettings } from "@anthropic-ai/claude-agent-sdk";
-import type { CustomModelSetting } from "@noli/contracts";
+import type { CustomModelSetting } from "@noli/contracts/model";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";

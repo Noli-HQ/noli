@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { type AccountRecord, AccountSignInKind, type EnvironmentId } from "@noli/contracts";
+import { type AccountRecord, AccountSignInKind } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 

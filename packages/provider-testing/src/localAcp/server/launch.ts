@@ -1,4 +1,4 @@
-import { AcpOperationError } from "@noli/contracts";
+import { AcpOperationError } from "@noli/contracts/acpSessions";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
 import * as Effect from "effect/Effect";

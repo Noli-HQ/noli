@@ -1,10 +1,6 @@
-import {
-  type AccountId,
-  type AccountRecord,
-  accountIdOfInstance,
-  type ProviderInstanceId,
-  TerminalProviderEnvironmentError,
-} from "@noli/contracts";
+import { type AccountId, type AccountRecord, accountIdOfInstance } from "@noli/contracts/accounts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { TerminalProviderEnvironmentError } from "@noli/contracts/terminal";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

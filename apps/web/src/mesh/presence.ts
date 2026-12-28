@@ -1,8 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import { type EnvironmentPresentation, meshInstanceId } from "@noli/client-runtime/connection";
 import { createEnvironmentRpcSubscriptionAtomFamily } from "@noli/client-runtime/state/runtime";
-import { type EnvironmentId, type MeshPresence, WS_METHODS } from "@noli/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { MeshPresence } from "@noli/contracts/meshPresence";
+import { WS_METHODS } from "@noli/contracts/rpc";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentPresentations } from "../state/presentation";

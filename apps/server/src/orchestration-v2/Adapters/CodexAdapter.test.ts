@@ -10,28 +10,29 @@ import {
 } from "./ProviderTextDeltaCoalescer.ts";
 import {
   CheckpointId,
-  CodexSettings,
   EnvironmentId,
   MessageId,
-  type ModelSelection,
   NodeId,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RuntimeRequest,
-  type ProviderApprovalDecision,
-  ProviderInstanceId,
   ProviderSessionId,
-  ProviderSetupError,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
-  ServerSettingsError,
   ThreadId,
   TurnItemId,
-  type ServerProviderModel,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2RuntimeRequest,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
+import type { ServerProviderModel } from "@noli/contracts/server";
+import { CodexSettings, ServerSettingsError } from "@noli/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 import * as CodexError from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
@@ -50,7 +51,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 import * as AdapterHarness from "@noli/provider-testing/adapterHarness";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
@@ -1770,6 +1771,20 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         assert.isBelow(methods.indexOf("thread/inject_items"), methods.indexOf("turn/start"));
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
+
+  it("passes only Codex command server variables after merging the thread environment", () => {
+    const allowed = { HOME: "home", Path: "bin", LANG: "C" };
+    assert.deepEqual(
+      CodexAdapter.codexMcpServerEnvironment({
+        ...allowed,
+        GH_TOKEN: "private",
+        OPENAI_API_KEY: "private",
+        NODE_OPTIONS: "private",
+        CUSTOM_THREAD_VALUE: "private",
+      }),
+      allowed,
+    );
+  });
 
   it.effect("adds session MCP servers, stdio thread ids, user MCP servers and skill switches", () =>
     Effect.gen(function* () {
@@ -7095,7 +7110,7 @@ describe("CodexAdapter native goals", () => {
 });
 
 describe("CodexAdapter file-change approval paths", () => {
-  type FileUpdateChange = CodexSchema.V2ItemStartedNotification__FileUpdateChange;
+  type FileUpdateChange = CodexSchema.V2FileUpdateChange;
   const addA: FileUpdateChange = { path: "/w/a.ts", kind: { type: "add" }, diff: "export {};" };
   const updateB: FileUpdateChange = {
     path: "/w/b.ts",

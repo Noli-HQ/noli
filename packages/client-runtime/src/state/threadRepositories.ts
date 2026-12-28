@@ -1,21 +1,20 @@
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
+import type { CheckpointScopeId, RunId } from "@noli/contracts/baseSchemas";
+import type { ThreadTurnRepositoryDiff } from "@noli/contracts/checkpointDiff";
+import type { VcsStatusResult } from "@noli/contracts/git";
 import {
   repositoryRewindCheckpoint,
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2CheckpointFileTotals,
+  type OrchestrationV2CheckpointScope,
+  type OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
+import {
   TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
   type TaskFolder,
-} from "@noli/contracts";
-import type {
-  CheckpointScopeId,
-  OrchestrationV2Checkpoint,
-  OrchestrationV2CheckpointFileTotals,
-  OrchestrationV2CheckpointScope,
-  OrchestrationV2ThreadProjection,
-  RunId,
-  ThreadTurnRepositoryDiff,
-  VcsStatusResult,
-  WorkspaceFolder,
-} from "@noli/contracts";
+  type WorkspaceFolder,
+} from "@noli/contracts/workspaceFolders";
 import { quoteGitPatchPath, unquoteGitPatchPath } from "@noli/shared/gitPatchPath";
 import { fileBasename, isAbsolutePath } from "@noli/shared/path";
 

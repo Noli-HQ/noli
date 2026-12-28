@@ -1,4 +1,5 @@
-import { ProviderDriverKind, type ServerProvider } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { compareSemverVersions } from "@noli/shared/semver";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

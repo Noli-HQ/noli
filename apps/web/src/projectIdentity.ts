@@ -1,5 +1,5 @@
 import { PROJECT_ICON_COLORS } from "./projectIconColors";
-import type { ProjectIconColor } from "@noli/contracts";
+import type { ProjectIconColor } from "@noli/contracts/project";
 import { projectMonogram } from "@noli/shared/projectMonogram";
 
 export interface ProjectIdentity {

@@ -2,16 +2,16 @@ import * as Hash from "effect/Hash";
 import { base64Bytes } from "../lib/base64";
 import { useAtomValue } from "@effect/atom-react";
 import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
+import { AuthOrchestrationReadScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import {
   canShareThreadLineage,
-  type OrchestrationV2AppThreadLineage,
-  type EnvironmentId,
   type FriendsAction,
-  type ScopedThreadRef,
   type FriendInvite,
-  AuthOrchestrationReadScope,
-} from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+} from "@noli/contracts/friends";
+import type { OrchestrationV2AppThreadLineage } from "@noli/contracts/orchestrationV2";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT } from "gt-react";
 import { create } from "zustand";
 import { connectionAtomRuntime } from "../connection/runtime";

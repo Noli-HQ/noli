@@ -1,15 +1,15 @@
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { GitCommandError, VcsSwitchRefInput, VcsSwitchRefResult } from "@noli/contracts/git";
 import type {
-  GitCommandError,
-  ProjectId,
   ServerSettings,
   ServerSettingsError,
   ServerSettingsPatch,
+} from "@noli/contracts/settings";
+import type {
   VcsError,
   VcsListRemotesResult,
   VcsProcessExitFailureKind,
-  VcsSwitchRefInput,
-  VcsSwitchRefResult,
-} from "@noli/contracts";
+} from "@noli/contracts/vcs";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -115,6 +115,7 @@ export class SourceControlHost extends Context.Service<
       /** For credentials the host obtains itself, such as a sign-in it refreshes. */
       readonly update: (
         patch: ServerSettingsPatch,
+        guard?: (current: ServerSettings) => boolean,
       ) => Effect.Effect<ServerSettings, ServerSettingsError>;
     };
     readonly process: {

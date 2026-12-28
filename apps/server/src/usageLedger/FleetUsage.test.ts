@@ -2,11 +2,11 @@ import { assert, it } from "@effect/vitest";
 import {
   FLEET_GATED_CAPABILITIES,
   FLEET_USAGE_DOMAIN,
-  type FleetEnvelope,
-  type FleetUsageOverview,
   decodeFleetUsageValue,
   fleetUsageKey,
-} from "@noli/contracts";
+  type FleetEnvelope,
+} from "@noli/contracts/fleet";
+import type { FleetUsageOverview } from "@noli/contracts/fleetUsage";
 import * as Digest from "effect/crypto/Digest";
 import * as Exit from "effect/Exit";
 import * as Context from "effect/Context";

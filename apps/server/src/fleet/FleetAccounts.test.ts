@@ -1,10 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import {
-  AccountId,
-  FLEET_ACCOUNTS_DOMAIN,
-  type FleetAccountFields,
-  type FleetEnvelope,
-} from "@noli/contracts";
+import { AccountId, type FleetAccountFields } from "@noli/contracts/accounts";
+import { FLEET_ACCOUNTS_DOMAIN, type FleetEnvelope } from "@noli/contracts/fleet";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

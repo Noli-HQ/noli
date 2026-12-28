@@ -1,11 +1,11 @@
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
 import type {
-  ChatAttachment,
   ComposerContextId,
   EnvironmentContextRecord,
   IssueContextRecord,
-  PreviewAnnotationPayload,
   ThreadContextRecord,
-} from "@noli/contracts";
+} from "@noli/contracts/composerContext";
+import type { PreviewAnnotationPayload } from "@noli/contracts/ipc";
 import { useEffect, useState } from "react";
 
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../../composerDraftStore";

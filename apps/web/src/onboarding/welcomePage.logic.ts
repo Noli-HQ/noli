@@ -1,12 +1,13 @@
 import {
-  isProviderAvailable,
   type ProviderInstanceConfig,
   ProviderDriverKind,
   ProviderInstanceId,
+} from "@noli/contracts/providerInstance";
+import { isProviderAvailable, type ServerProvider } from "@noli/contracts/server";
+import {
   resolveProjectProviderInstanceEnabled,
-  type ServerProvider,
   type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 
 import { getOnboardingProviderState } from "./providerReadiness.logic";
 

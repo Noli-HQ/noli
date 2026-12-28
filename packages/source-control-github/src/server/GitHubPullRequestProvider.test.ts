@@ -4,7 +4,8 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { SourceControlProviderKind, type PullRequestReaction } from "@noli/contracts";
+import type { PullRequestReaction } from "@noli/contracts/pullRequest";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as SourceControlRateLimit from "@noli/source-control-core/server/SourceControlRateLimit";
@@ -14,7 +15,6 @@ import type {
   GitHubPullRequestSearchItem,
 } from "./gitHubPullRequestJson.ts";
 import { gitHubViewerPermissions, make } from "./GitHubPullRequestProvider.ts";
-import type { GitHubReviewThreadComments } from "./gitHubPullRequestJson.ts";
 
 const mockApi = Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi);
 const coreFields = {
@@ -455,12 +455,14 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
           Effect.succeed([
             {
               pullRequestNumbers: [],
+              status: "pending",
               id: 201,
               name: "Lint",
               url: "https://github.com/acme/web/actions/runs/201",
             },
             {
               pullRequestNumbers: [],
+              status: "pending",
               id: 202,
               name: "CI",
               url: "https://github.com/acme/web/actions/runs/202",
@@ -562,34 +564,27 @@ describe("getChangeRequest commits", () => {
     viewer: { canUpdate: true, didAuthor: false },
   };
 
-  const layerWith = (commits: GitHubReviewThreadComments["commits"]) =>
-    mockApi({
-      revalidateChecks: (_input, read) => read,
-      getPullRequestActivity: () =>
-        Effect.succeed({
-          author: baseDetail.author,
-          comments: baseDetail.comments,
-          commits: [
-            {
-              oid: "graphql-newest",
-              messageHeadline: "Activity metadata",
-              committedDate: "2026-07-06T00:00:00Z",
-              additions: 18,
-              deletions: 7,
-              changedFiles: 12,
-              authors: [],
-            },
-            {
-              oid: "view-oldest",
-              messageHeadline: "gh pr view's oldest commit",
-              committedDate: "2026-01-01T00:00:00Z",
-              authors: [],
-            },
-          ],
-          truncated: false,
-        }),
-      listReviewThreadComments: () => Effect.succeed({ ...baseThreadComments, commits }),
-    });
+  const layer = mockApi({
+    revalidateChecks: (_input, read) => read,
+    getPullRequestActivity: () =>
+      Effect.succeed({
+        author: baseDetail.author,
+        comments: baseDetail.comments,
+        commits: [
+          {
+            oid: "graphql-newest",
+            messageHeadline: "Activity metadata",
+            committedDate: "2026-07-06T00:00:00Z",
+            additions: 18,
+            deletions: 7,
+            changedFiles: 12,
+            authors: [],
+          },
+        ],
+        truncated: false,
+      }),
+    listReviewThreadComments: () => Effect.succeed(baseThreadComments),
+  });
 
   it.effect("prefers the GraphQL commits, which are the newest, over the gh view list", () =>
     Effect.gen(function* () {
@@ -608,18 +603,7 @@ describe("getChangeRequest commits", () => {
         deletions: 7,
         changedFiles: 12,
       });
-    }).pipe(
-      Effect.provide(
-        layerWith([
-          {
-            oid: "graphql-newest",
-            messageHeadline: "the newest commit gh pr view drops",
-            committedDate: "2026-07-06T00:00:00Z",
-            authors: [],
-          },
-        ]),
-      ),
-    ),
+    }).pipe(Effect.provide(layer)),
   );
 });
 

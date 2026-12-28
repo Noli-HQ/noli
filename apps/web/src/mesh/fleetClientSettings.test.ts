@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { FleetView } from "@noli/contracts";
+import type { FleetView } from "@noli/contracts/fleet";
 import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@noli/contracts/settings";
 
 import {

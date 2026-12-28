@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { isWindowsAbsolutePath } from "@noli/shared/path";
 import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
@@ -137,7 +137,7 @@ export function ProjectFaviconPickerDialog(props: {
                 </CommandFooterAction>
               ) : null
             }
-            inputProps={{ placeholder: gt`Search image files…` }}
+            inputProps={{ dir: "ltr", placeholder: gt`Search image files…` }}
             mode="none"
             items={items.map((item) => item.value)}
             onItemHighlighted={(value) => {

@@ -6,13 +6,14 @@ import * as NodeTls from "node:tls";
 import * as NodeStream from "@effect/platform-node/NodeStream";
 import {
   type DesktopAppUpdateStatus,
-  DesktopHostTelemetryMessage,
   type DesktopHostTelemetryMessage as DesktopHostTelemetryMessageValue,
   type DesktopHostTelemetrySnapshot,
   type DesktopShellEnvironmentSnapshot,
-  DesktopTelemetryControlMessage,
+  type DesktopRendererGoneReport,
   type ResourceTelemetrySourceStatus,
-} from "@noli/contracts";
+  DesktopHostTelemetryMessage,
+  DesktopTelemetryControlMessage,
+} from "@noli/contracts/resourceTelemetry";
 import { resolveServerBackgroundActivitySettings } from "@noli/shared/backgroundActivitySettings";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { applyShellEnvironment } from "@noli/shared/shell";
@@ -194,6 +195,8 @@ export class DesktopTelemetryReceiver extends Context.Service<
     readonly revealItemInFolder: (
       path: string,
     ) => Effect.Effect<boolean, DesktopTelemetryControlError>;
+    /** The reason each time the desktop app's main window renderer process dies. */
+    readonly rendererGone: Stream.Stream<DesktopRendererGoneReport["reason"]>;
   }
 >()("noli/resourceTelemetry/DesktopTelemetryReceiver") {}
 
@@ -257,7 +260,8 @@ export function makeApplyDesktopShellEnvironmentSnapshot(
         ),
       );
     }
-    if (message.discovered) delete environment.NOLI_DESKTOP_SHELL_DISCOVERY_PENDING;
+    // Only the user's own login shell rules out a profile opt-out. A cache or a fallback cannot.
+    if (message.profileKnown) delete environment.NOLI_DESKTOP_SHELL_DISCOVERY_PENDING;
   });
 }
 
@@ -427,6 +431,7 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
   );
   const changes = yield* PubSub.sliding<DesktopHostTelemetrySnapshot>(8);
   const healthChanges = yield* PubSub.sliding<DesktopTelemetryReceiverHealth>(4);
+  const rendererGoneChanges = yield* PubSub.sliding<DesktopRendererGoneReport["reason"]>(16);
   const controlMutex = yield* Semaphore.make(1);
   const snapshotMutex = yield* Semaphore.make(1);
   const health = yield* Ref.make<DesktopTelemetryReceiverHealth>({
@@ -610,6 +615,12 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
         if (message.type === "appUpdate") {
           return recordContact.pipe(Effect.andThen(Ref.set(appUpdate, Option.some(message))));
         }
+        if (message.type === "desktopRendererGone") {
+          return recordContact.pipe(
+            Effect.andThen(PubSub.publish(rendererGoneChanges, message.reason)),
+            Effect.asVoid,
+          );
+        }
 
         const sampledAt = DateTime.makeUnsafe(message.sampledAtUnixMs);
         return snapshotMutex.withPermits(1)(
@@ -733,6 +744,7 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
       yield* sendControlMessage({ version: 1, type: "revealItemInFolder", path });
       return true;
     }),
+    rendererGone: Stream.fromPubSub(rendererGoneChanges),
   });
 });
 
@@ -784,6 +796,7 @@ export const layerTest = (
       revealItemInFolder: Effect.fn("DesktopTelemetryReceiver.revealItemInFolder")(function () {
         return Effect.succeed(false);
       }),
+      rendererGone: Stream.empty,
       ...overrides,
     }),
   );

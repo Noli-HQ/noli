@@ -1,16 +1,18 @@
+import { PROVIDER_DISPLAY_NAMES } from "@noli/contracts/model";
 import {
-  PROVIDER_DISPLAY_NAMES,
-  providerInstanceConfigEnabledFlag,
   ProviderInstanceId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ProviderDriverKind,
-  type SecretReference,
+} from "@noli/contracts/providerInstance";
+import type { SecretReference } from "@noli/contracts/secretReference";
+import type { ServerProvider } from "@noli/contracts/server";
+import { providerInstanceConfigEnabledFlag } from "@noli/contracts/settings";
+import {
   secretReferencesInSettings,
-  type ServerProvider,
-  type SettingsSecretSlot,
   withSettingsSecrets,
-} from "@noli/contracts";
+  type SettingsSecretSlot,
+} from "@noli/contracts/settingsSecretValue";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

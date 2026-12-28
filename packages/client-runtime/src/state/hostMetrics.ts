@@ -1,6 +1,7 @@
-import { type HostMetricsSample, WS_METHODS } from "@noli/contracts";
+import type { HostMetricsSample } from "@noli/contracts/hostMetrics";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Stream from "effect/Stream";
-import type { Atom } from "effect/reactivity";
+import type * as Atom from "effect/reactivity/Atom";
 
 import type * as EnvironmentRegistry from "../connection/registry.ts";
 import { createEnvironmentRpcSubscriptionAtomFamily } from "./runtime.ts";

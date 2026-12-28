@@ -1,9 +1,6 @@
-import {
-  accountInstanceId,
-  type AccountId,
-  type CreditBalance,
-  type EnvironmentId,
-} from "@noli/contracts";
+import { accountInstanceId, type AccountId } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { CreditBalance } from "@noli/contracts/creditBalance";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT, useLocale, useMessages } from "gt-react";
 
@@ -16,7 +13,7 @@ import { Badge } from "../components/ui/badge";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { SettingsRow } from "../components/settings/settingsLayout";
 import { providersIgnoringCheckedAtAtom } from "../state/server";
-import { formatRelativeTimeLabel } from "../timestampFormat";
+import { formatRelativeTimeLabel } from "@noli/client-runtime/relative-time";
 
 const STALE_AFTER_MS = 60 * 60 * 1000;
 
@@ -119,7 +116,7 @@ export function CreditBalances({
       {credits.map((credit) => {
         const amount = (value: number) => formatAmount(value, credit.unit, locale);
         const observedMs = Date.parse(credit.observedAt);
-        const ago = formatRelativeTimeLabel(credit.observedAt, now, m);
+        const ago = formatRelativeTimeLabel(credit.observedAt, m, now);
         const reported = Number.isNaN(observedMs)
           ? gt`Time not reported`
           : now - observedMs > STALE_AFTER_MS

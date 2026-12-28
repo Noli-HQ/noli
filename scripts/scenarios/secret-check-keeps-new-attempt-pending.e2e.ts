@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
-import { SecretProviderId, SecretProviderKind } from "@noli/contracts";
+import { SecretProviderId } from "@noli/contracts/secretReference";
+import { SecretProviderKind } from "@noli/contracts/settings";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

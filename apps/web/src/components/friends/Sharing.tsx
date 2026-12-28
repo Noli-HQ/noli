@@ -1,16 +1,16 @@
 import { useAssetUrlState } from "../../assets/assetUrls";
-import type { ChatAttachment } from "@noli/contracts";
-import { randomUUID } from "../../lib/utils";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import {
   FriendName,
   FriendPublicName,
   friendInviteUrl,
   waitingSuggestions,
-  type EnvironmentId,
   type FriendsState,
-  type ScopedThreadRef,
-  type ThreadGuestShare,
-} from "@noli/contracts";
+} from "@noli/contracts/friends";
+import type { ThreadGuestShare } from "@noli/contracts/guestShare";
+import { randomUUID } from "../../lib/utils";
 import { Link } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";

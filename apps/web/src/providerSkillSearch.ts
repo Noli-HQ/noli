@@ -1,5 +1,5 @@
 import { formatProviderSkillDisplayName } from "@noli/shared/inlineSkills";
-import type { ServerProviderSkill } from "@noli/contracts";
+import type { ServerProviderSkill } from "@noli/contracts/server";
 import {
   dedupeProviderSkillsByName,
   isProviderSkillUserInvocable,

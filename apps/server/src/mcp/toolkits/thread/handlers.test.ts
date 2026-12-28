@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
-import { MessageId, type OrchestrationV2ThreadProjection, RunId } from "@noli/contracts";
+import { MessageId, RunId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@noli/contracts/orchestrationV2";
 
 import { normalizeAnswerKeys, queueEntry } from "./handlers.ts";
 

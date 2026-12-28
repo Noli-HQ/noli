@@ -161,3 +161,82 @@ Format: `- <tag> \`<commit>\` <upstream title>: **keep** | **drop** | **adapt**.
 - v0.1.17 (merge) policy files frozen from T3 Code v0.1.14 and v0.1.16 (`policy/fixtures`): **drop**. They pin settings of releases Noli never shipped, some of them removed. Noli freezes its own `current.json` at its first release.
 - v0.1.17 `863b413d8` gitlab: show the configured host when publishing a repository: **adapt**. Noli already names the destination, pins it and checks it again before it creates the repository (`publishSelection`, `publishRevision`), for every forge; upstream's own check in the GitLab provider (`publishHost`, `expectedHost`) and its test are left out. What it reads the host from is kept, as the server suggested first: the one all the checkout's remotes name, or without remotes `GITLAB_HOST`, else the default of the machine's own `glab` login. With an account added in Noli for gitlab.com there is no such default. The remotes also order GitHub's and Forgejo's servers.
 - v0.1.17 (merge) the connection reuses a reachability check's answer, and gives up on a loopback host after 3 seconds: **drop**. The reuse only helps a machine saved under several addresses, and Noli reaches each paired machine by one; the short wait is for hosts on this network, and a Mesh forward, like upstream's SSH forward, listens on loopback for a machine that may be far away.
+
+## v0.1.18
+
+- v0.1.18 `613a81dec` T3 Code Wrapped 2026: **drop**. The comparisons depend on upstream usage analytics.
+- v0.1.18 `bcca36d61` keep agents running when closing to the tray: **keep**. Tray operation is opt-in and keeps the desktop backend running.
+- v0.1.18 `232b6e9b7` make provider settings more bearable: **adapt**. The scoped provider page retains Noli’s account picker and setup controls. Rows come from the account list.
+- v0.1.18 `e9754a4dd` sign in and out of GitHub Copilot from T3 Code: **adapt**. Copilot sign-in stays outside the managed harness list.
+- v0.1.18 `68ad1269c` track historical GitHub Copilot tokens and API costs: **adapt**. Usage support stays behind the same provider restriction as Copilot.
+- v0.1.18 `b76bd8b5c` GitHub Copilot runs through its SDK as a built-in provider: **adapt**. The SDK ships in its own package. Copilot remains outside the managed harness list.
+- v0.1.18 `4e7ac7539` every menu that lists environments shows their machine icon: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `147bda08a` set automatic provider updates, status checks and idle compaction: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `c0942a73b` the Nitro app uses the platform's switches: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `8d5a44d5a` add, edit, test and remove text generators: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `40df9a63c` import, open and delete an ACP agent's own sessions: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `4b5378771` Sharing & access switches change every environment in scope: **adapt**. Access controls stay with the selected Mesh machine. Relay switches are absent.
+- v0.1.18 `9276d62a1` add, list and remove usage sources: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `a8f3f4c6b` Sharing & access follows the settings filter: **adapt**. Scope access settings to machines available through Mesh.
+- v0.1.18 `c05761543` say when an install runs the vendor's own installer: **drop**. Managed tools use Noli’s installer.
+- v0.1.18 `e7dfcf9f5` hide, order and add a provider's models: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `9dc2ec137` change an agent's usage access, and ask for it in Nitro: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `5ca8d2fc1` update every provider that is behind at once: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `e2a2620b4` support Bitbucket Data Center: **adapt**. Keep the driver package out of the host registry until managed sign-in is available.
+- v0.1.18 `8223d27a9` play OpenAI Sound clips in Codex threads: **keep**. Codex can display generated audio in a thread.
+- v0.1.18 `d5f7a2f8e` Download shows its toast as soon as you click: **keep**. Download feedback is immediate even on a slow connection.
+- v0.1.18 `e5b74ee64` apply a setting to every environment from the layers menu: **adapt**. Route shared changes through the fleet settings path and respect per-machine settings.
+- v0.1.18 `0d1b253d0` update audio.cpp on first playback and add new voices: **adapt**. System and hosted voices stay available. Local models and alignment downloads wait for a Noli runtime.
+- v0.1.18 `3db8f4d57` update a provider, remove its runtime and reuse saved ChatGPT accounts: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `694b46994` settle and unsettle threads with t3 thread settle/unsettle: **keep**. Thread organization is also available through the local CLI.
+- v0.1.18 `c6c130895` an MCP server's arguments are a list of rows: **keep**. Each argument keeps its own spaces and quoting.
+- v0.1.18 `8f7a7374e` remember the pull request comment order: **keep**. The preference stays with the client.
+- v0.1.18 `6b7a0dedb` show who sent each message in t3 thread show --json: **keep**. Local JSON output includes the sender.
+- v0.1.18 `aa52d1a82` remove a project from the settings project list: **keep**. The settings list uses the same removal flow as the project page.
+- v0.1.18 `b6fa79cec` right panel resize handle is easier to grab with a mouse: **keep**. A larger pointer target preserves the existing panel layout.
+- v0.1.18 `8bc81712d` add ACP agents from the registry or by hand: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `c701965f9` connect ChatGPT accounts and install a missing CLI while signing in: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `14b1e5b69` add any provider, on several environments, from the phone: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `7052e3a42` ask for a rating and offer new store releases: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `e97577c6a` see who has access across environments in Settings → Sharing & access: **adapt**. Use the authorized client list and Friends over Mesh.
+- v0.1.18 `d4d66ae42` edit an MCP server that belongs to one project: **adapt**. Keep project overrides on Noli’s per-machine Tools page.
+- v0.1.18 `cf5449bc4` list each provider account once across environments in Settings → Providers: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `214f9a505` list each MCP server once across environments in Settings → Tools: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `d45092b2d` manage pairing links and connected clients from Settings: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `2463d7d04` the MCP gateway and Simlock pools leave Labs: **adapt**. The gateway and Simlock leave Labs. Managed policy can restrict the gateway. Managed harnesses retain native command startup pending environment verification.
+- v0.1.18 `4e92abc0c` configure, disable and delete providers from Settings: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `27b12d1f7` upgrade to SDK 1.7.0 and cancel runs during startup: **keep**. Keep the dependency and its patch behind the harness list.
+- v0.1.18 `71b997f7c` right-click Copy file puts the file itself on the clipboard: **keep**. Desktop supports copying file contents to the clipboard.
+- v0.1.18 `aeaa359ab` open chat file links in a dialog: **keep**. The default dialog leaves a side-panel preference available.
+- v0.1.18 `1d52c927c` double-click selects the whole inline code snippet: **keep**. The selection stays inside the inline code span.
+- v0.1.18 `82b9c8121` a Labs setting deletes old tool calls to shrink the database: **keep**. Deletion is opt-in for each machine.
+- v0.1.18 `16a92d617` managed policies can be loaded from a signed remote file: **keep**. Remote policy needs administrator configuration.
+- v0.1.18 `0b857db10` hold Cmd or Ctrl to show thread jump numbers: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `feff90739` every client can open a compressed saved thread: **keep**. The cache reads existing uncompressed snapshots too.
+- v0.1.18 `4e9269a7c` add and edit MCP servers from Settings → Tools: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `2f1300481` open the thread a message, launch or notice came from in one click: **keep**. Origin links work with scoped thread references.
+- v0.1.18 `4d9c2557b` record applied publish proofs on the agent-activity row: **drop**. Remote connections use Mesh.
+- v0.1.18 `31b78de9f` new links can pin an ML-DSA relay key: **drop**. Remote connections use Mesh.
+- v0.1.18 `8711cb2b2` environments tell the relay when they can verify a newer mint key: **drop**. Remote connections use Mesh.
+- v0.1.18 `0a2437bc0` linked environments can verify ML-DSA relay tokens: **drop**. Remote connections use Mesh.
+- v0.1.18 `bb67dbd23` tiered telemetry system: **drop**. Product telemetry is excluded.
+- v0.1.18 `1e89ac070` the homepage leads with your own subscription and the mobile app: **drop**. The marketing site is outside the distribution.
+- v0.1.18 `8e08b98af` let linked environments follow a relay mint key rotation: **drop**. Remote connections use Mesh.
+- v0.1.18 `4c102a8ba` add Claude Opus 5.6 and Sonnet 5.6: **adapt**. Use the catalogue entries once and preserve the selected model.
+- v0.1.18 `e4bdb3203` accept original M4A recordings for remote dictation and voice messages: **keep**. The original recording avoids a second encoding step.
+- v0.1.18 `0678aa58d` Settings → Tools lists MCP servers and their sign-ins on both mobile apps: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `8295a8a23` show desktop join requests and limit repeat requests at the relay: **drop**. Remote connections use Mesh.
+- v0.1.18 `515803e60` agents can list archived threads with t3_thread_list: **keep**. The thread list tool supports archived results.
+- v0.1.18 `e97389016` agents can rename an environment through t3_environment_preferences_update: **keep**. The preferences tool exposes the machine name.
+- v0.1.18 `e5bfba75e` open a chat file link in the thread's diff on both mobile clients: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `704a041d1` pin, settle and snooze a whole thread group: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `6d840bd2e` empty Scheduled tasks screens offer the same example tasks as web: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `13df8580d` desktop notifications can skip finished turns: **keep**. Users can limit notifications to turns that need attention.
+- v0.1.18 `53c00a40b` unload the environment's speech model from Voice settings: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `202d1247e` add the Suggest next prompt switch to Settings > Threads: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `a18bb574b` add the MCP gateway switch to Labs on mobile: **drop**. Mobile clients are maintained separately.
+- v0.1.18 `431cfeb14` add a secret to a message from the composer on web and mobile: **adapt**. The composer stores values through Noli’s secret service. External vault references remain hidden.
+- v0.1.18 `b41b90187` keep workflow definitions open across servers: **keep**. Workflow definitions can remain open when switching machines.
+- v0.1.18 `e314f7304` restore agent feedback in Maintenance with When I ask as the default: **drop**. Feedback goes to an external service.
+- v0.1.18 `cb1e66a92` add read-only usage commands: **adapt**. The usage commands use Noli account data.
+- v0.1.18 `deb2a0080` a pull request URL submitted in pull request search opens it: **drop**. Mobile clients are maintained separately.

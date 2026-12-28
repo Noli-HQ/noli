@@ -5,7 +5,7 @@ import type {
   DockerCleanupSkipped,
   DockerCleanupSkipReason,
   DockerResourceKind,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 
 import { dockerEntryKey, type DockerEntry } from "./DockerInventory.ts";
 import * as DockerResources from "./DockerResources.ts";

@@ -2,9 +2,9 @@ import {
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
   ComposerContextId,
   type PullRequestContextMetadata,
-  type PullRequestLinkedThreadsResult,
   type ReviewCommentContextRecord,
-} from "@noli/contracts";
+} from "@noli/contracts/composerContext";
+import type { PullRequestLinkedThreadsResult } from "@noli/contracts/pullRequest";
 import { sanitizeComposerContextLabel } from "@noli/shared/composerContextReferences";
 
 import { sourceControlClients, type ChangeRequestTerminology } from "./sourceControlClients.ts";

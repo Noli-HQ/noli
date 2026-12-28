@@ -1,4 +1,7 @@
-import type { DesktopPreviewAnnotationTheme, DesktopPreviewRecordingInput } from "@noli/contracts";
+import type {
+  DesktopPreviewAnnotationTheme,
+  DesktopPreviewRecordingInput,
+} from "@noli/contracts/ipc";
 
 import {
   DEFAULT_RECORDING_INPUT_OPTIONS,

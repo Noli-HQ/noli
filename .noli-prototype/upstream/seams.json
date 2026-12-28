@@ -50,8 +50,8 @@
     "purpose": "Register the local ACP test provider's client"
   },
   {
-    "file": "packages/contracts/src/index.ts",
-    "symbol": "export * from \"./mesh.ts\"",
+    "file": "packages/contracts/package.json",
+    "symbol": "\"./mesh\"",
     "purpose": "Export the Mesh wire contracts from the contracts package"
   },
   {

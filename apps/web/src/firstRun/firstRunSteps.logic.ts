@@ -1,15 +1,14 @@
+import type { AccountRecord, AccountSignInKind } from "@noli/contracts/accounts";
 import {
-  type AccountRecord,
-  type AccountSignInKind,
   PROFILE_CLI_TOOLS,
   type ManagedToolKey,
   type ManagedToolOperation,
   type ManagedToolStatus,
   type ManagedToolsState,
-  type MeshStatus,
-  ProviderDriverKind,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/managedTools";
+import type { MeshStatus } from "@noli/contracts/mesh";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 
 /** The harnesses the first run adds an account for, in the Welcome page's order. */
 export const FIRST_RUN_HARNESSES = [

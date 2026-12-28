@@ -1,4 +1,4 @@
-import { ClientSettingsSchema, type ClientSettings } from "@noli/contracts";
+import { ClientSettingsSchema, type ClientSettings } from "@noli/contracts/settings";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 

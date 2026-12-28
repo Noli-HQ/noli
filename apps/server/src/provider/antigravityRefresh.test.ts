@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { AccountId } from "@noli/contracts";
+import { AccountId } from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

@@ -1,7 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, type ProviderAuthState } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderAuthState } from "@noli/contracts/providerSetup";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@noli/provider-testing/TestProviderHost";
 import * as Effect from "effect/Effect";

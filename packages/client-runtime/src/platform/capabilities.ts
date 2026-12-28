@@ -1,4 +1,4 @@
-import { type AuthClientPresentationMetadata } from "@noli/contracts";
+import type { AuthClientPresentationMetadata } from "@noli/contracts/auth";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";

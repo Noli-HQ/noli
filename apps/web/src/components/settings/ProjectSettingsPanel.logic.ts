@@ -1,5 +1,5 @@
 import { deriveProjectGroupLabel } from "@noli/client-runtime/state/project-grouping";
-import type { ProjectIconOverride } from "@noli/contracts";
+import type { ProjectIconOverride } from "@noli/contracts/project";
 
 import type {
   SidebarProjectGroupMember,

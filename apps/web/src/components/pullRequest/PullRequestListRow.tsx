@@ -1,4 +1,8 @@
-import type { PullRequestActor, PullRequestMergeability, PullRequestState } from "@noli/contracts";
+import type {
+  PullRequestActor,
+  PullRequestMergeability,
+  PullRequestState,
+} from "@noli/contracts/pullRequest";
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";

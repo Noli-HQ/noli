@@ -1,4 +1,5 @@
-import { ServerSettings, SourceControlProviderKind } from "@noli/contracts";
+import { ServerSettings } from "@noli/contracts/settings";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

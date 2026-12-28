@@ -1,7 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, AccountId, AccountSignInError, ProjectId } from "@noli/contracts";
+import { AccountId, AccountSignInError } from "@noli/contracts/accounts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as ManagedCli from "@noli/source-control-core/server/ManagedCli";
 import * as Context from "effect/Context";

@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { HostMetricsHistory } from "@noli/client-runtime/state/host-metrics";
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { part, plural, useGT } from "gt-react";
 import { CpuIcon, HardDriveIcon, MemoryStickIcon, NetworkIcon } from "lucide-react";
 import { use, useState, useSyncExternalStore } from "react";

@@ -1,13 +1,11 @@
-import {
-  AuthPreviewOperateScope,
-  type BrowserLinkTarget,
-  type ScopedThreadRef,
-} from "@noli/contracts";
+import { AuthPreviewOperateScope } from "@noli/contracts/auth";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { BrowserLinkTarget } from "@noli/contracts/settings";
 
 import { ensureClientSettingsHydrated, getClientSettings } from "~/hooks/useSettings";
 import { readEnvironmentScope } from "~/state/session";
 import { isPreviewAvailableFor } from "./previewRuntime";
-import { isWebUrl } from "./webUrl";
+import { isWebUrl } from "@noli/shared/url";
 
 export { isWebUrl };
 

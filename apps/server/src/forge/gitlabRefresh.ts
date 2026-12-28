@@ -4,7 +4,7 @@
  * refreshes first, then the rotated pair is read back. GitHub tokens from `gh` do not expire, so
  * GitHub has no refresh. A GitLab personal access token holds no refresh token and is never renewed.
  */
-import type { AccountId } from "@noli/contracts";
+import type { AccountId } from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as ManagedCli from "@noli/source-control-core/server/ManagedCli";
 import * as DateTime from "effect/DateTime";

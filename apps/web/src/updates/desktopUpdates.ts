@@ -1,7 +1,7 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import type { DesktopUpdateView, DesktopUpdatesBridge } from "@noli/contracts";
+import type { DesktopUpdateView, DesktopUpdatesBridge } from "@noli/contracts/desktopUpdate";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { getMessages } from "gt-react";
 
 import { flushComposerDraftStorage } from "../composerDraftStore";

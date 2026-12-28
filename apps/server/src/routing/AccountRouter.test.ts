@@ -1,11 +1,11 @@
 import {
   AccountId,
+  accountInstanceId,
   type AccountKind,
   type AccountRecord,
-  accountInstanceId,
-  ProviderDriverKind,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 

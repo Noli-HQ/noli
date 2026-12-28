@@ -1,4 +1,6 @@
-import type { ContextMenuItem, KeybindingCommand, ThreadGroup } from "@noli/contracts";
+import type { ContextMenuItem } from "@noli/contracts/ipc";
+import type { KeybindingCommand } from "@noli/contracts/keybindings";
+import type { ThreadGroup } from "@noli/contracts/orchestrationV2";
 import type { SnoozePreset } from "@noli/client-runtime/state/thread-settled";
 import { mSource, msg } from "gt-react";
 

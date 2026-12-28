@@ -9,17 +9,16 @@ import {
   type AccountRenewer,
   type AccountSignInPrompt,
   type AccountState,
-  type EnvironmentId,
   FORGE_DEFAULT_HOSTS,
   forgeDeviceSignInAvailable,
   forgeAuthority,
   canonicalForgeHosts,
   isAccountForgeKind,
-  type ProjectId,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as Redacted from "effect/Redacted";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { getMessages, msg, T, useGT, Var } from "gt-react";
 import { CheckIcon, CopyIcon, ExternalLinkIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";

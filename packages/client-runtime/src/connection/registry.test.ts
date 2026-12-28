@@ -1,9 +1,6 @@
-import {
-  EnvironmentId,
-  type OrchestrationV2ShellSnapshot,
-  type ServerConfig,
-  type ServerConfigStreamEvent,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ShellSnapshot } from "@noli/contracts/orchestrationV2";
+import type { ServerConfig, ServerConfigStreamEvent } from "@noli/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -279,6 +276,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
       }),
     loadThread: (_environmentId, _threadId) => Effect.succeedNone,
     saveThread: (_environmentId, _thread) => Effect.void,
+    saveThreadIfNewer: (_environmentId, _thread, wanted) => Effect.sync(wanted),
     removeThread: (_environmentId, _threadId) => Effect.void,
     loadServerConfig: () => Effect.succeedNone,
     saveServerConfig: () => Effect.void,

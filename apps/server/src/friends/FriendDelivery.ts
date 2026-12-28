@@ -1,11 +1,11 @@
-import {
-  GuestShareId,
-  type FriendDelivery,
-  type FriendsAction,
-  type FriendListing,
-  type FriendSuggestion,
-  type FriendsError,
-} from "@noli/contracts";
+import { GuestShareId } from "@noli/contracts/baseSchemas";
+import type {
+  FriendDelivery,
+  FriendsAction,
+  FriendListing,
+  FriendSuggestion,
+  FriendsError,
+} from "@noli/contracts/friends";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

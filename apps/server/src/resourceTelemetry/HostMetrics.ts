@@ -2,8 +2,8 @@ import {
   HOST_METRICS_BATTERY_CADENCE_MS,
   HOST_METRICS_CADENCE_MS,
   type HostMetricsSample,
-  type ResourceMonitorHostCountersPayload,
-} from "@noli/contracts";
+} from "@noli/contracts/hostMetrics";
+import type { ResourceMonitorHostCountersPayload } from "@noli/contracts/resourceTelemetry";
 import * as AgentScope from "@noli/shared/AgentScope";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Clock from "effect/Clock";

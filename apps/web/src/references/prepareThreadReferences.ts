@@ -1,8 +1,6 @@
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ResponseContextRecord, ThreadContextRecord } from "@noli/contracts/composerContext";
 import type {
-  EnvironmentId,
-  ResponseContextRecord,
-  ThreadContextRecord,
-  ThreadId,
   ThreadReferenceActivateInput,
   ThreadReferenceDelegateInput,
   ThreadReferenceEndpoint,
@@ -10,7 +8,7 @@ import type {
   ThreadReferenceGrant,
   ThreadReferencePrepareInput,
   ThreadReferenceTarget,
-} from "@noli/contracts";
+} from "@noli/contracts/threadReferences";
 
 const MAX_IN_FLIGHT = 4;
 

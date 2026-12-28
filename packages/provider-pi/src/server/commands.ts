@@ -1,4 +1,4 @@
-import { type ServerProviderSkill, type ServerProviderSlashCommand } from "@noli/contracts";
+import type { ServerProviderSkill, ServerProviderSlashCommand } from "@noli/contracts/server";
 import * as Predicate from "effect/Predicate";
 
 // Pi RPC get_commands omits TUI builtins. Advertise /compact so Noli can map it to RPC compact.

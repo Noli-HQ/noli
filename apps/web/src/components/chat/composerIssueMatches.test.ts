@@ -1,4 +1,4 @@
-import { IssueTrackerKind, threadIssueKeyOf, type IssueSummary } from "@noli/contracts";
+import { IssueTrackerKind, threadIssueKeyOf, type IssueSummary } from "@noli/contracts/issue";
 import { describe, expect, it } from "vite-plus/test";
 
 import { composerIssueMatches } from "./composerIssueMatches";

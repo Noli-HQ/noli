@@ -1,6 +1,11 @@
 import { autoEffortOptionId, onAutoEffort, withDefaultAutoEffort } from "@noli/shared/autoEffort";
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/shell";
-import type { UnifiedSettings } from "@noli/contracts";
+import type { EnvironmentId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { RuntimeMode } from "@noli/contracts/providerPolicy";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { UnifiedSettings } from "@noli/contracts/settings";
 import { createModelSelection, normalizeSelectionOptions } from "@noli/shared/model";
 import { useMessages } from "gt-react";
 import type { Dispatch } from "react";
@@ -10,15 +15,6 @@ import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { disarmPlanFirst } from "./planFirstArms";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
-import {
-  type EnvironmentId,
-  type ModelSelection,
-  ProviderInstanceId,
-  type ServerProvider,
-  type RunId,
-  type ThreadId,
-  RuntimeMode,
-} from "@noli/contracts";
 import type { deriveThreadStructureRuntime } from "@noli/client-runtime/state/thread-execution";
 import { type SetStateAction } from "react";
 import { useNavigate } from "@tanstack/react-router";
@@ -69,6 +65,10 @@ interface ComposerSelectionInput {
     SetStateAction<Record<string, boolean>>
   >;
   readonly scheduleComposerFocus: () => void;
+}
+
+export function rememberedModelOptions(instanceId: ProviderInstanceId, model: string) {
+  return useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[model];
 }
 
 /**
@@ -213,8 +213,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       if (options?.focusComposer !== false) scheduleComposerFocus();
       return;
     }
-    const rememberedOptions =
-      useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
+    const rememberedOptions = rememberedModelOptions(instanceId, resolvedModel);
     const threadSelection = activeThread.modelSelection;
     // This pick replaces the stored options, so the thread's own model carries them over.
     const pickOptions =

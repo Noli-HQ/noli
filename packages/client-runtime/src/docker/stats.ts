@@ -1,4 +1,8 @@
-import { DOCKER_STATS_ID_LENGTH, type DockerLaneId, type DockerStatsEvent } from "@noli/contracts";
+import {
+  DOCKER_STATS_ID_LENGTH,
+  type DockerLaneId,
+  type DockerStatsEvent,
+} from "@noli/contracts/docker";
 
 /** One container's latest sample. */
 export interface DockerContainerStats {

@@ -1,3 +1,4 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_STATS_ID_LENGTH,
   DOCKER_STATS_INTERVAL_MS,
@@ -9,8 +10,7 @@ import {
   type DockerStatsEvent,
   type DockerStatsSample,
   type DockerStatsSubscribeInput,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

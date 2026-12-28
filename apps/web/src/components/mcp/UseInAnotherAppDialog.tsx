@@ -1,10 +1,10 @@
 import {
   AuthAccessWriteScope,
   AuthMcpClientAccess,
-  type EnvironmentId,
   mcpClientScopes,
   sessionGrantsScope,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { managedRuntimeModeDenial } from "@noli/client-runtime/contract-labels";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import * as Result from "effect/Result";

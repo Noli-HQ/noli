@@ -1,4 +1,5 @@
-import { type DockerCleanupRules, ThreadId } from "@noli/contracts";
+import { ThreadId } from "@noli/contracts/baseSchemas";
+import type { DockerCleanupRules } from "@noli/contracts/docker";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

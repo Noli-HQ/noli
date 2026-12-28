@@ -1,4 +1,4 @@
-import type { ProviderReplayTranscript } from "@noli/contracts";
+import type { ProviderReplayTranscript } from "@noli/contracts/orchestrationV2";
 
 import type { OrchestratorV2ScenarioResult } from "../../OrchestratorScenario.ts";
 import { assertPiSettledTokenUsage } from "../simple/pi_output.ts";

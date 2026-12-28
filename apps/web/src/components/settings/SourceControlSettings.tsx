@@ -1,9 +1,18 @@
-import { FORGEJO_MACHINE_LOGIN } from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { sourceControlTool, isProfileCliTool } from "@noli/contracts/managedTools";
+import { FORGEJO_MACHINE_LOGIN } from "@noli/contracts/settings";
+import type {
+  SourceControlDiscoveryResult,
+  SourceControlProviderAuth,
+  SourceControlProviderDiscoveryItem,
+  VcsDiscoveryItem,
+} from "@noli/contracts/sourceControl";
+import type { VcsDriverKind } from "@noli/contracts/vcs";
 import * as Hash from "effect/Hash";
 import { ManagedSourceProfiles } from "./ManagedSourceProfiles";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { Input } from "../ui/input";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { accounts } from "../../state/accounts";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { ExternalProfile, type ForgeClient } from "./ExternalProfile";
@@ -14,16 +23,6 @@ import { Link } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { useState, type ReactNode } from "react";
 import { textDirection } from "../../textDirection";
-import type {
-  EnvironmentId,
-  ProjectId,
-  SourceControlDiscoveryResult,
-  SourceControlProviderAuth,
-  SourceControlProviderDiscoveryItem,
-  VcsDriverKind,
-  VcsDiscoveryItem,
-} from "@noli/contracts";
-import { sourceControlTool, isProfileCliTool } from "@noli/contracts";
 import { selectCheckoutAxis } from "./settingsScopeAxis";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
@@ -394,14 +393,16 @@ function DiscoveryItemRow({
 }
 
 function SourceControlSectionSkeleton({
+  id,
   title,
   headerAction,
 }: {
+  readonly id?: string | undefined;
   readonly title: ReactNode;
   readonly headerAction?: ReactNode;
 }) {
   return (
-    <SettingsSection title={title} headerAction={headerAction}>
+    <SettingsSection id={id} title={title} headerAction={headerAction}>
       {SOURCE_CONTROL_SKELETON_ROWS.map((row) => (
         <div key={row} className="first:rounded-t-xl last:rounded-b-xl px-3 py-3 sm:px-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -588,16 +589,17 @@ export function SourceControlSettingsPanel() {
             </T>
           </p>
         </SettingsSection>
-      ) : isInitialScanPending ? (
+      ) : environmentId === null || isInitialScanPending ? (
         <>
           <SourceControlSectionSkeleton
+            id={environmentId === null ? searchableSetting("source-control").id : undefined}
             title={
               <>
                 {gt`Version Control`}
                 {environmentSuffix}
               </>
             }
-            headerAction={scanButton}
+            headerAction={environmentId === null ? undefined : scanButton}
           />
           <SourceControlSectionSkeleton title={gt`Source control providers`} />
         </>

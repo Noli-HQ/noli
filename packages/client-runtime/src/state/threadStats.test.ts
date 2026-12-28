@@ -1,4 +1,5 @@
-import { ThreadId, type ThreadStats } from "@noli/contracts";
+import { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ThreadStats } from "@noli/contracts/threadStats";
 import { describe, expect, it } from "vite-plus/test";
 
 import { deriveThreadStatsDisplay } from "./threadStats.ts";

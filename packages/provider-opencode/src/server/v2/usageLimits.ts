@@ -1,4 +1,4 @@
-import type { ServerProviderUsageWindow } from "@noli/contracts";
+import type { ServerProviderUsageWindow } from "@noli/contracts/providerUsageLimits";
 import {
   clampPercent,
   makeUnavailableUsageLimits,

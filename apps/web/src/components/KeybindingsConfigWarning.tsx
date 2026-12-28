@@ -1,5 +1,7 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import { AuthOrchestrationOperateScope, type EditorId, type EnvironmentId } from "@noli/contracts";
+import { AuthOrchestrationOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { EditorId } from "@noli/contracts/editor";
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import { useMessages, T, useGT, Var } from "gt-react";
 

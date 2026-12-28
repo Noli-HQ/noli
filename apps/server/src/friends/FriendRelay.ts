@@ -4,24 +4,26 @@ import { makeDelivery } from "./FriendDelivery.ts";
 import * as NodeDns from "node:dns";
 import * as NodeHttps from "node:https";
 import type * as NodeHttp from "node:http";
+import { GuestShareId } from "@noli/contracts/baseSchemas";
 import {
   FriendAddress,
   FriendAssetChunk,
-  type FriendAssetInput,
   FriendSuggestion,
   FriendListing,
   FriendsError,
-  GuestShareId,
-  OrchestrationV2GetTurnItemResult,
-  OrchestrationV2CommandOutputFrame,
-  OrchestrationV2ThreadHistoryPage,
-  OrchestrationV2ThreadStreamItem,
+  type FriendAssetInput,
   type FriendsAction,
   type FriendsState,
   type FriendHistoryInput,
   type FriendItemInput,
   type FriendThreadInput,
-} from "@noli/contracts";
+} from "@noli/contracts/friends";
+import {
+  OrchestrationV2GetTurnItemResult,
+  OrchestrationV2CommandOutputFrame,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+} from "@noli/contracts/orchestrationV2";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";

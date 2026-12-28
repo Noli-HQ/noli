@@ -1,4 +1,5 @@
-import { accountIdOfInstance, type ProviderInstanceId } from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -49,6 +50,9 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   const baseEnvironment: NodeJS.ProcessEnv = {
     ...scrubHarnessEnvironment("claude", stripAppImageRuntimeEnv(hostEnvironment)),
     CLAUDE_CODE_ENTRYPOINT: "noli-code",
+    // Undocumented. Without it Claude Code does not declare MCP Apps support to MCP servers, and
+    // servers that check for it leave out their app-only tools.
+    CLAUDE_CODE_MCP_APPS_HOST: "1",
   };
   // The desktop runs the server as Node through Electron. Commands Claude runs inherit its env, so
   // an Electron app they start (Noli itself, VS Code) would run as Node and exit.

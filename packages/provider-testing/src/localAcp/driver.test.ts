@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AcpOperationError, ProviderInstanceId } from "@noli/contracts";
+import { AcpOperationError } from "@noli/contracts/acpSessions";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@noli/provider-core/server/ProviderEventLoggers";

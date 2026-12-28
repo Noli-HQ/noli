@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderFailureClass } from "@noli/contracts";
+import type { OrchestrationV2ProviderFailureClass } from "@noli/contracts/orchestrationV2";
 import { useGT } from "gt-react";
 import { memo } from "react";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";

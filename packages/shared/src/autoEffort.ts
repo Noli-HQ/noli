@@ -1,9 +1,7 @@
-import {
-  AUTO_EFFORT_CHOICE_ID,
-  type ModelSelection,
-  type ServerProvider,
-  type ServerSettings,
-} from "@noli/contracts";
+import { AUTO_EFFORT_CHOICE_ID } from "@noli/contracts/autoSelection";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { ServerSettings } from "@noli/contracts/settings";
 
 type Providers = ReadonlyArray<
   Pick<ServerProvider, "instanceId" | "models"> &

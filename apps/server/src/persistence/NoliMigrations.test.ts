@@ -98,7 +98,10 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         assert.isTrue(yield* hasPendingMigrations());
-        assert.deepStrictEqual(yield* runMigrations(), upstreamAfter135);
+        assert.deepStrictEqual(yield* runMigrations(), [
+          ...upstreamAfter135,
+          ...noliMigrationManifest.slice(7),
+        ]);
 
         assert.deepStrictEqual(
           yield* ledger("effect_sql_migrations"),
@@ -195,6 +198,43 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
         // The next upgrade takes its own copy; this one still holds the previous build's data.
         assert.deepStrictEqual(yield* copies, [COPY]);
         assert.strictEqual(yield* copyHead(COPY), 142);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("upgrades a staging database with the Friends index at 165", () =>
+    Effect.gen(function* () {
+      const { layer, file, copyHead } = yield* onDisk();
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* legacyDatabase();
+        yield* runMigrations({ toMigrationInclusive: 164 });
+        yield* (yield* Effect.promise(() => import("./NoliMigrations/008_SharedThreads.ts")))
+          .default;
+        yield* sql`
+          INSERT INTO effect_sql_migrations (migration_id, created_at, name)
+          VALUES (165, '2026-12-27 00:00:00', 'SharedThreads')
+        `;
+      }).pipe(Effect.provide(layer));
+      yield* checkDatabaseFile(file);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        assert.isTrue(yield* hasPendingMigrations());
+        yield* runMigrations();
+        assert.deepStrictEqual(
+          yield* ledger("effect_sql_migrations"),
+          Migrations.migrationManifest,
+        );
+        assert.deepStrictEqual(yield* ledger("noli_migrations"), noliMigrationManifest);
+        assert.lengthOf(
+          yield* sql`
+          SELECT name FROM sqlite_schema WHERE type = 'index'
+          AND name IN ('orchestration_v2_shared_threads', 'orchestration_v2_projection_provider_turns_usage_idx')
+        `,
+          2,
+        );
+        assert.strictEqual(yield* copyHead("statev2.sqlite.pre-migration-v165"), 165);
+        assert.isFalse(yield* hasPendingMigrations());
       }).pipe(Effect.provide(layer));
     }),
   );

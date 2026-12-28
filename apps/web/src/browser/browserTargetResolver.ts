@@ -1,4 +1,8 @@
-import type { BrowserNavigationTarget, EnvironmentId, PreviewUrlResolution } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type {
+  BrowserNavigationTarget,
+  PreviewUrlResolution,
+} from "@noli/contracts/previewAutomation";
 import { isLoopbackHost, normalizePreviewUrl } from "@noli/shared/preview";
 import {
   isLocalLoopbackHost,

@@ -1,10 +1,8 @@
 import { scopedThreadKey } from "@noli/client-runtime/environment";
-import {
-  ChatFileAttachment,
-  INCOGNITO_BROWSER_PROFILE_ID,
-  PreviewSessionSnapshot,
-  ScopedThreadRef,
-} from "@noli/contracts";
+import { INCOGNITO_BROWSER_PROFILE_ID } from "@noli/contracts/browserProfile";
+import { ChatFileAttachment } from "@noli/contracts/chatAttachment";
+import { ScopedThreadRef } from "@noli/contracts/environment";
+import { PreviewSessionSnapshot } from "@noli/contracts/preview";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";

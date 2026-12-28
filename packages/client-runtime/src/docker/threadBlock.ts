@@ -1,4 +1,4 @@
-import { dockerLaneId, type DockerLane, type DockerResource } from "@noli/contracts";
+import { dockerLaneId, type DockerLane, type DockerResource } from "@noli/contracts/docker";
 
 /** A container as a thread's details panel lists it: one row, its volumes beneath. */
 export interface DockerThreadBlockRow {

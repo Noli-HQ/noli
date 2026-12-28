@@ -3,7 +3,8 @@
  * managed binary in its own home, with the account's endpoint as its only provider. Upstream's
  * 1.x path, external servers and npm, curl and mise updates are not reachable from here.
  */
-import { accountIdOfInstance, ProviderDriverKind } from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { ProviderDriverError } from "@noli/provider-core/server/errors";
 import type * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
@@ -93,6 +94,7 @@ const noLegacyServer = OpenCodeServerOwner.OpenCodeServerOwner.of({
   withServer: Effect.fn("OpenCodeDriver.legacyServer")(function* () {
     return yield* Effect.die(new Error("OpenCode 1.x never starts a server here."));
   }),
+  retire: Effect.fn("OpenCodeDriver.retireLegacy")(() => Effect.void),
   closeIdle: Effect.void,
   isRunning: Effect.succeed(false),
 });
