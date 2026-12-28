@@ -17,6 +17,8 @@ Noli is licensed under AGPL-3.0-only, with an additional permission. It is based
 
 macOS (Apple silicon and Intel), Linux (x86-64 and ARM) and Windows (x86-64 and ARM), each as a desktop app and as a [headless server](./docs/headless.md). Not every system is tested by hand before a release, so support is best effort: please [report](https://github.com/Noli-HQ/noli/issues) what breaks.
 
+On an Intel Mac running macOS Monterey 12.7.6, use the `Noli_<version>_x86_64.dmg` desktop download. It includes the server and the `noli` command. The standalone headless archive requires macOS 13.5 or later.
+
 ## Build and run from source
 
 ```sh

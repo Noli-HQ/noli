@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as Electron from "electron";
+import * as ElectronClipboard from "./ElectronClipboard.ts";
 
 // Remote editor deep links and local editor file links must reach the OS handler.
 const SAFE_WEB_PROTOCOLS = new Set(["http:", "https:"]);
@@ -106,7 +107,7 @@ export const make = ElectronShell.of({
     );
   }),
   copyText: Effect.fn("ElectronShell.copyText")(function (text) {
-    return Effect.promise(() => Electron.clipboard.writeText(text).catch(() => undefined));
+    return ElectronClipboard.writeClipboardText(text).pipe(Effect.ignore);
   }),
   showItemInFolder: Effect.fn("ElectronShell.showItemInFolder")(function (path) {
     return Effect.sync(() => Electron.shell.showItemInFolder(path));

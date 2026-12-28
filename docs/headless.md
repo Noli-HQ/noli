@@ -4,7 +4,9 @@ A headless server is Noli without the desktop app: the `noli` command, running a
 
 ## Which systems?
 
-Every system the desktop app runs on. Download the file for the machine from [Noli Releases](https://github.com/Noli-HQ/noli/releases):
+The standalone macOS archives require [macOS 13.5 or later](https://github.com/nodejs/node/blob/v26.15.1/BUILDING.md#platform-list). On an Intel Mac running Monterey 12.7.6, use the [desktop app](../README.md#systems) and its bundled server.
+
+Download the file for the machine from [Noli Releases](https://github.com/Noli-HQ/noli/releases):
 
 | System               | File                                 |
 | -------------------- | ------------------------------------ |

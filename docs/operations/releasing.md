@@ -15,6 +15,8 @@ Never drop a system because nobody here can test it (port plan, section 9). If o
 
 The Windows files are not code-signed, since Noli has no Windows certificate: SmartScreen warns on first run, and the release notes should say so. With `AZURE_TRUSTED_SIGNING_*` set and `--signed` passed, the packager already signs them.
 
+The Intel DMG and its updater archive target Monterey. Intel builds compile fff with its Rust glob backend because the published library and the Zig backend target Ventura. When updating `@ff-labs/fff-node`, update the source revision and checksum in `stageMontereyFff` to match the npm release. Check the Intel Electron pin separately from the main desktop dependency.
+
 ## One-time setup
 
 Repository secrets (**Settings → Secrets and variables → Actions**). Noli's release already used the first three, so they carry over:
