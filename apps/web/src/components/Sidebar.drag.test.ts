@@ -329,6 +329,30 @@ describe("sidebar drag projection", () => {
     expect(result.get(sidebarMarkerId("settled-header"))).toEqual(stationary);
   });
 
+  it("closes the gap for a drop into a collapsed group unless the thread is open", () => {
+    const items: SidebarListItem[] = [
+      pinnedHeader,
+      divider,
+      marker("friend:demo"),
+      { kind: "group", key: "heading", section: "active", group: "G", collapsed: true },
+      { kind: "thread", key: "hidden", section: "active", group: "G", hidden: true },
+      thread("a", "active"),
+      thread("b", "active"),
+      settledHeader,
+      marker("settled-placeholder"),
+    ];
+    const input = {
+      items,
+      settledOrder: [],
+      settledExpanded: true,
+      sharedAfterDrop: () => new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
+    };
+    const closed = preview(input, "a", "heading");
+    const open = preview({ ...input, routeThreadKey: "a" }, "a", "heading");
+    expect(closed.get("b")!.y - open.get("b")!.y).toBe(-83);
+    expect(closed.get(sidebarMarkerId("friend:demo"))).toEqual(stationary);
+  });
+
   it("keeps the pinned header above the gap when a lower pin moves to the top", () => {
     const result = preview(
       { items: pinned, settledOrder: [], settledExpanded: true },

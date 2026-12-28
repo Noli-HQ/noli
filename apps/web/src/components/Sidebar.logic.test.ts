@@ -650,6 +650,7 @@ describe("Working shelf (beta)", () => {
       ])("a thread dropped $name ends in group $group", ({ drag, over, group, order }) => {
         const target = resolveSidebarDropTarget(grouped, drag, over)!;
         expect(target.group).toBe(group);
+        expect(Boolean(target.collapsedGroup)).toBe(group === "H");
         expect(target.activeOrder.join(" ")).toContain(order);
         const plan = planSidebarThreadDrop({
           activeKey: drag,

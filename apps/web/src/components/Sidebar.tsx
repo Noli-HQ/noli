@@ -2807,13 +2807,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     );
     const projected = new Map<string, string>();
     const firstInGroup = new Map<string, string>();
+    const destinationGroup = (drop.group ? drop.group.to : drop.thread.group)?.id;
     for (const key of target.activeOrder) {
       const order = assigned.get(key) ?? activeKeysById.get(key);
       if (order == null) continue;
       const outline = outlines.get(key);
-      const group = key === activeKey ? target.group : outline?.group.id;
+      const group = key === activeKey ? destinationGroup : outline?.group.id;
       if (group && !firstInGroup.has(group)) firstInGroup.set(group, order);
-      if (outline?.collapsed && key !== activeKey && key !== routeRowThreadKey) continue;
+      const collapsed = key === activeKey ? target.collapsedGroup : outline?.collapsed;
+      if (collapsed && key !== routeRowThreadKey) continue;
       projected.set(key, group ? firstInGroup.get(group)! : order);
     }
     return placeSharedRows(sharedRows, [...projected.keys()], null, projected).after;

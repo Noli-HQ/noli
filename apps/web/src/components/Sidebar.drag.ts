@@ -277,7 +277,10 @@ export function createSidebarSortingStrategy(input: {
       index < 0 ? group.length : index,
       0,
       ...block.flatMap((item) =>
-        item.kind === "thread" && item.hidden ? [] : [{ ...item, section: target.section }],
+        item.kind === "thread" &&
+        (item.hidden || (target.collapsedGroup && item.key !== input.routeThreadKey))
+          ? []
+          : [{ ...item, section: target.section }],
       ),
     );
     const settledOrder = (
