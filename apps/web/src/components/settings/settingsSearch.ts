@@ -1,6 +1,6 @@
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
-import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@noli/contracts/environment";
 import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@noli/contracts/keybindings";
 import { languageSearchTerms } from "@noli/client-runtime/locales";
 import type { EnvironmentConnectionPhase } from "@noli/client-runtime/connection";
@@ -55,6 +55,8 @@ export type SettingsSearchScope =
   | "checkout"
   | "connections";
 
+type SettingsSearchCapability = "fastWorktreeCheckout" | "deleteOldToolCalls";
+
 export interface SettingsSearchItem {
   readonly id: string;
   readonly title: string | Msg;
@@ -78,8 +80,7 @@ export interface SettingsSearchItem {
   readonly primaryEnvironmentOnly?: boolean;
   readonly wslAvailableOnly?: boolean;
   readonly peerLinksOnly?: boolean;
-  readonly fastWorktreeCheckoutOnly?: boolean;
-  readonly deleteOldToolCallsOnly?: boolean;
+  readonly requiredCapability?: SettingsSearchCapability;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
@@ -92,8 +93,7 @@ export interface SettingsSearchAvailability {
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
   readonly hasPeerLinkHost?: boolean;
-  readonly hasFastWorktreeCheckoutEnvironment?: boolean;
-  readonly hasDeleteOldToolCallsEnvironment?: boolean;
+  readonly capabilities?: Pick<ExecutionEnvironmentCapabilities, SettingsSearchCapability>;
   readonly hasMcpGatewayEnvironment?: boolean;
   readonly hasDockerEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
@@ -742,7 +742,7 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Fast worktree checkout"),
     to: "/settings/labs",
     scope: "environment",
-    fastWorktreeCheckoutOnly: true,
+    requiredCapability: "fastWorktreeCheckout",
     searchTerms: [msg("beta fast worktree checkout clone apfs copy-on-write cache macos speed")],
   },
   {
@@ -750,7 +750,7 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Delete old tool calls"),
     to: "/settings/labs",
     scope: "environment",
-    deleteOldToolCallsOnly: true,
+    requiredCapability: "deleteOldToolCalls",
     searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
   },
   {
@@ -1420,6 +1420,7 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("MCP servers"),
     to: "/settings/tools",
     scope: "environment",
+    mcpGatewayOnly: true,
     // One entry: Found in your agents is hidden from connections that can't add servers.
     searchTerms: [
       msg("Found in your agents"),
@@ -1880,37 +1881,26 @@ export function getSettingsSearchTargetScope(targetId: string) {
     ? {
         title: item.title,
         scope: item.scope ?? SETTINGS_CATEGORY_SCOPES[item.to],
+        requiredCapability: item.requiredCapability,
         ...(item.requiresThreadAutoSettlement ? { requiresThreadAutoSettlement: true } : {}),
       }
     : null;
 }
 
-interface AutoSettlementSearchEnvironment {
-  readonly environmentId: EnvironmentId;
+interface SettingsSearchEnvironment {
   readonly connection: { readonly phase: EnvironmentConnectionPhase };
-  readonly serverConfig: object | null;
+  readonly serverConfig: {
+    readonly environment: {
+      readonly capabilities: Pick<ExecutionEnvironmentCapabilities, SettingsSearchCapability>;
+    };
+  } | null;
 }
 
-export function getThreadAutoSettlementSearchAvailability(
-  environments: readonly AutoSettlementSearchEnvironment[],
-  scope?: Pick<ResolvedSettingsScope, "kind" | "environmentIds">,
-) {
-  const connected = environments.filter(
-    (environment) =>
-      environment.connection.phase === "connected" && environment.serverConfig !== null,
-  );
-  const eligibleEnvironmentIds = connected.map((environment) => environment.environmentId);
-  const selected = connected.filter((environment) =>
-    scope?.environmentIds.includes(environment.environmentId),
-  );
-  return {
-    eligibleEnvironmentIds,
-    isTargetAvailable:
-      scope !== undefined &&
-      scope.kind !== "unavailable" &&
-      selected.length > 0 &&
-      selected.every((environment) => eligibleEnvironmentIds.includes(environment.environmentId)),
-  };
+export function supportsSettingsSearchTarget(capability?: SettingsSearchCapability) {
+  return ({ connection, serverConfig }: SettingsSearchEnvironment) =>
+    connection.phase === "connected" &&
+    serverConfig !== null &&
+    (capability === undefined || serverConfig.environment.capabilities[capability] === true);
 }
 
 export function isSettingsSearchScopeAvailable(
@@ -1968,11 +1958,9 @@ export function filterAvailableSettingsSearchItems(
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
-      (!item.fastWorktreeCheckoutOnly ||
-        availability.hasFastWorktreeCheckoutEnvironment === true) &&
+      (!item.requiredCapability || availability.capabilities?.[item.requiredCapability] === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&
-      (!item.deleteOldToolCallsOnly || availability.hasDeleteOldToolCallsEnvironment === true) &&
       (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true) &&
       (!item.dockerOnly || availability.hasDockerEnvironment === true),
   );

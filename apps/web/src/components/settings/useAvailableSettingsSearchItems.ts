@@ -10,10 +10,7 @@ import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
 import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
 import { isProviderSettingsEnvironmentAvailable } from "@noli/client-runtime/provider-instance-settings";
-import {
-  filterAvailableSettingsSearchItems,
-  getThreadAutoSettlementSearchAvailability,
-} from "./settingsSearch";
+import { filterAvailableSettingsSearchItems, supportsSettingsSearchTarget } from "./settingsSearch";
 
 /** Any environment whose server enables secret providers; gates the Secrets page, nav and search. */
 export function useHasSecretProvidersEnvironment() {
@@ -49,19 +46,10 @@ export function useAvailableSettingsSearchItems() {
         hasServerConfig: environment.serverConfig !== null,
       }),
     ) === true;
-  // Any machine that offers it; the row then shows for a settings scope where all selected ones do.
-  const hasFastWorktreeCheckoutEnvironment =
-    environments.some(
-      (environment) =>
-        environment.connection.phase === "connected" &&
-        environment.serverConfig?.environment.capabilities.fastWorktreeCheckout === true,
-    ) === true;
-  const hasDeleteOldToolCallsEnvironment =
-    environments.some(
-      (environment) =>
-        environment.connection.phase === "connected" &&
-        environment.serverConfig?.environment.capabilities.deleteOldToolCalls === true,
-    ) === true;
+  const fastWorktreeCheckout = environments.some(
+    supportsSettingsSearchTarget("fastWorktreeCheckout"),
+  );
+  const deleteOldToolCalls = environments.some(supportsSettingsSearchTarget("deleteOldToolCalls"));
   const hasTextGeneratorsEnvironment =
     environments.some(
       (environment) =>
@@ -69,8 +57,7 @@ export function useAvailableSettingsSearchItems() {
         environment.serverConfig.managedPolicy?.limits?.providers?.allowedDrivers === undefined,
     ) === true;
   const hasSecretProvidersEnvironment = useHasSecretProvidersEnvironment();
-  const hasThreadAutoSettlement =
-    getThreadAutoSettlementSearchAvailability(environments).eligibleEnvironmentIds.length > 0;
+  const hasThreadAutoSettlement = environments.some(supportsSettingsSearchTarget());
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
   const hasPeerLinkHost = usePeerLinkHosts().length > 0;
@@ -89,12 +76,11 @@ export function useAvailableSettingsSearchItems() {
     isWslSettingsRowVisible: wslSettingsRowVisible,
     hasThreadAutoSettlement,
     hasPeerLinkHost,
-    hasFastWorktreeCheckoutEnvironment,
+    capabilities: { fastWorktreeCheckout, deleteOldToolCalls },
     hasTextGeneratorsEnvironment,
     hasPrimaryEnvironment: primaryEnvironmentId !== null,
     hasSecretProvidersEnvironment,
     hasMcpGatewayEnvironment: useHasMcpGatewayEnvironment(),
     hasDockerEnvironment: useHasDockerEnvironment(),
-    hasDeleteOldToolCallsEnvironment,
   });
 }

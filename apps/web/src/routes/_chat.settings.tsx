@@ -28,8 +28,8 @@ import {
 } from "../components/settings/settingsScopeNavigation";
 import {
   getSettingsSearchTargetScope,
-  getThreadAutoSettlementSearchAvailability,
   isSettingsSearchScopeAvailable,
+  supportsSettingsSearchTarget,
 } from "../components/settings/settingsSearch";
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
@@ -59,23 +59,26 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
     select: (location) => (location.pathname === pathname ? location.hash : ""),
   });
   const searchTarget = getSettingsSearchTargetScope(hash);
-  const targetAvailability = searchTarget?.requiresThreadAutoSettlement
-    ? getThreadAutoSettlementSearchAvailability(environments, scope)
-    : null;
+  const eligibleEnvironmentIds =
+    searchTarget?.requiresThreadAutoSettlement || searchTarget?.requiredCapability
+      ? environments
+          .filter(supportsSettingsSearchTarget(searchTarget.requiredCapability))
+          .map(({ environmentId }) => environmentId)
+      : undefined;
   if (
     scope.kind !== "unavailable" &&
     !configPending &&
     searchTarget &&
-    targetAvailability &&
-    !targetAvailability.isTargetAvailable
+    eligibleEnvironmentIds &&
+    !eligibleEnvironmentIds.some((id) => scope.environmentIds.includes(id))
   ) {
     return (
       <SettingsScopeNotice
         target="environment"
         targetId={hash}
-        eligibleEnvironmentIds={targetAvailability.eligibleEnvironmentIds}
+        eligibleEnvironmentIds={eligibleEnvironmentIds}
       >
-        {targetAvailability.eligibleEnvironmentIds.length > 0
+        {eligibleEnvironmentIds.length > 0
           ? gt`${{ title: m(searchTarget.title) }} requires a supporting environment. Choose one to continue.`
           : gt`${{ title: m(searchTarget.title) }} requires a supporting environment. Connect or update an environment to continue.`}
       </SettingsScopeNotice>
@@ -93,7 +96,11 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         ? searchTarget.scope
         : "all";
     return (
-      <SettingsScopeNotice target={target} targetId={hash}>
+      <SettingsScopeNotice
+        target={target}
+        targetId={hash}
+        {...(eligibleEnvironmentIds ? { eligibleEnvironmentIds } : {})}
+      >
         {gt`${{ title: m(searchTarget.title) }} is not available for the selected target. Choose its owning scope to continue.`}
       </SettingsScopeNotice>
     );

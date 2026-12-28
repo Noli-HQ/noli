@@ -137,10 +137,10 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
         // An older build opened meanwhile deletes the name it knows.
         yield* fs.remove(`${file}.pre-migration-v142`);
         yield* unblockUpgrade;
-        assert.deepStrictEqual(
-          yield* runMigrations(),
-          Migrations.migrationManifest.filter(([id]) => id > 143),
-        );
+        assert.deepStrictEqual(yield* runMigrations(), [
+          ...Migrations.migrationManifest.filter(([id]) => id > 143),
+          ...noliMigrationManifest.slice(7),
+        ]);
         assert.deepStrictEqual(yield* copies, [COPY]);
         assert.strictEqual(yield* copyHead(COPY), 142);
         assert.isFalse(yield* hasPendingMigrations());

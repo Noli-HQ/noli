@@ -9,6 +9,7 @@ import {
   settingsNavGroups,
   SETTINGS_NAV_LABELS,
   SETTINGS_SECTION_LABELS,
+  supportsSettingsSearchTarget,
   type SettingsSearchItem,
 } from "./settingsSearch";
 
@@ -82,13 +83,13 @@ describe("searchSettings", () => {
     }
   });
 
-  it("shows the Tools page in nav and search only when an environment has the Labs MCP gateway on", () => {
+  it("shows Tools in nav and search once a machine has sent its configuration", () => {
     for (const enabled of [false, true]) {
       const navPaths = settingsNavGroups(false, enabled, false).flatMap((group) => group.paths);
       const searchPaths = searchSettings(
         "mcp",
         filterAvailableSettingsSearchItems({
-          hasEnvironment: true,
+          hasEnvironment: enabled,
           hasProviderSettingsEnvironment: true,
           canManageLocalBackend: false,
           isWslSettingsRowVisible: false,
@@ -178,7 +179,7 @@ describe("searchSettings", () => {
     });
   });
 
-  it("opens Labs search results under All environments", () => {
+  it("restricts machine-specific Labs search results to supporting machines", () => {
     const labsItems = filterAvailableSettingsSearchItems({
       hasEnvironment: true,
       hasProviderSettingsEnvironment: true,
@@ -187,7 +188,7 @@ describe("searchSettings", () => {
       hasThreadAutoSettlement: true,
       hasPrimaryEnvironment: true,
       hasPeerLinkHost: true,
-      hasFastWorktreeCheckoutEnvironment: true,
+      capabilities: { fastWorktreeCheckout: true, deleteOldToolCalls: true },
       hasTextGeneratorsEnvironment: true,
       hasSecretProvidersEnvironment: true,
       hasMcpGatewayEnvironment: true,
@@ -200,7 +201,22 @@ describe("searchSettings", () => {
       )
       .map((item) => item.id);
 
-    expect(blockedInAllScope).toEqual(["worktree-fast-checkout"]);
+    expect(blockedInAllScope).toEqual(["worktree-fast-checkout", "delete-old-tool-calls"]);
+
+    const target = getSettingsSearchTargetScope("delete-old-tool-calls")!;
+    const connected = { phase: "connected" } as const;
+    const supported = { environment: { capabilities: { deleteOldToolCalls: true } } };
+    const machines = [
+      {
+        connection: connected,
+        serverConfig: { environment: { capabilities: { fastWorktreeCheckout: true } } },
+      },
+      { connection: { phase: "offline" } as const, serverConfig: supported },
+      { connection: connected, serverConfig: supported },
+    ];
+    expect(machines.filter(supportsSettingsSearchTarget(target.requiredCapability))).toEqual([
+      machines[2],
+    ]);
   });
 
   it("opens commit and pull request writing targets from project and checkout scopes", () => {
