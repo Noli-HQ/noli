@@ -825,6 +825,30 @@ describe("AcpAdapter", () => {
       assert.deepEqual(turnStarts, [undefined, watchedChecks[0], undefined, watchedChecks[2]]);
       // Prompt and resume alike check the outcome of the model the session applied.
       assert.deepEqual(watchedModels, Array(4).fill("applied-model"));
+
+      // A blank reply keeps the runtime, and may follow a Noli tool that worked.
+      blankReply = { blankReply: true };
+      yield* acp.thread.turn("turn 3");
+      const spawned = acp.spawnCount();
+      for (const [toolStatus, status, resends] of [
+        ["completed", "completed", 0],
+        ["failed", "failed", 1],
+      ] as const) {
+        const sent = promptTexts.length;
+        toolUpdates = [
+          u.tcu(`noli-${toolStatus}`, {
+            title: "Run mcp_noli-code_watch_pull_request",
+            status: toolStatus,
+            rawInput: { ServerName: "noli-code", ToolName: "watch_pull_request" },
+          }),
+        ];
+        assert.equal((yield* acp.thread.turn(`${toolStatus} tool`)).terminal.status, status);
+        assert.equal(promptTexts.length - sent - 1, resends);
+      }
+      // A restart would only show when the next turn starts.
+      toolUpdates = [];
+      yield* acp.thread.turn("last turn");
+      assert.equal(acp.spawnCount(), spawned);
     }).pipe(Effect.provide(layerTest)),
   );
 

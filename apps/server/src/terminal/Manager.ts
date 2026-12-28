@@ -810,10 +810,13 @@ function shellCandidateFromCommand(
   if (platform === "win32" && (shellName === "bash.exe" || shellName === "bash")) {
     return { shell: command, args: ["--login", "-i"] };
   }
+  // macOS terminals start login shells so ~/.zprofile and ~/.bash_profile load.
+  if (platform === "darwin" && shellName === "zsh") {
+    return { shell: command, args: ["-l", "-o", "nopromptsp"] };
+  }
   if (platform !== "win32" && shellName === "zsh") {
     return { shell: command, args: ["-o", "nopromptsp"] };
   }
-  // Login shells load ~/.bash_profile, matching macOS terminal startup.
   if (platform === "darwin" && shellName === "bash") {
     return { shell: command, args: ["-l"] };
   }
@@ -895,7 +898,12 @@ const resolveShellCandidates = Effect.fn("terminal.resolveShellCandidates")(func
   terminalShell: string | undefined,
 ) {
   // This is an executable path, not a command line; spaces belong to the path.
-  const configured = shellCandidateFromCommand(terminalShell?.trim() || null, platform);
+  const name = terminalShell?.trim();
+  // Windows node-pty checks the exact file name on PATH without appending .exe.
+  const configured = shellCandidateFromCommand(
+    platform === "win32" && name && !/[:.\\/]/.test(name) ? `${name}.exe` : name || null,
+    platform,
+  );
   const requested = shellCandidateFromCommand(
     yield* normalizeShellCommand(shellResolver(), platform),
     platform,
@@ -1112,6 +1120,7 @@ const resolvePosixPsCommand = Effect.fn("terminal.resolvePosixPsCommand")(functi
 const posixProcessTableSnapshot = Effect.fn("terminal.posixProcessTableSnapshot")(function* (
   psCommand: string,
   timeout: Duration.Input,
+  pollSemaphore: Semaphore.Semaphore,
 ): Effect.fn.Return<
   TerminalProcessTableSnapshot,
   TerminalSubprocessCheckError,
@@ -1121,6 +1130,7 @@ const posixProcessTableSnapshot = Effect.fn("terminal.posixProcessTableSnapshot"
   const result = yield* processRunner
     .run({
       command: psCommand,
+      pollSemaphore,
       args: ["-eo", "pid=,ppid=,comm="],
       timeout,
       maxOutputBytes: 524_288,
@@ -2364,10 +2374,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   // Share one process table per poll; per-terminal scans can exhaust PIDs on busy hosts.
   // Timed on success and failure so the poll loop can pace the next query.
   const posixPsCommand = platform === "win32" ? undefined : yield* resolvePosixPsCommand();
+  const psSemaphore = yield* Semaphore.make(1);
   const fallbackProcessTableSnapshot = (timeout: Duration.Input) =>
     (posixPsCommand === undefined
       ? windowsProcessTableSnapshot(timeout)
-      : posixProcessTableSnapshot(posixPsCommand, timeout)
+      : posixProcessTableSnapshot(posixPsCommand, timeout, psSemaphore)
     ).pipe(
       Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
       Effect.result,
@@ -2630,10 +2641,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   // Shells whose first input already started a watch, so later short input skips it.
   const watchedInputs = new WeakSet<PtyAdapter.PtyProcess>();
   // A held line resolves `true` once written; input typed after a failed one is dropped with it.
-  const heldLines = new WeakMap<
-    PtyAdapter.PtyProcess,
-    { readonly written: Deferred.Deferred<boolean>; readonly cancel: Deferred.Deferred<void> }
-  >();
+  interface HeldLine {
+    readonly written: Deferred.Deferred<boolean>;
+    readonly cancel: Deferred.Deferred<void>;
+    cancelled?: boolean;
+  }
+  const heldLines = new WeakMap<PtyAdapter.PtyProcess, HeldLine>();
   // Output that keeps arriving would otherwise start a probe as soon as the last one ends.
   const rawInputProbeSpacing = "250 millis";
   // Long enough for slow startup files; a shell with no line editor never reads raw.
@@ -4955,11 +4968,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
     // A command can reach a new shell before its line editor reads raw. Only a line the kernel
     // would cut waits for that, so a startup prompt can still be answered.
+    let heldLine: HeldLine | undefined;
     if (!input.reply && canonicalLineBytes !== undefined) {
       // Input after a held line that has no Enter yet continues that line, so it keeps its place.
       let held = heldLines.get(process);
       // Ctrl+C or Ctrl+D cancels the held line and reaches the shell at once.
       if (held && /[\x03\x04]/.test(input.data)) {
+        heldLines.delete(process);
+        held.cancelled = true;
+        Deferred.doneUnsafe(held.written, Effect.succeed(false));
         Deferred.doneUnsafe(held.cancel, Effect.void);
         held = undefined;
       }
@@ -4981,6 +4998,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           /[\r\n]$/.test(input.data) && phase !== "start"
             ? undefined
             : { written: Deferred.makeUnsafe<boolean>(), cancel: Deferred.makeUnsafe<void>() };
+        heldLine = line;
         if (line) {
           heldLines.set(process, line);
           hold.release = (written) => {
@@ -5025,6 +5043,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         return yield* new TerminalProcessChangedError();
       }
       if (!activePastes.has(process)) break;
+    }
+    if (heldLine?.cancelled) {
+      return yield* writeError("Input cancelled before the shell was ready");
     }
     if (phase !== "start" || viewerId === undefined) {
       yield* writeData(input.data, input.binary);

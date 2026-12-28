@@ -19,12 +19,14 @@ import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLim
 import type { ServerProvider } from "@noli/contracts/server";
 import type { AntigravitySettings } from "@noli/contracts/settings";
 import * as HostProcess from "@noli/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
@@ -189,6 +191,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     failResolution: boolean;
     /** No active release, as `ManagedToolStore` reports one that was never installed. */
     notInstalled: boolean;
+    spawnErrorCode?: string;
     beforeAcquire: Effect.Effect<void>;
   } = {
     selected: first,
@@ -282,6 +285,16 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     Effect.gen(function* () {
       if (command._tag !== "StandardCommand")
         return yield* Effect.die("Unexpected process pipeline.");
+      if (controls.spawnErrorCode !== undefined) {
+        return yield* PlatformError.systemError({
+          _tag: "Unknown",
+          module: "ChildProcess",
+          method: "spawn",
+          cause: Object.assign(new Error(`spawn node ${controls.spawnErrorCode}`), {
+            code: controls.spawnErrorCode,
+          }),
+        });
+      }
       const handle = yield* spawner.spawn(command);
       const environment = command.options.env ?? {};
       const env = (name: string) => {
@@ -745,6 +758,21 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(snapshot.setup?.canInstall).toBe(true);
         expect(h.acquisitions).toEqual([]);
         expect(h.launches.filter((launch) => launch.agent)).toEqual([]);
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "reports temporary helper resource exhaustion on session start and model refresh",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        h.controls.spawnErrorCode = "EAGAIN";
+        const error = yield* Effect.scoped(openThreadSession(h, "resources")).pipe(Effect.flip);
+        const message =
+          "Antigravity's helper process could not start because system resources are temporarily unavailable. Try again shortly.";
+        expect(knownProviderFailureMessage(error)).toBe(message);
+        expect(Cause.pretty(Cause.fail(error))).toContain("spawn node EAGAIN");
+        expect((yield* h.refresh().pipe(Effect.flip)).detail).toBe(message);
       }),
   );
 

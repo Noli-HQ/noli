@@ -357,6 +357,7 @@ describe("watchAntigravityPromptOutcome", () => {
           class: "provider_error",
           message: "insufficient credit balance, add credits to continue",
           code: "402",
+          reason: "usage_limit",
           retryable: false,
         }),
       );
@@ -603,6 +604,7 @@ describe("watchAntigravityPromptOutcome", () => {
           [ERROR_MESSAGE, error],
         ]);
         assert.equal(outcome?.failure.code, code);
+        assert.equal(outcome?.failure.reason, "validation");
         assert.equal(outcome?.threadDisposition, "broken");
       }
       // Other 400s, including ones that only quote INVALID_MEDIA, stay reusable.
@@ -768,6 +770,7 @@ describe("watchAntigravityPromptOutcome", () => {
             protoField(20, Buffer.concat([blank, thought])),
             steered,
           );
+          assert.equal(outcome?.blankReply, true);
           assert.equal(outcome?.failure.code, "EMPTY_RESPONSE");
           assert.equal(outcome?.failure.retryable, true);
           assert.equal(outcome?.threadDisposition, "reusable");
@@ -888,6 +891,19 @@ describe("watchAntigravityPromptOutcome", () => {
         ...quotaReached,
         resetAt: "1970-01-01T00:04:42.000Z",
       });
+      for (const [code, error] of [
+        ["429", "429 (code 429): Individual quota reached. Resets in 4m42s."],
+        [
+          "429 Too Many Requests",
+          "Error 429, Message: Individual quota reached. Resets in 4m42s., Status: 429 Too Many Requests, Details: []",
+        ],
+      ] as const) {
+        assert.deepInclude(yield* turn(spentGroup(errorPayload(error)), false), {
+          ...quotaReached,
+          code,
+          resetAt: "1970-01-01T00:04:42.000Z",
+        });
+      }
       const withRetryHint = errorPayload(
         "Error 429, Message: Individual quota reached. Resets in 4m42s., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:42s]]",
       );
@@ -921,6 +937,24 @@ describe("watchAntigravityPromptOutcome", () => {
         });
       }
       assert.equal(probes, 6);
+
+      // Gateway credit is independent of Google's usage report. Numeric 429s still need it.
+      const credit = errorPayload("402 (code 402): insufficient credit balance");
+      assert.deepInclude(yield* turn(spentGroup(credit), false), {
+        class: "provider_error",
+        reason: "usage_limit",
+        code: "402",
+      });
+      assert.equal(probes, 6);
+      const numeric = spentGroup(errorPayload("429 (code 429): Too many requests"));
+      assert.deepInclude(yield* turn(numeric, false), { reason: "refused_prompt", code: "429" });
+      assert.deepInclude(yield* turn(numeric, true), {
+        class: "usage_limit",
+        reason: "usage_limit",
+        code: "429",
+        retryable: true,
+        usageLimitWindow: "antigravity_quota_group",
+      });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -55,6 +55,8 @@ import {
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
+  ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+  AntigravityHelperResourceError,
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
@@ -114,6 +116,7 @@ const FLEET_READ_INTERVAL_MS = 5 * 60_000;
 const FLEET_READ_COALESCE_MS = 10_000;
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
+const isAntigravityHelperResourceError = Schema.is(AntigravityHelperResourceError);
 const isProviderSetupError = Schema.is(ProviderSetupError);
 const isAcpErrorDetails = Schema.is(Schema.Struct({ details: Schema.String }));
 const RememberedRuntimeModes = Schema.fromJsonString(
@@ -420,6 +423,16 @@ export const AntigravityDriver: ProviderDriver<
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.mapError((cause) =>
+          isAntigravityHelperResourceError(cause.cause)
+            ? new ProviderSetupError({
+                instanceId,
+                operation: "start",
+                detail: ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+                cause,
+              })
+            : cause,
+        ),
       );
       yield* writeLaunchToken.pipe(
         Effect.mapError(
