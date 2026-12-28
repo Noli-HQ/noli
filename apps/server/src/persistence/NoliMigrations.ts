@@ -16,6 +16,9 @@ import Migration0005 from "./NoliMigrations/005_DockerLifecycle.ts";
 import Migration0006 from "./NoliMigrations/006_DockerImageIntermediates.ts";
 import Migration0007 from "./NoliMigrations/007_DockerHelpers.ts";
 import Migration0008 from "./NoliMigrations/008_SharedThreads.ts";
+import Migration0009, {
+  createSharedThreadsIndex,
+} from "./NoliMigrations/009_GuardedSharedThreads.ts";
 import { backupBeforeMigrating, releaseBackup, reuseBackup } from "./PreMigrationBackup.ts";
 
 /**
@@ -32,6 +35,7 @@ const noliMigrationEntries = [
   [6, "DockerImageIntermediates", Migration0006],
   [7, "DockerHelpers", Migration0007],
   [8, "SharedThreads", Migration0008],
+  [9, "GuardedSharedThreads", Migration0009],
 ] as const;
 
 export const noliMigrationManifest = noliMigrationEntries.map(([id, name]) => [id, name] as const);
@@ -278,6 +282,8 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
   const executed = [...(yield* Migrations.runMigrations(options))];
   if (noli) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
+    // On upgrades through 008, its IF NOT EXISTS must not evaluate json_extract on a damaged row.
+    if (head !== undefined && noliId < 8) yield* createSharedThreadsIndex;
     const applied = yield* runNoli({ loader: noliLoader, table: LEDGER });
     if (applied.at(-1)?.[0] !== latestNoliMigrationId) {
       return yield* new Migrator.MigrationError({

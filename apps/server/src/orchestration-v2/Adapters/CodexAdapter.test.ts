@@ -1881,10 +1881,8 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         args: [],
         env: { NOLI_THREAD_ID: `thread-${scenario}`, NOLI_MCP_SERVER: "1" },
       });
-      assert.deepEqual(config["mcp_servers.switched"], {
-        url: "https://example.com/mcp",
-        http_headers: {},
-      });
+      assert.notProperty(config, "mcp_servers.switched");
+      assert.notProperty(config, "mcp_servers.remote");
       assert.equal(config["mcp_servers.remote.enabled"], false);
       assert.deepEqual(config["mcp_servers.linear"], {
         url: "https://mcp.linear.app/mcp",
@@ -2915,7 +2913,9 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
     Buffer.from(box("ftyp", "isom\0\0\0\0") + box("mdat") + box("moov", tracks));
 
   it.effect.each([
-    { name: "mislabeled.wav", bytes: webp, wavSize: audioBudget, native: 1, noAudio: false },
+    // The largest PCM16 WAV whose data URL fits Codex's 52,428,800 characters, and the next one.
+    { name: "mislabeled.wav", bytes: webp, wavSize: 39_321_582, native: 1, noAudio: false },
+    { name: "url-limit.wav", bytes: webp, wavSize: 39_321_584, native: 0, noAudio: false },
     { name: "over-budget.mp3", bytes: mp3, wavSize: audioBudget, native: 0, noAudio: false },
     { name: "music.MP3", bytes: mp3, wavSize: 46, native: 0, noAudio: true },
     {
@@ -2949,7 +2949,7 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
         const wavPath = resolveAttachmentPath({ attachmentsDir, attachment: wav })!;
         const otherPath = resolveAttachmentPath({ attachmentsDir, attachment: file })!;
         const header = Buffer.from(
-          "524946460000000057415645666d74201000000001000100803e0000007d0000020010006461746100000000",
+          "524946460000000057415645666d74201000000001000100c05d000080bb0000020010006461746100000000",
           "hex",
         );
         header.writeUInt32LE(wavSize - 8, 4);

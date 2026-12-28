@@ -62,11 +62,16 @@ import type {
 } from "@noli/contracts/resourceTelemetry";
 import type { ReviewDiffPreviewResult } from "@noli/contracts/review";
 import { WS_METHODS, type WsSubscribeServerConfigRpc } from "@noli/contracts/rpc";
-import type { ServerConfigStreamEvent, ServerProvider } from "@noli/contracts/server";
+import {
+  expandCompactServerConfig,
+  serverConfigSnapshotDigest,
+  type ServerConfigStreamEvent,
+  type ServerProvider,
+} from "@noli/contracts/server";
 import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@noli/contracts/settings";
 import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import type { TerminalAttachStreamEvent } from "@noli/contracts/terminal";
-import { KEYBINDINGS_DEFAULTS_DIGEST } from "@noli/shared/keybindings";
+import { KEYBINDINGS_DEFAULTS_DIGEST, mergeWithDefaultKeybindings } from "@noli/shared/keybindings";
 import * as PtyAdapter from "@noli/shared/PtyAdapter";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
 import * as Clock from "effect/Clock";
@@ -94,6 +99,7 @@ import * as CommandOutputHub from "../src/orchestration-v2/CommandOutputHub.ts";
 import * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as OrchestrationHttp from "../src/orchestration-v2/http.ts";
 import * as ProjectStore from "../src/orchestration-v2/ProjectStore.ts";
+import * as OrchestrationEventStore from "../src/persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as ProcessRunner from "../src/processRunner.ts";
 import * as ForgeAgentReach from "../src/provider/ForgeAgentReach.ts";
@@ -1178,13 +1184,24 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
       ): event is Extract<ServerConfigStreamEvent, { type: "compactSnapshot" }> =>
         event.type === "compactSnapshot";
 
+      const expandSnapshot = (
+        event: Extract<ServerConfigStreamEvent, { type: "compactSnapshot" }>,
+      ) => {
+        const expanded = expandCompactServerConfig(event.config);
+        return event.config.keybindingsOverridesOnly === true
+          ? { ...expanded, keybindings: mergeWithDefaultKeybindings(expanded.keybindings) }
+          : expanded;
+      };
       let sawConfigSnapshot = false;
       let sawUsageSources = false;
-      yield* collectUntil(configQueue, (event) => {
+      const coldConfigEvents = yield* collectUntil(configQueue, (event) => {
         if (isCompactSnapshotEvent(event)) sawConfigSnapshot = true;
         if (event.type === "usageLimitSourcesUpdated") sawUsageSources = true;
         return sawConfigSnapshot && sawUsageSources;
       });
+      const snapshot = coldConfigEvents.findLast(isCompactSnapshotEvent);
+      if (!snapshot) return yield* Effect.die("Missing cold config snapshot");
+      let heldConfig = { ...expandSnapshot(snapshot) };
       yield* wsConfig.recorder.awaitFlushed;
       const afterConfigColdOpen = wsConfig.recorder.totals();
       scenarios.push(
@@ -1198,7 +1215,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
 
       // Editor discovery can resolve after the initial snapshot.
       yield* Deferred.succeed(lateEditorsGate, undefined);
-      yield* collectUntil(
+      const discovered = yield* collectUntil(
         configQueue,
         (event) =>
           (isCompactSnapshotEvent(event) && event.config.availableEditors.includes("cursor")) ||
@@ -1206,6 +1223,10 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             (event.payload.availableEditors?.includes("cursor") ?? false)),
       );
       yield* wsConfig.recorder.awaitFlushed;
+      for (const event of discovered) {
+        if (event.type === "discoveryUpdated") Object.assign(heldConfig, event.payload);
+        if (isCompactSnapshotEvent(event)) heldConfig = { ...expandSnapshot(event) };
+      }
       const afterLateDiscovery = wsConfig.recorder.totals();
       scenarios.push(
         wsScenarioInput({
@@ -1253,6 +1274,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         settingsDefaultsDigest: SERVER_SETTINGS_DEFAULTS_DIGEST,
       }).pipe(Effect.orDie);
       assert.isFalse(updatedSettings.sidebarAutoSettleOnMerge);
+      heldConfig = { ...heldConfig, settings: updatedSettings };
       const settingsEvent = yield* collectUntil(
         configQueue,
         (event) =>
@@ -1930,11 +1952,56 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         }),
       );
 
+      const wsConfigReconnect = yield* openWs();
+      const configReconnectQueue = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      yield* wsConfigReconnect.client[WS_METHODS.subscribeServerConfig]({
+        ...CLIENT_SERVER_CONFIG_OPT_INS,
+        knownConfigDigest: serverConfigSnapshotDigest(heldConfig),
+      }).pipe(
+        Stream.runForEach((event) => Queue.offer(configReconnectQueue, event)),
+        Scope.provide(wsConfigReconnect.scope),
+        Effect.forkIn(wsConfigReconnect.scope),
+      );
+      let sawConfigInitial = false;
+      let sawConfigUnchanged = false;
+      let sawReconnectUsageSources = false;
+      const reconnectConfigEvents = yield* collectUntil(configReconnectQueue, (event) => {
+        if (event.type === "snapshotUnchanged") {
+          sawConfigUnchanged = true;
+          sawConfigInitial = true;
+        } else if (event.type === "snapshot" || event.type === "compactSnapshot") {
+          sawConfigInitial = true;
+        }
+        if (event.type === "usageLimitSourcesUpdated") sawReconnectUsageSources = true;
+        return sawConfigInitial && sawReconnectUsageSources;
+      });
+      assert.isTrue(sawConfigUnchanged);
+      assert.isFalse(
+        reconnectConfigEvents.some(
+          (event) => event.type === "snapshot" || event.type === "compactSnapshot",
+        ),
+      );
+      yield* wsConfigReconnect.recorder.awaitFlushed;
+      scenarios.push(
+        wsScenarioInput({
+          bucket: "reconnect-resume",
+          id: "config-reconnect-unchanged",
+          label: "WS subscribeServerConfig reconnect unchanged",
+          totals: wsConfigReconnect.recorder.totals(),
+        }),
+      );
+      yield* wsConfigReconnect.close;
+
+      const { eventLogId } = Context.get(
+        serviceContext,
+        OrchestrationEventStore.OrchestrationEventStore,
+      );
       const wsIdleResume = yield* openWs();
       const idleItems = yield* wsIdleResume.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
         ...CLIENT_THREAD_SUBSCRIPTION,
         threadId: FOLDED_THREAD_ID,
         afterSequence: foldedSnapshot.snapshotSequence,
+        eventLogId,
       }).pipe(
         Stream.takeUntil((item) => item.kind === "synchronized"),
         Stream.runCollect,
@@ -1976,6 +2043,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         ...CLIENT_THREAD_SUBSCRIPTION,
         threadId: STREAM_THREAD_ID,
         afterSequence: latestBeforeShortTurn,
+        eventLogId,
       }).pipe(
         Stream.takeUntil((item) => item.kind === "synchronized"),
         Stream.runCollect,

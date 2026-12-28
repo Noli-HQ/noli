@@ -7108,7 +7108,7 @@ it.layer(layerAnyAccountTest)("any account across turns", (it) => {
             occurredAt: now,
             payload: {
               ...steer,
-              id: TurnItemId.make(`${messageId}:item`),
+              id: IdAllocator.derive.userTurnItem({ messageId }),
               type: "user_message",
               messageId,
               inputIntent: "steer",
