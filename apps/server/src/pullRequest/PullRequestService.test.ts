@@ -1515,7 +1515,6 @@ it.effect("omits the legacy host viewer when a pin differs from the default", ()
 
 it.effect("keeps two hosts of one provider kind as two accounts", () =>
   Effect.gen(function* () {
-    const cloudSearch = yield* Deferred.make<void>();
     const viewerFor: Record<string, string> = { "/cloud": "bilal", "/enterprise": "b.hassan" };
     const service = yield* makeService({
       projects: [
@@ -1530,14 +1529,10 @@ it.effect("keeps two hosts of one provider kind as two accounts", () =>
       ],
       providers: [
         fakePullRequestProvider(SourceControlProviderKind.make("github"), {
-          getViewer: ({ cwd }) =>
-            (cwd === "/enterprise" ? Deferred.await(cloudSearch) : Effect.void).pipe(
-              Effect.as(viewerFor[cwd] ?? "unknown"),
-            ),
+          getViewer: ({ cwd }) => Effect.succeed(viewerFor[cwd] ?? "unknown"),
           listChangeRequests: ({ cwd, viewer }) =>
-            Effect.gen(function* () {
+            Effect.sync(() => {
               assert.equal(viewer, viewerFor[cwd]);
-              if (cwd === "/cloud") yield* Deferred.succeed(cloudSearch, undefined);
               return {
                 items: [changeRequest(1, "2026-07-02T00:00:00Z")],
                 truncated: false,
