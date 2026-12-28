@@ -91,6 +91,7 @@ const pullRequestsRoutes: Methods<NonNullable<SourceControlDriverInstance["pullR
   getChangeRequestArtifacts: server,
   getChangeRequestActivity: server,
   getReviewThreadComments: server,
+  admitsRead: server,
   getViewerPermissions: server,
   getDiff: server,
   getDiffFilePaths: server,
