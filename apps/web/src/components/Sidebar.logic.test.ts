@@ -998,6 +998,31 @@ describe("resolveSidebarRouteReveal", () => {
   const hiddenKey = "environment-test:thread-test";
   const findThread = (key: string) => (key === hiddenKey ? hidden : undefined);
 
+  it("widens for a linked share only once its inbox row exists and search closes", () => {
+    const routeKey = "friend:remote:share";
+    const input = {
+      reveal: { observedKey: hiddenKey, pendingKey: null },
+      routeKey,
+      routeKeyInPlace: false,
+      isSearching: false,
+      scopedProjectKeys,
+      delegatedUnderParent: new Set<string>(),
+      findThread,
+    };
+    expect(resolveSidebarRouteReveal(input).widensScope).toBe(false);
+    expect(
+      resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey, isSearching: true })
+        .widensScope,
+    ).toBe(false);
+    expect(resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey }).widensScope).toBe(
+      true,
+    );
+    input.reveal.pendingKey = null;
+    expect(resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey }).widensScope).toBe(
+      false,
+    );
+  });
+
   it("widens the scope for a newly opened thread the scope hides", () => {
     expect(
       resolveSidebarRouteReveal({

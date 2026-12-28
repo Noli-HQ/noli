@@ -28,7 +28,7 @@ export function useFriendRouteKey() {
 
 export function useFriendInbox(
   excluded: ReadonlySet<EnvironmentId>,
-  allProjects: boolean,
+  includeRows: boolean,
   activeKey: string | null,
 ) {
   const hosts = useFriendHosts();
@@ -41,7 +41,7 @@ export function useFriendInbox(
   );
   const rows = hosts
     .flatMap(({ state, environmentId, label }) => {
-      if (!state || !allProjects || excluded.has(environmentId)) return [];
+      if (!state || !includeRows || excluded.has(environmentId)) return [];
       return state.connections.flatMap((c) =>
         c.threads.flatMap((t) => {
           if (

@@ -1877,12 +1877,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const topTokens = tokensFor("top").filter((token) => token !== slotTime);
   // The pin sits after a leading project icon, where it sat before the line could be arranged.
   const leadingTopTokens = topTokens[0]?.id === "projectIcon" ? 1 : 0;
-  // Keep the share icon with the project name when hover controls take space from the spacer.
-  const sharedAfter = props.shared
-    ? topTokens.findIndex((token) => token.id === "projectName") + 1 ||
-      topTokens.findIndex((token) => token.id === "spacer")
-    : -1;
-  const sharedIndex = sharedAfter < 0 ? topTokens.length : sharedAfter;
+  // Keep the project pair together in either order. A spacer absorbs the extra icon
+  // before any right-aligned items, including when the hover controls appear.
+  let sharedIndex = topTokens.length;
+  if (props.shared) {
+    const name = topTokens.findIndex((token) => token.id === "projectName");
+    const icon = topTokens.findIndex((token) => token.id === "projectIcon");
+    const spacer = topTokens.findIndex((token) => token.id === "spacer");
+    if (name !== -1) sharedIndex = Math.max(name, icon) + 1;
+    if (spacer !== -1) sharedIndex = Math.min(sharedIndex, spacer);
+  }
   const metaLine = bottomFolds ? null : (
     <div
       className={cn(

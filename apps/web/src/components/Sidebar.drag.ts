@@ -181,6 +181,12 @@ export function createSidebarCollisionDetection(
 export function createSidebarSortingStrategy(input: {
   items: readonly SidebarListItem[];
   enabled?: boolean;
+  sharedAfterDrop?:
+    | ((
+        activeKey: string,
+        overId: string,
+      ) => ReadonlyMap<string | null, readonly { sharedKey: SidebarListMarker }[]>)
+    | null;
   settledOrder: readonly string[];
   settledExpanded: boolean;
   settledVisibleCount?: number;
@@ -192,15 +198,6 @@ export function createSidebarSortingStrategy(input: {
   if (input.enabled === false) return () => stationary;
   const { items } = input;
   const dropItems = sidebarDropItems(items);
-  // Keep shared rows in their active-list slots, counting a heading and its members as one.
-  const sharedSlots: { slot: number; item: SidebarListItem }[] = [];
-  let slot = 0;
-  for (const item of items) {
-    if (item.kind === "marker") {
-      if (item.marker.startsWith("friend:")) sharedSlots.push({ slot, item });
-    } else if (item.section === "active" && (item.kind === "group" || item.group === undefined))
-      slot++;
-  }
   const indices = new Map(items.map((item, index) => [sidebarListItemId(item), index]));
   let previous: Pick<Layout, "rects" | "activeIndex" | "overIndex"> | undefined;
   let transforms: ReturnType<SortingStrategy>[] = [];
@@ -306,19 +303,17 @@ export function createSidebarSortingStrategy(input: {
     marker("pinned-header");
     projected.push(...groups.pinned);
     marker("pinned-divider");
-    if (!sharedSlots.length) section("active");
+    const shared = input.sharedAfterDrop?.(active.key, sidebarListItemId(over));
+    if (!shared?.size) section("active");
     else {
-      let next = 0;
-      let blocks = 0;
+      const appendShares = (anchor: string | null) => {
+        for (const row of shared.get(anchor) ?? []) marker(row.sharedKey);
+      };
+      appendShares(null);
       for (const row of groups.active) {
-        const member = row.key === active.key ? target.group !== null : row.group !== undefined;
-        if (row.kind === "group" || !member) {
-          while (sharedSlots[next]?.slot === blocks) projected.push(sharedSlots[next++]!.item);
-          blocks++;
-        }
         projected.push(row);
+        appendShares(row.key);
       }
-      for (; next < sharedSlots.length; next++) projected.push(sharedSlots[next]!.item);
       if (!groups.active.length) marker("active-placeholder");
     }
     if (items.some((item) => item.kind === "marker" && item.marker === "working-header")) {

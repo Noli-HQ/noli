@@ -380,6 +380,7 @@ function SidebarSortableContext({
   items,
   dragging,
   enabled,
+  sharedAfterDrop,
   settledOrder,
   settledExpanded,
   settledVisibleCount,
@@ -395,6 +396,7 @@ function SidebarSortableContext({
     ? createSidebarSortingStrategy({
         items,
         enabled,
+        sharedAfterDrop,
         settledOrder,
         settledExpanded,
         settledVisibleCount,
@@ -1264,6 +1266,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // still a route, so returning to the previous thread counts as a new route;
   // null is left for Settings' gap.
   const sharedRouteKey = useFriendRouteKey();
+  const { rows: availableSharedRows, outgoing } = useFriendInbox(
+    excludedEnvironmentIds,
+    chosenScopeProjectKeys === null || sharedRouteKey !== null,
+    sharedRouteKey,
+  );
   const routeRevealKey =
     routeRowThreadKey ??
     sharedRouteKey ??
@@ -1283,6 +1290,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeKeyInPlace,
     isSearching: !showThreadList,
     scopedProjectKeys: chosenScopeProjectKeys,
+    listedSharedKey:
+      sharedRouteKey && availableSharedRows.some((row) => row.active) ? sharedRouteKey : null,
     delegatedUnderParent,
     // An unsent draft's key names no thread, so it never scans the list.
     findThread: (key) =>
@@ -1531,11 +1540,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       settledThreads,
       loadedThreads: threads,
     });
-  const { rows: sharedRows, outgoing } = useFriendInbox(
-    excludedEnvironmentIds,
-    scopedProjectKeys === null,
-    sharedRouteKey,
-  );
+  const sharedRows = scopedProjectKeys === null ? availableSharedRows : [];
   const sharedByKey = new Map<string, SharedInboxThread>(
     sharedRows.map((row) => [row.sharedKey, row]),
   );
@@ -2790,6 +2795,28 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return null;
     }
     return { target, thread, source, group, plan };
+  };
+  // Only moved threads get new order keys. Merge shares against those keys just as
+  // the inbox will after the drop.
+  const sharedAfterDrop = (activeKey: string, overId: string) => {
+    const drop = planDrop(activeKey, overId);
+    if (!drop) return sharedPlacement.after;
+    const { plan, target } = drop;
+    const assigned = new Map(
+      plan.kind === "move-active" ? plan.assignments.map(({ id, orderKey }) => [id, orderKey]) : [],
+    );
+    const projected = new Map<string, string>();
+    const firstInGroup = new Map<string, string>();
+    for (const key of target.activeOrder) {
+      const order = assigned.get(key) ?? activeKeysById.get(key);
+      if (order == null) continue;
+      const outline = outlines.get(key);
+      const group = key === activeKey ? target.group : outline?.group.id;
+      if (group && !firstInGroup.has(group)) firstInGroup.set(group, order);
+      if (outline?.collapsed && key !== activeKey && key !== routeRowThreadKey) continue;
+      projected.set(key, group ? firstInGroup.get(group)! : order);
+    }
+    return placeSharedRows(sharedRows, [...projected.keys()], null, projected).after;
   };
   const dndCollisionDetection =
     draggedKey === undefined
@@ -4106,6 +4133,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 items={sidebarListItems}
                 dragging={dragState !== null}
                 enabled={!isContextDrag}
+                sharedAfterDrop={dragState && sharedRows.length ? sharedAfterDrop : null}
                 settledOrder={draggedSettledOrder}
                 settledExpanded={settledShelfExpanded}
                 settledVisibleCount={settledVisibleCount}

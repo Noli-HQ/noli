@@ -215,7 +215,7 @@ export type SidebarSection = ThreadListSection;
 export function placeSharedRows<T extends { sharedKey: string; order: string }>(
   rows: readonly T[],
   keys: readonly string[],
-  section: ReadonlyMap<string, SidebarSection>,
+  section: ReadonlyMap<string, SidebarSection> | null,
   activeOrder: ReadonlyMap<string, string>,
 ) {
   const after = new Map<string | null, T[]>();
@@ -232,7 +232,7 @@ export function placeSharedRows<T extends { sharedKey: string; order: string }>(
   };
   let previousOrder: string | undefined;
   for (const key of keys) {
-    const shelf = section.get(key);
+    const shelf = section === null ? "active" : section.get(key);
     if (shelf === "active" && activeOrder.has(key)) {
       const order = activeOrder.get(key);
       if (order !== previousOrder) insert(order);

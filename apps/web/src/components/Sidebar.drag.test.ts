@@ -9,6 +9,7 @@ import {
 } from "./Sidebar.drag";
 import {
   resolveSidebarDropTarget,
+  placeSharedRows,
   sidebarListItemId,
   sidebarMarkerId,
   type SidebarListItem,
@@ -297,7 +298,7 @@ describe("sidebar drag projection", () => {
     thread("s1", "settled"),
   ];
 
-  it("reserves a shared row's measured height between active threads during a reorder", () => {
+  it("previews the committed order when moving across a shared row", () => {
     const items = [
       pinnedHeader,
       divider,
@@ -307,9 +308,24 @@ describe("sidebar drag projection", () => {
       settledHeader,
       thread("s", "settled"),
     ];
-    const result = preview({ items, settledOrder: ["s"], settledExpanded: true }, "a", "b");
-    expect(result.get(sidebarMarkerId("friend:demo"))).toEqual(stationary);
-    expect(result.get("b")).toEqual({ ...stationary, y: -(83 + 33) });
+    // Moving a below b leaves the share ahead of both, as b keeps its original key.
+    const sharedAfterDrop = () =>
+      placeSharedRows(
+        [{ sharedKey: "friend:demo", order: "2" }] as const,
+        ["b", "a"],
+        null,
+        new Map([
+          ["b", "3"],
+          ["a", "4"],
+        ]),
+      ).after;
+    const result = preview(
+      { items, sharedAfterDrop, settledOrder: ["s"], settledExpanded: true },
+      "a",
+      "b",
+    );
+    expect(result.get(sidebarMarkerId("friend:demo"))).toEqual({ ...stationary, y: -83 });
+    expect(result.get("b")).toEqual({ ...stationary, y: -83 });
     expect(result.get(sidebarMarkerId("settled-header"))).toEqual(stationary);
   });
 
