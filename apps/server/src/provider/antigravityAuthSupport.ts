@@ -337,11 +337,11 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   yield* Effect.gen(function* () {
     const child = yield* spawner
       .spawn(
-        ChildProcess.make(
-          helperExecutable,
-          ["-e", browserHelperSource, "--", browserPreflightUrl],
-          { env: environment, extendEnv: false, shell: false },
-        ),
+        ChildProcess.make(helperExecutable, [...helperArguments, browserPreflightUrl], {
+          env: environment,
+          extendEnv: false,
+          shell: false,
+        }),
       )
       .pipe(
         Effect.mapError((cause) => {
