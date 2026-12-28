@@ -634,13 +634,15 @@ it.effect("a late thread read cannot cache the list from before a suggestion", (
     const orchestrator = yield* setup;
     yield* store.manage(invitation);
     const share = { threadId, shareId: invitation.id };
+    const pull = yield* Stream.toPull(store.listChanges(invitation.friendId));
+    yield* pull;
     yield* orchestrator.dispatch({
       ...share,
       type: "thread.guest-share.redeem",
       guestName: "Sam",
       commandId: FriendStore.attemptId(),
     });
-    const pull = yield* Stream.toPull(store.listChanges(invitation.friendId));
+    // Drain the share update before pausing a read, or an earlier event can pause the listener.
     yield* pull;
     pause = true;
     const listing = yield* Effect.forkChild(store.list(invitation.friendId));

@@ -179,16 +179,16 @@ export const make = (input: {
         },
         driver,
         providerSessionId: session.providerSessionId,
-        providerSession: makeProviderSession(session.providerSessionId, now, {
-          driver,
-          get providerInstanceId() {
-            return base.instanceId;
-          },
-          status: "ready",
-          cwd: session.runtimePolicy.cwd ?? "/story",
-          model: session.modelSelection.model,
-          capabilities,
-        }),
+        get providerSession() {
+          return makeProviderSession(session.providerSessionId, now, {
+            driver,
+            providerInstanceId: base.instanceId,
+            status: "ready",
+            cwd: session.runtimePolicy.cwd ?? "/story",
+            model: session.modelSelection.model,
+            capabilities,
+          });
+        },
         prefersMessageReferences: input.config.prefersMessageReferences === true,
         supportsRestartSteerReceipts: () => driver === "codex",
         reportsSteerAcceptance: input.config.reportsSteerAcceptance === true,
