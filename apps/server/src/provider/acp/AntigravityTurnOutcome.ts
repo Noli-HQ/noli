@@ -323,6 +323,8 @@ function apiErrorReason(
     return transientNotFound ? "transient" : "not_found";
   }
   if (httpStatus === 401 || status === "UNAUTHENTICATED") return "auth";
+  // A gateway out of credit can move to another account without a Google quota banner.
+  if (httpStatus === 402) return "usage_limit";
   if (httpStatus === 403 || status === "PERMISSION_DENIED") return "forbidden";
   if (httpStatus === 503 || status === "UNAVAILABLE") return "overloaded";
   if (httpStatus >= 500 || status === "INTERNAL" || status === "DEADLINE_EXCEEDED") {
@@ -339,7 +341,7 @@ interface AntigravityTurnFailure {
   readonly failure: OrchestrationV2ProviderFailure;
   readonly threadDisposition: "reusable" | "broken";
   readonly resumeWith?: string;
-  readonly blankReply?: boolean;
+  readonly blankReply?: true;
 }
 
 function turnFailure(
@@ -360,7 +362,7 @@ function turnFailure(
   const quotaMessage = apiError?.[2]?.trim();
   if (
     apiError?.[1] === "429" &&
-    apiError[3] === "RESOURCE_EXHAUSTED" &&
+    (apiError[3] === "RESOURCE_EXHAUSTED" || apiError[3] === "429") &&
     quotaMessage !== undefined &&
     INDIVIDUAL_QUOTA.test(quotaMessage) &&
     RESETS_IN.test(quotaMessage)
@@ -370,7 +372,7 @@ function turnFailure(
         class: "usage_limit",
         reason: "usage_limit",
         message: "You have reached your Antigravity quota for this period.",
-        code: "RESOURCE_EXHAUSTED",
+        code: apiError[3],
         retryable: true,
         // The group's own reset outranks a generic retry hint elsewhere in the payload.
         resetAt: resetAtFrom(quotaMessage, now) ?? resetAtFrom(text, now) ?? null,
@@ -524,7 +526,7 @@ const refusedPromptUnlessSpent = (
   outcome: AntigravityTurnFailure | undefined,
   quotaSpent: Effect.Effect<boolean | undefined> | undefined,
 ): Effect.Effect<AntigravityTurnFailure | undefined> =>
-  outcome?.failure.reason !== "usage_limit" ||
+  outcome?.failure.class !== "usage_limit" ||
   outcome.failure.usageLimitWindow === QUOTA_GROUP_WINDOW ||
   quotaSpent === undefined
     ? Effect.succeed(outcome)

@@ -651,11 +651,9 @@ export const layer = Layer.effect(
     );
     const syncSemaphore = yield* Semaphore.make(1);
 
-    // The row each instance's cache file should end up with, set in commit order.
-    const latestToPersist = new Map<ProviderInstanceId, ServerProvider>();
     const persistProvider = Effect.fn("ProviderRegistry.persistProvider")(function* (
       provider: ServerProvider,
-    ): Effect.fn.Return<void> {
+    ) {
       const key = snapshotInstanceKey(provider);
       const filePath = yield* resolveProviderStatusCachePath({
         cacheDir: config.providerStatusCacheDir,
@@ -672,9 +670,36 @@ export const layer = Layer.effect(
         Effect.tapError(Effect.logError),
         Effect.ignore,
       );
-      // Writes can overlap, so this older one may have just replaced a newer commit's file.
-      const latest = latestToPersist.get(key);
-      if (latest !== undefined && latest !== provider) yield* persistProvider(latest);
+    });
+
+    // A failed probe can retain the preceding ready catalog. Merge every snapshot, then
+    // coalesce only cache writes, with one writer and one pending value per instance.
+    type CacheWrite = { latest: ServerProvider; readonly done: Deferred.Deferred<void> };
+    const cacheWrites = new Map<ProviderInstanceId, CacheWrite>();
+    const scheduleWrite = (provider: ServerProvider) => {
+      const key = snapshotInstanceKey(provider);
+      const pending = cacheWrites.get(key);
+      if (pending) {
+        pending.latest = provider;
+        return { write: pending, start: false };
+      }
+      const write = { latest: provider, done: Deferred.makeUnsafe<void>() };
+      cacheWrites.set(key, write);
+      return { write, start: true };
+    };
+
+    const flushCache = Effect.fn("ProviderRegistry.flushCache")(function* (
+      write: CacheWrite,
+      publish: boolean,
+    ) {
+      while (true) {
+        const provider = write.latest;
+        yield* persistProvider(provider);
+        if (write.latest !== provider) continue;
+        cacheWrites.delete(snapshotInstanceKey(provider));
+        break;
+      }
+      if (publish) yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
     });
 
     const applyProviderUpdateState = (provider: ServerProvider): ServerProvider => {
@@ -729,70 +754,79 @@ export const layer = Layer.effect(
         readonly persist?: boolean;
         readonly replace?: boolean;
         readonly source?: SnapshotSource;
+        readonly streamed?: boolean;
       },
     ) {
       const manifest = yield* manifestService.current;
-      const { changed, providers, providersToPersist } = yield* Ref.modify(
-        providersRef,
-        (previousProviders) => {
-          const source = options?.source;
-          if (source !== undefined) {
-            if (source.seq < (committedSnapshotSeqs.get(source.instance) ?? 0)) {
-              const providersToPersist: Array<ServerProvider> = [];
-              return [
-                { changed: false, providers: previousProviders, providersToPersist },
-                previousProviders,
-              ];
-            }
-            committedSnapshotSeqs.set(source.instance, source.seq);
-            nextProviders.forEach(clearResolvedUpdateState);
+      const writes = yield* Ref.modify(providersRef, (previousProviders) => {
+        const source = options?.source;
+        if (source !== undefined) {
+          if (source.seq < (committedSnapshotSeqs.get(source.instance) ?? 0)) {
+            return [undefined, previousProviders] as const;
           }
-          const mergedProviders = new Map(
-            previousProviders.map((provider) => [snapshotInstanceKey(provider), provider] as const),
-          );
-          const updatedKeys = new Set<ProviderInstanceId>();
+          committedSnapshotSeqs.set(source.instance, source.seq);
+          nextProviders.forEach(clearResolvedUpdateState);
+        }
+        const mergedProviders = new Map(
+          previousProviders.map((provider) => [snapshotInstanceKey(provider), provider] as const),
+        );
+        const updatedKeys = new Set<ProviderInstanceId>();
 
-          for (const rawProvider of nextProviders) {
-            const provider = applyProviderUpdateState(rawProvider);
-            const key = snapshotInstanceKey(provider);
-            updatedKeys.add(key);
-            mergedProviders.set(
-              key,
-              options?.replace === true
-                ? provider
-                : mergeProviderSnapshot(mergedProviders.get(key), provider),
-            );
-          }
-
-          const providers = orderProviderSnapshots(
-            [...mergedProviders.values()].map((provider) =>
-              classifyCompatibility(provider, manifest),
-            ),
+        for (const rawProvider of nextProviders) {
+          const provider = applyProviderUpdateState(rawProvider);
+          const key = snapshotInstanceKey(provider);
+          updatedKeys.add(key);
+          mergedProviders.set(
+            key,
+            options?.replace === true
+              ? provider
+              : mergeProviderSnapshot(mergedProviders.get(key), provider),
           );
-          const changed = haveProvidersChanged(previousProviders, providers);
-          const providersToPersist =
-            changed && options?.persist !== false
-              ? providers.filter((provider) => updatedKeys.has(snapshotInstanceKey(provider)))
-              : [];
-          for (const provider of providersToPersist) {
-            latestToPersist.set(snapshotInstanceKey(provider), provider);
-          }
-          return [{ changed, providers, providersToPersist }, providers];
-        },
+        }
+
+        const providers = orderProviderSnapshots(
+          [...mergedProviders.values()].map((provider) =>
+            classifyCompatibility(provider, manifest),
+          ),
+        );
+        if (!haveProvidersChanged(previousProviders, providers)) {
+          return [undefined, previousProviders] as const;
+        }
+        const pending =
+          options?.persist === false
+            ? []
+            : providers
+                .filter((provider) => updatedKeys.has(snapshotInstanceKey(provider)))
+                .map(scheduleWrite);
+        return [pending, providers] as const;
+      }).pipe(
+        // Claiming a writer and attaching it to the service scope must happen together.
+        Effect.tap((pending) =>
+          Effect.forEach(
+            pending ?? [],
+            ({ write, start }) =>
+              start
+                ? flushCache(write, options?.publish !== false).pipe(
+                    Effect.onExit((exit) => {
+                      const key = snapshotInstanceKey(write.latest);
+                      if (cacheWrites.get(key) === write) cacheWrites.delete(key);
+                      return Deferred.done(write.done, exit);
+                    }),
+                    Effect.forkIn(serviceScope),
+                  )
+                : Effect.void,
+            { discard: true },
+          ),
+        ),
+        Effect.uninterruptible,
       );
 
-      if (changed) {
-        yield* Effect.forEach(providersToPersist, persistProvider, {
-          concurrency: "unbounded",
-          discard: true,
-        });
-        if (options?.publish !== false) {
-          // A newer upsert may have committed and published during the cache write; never republish an older array.
-          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
-        }
+      if (writes?.length === 0 && options?.publish !== false) {
+        yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
+      } else if (writes && !options?.streamed) {
+        yield* Effect.forEach(writes, ({ write }) => Deferred.await(write.done), { discard: true });
       }
-
-      return providers;
+      return yield* Ref.get(providersRef);
     });
 
     const syncProvider = Effect.fn("syncProvider")(function* (
@@ -1199,18 +1233,15 @@ export const layer = Layer.effect(
         // Subscribe before reading so a probe completing mid-sync is observed by at least one path.
         for (const [, instance] of newlyAdded) {
           const source = buildSnapshotSource(instance);
-          // Stamped on arrival: a slow cache write holds up the consumer, not the order.
-          const updates = yield* source.streamChanges.pipe(
+          const updates = source.streamChanges.pipe(
             Stream.map((provider) => ({ provider, source: nextSnapshotSource(instance) })),
-            Stream.toQueue({ capacity: 2, strategy: "sliding" }),
           );
           // A replaced instance stays open while its sessions drain; its snapshots are stale.
-          yield* Stream.runForEach(Stream.fromQueue(updates), (update) =>
+          yield* Stream.runForEach(updates, (update) =>
             Effect.gen(function* () {
               if (!(yield* isCurrentInstance(instance))) return;
-              yield* correlateSnapshotWithSource(source, update.provider).pipe(
-                Effect.flatMap((next) => syncProvider(next, update.source)),
-              );
+              const next = yield* correlateSnapshotWithSource(source, update.provider);
+              yield* upsertProviders([next], { source: update.source, streamed: true });
             }),
           ).pipe(Effect.forkScoped);
           if (instance.workspaceRescans) {
@@ -1284,9 +1315,6 @@ export const layer = Layer.effect(
         );
         if (haveProvidersChanged(previousProviders, providers)) {
           yield* PubSub.publish(changesPubSub, providers);
-        }
-        for (const instanceId of latestToPersist.keys()) {
-          if (!knownInstanceIds.has(instanceId)) latestToPersist.delete(instanceId);
         }
         MutableRef.update(maintenanceActionStatesRef, (previous) => {
           const next = new Map(previous);
