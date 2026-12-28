@@ -1085,6 +1085,7 @@ function ProviderMark({
   const presentation = PROVIDER_PRESENTATION[provider];
   return (
     <ProviderInstanceIcon
+      standsFor="account"
       driverKind={presentation.driverKind}
       displayName={presentation.label}
       iconClassName={className}

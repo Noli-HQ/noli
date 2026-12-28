@@ -99,6 +99,7 @@ function AccountAvatar({
   if (account.redeem) {
     return (
       <ProviderInstanceIcon
+        standsFor="account"
         driverKind={account.driver}
         displayName={
           account.displayName ??
@@ -859,6 +860,7 @@ function PoolSection({
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         <h2 className="flex items-center gap-2.5 text-lg font-medium text-foreground">
           <ProviderInstanceIcon
+            standsFor="account"
             driverKind={pool.driver}
             displayName={label}
             indicatorBackground="var(--background)"
@@ -989,7 +991,13 @@ export function UsageLimitsPooled({
           <div className="flex min-w-0 flex-1 items-center gap-3">
             {link.url === CHATGPT_USAGE_URL ? (
               <OpenAI className="size-5 shrink-0" aria-hidden="true" />
-            ) : null}
+            ) : (
+              <ProviderInstanceIcon
+                standsFor="account"
+                driverKind={link.driver}
+                displayName={link.label}
+              />
+            )}
             <div className="min-w-0 space-y-1">
               <h2 className="text-sm font-medium">{link.label}</h2>
               <p className="text-xs break-words text-muted-foreground">

@@ -459,10 +459,17 @@ export class EnvironmentAuth extends Context.Service<
       },
       ServerAuthInternalError
     >;
-    readonly issueMcpApprovalCode: (input: {
-      readonly access: AuthMcpClientAccess;
-      readonly label?: string;
-    }) => Effect.Effect<AuthPairingCredentialResult, ServerAuthInternalError>;
+    /** `callerSessionId` is the session that asks, which must still be active. */
+    readonly issueMcpApprovalCode: (
+      input: {
+        readonly access: AuthMcpClientAccess;
+        readonly label?: string;
+      },
+      callerSessionId: AuthSessionId,
+    ) => Effect.Effect<
+      AuthPairingCredentialResult,
+      ServerAuthInvalidCredentialError | ServerAuthInternalError
+    >;
     readonly issueStartupPairingCredential: () => Effect.Effect<
       StartupPairingCredential,
       ServerAuthInternalError
@@ -519,8 +526,8 @@ export class EnvironmentAuth extends Context.Service<
     readonly revokeMcpClientToken: (
       token: string,
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
-    /** How many times "revoke all others" has run since this server started. */
-    readonly otherSessionRevocationCount: Effect.Effect<number>;
+    /** How many times a device, or all others, has been revoked since this server started. */
+    readonly deviceRevocationCount: Effect.Effect<number>;
     readonly issueMcpClientSession: (input: {
       readonly label: string;
       readonly access: AuthMcpClientAccess;
@@ -532,8 +539,8 @@ export class EnvironmentAuth extends Context.Service<
        */
       readonly meshGrant?: { readonly controllerId: string; readonly generation: string };
       /**
-       * `otherSessionRevocationCount` read before the sign-in was approved. The session is
-       * refused when "revoke all others" has run since.
+       * `deviceRevocationCount` read before the sign-in was approved. The session is refused when
+       * any device has been revoked since: the approval doesn't record which one made it.
        */
       readonly approvedAtRevocationCount?: number;
     }) => Effect.Effect<
@@ -889,20 +896,29 @@ export const make = Effect.gen(function* () {
   // Counts "revoke all others" runs. An exchange or sign-in approval that began before a run
   // issues its session here, under the lock the run holds, so it cannot leave a session behind.
   const otherSessionRevocations = yield* Ref.make(0);
-  const issueUnlessOthersRevokedSince = <A, E>(since: number, issue: Effect.Effect<A, E>) =>
-    Ref.get(otherSessionRevocations).pipe(
+  // Counts those and single devices, for the app sign-ins a device can approve.
+  const deviceRevocations = yield* Ref.make(0);
+  const issueUnlessRevokedSince = <A, E>(
+    revocations: Ref.Ref<number>,
+    since: number,
+    issue: Effect.Effect<A, E>,
+  ) =>
+    Ref.get(revocations).pipe(
       Effect.flatMap((count): Effect.Effect<A, E | ServerAuthInvalidCredentialError> =>
         count === since
           ? issue
           : Effect.fail(
               new ServerAuthInvalidCredentialError({
-                diagnostic: "All other sessions were revoked before this one was issued.",
+                diagnostic: "Sessions were revoked before this one was issued.",
                 credentialFailureReason: "session_revoked",
               }),
             ),
       ),
       connectTrustLock.withPermits(1),
     );
+
+  const issueUnlessOthersRevokedSince = <A, E>(since: number, issue: Effect.Effect<A, E>) =>
+    issueUnlessRevokedSince(otherSessionRevocations, since, issue);
 
   const createBrowserSession: EnvironmentAuth["Service"]["createBrowserSession"] = Effect.fn(
     "EnvironmentAuth.createBrowserSession",
@@ -1249,15 +1265,22 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("EnvironmentAuth.issuePairingCredential"),
     );
 
-  const issueMcpApprovalCode: EnvironmentAuth["Service"]["issueMcpApprovalCode"] = (input) =>
-    createPairingLink({
-      scopes: mcpClientScopes(input.access),
-      mcpApproval: input.access,
-      ...(input.label === undefined ? {} : { label: input.label }),
-    }).pipe(
-      Effect.map((issued) => ({ ...toPairingCredential(issued), access: input.access })),
-      Effect.withSpan("EnvironmentAuth.issueMcpApprovalCode"),
-    );
+  const issueMcpApprovalCode: EnvironmentAuth["Service"]["issueMcpApprovalCode"] = Effect.fn(
+    "EnvironmentAuth.issueMcpApprovalCode",
+  )(
+    function* (input, callerSessionId) {
+      // Checked under the lock a revocation holds, so a code is made before it, and cancelled by
+      // it, or not at all.
+      yield* sessions.verifyActive(callerSessionId).pipe(mapSessionVerificationErrors);
+      const issued = yield* createPairingLink({
+        scopes: mcpClientScopes(input.access),
+        mcpApproval: input.access,
+        ...(input.label === undefined ? {} : { label: input.label }),
+      });
+      return { ...toPairingCredential(issued), access: input.access };
+    },
+    (effect) => connectTrustLock.withPermits(1)(effect),
+  );
 
   const issueStartupPairingCredential: EnvironmentAuth["Service"]["issueStartupPairingCredential"] =
     () => {
@@ -1300,7 +1323,16 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("EnvironmentAuth.listClientSessions"),
     );
 
-  const revokeClient = revokeSession;
+  // Codes and approved app sign-ins don't record who made them, so one the revoked device made
+  // could still sign it in.
+  const revokeClient: EnvironmentAuth["Service"]["revokeClient"] = (sessionId) =>
+    bootstrapCredentials.revokeUnspent({ mcpApprovalsOnly: true }).pipe(
+      Effect.mapError((cause) => new ServerAuthSessionRevocationError({ cause })),
+      Effect.andThen(revokeSession(sessionId)),
+      Effect.ensuring(Ref.update(deviceRevocations, (count) => count + 1)),
+      connectTrustLock.withPermits(1),
+      Effect.withSpan("EnvironmentAuth.revokeClient"),
+    );
 
   const revokeClientSession: EnvironmentAuth["Service"]["revokeClientSession"] = Effect.fn(
     "EnvironmentAuth.revokeClientSession",
@@ -1313,8 +1345,11 @@ export const make = Effect.gen(function* () {
 
   const revokeOtherClientSessions: EnvironmentAuth["Service"]["revokeOtherClientSessions"] =
     Effect.fn("EnvironmentAuth.revokeOtherClientSessions")(function* (currentSessionId) {
-      return yield* revokeOtherSessionsExcept(currentSessionId).pipe(
+      return yield* bootstrapCredentials.revokeUnspent().pipe(
+        Effect.mapError((cause) => new ServerAuthOtherSessionsRevocationError({ cause })),
+        Effect.andThen(revokeOtherSessionsExcept(currentSessionId)),
         Effect.ensuring(Ref.update(otherSessionRevocations, (count) => count + 1)),
+        Effect.ensuring(Ref.update(deviceRevocations, (count) => count + 1)),
         connectTrustLock.withPermits(1),
       );
     });
@@ -1531,7 +1566,7 @@ export const make = Effect.gen(function* () {
     return (
       input.approvedAtRevocationCount === undefined
         ? issue
-        : issueUnlessOthersRevokedSince(input.approvedAtRevocationCount, issue)
+        : issueUnlessRevokedSince(deviceRevocations, input.approvedAtRevocationCount, issue)
     ).pipe(Effect.withSpan("EnvironmentAuth.issueMcpClientSession"));
   };
 
@@ -1585,7 +1620,7 @@ export const make = Effect.gen(function* () {
     issueStartupPairingUrl,
     authenticateMcpClient,
     revokeMcpClientToken,
-    otherSessionRevocationCount: Ref.get(otherSessionRevocations),
+    deviceRevocationCount: Ref.get(deviceRevocations),
     issueMcpClientSession,
     consumeMcpApprovalCode,
   });

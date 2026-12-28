@@ -1,8 +1,7 @@
 import type { ThemeDefinition } from "../themePalettes.ts";
 
 // Evergruv 0.6.0 (georglauterbach/evergruv, MIT; see NOTICE), generated with the web theme
-// importer and tuned to the palette Noli renders. No `syntax`: a custom syntax theme is
-// registered only for the Zed highlighter, so Shiki surfaces such as the file preview fail.
+// importer and tuned to the palette Noli renders. No `syntax`: code keeps Noli's own colors.
 export const EVERGRUV_THEME: ThemeDefinition = {
   id: "evergruv",
   label: "Evergruv",

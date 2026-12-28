@@ -33,6 +33,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Result from "effect/Result";
 import * as ServerConfig from "../config.ts";
+import { listenAtMeshEndpoint } from "../mesh/meshEndpoint.ts";
 import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { projectTurnItemForDetail } from "../orchestration-v2/WireProjection.ts";
@@ -165,7 +166,6 @@ export const bind = Effect.fn("Friends.bind")(function* (
   privateRoute = false,
 ) {
   const path = (yield* MeshPaths.MeshPaths).ingressPath + (privateRoute ? ".share" : ".friends");
-  const files = yield* FileSystem.FileSystem;
   const store = yield* FriendStore;
   const commands = yield* CommandOutputHub.CommandOutputHub;
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -549,22 +549,14 @@ export const bind = Effect.fn("Friends.bind")(function* (
     };
     socket.on("data", read);
   };
-  yield* files.remove(path, { force: true });
-  yield* Effect.acquireRelease(
-    Effect.callback<NodeNet.Server, ReturnType<typeof failure>>((resume) => {
-      const listener = NodeNet.createServer(accept);
-      listener.once("error", () => resume(Effect.fail(failure("unavailable"))));
-      listener.listen(path, () => resume(Effect.succeed(listener)));
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      store.subscribers.delete(disconnect);
+      disconnect();
+      http.close();
     }),
-    (listener) =>
-      Effect.sync(() => {
-        store.subscribers.delete(disconnect);
-        disconnect();
-        listener.close();
-        http.close();
-      }),
   );
-  yield* files.chmod(path, 0o600);
+  yield* listenAtMeshEndpoint(path, accept).pipe(Effect.mapError(() => failure("unavailable")));
   store.subscribers.add(disconnect);
   return {
     count: () => new Set([...active.values()].map((v) => v.friend)).size,

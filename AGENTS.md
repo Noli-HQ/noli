@@ -1,6 +1,6 @@
 # Noli
 
-Noli is a GUI for coding agents across a fleet of the owner's own machines. A Node WebSocket server wraps three managed harnesses (Claude Code, Codex and Antigravity) and serves web and desktop clients. Paired machines reach each other only through Noli Mesh. The upstream credit lives in `LICENSE`, `NOTICE` and `README.md` and nowhere else.
+Noli is a GUI for coding agents across a fleet of the owner's own machines. A Node WebSocket server wraps three managed harnesses (Claude Code, Codex and Antigravity) and serves web and desktop clients. Paired machines reach each other only through Noli Mesh. The upstream credit lives in `LICENSE`, `NOTICE`, `README.md` and the release notes in `docs/releases`, and nowhere else.
 
 The port of Noli's features onto this codebase follows [the port plan](.noli-prototype/PORT-PLAN.md). Where it records a decision or an assumption, follow it.
 

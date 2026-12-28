@@ -199,6 +199,7 @@ export const REMOVED_PATHS: ReadonlyArray<string> = [
   "apps/web/src/components/ProviderUpdatesAction.tsx",
   "apps/web/src/components/ServerUpdateAction.browser.test.tsx",
   "apps/web/src/components/ServerUpdateAction.tsx",
+  "apps/web/src/components/SidebarStageBackdrop.tsx",
   "apps/web/src/components/SourceControlAppAccessNotice.tsx",
   "apps/web/src/components/auth/ApproveAgentSurface.tsx",
   "apps/web/src/components/auth/PairingRouteSurface.browser.test.tsx",
@@ -532,6 +533,8 @@ export const KEPT_PATHS: ReadonlyArray<RegExp> = [
   /^apps\/[^/]+\/deps\/[^/]+\.tgz$/,
   /^\.repos\//,
   /^\.noli-prototype\//,
+  // Release notes name the upstream version a release is based on.
+  /^docs\/releases\//,
   // The fork's own tools for upstream: they name upstream on purpose.
   /^scripts\/(?:rebrand(?:\.test)?|check-identity|upstream-sync|upstream-report)\.ts$/,
   /^scripts\/lib\/upstream(?:\.test)?\.ts$/,

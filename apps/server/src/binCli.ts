@@ -19,6 +19,7 @@ import type { browserCommand } from "./cli/browser.ts";
 import type { claudeHistoryCommand } from "./cli/claudeHistory.ts";
 import type { doctorCommand } from "./cli/doctor.ts";
 import type { environmentCommand } from "./cli/environment.ts";
+import type { mcpCommand } from "./cli/mcp.ts";
 import type { meshCommand } from "./cli/mesh.ts";
 import type { policyCommand } from "./cli/policy.ts";
 import type { projectCommand } from "./cli/project.ts";
@@ -74,6 +75,7 @@ type LoadedCliSubcommand =
   | typeof appCommand
   | typeof authCommand
   | typeof environmentCommand
+  | typeof mcpCommand
   | typeof meshCommand
   | typeof browserCommand
   | typeof sandboxCommand
@@ -143,6 +145,11 @@ const subcommandEntries: ReadonlyArray<CliSubcommand | LazySubcommandDescriptor>
     load: () => import("./cli/environment.ts").then((m) => m.environmentCommand),
   },
   {
+    name: "mcp",
+    description: "Connect agents outside Noli to this environment over MCP.",
+    load: () => import("./cli/mcp.ts").then((m) => m.mcpCommand),
+  },
+  {
     name: "mesh",
     description:
       "Reach your other machines over Noli Mesh: sign in, pair by comparing emoji, change access, and revoke.",
@@ -150,7 +157,8 @@ const subcommandEntries: ReadonlyArray<CliSubcommand | LazySubcommandDescriptor>
   },
   {
     name: "service",
-    description: "Run Noli as a per-user background service (systemd on Linux, launchd on macOS).",
+    description:
+      "Run Noli as a per-user background service (systemd on Linux, launchd on macOS, Task Scheduler on Windows).",
     load: () => import("./cli/service.ts").then((m) => m.serviceCommand),
   },
   {

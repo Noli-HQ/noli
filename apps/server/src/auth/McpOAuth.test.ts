@@ -523,7 +523,10 @@ it.effect("signs in a hosted agent with an https callback that asked for a clien
   ),
 );
 
-it.effect("issues no session for a sign-in approved before all other sessions were revoked", () =>
+it.effect.each([
+  { name: "one device was", all: false },
+  { name: "all others were", all: true },
+])("issues no session for a sign-in approved before $name revoked", ({ all }) =>
   withRoutes((handler, auth) =>
     Effect.gen(function* () {
       const clientId = yield* registeredClientId(handler);
@@ -535,7 +538,10 @@ it.effect("issues no session for a sign-in approved before all other sessions we
       });
       const code = new URL(approved.redirectTo!).searchParams.get("code")!;
       const owner = yield* auth.issueSession();
-      yield* auth.revokeOtherClientSessions(owner.sessionId);
+      const device = yield* auth.issueSession();
+      yield* all
+        ? auth.revokeOtherClientSessions(owner.sessionId)
+        : auth.revokeClientSession(owner.sessionId, device.sessionId);
 
       const response = yield* handler(
         at(
