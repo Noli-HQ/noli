@@ -12,12 +12,13 @@ import {
 } from "../Sidebar.logic";
 import { SIDEBAR_SORTABLE_DRAG_DISABLED } from "./SidebarThreadRow";
 
-function SortableSidebarMarker(props: {
+export function SortableSidebarMarker(props: {
   marker: SidebarListMarker;
   className?: string;
   children?: ReactNode;
   revealOverflow?: boolean;
   "data-testid"?: string;
+  "data-sidebar-section"?: string;
 }) {
   const { node, setNodeRef, transform, transition } = useSortable({
     id: sidebarMarkerId(props.marker),
@@ -34,6 +35,7 @@ function SortableSidebarMarker(props: {
     <li
       ref={setNodeRef}
       data-thread-selection-safe
+      data-sidebar-section={props["data-sidebar-section"]}
       data-testid={props["data-testid"]}
       className={cn("list-none", props.className)}
       style={{

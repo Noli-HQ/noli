@@ -70,6 +70,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     occurredAt: now,
     payload: {
       ...projection.thread,
+      guestShare: null,
       deletedAt: projection.thread.deletedAt ?? now,
       titleRegeneration: null,
       updatedAt: now,

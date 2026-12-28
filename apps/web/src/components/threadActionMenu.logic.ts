@@ -31,6 +31,7 @@ export type ThreadActionMenuId =
   | "copy"
   | "copy-path"
   | "copy-branch"
+  | "share-friend"
   | "copy-thread"
   | "copy-thread-id"
   | "archive"
@@ -101,6 +102,7 @@ export function buildDraftActionMenuItems(
 }
 
 export interface ThreadActionMenuState {
+  readonly canShare?: boolean;
   readonly canOperate: boolean;
   /** Settle, snooze and their undo stay available until the host denies the operate scope. */
   readonly canTriage?: boolean;
@@ -250,6 +252,7 @@ export function buildGroupMenuItems(
 /** Thread actions whose keyboard shortcut runs the same action on the open thread. */
 export const THREAD_ACTION_SHORTCUTS: Partial<Record<ThreadActionMenuId, KeybindingCommand>> = {
   popout: "thread.popout",
+  "share-friend": "thread.shareFriend",
   settle: "thread.settle",
   unsettle: "thread.settle",
   pin: "thread.pin",
@@ -498,6 +501,9 @@ export function buildSidebarThreadMenuItems(
         },
         handOff,
       ),
+      ...(state.canShare
+        ? [{ id: "share-friend" as const, label: resolve(msg("Share with a friend")) }]
+        : []),
       { id: "copy-thread", label: resolve(msg("Copy link")) },
       {
         id: "copy",
@@ -665,6 +671,15 @@ export function buildThreadActionMenuItems(
                 checked: !state.autoSettleEnabled,
               },
             ],
+          },
+        ]
+      : []),
+    ...(state.canShare
+      ? [
+          {
+            id: "share-friend" as const,
+            icon: "user-plus",
+            label: resolve(msg("Share with a friend")),
           },
         ]
       : []),

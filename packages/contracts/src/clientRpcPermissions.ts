@@ -38,6 +38,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // What this machine saw of its paired devices stays with the people at this machine.
   [WS_METHODS.subscribeMeshPresence]: AuthAccessWriteScope,
   // A live reference lets one thread's agent read another thread: the bar of running a thread.
+  [WS_METHODS.friendsWatch]: AuthOrchestrationReadScope,
+  [WS_METHODS.friendsAction]: AuthOrchestrationOperateScope,
+  [WS_METHODS.friendsThread]: AuthOrchestrationReadScope,
   [WS_METHODS.threadReferencesPrepare]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadReferencesDelegate]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadReferencesActivate]: AuthOrchestrationOperateScope,

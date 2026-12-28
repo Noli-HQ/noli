@@ -1,4 +1,14 @@
 import {
+  FriendsState,
+  FriendsAction,
+  FriendsError,
+  FriendThreadInput,
+  FriendHistoryInput,
+  FriendItemInput,
+  FriendAssetInput,
+  FriendAssetChunk,
+} from "./friends.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -743,6 +753,13 @@ export const WS_METHODS = {
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   meshUpdateStatus: "mesh.updateStatus",
   meshRequestUpdate: "mesh.requestUpdate",
+  friendsWatch: "friends.watch",
+  friendsAction: "friends.action",
+  friendsThread: "friends.thread",
+  friendsHistory: "friends.history",
+  friendsAsset: "friends.asset",
+  friendsItem: "friends.item",
+  friendsOutput: "friends.output",
   threadReferencesPrepare: "threadReferences.prepare",
   threadReferencesDelegate: "threadReferences.delegate",
   threadReferencesActivate: "threadReferences.activate",
@@ -1169,6 +1186,45 @@ const WsMeshRequestUpdateRpc = Rpc.make(WS_METHODS.meshRequestUpdate, {
 });
 
 /** On the destination: the endpoint a source machine grants a reference to. */
+const WsFriendsWatchRpc = Rpc.make(WS_METHODS.friendsWatch, {
+  payload: Schema.Struct({ mesh: Schema.optionalKey(Schema.Boolean) }),
+  success: FriendsState,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+const WsFriendsActionRpc = Rpc.make(WS_METHODS.friendsAction, {
+  payload: FriendsAction,
+  success: Schema.Void,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsThreadRpc = Rpc.make(WS_METHODS.friendsThread, {
+  payload: FriendThreadInput,
+  success: OrchestrationV2RpcSchemas.subscribeThread.output,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+const WsFriendsHistoryRpc = Rpc.make(WS_METHODS.friendsHistory, {
+  payload: FriendHistoryInput,
+  success: OrchestrationV2ThreadHistoryPage,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsOutputRpc = Rpc.make(WS_METHODS.friendsOutput, {
+  payload: FriendItemInput,
+  success: OrchestrationV2RpcSchemas.subscribeCommandOutput.output,
+  stream: true,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsAssetRpc = Rpc.make(WS_METHODS.friendsAsset, {
+  payload: FriendAssetInput,
+  success: FriendAssetChunk,
+  stream: true,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsItemRpc = Rpc.make(WS_METHODS.friendsItem, {
+  payload: FriendItemInput,
+  success: OrchestrationV2RpcSchemas.getTurnItem.output,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
 const WsThreadReferencesPrepareRpc = Rpc.make(WS_METHODS.threadReferencesPrepare, {
   payload: ThreadReferencePrepareInput,
   success: ThreadReferenceEndpoint,
@@ -3245,6 +3301,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReclaimDatabaseSpaceRpc,
   WsMeshUpdateStatusRpc,
   WsMeshRequestUpdateRpc,
+  WsFriendsWatchRpc,
+  WsFriendsActionRpc,
+  WsFriendsThreadRpc,
+  WsFriendsHistoryRpc,
+  WsFriendsItemRpc,
+  WsFriendsAssetRpc,
+  WsFriendsOutputRpc,
   WsThreadReferencesPrepareRpc,
   WsThreadReferencesDelegateRpc,
   WsThreadReferencesActivateRpc,

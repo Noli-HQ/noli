@@ -42,6 +42,7 @@ interface PendingActionState {
 interface ComposerPrimaryActionsProps {
   /** Footer controls (dictation) that always sit right before the primary button. */
   children?: ReactNode;
+  submitLabel?: string;
   compact: boolean;
   canOperateThread: boolean;
   pendingAction: PendingActionState | null;
@@ -289,6 +290,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
   onSubmitMessage,
+  submitLabel: customSubmitLabel,
   onResume,
   onPreviousPendingQuestion,
   onInterrupt,
@@ -432,17 +434,19 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       : null;
   const compactsBeforeSend = compactTokens !== null && !keepFullHistory;
 
-  const submitLabel = showResume
-    ? gt`Resume thread`
-    : isEditingQueuedMessage
-      ? gt`Update queued message`
-      : compactsBeforeSend
-        ? gt`Compact and send`
-        : isQueuing
-          ? gt`Queue message`
-          : isRunning
-            ? gt`Steer message`
-            : gt`Submit message`;
+  const submitLabel =
+    customSubmitLabel ??
+    (showResume
+      ? gt`Resume thread`
+      : isEditingQueuedMessage
+        ? gt`Update queued message`
+        : compactsBeforeSend
+          ? gt`Compact and send`
+          : isQueuing
+            ? gt`Queue message`
+            : isRunning
+              ? gt`Steer message`
+              : gt`Submit message`);
   const submitStatus = isEnvironmentUnavailable
     ? gt`Environment disconnected`
     : isSendHeld

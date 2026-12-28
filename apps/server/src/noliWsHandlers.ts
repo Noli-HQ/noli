@@ -1,3 +1,5 @@
+import { failure as friendsFailure } from "./friends/FriendStore.ts";
+import * as Friends from "./friends/Friends.ts";
 import {
   isProfileCliTool,
   type ManagedToolsState,
@@ -39,8 +41,9 @@ const legacyTools = (state: ManagedToolsState) => ({
 // Noli's Mesh, Fleet, Accounts, ManagedTools, Skills, usage ledger, thread statistics, host metrics,
 // Docker and thread reference RPC handlers, which ws.ts spreads into its handler object.
 export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
-  session: Pick<EnvironmentAuth.AuthenticatedSession, "subject">,
+  session: EnvironmentAuth.AuthenticatedSession,
 ) {
+  const friends = yield* Friends.Friends;
   const mesh = yield* Mesh.Mesh;
   const headlessUpdate = yield* HeadlessUpdate.HeadlessUpdate;
   const meshPresence = yield* MeshPresence.MeshPresence;
@@ -61,6 +64,24 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
   // A grant names the controller that asked for it, so re-pairing that controller revokes it.
   const controllerId = ThreadReferences.controllerIdOfSubject(session.subject);
   return {
+    [WS_METHODS.friendsWatch]: (input) => friends.watch(session, input.mesh),
+    [WS_METHODS.friendsAction]: (input) => friends.action(session, input),
+    [WS_METHODS.friendsAsset]: (input) =>
+      friends.mayRead(session) ? friends.relay.asset(input) : Stream.fail(friendsFailure("denied")),
+    [WS_METHODS.friendsThread]: (input) =>
+      friends.mayRead(session)
+        ? friends.relay.entries(input)
+        : Stream.fail(friendsFailure("denied")),
+    [WS_METHODS.friendsOutput]: (input) =>
+      friends.mayRead(session)
+        ? friends.relay.output(input)
+        : Stream.fail(friendsFailure("denied")),
+    [WS_METHODS.friendsHistory]: (input) =>
+      friends.mayRead(session)
+        ? friends.relay.history(input)
+        : Effect.fail(friendsFailure("denied")),
+    [WS_METHODS.friendsItem]: (input) =>
+      friends.mayRead(session) ? friends.relay.item(input) : Effect.fail(friendsFailure("denied")),
     [WS_METHODS.meshUpdateStatus]: ({ instanceId }) =>
       instanceId === undefined ? headlessUpdate.meshStatus : mesh.updateStatus(instanceId),
     [WS_METHODS.meshRequestUpdate]: ({ instanceId, release }) =>

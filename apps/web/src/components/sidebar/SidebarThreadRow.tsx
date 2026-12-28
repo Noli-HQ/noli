@@ -57,6 +57,7 @@ import {
   TerminalIcon,
   Undo2Icon,
   XIcon,
+  UsersIcon,
 } from "lucide-react";
 import { WaitingIcon } from "../brand/WaitingIcon";
 import { STATUS_GLYPHS, type StatusGlyphName } from "@noli/shared/brand/glyphs";
@@ -202,6 +203,13 @@ function PendingSyncLabel() {
 
 // Subscribes to the minute tick itself, so only the label re-renders each
 // minute. The minute is passed as the clock so it is the formatter's input.
+export const sidebarRowBaseClassName =
+  "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+export const sidebarRowActiveClassName =
+  "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2";
+export const sidebarRowIdleClassName =
+  "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover";
+
 export function RelativeTimeLabel(props: { timestamp: string | null }) {
   const nowMinute = useNowMinute();
   const m = useMessages();
@@ -932,6 +940,7 @@ type SidebarThreadRowProps = {
   // Unlike isActive, never true for the ancestor standing in for an open
   // subagent: drafts and PR clicks care about which composer is on screen.
   isRouteThread: boolean;
+  shared?: boolean;
   // Read at click time; a prop would re-render every row on entering or leaving a thread route.
   readOpensPullRequestsInRightPanel: () => boolean;
   jumpLabel: string | null;
@@ -1322,19 +1331,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   };
 
   const rowSurfaceClassName = cn(
-    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+    sidebarRowBaseClassName,
     variantAction === "unsettle" &&
       !props.isActive &&
       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
     props.isActive
-      ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
+      ? sidebarRowActiveClassName
       : isSelected || props.sweepAction !== null
         ? "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
         : hasUnsentDraft
           ? cn(draftSurfaceClassName, "text-sidebar-foreground")
           : shouldRecede
             ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-            : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
+            : sidebarRowIdleClassName,
     shouldRecede &&
       (status === "preparing" || status === "working") &&
       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
@@ -1507,6 +1516,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       onThreadActivate={onThreadActivate}
     />
   );
+  const rowLabel = props.shared
+    ? [accessibility.label, gt`Shared thread`].join(", ")
+    : accessibility.label;
+  const sharedIndicator = props.shared ? (
+    <UsersIcon aria-hidden className="size-3.5 shrink-0 text-secondary-label" />
+  ) : null;
   const draftIndicator = hasUnsentDraft ? (
     <SharedTooltipTrigger
       render={
@@ -1862,6 +1877,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const topTokens = tokensFor("top").filter((token) => token !== slotTime);
   // The pin sits after a leading project icon, where it sat before the line could be arranged.
   const leadingTopTokens = topTokens[0]?.id === "projectIcon" ? 1 : 0;
+  // Keep the project pair together in either order. A spacer absorbs the extra icon
+  // before any right-aligned items, including when the hover controls appear.
+  let sharedIndex = topTokens.length;
+  if (props.shared) {
+    const name = topTokens.findIndex((token) => token.id === "projectName");
+    const icon = topTokens.findIndex((token) => token.id === "projectIcon");
+    const spacer = topTokens.findIndex((token) => token.id === "spacer");
+    if (name !== -1) sharedIndex = Math.max(name, icon) + 1;
+    if (spacer !== -1) sharedIndex = Math.min(sharedIndex, spacer);
+  }
   const metaLine = bottomFolds ? null : (
     <div
       className={cn(
@@ -1968,7 +1993,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               tabIndex={0}
               data-sidebar-row={threadKey}
               data-sidebar-parent={props.navigationParent}
-              aria-label={accessibility.label}
+              aria-label={rowLabel}
               aria-current={accessibility.current}
               data-testid={
                 outline
@@ -2027,6 +2052,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : multiline ? (
               titleLineItems
             ) : null}
+            {sharedIndicator}
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
@@ -2213,7 +2239,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             tabIndex={0}
             data-sidebar-row={threadKey}
             data-sidebar-parent={props.navigationParent}
-            aria-label={accessibility.label}
+            aria-label={rowLabel}
             aria-current={accessibility.current}
             data-testid="sidebar-row-card"
             aria-busy={isRegeneratingTitle || undefined}
@@ -2257,7 +2283,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   label for the wider row controls. */}
               {pinIndicator}
               {hostPressureIcon}
-              {renderLine("top", topTokens.slice(leadingTopTokens))}
+              {renderLine("top", topTokens.slice(leadingTopTokens, sharedIndex))}
+              {sharedIndicator}
+              {sharedIndex < topTokens.length
+                ? renderLine("top", topTokens.slice(sharedIndex))
+                : null}
             </div>
             {sortable?.isDragging ? (
               dragDestination

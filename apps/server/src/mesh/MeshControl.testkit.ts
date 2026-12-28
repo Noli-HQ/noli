@@ -26,6 +26,7 @@ export const layer = (
       startPairing: unavailable,
       dial: unavailable,
       sshInfo: unavailable,
+      shareDial: unavailable,
       sshDial: unavailable,
       contextRequest: unavailable,
       statusWait: (afterSeq) =>

@@ -222,12 +222,33 @@ const startLocalBackend = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
+  if (environment.platform === "win32" && !environment.isDevelopment)
+    yield* (yield* ElectronApp.ElectronApp).setAsDefaultProtocolClient("noli").pipe(Effect.ignore);
+  const forwardInvite = Effect.fn("DesktopApp.forwardInvite")(function* (retryMs: number) {
+    const forwarded = yield* DesktopAppActivation.forwardPending(retryMs);
+    if (forwarded !== null) {
+      if (!forwarded)
+        yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
+          "Noli",
+          m(msg("Open Noli and paste the invite in Friends.")),
+        );
+      yield* (yield* ElectronApp.ElectronApp).quit;
+      return true;
+    }
+    return false;
+  });
+  if (
+    DesktopAppActivation.hasQueuedInvite() &&
+    (yield* forwardInvite((yield* DesktopHomeOwner.isHomeOwnershipLocked()) ? 30000 : 0))
+  )
+    return false;
   yield* DesktopBackendPool.recoverLocalBackend;
   // A backend started while another server holds this home's lock can only exit with code 78.
   if (
     !(settings.wslOnly && settings.wslBackendEnabled) &&
     !(yield* DesktopHomeOwner.awaitHomeAvailable())
   ) {
+    if (yield* forwardInvite(30000)) return false;
     const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
     yield* logBootstrapWarning("bootstrap found another server owning the Noli home", {
       owner: Option.getOrNull(owner),

@@ -39,9 +39,9 @@ interface MeshLock {
   readonly artifacts: ReadonlyArray<MeshArtifact>;
 }
 
-const version = "0.2.0";
+const version = "0.2.2";
 const registry = `https://github.com/Noli-HQ/noli-mesh-core/releases/download/v${version}`;
-const sourceCommit = "a8c4fcf5fda978d39021a018abae2a919a4e4e11";
+const sourceCommit = "abb8bfeddb42f3496ff8b4eb32e15ff0bca09944";
 const meshDirectory = import.meta.dirname;
 const stagedDirectory = NodePath.join(meshDirectory, "staged");
 
@@ -65,7 +65,7 @@ function validateRelease(
     value.schema_version !== 1 ||
     value.version !== version ||
     value.source_commit !== sourceCommit ||
-    value.contracts?.desktop_ipc !== 4 ||
+    value.contracts?.desktop_ipc !== 6 ||
     value.contracts?.mesh_wire !== 1 ||
     value.contracts?.state !== 2
   ) {
@@ -317,6 +317,7 @@ function hostTarget(): string {
     "linux/x64": "linux-amd64",
     "linux/arm64": "linux-arm64",
     "win32/x64": "windows-amd64",
+    "win32/arm64": "windows-arm64",
   };
   // oxlint-disable-next-line noli/no-global-process-runtime -- Standalone build script has no Effect runtime.
   const target = targets[`${process.platform}/${process.arch}`];

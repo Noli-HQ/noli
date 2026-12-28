@@ -25,6 +25,7 @@ import {
   planSidebarGroupMove,
   planSidebarThreadDrop,
   applySidebarThreadDrop,
+  placeSharedRows,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   shouldNavigateAfterThreadPark,
@@ -997,6 +998,31 @@ describe("resolveSidebarRouteReveal", () => {
   const hiddenKey = "environment-test:thread-test";
   const findThread = (key: string) => (key === hiddenKey ? hidden : undefined);
 
+  it("widens for a linked share only once its inbox row exists and search closes", () => {
+    const routeKey = "friend:remote:share";
+    const input = {
+      reveal: { observedKey: hiddenKey, pendingKey: null },
+      routeKey,
+      routeKeyInPlace: false,
+      isSearching: false,
+      scopedProjectKeys,
+      delegatedUnderParent: new Set<string>(),
+      findThread,
+    };
+    expect(resolveSidebarRouteReveal(input).widensScope).toBe(false);
+    expect(
+      resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey, isSearching: true })
+        .widensScope,
+    ).toBe(false);
+    expect(resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey }).widensScope).toBe(
+      true,
+    );
+    input.reveal.pendingKey = null;
+    expect(resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey }).widensScope).toBe(
+      false,
+    );
+  });
+
   it("widens the scope for a newly opened thread the scope hides", () => {
     expect(
       resolveSidebarRouteReveal({
@@ -1151,5 +1177,49 @@ describe("applySidebarThreadDrop", () => {
         (thread) => thread.id,
       ),
     ).toEqual(["b1", "a2"]);
+  });
+});
+
+describe("shared threads in the inbox", () => {
+  it("uses the same order for keyboard navigation and rendering, without splitting groups", () => {
+    const rows = [
+      { sharedKey: "new", order: "a" },
+      { sharedKey: "middle", order: "c" },
+      { sharedKey: "old", order: "f" },
+    ];
+    const placement = placeSharedRows(
+      rows,
+      ["pin", "a", "b", "c", "done"],
+      new Map([
+        ["pin", "pinned"],
+        ["a", "active"],
+        ["b", "active"],
+        ["c", "active"],
+        ["done", "settled"],
+      ]),
+      new Map([
+        ["a", "b"],
+        ["b", "b"],
+        ["c", "d"],
+      ]),
+    );
+    expect(placement.ordered).toEqual(["pin", "new", "a", "b", "middle", "c", "old", "done"]);
+    expect([...placement.after]).toEqual([
+      [null, [rows[0]]],
+      ["b", [rows[1]]],
+      ["c", [rows[2]]],
+    ]);
+    expect(placeSharedRows(rows, [], new Map(), new Map()).after.get(null)).toEqual(rows);
+    const folders = placeSharedRows(
+      rows,
+      ["pin", "folder-thread"],
+      new Map([
+        ["pin", "pinned"],
+        ["folder-thread", "active"],
+      ]),
+      new Map(),
+    );
+    expect(folders.ordered).toEqual(["pin", "new", "middle", "old", "folder-thread"]);
+    expect(folders.after.get(null)).toEqual(rows);
   });
 });

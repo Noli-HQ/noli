@@ -877,13 +877,17 @@ const make = Effect.gen(function* () {
                 }),
               ),
             );
+      case "thread.guest-message.send":
       case "message.dispatch":
         return orchestrator.getThreadRecords(command.threadId, []).pipe(
           Effect.flatMap((projection) =>
             assertProviderInstanceEnabled({
               projectId: projection.thread.projectId,
               commandId: command.commandId,
-              instanceId: (command.modelSelection ?? projection.thread.modelSelection).instanceId,
+              instanceId:
+                (command.type === "message.dispatch"
+                  ? command.modelSelection?.instanceId
+                  : undefined) ?? projection.thread.modelSelection.instanceId,
             }),
           ),
         );

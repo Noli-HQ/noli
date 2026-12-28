@@ -225,6 +225,13 @@ const legacyNoliHomeMarker = DesktopLegacyNoliHome.findDesktopLegacyNoliHomeMark
   homeDirectory: NodeOS.homedir(),
 });
 if (legacyNoliHomeMarker === undefined) {
+  // oxlint-disable-next-line noli/no-global-process-runtime -- macOS delivers open-url before the Effect runtime starts.
+  const platform = process.platform;
+  for (const arg of process.argv.slice(1))
+    if (DesktopAppActivation.receiveInvite(arg, platform)) break;
+  Electron.app.on("open-url", (event, url) => {
+    if (DesktopAppActivation.receiveInvite(url, platform)) event.preventDefault();
+  });
   DesktopApp.program.pipe(Effect.provide(layerDesktopRuntime), NodeRuntime.runMain);
 } else {
   DesktopLegacyNoliHome.refuseLegacyNoliHome(legacyNoliHomeMarker);

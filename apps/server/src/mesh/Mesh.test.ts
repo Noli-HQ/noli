@@ -78,7 +78,11 @@ const layerUnreached = Layer.mergeAll(
   ),
   Layer.succeed(
     MeshSessions.MeshSessions,
-    MeshSessions.MeshSessions.of({ tokenFor: unreached("tokenFor"), end: () => Effect.void }),
+    MeshSessions.MeshSessions.of({
+      beforeRemoval: new Set(),
+      tokenFor: unreached("tokenFor"),
+      end: () => Effect.void,
+    }),
   ),
   Layer.succeed(
     MeshSsh.MeshSsh,
@@ -390,6 +394,7 @@ describe("Mesh status push", () => {
               Layer.succeed(
                 MeshSessions.MeshSessions,
                 MeshSessions.MeshSessions.of({
+                  beforeRemoval: new Set(),
                   tokenFor: unreached("tokenFor"),
                   end: () => Effect.void,
                 }),

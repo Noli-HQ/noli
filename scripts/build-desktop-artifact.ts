@@ -163,8 +163,7 @@ export function resolveMeshHelperTargets(
     return [arch === "arm64" ? "darwin-arm64" : "darwin-amd64"];
   }
   if (platform === "linux") return [arch === "arm64" ? "linux-arm64" : "linux-amd64"];
-  // The lock pins no Windows arm64 helper; Windows on Arm runs the x64 one emulated.
-  return ["windows-amd64"];
+  return [arch === "arm64" ? "windows-arm64" : "windows-amd64"];
 }
 
 export function meshHelperExecutableName(platform: typeof BuildPlatform.Type): string {

@@ -1,3 +1,4 @@
+import { openFriends } from "./state/friends";
 import type {
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
@@ -67,6 +68,15 @@ export async function handleDesktopAppActivationRequest(
     );
   }
 
+  if (request.type === "open-invite") {
+    openFriends({
+      type: "join",
+      invite: request.invite,
+      environmentId: target.environmentId,
+      requestId: request.requestId,
+    });
+    return { version: 1, requestId: request.requestId, ok: true, type: "invite-opened" };
+  }
   const requestPlatform = desktopPlatformToEnvironmentOs(request.platform);
   if (requestPlatform !== target.platform) {
     return failure(

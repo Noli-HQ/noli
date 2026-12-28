@@ -674,7 +674,8 @@ function UserTimelineRow({
     (row.message.senderThreadId === undefined
       ? null
       : scopeThreadRef(ctx.activeThreadEnvironmentId, row.message.senderThreadId));
-  const resources = selectMessageImageResources(row.message.attachments);
+  const sharedMedia = ctx.turnItemSource?.media;
+  const resources = sharedMedia ? [] : selectMessageImageResources(row.message.attachments);
   const previewUrls = useAssetUrls(ctx.activeThreadEnvironmentId, resources);
   const [projectPreviews] = useState(createMessageAttachmentPreviewProjector);
   const previewUrlsById = new Map(
@@ -686,8 +687,10 @@ function UserTimelineRow({
   const messageWithPreviews = projectPreviews(row.message, (attachment) =>
     previewUrlsById.get(attachment.id),
   );
-  const userImages = (messageWithPreviews.attachments ?? []).filter(isImageAttachment);
-  const userFiles = (row.message.attachments ?? []).filter(isFileAttachment);
+  const userImages = sharedMedia
+    ? []
+    : (messageWithPreviews.attachments ?? []).filter(isImageAttachment);
+  const userFiles = sharedMedia ? [] : (row.message.attachments ?? []).filter(isFileAttachment);
   const userVideos = userFiles.filter(isVideoAttachment);
   const userAudio = userFiles.filter(
     (file) =>
@@ -1148,6 +1151,7 @@ function UserTimelineRow({
       className="group @container flex flex-col items-end gap-1"
       data-user-message-attribution={folded ? "agent" : undefined}
     >
+      {row.projectedItem ? sharedMedia?.(row.projectedItem.item) : null}
       {userMessage.attribution === "noli" ? (
         <p className="me-1 text-2xs text-muted-foreground/70" data-user-message-attribution="noli">
           <T>Sent by Noli</T>

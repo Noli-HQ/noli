@@ -325,6 +325,8 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
   it("ships the lock's Mesh helper for each shipped target as a required resource", () => {
     assert.deepEqual(resolveMeshHelperTargets("linux", "x64"), ["linux-amd64"]);
+    assert.deepEqual(resolveMeshHelperTargets("win", "x64"), ["windows-amd64"]);
+    assert.deepEqual(resolveMeshHelperTargets("win", "arm64"), ["windows-arm64"]);
     assert.deepEqual(resolveMeshHelperTargets("mac", "arm64"), ["darwin-arm64"]);
     assert.deepEqual(resolveMeshHelperTargets("mac", "universal"), [
       "darwin-arm64",

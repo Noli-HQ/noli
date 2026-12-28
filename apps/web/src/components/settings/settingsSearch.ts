@@ -40,6 +40,7 @@ export type SettingsPath =
   | "/settings/access"
   | "/settings/secrets"
   | "/settings/maintenance"
+  | "/settings/friends"
   | "/settings/labs"
   | "/settings/about"
   | "/settings/archived";
@@ -119,6 +120,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/access": msg("Sharing & access"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
+  "/settings/friends": msg("Friends"),
   "/settings/labs": msg("Labs"),
   "/settings/about": msg("About"),
   "/settings/voice": msg("Voice"),
@@ -172,7 +174,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
   },
   {
     heading: msg("Connections"),
-    paths: ["/settings/connections", "/settings/access", "/settings/secrets"],
+    paths: ["/settings/connections", "/settings/access", "/settings/friends", "/settings/secrets"],
   },
   {
     heading: msg("More"),
@@ -541,6 +543,12 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Navigation entries"),
     to: "/settings/general",
     searchTerms: [msg("hide show sidebar tabs pull requests issues usage")],
+  },
+  {
+    id: "friends",
+    title: msg("Friends"),
+    to: "/settings/friends",
+    searchTerms: [msg("share thread invite join Tailscale Funnel")],
   },
   {
     id: "radio",
@@ -1741,6 +1749,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/tools": null,
   "/settings/skills": null,
   "/settings/maintenance": null,
+  "/settings/friends": "connections",
   "/settings/labs": null,
   "/settings/about": null,
   "/settings/archived": "project-defaults",

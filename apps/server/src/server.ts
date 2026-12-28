@@ -1,3 +1,4 @@
+import * as Friends from "./friends/Friends.ts";
 import * as ProviderEventLoggers from "@noli/provider-core/server/ProviderEventLoggers";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import * as AssetSigner from "./assets/AssetSigner.ts";
@@ -885,7 +886,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_())),
   ),
 ).pipe(
-  Layer.provide(NoliServerLayers.layerThreadReferences),
+  Layer.provide(Layer.merge(Friends.layer, NoliServerLayers.layerThreadReferences)),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),

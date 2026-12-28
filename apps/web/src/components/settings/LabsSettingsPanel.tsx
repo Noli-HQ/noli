@@ -111,6 +111,15 @@ function LabsSettings() {
   return (
     <SettingsPageContainer>
       <SettingsSection id="beta" title={gt`Beta`}>
+        <SettingsRow
+          title={gt`Friends`}
+          description={gt`Share a live thread and receive suggestions.`}
+          control={
+            <Button variant="outline" size="sm" render={<Link to="/settings/friends" />}>
+              <T>Set up</T>
+            </Button>
+          }
+        />
         <BoringSidebarRow />
         <ThreadGroupsRow />
         <ThreadGroupTintRow />

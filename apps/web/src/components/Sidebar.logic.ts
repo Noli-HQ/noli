@@ -211,9 +211,44 @@ export const animateSidebarLayoutChanges: AnimateLayoutChanges = (args) =>
 
 export type SidebarSection = ThreadListSection;
 
+// Guests have no local thread id. Merge them into the visible order without making them drag targets.
+export function placeSharedRows<T extends { sharedKey: string; order: string }>(
+  rows: readonly T[],
+  keys: readonly string[],
+  section: ReadonlyMap<string, SidebarSection> | null,
+  activeOrder: ReadonlyMap<string, string>,
+) {
+  const after = new Map<string | null, T[]>();
+  if (!rows.length) return { after, ordered: keys };
+  const ordered: string[] = [];
+  let index = 0;
+  let anchor: string | null = null;
+  const insert = (before?: string) => {
+    const start = index;
+    while (index < rows.length && (before === undefined || rows[index]!.order < before)) {
+      ordered.push(rows[index++]!.sharedKey);
+    }
+    if (index !== start) after.set(anchor, rows.slice(start, index));
+  };
+  let previousOrder: string | undefined;
+  for (const key of keys) {
+    const shelf = section === null ? "active" : section.get(key);
+    if (shelf === "active" && activeOrder.has(key)) {
+      const order = activeOrder.get(key);
+      if (order !== previousOrder) insert(order);
+      previousOrder = order;
+      anchor = key;
+    } else if (shelf !== "pinned") insert();
+    ordered.push(key);
+  }
+  insert();
+  return { after, ordered };
+}
+
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
 export type SidebarListMarker =
+  | `friend:${string}`
   | "pinned-header"
   | "active-placeholder"
   | "settled-placeholder"
@@ -221,6 +256,10 @@ export type SidebarListMarker =
   | "working-header"
   | "snoozed-header"
   | "settled-header";
+
+export function sidebarGroupRowId(section: SidebarSection, groupId: string) {
+  return `group:${section}:${groupId}`;
+}
 
 export function sidebarMarkerId(marker: SidebarListMarker): string {
   return `${SIDEBAR_MARKER_PREFIX}${marker}`;
@@ -250,6 +289,11 @@ export function sidebarListItemId(item: SidebarListItem): string {
   return item.kind === "marker" ? sidebarMarkerId(item.marker) : item.key;
 }
 
+// A friend's row occupies space during a drag, but cannot reorder the owner's threads.
+export function sidebarDropItems(items: readonly SidebarListItem[]) {
+  return items.filter((item) => item.kind !== "marker" || !item.marker.startsWith("friend:"));
+}
+
 function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number): SidebarSection {
   let section: SidebarSection = "pinned";
   for (let i = 0; i < index && i < items.length; i += 1) {
@@ -263,7 +307,7 @@ function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number):
   return section;
 }
 
-type SidebarDropTarget = {
+export type SidebarDropTarget = {
   readonly section: "pinned" | "active" | "settled";
   readonly pinnedOrder: readonly string[];
   readonly activeOrder: readonly string[];
@@ -284,6 +328,16 @@ type SidebarDropTarget = {
   /** The row keeps its place and its group, so the drop changes nothing. */
   readonly stays?: true;
 };
+
+// A thread returning from Snoozed or Settled keeps its group even over a different heading.
+export function dropHidesThread(
+  isCollapsed: (group: string) => boolean,
+  destinationGroup: string | undefined,
+  activeKey: string,
+  routeKey: string | null | undefined,
+) {
+  return activeKey !== routeKey && destinationGroup !== undefined && isCollapsed(destinationGroup);
+}
 
 const inGroup = (item: SidebarListItem | undefined, group: string) =>
   item?.kind === "thread" && item.group === group;

@@ -1,3 +1,4 @@
+import { FriendInvite } from "./friends.ts";
 import * as Schema from "effect/Schema";
 
 import { ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
@@ -7,13 +8,22 @@ export const DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION = 1 as const;
 export const DesktopAppActivationPlatform = Schema.Literals(["darwin", "linux", "win32"]);
 export type DesktopAppActivationPlatform = typeof DesktopAppActivationPlatform.Type;
 
-export const DesktopAppActivationRequest = Schema.Struct({
-  version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
-  requestId: TrimmedNonEmptyString,
-  type: Schema.Literal("open-workspace"),
-  workspaceRoot: TrimmedNonEmptyString,
-  platform: DesktopAppActivationPlatform,
-});
+export const DesktopAppActivationRequest = Schema.Union([
+  Schema.Struct({
+    version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
+    requestId: TrimmedNonEmptyString,
+    type: Schema.Literal("open-workspace"),
+    workspaceRoot: TrimmedNonEmptyString,
+    platform: DesktopAppActivationPlatform,
+  }),
+  Schema.Struct({
+    version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
+    requestId: TrimmedNonEmptyString,
+    type: Schema.Literal("open-invite"),
+    invite: FriendInvite,
+    platform: DesktopAppActivationPlatform,
+  }),
+]);
 export type DesktopAppActivationRequest = typeof DesktopAppActivationRequest.Type;
 
 export const DesktopAppActivationErrorCode = Schema.Literals([
@@ -48,6 +58,12 @@ export type DesktopAppActivationFailure = typeof DesktopAppActivationFailure.Typ
 
 export const DesktopAppActivationResponse = Schema.Union([
   DesktopAppActivationSuccess,
+  Schema.Struct({
+    version: Schema.Literal(DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION),
+    requestId: TrimmedNonEmptyString,
+    ok: Schema.Literal(true),
+    type: Schema.Literal("invite-opened"),
+  }),
   DesktopAppActivationFailure,
 ]);
 export type DesktopAppActivationResponse = typeof DesktopAppActivationResponse.Type;

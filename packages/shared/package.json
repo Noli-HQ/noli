@@ -554,6 +554,10 @@
       "types": "./src/usageLimits.ts",
       "import": "./src/usageLimits.ts"
     },
+    "./desktopAppControlClient": {
+      "types": "./src/desktopAppControlClient.ts",
+      "import": "./src/desktopAppControlClient.ts"
+    },
     "./desktopAppControl": {
       "types": "./src/desktopAppControl.ts",
       "import": "./src/desktopAppControl.ts"

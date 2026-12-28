@@ -78,9 +78,9 @@ const hasStringField = <K extends string>(value: unknown, key: K): value is Reco
 /** Whether a failed read can succeed later with nothing changed: the linked environment was only out of reach. */
 const isLinkedThreadUnreachable = (error: unknown): boolean =>
   hasStringField(error, "_tag") &&
-  error._tag === "PeerLinkThreadReadError" &&
   hasStringField(error, "reason") &&
-  error.reason === "unreachable";
+  ((error._tag === "PeerLinkThreadReadError" && error.reason === "unreachable") ||
+    (error._tag === "FriendsError" && error.reason === "offline"));
 
 export interface LinkedThreadFailure {
   readonly title: string;

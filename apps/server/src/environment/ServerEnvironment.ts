@@ -299,6 +299,8 @@ export const make = Effect.gen(function* () {
       serverBrowser: true,
       peerLinks: true,
       threadReferences: true,
+      friends: true,
+      friendsMesh: true,
       threadHandoffBlocked: true,
       threadGroups: true,
       mcpModeLimitHeader: true,

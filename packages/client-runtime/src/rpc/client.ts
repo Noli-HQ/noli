@@ -64,6 +64,9 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThread
   | typeof WS_METHODS.peerLinksSubscribeThread
+  | typeof WS_METHODS.friendsThread
+  | typeof WS_METHODS.friendsOutput
+  | typeof WS_METHODS.friendsWatch
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion
   | typeof WS_METHODS.threadStatsSubscribe
@@ -101,7 +104,9 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.terminalAttach
   | typeof WS_METHODS.terminalObserve;
 
-export type EnvironmentStreamCommandRpcTag = typeof WS_METHODS.gitRunStackedAction;
+export type EnvironmentStreamCommandRpcTag =
+  | typeof WS_METHODS.gitRunStackedAction
+  | typeof WS_METHODS.friendsAsset;
 
 export type EnvironmentStreamRpcTag =
   | EnvironmentSubscriptionRpcTag

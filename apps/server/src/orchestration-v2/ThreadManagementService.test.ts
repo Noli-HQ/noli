@@ -4,6 +4,8 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  GuestMessageId,
+  GuestShareId,
   MessageId,
   type OrchestrationV2Command,
   type OrchestrationV2TurnItem,
@@ -237,6 +239,48 @@ it.effect(
         ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
       );
       expect(error).toMatchObject({ projectId, instanceId });
+      const shareId = GuestShareId.make("share:disabled");
+      const guestMessageId = GuestMessageId.make("suggestion:disabled");
+      yield* threads.dispatch({
+        type: "thread.guest-share.open",
+        threadId,
+        shareId,
+        host: "self",
+        friendId: "sam",
+        commandId: CommandId.make("open"),
+        expiresAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+      });
+      yield* threads.dispatch({
+        type: "thread.guest-share.redeem",
+        threadId,
+        shareId,
+        guestName: "Sam",
+        commandId: CommandId.make("redeem"),
+      });
+      yield* threads.dispatch({
+        type: "thread.guest-message.submit",
+        threadId,
+        shareId,
+        guestMessageId,
+        text: "Hello",
+        commandId: CommandId.make("submit"),
+      });
+      const refused = yield* Effect.flip(
+        threads.dispatch({
+          type: "thread.guest-message.send",
+          threadId,
+          shareId,
+          guestMessageId,
+          messageId: MessageId.make("message:guest"),
+          commandId: CommandId.make("send"),
+        }),
+      );
+      expect(refused).toBeInstanceOf(
+        ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
+      );
+      expect(
+        (yield* orchestrator.getThreadRecords(threadId, [])).thread.guestShare?.messages[0]?.status,
+      ).toBe("pending");
       expect((yield* orchestrator.getThreadProjection(threadId)).runs).toHaveLength(0);
 
       const replayCommandId = CommandId.make("command:chokepoint:replay");

@@ -1,3 +1,4 @@
+import { canShare, shareWithFriend } from "../state/friends";
 import {
   joinableGroups,
   openThreadGroupDialog,
@@ -171,6 +172,7 @@ export function useThreadActionMenu(input: {
           thread.lineage.relationshipToParent !== "subagent" &&
           threadCanStartHandoff(thread.handoff) &&
           readCanMoveThreadWorkspace(threadRef.environmentId),
+        canShare: canShare(threadRef.environmentId, thread.lineage),
         canContinueElsewhere:
           threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
@@ -374,6 +376,9 @@ export function useThreadActionMenu(input: {
           if (thread.branch) {
             copyBranchToClipboard(thread.branch, { branch: thread.branch });
           }
+          return;
+        case "share-friend":
+          shareWithFriend(threadRef, thread.title);
           return;
         case "copy-thread":
           void copyThreadReference(threadChipCopyTarget(threadRef, thread.title, m));

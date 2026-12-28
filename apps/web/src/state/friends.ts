@@ -1,0 +1,121 @@
+import * as Hash from "effect/Hash";
+import { base64Bytes } from "../lib/base64";
+import { useAtomValue } from "@effect/atom-react";
+import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
+import {
+  canShareThreadLineage,
+  type OrchestrationV2AppThreadLineage,
+  type EnvironmentId,
+  type FriendsAction,
+  type ScopedThreadRef,
+  type FriendInvite,
+  AuthOrchestrationReadScope,
+} from "@noli/contracts";
+import { AsyncResult } from "effect/reactivity";
+import { useGT } from "gt-react";
+import { create } from "zustand";
+import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { toastManager } from "../components/ui/toast";
+import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
+import { environmentPresentations } from "./presentation";
+import { meshInstanceId } from "@noli/client-runtime/connection";
+import { readEnvironment, useEnvironments } from "./environments";
+import { useEnvironmentsWithScope } from "./session";
+import { useAtomCommand } from "./use-atom-command";
+
+export const friends = createFriendsAtoms(
+  connectionAtomRuntime,
+  base64Bytes,
+  (id) => !!readEnvironment(id)?.serverConfig?.environment.capabilities.friendsMesh,
+);
+const states = environmentAtomList("friends", friends.watch);
+export function useFriendHosts() {
+  const { environments } = useEnvironments();
+  const supported = environments.filter(
+    (e) => e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
+  );
+  const readable = useEnvironmentsWithScope(supported, AuthOrchestrationReadScope);
+  const hosts = supported.filter((e) => readable.has(e.environmentId));
+  const results = useAtomValue(states(environmentIdsKey(hosts.map((e) => e.environmentId))));
+  return hosts.map(({ environmentId, label, entry }, i) => {
+    const state = AsyncResult.getOrElse(results[i]!, () => null);
+    const key = meshInstanceId(entry.target) ?? state?.mesh?.key;
+    return { environmentId, label, key, state };
+  });
+}
+export function friendThreadListed(target: FriendTarget) {
+  const state = AsyncResult.getOrElse(
+    appAtomRegistry.get(friends.watch(target.environmentId)),
+    () => null,
+  );
+  const owner = state?.connections.find((c) => c.address === target.address);
+  return (
+    !!owner?.threads.some((t) => t.shareId === target.shareId) &&
+    !owner.deliveries?.some(
+      (d) => d.shareId === target.shareId && d.id === "leave" && d.status === "pending",
+    )
+  );
+}
+export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2AppThreadLineage) {
+  if (!canShareThreadLineage(lineage)) return false;
+  const state = AsyncResult.getOrElse(
+    appAtomRegistry.get(friends.watch(environmentId)),
+    () => null,
+  );
+  if (state?.enabled && state.manage) return true;
+  if (!state?.mesh) return false;
+  for (const [id, env] of appAtomRegistry.get(environmentPresentations.presentationsAtom)) {
+    if (
+      id === environmentId ||
+      env.connection.phase !== "connected" ||
+      !env.serverConfig?.environment.capabilities.friendsMesh
+    )
+      continue;
+    const other = AsyncResult.getOrElse(appAtomRegistry.get(friends.watch(id)), () => null);
+    if (other?.enabled && other.mesh) return true;
+  }
+  return false;
+}
+export function useFriendAction(environmentId: EnvironmentId) {
+  const gt = useGT();
+  const operate = useAtomValue(friends.action.permissionAtom(environmentId));
+  const send = useAtomCommand(friends.action, { label: "friends", reportFailure: false });
+  const act = async (input: FriendsAction) => {
+    const result = await send({ environmentId, input });
+    if (result._tag === "Success") return true;
+    toastManager.add({
+      type: "error",
+      title:
+        input.type === "suggest"
+          ? gt`Couldn’t send your suggestion. Check the connection and file types, then try again.`
+          : gt`Couldn’t update sharing. Check your access and try again.`,
+    });
+    return false;
+  };
+  return { act, operate };
+}
+type Surface =
+  | { type: "share"; thread: ScopedThreadRef; title: string }
+  | { type: "join"; environmentId?: EnvironmentId; invite?: FriendInvite; requestId?: string };
+export const useFriendsDialog = create<{ surface: Surface | null }>(() => ({ surface: null }));
+export function openFriends(surface: Surface | null) {
+  useFriendsDialog.setState({ surface });
+}
+export function shareWithFriend(thread: ScopedThreadRef, title: string) {
+  openFriends({ type: "share", thread, title });
+}
+
+// A share id is scoped to its host. Keep hostnames and invitation credentials out of navigation.
+export function friendRouteId(address: string, shareId: string) {
+  return Hash.string(address).toString(36) + "." + shareId;
+}
+export function friendLocation(target: FriendTarget) {
+  return {
+    to: "/shared/$viaEnvironmentId/$sharedId" as const,
+    params: {
+      viaEnvironmentId: target.environmentId,
+      sharedId: friendRouteId(target.address, target.shareId),
+    },
+  };
+}

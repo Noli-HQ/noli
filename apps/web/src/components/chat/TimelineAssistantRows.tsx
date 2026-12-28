@@ -109,6 +109,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
               mediaSizes={row.message.mediaSizes}
             />
           </AssistantCitationSource>
+          {row.projectedItem ? ctx.turnItemSource?.media?.(row.projectedItem.item) : null}
         </div>
         {!row.showAssistantMeta &&
         !row.assistantMetaBelow &&

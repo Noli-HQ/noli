@@ -99,6 +99,7 @@ const layerServices = Layer.mergeAll(
   Layer.succeed(
     MeshSessions.MeshSessions,
     MeshSessions.MeshSessions.of({
+      beforeRemoval: new Set(),
       tokenFor: (_peer, kind) =>
         Effect.sync(() => issuedKinds.push(kind)).pipe(Effect.as("session-token")),
       end: () => Effect.void,
