@@ -140,7 +140,6 @@ function collapseKey(section: SidebarSection, groupId: string) {
   return startsCollapsed(section) ? `${section}:${groupId}` : groupId;
 }
 
-// One outline for each group in each section. `toggled` holds collapse keys.
 function sidebarOutlines(
   sections: ReadonlyArray<readonly [SidebarSection, readonly Thread[]]>,
   isGroupCollapsed: (section: SidebarSection, groupId: string) => boolean,
