@@ -1,6 +1,7 @@
 import { closestCenter, type CollisionDetection, type Modifier } from "@dnd-kit/core";
 import type { SortingStrategy } from "@dnd-kit/sortable";
 import {
+  placeSharedRows,
   resolveSidebarDropTarget,
   sidebarListItemId,
   sidebarDropItems,
@@ -189,7 +190,8 @@ export function createSidebarSortingStrategy(input: {
         target: SidebarDropTarget,
       ) => {
         hideActive: boolean;
-        shared: ReadonlyMap<string | null, readonly { sharedKey: SidebarListMarker }[]>;
+        sharedRows: readonly { sharedKey: SidebarListMarker; order: string }[];
+        activeOrder: ReadonlyMap<string, string>;
       } | null)
     | null;
   settledOrder: readonly string[];
@@ -334,9 +336,14 @@ export function createSidebarSortingStrategy(input: {
     marker("pinned-header");
     projected.push(...groups.pinned);
     marker("pinned-divider");
-    const shared = preview?.shared;
-    if (!shared?.size) section("active");
+    if (!preview?.sharedRows.length) section("active");
     else {
+      // A returning group can move ahead of loose rows after the drop assigned its keys.
+      const keys: string[] = [];
+      for (const row of groups.active) {
+        if (row.kind === "thread" && preview.activeOrder.has(row.key)) keys.push(row.key);
+      }
+      const shared = placeSharedRows(preview.sharedRows, keys, null, preview.activeOrder).after;
       const appendShares = (anchor: string | null) => {
         for (const row of shared.get(anchor) ?? []) marker(row.sharedKey);
       };

@@ -2809,7 +2809,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const previewDrop = (activeKey: string, target: SidebarDropTarget) => {
     if (!sharedRows.length && !target.group && !outlines.has(activeKey)) return null;
     const drop = planTarget(activeKey, target);
-    if (!drop) return { shared: sharedPlacement.after, hideActive: false };
+    if (!drop) return { sharedRows, activeOrder, hideActive: false };
     const destinationGroup = (drop.group ? drop.group.to : drop.thread.group)?.id;
     const hideActive = dropHidesThread(
       (group) => isGroupCollapsed(target.section, group),
@@ -2817,7 +2817,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       activeKey,
       routeRowThreadKey,
     );
-    if (!sharedRows.length) return { shared: sharedPlacement.after, hideActive };
+    if (!sharedRows.length) return { sharedRows, activeOrder, hideActive };
     const { plan } = drop;
     const assigned = new Map(
       plan.kind === "move-active" ? plan.assignments.map(({ id, orderKey }) => [id, orderKey]) : [],
@@ -2830,14 +2830,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const outline = outlines.get(key);
       const group = key === activeKey ? destinationGroup : outline?.group.id;
       if (group && !firstInGroup.has(group)) firstInGroup.set(group, order);
-      if (key === activeKey ? hideActive : outline?.collapsed && key !== routeRowThreadKey)
-        continue;
       projected.set(key, group ? firstInGroup.get(group)! : order);
     }
-    return {
-      shared: placeSharedRows(sharedRows, [...projected.keys()], null, projected).after,
-      hideActive,
-    };
+    return { sharedRows, activeOrder: projected, hideActive };
   };
   const dndCollisionDetection =
     draggedKey === undefined

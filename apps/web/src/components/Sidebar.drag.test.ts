@@ -9,7 +9,6 @@ import {
 } from "./Sidebar.drag";
 import {
   resolveSidebarDropTarget,
-  placeSharedRows,
   dropHidesThread,
   sidebarListItemId,
   sidebarMarkerId,
@@ -312,15 +311,11 @@ describe("sidebar drag projection", () => {
     // Moving a below b leaves the share ahead of both, as b keeps its original key.
     const previewDrop = () => ({
       hideActive: false,
-      shared: placeSharedRows(
-        [{ sharedKey: "friend:demo", order: "2" }] as const,
-        ["b", "a"],
-        null,
-        new Map([
-          ["b", "3"],
-          ["a", "4"],
-        ]),
-      ).after,
+      sharedRows: [{ sharedKey: "friend:demo", order: "2" }] as const,
+      activeOrder: new Map([
+        ["b", "3"],
+        ["a", "4"],
+      ]),
     });
     const result = preview(
       { items, previewDrop, settledOrder: ["s"], settledExpanded: true },
@@ -353,7 +348,12 @@ describe("sidebar drag projection", () => {
           settledExpanded: true,
           routeThreadKey,
           previewDrop: (activeKey, target) => ({
-            shared: new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
+            sharedRows: [{ sharedKey: "friend:demo", order: "0" }],
+            activeOrder: new Map([
+              ["a", "1"],
+              ["b", "2"],
+              ["c", "3"],
+            ]),
             hideActive: dropHidesThread(
               (id) => target.section === "active" && id === "G",
               group,
@@ -382,14 +382,15 @@ describe("sidebar drag projection", () => {
       const items: SidebarListItem[] = [
         pinnedHeader,
         divider,
-        marker("friend:demo"),
         thread("loose", "active"),
+        marker("friend:demo"),
+        thread("second", "active"),
         section === "settled" ? settledHeader : marker("snoozed-header"),
         { kind: "group", key: "heading", section, group: "G" },
         { kind: "thread", key: "returning", section, group: "G" },
       ];
       if (section === "snoozed") items.push(settledHeader, marker("settled-placeholder"));
-      const args = layout(items, "returning", "loose");
+      const args = layout(items, "returning", "second");
       const member = args.rects[args.activeIndex]!;
       member.height = 54;
       member.bottom = member.top + member.height;
@@ -400,14 +401,22 @@ describe("sidebar drag projection", () => {
           settledExpanded: true,
           previewDrop: () => ({
             hideActive,
-            shared: new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
+            sharedRows: [{ sharedKey: "friend:demo", order: "3" }],
+            activeOrder: new Map([
+              ["loose", "1"],
+              ["returning", "2"],
+              ["second", "4"],
+            ]),
           }),
         });
       const loose = items.findIndex((item) => sidebarListItemId(item) === "loose");
       const closed = projection(true);
       expect(closed({ ...args, index: loose })?.y).toBe(37);
-      expect(projection(false)({ ...args, index: loose })?.y).toBe(37 + 55);
-      expect(closed({ ...args, index: loose - 1 })).toEqual(stationary);
+      const open = projection(false);
+      expect(open({ ...args, index: loose })?.y).toBe(37 + 55);
+      // The group lists first, but the share stays between the two loose rows.
+      expect(closed({ ...args, index: loose + 1 })?.y).toBe(37);
+      expect(open({ ...args, index: loose + 1 })?.y).toBe(37 + 55);
     },
   );
 
