@@ -13,7 +13,7 @@ import {
   ConnectionCatalogDocument as RuntimeConnectionCatalogDocument,
   type ConnectionCatalogDocument as RuntimeConnectionCatalogDocumentType,
 } from "@noli/client-runtime/platform";
-import type { PersistedSavedEnvironmentRecord } from "@noli/contracts";
+import type { PersistedSavedEnvironmentRecord } from "@noli/contracts/ipc";
 import { fromLenientJson } from "@noli/shared/schemaJson";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

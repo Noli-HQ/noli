@@ -1,4 +1,5 @@
-import type { EnvironmentId, EnvironmentMachineKind } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import { useGT } from "gt-react";
 
 import type { SidebarProjectSnapshot } from "~/sidebarProjectGrouping";

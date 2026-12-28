@@ -4,7 +4,8 @@ import {
   connectionRouteLabelText,
   connectionRoutes,
 } from "@noli/client-runtime/connection";
-import type { DesktopSshEnvironmentTarget, EnvironmentMachineKind } from "@noli/contracts";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { DesktopSshEnvironmentTarget } from "@noli/contracts/ipc";
 import * as Option from "effect/Option";
 import { mSource, msg, useMessages } from "gt-react";
 import type { ReactNode } from "react";

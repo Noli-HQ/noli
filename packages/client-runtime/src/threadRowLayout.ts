@@ -9,7 +9,7 @@ import {
   type SidebarRowLine,
   type StoredSidebarRowLayout,
 } from "@noli/shared/sidebarRowLayout";
-import type { ServerSettings } from "@noli/contracts";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { msg } from "gt-i18n";
 
 export type {

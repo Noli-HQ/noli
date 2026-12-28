@@ -1,9 +1,9 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
   NOLI_PROJECT_FILE_NAME,
-  type EnvironmentId,
   type NoliProjectFile,
   type NoliProjectFileScript,
-} from "@noli/contracts";
+} from "@noli/contracts/noliProjectFile";
 import { parseNoliProjectFile } from "@noli/shared/noliProjectFile";
 
 import { useProjectFileQuery } from "~/components/files/projectFilesQueryState";

@@ -1,8 +1,8 @@
+import type { RepositoryIdentity } from "@noli/contracts/environment";
 import type {
-  RepositoryIdentity,
   SourceControlProviderAuth,
   SourceControlProviderKind,
-} from "@noli/contracts";
+} from "@noli/contracts/sourceControl";
 import {
   type HostCredentialSettings,
   hostAccountsFor,

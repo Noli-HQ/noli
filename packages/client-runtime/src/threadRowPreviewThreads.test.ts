@@ -1,4 +1,5 @@
-import { EnvironmentId, ProviderInstanceId } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
 import { previewThreads, seededPreviewRandom } from "./threadRowPreviewThreads.ts";

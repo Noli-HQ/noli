@@ -12,14 +12,13 @@ import {
   combinePullRequestFilters,
   parsePullRequestQuery,
 } from "@noli/client-runtime/pull-request-query";
-import {
-  type EnvironmentId,
-  type ProjectId,
-  type PullRequestInvolvement,
-  type PullRequestListFilters,
-  type PullRequestListResult,
-  type PullRequestListState,
-} from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type {
+  PullRequestInvolvement,
+  PullRequestListFilters,
+  PullRequestListResult,
+  PullRequestListState,
+} from "@noli/contracts/pullRequest";
 import { useEffect, useState } from "react";
 
 import { useAllEnvironmentShellsBootstrapped, useProjects } from "~/state/entities";

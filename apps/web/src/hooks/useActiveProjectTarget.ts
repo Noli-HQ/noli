@@ -1,5 +1,6 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
-import type { EnvironmentId, ScopedThreadRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 
 import { useProjects } from "~/state/entities";
 

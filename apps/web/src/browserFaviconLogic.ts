@@ -1,4 +1,4 @@
-import { FAVICON_CAPTURED_AT_MAX, FAVICON_DATA_URL_MAX_LENGTH } from "@noli/contracts";
+import { FAVICON_CAPTURED_AT_MAX, FAVICON_DATA_URL_MAX_LENGTH } from "@noli/contracts/ipc";
 import { isWildcardHost } from "@noli/shared/hostClassification";
 
 import { isLocalLoopbackHost, normalizeHostname } from "./browser/browserTargetResolver";

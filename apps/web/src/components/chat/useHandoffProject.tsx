@@ -1,9 +1,6 @@
-import type {
-  EnvironmentId,
-  ProjectId,
-  ScopedThreadRef,
-  ThreadHandoffProjectChoice,
-} from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ThreadHandoffProjectChoice } from "@noli/contracts/rpc";
 import { useGT } from "gt-react";
 import { useState } from "react";
 

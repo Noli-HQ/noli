@@ -1,12 +1,10 @@
 import { scopedThreadKey, scopeThreadRef } from "@noli/client-runtime/environment";
-import {
-  type DeviceServiceState,
-  type EnvironmentId,
-  type PreviewSessionSnapshot,
-  type ServerConfig,
-  ThreadId,
-} from "@noli/contracts";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { type EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { DeviceServiceState } from "@noli/contracts/device";
+import type { PreviewSessionSnapshot } from "@noli/contracts/preview";
+import type { ServerConfig } from "@noli/contracts/server";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "../../previewMiniPlayerStore";

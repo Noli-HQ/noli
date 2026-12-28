@@ -1,9 +1,6 @@
-import type {
-  EnvironmentId,
-  PullRequestArtifactsInput,
-  PullRequestRef,
-  ScopedThreadRef,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { PullRequestArtifactsInput, PullRequestRef } from "@noli/contracts/pullRequest";
 import { pullRequestArtifactDocument } from "@noli/shared/pullRequestArtifact";
 import { T, useGT } from "gt-react";
 import {

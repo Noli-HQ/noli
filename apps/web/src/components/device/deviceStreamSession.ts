@@ -7,9 +7,10 @@ import {
   type DeviceStreamStatus,
 } from "@noli/client-runtime/device/stream";
 import type { DeviceHubAccess } from "@noli/client-runtime/state/deviceHubAccess";
-import type { DevicePlatform, EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DevicePlatform } from "@noli/contracts/device";
 import type { M } from "gt-react";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import { refreshDeviceHubAccess } from "~/state/device";
 import { deviceStreamScreenAtom } from "./deviceStreamScreen";

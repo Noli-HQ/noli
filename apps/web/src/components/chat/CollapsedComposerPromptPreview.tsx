@@ -1,6 +1,6 @@
 import "../../composer-markdown-math";
 import { isProviderSkillUserInvocable } from "@noli/client-runtime/providerSkills";
-import type { ServerProviderSkill } from "@noli/contracts";
+import type { ServerProviderSkill } from "@noli/contracts/server";
 import { assistantCitationLabel } from "@noli/shared/assistantCitations";
 import { formatProviderSkillDisplayName } from "@noli/shared/inlineSkills";
 import { voiceMessageDuration } from "@noli/shared/speech";

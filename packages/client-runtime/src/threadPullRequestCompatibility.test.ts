@@ -1,5 +1,5 @@
-import type { ExecutionEnvironmentCapabilities } from "@noli/contracts";
-import { ThreadId } from "@noli/contracts";
+import { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@noli/contracts/environment";
 import { describe, expect, it } from "@effect/vitest";
 import { planThreadPullRequestMutation } from "./threadPullRequestCompatibility.ts";
 

@@ -1,4 +1,4 @@
-import type { ProviderInstanceEnvironment } from "@noli/contracts";
+import type { ProviderInstanceEnvironment } from "@noli/contracts/providerInstance";
 import { stripAppImageRuntimeEnv } from "@noli/shared/appImageRuntimeEnv";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { vendorCliInstallDirectories } from "@noli/shared/vendorCliInstall";

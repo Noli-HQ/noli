@@ -2,7 +2,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2RunAttempt,
   withMessageSenderNote,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import type { ProviderAdapterSessionRuntime } from "@noli/provider-core/server/ProviderAdapter";
 import { projectComposerContextForProvider } from "@noli/shared/composerContextReferences";
 import * as Effect from "effect/Effect";

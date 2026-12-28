@@ -1,9 +1,6 @@
-import {
-  ModelSelection,
-  OrchestrationV2ThreadProjection,
-  ProviderSessionId,
-  ThreadId,
-} from "@noli/contracts";
+import { ProviderSessionId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ModelSelection } from "@noli/contracts/modelSelection";
+import { OrchestrationV2ThreadProjection } from "@noli/contracts/orchestrationV2";
 import { modelSelectionsEqual } from "@noli/shared/model";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

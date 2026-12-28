@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@noli/contracts";
+import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 

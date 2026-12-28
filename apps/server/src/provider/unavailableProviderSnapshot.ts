@@ -1,4 +1,5 @@
-import { ProviderDriverKind, type ProviderInstanceId, type ServerProvider } from "@noli/contracts";
+import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 

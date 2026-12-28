@@ -1,4 +1,4 @@
-import type { ScopedProjectRef } from "@noli/contracts";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@noli/shared/usageLimits";
 

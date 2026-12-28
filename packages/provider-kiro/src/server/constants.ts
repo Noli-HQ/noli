@@ -1,4 +1,5 @@
-import type { OrchestrationV2ProviderCapabilities, RuntimeMode } from "@noli/contracts";
+import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts/orchestrationV2";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import { AcpProviderCapabilities } from "@noli/provider-acp/server/capabilities";
 
 /**

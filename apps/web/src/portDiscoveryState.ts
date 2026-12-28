@@ -1,10 +1,9 @@
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS,
   PREVIEW_URL_MAX_LENGTH,
   type DiscoveredLocalServer,
-  type EnvironmentId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/preview";
 import { isLoopbackHost } from "@noli/shared/preview";
 
 import { previewEnvironment } from "./state/preview";

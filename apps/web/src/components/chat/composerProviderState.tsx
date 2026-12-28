@@ -1,13 +1,9 @@
 import { type M, mSource } from "gt-react";
-import {
-  type ModelCapabilities,
-  type ModelSelection,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderOptionSelection,
-  type ScopedThreadRef,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ModelCapabilities, ProviderOptionSelection } from "@noli/contracts/model";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderModel } from "@noli/contracts/server";
 import {
   buildExplicitProviderOptionSelectionsFromDescriptors,
   getProviderOptionCurrentValue,

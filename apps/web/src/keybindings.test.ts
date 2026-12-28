@@ -5,12 +5,12 @@ import {
   mergeWithDefaultKeybindings,
 } from "@noli/shared/keybindings";
 
-import {
-  type KeybindingCommand,
-  type KeybindingShortcut,
-  type KeybindingWhenNode,
-  type ResolvedKeybindingsConfig,
-} from "@noli/contracts";
+import type {
+  KeybindingCommand,
+  KeybindingShortcut,
+  KeybindingWhenNode,
+  ResolvedKeybindingsConfig,
+} from "@noli/contracts/keybindings";
 import {
   findStepFromShortcut,
   formatShortcutLabel,

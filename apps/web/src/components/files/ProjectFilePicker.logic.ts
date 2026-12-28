@@ -1,4 +1,4 @@
-import type { ProjectEntry } from "@noli/contracts";
+import type { ProjectEntry } from "@noli/contracts/project";
 import { normalizeSearchQuery, PATH_QUERY_PREFIX_PATTERN } from "@noli/shared/searchRanking";
 
 export const PROJECT_FILE_PICKER_RESULT_LIMIT = 200;

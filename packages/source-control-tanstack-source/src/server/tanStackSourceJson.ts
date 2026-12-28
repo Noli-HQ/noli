@@ -1,12 +1,12 @@
-import {
-  type PullRequestActor,
-  type PullRequestCheck,
-  type PullRequestChecksState,
-  type PullRequestComment,
-  type PullRequestReviewCommentDraft,
-  type PullRequestReviewThread,
-  type PullRequestState,
-} from "@noli/contracts";
+import type {
+  PullRequestActor,
+  PullRequestCheck,
+  PullRequestChecksState,
+  PullRequestComment,
+  PullRequestReviewCommentDraft,
+  PullRequestReviewThread,
+  PullRequestState,
+} from "@noli/contracts/pullRequest";
 import { sortChecks } from "@noli/source-control-core/server/pullRequestChecks";
 import type {
   ProviderChangeRequest,

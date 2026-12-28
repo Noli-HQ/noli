@@ -1,6 +1,7 @@
 /// <reference types="vite-plus/client" />
 
-import type { DesktopBridge, ThreadId } from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { DesktopBridge } from "@noli/contracts/ipc";
 
 interface ImportMetaEnv {
   readonly VITE_HTTP_URL: string;

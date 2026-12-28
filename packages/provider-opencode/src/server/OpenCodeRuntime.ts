@@ -1,7 +1,9 @@
 import { resolveProviderProbeTimeoutMs } from "@noli/provider-core/server/snapshotProbe";
 import * as NodeURL from "node:url";
 
-import type { ChatAttachment, ModelSelection, ProviderApprovalDecision } from "@noli/contracts";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
 import type {
   Agent,
   Command,

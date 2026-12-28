@@ -1,10 +1,6 @@
-import {
-  isSecretReference,
-  secretReferencesInSettings,
-  secretSettingsFields,
-  type SecretReference,
-  type ServerSettings,
-} from "@noli/contracts";
+import type { SecretReference } from "@noli/contracts/secretReference";
+import { secretSettingsFields, type ServerSettings } from "@noli/contracts/settings";
+import { isSecretReference, secretReferencesInSettings } from "@noli/contracts/settingsSecretValue";
 import type * as SecretResolver from "@noli/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 

@@ -1,4 +1,5 @@
-import type { EnvironmentId, ProjectId, PullRequestContextMetadata } from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { PullRequestContextMetadata } from "@noli/contracts/composerContext";
 import { useGT } from "gt-react";
 import { CircleDashedIcon, FilmIcon, ImageIcon, PaperclipIcon, RefreshCwIcon } from "lucide-react";
 import { type ComponentProps, type CSSProperties, type MouseEvent, type ReactNode } from "react";

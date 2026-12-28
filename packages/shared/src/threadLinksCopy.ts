@@ -1,4 +1,5 @@
-import type { EnvironmentId, ScopedThreadRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 

@@ -3,11 +3,8 @@ import {
   createPeerPairingCodeCommand,
 } from "@noli/client-runtime/state/peerPairingCode";
 import { runAtomCommand, squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
-import type {
-  AuthMcpClientAccess,
-  AuthPairingCredentialResult,
-  EnvironmentId,
-} from "@noli/contracts";
+import type { AuthMcpClientAccess, AuthPairingCredentialResult } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as Result from "effect/Result";
 
 import { connectionAtomRuntime } from "../connection/runtime";

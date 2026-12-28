@@ -1,4 +1,4 @@
-import type { ServerProviderSkill } from "@noli/contracts";
+import type { ServerProviderSkill } from "@noli/contracts/server";
 import { compareEntryNames, resolveEntryType } from "@noli/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

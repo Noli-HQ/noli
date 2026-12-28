@@ -1,10 +1,7 @@
 import { PermissionChecklist, PermissionContinueButton } from "../permissions/PermissionChecklist";
 import { usePermissionStatus } from "../permissions/usePermissionStatus";
-import {
-  isModifierPairShortcut,
-  type DesktopSnapShotSetupAction,
-  type DesktopSnapShotState,
-} from "@noli/contracts";
+import type { DesktopSnapShotSetupAction, DesktopSnapShotState } from "@noli/contracts/ipc";
+import { isModifierPairShortcut } from "@noli/contracts/settings";
 import { useState, type ReactNode } from "react";
 import { MacAccessibilityIcon, MacScreenRecordingIcon } from "../Icons";
 import { CaptureShortcutConfig } from "./CaptureShortcutConfig";

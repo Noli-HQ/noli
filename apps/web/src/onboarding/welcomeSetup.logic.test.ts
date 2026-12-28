@@ -1,11 +1,7 @@
-import {
-  type ProviderAuthState,
-  ProviderDriverKind,
-  type ProviderInstallState,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerSettings,
-} from "@noli/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderAuthState, ProviderInstallState } from "@noli/contracts/providerSetup";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

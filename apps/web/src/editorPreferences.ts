@@ -1,10 +1,6 @@
-import {
-  AuthOrchestrationOperateScope,
-  EDITORS,
-  EditorId,
-  EnvironmentAuthorizationError,
-  EnvironmentId,
-} from "@noli/contracts";
+import { AuthOrchestrationOperateScope, EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { EDITORS, EditorId } from "@noli/contracts/editor";
 import {
   mapAtomCommandResult,
   type AtomCommandFailure,
@@ -14,7 +10,7 @@ import { parseFileUrlHref, splitFilePathPosition } from "@noli/shared/fileLinks"
 import { safeDecodeURIComponent } from "@noli/shared/markdownLinks";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useMessages, msg } from "gt-react";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "./hooks/useLocalStorage";
 import { markedTextEnglish, type MarkedText } from "@noli/client-runtime/errors";

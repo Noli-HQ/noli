@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { SecretProviderId, type EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { SecretProviderId } from "@noli/contracts/secretReference";
 
 import {
   newSimlockDeviceHost,

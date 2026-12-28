@@ -1,11 +1,11 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import {
   resolveEnvironmentMachineKind,
-  type EnvironmentId,
-  type EnvironmentMachineKind,
   type ServerConfig,
   type ServerProvider,
-} from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+} from "@noli/contracts/server";
+import * as Atom from "effect/reactivity/Atom";
 
 export type ThreadListProvider = Pick<
   ServerProvider,

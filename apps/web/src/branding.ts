@@ -1,4 +1,4 @@
-import type { DesktopAppBranding } from "@noli/contracts";
+import type { DesktopAppBranding } from "@noli/contracts/ipc";
 import {
   formatAppDisplayName,
   resolveHostedAppChannelLabel,

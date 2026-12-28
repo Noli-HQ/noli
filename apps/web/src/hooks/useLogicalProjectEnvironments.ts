@@ -1,7 +1,8 @@
 import { availableScratchWorkspaceRoot } from "@noli/client-runtime/operations/projects";
 import { isScratchProject } from "@noli/client-runtime/state/projects";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
-import { type EnvironmentId, type ProjectId, resolveEnvironmentMachineKind } from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import {

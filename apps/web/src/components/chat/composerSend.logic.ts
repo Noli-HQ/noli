@@ -1,4 +1,5 @@
-import type { EnvironmentId, ThreadContextRecord } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ThreadContextRecord } from "@noli/contracts/composerContext";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "@noli/client-runtime/composer-editor/inline-context-references";

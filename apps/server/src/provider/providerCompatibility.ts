@@ -1,12 +1,11 @@
+import { TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
+import type { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
 import {
-  ProviderSetupError,
-  TrimmedNonEmptyString,
   ServerProviderCompatibilityStatus,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderCompatibilityAdvisory,
-} from "@noli/contracts";
+} from "@noli/contracts/server";
 import { brokenVersionDetail } from "@noli/provider-core/server/compatibility";
 import { satisfiesSemverRange } from "@noli/shared/semver";
 import * as Schema from "effect/Schema";

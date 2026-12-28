@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts";
+import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts/orchestrationV2";
 
 export const PiProviderCapabilities = {
   runtimePolicy: { enforcement: "client-boundary" },

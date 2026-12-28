@@ -1,14 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import {
-  type CommandId,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  threadMoveMessageId,
-} from "@noli/contracts";
+import { type CommandId, EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { threadMoveMessageId } from "@noli/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

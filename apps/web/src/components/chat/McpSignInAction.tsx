@@ -1,10 +1,6 @@
-import {
-  AuthSettingsWriteScope,
-  type EnvironmentId,
-  type McpStartupFailure,
-  type ProviderThreadId,
-  type ThreadId,
-} from "@noli/contracts";
+import { AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ProviderThreadId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { McpStartupFailure } from "@noli/contracts/server";
 import { useAtomValue } from "@effect/atom-react";
 import { writeAgentMcpServerOff } from "@noli/client-runtime/state/server";
 import { isAgentMcpServerOff, isNoliMcpServer } from "@noli/shared/agentTools";

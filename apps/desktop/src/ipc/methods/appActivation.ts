@@ -1,4 +1,4 @@
-import { DesktopAppActivationResponse } from "@noli/contracts";
+import { DesktopAppActivationResponse } from "@noli/contracts/desktopAppActivation";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

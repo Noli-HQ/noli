@@ -1,4 +1,5 @@
-import { type EnvironmentId, isListedThreadLineage } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { isListedThreadLineage } from "@noli/contracts/orchestrationV2";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { mSource, msg, plural, part } from "gt-i18n";

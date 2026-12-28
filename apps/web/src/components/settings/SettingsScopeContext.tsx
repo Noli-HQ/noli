@@ -1,7 +1,9 @@
-import { type EnvironmentId, NOLI_PROJECT_FILE_NAME, type NoliProjectFile } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { NOLI_PROJECT_FILE_NAME, type NoliProjectFile } from "@noli/contracts/noliProjectFile";
 import { parseNoliProjectFile } from "@noli/shared/noliProjectFile";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useMessages } from "gt-react";
 import { createContext, type ReactNode, useContext } from "react";
 

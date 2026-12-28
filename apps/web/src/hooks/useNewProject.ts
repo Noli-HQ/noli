@@ -8,7 +8,8 @@ import {
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
-import type { EnvironmentId, ScopedProjectRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
 import { type M, msg, useMessages } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";

@@ -1,12 +1,7 @@
 import { assert, it } from "@effect/vitest";
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ProviderThreadId,
-  ThreadId,
-  type OrchestrationV2ThreadProjection,
-} from "@noli/contracts";
+import { ProviderSessionId, ProviderThreadId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

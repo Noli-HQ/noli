@@ -1,7 +1,8 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
 import * as Schema from "effect/Schema";
-import type { DeviceHostSummary, DeviceSummary, EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DeviceHostSummary, DeviceSummary } from "@noli/contracts/device";
 import { useMessages, useGT } from "gt-react";
 import { useRef, useState } from "react";
 import {

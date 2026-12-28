@@ -1,6 +1,7 @@
 import { canCreateProjectInEnvironment } from "@noli/client-runtime/operations/projects";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
-import { AuthSourceControlWriteScope, resolveEnvironmentMachineKind } from "@noli/contracts";
+import { AuthSourceControlWriteScope } from "@noli/contracts/auth";
+import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import { useEnvironments } from "../state/environments";

@@ -1,4 +1,8 @@
-import type { PullRequestCheck, PullRequestChecks, PullRequestDetail } from "@noli/contracts";
+import type {
+  PullRequestCheck,
+  PullRequestChecks,
+  PullRequestDetail,
+} from "@noli/contracts/pullRequest";
 
 export function resolvePullRequestDetailChecks(
   detail: PullRequestDetail | null,

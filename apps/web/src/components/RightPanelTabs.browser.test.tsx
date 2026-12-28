@@ -1,6 +1,6 @@
 import "~/index.css";
 
-import { EnvironmentId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@noli/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

@@ -1,4 +1,4 @@
-import type { ThreadId } from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import { msg } from "gt-react";
 import {
   formatComposerContextReference,

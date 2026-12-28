@@ -1,4 +1,6 @@
-import type { ProjectId, ProjectScript, ServerSettings } from "@noli/contracts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ProjectScript } from "@noli/contracts/project";
+import type { ServerSettings } from "@noli/contracts/settings";
 
 type ProjectScriptSettings = Pick<
   ServerSettings,

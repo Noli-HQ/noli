@@ -1,10 +1,9 @@
-import { AuthDiagnosticsReadScope } from "@noli/contracts";
-import { AuthEnvironmentMaintainScope } from "@noli/contracts";
+import { AuthDiagnosticsReadScope, AuthEnvironmentMaintainScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   ResourceTelemetryHistoryInput,
   ResourceTelemetrySnapshot,
-} from "@noli/contracts";
+} from "@noli/contracts/resourceTelemetry";
 import * as Cause from "effect/Cause";
 import { msg, useMessages } from "gt-react";
 

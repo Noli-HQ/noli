@@ -1,6 +1,6 @@
 import "~/index.css";
 
-import { EnvironmentId, MessageId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, MessageId, ThreadId } from "@noli/contracts/baseSchemas";
 import { serializeAssistantCitation } from "@noli/shared/assistantCitations";
 import { expect, it } from "vite-plus/test";
 

@@ -1,7 +1,7 @@
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@noli/client-runtime/environment";
 import { groupIconFallbacks } from "@noli/client-runtime/state/project-grouping";
-import type { ContextMenuSource } from "@noli/contracts";
+import type { ContextMenuSource } from "@noli/contracts/ipc";
 import { ChevronDownIcon, PinIcon, PlusIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { memo, useState } from "react";

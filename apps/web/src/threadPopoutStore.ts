@@ -1,5 +1,6 @@
 import { scopedThreadKey } from "@noli/client-runtime/environment";
-import type { AssistantCitation, ScopedThreadRef } from "@noli/contracts";
+import type { AssistantCitation } from "@noli/contracts/assistantCitations";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { isMacPlatform } from "@noli/shared/keybindings";
 import { create } from "zustand";
 

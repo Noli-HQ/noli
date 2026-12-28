@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
-import { type ModelSelection, ProviderDriverKind, ProviderInstanceId } from "@noli/contracts";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 
 import { resolveProviderCatalog, type ModelManifestData } from "./ModelManifest.ts";
 import {

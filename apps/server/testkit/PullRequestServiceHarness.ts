@@ -1,13 +1,10 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  CommandId,
-  EventId,
-  type OrchestrationProjectShell,
-  type RepositoryIdentity,
-  type ServerSettings,
-  SourceControlProviderKind,
-} from "@noli/contracts";
+import { CommandId, EventId } from "@noli/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@noli/contracts/environment";
+import type { OrchestrationProjectShell } from "@noli/contracts/orchestrationProject";
+import type { ServerSettings } from "@noli/contracts/settings";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import type { PullRequestProviderApi } from "@noli/source-control-core/server/PullRequestProvider";
 import * as SourceControlRateLimit from "@noli/source-control-core/server/SourceControlRateLimit";

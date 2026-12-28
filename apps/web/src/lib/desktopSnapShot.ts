@@ -1,4 +1,4 @@
-import type { DesktopBridge } from "@noli/contracts";
+import type { DesktopBridge } from "@noli/contracts/ipc";
 
 const SNAP_SHOT_FOCUS_EVENT = "noli:focus-composer";
 

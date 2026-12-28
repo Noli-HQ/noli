@@ -6,19 +6,15 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
-import {
-  projectCloneDisplayName,
-  type EnvironmentId,
-  type ProjectCloneSnapshot,
-  type ProjectId,
-} from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { projectCloneDisplayName, type ProjectCloneSnapshot } from "@noli/contracts/projectClone";
 import { projectCloneProgressSummary } from "@noli/client-runtime/contract-labels";
 import { useEffect, useRef } from "react";
 import { getMessages, useLocale, useMessages, msg } from "gt-react";
 
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useRemoveClonedProject } from "../hooks/useRemoveClonedProject";
-import { useEnvironments } from "../state/environments";
+import { useEnvironmentIdentities } from "../state/environments";
 import {
   isProjectCloneToastSilenced,
   silenceProjectCloneToasts,
@@ -33,12 +29,9 @@ import { toastManager } from "./ui/toast";
 import { stackedThreadToast } from "./ui/toastHelpers";
 
 export function ProjectCloneToastCoordinator() {
-  const { environments } = useEnvironments();
-  return environments.map((environment) => (
-    <EnvironmentCloneToasts
-      key={environment.environmentId}
-      environmentId={environment.environmentId}
-    />
+  const environments = useEnvironmentIdentities();
+  return environments.map(({ environmentId }) => (
+    <EnvironmentCloneToasts key={environmentId} environmentId={environmentId} />
   ));
 }
 

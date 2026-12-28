@@ -1,4 +1,5 @@
-import { DesktopSshEnvironmentTargetSchema, EnvironmentId } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { DesktopSshEnvironmentTargetSchema } from "@noli/contracts/ipc";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

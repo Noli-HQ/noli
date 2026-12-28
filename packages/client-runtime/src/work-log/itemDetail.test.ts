@@ -3,12 +3,11 @@ import {
   CheckpointId,
   CheckpointScopeId,
   NodeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2TurnItem,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2TurnItem } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
 import {

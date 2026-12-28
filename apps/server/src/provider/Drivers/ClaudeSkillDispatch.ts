@@ -1,4 +1,4 @@
-import type { ServerProviderSkill } from "@noli/contracts";
+import type { ServerProviderSkill } from "@noli/contracts/server";
 import { SKILL_MENTION_PATTERN } from "@noli/shared/composerInlineTokens";
 
 /**

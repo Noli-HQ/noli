@@ -1,8 +1,8 @@
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
-} from "@noli/contracts";
+} from "@noli/contracts/environment";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

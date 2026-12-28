@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
-import type { IssueListInput, IssueListResult, IssueTrackerKind, ProjectId } from "@noli/contracts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { IssueListInput, IssueListResult, IssueTrackerKind } from "@noli/contracts/issue";
 import { expect } from "e2e";
 
 import { test, WEB } from "./noli.ts";

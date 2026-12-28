@@ -1,7 +1,7 @@
-import type { EnvironmentId } from "@noli/contracts";
+import { resolveAccessEnvironmentId } from "@noli/client-runtime/environment-access";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
-import { resolveAccessEnvironmentId } from "./ConnectionsSettings.logic";
 import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
 
 /**

@@ -1,9 +1,9 @@
 import type {
   AuthClientMetadataDeviceType,
   AuthClientPresentationMetadata,
-  ClientOs,
-  DesktopBridge,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import type { ClientOs } from "@noli/contracts/baseSchemas";
+import type { DesktopBridge } from "@noli/contracts/ipc";
 
 export interface BrowserIdentity {
   readonly userAgent: string;

@@ -1,6 +1,8 @@
-import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@noli/contracts";
+import {
+  DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+  type SpeechStreamEvent,
+} from "@noli/contracts/speech";
 import { expect, it, vi } from "vite-plus/test";
-import { type SpeechStreamEvent } from "@noli/contracts";
 import { openSpeechStream } from "./stream.ts";
 
 class TestSocket extends EventTarget {

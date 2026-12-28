@@ -1,4 +1,6 @@
-import type { AssetResource, ProjectReadFileError, ScopedThreadRef } from "@noli/contracts";
+import type { AssetResource } from "@noli/contracts/assets";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ProjectReadFileError } from "@noli/contracts/project";
 import { mediaFileReference } from "@noli/client-runtime/media-reference";
 import { isHostPath, workspaceRelativeFilePath } from "@noli/shared/path";
 import { mSource, msg } from "gt-react";
@@ -9,6 +11,9 @@ export function resolveFilePreviewPath(path: string | null, cwd: string): string
   if (path === null) return null;
   return path === "." || workspaceRelativeFilePath(path, cwd) === "." ? null : path;
 }
+
+export const RENDER_MARKDOWN_STORAGE_KEY = "noli.renderMarkdown";
+export const RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY = "noli.renderMarkdownInDialog";
 
 export const isMarkdownPreviewFile = (path: string): boolean =>
   /\.(?:md|mdx|markdown|mdown|mkd)$/i.test(path);

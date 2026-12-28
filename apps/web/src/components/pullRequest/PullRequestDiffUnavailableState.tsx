@@ -1,4 +1,5 @@
-import type { ScopedThreadRef, SourceControlProviderKind } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import { T, useMessages, Var } from "gt-react";
 import { ExternalLinkIcon, TriangleAlertIcon } from "lucide-react";
 

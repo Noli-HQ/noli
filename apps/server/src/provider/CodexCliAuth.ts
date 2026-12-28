@@ -1,8 +1,5 @@
-import {
-  ProviderSetupError,
-  type ProviderAuthMethod,
-  type ProviderInstanceId,
-} from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ProviderSetupError, type ProviderAuthMethod } from "@noli/contracts/providerSetup";
 import * as ProviderAuthFlow from "@noli/provider-core/server/providerAuthFlow";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

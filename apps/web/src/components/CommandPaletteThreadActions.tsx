@@ -1,4 +1,5 @@
-import type { ContextMenuItem, ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ContextMenuItem } from "@noli/contracts/ipc";
 import {
   ArchiveIcon,
   CheckIcon,

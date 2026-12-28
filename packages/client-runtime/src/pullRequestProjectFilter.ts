@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId } from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 
 interface FilterProject {
   readonly id: ProjectId;

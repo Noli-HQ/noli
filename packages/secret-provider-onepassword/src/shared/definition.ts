@@ -1,4 +1,4 @@
-import { SecretProviderKind } from "@noli/contracts";
+import { SecretProviderKind } from "@noli/contracts/settings";
 import { defineSecretProvider } from "@noli/secret-provider-core/shared/definition";
 import * as Schema from "effect/Schema";
 

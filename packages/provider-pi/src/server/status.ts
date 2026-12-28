@@ -1,10 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@noli/provider-core/server/snapshotProbe";
-import {
-  ProviderDriverKind,
-  type CustomModelSetting,
-  type ServerProvider,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import type { CustomModelSetting } from "@noli/contracts/model";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@noli/contracts/server";
 import type { PiSettings } from "../settings.ts";
 import { causeErrorTag } from "@noli/shared/observability";
 import { resolveSpawnCommand } from "@noli/shared/shell";

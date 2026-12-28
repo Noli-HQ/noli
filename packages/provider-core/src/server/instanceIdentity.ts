@@ -1,4 +1,5 @@
-import type { ProviderDriverKind, ServerProvider } from "@noli/contracts";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 
 import type { ProviderInstance } from "@noli/provider-core/server/driver";
 import type { ServerProviderDraft } from "@noli/provider-core/server/snapshotProbe";

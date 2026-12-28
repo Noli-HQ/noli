@@ -1,11 +1,7 @@
-import {
-  AuthMcpClientAccess,
-  ENVIRONMENT_NAME_MAX_LENGTH,
-  EnvironmentId,
-  PeerLinkError,
-  peerLinkFailureKind,
-  type PeerLinkSummary,
-} from "@noli/contracts";
+import { AuthMcpClientAccess } from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ENVIRONMENT_NAME_MAX_LENGTH } from "@noli/contracts/environment";
+import { PeerLinkError, peerLinkFailureKind, type PeerLinkSummary } from "@noli/contracts/peerLink";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

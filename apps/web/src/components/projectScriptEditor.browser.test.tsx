@@ -1,5 +1,6 @@
 import { act, render, type Screen } from "../../test/render";
-import { EnvironmentId, type ProjectScript } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProjectScript } from "@noli/contracts/project";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

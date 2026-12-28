@@ -1,17 +1,13 @@
+import { EnvironmentId, EventId, MessageId, RunId, TurnItemId } from "@noli/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  EventId,
-  MessageId,
   ORCHESTRATION_V2_WS_METHODS,
-  RunId,
-  TurnItemId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2SubscribeThreadInput,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
-  type ServerConfig,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import type { ServerConfig } from "@noli/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -310,6 +306,7 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
             projection: streamingProjection(options?.initialText ?? "Hel"),
           }),
         saveThread: () => Effect.void,
+        saveThreadIfNewer: () => Effect.succeed(false),
         removeThread: () => Effect.void,
         loadServerConfig: () => Effect.succeedNone,
         saveServerConfig: () => Effect.void,

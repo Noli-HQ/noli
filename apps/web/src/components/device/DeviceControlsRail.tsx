@@ -1,4 +1,4 @@
-import type { DeviceHostSummary, DevicePlatform } from "@noli/contracts";
+import type { DeviceHostSummary, DevicePlatform } from "@noli/contracts/device";
 import {
   Camera,
   ChevronLeft,

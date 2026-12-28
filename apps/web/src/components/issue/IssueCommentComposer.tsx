@@ -6,7 +6,8 @@ import {
   issueCommentDraftAtom,
 } from "@noli/client-runtime/state/issues";
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
-import type { EnvironmentId, IssueCommentAudience, IssueRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { IssueCommentAudience, IssueRef } from "@noli/contracts/issue";
 import { useMessages, msg, useGT } from "gt-react";
 import { ArrowUpIcon, ChevronDownIcon } from "lucide-react";
 import { useContext, useRef } from "react";

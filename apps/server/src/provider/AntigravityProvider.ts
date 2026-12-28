@@ -1,16 +1,16 @@
 import { ANTIGRAVITY_BUILTIN_SKILL_SCOPE } from "./Drivers/AntigravitySkills.ts";
 import { resolveProviderProbeTimeoutMs } from "@noli/provider-core/server/snapshotProbe";
-import {
-  ANTIGRAVITY_DEFAULT_MODEL,
-  ProviderDriverKind,
-  type AntigravitySettings,
-  type ProviderSetupError,
-  type RuntimeMode,
-  type ServerProvider,
-  type ServerProviderModel,
-  type ServerProviderSlashCommand,
-  type ServerProviderUsageLimits,
-} from "@noli/contracts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@noli/contracts/model";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
+import type { ProviderSetupError } from "@noli/contracts/providerSetup";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
+import type {
+  ServerProvider,
+  ServerProviderModel,
+  ServerProviderSlashCommand,
+} from "@noli/contracts/server";
+import type { AntigravitySettings } from "@noli/contracts/settings";
 import { createModelCapabilities } from "@noli/shared/model";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

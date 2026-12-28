@@ -1,5 +1,9 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@noli/contracts";
+import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ResolvedKeybindingsConfig } from "@noli/contracts/keybindings";
+import type { ProjectScript } from "@noli/contracts/project";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { readEnvironmentScope } from "../../state/session";
 import {
   isAtomCommandInterrupted,
@@ -7,17 +11,10 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
-import {
-  type EnvironmentId,
-  type ProjectId,
-  type ProjectScript,
-  type ResolvedKeybindingsConfig,
-  type ServerSettings,
-} from "@noli/contracts";
 import { resolveProjectScripts } from "@noli/shared/projectScripts";
 import { clearProjectSettingsOverrides } from "@noli/shared/projectSettings";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { type M, useMessages, msg } from "gt-react";
 import { useRef, useState } from "react";
 
@@ -179,9 +176,7 @@ export function useProjectScriptSettings(
               (other) =>
                 other.environmentId === environmentId &&
                 other.id !== project?.id &&
-                (project ? resolveProjectScripts(settings, other) : other.scripts).some(
-                  (script) => script.id === id,
-                ),
+                resolveProjectScripts(settings, other).some((script) => script.id === id),
             ));
         const bindingResult = next
           ? await upsertKeybinding({

@@ -1,13 +1,9 @@
-import {
-  AntigravitySettings,
-  ClaudeSettings,
-  CodexSettings,
-  isProviderDriverKind,
-  ProviderDriverKind,
-} from "@noli/contracts";
+import { isProviderDriverKind, ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@noli/contracts/settings";
 import { acpRegistryClient } from "@noli/provider-acp-registry/client";
 import { makeProviderClientRegistry, type ProviderIcon } from "@noli/provider-core/client";
 import { modelShortName } from "@noli/provider-core/modelShortName";
+import { copilotClient } from "@noli/provider-copilot/client";
 import { cursorClient } from "@noli/provider-cursor/client";
 import { fxClient } from "@noli/provider-fx/client";
 import { kiroClient } from "@noli/provider-kiro/client";
@@ -65,6 +61,7 @@ export const providerClients = makeProviderClientRegistry([
   cursorClient,
   fxClient,
   openCodeClient,
+  copilotClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",

@@ -1,9 +1,7 @@
 import { managedRuntimeModeDenial } from "@noli/client-runtime/contract-labels";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  type ModelSelection,
-  type WorktreeSubmodules,
-} from "@noli/contracts";
+import type { WorktreeSubmodules } from "@noli/contracts/environment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { createModelSelection, pickModelSelection } from "@noli/shared/model";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
@@ -129,7 +127,11 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     ? resolveProjectSettings(target.settings, null, null, null).settings
     : null;
 
-  const modelDisabledReason = useScopedModelDisabledReason(settings, entries);
+  const modelDisabledReason = useScopedModelDisabledReason(
+    "defaultModelSelection",
+    settings,
+    entries,
+  );
   const effortDisabledReason = selection
     ? modelDisabledReason(selection.instanceId, selection.model)
     : null;

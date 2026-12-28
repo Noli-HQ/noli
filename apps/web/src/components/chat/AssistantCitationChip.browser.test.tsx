@@ -1,4 +1,5 @@
-import { type AssistantCitation, EnvironmentId, MessageId, ThreadId } from "@noli/contracts";
+import type { AssistantCitation } from "@noli/contracts/assistantCitations";
+import { EnvironmentId, MessageId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   serializeAssistantCitation,
   withAssistantCitationComment,

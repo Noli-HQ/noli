@@ -1,10 +1,10 @@
+import type { RepositoryIdentity } from "@noli/contracts/environment";
 import {
   IssueTrackerKind,
   issueTrackerBindingScopes,
   type IssueRef,
   type IssueTrackerConnectionList,
-  type RepositoryIdentity,
-} from "@noli/contracts";
+} from "@noli/contracts/issue";
 import {
   LINEAR_HOST,
   LINEAR_KIND,

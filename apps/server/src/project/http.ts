@@ -1,8 +1,6 @@
-import {
-  AuthOrchestrationReadScope,
-  EnvironmentHttpApi,
-  requiredScopesForProjectMutation,
-} from "@noli/contracts";
+import { AuthOrchestrationReadScope } from "@noli/contracts/auth";
+import { EnvironmentHttpApi } from "@noli/contracts/environmentHttp";
+import { requiredScopesForProjectMutation } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 

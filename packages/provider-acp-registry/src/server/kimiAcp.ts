@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderFailure } from "@noli/contracts";
+import type { OrchestrationV2ProviderFailure } from "@noli/contracts/orchestrationV2";
 import { makeProviderFailure } from "@noli/provider-core/server/failure";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { directoryCandidateNames } from "@noli/shared/directoryEntries";

@@ -1,4 +1,5 @@
-import { OrchestratorMcpFailure, ThreadHandoffError } from "@noli/contracts";
+import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
+import { ThreadHandoffError } from "@noli/contracts/peerLink";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as IgnoreFile from "effect/IgnoreFile";

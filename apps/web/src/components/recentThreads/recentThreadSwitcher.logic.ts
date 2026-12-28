@@ -1,4 +1,4 @@
-import type { KeybindingCommand } from "@noli/contracts";
+import type { KeybindingCommand } from "@noli/contracts/keybindings";
 
 export interface SwitcherOpen {
   readonly order: readonly string[];

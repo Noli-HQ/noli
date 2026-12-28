@@ -1,10 +1,10 @@
-import {
-  EnvironmentId,
-  type ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderUsageLimits,
-  type UsageLimitSourceSnapshots,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type {
+  ServerProviderUsageLimits,
+  UsageLimitSourceSnapshots,
+} from "@noli/contracts/providerUsageLimits";
+import type { ServerProvider } from "@noli/contracts/server";
 import {
   collectLimitAccounts,
   collectLimitPools,

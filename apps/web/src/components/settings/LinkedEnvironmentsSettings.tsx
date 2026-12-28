@@ -11,12 +11,9 @@ import {
   staleLinkChoices,
   linkRequestFailureMessage,
 } from "@noli/client-runtime/link-request";
-import {
-  AuthAccessWriteScope,
-  type AuthMcpClientAccess,
-  type EnvironmentId,
-  type PeerLinkSummary,
-} from "@noli/contracts";
+import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PeerLinkSummary } from "@noli/contracts/peerLink";
 import {
   isAtomCommandInterrupted,
   atomCommandFailureMessage,

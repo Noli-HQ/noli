@@ -1,9 +1,5 @@
-import {
-  ClaudeSettings,
-  CodexSettings,
-  ProviderDriverKind,
-  ProviderInstanceId,
-} from "@noli/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ClaudeSettings, CodexSettings } from "@noli/contracts/settings";
 import {
   AcpProviderCapabilities,
   makeAcpAdapter,

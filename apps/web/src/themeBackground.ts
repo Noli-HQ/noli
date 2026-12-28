@@ -1,6 +1,6 @@
 import { resolveAssetUrl } from "@noli/client-runtime/state/assets";
 import { executeAtomQuery } from "@noli/client-runtime/state/runtime";
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 
 import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
 import { assetEnvironment } from "./state/assets";

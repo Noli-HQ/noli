@@ -1,9 +1,6 @@
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ProviderOptionSelection,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import type { ProviderOptionSelection } from "@noli/contracts/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderModel } from "@noli/contracts/server";
 import { createModelCapabilities } from "@noli/shared/model";
 import { useState } from "react";
 import { createPortal } from "react-dom";

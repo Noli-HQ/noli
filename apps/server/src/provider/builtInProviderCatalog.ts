@@ -1,4 +1,5 @@
-import type { ProviderDriverKind, ProviderInstanceId, ServerProvider } from "@noli/contracts";
+import type { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import type * as Stream from "effect/Stream";
 import type { ManagedServerProvider } from "@noli/provider-core/server/snapshot";
 

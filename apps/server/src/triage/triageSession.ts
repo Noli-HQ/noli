@@ -1,6 +1,6 @@
 import * as NodeOS from "node:os";
 
-import { TRIAGE_PROMPT_FILE_NAME } from "@noli/contracts";
+import { TRIAGE_PROMPT_FILE_NAME } from "@noli/contracts/server";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

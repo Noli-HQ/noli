@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { TimestampFormat } from "@noli/contracts/settings";
 import { mSource, msg } from "gt-react";
 import {

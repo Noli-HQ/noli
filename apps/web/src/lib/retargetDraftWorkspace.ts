@@ -1,8 +1,6 @@
-import {
-  DEFAULT_SERVER_SETTINGS,
-  type ScopedProjectRef,
-  type NoliProjectFile,
-} from "@noli/contracts";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
+import type { NoliProjectFile } from "@noli/contracts/noliProjectFile";
 import { resolveNewThreadEnvMode, resolveProjectSettings } from "@noli/shared/projectSettings";
 
 import type { DraftSessionState } from "../composerDraftStore";

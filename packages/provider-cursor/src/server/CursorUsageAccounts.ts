@@ -1,4 +1,4 @@
-import type { ProviderInstanceId } from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import type { ProviderUsageScan } from "@noli/provider-core/server/usage";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";

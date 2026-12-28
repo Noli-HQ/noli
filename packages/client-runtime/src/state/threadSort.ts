@@ -1,4 +1,4 @@
-import type { ProjectId } from "@noli/contracts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@noli/contracts/settings";
 import {
   generateSpreadPinOrderKeys,

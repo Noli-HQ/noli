@@ -1,5 +1,5 @@
 import { Alert, AlertDescription } from "../ui/alert";
-import type { AuthSessionState } from "@noli/contracts";
+import type { AuthSessionState } from "@noli/contracts/auth";
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import { errorDisplayMessage } from "@noli/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, Var } from "gt-react";

@@ -4,7 +4,8 @@
  *
  * @module managedLimits
  */
-import type { ManagedPolicyClient, ManagedPolicyDocument, ServerAuthPolicy } from "@noli/contracts";
+import type { ServerAuthPolicy } from "@noli/contracts/auth";
+import type { ManagedPolicyClient, ManagedPolicyDocument } from "@noli/contracts/managedPolicy";
 import {
   disableTailscaleServe,
   disableTailscaleServeTcp,

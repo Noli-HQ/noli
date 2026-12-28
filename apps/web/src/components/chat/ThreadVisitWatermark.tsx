@@ -3,8 +3,8 @@ import { scopedThreadKey } from "@noli/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@noli/client-runtime/state/entities";
 import { threadWokeAt } from "@noli/client-runtime/state/thread-settled";
 import { createThreadVisitTracker } from "@noli/client-runtime/state/thread-visits";
-import { type ScopedThreadRef } from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import * as Atom from "effect/reactivity/Atom";
 
 import { environmentCatalog } from "../../connection/catalog";
 import { useThreadHtmlPreviewTheme } from "../../hooks/useHtmlRenderTheme";

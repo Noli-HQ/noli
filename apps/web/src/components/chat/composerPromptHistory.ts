@@ -2,18 +2,21 @@ import "../../composer-markdown-math";
 import { resolveUserMessagePresentation } from "@noli/client-runtime/user-message";
 import {
   EnvironmentContextRecord,
-  type OrchestrationMessageContext,
   ThreadContextRecord,
-} from "@noli/contracts";
+  type OrchestrationMessageContext,
+} from "@noli/contracts/composerContext";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
   replaceComposerContextReferences,
 } from "@noli/shared/composerContextReferences";
-import { legacyReviewCommentSpans } from "@noli/shared/composerContextLegacy";
+import {
+  indexOfStandaloneTerminalLabel,
+  legacyReviewCommentSpans,
+} from "@noli/shared/composerContextLegacy";
 import { restoreTrailingTokenSpace } from "@noli/shared/composerInlineTokens";
 import { trimMessageText } from "@noli/shared/model";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import { collectComposerPromptInlineTokens } from "@noli/client-runtime/composer-editor/mentions";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
 
@@ -99,18 +102,13 @@ function trailingLegacyContext(text: string, end: number) {
   return null;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function stripInlineTerminalLabels(prompt: string, headers: ReadonlyArray<string>): string {
   let result = prompt;
   for (const header of headers) {
     const match = /^(.+?) lines? (\d+(?:-\d+)?)$/.exec(header);
     if (!match) continue;
     const label = `@${match[1]!.trim().toLowerCase().replace(/\s+/g, "-")}:${match[2]}`;
-    const labelPattern = new RegExp(`(?<![\\w@.-])${escapeRegExp(label)}(?![\\d-])`);
-    const index = result.search(labelPattern);
+    const index = indexOfStandaloneTerminalLabel(result, label);
     if (index < 0) continue;
     let end = index + label.length;
     let start = index;

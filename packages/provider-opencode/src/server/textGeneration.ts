@@ -2,12 +2,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 
-import {
-  NonNegativeInt,
-  ProviderDriverKind,
-  settingsSecretLiteral,
-  TextGenerationError,
-} from "@noli/contracts";
+import { NonNegativeInt } from "@noli/contracts/baseSchemas";
+import { TextGenerationError } from "@noli/contracts/git";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { settingsSecretLiteral } from "@noli/contracts/settingsSecretValue";
 import { brokenVersionDetail } from "@noli/provider-core/server/compatibility";
 import type { OpenCodeSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@noli/shared/model";
