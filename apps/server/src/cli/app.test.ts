@@ -220,11 +220,10 @@ describe("noli app", () => {
         yield* runCli(["app"], { NOLI_HOME: baseDir });
         yield* runCli(["app", explicitPath, "--base-dir", baseDir]);
 
-        expect(desktop.received.map((request) => request.workspaceRoot)).toEqual([
-          workingDirectory,
-          explicitPath,
+        expect(desktop.received).toMatchObject([
+          { type: "open-workspace", workspaceRoot: workingDirectory, platform },
+          { type: "open-workspace", workspaceRoot: explicitPath, platform },
         ]);
-        expect(desktop.received.every((request) => request.platform === platform)).toBe(true);
       }).pipe(Effect.scoped),
     ),
   );

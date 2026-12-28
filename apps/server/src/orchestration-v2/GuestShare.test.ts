@@ -391,7 +391,11 @@ const friendsFor = (
         Layer.provide(
           Layer.succeed(
             MeshPaths.MeshPaths,
-            MeshPaths.deriveMeshPaths({ stateDir: "friends-test", runtimeDir: undefined }),
+            MeshPaths.deriveMeshPaths({
+              platform: "linux",
+              stateDir: "friends-test",
+              runtimeDir: undefined,
+            }),
           ),
         ),
       ),
