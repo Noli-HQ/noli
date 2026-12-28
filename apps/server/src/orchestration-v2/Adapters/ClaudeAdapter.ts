@@ -2253,6 +2253,7 @@ export const makeClaudeQueryRunner = (
               }
             : {}),
           ...(input.threadEnvironment ?? { [PortScanner.AGENT_THREAD_ENV]: input.threadId }),
+          CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1",
           // Claude keys task lists by session, so /clear would start an empty one.
           CLAUDE_CODE_TASK_LIST_ID: claudeTaskListId(
             sdkOptions.env ?? hostEnvironment,
@@ -2497,7 +2498,21 @@ export const makeClaudeQueryRunner = (
                 withoutClaudeCanUseToolShadowedWarning(() =>
                   sdkQuery({
                     prompt,
-                    options: { ...options, env, spawnClaudeCodeProcess },
+                    options: {
+                      ...options,
+                      env,
+                      ...(background.length > 0 && {
+                        mcpServersDelivery: "initialize" as const,
+                        mcpServers: Object.fromEntries(background),
+                        // Use Claude's short default startup wait without delaying live messages.
+                        env: {
+                          MCP_CONNECTION_NONBLOCKING: "0",
+                          CLAUDE_CODE_MCP_STARTUP_WAIT_MS: "0",
+                          ...env,
+                        },
+                      }),
+                      spawnClaudeCodeProcess,
+                    },
                   }),
                 ),
               catch: (cause) => queryRunnerError(cause, "query"),

@@ -1084,6 +1084,37 @@ it.layer(
       }).pipe(Effect.provide([TestClock.layer(), layerWithHostPlatform("linux")])),
   );
 
+  it.effect("cancels a held line even after raw mode and accepts the next input", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<boolean>();
+      const authorizing = yield* Deferred.make<void>();
+      const allow = yield* Deferred.make<boolean>();
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        canonicalInput: () => Deferred.await(ready),
+      });
+      yield* manager.open(openInput());
+      const target = { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID };
+      const process = ptyAdapter.processes[0]!;
+      process.onKill = () => process.emitExit({ exitCode: 0, signal: 0 });
+      const pending = yield* manager
+        .writeAuthorized(
+          { ...target, data: "x".repeat(5_000) },
+          Deferred.succeed(authorizing, undefined).pipe(Effect.andThen(Deferred.await(allow))),
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(ready, false);
+      yield* Deferred.await(authorizing);
+      yield* manager.write({ ...target, data: "\x03" });
+      const next = yield* manager
+        .write({ ...target, data: "pwd\r" })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(allow, true);
+      expect((yield* Fiber.join(pending).pipe(Effect.flip))._tag).toBe("TerminalWriteError");
+      yield* Fiber.join(next);
+      expect(process.writes).toEqual(["\x03", "pwd\r"]);
+    }).pipe(Effect.provide(layerWithHostPlatform("linux"))),
+  );
+
   it.effect("resumed attaches after close never respawn until the terminal is reopened", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();
@@ -2151,16 +2182,18 @@ it.layer(
     }),
   );
 
-  it.effect("prefers the configured terminal shell on win32", () =>
+  it.effect.each([
+    ["pwsh", "pwsh.exe"],
+    [String.raw`C:\Program Files\Git\bin\bash.exe`, String.raw`C:\Program Files\Git\bin\bash.exe`],
+  ] as const)("prefers the configured terminal shell on win32 (%s)", ([shell, expected]) =>
     Effect.gen(function* () {
-      const shell = String.raw`C:\Program Files\Git\bin\bash.exe`;
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: { NOLI_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
       }).pipe(Effect.provide(layerWithHostPlatform("win32")));
 
       yield* manager.open(openInput());
 
-      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(shell);
+      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(expected);
     }),
   );
 

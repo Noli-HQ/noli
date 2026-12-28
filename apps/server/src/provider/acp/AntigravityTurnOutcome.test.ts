@@ -343,6 +343,11 @@ describe("watchAntigravityPromptOutcome", () => {
         },
       );
       // A gateway can return the HTTP code as the status. "D" is the protobuf length byte.
+      assert.deepInclude(
+        (yield* turn([[ERROR_MESSAGE, errorPayload("429 (code 429): Too many requests")]]))
+          ?.failure,
+        { class: "usage_limit", reason: "usage_limit", code: "429", retryable: true },
+      );
       assert.deepEqual(
         yield* turn([
           [USER_INPUT, input],
@@ -357,6 +362,7 @@ describe("watchAntigravityPromptOutcome", () => {
           class: "provider_error",
           message: "insufficient credit balance, add credits to continue",
           code: "402",
+          reason: "validation",
           retryable: false,
         }),
       );
@@ -603,6 +609,7 @@ describe("watchAntigravityPromptOutcome", () => {
           [ERROR_MESSAGE, error],
         ]);
         assert.equal(outcome?.failure.code, code);
+        assert.equal(outcome?.failure.reason, "validation");
         assert.equal(outcome?.threadDisposition, "broken");
       }
       // Other 400s, including ones that only quote INVALID_MEDIA, stay reusable.
@@ -768,6 +775,7 @@ describe("watchAntigravityPromptOutcome", () => {
             protoField(20, Buffer.concat([blank, thought])),
             steered,
           );
+          assert.equal(outcome?.blankReply, true);
           assert.equal(outcome?.failure.code, "EMPTY_RESPONSE");
           assert.equal(outcome?.failure.retryable, true);
           assert.equal(outcome?.threadDisposition, "reusable");

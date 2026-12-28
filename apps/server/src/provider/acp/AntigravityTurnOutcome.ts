@@ -36,8 +36,9 @@ const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
 // stops at the next error, so each start scans its own span and the match stays linear.
 const API_ERROR =
   /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
-// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
-const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+// Antigravity 1.5 writes "STATUS (code NNN): message". A gateway can use the HTTP code as STATUS.
+// The protobuf length byte before a numeric STATUS can itself be an ASCII letter.
+const STATUS_ERROR = /((?<![A-Z_])[A-Z_]+|\d{3}) \(code (\d{3})\): (\P{Cc}+)/u;
 // Newer Antigravity builds attach the HTTP JSON body (pretty-printed or compact) to the error step.
 const ERROR_JSON_START = /\{\s*"error"\s*:/g;
 const decodeVerificationError = Schema.decodeUnknownOption(
@@ -70,6 +71,29 @@ const INVALID_THINKING_SIGNATURE =
 // The harness refuses a history whose inline media outgrew its request budget, before any model
 // call. The media sits in the native history, so every later prompt fails the same way.
 const INLINE_MEDIA_BUDGET_EXCEEDED = /\bmediaresolve: request inline media budget exceeded\b/;
+// Gemini rejects a saved empty, corrupted, or malformed media item with 400 INVALID_ARGUMENT and
+// `reason: INVALID_MEDIA`. It sits in the native history, so every later prompt fails the same way.
+const INVALID_MEDIA_MESSAGE =
+  /^Unable to process input: the file or media data is empty, corrupted, or malformed\./;
+const INVALID_MEDIA_GO_DETAILS =
+  /Status: INVALID_ARGUMENT, Details: \[map\[[^\n]*\breason:INVALID_MEDIA\b/;
+const decodeInvalidMediaError = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      error: Schema.Struct({
+        code: Schema.Literal(400),
+        status: Schema.Literal("INVALID_ARGUMENT"),
+        details: Schema.Array(Schema.Unknown),
+      }),
+    }),
+  ),
+);
+const isInvalidMediaErrorInfo = Schema.is(
+  Schema.Struct({
+    "@type": Schema.Literal("type.googleapis.com/google.rpc.ErrorInfo"),
+    reason: Schema.Literal("INVALID_MEDIA"),
+  }),
+);
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp"?\s*:\s*"?([^\s\]",}]+)/;
 const RESET_DELAY =
   /\bquotaResetDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]",}])/;
@@ -110,6 +134,7 @@ interface LastStep {
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
   readonly plannerFinal: boolean;
+  readonly blankReply: boolean;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -178,6 +203,7 @@ const lastStepAfter =
           .prepare("SELECT 1 FROM steps WHERE idx > ? AND idx < ? AND step_type = ? LIMIT 1")
           .get(index, row.idx, USER_INPUT_STEP_TYPE) !== undefined;
     }
+    let blankReply = false;
     if (plannerFinal && hasFormat) {
       if (row.format !== 0 || typeof row.idx !== "number") {
         plannerFinal = false;
@@ -187,9 +213,12 @@ const lastStepAfter =
             "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
           )
           .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
-        plannerFinal =
-          full?.payload instanceof Uint8Array &&
-          antigravityPlannerStepReply(full.payload)?.hasToolCalls === false;
+        const reply =
+          full?.payload instanceof Uint8Array
+            ? antigravityPlannerStepReply(full.payload)
+            : undefined;
+        plannerFinal = reply?.hasToolCalls === false;
+        blankReply = plannerFinal && reply?.blank === true;
       }
     }
     const reachedModel =
@@ -202,6 +231,7 @@ const lastStepAfter =
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
       plannerFinal,
+      blankReply,
     };
   };
 
@@ -253,10 +283,15 @@ function balancedJsonObject(text: string, start: number): string | undefined {
   return undefined;
 }
 
-function verificationErrorInfo(text: string) {
+function* errorJsonBodies(text: string) {
   for (const match of text.matchAll(ERROR_JSON_START)) {
     const json = balancedJsonObject(text, match.index);
-    if (json === undefined) continue;
+    if (json !== undefined) yield json;
+  }
+}
+
+function verificationErrorInfo(text: string) {
+  for (const json of errorJsonBodies(text)) {
     const response = Option.getOrUndefined(decodeVerificationError(json));
     if (response === undefined) continue;
     for (const detail of response.error.details) {
@@ -265,6 +300,17 @@ function verificationErrorInfo(text: string) {
     }
   }
   return undefined;
+}
+
+function isInvalidMedia(text: string, httpStatus: string, message: string, status: string) {
+  if (httpStatus !== "400" || status !== "INVALID_ARGUMENT") return false;
+  if (INVALID_MEDIA_MESSAGE.test(message.trim()) || INVALID_MEDIA_GO_DETAILS.test(text))
+    return true;
+  for (const json of errorJsonBodies(text)) {
+    const response = Option.getOrUndefined(decodeInvalidMediaError(json));
+    if (response?.error.details.some(isInvalidMediaErrorInfo)) return true;
+  }
+  return false;
 }
 
 /** The router's cooldown reason for a Google API error that is not a spent quota. */
@@ -293,6 +339,7 @@ interface AntigravityTurnFailure {
   readonly failure: OrchestrationV2ProviderFailure;
   readonly threadDisposition: "reusable" | "broken";
   readonly resumeWith?: string;
+  readonly blankReply?: boolean;
 }
 
 function turnFailure(
@@ -419,6 +466,19 @@ function turnFailure(
     );
   }
   const [, httpStatus, message, status] = apiError;
+  if (isInvalidMedia(text, httpStatus!, message!, status!)) {
+    return {
+      failure: makeProviderFailure({
+        class: "provider_error",
+        message:
+          "Antigravity's saved conversation contains empty or corrupted media and can no longer be sent to the model. The next message starts a fresh Antigravity session with this thread's context.",
+        code: "INVALID_MEDIA",
+        reason: "validation",
+        retryable: true,
+      }),
+      threadDisposition: "broken",
+    };
+  }
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
@@ -436,6 +496,21 @@ function turnFailure(
     ? { failure, threadDisposition: "reusable", resumeWith: "continue" }
     : reusable(failure);
 }
+
+// agy retries an empty answer itself, but takes one of only whitespace as final.
+const BLANK_REPLY = {
+  failure: makeProviderFailure({
+    class: "provider_error",
+    message: "Antigravity ended this turn without an answer. Retry this turn.",
+    code: "EMPTY_RESPONSE",
+    retryable: true,
+  }),
+  threadDisposition: "reusable",
+  blankReply: true,
+  // A bare "continue" can start new work instead of giving the missing answer.
+  resumeWith:
+    "Your last reply was blank. Reply with your answer now, or carry on if the work is not finished.",
+} as const;
 
 const REFUSED_PROMPT_MESSAGE =
   "Google refused this prompt as RESOURCE_EXHAUSTED, but the account still has quota. Rephrase the request or start a new thread; switching accounts does not help.";
@@ -624,9 +699,10 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       turnFailure(result.stopReason, step, now),
       quotaSpent,
     );
+    if (failure !== undefined) return failure;
     // The reply finished but session/prompt never answered.
-    const finished = retired && failure === undefined && step?.plannerFinal === true;
-    return finished ? ("completed" as const) : failure;
+    if (retired) return step?.plannerFinal === true ? ("completed" as const) : undefined;
+    return step?.blankReply === true && result.stopReason === "end_turn" ? BLANK_REPLY : undefined;
   });
   promptBaselines.set(check, {
     root: before.root,
