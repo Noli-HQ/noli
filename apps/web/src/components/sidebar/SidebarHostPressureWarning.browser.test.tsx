@@ -1,4 +1,5 @@
-import { CALM_HOST_PRESSURE, EnvironmentId, type HostPressure, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { CALM_HOST_PRESSURE, type HostPressure } from "@noli/contracts/resourceTelemetry";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 

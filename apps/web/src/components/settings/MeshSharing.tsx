@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId, FleetDomain, FleetView } from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetDomain, FleetView } from "@noli/contracts/fleet";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT, useLocale } from "gt-react";
 import { useId, useState } from "react";
 

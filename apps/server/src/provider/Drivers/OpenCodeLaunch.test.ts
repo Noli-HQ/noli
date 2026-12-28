@@ -1,12 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import {
-  type OrchestrationV2ProviderFailure,
-  ProviderDriverKind,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunId,
-  ThreadId,
-} from "@noli/contracts";
+import { ProviderThreadId, ProviderTurnId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ProviderFailure } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import {
   makeProviderFailure,
   makeProviderFailureTurnItem,

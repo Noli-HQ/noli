@@ -13,15 +13,12 @@ import {
   ComposerModelPicker,
   type RuntimeModeOption,
 } from "./ComposerFooterControls";
-import {
-  type EnvironmentId,
-  type ModelSelection,
-  PREWALK_PLANNER_DRIVERS,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
-  type RuntimeMode,
-  type ServerProvider,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { PREWALK_PLANNER_DRIVERS } from "@noli/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
+import type { ServerProvider } from "@noli/contracts/server";
 import { scopedThreadKey } from "@noli/client-runtime/environment";
 import type { EffortDisplay } from "@noli/contracts/settings";
 import { cn } from "~/lib/utils";

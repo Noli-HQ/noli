@@ -1,10 +1,7 @@
-import type {
-  EnvironmentId,
-  ProviderDriverKind,
-  ServerProvider,
-  UsageJudgeSource,
-  UsageSummary,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { UsageJudgeSource, UsageSummary } from "@noli/contracts/usage";
 
 import { providerClients } from "../settings/providerDriverMeta";
 

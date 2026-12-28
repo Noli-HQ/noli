@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { ContextChipLabel } from "../ContextChip";
 import { WorkspaceEntryIcon } from "./WorkspaceEntryIcon";
 

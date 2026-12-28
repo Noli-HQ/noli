@@ -1,6 +1,9 @@
-import { EnvironmentId, type FleetView, type MeshStatus } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetView } from "@noli/contracts/fleet";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

@@ -1,15 +1,15 @@
 import {
-  AuthSessionId,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
+  AuthWebSocketTicketUse,
   type AuthClientMetadata,
   type AuthClientSession,
   type AuthEnvironmentScope,
-  AuthWebSocketTicketUse,
-  RuntimeMode,
   type ServerAuthSessionMethod,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { AuthSessionId } from "@noli/contracts/baseSchemas";
+import { RuntimeMode } from "@noli/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -433,7 +433,7 @@ export class SessionStore extends Context.Service<
       SessionCredentialError | ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
     readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
-    /** Fails once the session is revoked or expired, for work that began while it was active. */
+    /** Checks that a session row is still present, unrevoked, and unexpired. */
     readonly verifyActive: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<void, SessionCredentialError>;
@@ -643,6 +643,9 @@ const make = Effect.gen(function* () {
         expiresAt: row.value.expiresAt,
         lastConnectedAt: row.value.lastConnectedAt,
         connected,
+        ...(row.value.proofKeyThumbprint
+          ? { proofKeyThumbprint: row.value.proofKeyThumbprint }
+          : {}),
       }),
     );
   });
@@ -811,6 +814,7 @@ const make = Effect.gen(function* () {
           expiresAt: sessionExpiresAt,
           lastConnectedAt: null,
           connected: false,
+          ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
         }),
       );
 
@@ -1204,6 +1208,7 @@ const make = Effect.gen(function* () {
           expiresAt: row.expiresAt,
           lastConnectedAt: row.lastConnectedAt,
           connected: connectedSessions.has(row.sessionId),
+          ...(row.proofKeyThumbprint ? { proofKeyThumbprint: row.proofKeyThumbprint } : {}),
         }),
       );
     },

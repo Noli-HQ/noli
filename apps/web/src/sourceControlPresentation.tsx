@@ -1,5 +1,5 @@
 import type { ElementType } from "react";
-import type { SourceControlProviderInfo } from "@noli/contracts";
+import type { SourceControlProviderInfo } from "@noli/contracts/sourceControl";
 import { sourceControlClients } from "@noli/client-runtime/source-control-clients";
 import type {
   ChangeRequestTerminology,

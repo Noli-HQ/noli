@@ -1,15 +1,15 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProjectReadFileResult } from "@noli/contracts/project";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
-  type EnvironmentId,
-  type ProjectReadFileResult,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
-  type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
-} from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+} from "@noli/contracts/server";
+import * as Atom from "effect/reactivity/Atom";
 
 import { deadlineStore } from "./clock.ts";
 import { maskMarkdownFrontmatter } from "@noli/shared/markdownFrontmatter";
@@ -22,6 +22,11 @@ export function providerSkillInstructions(
 ): string | null {
   if (file.exists === false || file.truncated) return null;
   return maskMarkdownFrontmatter(file.contents).trim() || null;
+}
+
+/** A provider names a skill it keeps in memory with a URI (`acp://`, OpenCode's `skill://`). */
+export function providerSkillHasFile(skill: Pick<ServerProviderSkill, "path">): boolean {
+  return !/^[a-z][a-z\d+.-]*:\/\//i.test(skill.path);
 }
 
 export type ProviderSkillSourceKind = "app" | "repo" | "project" | "personal" | "system" | "other";

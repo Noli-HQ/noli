@@ -3,7 +3,7 @@
  * `account` and the secrets in `data`. Every machine that holds the account keeps the whole
  * record; what reaches a profile depends on the machine (port plan §7.3).
  */
-import { AccountForgeKind, type AccountId } from "@noli/contracts";
+import { AccountForgeKind, type AccountId } from "@noli/contracts/accounts";
 import type { ManagedCliTool } from "@noli/source-control-core/server/ManagedCli";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

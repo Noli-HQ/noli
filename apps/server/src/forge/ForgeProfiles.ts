@@ -19,12 +19,9 @@ import {
 import { isWindowsRenameLock } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { isSameOrInsideProjectPath, normalizeProjectPathForComparison } from "@noli/shared/path";
-import {
-  forgeAuthority,
-  type AccountId,
-  type ProjectId,
-  type ServerSettings,
-} from "@noli/contracts";
+import { forgeAuthority, type AccountId } from "@noli/contracts/accounts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { parseGitRemoteHost } from "@noli/source-control-core/shared/definition";
 import { webHost as gitLabWebHost } from "@noli/source-control-gitlab/shared/definition";
 import { blockedMessages, type ManagedCliTool } from "@noli/source-control-core/server/ManagedCli";

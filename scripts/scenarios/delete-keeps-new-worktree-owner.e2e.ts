@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { CommandId, ProviderInstanceId, ThreadId } from "@noli/contracts";
+import { CommandId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { expect } from "e2e";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

@@ -1,7 +1,7 @@
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
-import { NoliProjectFile, NOLI_PROJECT_FILE_SCHEMA_URL } from "@noli/contracts";
+import { NoliProjectFile, NOLI_PROJECT_FILE_SCHEMA_URL } from "@noli/contracts/noliProjectFile";
 
 import { fromLenientJson } from "./schemaJson.ts";
 

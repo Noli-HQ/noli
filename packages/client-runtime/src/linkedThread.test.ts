@@ -2,15 +2,17 @@ import {
   EventId,
   GuestMessageId,
   GuestShareId,
-  type ThreadGuestShare,
   MessageId,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2TurnItem,
   RunId,
   TurnItemId,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ThreadGuestShare } from "@noli/contracts/guestShare";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -19,7 +21,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   followLinkedThread,

@@ -1,4 +1,5 @@
-import { type EnvironmentId, sessionGrantsScope } from "@noli/contracts";
+import { sessionGrantsScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
   AUTH_SCOPE_OPTIONS,
   sessionPermissionsUnavailableMessage,

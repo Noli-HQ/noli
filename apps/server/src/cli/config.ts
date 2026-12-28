@@ -2,7 +2,7 @@ import * as NetService from "@noli/shared/Net";
 import { OtlpHeadersFromString, OtlpProtocol, type SignalExport } from "@noli/shared/observability";
 import * as OtelEnvironment from "@noli/shared/otelEnvironment";
 import { parsePersistedServerObservabilitySettings } from "@noli/shared/serverSettings";
-import { DesktopBackendBootstrap } from "@noli/contracts";
+import { DesktopBackendBootstrap } from "@noli/contracts/desktopBootstrap";
 import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

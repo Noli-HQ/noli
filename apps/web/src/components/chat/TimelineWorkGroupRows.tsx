@@ -7,8 +7,9 @@ import {
 import { WorkLogButton, WorkLogList, WorkLogRow } from "./WorkLog";
 import { STATUS_GLYPHS } from "@noli/shared/brand/glyphs";
 import { BrailleGlyph } from "../motion/BrailleGlyph";
-import type { WorktreeSetupSnapshot } from "@noli/contracts";
-import { type RunId, type ToolActivityIcon } from "@noli/contracts";
+import type { RunId } from "@noli/contracts/baseSchemas";
+import type { ToolActivityIcon } from "@noli/contracts/providerRuntime";
+import type { WorktreeSetupSnapshot } from "@noli/contracts/worktreeSetup";
 import {
   liveThoughtLine,
   resolveViewedImageAsset,
@@ -21,15 +22,7 @@ import { observeResize } from "~/lib/observeResize";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { T, useGT, useMessages, plural, part } from "gt-react";
-import {
-  memo,
-  use,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
@@ -49,9 +42,9 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
 import { WorktreeSetupCard } from "./WorktreeSetupCard";
 import { cn } from "~/lib/utils";
+import { textDirection, type TextDirection } from "~/textDirection";
 import { type TimestampFormat } from "@noli/contracts/settings";
 import {
-  TimelineEffortCtx,
   TimelineRowCtx,
   TimelineRowActivityCtx,
   WorkGroupViewCtx,
@@ -73,7 +66,11 @@ import {
   ReasoningTraceContent,
   SimpleWorkEntryRow,
 } from "./TimelineWorkEntryRow";
-import { sliceThoughtPreviewSource, thoughtPreviewMarkdown } from "./TimelineWorkEntryRow.logic";
+import {
+  sliceThoughtPreviewSource,
+  thoughtPreviewDirection,
+  thoughtPreviewMarkdown,
+} from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
 
@@ -430,7 +427,7 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   );
   const agents = row.agents;
   return (
-    <div className="border-b border-border/60 pb-2 pt-1">
+    <div className="border-b border-border/60 pb-2 pt-1 select-none">
       <div
         className={cn(
           "flex min-w-0 gap-2 font-chrome text-chrome leading-relaxed text-muted-foreground tabular-nums",
@@ -526,21 +523,19 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
     providerStartingLabel,
     providerStarting,
   } = use(TimelineRowActivityCtx);
-  const effort = use(TimelineEffortCtx);
-  const activeRunId = useSyncExternalStore(effort.subscribe, effort.activeRunId);
   if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
   // A failed group keeps this disclosure while an approval waits, but nothing is thinking then.
   const live = ctx.pendingApprovals.size === 0;
+  const label =
+    (providerStartingLabel === null ? null : m(providerStartingLabel)) ??
+    row.label ??
+    liveAnswerPreview ??
+    gt`Thinking`;
   const activity = (
     <LiveActivityRow
-      label={
-        (providerStartingLabel === null ? null : m(providerStartingLabel)) ??
-        row.label ??
-        liveAnswerPreview ??
-        gt`Thinking`
-      }
-      iconName="brain"
-      runId={activeRunId}
+      label={label}
+      dir={textDirection(label)}
+      iconName={row.label === undefined ? "brain" : "bot"}
       iconNode={
         providerStarting === null ? undefined : (
           <ProviderStartingIcon
@@ -570,6 +565,7 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
 
 function LiveActivityRow({
   label,
+  dir,
   iconName,
   iconNode,
   runId,
@@ -579,6 +575,8 @@ function LiveActivityRow({
   shimmer = false,
 }: {
   label: ReactNode;
+  /** The direction of a label the agent wrote. */
+  dir?: TextDirection | undefined;
   iconName?: WorkEntryIconName;
   /** Replaces the named icon. */
   iconNode?: ReactNode;
@@ -598,6 +596,7 @@ function LiveActivityRow({
     >
       <LiveActivityContent
         label={label}
+        dir={dir}
         iconName={iconName}
         iconNode={iconNode}
         runId={runId}
@@ -610,6 +609,7 @@ function LiveActivityRow({
         <ActivityShimmerOverlay>
           <LiveActivityContent
             label={label}
+            dir={dir}
             iconName={iconName}
             iconNode={iconNode}
             runId={runId}
@@ -624,6 +624,7 @@ function LiveActivityRow({
 
 function LiveActivityContent({
   label,
+  dir,
   iconName,
   iconNode,
   runId,
@@ -634,6 +635,7 @@ function LiveActivityContent({
   highlighted = false,
 }: {
   label: ReactNode;
+  dir?: TextDirection | undefined;
   iconName: WorkEntryIconName | undefined;
   iconNode?: ReactNode;
   runId?: RunId | null | undefined;
@@ -682,10 +684,14 @@ function LiveActivityContent({
           className={cn(
             "block truncate",
             highlighted && "text-foreground",
-            active && "live-tool-shine",
+            active && "live-tool-shine relative",
           )}
+          dir={dir}
         >
           {label}
+          {active ? (
+            <ActivityShimmerOverlay className="truncate">{label}</ActivityShimmerOverlay>
+          ) : null}
         </span>
       }
       trailing={
@@ -722,9 +728,13 @@ export function LiveWorkEntryTimelineRow({
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
   const thoughtLine =
     row.thought && !row.expanded
-      ? liveThoughtLine(sliceThoughtPreviewSource(row.thought.detail ?? ""))
+      ? liveThoughtLine(row.thought.detail ?? "", sliceThoughtPreviewSource)
       : "";
   const thoughtIsStatus = thoughtLine !== "" && row.entry === row.thought;
+  const thoughtPreview =
+    !thoughtIsStatus && row.entry.itemType === "reasoning"
+      ? sliceThoughtPreviewSource(row.entry.detail ?? label)
+      : null;
 
   return (
     <button
@@ -755,7 +765,7 @@ export function LiveWorkEntryTimelineRow({
             </span>
           }
           label={
-            <span className="line-clamp-4">
+            <span className="line-clamp-4 w-fit text-start" dir={textDirection(thoughtLine)}>
               <ChatMarkdown
                 inline
                 text={escapeAsterisksOutsideMath(thoughtLine)}
@@ -776,10 +786,10 @@ export function LiveWorkEntryTimelineRow({
             ) : (
               gt`Thought`
             )
-          ) : row.entry.itemType === "reasoning" ? (
+          ) : thoughtPreview !== null ? (
             <ChatMarkdown
               inline
-              text={sliceThoughtPreviewSource(row.entry.detail ?? label)}
+              text={thoughtPreview}
               cwd={ctx.markdownCwd}
               parseRawHtml={false}
               extensions={
@@ -794,6 +804,7 @@ export function LiveWorkEntryTimelineRow({
             label
           )
         }
+        dir={thoughtPreview === null ? undefined : thoughtPreviewDirection(thoughtPreview)}
         iconName={workEntryIconName(row.entry)}
         runId={row.entry.runId}
         toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}

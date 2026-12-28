@@ -1,25 +1,23 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
 import {
-  AccountId,
-  accountInstanceId,
-  ANTIGRAVITY_DEFAULT_MODEL,
   EnvironmentId,
   MessageId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type AntigravitySettings,
-  type ManagedToolsState,
-  type ServerProvider,
-  type ServerProviderUsageLimits,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ManagedToolsState } from "@noli/contracts/managedTools";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@noli/contracts/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { AntigravitySettings } from "@noli/contracts/settings";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

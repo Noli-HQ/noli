@@ -1,4 +1,5 @@
-import type { EnvironmentId, PullRequestRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestRef } from "@noli/contracts/pullRequest";
 import { create } from "zustand";
 
 import type { PullRequestDetailTab } from "~/rightPanelStore";

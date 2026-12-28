@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
-import { GuestShareId } from "@noli/contracts";
+import { GuestShareId } from "@noli/contracts/baseSchemas";
 import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import { assert, it } from "@effect/vitest";

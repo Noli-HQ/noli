@@ -1,14 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { type AccountId, accountInstanceId } from "@noli/contracts/accounts";
 import {
-  type AccountId,
-  type ProviderInstanceId,
   FLEET_ACCOUNTS_DOMAIN,
   FLEET_SECRETS_DOMAIN,
   type FleetSyncStatus,
-  accountInstanceId,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ProviderInstance } from "@noli/provider-core/server/driver";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as Clock from "effect/Clock";

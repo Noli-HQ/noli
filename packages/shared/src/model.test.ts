@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderDriverKind, ProviderInstanceId, type ModelCapabilities } from "@noli/contracts";
+import type { ModelCapabilities } from "@noli/contracts/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 
 import {
   applyClaudePromptEffortPrefix,

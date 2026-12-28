@@ -1,17 +1,16 @@
 import { useState, type ReactNode } from "react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SecretReference } from "@noli/contracts/secretReference";
 import {
-  acceptsSecretReference,
-  isSecretReference,
   isSecretSetting,
-  type EnvironmentId,
   type ProviderSettingsFormAnnotation,
   type ProviderSettingsFormControl,
   type ProviderSettingsFormOption,
   type ProviderSettingsFormSchemaAnnotation,
-  type SecretReference,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import { acceptsSecretReference, isSecretReference } from "@noli/contracts/settingsSecretValue";
 import { mSource, msg, T, useGT, useMessages, type Msg } from "gt-react";
 import { PlusIcon, XIcon } from "lucide-react";
 

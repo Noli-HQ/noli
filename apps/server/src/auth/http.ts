@@ -4,22 +4,25 @@ import {
   AuthAccessWriteScope,
   mcpClientScopes,
   AuthGrantScope,
+  type AuthEnvironmentScope,
+} from "@noli/contracts/auth";
+import type { DpopFailureReason } from "@noli/contracts/baseSchemas";
+import { EnvironmentScopeRequiredError } from "@noli/contracts/environmentConnectHttp";
+import {
   EnvironmentAuthInvalidError,
-  type EnvironmentAuthCredentialFailureReason,
-  type EnvironmentAuthInvalidReason,
   EnvironmentHttpApi,
   EnvironmentInternalError,
-  type EnvironmentInternalErrorReason,
   EnvironmentOperationForbiddenError,
   EnvironmentRequestInvalidError,
-  type EnvironmentRequestInvalidReason,
   EnvironmentResourceNotFoundError,
-  type EnvironmentResourceNotFoundReason,
-  EnvironmentScopeRequiredError,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
-} from "@noli/contracts";
-import type { AuthEnvironmentScope, DpopFailureReason } from "@noli/contracts";
+  type EnvironmentAuthCredentialFailureReason,
+  type EnvironmentAuthInvalidReason,
+  type EnvironmentInternalErrorReason,
+  type EnvironmentRequestInvalidReason,
+  type EnvironmentResourceNotFoundReason,
+} from "@noli/contracts/environmentHttp";
 import { parseOAuthScope } from "@noli/shared/oauthScope";
 import { causeErrorTag } from "@noli/shared/observability";
 import * as Cause from "effect/Cause";
@@ -30,7 +33,8 @@ import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import * as Cookies from "effect/http/Cookies";
 import * as HttpEffect from "effect/http/HttpEffect";
-import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";

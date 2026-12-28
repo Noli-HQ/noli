@@ -4,7 +4,7 @@ import {
   type IssueComment,
   type IssueEvent,
   type IssueState,
-} from "@noli/contracts";
+} from "@noli/contracts/issue";
 import {
   IssueTrackerError,
   type IssueScopeTarget,

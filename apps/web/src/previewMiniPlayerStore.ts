@@ -1,5 +1,7 @@
 import { scopedThreadKey, scopeThreadRef } from "@noli/client-runtime/environment";
-import type { DevicePlatform, ScopedThreadRef, ThreadId } from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { DevicePlatform } from "@noli/contracts/device";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { create } from "zustand";
 
 export interface PreviewMiniPlayerPosition {

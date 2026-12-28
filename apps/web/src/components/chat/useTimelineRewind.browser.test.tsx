@@ -1,5 +1,6 @@
 import { scopedThreadKey } from "@noli/client-runtime/environment";
-import { EnvironmentId, RunId, type ScopedThreadRef, ThreadId } from "@noli/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { useRouterState } from "@tanstack/react-router";
 import { useRef } from "react";
 import { expect, it, vi } from "vite-plus/test";

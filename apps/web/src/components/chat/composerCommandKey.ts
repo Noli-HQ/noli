@@ -16,13 +16,14 @@ import {
   type ComposerTrigger,
   collapseExpandedComposerCursor,
   composerSubmissionIntentForKey,
+  isComposerMenuShown,
 } from "../../composer-logic";
 import { promptSuggestionToAccept } from "./usePromptSuggestion";
-import {
-  type EnvironmentContextRecord,
-  type IssueContextRecord,
-  type ThreadContextRecord,
-} from "@noli/contracts";
+import type {
+  EnvironmentContextRecord,
+  IssueContextRecord,
+  ThreadContextRecord,
+} from "@noli/contracts/composerContext";
 import { composerTargetKey } from "../../composerDraftStore";
 import {
   type ComposerListEdit,
@@ -278,7 +279,7 @@ export function composerCommandKeyHandler(input: {
         key === "ArrowRight")
         ? resolveActiveComposerTrigger().trigger
         : null;
-    const menuIsActive = trigger !== null;
+    const menuIsActive = isComposerMenuShown(trigger, composerMenuItemsRef.current.length);
     if (key === "Escape") {
       if (event.isComposing || event.keyCode === 229) return false;
       if (!menuIsActive && promptSuggestion !== null && promptRef.current.length === 0) {
@@ -314,7 +315,7 @@ export function composerCommandKeyHandler(input: {
       // `!233` sent as text while its issue is still being found would reach the agent bare.
       if (
         (key === "Enter" || key === "Tab") &&
-        trigger.kind === "issue" &&
+        trigger?.kind === "issue" &&
         composerMenuLoadingRef.current
       ) {
         return true;

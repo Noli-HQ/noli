@@ -1,5 +1,6 @@
 import { useMessages } from "gt-react";
-import type { EnvironmentId, PullRequestRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestRef } from "@noli/contracts/pullRequest";
 import { useSyncExternalStore } from "react";
 
 import { pullRequestEnvironment } from "~/state/pullRequests";

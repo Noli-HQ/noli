@@ -2,19 +2,19 @@ import {
   type AgentToolsList,
   type AgentToolsMcpServer,
   type AgentToolsSkill,
-  mcpServerMissingSecrets,
-  mcpServerTransportSummary,
-  type ProjectId,
-  type ProviderInstanceId,
   type ResolvedMcpServer,
-  type ServerProvider,
-  type ServerSettings,
   type ThreadToolOverrides,
-} from "@noli/contracts";
+  mcpServerTransportSummary,
+} from "@noli/contracts/agentTools";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { ServerSettings } from "@noli/contracts/settings";
 import {
   applyThreadToolOverrides,
   isSkillDisabled,
   isNoliMcpServer,
+  mcpServerStartsEagerly,
 } from "@noli/shared/agentTools";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
 
@@ -36,8 +36,14 @@ export function resolveAgentTools(
   );
   // A server shared by another machine starts here only once its secrets are entered here.
   const servers: ResolvedMcpServer[] = Object.entries(effective.mcpServers)
-    .filter(([, server]) => server.enabled && mcpServerMissingSecrets(server).length === 0)
-    .map(([name, server]) => ({ name, transport: server.transport }))
+    .filter(([, server]) => server.enabled)
+    .map(([name, { transport }]) => ({
+      name,
+      transport,
+      ...(transport.type === "stdio" && mcpServerStartsEagerly(settings, projectId, name)
+        ? { eager: true }
+        : {}),
+    }))
     .toSorted((left, right) => left.name.localeCompare(right.name));
   // A server Noli itself gives the agent has its own switch; the list only reaches the agent's own.
   const agentServersOff = settings.disabledAgentMcpServers.filter(

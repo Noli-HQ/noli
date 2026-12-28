@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ProviderOptionDescriptor,
-  type ProviderOptionSelection,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@noli/contracts/model";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderModel } from "@noli/contracts/server";
 import { getComposerProviderState, getComposerReasoningStep } from "./composerProviderState";
 
 const PROVIDER: ProviderDriverKind = ProviderDriverKind.make("codex");

@@ -1,6 +1,6 @@
 import "~/index.css";
 
-import type { CreditBalance } from "@noli/contracts";
+import type { CreditBalance } from "@noli/contracts/creditBalance";
 import { expect, it } from "vite-plus/test";
 
 import { render } from "../../test/render";

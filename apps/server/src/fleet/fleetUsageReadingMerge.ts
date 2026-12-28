@@ -3,7 +3,7 @@
  * demand is then trimmed against the answers, so merging is commutative, associative and
  * idempotent: machines converge whatever order records arrive in, through relays included.
  */
-import type { FleetUsageReading } from "@noli/contracts";
+import type { FleetUsageReading } from "@noli/contracts/fleet";
 
 type Reader = NonNullable<FleetUsageReading["reader"]>;
 type Stamped = { readonly author: string; readonly at: number };

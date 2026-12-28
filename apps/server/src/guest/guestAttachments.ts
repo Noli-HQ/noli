@@ -1,4 +1,7 @@
-import { GUEST_MESSAGE_MAX_ATTACHMENT_BYTES, GUEST_MESSAGE_MAX_ATTACHMENTS } from "@noli/contracts";
+import {
+  GUEST_MESSAGE_MAX_ATTACHMENT_BYTES,
+  GUEST_MESSAGE_MAX_ATTACHMENTS,
+} from "@noli/contracts/guestShare";
 import { splitsSurrogatePair } from "@noli/shared/assistantCitations";
 import { imageMimeType } from "@noli/shared/image";
 import { markdownDestinationHostPath } from "@noli/shared/markdownLinks";

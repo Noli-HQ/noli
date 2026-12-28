@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { threadContextRecord } from "@noli/shared/composerContextReferences";
 
 export type ThreadContextDropRef = ScopedThreadRef & { readonly title?: string };

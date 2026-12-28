@@ -1,9 +1,6 @@
-import {
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@noli/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 import { createModelSelection } from "@noli/shared/model";

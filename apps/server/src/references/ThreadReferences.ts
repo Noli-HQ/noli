@@ -1,17 +1,17 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import {
   decodeThreadReferenceGrant,
-  type ThreadId,
+  ThreadReferenceError,
+  THREAD_REFERENCE_LOCAL_MACHINE_PREFIX,
+  THREAD_REFERENCE_MAX_READ_ITEMS,
   type ThreadReferenceActivateInput,
   type ThreadReferenceDelegateInput,
   type ThreadReferenceEndpoint,
-  ThreadReferenceError,
   type ThreadReferenceGrant,
   type ThreadReferencePrepareInput,
   type ThreadReferenceStatus,
   type ThreadReferenceTarget,
-  THREAD_REFERENCE_LOCAL_MACHINE_PREFIX,
-  THREAD_REFERENCE_MAX_READ_ITEMS,
-} from "@noli/contracts";
+} from "@noli/contracts/threadReferences";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";

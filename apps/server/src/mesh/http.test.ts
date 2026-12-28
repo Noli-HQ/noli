@@ -1,12 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  AuthAccessWriteScope,
-  AuthSessionId,
-  type DesktopAppUpdateStatus,
-  MESH_PROTOCOL_RANGE,
-  MeshError,
-  FLEET_REPLICA_PATH,
-} from "@noli/contracts";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
+import { AuthSessionId } from "@noli/contracts/baseSchemas";
+import { FLEET_REPLICA_PATH } from "@noli/contracts/fleet";
+import { MESH_PROTOCOL_RANGE, MeshError } from "@noli/contracts/mesh";
+import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

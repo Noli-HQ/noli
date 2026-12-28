@@ -1,4 +1,6 @@
-import type { ServerSettings, ThreadToolOverrides } from "@noli/contracts";
+import type { ThreadToolOverrides } from "@noli/contracts/agentTools";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ServerSettings } from "@noli/contracts/settings";
 
 import { mergeProjectDisabledSkills } from "./projectSettings.ts";
 
@@ -34,6 +36,19 @@ export function isAgentMcpServerOff(
   name: string,
 ): boolean {
   return settings.disabledAgentMcpServers.includes(name) && !isNoliMcpServer(settings, name);
+}
+
+/** Whether a command server starts with every session. A project's own server has its own choice. */
+export function mcpServerStartsEagerly(
+  settings: Pick<ServerSettings, "eagerMcpServers" | "projectSettingsOverrides">,
+  projectId: ProjectId | null | undefined,
+  name: string,
+): boolean {
+  const own =
+    projectId == null
+      ? undefined
+      : settings.projectSettingsOverrides[projectId]?.mcpServers?.[name];
+  return (own?.transport && own.eager) ?? settings.eagerMcpServers.includes(name);
 }
 
 function switchesEqual(

@@ -1,9 +1,9 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   PullRequestRef,
   PullRequestStack,
   PullRequestMergeMethod,
-} from "@noli/contracts";
+} from "@noli/contracts/pullRequest";
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import { ClockIcon, RefreshCwIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { useMessages, msg, T, useGT, Var, plural, part, select } from "gt-react";

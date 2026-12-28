@@ -1,8 +1,6 @@
-import {
-  makeProviderSettingsSchema,
-  SettingsSecretValue,
-  SourceControlProviderKind,
-} from "@noli/contracts";
+import { makeProviderSettingsSchema } from "@noli/contracts/settings";
+import { SettingsSecretValue } from "@noli/contracts/settingsSecretValue";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {

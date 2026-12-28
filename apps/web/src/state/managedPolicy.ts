@@ -1,6 +1,8 @@
-import type { EnvironmentId, ManagedPolicySummary, ProviderDriverKind } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedPolicySummary } from "@noli/contracts/managedPolicy";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { useAtomValue } from "@effect/atom-react";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";

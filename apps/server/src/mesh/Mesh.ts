@@ -2,21 +2,21 @@
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import {
-  type EnvironmentMachineKind,
   type MeshCommand,
+  type MeshRoute,
+  type MeshStatus,
+  type MeshStatusUpdate,
   MeshError,
   MESH_PROTOCOL_RANGE,
-  type MeshRoute,
   MeshSessionGrant,
   MeshSessionRefusal,
   MeshSessionRequest,
-  type MeshStatus,
-  type MeshStatusUpdate,
   MeshUpdateRequest,
   MeshUpdateStatus,
   selectMeshProtocolVersion,
-} from "@noli/contracts";
+} from "@noli/contracts/mesh";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

@@ -1,10 +1,7 @@
-import {
-  AUTO_EFFORT_CHOICE_ID,
-  DEFAULT_SERVER_SETTINGS,
-  ProviderInstanceId,
-  type ServerProvider,
-  withAutoEffortChoice,
-} from "@noli/contracts";
+import { AUTO_EFFORT_CHOICE_ID, withAutoEffortChoice } from "@noli/contracts/autoSelection";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { expect, it } from "vite-plus/test";
 
 import { withDefaultAutoEffort } from "./autoEffort.ts";

@@ -3,12 +3,8 @@
  * Event-driven: a settled plan run wakes it; a plan run whose session still runs background work
  * waits for that work's events, since a handoff to another model would end it.
  */
-import {
-  CommandId,
-  type OrchestrationV2DomainEvent,
-  type RunId,
-  type ThreadId,
-} from "@noli/contracts";
+import { CommandId, type RunId, type ThreadId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@noli/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";

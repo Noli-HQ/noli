@@ -1,7 +1,10 @@
 import { createEnvironmentRpcSubscriptionAtomFamily } from "@noli/client-runtime/state/runtime";
-import { type EnvironmentId, type MeshPairing, type MeshStatus, WS_METHODS } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { MeshPairing, MeshStatus } from "@noli/contracts/mesh";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 

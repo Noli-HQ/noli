@@ -1,4 +1,4 @@
-import type { EditorId } from "@noli/contracts";
+import type { EditorId } from "@noli/contracts/editor";
 import { FolderClosedIcon } from "lucide-react";
 
 import { isMacPlatform, isWindowsPlatform } from "~/lib/utils";

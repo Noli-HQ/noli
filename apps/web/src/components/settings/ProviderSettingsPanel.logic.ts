@@ -1,16 +1,16 @@
 import type { EnvironmentConnectionPhase } from "@noli/client-runtime/connection";
 import {
   AuthProvidersManageScope,
-  type EnvironmentId,
-  type ProjectId,
-  type ProjectSettingsOverrides,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
   sessionGrantsScope,
-  type ServerSettings,
   type SessionGrantInput,
-} from "@noli/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@noli/contracts/settings";
+} from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceConfig, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  type ProjectSettingsOverrides,
+  type ServerSettings,
+} from "@noli/contracts/settings";
 
 /**
  * Turning off the instance text generation runs on resets text generation to its default, whether

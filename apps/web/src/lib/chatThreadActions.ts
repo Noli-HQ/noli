@@ -1,6 +1,8 @@
 import { scopeProjectRef } from "@noli/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/shell";
-import type { EnvironmentId, ModelSelection, ProjectId, ScopedProjectRef } from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import type { ComposerThreadDraftState, DraftThreadEnvMode } from "../composerDraftStore";
 
 type ComposerModelSelectionState = Pick<

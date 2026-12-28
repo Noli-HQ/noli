@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Local socket ownership checks need lstat, an atomic rename, and a directory watch at the Node adapter boundary.
-import { pipe } from "effect/Function";
+import { parseFriendInvite } from "@noli/contracts/friends";
+import * as Function from "effect/Function";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -11,9 +12,8 @@ import * as NodeTimersPromises from "node:timers/promises";
 import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationRequest,
-  parseFriendInvite,
   type DesktopAppActivationResponse,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopAppActivation";
 import {
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
   resolveDesktopAppControlAddress,
@@ -212,7 +212,7 @@ export async function startDesktopAppControlServer(input: {
       }
 
       if (!isDesktopAppActivationRequest(parsed)) {
-        pipe(
+        Function.pipe(
           requestIdFromUnknown(parsed),
           (requestId) => invalidResponse(requestId, "The desktop app request is invalid."),
           finish,

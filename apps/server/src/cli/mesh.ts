@@ -1,18 +1,15 @@
+import { AuthAccessReadScope, AuthAccessWriteScope } from "@noli/contracts/auth";
 import {
-  AuthAccessReadScope,
-  AuthAccessWriteScope,
   FLEET_ACCOUNTS_DOMAIN,
   FLEET_POLICY_DOMAIN,
   FLEET_SECRETS_DOMAIN,
   FLEET_USAGE_DOMAIN,
-  type FleetDomain,
-  type FleetView,
-  type MeshControllerRole,
-  type MeshError,
   fleetMachineTransports,
   fleetPeerProblemExcludes,
-  meshOffersFleetSync,
-} from "@noli/contracts";
+  type FleetDomain,
+  type FleetView,
+} from "@noli/contracts/fleet";
+import { type MeshControllerRole, type MeshError, meshOffersFleetSync } from "@noli/contracts/mesh";
 import { comparisonEmoji } from "@noli/shared/meshComparison";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";

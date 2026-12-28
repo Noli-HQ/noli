@@ -1,10 +1,5 @@
-import {
-  DockerEngineId,
-  ProjectId,
-  ThreadId,
-  type DockerLane,
-  type DockerResource,
-} from "@noli/contracts";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { DockerEngineId, type DockerLane, type DockerResource } from "@noli/contracts/docker";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "@effect/vitest";
 

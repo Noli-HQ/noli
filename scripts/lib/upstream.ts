@@ -52,7 +52,7 @@ export const SECURITY_BOUNDARIES: ReadonlyArray<{
 export const securityBoundaryOf = (path: string): string | undefined =>
   SECURITY_BOUNDARIES.find((boundary) => boundary.pattern.test(path))?.name;
 
-export const HARNESSES = ["Claude", "Codex", "Antigravity"] as const;
+export const HARNESSES = ["Claude", "Codex", "Antigravity", "OpenCode"] as const;
 export type Harness = (typeof HARNESSES)[number];
 
 const HARNESS_PATTERNS: Readonly<Record<Harness, RegExp>> = {
@@ -61,6 +61,8 @@ const HARNESS_PATTERNS: Readonly<Record<Harness, RegExp>> = {
     /^(?:apps\/server\/src\/(?:provider\/Drivers|orchestration-v2\/Adapters)\/codex|packages\/effect-codex-app-server\/)/i,
   Antigravity:
     /^(?:apps\/server\/src\/(?:provider\/Drivers|orchestration-v2\/Adapters)\/antigravity|packages\/provider-acp\/)/i,
+  OpenCode:
+    /^(?:apps\/server\/src\/orchestration-v2\/Adapters\/opencode|packages\/provider-opencode\/)/i,
 };
 
 export const harnessOf = (path: string): Harness | undefined =>
@@ -96,7 +98,7 @@ export type ConflictKind =
   | "deleted-by-upstream"
   | "deleted-by-fork"
   | "content";
-export type Resolution = "take-upstream" | "manual";
+export type Resolution = "take-upstream" | "merge-keys" | "manual";
 
 export interface ConflictInput {
   readonly path: string;
@@ -114,7 +116,7 @@ export interface ConflictClassification {
   readonly forkShape: ForkShape | "binary";
   readonly upstreamDeleted: boolean;
   readonly forkDeleted: boolean;
-  /** Only the two mechanical rules resolve on their own; everything else waits for a person. */
+  /** What the rules of UPSTREAM.md section 3 step 7 settle; `manual` waits for a person. */
   readonly resolution: Resolution;
 }
 
@@ -139,14 +141,109 @@ export const classifyConflict = (input: ConflictInput): ConflictClassification =
   const mechanical =
     kind === "lockfile" ||
     (kind === "test" && !forkDeleted && (shape === "cut" || shape === "trim"));
+  const keyed = isCatalog(input.path) || /(?:^|\/)package\.json$/.test(input.path);
   return {
     path: input.path,
     kind,
     forkShape: shape,
     upstreamDeleted,
     forkDeleted,
-    resolution: mechanical ? "take-upstream" : "manual",
+    resolution: mechanical
+      ? "take-upstream"
+      : keyed && !upstreamDeleted && !forkDeleted
+        ? "merge-keys"
+        : "manual",
   };
+};
+
+/** A translation catalog: one entry per English message, keyed by its hash. */
+export const isCatalog = (path: string): boolean => /\/i18n\/translations\/[^/]+\.json$/.test(path);
+
+type JsonObject = { readonly [key: string]: unknown };
+const isJsonObject = (value: unknown): value is JsonObject =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export interface KeyClash {
+  /** Path of a key both sides changed differently. The merge holds the fork's side. */
+  readonly key: string;
+  readonly forkDeleted: boolean;
+}
+
+export interface KeyMerge {
+  readonly merged: JsonObject;
+  readonly clashes: ReadonlyArray<KeyClash>;
+}
+
+/** Merges two edits of one JSON object key by key, in upstream's order, then the fork's own keys. */
+export const mergeJsonKeys = (
+  base: JsonObject,
+  fork: JsonObject,
+  upstream: JsonObject,
+): KeyMerge => {
+  const clashes: Array<KeyClash> = [];
+  const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  const merge = (b: JsonObject, f: JsonObject, u: JsonObject, at: string): JsonObject => {
+    const entries: Array<[string, unknown]> = [];
+    for (const key of new Set([...Object.keys(u), ...Object.keys(f)])) {
+      const inFork = Object.hasOwn(f, key);
+      const inUpstream = Object.hasOwn(u, key);
+      const unchangedBy = (side: JsonObject) =>
+        Object.hasOwn(side, key) === Object.hasOwn(b, key) && same(side[key], b[key]);
+      if (unchangedBy(f)) {
+        if (inUpstream) entries.push([key, u[key]]);
+        continue;
+      }
+      if (isJsonObject(f[key]) && isJsonObject(u[key])) {
+        entries.push([
+          key,
+          merge(isJsonObject(b[key]) ? b[key] : {}, f[key], u[key], `${at}${key}/`),
+        ]);
+        continue;
+      }
+      if (!unchangedBy(u) && !(inFork === inUpstream && same(f[key], u[key]))) {
+        clashes.push({ key: `${at}${key}`, forkDeleted: !inFork });
+      }
+      if (inFork) entries.push([key, f[key]]);
+    }
+    return Object.fromEntries(entries);
+  };
+  return { merged: merge(base, fork, upstream, ""), clashes };
+};
+
+/**
+ * Merges two edits of a catalog. A message either side has stays, with the fork's wording:
+ * `gt generate` drops an unused one, but puts a missing one back in English.
+ */
+export const mergeCatalog = (
+  base: JsonObject,
+  fork: JsonObject,
+  upstream: JsonObject,
+): KeyMerge => {
+  const { merged, clashes } = mergeJsonKeys(base, fork, upstream);
+  return { merged: { ...upstream, ...fork, ...merged }, clashes };
+};
+
+/**
+ * Whether a manifest's clashes settle by rule: an entry the fork cut stays cut, and the version is
+ * the fork's own. Any other, such as a dependency both moved, is a choice.
+ */
+export const manifestSettles = (clashes: ReadonlyArray<KeyClash>): boolean =>
+  clashes.every(({ key, forkDeleted }) => forkDeleted || key === "version");
+
+/**
+ * The comma-separated symbols a source file uses fewer than `uses` times, outside its imports and
+ * comments. A module path is looked for in the imports: upstream may export the same name.
+ */
+export const missingSeamSymbols = (source: string, symbols: string, uses = 1): Array<string> => {
+  const code = source
+    // Whole comment lines only: a glob in a string holds comment marks too.
+    .replaceAll(/^\s*(?:\/\/|\/\*|\*).*$/gm, "")
+    .replaceAll(/^import\s[\s\S]*?\sfrom\s+"[^"]+";$/gm, "");
+  return symbols
+    .split(", ")
+    .filter((symbol) =>
+      symbol.endsWith(".ts") ? !source.includes(symbol) : code.split(symbol).length - 1 < uses,
+    );
 };
 
 const PROTOCOL_VERSION = /\bORCHESTRATION_PROTOCOL_VERSION\s*=\s*(\d+)/;

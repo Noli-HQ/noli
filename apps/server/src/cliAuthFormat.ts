@@ -1,4 +1,4 @@
-import type { AuthClientMetadata, AuthClientSession } from "@noli/contracts";
+import type { AuthClientMetadata, AuthClientSession } from "@noli/contracts/auth";
 import * as DateTime from "effect/DateTime";
 
 import type { IssuedBearerSession } from "./auth/EnvironmentAuth.ts";

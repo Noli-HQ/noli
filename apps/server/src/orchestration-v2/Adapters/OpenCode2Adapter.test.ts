@@ -1,26 +1,30 @@
 import * as NodeURL from "node:url";
 import { assert, it } from "@effect/vitest";
 import {
-  ChatAttachmentId,
-  ChatFileAttachment,
-  ChatImageAttachment,
   CheckpointId,
   EnvironmentId,
   MessageId,
   NodeId,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type ModelSelection,
-  type OrchestrationV2ProviderFailure,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type ProviderReplayEntry,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import {
+  ChatAttachmentId,
+  ChatFileAttachment,
+  ChatImageAttachment,
+} from "@noli/contracts/chatAttachment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  ProviderReplayEntry,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@noli/provider-core/server/ProviderContinuationRequests";

@@ -1,12 +1,11 @@
+import type { McpServerConfig } from "@noli/contracts/agentTools";
+import { AuthProvidersManageScope, AuthSettingsWriteScope } from "@noli/contracts/auth";
+import { ProjectId } from "@noli/contracts/baseSchemas";
 import {
-  AuthProvidersManageScope,
-  AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
-  ProjectId,
   requiredScopesForServerSettingsPatch,
   ServerSettings,
-  type McpServerConfig,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import { applyThreadToolOverrides } from "./agentTools.ts";

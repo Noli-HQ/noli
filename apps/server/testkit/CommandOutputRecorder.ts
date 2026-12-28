@@ -1,4 +1,4 @@
-import type { TurnItemId } from "@noli/contracts";
+import type { TurnItemId } from "@noli/contracts/baseSchemas";
 import {
   appendTerminalOutput,
   EMPTY_TERMINAL_OUTPUT,

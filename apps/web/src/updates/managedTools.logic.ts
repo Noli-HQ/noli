@@ -1,10 +1,10 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   ManagedToolKey,
   ManagedToolOperation,
   ManagedToolStatus,
   ManagedToolsState,
-} from "@noli/contracts";
+} from "@noli/contracts/managedTools";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";

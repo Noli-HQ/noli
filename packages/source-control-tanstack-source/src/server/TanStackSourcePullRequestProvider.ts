@@ -3,7 +3,7 @@ import {
   type PullRequestCapabilities,
   type PullRequestListState,
   type PullRequestViewerPermissions,
-} from "@noli/contracts";
+} from "@noli/contracts/pullRequest";
 import {
   PullRequestProviderError,
   tailLogLines,

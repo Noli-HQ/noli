@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId, ThreadId, type DockerLane } from "@noli/contracts";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { DockerLane } from "@noli/contracts/docker";
 
 import { applyDockerResourcesEvent, appendDockerLogs } from "./docker.ts";
 

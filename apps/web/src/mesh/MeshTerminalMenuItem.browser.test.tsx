@@ -1,4 +1,4 @@
-import type { MeshOpenTerminalInput } from "@noli/contracts";
+import type { MeshOpenTerminalInput } from "@noli/contracts/mesh";
 import { expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

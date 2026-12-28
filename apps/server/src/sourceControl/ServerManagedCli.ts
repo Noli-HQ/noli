@@ -1,4 +1,4 @@
-import { VcsProcessExitError } from "@noli/contracts";
+import { VcsProcessExitError } from "@noli/contracts/vcs";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as ManagedCli from "@noli/source-control-core/server/ManagedCli";
 import type { SourceControlProcessInput } from "@noli/source-control-core/server/SourceControlHost";

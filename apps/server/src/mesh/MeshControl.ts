@@ -6,13 +6,13 @@ import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { FriendEntrance } from "@noli/contracts/friends";
 import {
-  FriendEntrance,
   type MeshControllerRole,
   MeshError,
   meshControllerOffersFleetSync,
   meshOffersFleetSync,
-} from "@noli/contracts";
+} from "@noli/contracts/mesh";
 
 import type { MeshContextRequest } from "./MeshContextIngress.ts";
 import { meshEndpointAddress } from "./meshEndpoint.ts";

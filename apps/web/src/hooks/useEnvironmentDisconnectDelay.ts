@@ -1,5 +1,5 @@
 import { deadlineAfter } from "@noli/client-runtime/clock";
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { useState } from "react";
 
 import { useDeadlinePassed } from "./useDeadline";

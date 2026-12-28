@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { AccountId, type AccountRecord } from "@noli/contracts";
+import { AccountId, type AccountRecord } from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import type { ManagedCliTool } from "@noli/source-control-core/server/ManagedCli";
 import * as Deferred from "effect/Deferred";

@@ -1,4 +1,4 @@
-import type { PreviewViewportSetting } from "@noli/contracts";
+import type { PreviewViewportSetting } from "@noli/contracts/preview";
 
 export async function commitViewportAndAspectRatio(
   setting: PreviewViewportSetting,

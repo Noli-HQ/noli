@@ -1,4 +1,5 @@
-import type { ServerProvider } from "@noli/contracts";
+import { isProviderCheckPending } from "@noli/client-runtime/state/provider-instance-display";
+import type { ServerProvider } from "@noli/contracts/server";
 
 // Antigravity reports a missing sign-in as a warning, so an error is a setup failure to name.
 export function isProviderSetupFailure(
@@ -10,8 +11,7 @@ export function isProviderSetupFailure(
 export function getOnboardingProviderState(provider: ServerProvider | undefined) {
   if (provider === undefined) return "checking";
   if (!provider.enabled || provider.status === "disabled") return "disabled";
-  if (!provider.installed && provider.status === "warning" && provider.auth.status === "unknown")
-    return "checking";
+  if (isProviderCheckPending(provider)) return "checking";
   if (!provider.installed) return "install";
   if (provider.auth.status === "unauthenticated" && !isProviderSetupFailure(provider)) {
     return "signIn";

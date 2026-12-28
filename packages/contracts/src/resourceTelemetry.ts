@@ -128,6 +128,8 @@ export const HostDiskSnapshot = Schema.Struct({
   totalBytes: NonNegativeInt,
   /** True when Noli keeps its data or worktrees on this volume. */
   isNoliStorage: Schema.optionalKey(Schema.Boolean),
+  /** A Windows drive mounted in WSL can also hold the distro's virtual disk. */
+  isWslDrive: Schema.optionalKey(Schema.Boolean),
 });
 export type HostDiskSnapshot = typeof HostDiskSnapshot.Type;
 
@@ -533,7 +535,10 @@ export type ShellEnvironmentPatch = typeof ShellEnvironmentPatch.Type;
 export const DesktopShellEnvironmentSnapshot = Schema.Struct({
   version: Schema.Literal(1),
   type: Schema.Literal("shellEnvironment"),
+  /** A login shell answered with a PATH. It can be a fallback shell, not the user's own. */
   discovered: Schema.Boolean,
+  /** The user's own login shell answered, so this environment holds its telemetry opt-outs. */
+  profileKnown: Schema.optionalKey(Schema.Boolean),
   platform: Schema.String,
   environment: ShellEnvironmentPatch,
 });
@@ -552,12 +557,31 @@ export const DesktopAppUpdateStatus = Schema.Struct({
   attempt: Schema.NullOr(Schema.Struct({ phase: Schema.String, to: Schema.String })),
 });
 export type DesktopAppUpdateStatus = typeof DesktopAppUpdateStatus.Type;
+/** Why Electron reports that the main window's renderer process is gone. */
+export const DESKTOP_RENDERER_GONE_REASONS = [
+  "abnormal-exit",
+  "killed",
+  "crashed",
+  "oom",
+  "launch-failed",
+  "integrity-failure",
+  "memory-eviction",
+] as const;
+
+/** The main window's renderer process died. It carries the reason only. */
+export const DesktopRendererGoneReport = Schema.Struct({
+  version: Schema.Literal(1),
+  type: Schema.Literal("desktopRendererGone"),
+  reason: Schema.Literals(DESKTOP_RENDERER_GONE_REASONS),
+});
+export type DesktopRendererGoneReport = typeof DesktopRendererGoneReport.Type;
 
 export const DesktopHostTelemetryMessage = Schema.Union([
   DesktopHostTelemetryHello,
   DesktopAppUpdateStatus,
   DesktopShellEnvironmentSnapshot,
   DesktopHostTelemetrySnapshot,
+  DesktopRendererGoneReport,
 ]);
 export type DesktopHostTelemetryMessage = typeof DesktopHostTelemetryMessage.Type;
 

@@ -1,8 +1,8 @@
-import {
-  type ServerProviderAuth,
-  type ServerProviderModel,
-  type ServerProviderSubProvider,
-} from "@noli/contracts";
+import type {
+  ServerProviderAuth,
+  ServerProviderModel,
+  ServerProviderSubProvider,
+} from "@noli/contracts/server";
 import type { FxSettings } from "../settings.ts";
 import { createModelCapabilities, formatModelSlugName } from "@noli/shared/model";
 import { resolveSpawnCommand } from "@noli/shared/shell";

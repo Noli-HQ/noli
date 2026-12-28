@@ -10,8 +10,12 @@ import * as NodePath from "node:path";
 import {
   type ConflictClassification,
   classifyConflict,
+  isCatalog,
   isStableTag,
   LOCKFILE,
+  manifestSettles,
+  mergeCatalog,
+  mergeJsonKeys,
   newestNightly,
 } from "./lib/upstream.ts";
 import { buildReport, type Report } from "./upstream-report.ts";
@@ -267,6 +271,33 @@ const resolveTo = (side: "ours" | "theirs", conflicts: ReadonlyArray<ConflictCla
   }
 };
 
+/** Merges catalogs and manifests key by key, and names every key both sides changed. */
+const resolveKeys = (
+  conflicts: ReadonlyArray<ConflictClassification>,
+): Array<ConflictClassification> =>
+  conflicts.map((conflict) => {
+    if (conflict.resolution !== "merge-keys") return conflict;
+    const { path } = conflict;
+    const side = (stage: 1 | 2 | 3) => JSON.parse(git(["show", `:${stage}:${path}`], SYNC_TREE));
+    // Without a common version there is nothing to compare the two sides with.
+    if (!gitSucceeds(["cat-file", "-e", `:1:${path}`], SYNC_TREE)) {
+      return { ...conflict, resolution: "manual" };
+    }
+    const merge = isCatalog(path) ? mergeCatalog : mergeJsonKeys;
+    const { merged, clashes } = merge(side(1), side(2), side(3));
+    if (clashes.length > 0) {
+      const settled = isCatalog(path) || manifestSettles(clashes);
+      const keys = clashes.map(({ key }) => key).join(", ");
+      say(
+        `  both sides changed ${clashes.length} keys of ${path}, ${settled ? "kept the fork's" : "left open"}: ${keys}`,
+      );
+      if (!settled) return { ...conflict, resolution: "manual" };
+    }
+    NodeFS.writeFileSync(NodePath.join(SYNC_TREE, path), `${JSON.stringify(merged, null, 2)}\n`);
+    git(["add", "--", path], SYNC_TREE);
+    return conflict;
+  });
+
 const writeFile = (path: string, text: string) => {
   NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
   NodeFS.writeFileSync(path, text);
@@ -396,11 +427,11 @@ const syncStable = async (tag: string, options: { promote: boolean; anyway: bool
   writeFile(reportPath, report.markdown);
   say(`report: ${reportPath}`);
 
-  // Step 6: merge, resolving only the two mechanical rules.
+  // Step 6: merge, resolving what the rules settle.
   const branch = `sync-${tag}`;
   mergeIntoBranch(branch, RENAMED, tag, true);
   const base = git(["merge-base", "HEAD", "MERGE_HEAD"], SYNC_TREE);
-  const conflicts = classifyConflicts();
+  const conflicts = resolveKeys(classifyConflicts());
   resolveTo(
     "theirs",
     conflicts.filter((conflict) => conflict.resolution === "take-upstream"),
@@ -487,7 +518,7 @@ const rehearse = async (requested: string) => {
   clearRehearsal();
   try {
     mergeIntoBranch(branch, renamedRef, tag, false);
-    const conflicts = classifyConflicts();
+    const conflicts = resolveKeys(classifyConflicts());
     summarize(conflicts);
     resolveTo(
       "theirs",

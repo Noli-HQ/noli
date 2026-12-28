@@ -4,14 +4,13 @@ import { expect, it } from "@effect/vitest";
 import {
   EventId,
   NodeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type OrchestrationV2DomainEvent,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

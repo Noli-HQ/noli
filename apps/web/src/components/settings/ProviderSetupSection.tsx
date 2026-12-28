@@ -6,13 +6,10 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
-import {
-  ANTIGRAVITY_AUTH_METHODS,
-  type AntigravityAuthMethod,
-  type EnvironmentId,
-  type ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import { type AntigravityAuthMethod, ANTIGRAVITY_AUTH_METHODS } from "@noli/contracts/settings";
 import { T, useGT, useMessages } from "gt-react";
 import { useRef, useState } from "react";
 
@@ -35,7 +32,7 @@ interface ProviderSetupSectionProps {
   readonly authMethod?: AntigravityAuthMethod | undefined;
   readonly enabled: boolean;
   readonly readOnly: boolean;
-  readonly onEnable: () => void;
+  readonly onEnable?: () => void;
   // The name the user sees, such as "Antigravity" or "Claude Code".
   readonly displayName: string;
 }
@@ -71,7 +68,7 @@ export function ProviderSetupSection(props: ProviderSetupSectionProps) {
             >
               {props.environmentLabel}
             </span>
-            {!props.enabled && !props.readOnly ? (
+            {!props.enabled && !props.readOnly && props.onEnable ? (
               <Button size="sm" variant="outline" onClick={props.onEnable}>
                 {gt`Enable ${{ name }}`}
               </Button>

@@ -4,11 +4,11 @@
  * (at most the reported reset), each machine sees only its own failures, and a restart that forgets
  * one costs a single failed turn on that account.
  */
+import type { AccountId } from "@noli/contracts/accounts";
 import type {
-  AccountId,
   OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderFailureReason,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

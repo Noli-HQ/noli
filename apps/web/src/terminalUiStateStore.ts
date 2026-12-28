@@ -1,5 +1,5 @@
 import { parseScopedThreadKey, scopedThreadKey } from "@noli/client-runtime/environment";
-import { type ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { resolveStorage } from "./lib/storage";

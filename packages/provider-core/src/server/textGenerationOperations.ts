@@ -10,12 +10,10 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
-import {
-  type ChatAttachment,
-  ModelSelection,
-  TextGenerationError,
-  type UsageTokenTotals,
-} from "@noli/contracts";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import { TextGenerationError } from "@noli/contracts/git";
+import { ModelSelection } from "@noli/contracts/modelSelection";
+import type { UsageTokenTotals } from "@noli/contracts/usage";
 import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@noli/shared/git";
 import { extractJsonObject } from "@noli/shared/schemaJson";
 
@@ -239,6 +237,7 @@ export function fromRunner(
     return {
       title: yield* generatedThreadTitle(generated.title),
       ...(generated.needsRefinement ? { needsRefinement: true } : {}),
+      ...("declined" in generated && generated.declined ? { declined: true } : {}),
     };
   });
 

@@ -1,10 +1,6 @@
-import {
-  ProviderInstanceId,
-  UsageDay,
-  type ServerConfig,
-  type ServerConfigStreamEvent,
-  type UsageSummary,
-} from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerConfig, ServerConfigStreamEvent } from "@noli/contracts/server";
+import { UsageDay, type UsageSummary } from "@noli/contracts/usage";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";

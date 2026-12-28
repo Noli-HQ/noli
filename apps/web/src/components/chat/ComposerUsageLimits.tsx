@@ -1,4 +1,5 @@
-import type { EnvironmentId, UsageLimitsReport } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { UsageLimitsReport } from "@noli/contracts/providerUsageLimits";
 import type { TimestampFormat } from "@noli/contracts/settings";
 import { limitsNotice } from "@noli/shared/usageLimitsCopy";
 import { mSource, msg, T, useGT, useMessages, plural, part } from "gt-react";

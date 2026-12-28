@@ -1,4 +1,5 @@
-import type { ExecutionEnvironmentPlatformOs, FileManagerRevealKind } from "@noli/contracts";
+import type { FileManagerRevealKind } from "@noli/contracts/editor";
+import type { ExecutionEnvironmentPlatformOs } from "@noli/contracts/environment";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "~/i18n/messages";

@@ -1,7 +1,9 @@
 import { pullRequestReferenceHostTarget } from "@noli/client-runtime/change-request-links";
 import { scopeProjectRef } from "@noli/client-runtime/environment";
-import { EnvironmentId, ProjectId, type ScopedThreadRef } from "@noli/contracts";
-import { AsyncResult, type AtomRegistry } from "effect/reactivity";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import {
   readPullRequestDetailSnapshot,

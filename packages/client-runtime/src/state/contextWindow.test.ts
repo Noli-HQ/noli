@@ -1,12 +1,7 @@
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderThreadId,
-  RunId,
-  type ServerProvider,
-  type ServerSettings,
-} from "@noli/contracts";
+import { ProviderThreadId, RunId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@noli/contracts/settings";
 import {
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   formatClaudeResumeCompactionQuestion,

@@ -1,7 +1,7 @@
-import type { DiscoveredLocalServer } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DiscoveredLocalServer } from "@noli/contracts/preview";
 import { isLoopbackHost } from "@noli/shared/preview";
 
-import type { EnvironmentId } from "@noli/contracts";
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
 import { useDiscoveredPortsState } from "~/portDiscoveryState";
 

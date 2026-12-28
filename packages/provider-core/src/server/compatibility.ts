@@ -1,4 +1,5 @@
-import type { ProviderDriverKind, ServerProviderCompatibilityAdvisory } from "@noli/contracts";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProviderCompatibilityAdvisory } from "@noli/contracts/server";
 import * as Effect from "effect/Effect";
 
 /** Rates a detected provider version against the host's compatibility policy. */

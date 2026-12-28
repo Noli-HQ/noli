@@ -1,10 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import {
   type MeshPresence as MeshPresenceSnapshot,
-  type MeshStatus,
   meshControllerRole,
-} from "@noli/contracts";
+} from "@noli/contracts/meshPresence";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";

@@ -1,18 +1,15 @@
-import {
-  type FriendAssetInput,
-  type FriendsState,
-  type EnvironmentId,
-  type GuestShareId,
-  type GuestMessageId,
-  type OrchestrationV2TurnItem,
-  type OrchestrationV2ThreadStreamItem,
-  type ThreadGuestShare,
-  WS_METHODS,
-} from "@noli/contracts";
+import type { EnvironmentId, GuestShareId, GuestMessageId } from "@noli/contracts/baseSchemas";
+import type { FriendAssetInput, FriendsState } from "@noli/contracts/friends";
+import type { ThreadGuestShare } from "@noli/contracts/guestShare";
+import type {
+  OrchestrationV2TurnItem,
+  OrchestrationV2ThreadStreamItem,
+} from "@noli/contracts/orchestrationV2";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import { applyCommandOutputFrame, EMPTY_COMMAND_OUTPUT } from "./commandOutput.ts";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { followLinkedThread } from "../linkedThread.ts";
 import { request, subscribe, runStream } from "../rpc/client.ts";

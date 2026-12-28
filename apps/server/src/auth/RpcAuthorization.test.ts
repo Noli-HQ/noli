@@ -1,34 +1,34 @@
+import { AccountId } from "@noli/contracts/accounts";
 import {
-  AccountId,
-  clientRpcRequiredScopes,
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProjectId,
-  IssueTrackerKind,
-  SecretProviderId,
-  ThreadId,
-  TurnItemId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
-  CommandId,
   mcpClientScopes,
+} from "@noli/contracts/auth";
+import {
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  TurnItemId,
+  CommandId,
   MessageId,
-  ORCHESTRATION_V2_WS_METHODS,
   RunId,
-  WS_METHODS,
-  WsRpcGroup,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import { clientRpcRequiredScopes } from "@noli/contracts/clientRpcPermissions";
+import { IssueTrackerKind } from "@noli/contracts/issue";
+import { ORCHESTRATION_V2_WS_METHODS } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { WS_METHODS, WsRpcGroup } from "@noli/contracts/rpc";
+import { SecretProviderId } from "@noli/contracts/secretReference";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

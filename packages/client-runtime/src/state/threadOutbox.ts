@@ -1,13 +1,11 @@
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
-  type EnvironmentId,
-  type ModelSelection,
-  type ProjectId,
   type ProviderInteractionMode,
   type RuntimeMode,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
 
 import { isTransportConnectionErrorMessage } from "../errors/transport.ts";

@@ -1,13 +1,13 @@
 import {
   fallbackModelChain,
-  type ModelSelection,
-  type OrchestratorMcpModelRolesResult,
   resolveRoutingRole,
   ROUTING_ROLES,
   type RoutingPolicy,
   type RoutingRole,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/accountRouting";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { OrchestratorMcpModelRolesResult } from "@noli/contracts/orchestratorMcp";
+import type { ServerProvider } from "@noli/contracts/server";
 
 const ROLE_LABELS: Record<RoutingRole, string> = {
   judge: "Judge",

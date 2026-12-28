@@ -5,20 +5,20 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type {
-  EnvironmentId,
   ProviderAuthInteraction,
   ProviderAuthRespondInput,
   ProviderAuthResponse,
-  ProviderInstanceId,
-  ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/providerSetup";
+import type { ServerProvider } from "@noli/contracts/server";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { lazy, Suspense, useRef, useState } from "react";
 import { CopyIcon } from "lucide-react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
-import { isWebUrl } from "../../browser/webUrl";
+import { isWebUrl } from "@noli/shared/url";
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";

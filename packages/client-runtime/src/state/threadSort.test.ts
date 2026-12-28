@@ -1,4 +1,4 @@
-import { RunId } from "@noli/contracts";
+import { RunId } from "@noli/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

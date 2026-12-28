@@ -1,9 +1,6 @@
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import { providerSetupTarget } from "./providerSetupTarget";

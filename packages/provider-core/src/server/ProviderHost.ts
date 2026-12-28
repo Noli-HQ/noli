@@ -1,12 +1,9 @@
-import type {
-  BackgroundScope,
-  ChatAttachment,
-  FleetUsageReadingStatus,
-  ProviderInstanceId,
-  ServerProviderUsageLimits,
-  ServerSettings,
-  ServerSettingsError,
-} from "@noli/contracts";
+import type { BackgroundScope } from "@noli/contracts/background";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type { FleetUsageReadingStatus } from "@noli/contracts/fleet";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
+import type { ServerSettings, ServerSettingsError } from "@noli/contracts/settings";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";

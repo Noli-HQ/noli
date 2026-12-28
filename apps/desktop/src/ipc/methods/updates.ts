@@ -1,4 +1,4 @@
-import { DesktopUpdateInstallResult, DesktopUpdateView } from "@noli/contracts";
+import { DesktopUpdateInstallResult, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

@@ -6,14 +6,13 @@ import {
   MessageId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2DomainEvent,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@noli/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";

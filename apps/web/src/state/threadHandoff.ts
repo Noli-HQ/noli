@@ -1,7 +1,7 @@
 import { offersLinkedEnvironments } from "@noli/client-runtime/link-request";
 import { createThreadHandoffEnvironmentAtoms } from "@noli/client-runtime/state/peerLinks";
-import type { EnvironmentId } from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import * as Atom from "effect/reactivity/Atom";
 
 import { createThreadDialog } from "../components/chat/threadOverlayRetention";
 import { connectionAtomRuntime } from "../connection/runtime";

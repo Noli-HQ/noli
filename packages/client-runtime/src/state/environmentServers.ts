@@ -1,16 +1,15 @@
+import { type EnvironmentId, TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import {
-  type EnvironmentId,
   isProviderWorkspaceSnapshotPending,
-  ProviderInstanceId,
   type ServerConfig,
-  SERVER_SETTINGS_DEFAULTS_DIGEST,
   type ServerConfigStreamEvent,
   type ServerLifecycleLegacyThreadMigrationPayload,
   type ServerLifecycleWelcomePayload,
   type ServerProviderWorkspaceSnapshot,
-  TrimmedNonEmptyString,
-  WS_METHODS,
-} from "@noli/contracts";
+} from "@noli/contracts/server";
+import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@noli/contracts/settings";
 import { KEYBINDINGS_DEFAULTS_DIGEST } from "@noli/shared/keybindings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

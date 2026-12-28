@@ -1,4 +1,4 @@
-import type { DockerLaneId } from "@noli/contracts";
+import type { DockerLaneId } from "@noli/contracts/docker";
 
 /** Lanes on screen settle this long after scrolling stops before stats follow them. */
 export const DOCKER_VISIBLE_LANES_DEBOUNCE_MS = 300;

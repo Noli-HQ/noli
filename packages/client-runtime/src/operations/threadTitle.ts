@@ -1,6 +1,6 @@
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
-import type { ChatAttachment } from "@noli/contracts";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
 import { assistantCitationsToPlainText } from "@noli/shared/assistantCitations";
 import { replaceComposerContextReferences } from "@noli/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@noli/shared/composerInlineTokens";

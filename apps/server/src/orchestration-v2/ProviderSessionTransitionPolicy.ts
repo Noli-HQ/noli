@@ -1,9 +1,6 @@
-import type {
-  ModelSelection,
-  ProviderDriverKind,
-  ProviderInteractionMode,
-  RuntimeMode,
-} from "@noli/contracts";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@noli/contracts/providerPolicy";
 import { modelSelectionsEqual } from "@noli/shared/model";
 
 import type { ProviderContinuationIdentity } from "@noli/provider-core/server/driver";

@@ -4,7 +4,7 @@
  *
  * @module provider-fx/client
  */
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { defineProviderClient } from "@noli/provider-core/client";
 
 import { FxSettings } from "./settings.ts";

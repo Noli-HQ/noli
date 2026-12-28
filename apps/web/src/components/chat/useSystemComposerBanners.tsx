@@ -3,7 +3,7 @@ import { T, msg, useGT, useMessages } from "gt-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { type EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { type EnvironmentConnectionPresentation } from "@noli/client-runtime/connection";
 import { useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";

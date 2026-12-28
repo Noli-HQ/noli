@@ -3,15 +3,15 @@
  * overviews add up without counting a turn twice. Unknown stays unknown: a cost no machine priced
  * is null, and a sum that leaves an unknown out is a floor.
  */
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   FLEET_USAGE_MAX_ROWS,
   type FleetUsageCost,
   type FleetUsageCostKind,
   type FleetUsageOverview,
   type FleetUsagePlanValues,
   type FleetUsageSummary,
-} from "@noli/contracts";
+} from "@noli/contracts/fleetUsage";
 import { type AccountSubscriptionValue, planValues } from "@noli/shared/planValue";
 
 export interface LedgerAnswer {

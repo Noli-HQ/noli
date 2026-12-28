@@ -1,11 +1,7 @@
-import {
-  AutoEffortCap,
-  type AutoEffortPolicy,
-  AutoPrewalkMode,
-  type EnvironmentId,
-  type ModelSelection,
-  type RoutingPolicy,
-} from "@noli/contracts";
+import { AutoPrewalkMode, type RoutingPolicy } from "@noli/contracts/accountRouting";
+import { AutoEffortCap, type AutoEffortPolicy } from "@noli/contracts/autoSelection";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import { pickModelSelection } from "@noli/shared/model";
 import { msg, useGT, useMessages } from "gt-react";
 

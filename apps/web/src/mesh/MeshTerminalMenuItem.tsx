@@ -1,4 +1,4 @@
-import type { MeshOpenTerminalInput } from "@noli/contracts";
+import type { MeshOpenTerminalInput } from "@noli/contracts/mesh";
 import { TerminalIcon } from "lucide-react";
 import { T } from "gt-react";
 

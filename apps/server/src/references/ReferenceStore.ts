@@ -1,9 +1,8 @@
+import { MessageId, type ThreadId } from "@noli/contracts/baseSchemas";
 import {
   decodeThreadReferenceGrant,
-  MessageId,
-  type ThreadId,
   type ThreadReferenceGrant,
-} from "@noli/contracts";
+} from "@noli/contracts/threadReferences";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

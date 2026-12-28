@@ -1,17 +1,15 @@
+import { CommandId, ThreadId, type RunId } from "@noli/contracts/baseSchemas";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
-  type ChatAttachment,
-  CommandId,
   type OrchestrationV2Command,
-  OrchestrationV2ProviderCapabilities,
   type OrchestrationV2GoalCommand,
   type OrchestrationV2ProviderGoalStatus,
-  type ModelSelection,
   type OrchestrationV2Run,
+  OrchestrationV2ProviderCapabilities,
   OrchestrationV2ThreadProjection,
-  ProviderInstanceId,
-  type RunId,
-  ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { isSlashCommand } from "@noli/shared/composerTrigger";
 import { modelSelectionsEqual } from "@noli/shared/model";
 import { latestExecutedRun } from "@noli/shared/orchestrationV2ThreadError";
@@ -82,7 +80,9 @@ export function isProviderSignOutPrompt(message: {
 export function isNativeMaintenanceCommand(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: import("@noli/contracts").OrchestrationMessageContext | undefined;
+  readonly context?:
+    | import("@noli/contracts/composerContext").OrchestrationMessageContext
+    | undefined;
 }): boolean {
   return (
     message.attachments.length === 0 &&

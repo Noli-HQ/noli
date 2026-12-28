@@ -1,4 +1,5 @@
-import { EnvironmentId, type FleetUsageOverview, type FleetUsageSummary } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetUsageOverview, FleetUsageSummary } from "@noli/contracts/fleetUsage";
 import { expect, it } from "vite-plus/test";
 
 import { mergeLedgers } from "./fleetLedger.ts";

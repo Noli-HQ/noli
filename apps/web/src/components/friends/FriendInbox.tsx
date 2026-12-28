@@ -1,7 +1,8 @@
 import { scopeThreadRef, scopedThreadKey } from "@noli/client-runtime/environment";
 import { activeOrderKeyAt } from "@noli/client-runtime/state/thread-sort";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import type { EnvironmentId, EnvironmentMachineKind } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import { useParams } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { UsersIcon } from "lucide-react";

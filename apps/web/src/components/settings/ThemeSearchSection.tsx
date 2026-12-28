@@ -530,22 +530,25 @@ export function ThemeSearchSection({
                       url={extension.iconUrl}
                     />
                     <div className="min-w-0 flex-1">
-                      <h4 className="truncate text-sm font-medium">{extension.displayName}</h4>
-                      <p className="flex min-w-0 items-baseline gap-2 text-muted-foreground text-xs">
-                        <span className="truncate">{extension.namespace}</span>
-                        <span className="shrink-0 font-chrome text-2xs tabular-nums">
-                          {gt`${plural(
-                            { count: extension.downloadCount },
-                            {
-                              one: part`${{ formatted: downloadFormat.format(extension.downloadCount) }} download`,
-                              other: part`${{ formatted: downloadFormat.format(extension.downloadCount) }} downloads`,
-                            },
-                          )}`}
-                        </span>
+                      <h4 dir="auto" className="truncate text-sm font-medium">
+                        {extension.extensionName}
+                      </h4>
+                      <p className="truncate text-muted-foreground text-xs">
+                        {extension.namespace} ·{" "}
+                        {gt`${plural(
+                          { count: extension.downloadCount },
+                          {
+                            one: part`${{ formatted: downloadFormat.format(extension.downloadCount) }} download`,
+                            other: part`${{ formatted: downloadFormat.format(extension.downloadCount) }} downloads`,
+                          },
+                        )}`}
                       </p>
                     </div>
                   </div>
-                  <p className="line-clamp-2 min-h-8 text-muted-foreground text-xs leading-4">
+                  <p
+                    dir="auto"
+                    className="line-clamp-2 min-h-8 text-muted-foreground text-xs leading-4"
+                  >
                     {extension.description || gt`A community color theme for your editor.`}
                   </p>
                   <div className="mt-auto flex items-center justify-between gap-2">

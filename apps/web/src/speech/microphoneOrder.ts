@@ -1,4 +1,4 @@
-import type { ClientSettings, VoiceMicrophoneEntry } from "@noli/contracts";
+import type { ClientSettings, VoiceMicrophoneEntry } from "@noli/contracts/settings";
 
 import type { BrowserMicrophone } from "./browserMicrophones";
 

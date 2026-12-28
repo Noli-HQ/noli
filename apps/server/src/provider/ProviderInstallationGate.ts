@@ -1,9 +1,9 @@
-import type { ProviderInstanceId } from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
-import * as Scope from "effect/Scope";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 interface RunningSession {

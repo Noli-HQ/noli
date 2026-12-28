@@ -1,9 +1,9 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   ManagedToolOperation,
   ManagedToolStatus,
   ManagedToolsState,
-} from "@noli/contracts";
+} from "@noli/contracts/managedTools";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

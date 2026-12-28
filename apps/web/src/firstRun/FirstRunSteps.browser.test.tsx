@@ -1,31 +1,33 @@
 import { RegistryContext } from "@effect/atom-react";
+import { type AccountRecord, AccountId } from "@noli/contracts/accounts";
 import {
-  type AccountRecord,
-  AccountId,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   type AuthSessionState,
-  EnvironmentId,
-  type FleetView,
-  type ManagedToolKey,
-  type ManagedToolStatus,
-  type ManagedToolsState,
-  type MeshCommand,
-  type MeshPresence,
-  type MeshStatus,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  DEFAULT_SERVER_SETTINGS,
+} from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetView } from "@noli/contracts/fleet";
+import type {
+  ManagedToolKey,
+  ManagedToolStatus,
+  ManagedToolsState,
+} from "@noli/contracts/managedTools";
+import type { MeshCommand, MeshStatus } from "@noli/contracts/mesh";
+import type { MeshPresence } from "@noli/contracts/meshPresence";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
+import {
   SourceControlProviderKind,
   type SourceControlDiscoveryResult,
-} from "@noli/contracts";
+} from "@noli/contracts/sourceControl";
 import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

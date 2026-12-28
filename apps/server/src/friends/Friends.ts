@@ -2,9 +2,9 @@ import {
   type FriendsAction,
   type FriendsState,
   type FriendEntrance,
-  managedCapabilityDenial,
   waitingSuggestions,
-} from "@noli/contracts";
+} from "@noli/contracts/friends";
+import { managedCapabilityDenial } from "@noli/contracts/managedPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

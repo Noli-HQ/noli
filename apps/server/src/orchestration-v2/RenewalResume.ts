@@ -10,9 +10,9 @@ import {
   type AccountRecord,
   accountIdOfInstance,
   accountInstanceId,
-  CommandId,
-  type OrchestrationV2Run,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
+import { CommandId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@noli/contracts/orchestrationV2";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

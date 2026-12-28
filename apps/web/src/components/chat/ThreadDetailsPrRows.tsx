@@ -1,11 +1,8 @@
 import { ThreadDetailsMoreButton } from "./ThreadDetailsControl";
-import type {
-  EnvironmentId,
-  ProjectId,
-  ScopedThreadRef,
-  ThreadPullRequestLink,
-  VcsStatusResult,
-} from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { VcsStatusResult } from "@noli/contracts/git";
+import type { ThreadPullRequestLink } from "@noli/contracts/threadPullRequest";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import {
   pullRequestListLines,

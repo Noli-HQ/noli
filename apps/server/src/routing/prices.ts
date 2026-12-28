@@ -6,15 +6,15 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- card ids are SHA-256 digests.
 import * as NodeCrypto from "node:crypto";
 
+import { NonNegativeInt } from "@noli/contracts/baseSchemas";
 import {
-  NonNegativeInt,
   type PriceCard,
-  PriceModel,
-  PriceRates,
   type PriceSource,
   type PriceView,
   type PricingStatus,
-} from "@noli/contracts";
+  PriceModel,
+  PriceRates,
+} from "@noli/contracts/pricing";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";

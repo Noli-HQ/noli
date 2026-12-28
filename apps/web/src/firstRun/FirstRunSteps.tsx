@@ -16,18 +16,17 @@ import {
 import { MeshMark } from "./SetupArtwork";
 import { cn } from "../lib/utils";
 import { useAtomValue } from "@effect/atom-react";
+import type { AccountRecord } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { isManagedDriverAllowed } from "@noli/contracts/managedPolicy";
 import {
   isProfileCliTool,
   sourceControlTool,
-  type SourceControlProviderDiscoveryItem,
-  type AccountRecord,
-  type EnvironmentId,
-  isManagedDriverAllowed,
-  ProviderDriverKind,
   type ManagedToolKey,
-  type ProviderInstanceId,
-} from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+} from "@noli/contracts/managedTools";
+import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { SourceControlProviderDiscoveryItem } from "@noli/contracts/sourceControl";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { part, plural, useGT, useMessages } from "gt-react";
 
 import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocalStorage";

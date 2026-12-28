@@ -1,4 +1,5 @@
-import type { EnvironmentId, SkillInstallSource } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SkillInstallSource } from "@noli/contracts/skills";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { useRef, useState, type ReactNode } from "react";
 

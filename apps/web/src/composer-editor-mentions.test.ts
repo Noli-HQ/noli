@@ -1,5 +1,6 @@
 import { pastedSecretReference } from "@noli/client-runtime/secret-request";
-import { EnvironmentId, MessageId, ThreadId, type AssistantCitation } from "@noli/contracts";
+import type { AssistantCitation } from "@noli/contracts/assistantCitations";
+import { EnvironmentId, MessageId, ThreadId } from "@noli/contracts/baseSchemas";
 import { serializeAssistantCitation } from "@noli/shared/assistantCitations";
 import { composerMathRanges } from "@noli/shared/composerInlineTokens";
 import { describe, expect, it } from "vite-plus/test";

@@ -4,8 +4,8 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
-  WS_METHODS,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

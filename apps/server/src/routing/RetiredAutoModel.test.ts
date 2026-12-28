@@ -1,15 +1,12 @@
 import { it } from "@effect/vitest";
-import {
-  CommandId,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ServerCommand,
-  ProjectId,
-  ProviderInstanceId,
-  RETIRED_AUTO_MODEL_INSTANCE_ID,
-  ThreadId,
-} from "@noli/contracts";
+import { RETIRED_AUTO_MODEL_INSTANCE_ID } from "@noli/contracts/autoSelection";
+import { CommandId, MessageId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ServerCommand,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { expect } from "vite-plus/test";

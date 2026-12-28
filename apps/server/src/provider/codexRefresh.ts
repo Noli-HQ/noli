@@ -3,7 +3,7 @@
  * `refresh` does. Codex discards a failed renewal and still answers `account/read`, so only a
  * changed `auth.json` proves the rotation.
  */
-import type { AccountId } from "@noli/contracts";
+import type { AccountId } from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

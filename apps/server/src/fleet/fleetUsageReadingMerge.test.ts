@@ -1,4 +1,4 @@
-import type { FleetUsageReading } from "@noli/contracts";
+import type { FleetUsageReading } from "@noli/contracts/fleet";
 import { describe, expect, it } from "vite-plus/test";
 
 import { mergeReading, readingVersion } from "./fleetUsageReadingMerge.ts";

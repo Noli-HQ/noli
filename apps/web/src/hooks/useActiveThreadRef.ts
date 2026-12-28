@@ -1,5 +1,6 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { useState } from "react";
 
 function toThreadRef(

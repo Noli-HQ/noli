@@ -2,10 +2,10 @@ import {
   FLEET_REPLICA_MAX_BODY_BYTES,
   FLEET_REPLICA_PATH,
   FleetReplicaRequest,
-  type FleetReplicaResponse,
-  type MeshStatus,
   decodeFleetReplicaResponseJson,
-} from "@noli/contracts";
+  type FleetReplicaResponse,
+} from "@noli/contracts/fleet";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

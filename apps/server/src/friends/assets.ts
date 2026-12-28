@@ -1,10 +1,10 @@
 import * as NodeOS from "node:os";
 import * as Path from "effect/Path";
+import type { FriendAssetRequest } from "@noli/contracts/friends";
 import type {
-  FriendAssetRequest,
   OrchestrationV2AppThread,
   OrchestrationV2TurnItem,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import {
   toolOutputImages,
   htmlRenderFromToolItem,

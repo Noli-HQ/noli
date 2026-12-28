@@ -10,7 +10,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { ManagedToolInstallPhase } from "@noli/contracts";
+import type { ManagedToolInstallPhase } from "@noli/contracts/managedTools";
 import { syncDir } from "@noli/shared/fsync";
 import * as HostProcess from "@noli/shared/HostProcess";
 import {

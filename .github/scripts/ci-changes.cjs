@@ -31,8 +31,15 @@ const RUST = /^native\/(resource-monitor|kde-snap-shot|hyprland-snap-shot)\//;
 
 // These tests read other packages without declaring dependencies.
 const TEST_ONLY_DEPS = {
-  // Evals import the server's source to test its real model-facing text.
-  "@noli/evals": ["noli"],
+  // Evals import the server's source to test its real model-facing text, and each client's search
+  // order to test where results land.
+  "@noli/evals": [
+    "noli",
+    "@noli/client-runtime",
+    "@noli/mobile",
+    "@noli/mobile-nitro",
+    "@noli/web",
+  ],
   "@noli/provider-pi": ["@noli/client-runtime"],
   "@noli/scripts": ["@noli/desktop", "@noli/web", "noli", "@noli/provider-cursor"],
 };
@@ -55,6 +62,30 @@ const DESKTOP_LAUNCH = [
 ];
 
 const OWN_TEST_JOB = new Set(["noli", "@noli/web", "@noli/monorepo"]);
+// Packages whose `test` task lives in vite.config.ts (for Vite+ caching) rather than package.json scripts.
+const VITE_TASK_TEST_PACKAGES = new Set([
+  "@noli/client-runtime",
+  "@noli/contracts",
+  "@noli/desktop",
+  "@noli/evals",
+  "@noli/mobile",
+  "@noli/oxlint-plugin-noli",
+  "@noli/provider-acp",
+  "@noli/provider-core",
+  "@noli/provider-cursor",
+  "@noli/provider-fx",
+  "@noli/provider-kiro",
+  "@noli/provider-muse",
+  "@noli/provider-opencode",
+  "@noli/provider-pi",
+  "@noli/provider-testing",
+  "@noli/shared",
+  "@noli/source-control-github",
+  "@noli/source-control-gitlab",
+  "@noli/source-control-tanstack-source",
+  "effect-acp",
+  "noli-relay",
+]);
 
 function readWorkspace() {
   const patterns = [];
@@ -84,7 +115,7 @@ function readWorkspace() {
     packages.push({
       name: manifest.name,
       dir,
-      hasTest: Boolean(manifest.scripts?.test),
+      hasTest: Boolean(manifest.scripts?.test) || VITE_TASK_TEST_PACKAGES.has(manifest.name),
       deps: Object.keys(deps).filter(
         (dep) =>
           String(deps[dep]).startsWith("workspace:") &&

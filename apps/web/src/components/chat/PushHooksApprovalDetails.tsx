@@ -1,5 +1,5 @@
 import { pushHooksApprovalRows } from "@noli/client-runtime/state/thread-requests";
-import type { ProviderApprovalPushHooks } from "@noli/contracts";
+import type { ProviderApprovalPushHooks } from "@noli/contracts/providerPolicy";
 import { useMessages } from "gt-react";
 
 /** The branch and hooks a push hooks approval names, under its question. */

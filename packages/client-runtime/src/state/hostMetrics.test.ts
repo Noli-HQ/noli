@@ -1,4 +1,4 @@
-import type { HostMetricsSample } from "@noli/contracts";
+import type { HostMetricsSample } from "@noli/contracts/hostMetrics";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

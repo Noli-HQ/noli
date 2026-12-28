@@ -12,18 +12,20 @@ import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 import { useState, type ReactElement, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
+import type { AcpRegistryUrlAuthAction } from "@noli/contracts/acpRegistry";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import { isManagedDriverAllowed } from "@noli/contracts/managedPolicy";
 import {
   isProviderDriverKind,
-  resolveProviderInstanceEnabled,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
-  type AcpRegistryUrlAuthAction,
-  type EnvironmentId,
-  type ProjectId,
   type ProviderDriverKind,
-  type ServerProvider,
-  type ServerProviderModel,
-} from "@noli/contracts";
+} from "@noli/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@noli/contracts/server";
+import {
+  resolveProviderInstanceEnabled,
+  disallowedProviderMessage,
+} from "@noli/contracts/settings";
 
 import {
   type CustomModelDefinition,
@@ -41,7 +43,6 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
 import { ManagedControl } from "../ManagedPolicy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
-import { disallowedProviderMessage, isManagedDriverAllowed } from "@noli/contracts";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import type { ProviderClientDefinition } from "@noli/provider-core/client";
 import { deriveProviderSettingsFields, ProviderSettingsForm } from "./ProviderSettingsForm";

@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the proxy serves raw sockets, hashes names for their paths, resolves bind sources through symlinks and reads the machine's interfaces.
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_ACCESS_LIST_MAX,
   DOCKER_DELETION_PREVIEW_MAX,
@@ -35,10 +36,7 @@ import {
   type DockerToolLogsInput,
   type DockerToolLogsResult,
   type DockerToolTarget,
-  type EnvironmentId,
-  type ProjectId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as AgentThreadEnvironment from "@noli/provider-core/server/AgentThreadEnvironment";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Cause from "effect/Cause";

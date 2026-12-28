@@ -7,18 +7,14 @@ import {
   type KnownTerminalSession,
   type TerminalSessionState,
 } from "@noli/client-runtime/state/terminal";
-import {
-  EnvironmentId,
-  ThreadId,
-  AuthTerminalReadScope,
-  AuthTerminalOperateScope,
-  TerminalAttachInput,
-  type TerminalSummary,
-} from "@noli/contracts";
+import { AuthTerminalReadScope, AuthTerminalOperateScope } from "@noli/contracts/auth";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { TerminalAttachInput, type TerminalSummary } from "@noli/contracts/terminal";
 
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { formatEnvironmentQueryError } from "./query";
 import { terminalEnvironment } from "./terminal";

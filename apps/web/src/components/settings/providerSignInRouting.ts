@@ -1,5 +1,5 @@
 import { isMeshConnectionTarget, type PreparedConnection } from "@noli/client-runtime/connection";
-import type { EnvironmentId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { isLoopbackHost } from "@noli/shared/preview";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";

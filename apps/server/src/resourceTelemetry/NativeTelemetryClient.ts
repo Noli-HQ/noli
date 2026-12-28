@@ -1,22 +1,20 @@
-import type {
-  HostPowerSnapshot,
-  ResourceMonitorCapabilities,
-  ResourceMonitorHostCountersPayload,
-  ResourceMonitorCommand,
-  ResourceMonitorEvent,
-  ResourceMonitorExternalProcess,
-  ResourceMonitorFdMarker,
-  ResourceMonitorHelloEvent,
-  ResourceMonitorProcessTableEntry,
-  ResourceMonitorSnapshotEvent,
-  ResourceTelemetrySourceStatus,
-} from "@noli/contracts";
+import type { HostPowerSnapshot } from "@noli/contracts/background";
 import {
+  type ResourceMonitorCapabilities,
+  type ResourceMonitorHostCountersPayload,
+  type ResourceMonitorCommand,
+  type ResourceMonitorEvent,
+  type ResourceMonitorExternalProcess,
+  type ResourceMonitorFdMarker,
+  type ResourceMonitorHelloEvent,
+  type ResourceMonitorProcessTableEntry,
+  type ResourceMonitorSnapshotEvent,
+  type ResourceTelemetrySourceStatus,
   RESOURCE_MONITOR_PROTOCOL_VERSION,
   ResourceMonitorCommand as ResourceMonitorCommandSchema,
   ResourceMonitorHostCountersPayload as ResourceMonitorHostCountersPayloadSchema,
   ResourceMonitorEvent as ResourceMonitorEventSchema,
-} from "@noli/contracts";
+} from "@noli/contracts/resourceTelemetry";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -36,7 +34,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Ndjson from "effect/encoding/Ndjson";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ResourceMonitorBinary from "./ResourceMonitorBinary.ts";
 import * as ServerConfig from "../config.ts";

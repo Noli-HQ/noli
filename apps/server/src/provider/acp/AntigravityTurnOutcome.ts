@@ -6,8 +6,8 @@ import * as NodeSqlite from "node:sqlite";
 import type {
   OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderFailureReason,
-  ServerProviderUsageLimits,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
 import { makeProviderFailure } from "@noli/provider-core/server/failure";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -16,7 +16,7 @@ import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { antigravityBucketMeters } from "../antigravityUsageLimits.ts";
-import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
+import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_USER_INPUT in the native trajectory.
@@ -189,7 +189,7 @@ const lastStepAfter =
           .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
         plannerFinal =
           full?.payload instanceof Uint8Array &&
-          antigravityPlannerStepHasToolCalls(full.payload) === false;
+          antigravityPlannerStepReply(full.payload)?.hasToolCalls === false;
       }
     }
     const reachedModel =

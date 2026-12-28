@@ -1,5 +1,5 @@
 import { scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
-import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import { Profiler, type DragEvent as ReactDragEvent } from "react";
 import { expect, it, vi } from "vite-plus/test";
 

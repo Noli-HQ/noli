@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- plan tokens and cleanup IDs are random.
+import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_CLEANUP_DEFAULT_KINDS,
   DOCKER_CLEANUP_ITEMS_MAX,
@@ -55,9 +56,7 @@ import {
   type DockerProjectVolumesRemoval,
   type DockerScheduleRemovalInput,
   type DockerThreadDeletionPreview,
-  type ProjectId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import { formatBytes } from "@noli/shared/formatBytes";
 import { resolveDockerCleanup } from "@noli/shared/projectSettings";
 import * as Clock from "effect/Clock";

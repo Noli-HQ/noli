@@ -1,4 +1,4 @@
-import type { SourceControlProviderAuth } from "@noli/contracts";
+import type { SourceControlProviderAuth } from "@noli/contracts/sourceControl";
 import type { HostCredentialSettings } from "@noli/client-runtime/source-control-clients";
 
 export type DiscoveredAccount = NonNullable<SourceControlProviderAuth["accounts"]>[number];

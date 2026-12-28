@@ -6,7 +6,7 @@ import {
   DesktopAppActivationErrorCode,
   type DesktopAppActivationPlatform,
   type DesktopAppActivationRequest,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopAppActivation";
 import { resolveDesktopAppControlAddress } from "@noli/shared/desktopAppControl";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Config from "effect/Config";
@@ -16,7 +16,8 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { Argument, Command } from "effect/cli";
+import * as Argument from "effect/cli/Argument";
+import * as Command from "effect/cli/Command";
 
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";

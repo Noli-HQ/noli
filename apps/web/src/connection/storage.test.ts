@@ -1,5 +1,5 @@
 import { ConnectionTransientError, PrimaryConnectionTarget } from "@noli/client-runtime/connection";
-import { EnvironmentId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import { ConnectionCatalogDocument, Persistence } from "@noli/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

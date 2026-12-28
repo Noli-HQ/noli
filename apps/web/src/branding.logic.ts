@@ -1,4 +1,4 @@
-import type { DesktopAppStageLabel } from "@noli/contracts";
+import type { DesktopAppStageLabel } from "@noli/contracts/ipc";
 
 const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
 

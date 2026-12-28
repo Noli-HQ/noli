@@ -1,4 +1,5 @@
-import type { AntigravityAuthMethod, ProviderInstanceId } from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { AntigravityAuthMethod } from "@noli/contracts/settings";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -105,7 +106,7 @@ export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string 
     case "agent-platform":
       return auth.apiKey || (auth.gcpProject && auth.gcpLocation)
         ? null
-        : "Agent Platform needs an API key, or a GCP project and location, in the Antigravity provider settings.";
+        : "Agent Platform needs an API key, or a Google Cloud project and region, in the Antigravity provider settings.";
   }
 }
 
@@ -130,8 +131,24 @@ export interface AntigravityAuthorizationUrl {
   readonly state: string;
 }
 
-function authSupportError(detail: string) {
-  return new AcpErrors.AcpTransportError({ detail, cause: undefined });
+function authSupportError(detail: string, cause?: unknown) {
+  return new AcpErrors.AcpTransportError({ detail, cause });
+}
+
+const AntigravityHelperResourceCode = Schema.Literals(["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"]);
+const isHelperResourceFailure = Schema.is(Schema.Struct({ code: AntigravityHelperResourceCode }));
+
+export const ANTIGRAVITY_HELPER_RESOURCE_MESSAGE =
+  "Antigravity's helper process could not start because system resources are temporarily unavailable. Try again shortly.";
+
+/** The OS had no process, file or memory capacity to launch the browser helper. */
+export class AntigravityHelperResourceError extends Schema.TaggedError<AntigravityHelperResourceError>()(
+  "AntigravityHelperResourceError",
+  { code: AntigravityHelperResourceCode, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return ANTIGRAVITY_HELPER_RESOURCE_MESSAGE;
+  }
 }
 
 // The 1.5 CLI answers `authenticate` with this internal error when it has no sign-in and no display.
@@ -318,13 +335,23 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   };
   const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
   yield* Effect.gen(function* () {
-    const child = yield* spawner.spawn(
-      ChildProcess.make(helperExecutable, [...helperArguments, browserPreflightUrl], {
-        env: environment,
-        extendEnv: false,
-        shell: false,
-      }),
-    );
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(
+          helperExecutable,
+          ["-e", browserHelperSource, "--", browserPreflightUrl],
+          { env: environment, extendEnv: false, shell: false },
+        ),
+      )
+      .pipe(
+        Effect.mapError((cause) => {
+          if (!isHelperResourceFailure(cause.cause)) return cause;
+          return authSupportError(
+            ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+            new AntigravityHelperResourceError({ code: cause.cause.code, cause }),
+          );
+        }),
+      );
     const [stdout, stderr, exitCode] = yield* Effect.all(
       [
         collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
@@ -352,7 +379,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     Effect.mapError((error) =>
       error._tag === "AcpTransportError"
         ? error
-        : authSupportError("Antigravity browser suppression could not be verified."),
+        : authSupportError("Antigravity browser suppression could not be verified.", error),
     ),
   );
 

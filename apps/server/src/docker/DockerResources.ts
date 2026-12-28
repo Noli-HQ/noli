@@ -1,4 +1,4 @@
-import type { ProjectId, ThreadId } from "@noli/contracts";
+import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

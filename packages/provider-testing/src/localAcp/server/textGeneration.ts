@@ -1,4 +1,4 @@
-import { TextGenerationError } from "@noli/contracts";
+import { TextGenerationError } from "@noli/contracts/git";
 import { readCustomModelEntries } from "@noli/shared/model";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";

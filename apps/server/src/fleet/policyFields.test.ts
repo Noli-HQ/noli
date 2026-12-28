@@ -1,17 +1,18 @@
 import { describe, expect, it } from "@effect/vitest";
+import type { McpServerConfig, McpServers } from "@noli/contracts/agentTools";
 import {
-  DEFAULT_SERVER_SETTINGS,
   type FleetDesiredValue,
-  type McpServerConfig,
-  type McpServers,
-  ServerSettings,
   type FleetOperation,
-  type TextGeneratorConfig,
   isMachineLocalMcpServer,
   isMachineLocalTextGenerator,
   mcpServerMissingSecrets,
   portablePolicyValue,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ServerSettings,
+  type TextGeneratorConfig,
+} from "@noli/contracts/settings";
 
 import { applyPolicySnapshot } from "./FleetPolicy.ts";
 import {
@@ -157,7 +158,6 @@ describe("policy field registry", () => {
       "workflowSkippedRunsKept",
       "promptSuggestionsEnabled",
       "backgroundCompactionEnabled",
-      "mcpGatewayEnabled",
       "disabledAgentMcpServers",
       "backgroundActivity",
       "backgroundActivityProfile",

@@ -1,5 +1,6 @@
 import { formatDiffCount } from "@noli/client-runtime/diff-count";
-import type { EnvironmentId, PullRequestRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestRef } from "@noli/contracts/pullRequest";
 import { T } from "gt-react";
 import { useState } from "react";
 

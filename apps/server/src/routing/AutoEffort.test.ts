@@ -3,20 +3,17 @@ import { it } from "@effect/vitest";
 import {
   AUTO_EFFORT_CHOICE_ID,
   effortRank,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunAttemptId,
-  RunId,
-  type ServerProvider,
-  ThreadId,
   withAutoEffortChoice,
-} from "@noli/contracts";
+} from "@noli/contracts/autoSelection";
+import { MessageId, ProjectId, RunAttemptId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+  OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { DEFAULT_VARIANT_CHOICE_ID } from "@noli/shared/model";
 import type { ProviderInstance } from "@noli/provider-core/server/driver";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";

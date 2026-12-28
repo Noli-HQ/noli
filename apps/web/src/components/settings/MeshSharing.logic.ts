@@ -1,10 +1,10 @@
 import {
   FLEET_ACTIVE_DOMAINS,
   FLEET_POLICY_DOMAIN,
+  fleetPeerProblemExcludes,
   type FleetDomain,
   type FleetView,
-  fleetPeerProblemExcludes,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 
 export interface FleetDomainSharing {
   readonly domain: FleetDomain;

@@ -1,4 +1,7 @@
-import type { McpGatewayServer, McpServerConfig, ProjectId, ServerSettings } from "@noli/contracts";
+import type { McpServerConfig } from "@noli/contracts/agentTools";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { McpGatewayServer } from "@noli/contracts/provider";
+import type { ServerSettings } from "@noli/contracts/settings";
 
 const MCP_SERVER_GROUPS = ["signed-in", "needs-sign-in", "other"] as const;
 export type McpServerGroup = (typeof MCP_SERVER_GROUPS)[number];

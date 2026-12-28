@@ -5,18 +5,20 @@
  */
 import {
   type AccountId,
-  FLEET_ACCOUNTS_DOMAIN,
-  FLEET_MAX_PAGE_OPS,
   type FleetAccountFields,
   type FleetAccountValue,
-  type FleetFrontier,
-  type FleetOperation,
   FleetAccountFields as FleetAccountFieldsSchema,
   accountIdOfFleetKey,
-  canonicalJson,
   decodeFleetAccountValue,
   fleetAccountKey,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
+import {
+  FLEET_ACCOUNTS_DOMAIN,
+  FLEET_MAX_PAGE_OPS,
+  canonicalJson,
+  type FleetFrontier,
+  type FleetOperation,
+} from "@noli/contracts/fleet";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

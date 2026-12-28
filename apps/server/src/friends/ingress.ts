@@ -8,24 +8,25 @@ import * as NodeNet from "node:net";
 import * as Clock from "effect/Clock";
 import * as NodePath from "node:path";
 
+import { CommandId, GuestMessageId, GuestShareId, TurnItemId } from "@noli/contracts/baseSchemas";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
 import {
-  CommandId,
   FriendSuggestion,
   FriendName,
   FriendCredential,
   FriendListing,
   FriendAssetRequest,
-  GuestMessageId,
+} from "@noli/contracts/friends";
+import {
   GUEST_PENDING_ATTACHMENT_BYTES_LIMIT,
   GUEST_PENDING_MESSAGE_LIMIT,
-  GuestShareId,
+} from "@noli/contracts/guestShare";
+import {
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
-  TurnItemId,
-  type ChatAttachment,
   type OrchestrationV2AppThread,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FiberSet from "effect/FiberSet";

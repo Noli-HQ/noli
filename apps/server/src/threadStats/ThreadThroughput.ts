@@ -1,8 +1,8 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import {
   isMeasurableThroughput,
-  type ThreadId,
   type ThreadThroughput as ThreadThroughputSample,
-} from "@noli/contracts";
+} from "@noli/contracts/threadStats";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

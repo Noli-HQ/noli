@@ -4,16 +4,15 @@
  * outside the journal, whose operations are never deleted. Records move only between paired
  * members over Mesh and carry no secrets, so they are not signed.
  */
+import { accountIdOfInstance, type AccountId } from "@noli/contracts/accounts";
 import {
-  accountIdOfInstance,
   FLEET_ACCOUNTS_DOMAIN,
   FLEET_MAX_READINGS,
-  type AccountId,
   FleetUsageReading,
   type FleetUsageReadingStatus,
-  type ProviderInstanceId,
-  type ServerProviderUsageLimits,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
 import type {
   FleetFollowedReading,
   FleetUsageRole,

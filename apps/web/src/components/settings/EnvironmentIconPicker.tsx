@@ -1,11 +1,7 @@
-import {
-  AuthSettingsWriteScope,
-  ENVIRONMENT_MACHINE_KINDS,
-  isEnvironmentMachineKind,
-  resolveEnvironmentMachineKind,
-  type EnvironmentId,
-  type ServerConfig,
-} from "@noli/contracts";
+import { AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ENVIRONMENT_MACHINE_KINDS, isEnvironmentMachineKind } from "@noli/contracts/environment";
+import { resolveEnvironmentMachineKind, type ServerConfig } from "@noli/contracts/server";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";

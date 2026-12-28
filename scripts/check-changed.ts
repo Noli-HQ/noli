@@ -29,6 +29,7 @@ import * as HostProcess from "@noli/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
+import { directoryCandidateNames } from "@noli/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -37,8 +38,11 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import { Argument, Command, Flag } from "effect/cli";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Argument from "effect/cli/Argument";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
@@ -331,6 +335,12 @@ const override = Effect.fn("checkChanged.override")(function* (
   return value;
 });
 
+// Tests that read a doc; a changed doc has no test beside it to select them.
+export const docReaderTests = (files: ReadonlyArray<string>) =>
+  files.includes("docs/user/noli-connect-troubleshooting.md")
+    ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
+    : [];
+
 const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly ref: Option.Option<string>;
   readonly concurrency: Option.Option<number>;
@@ -512,8 +522,19 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // 406 server test files and took 7 minutes. CI runs the rest.
   const tests = new Set(code.filter((file) => TEST.test(file)));
   const listings = new Map<string, ReadonlyArray<string>>();
-  for (const file of code) {
+  const presentCode = new Set(code);
+  const deletedSources = files.filter(
+    (file) => CODE.test(file) && !TEST.test(file) && !presentCode.has(file),
+  );
+  for (const file of [...code, ...deletedSources]) {
     const dir = path.dirname(file);
+    if (!presentCode.has(file) && !listings.has(dir)) {
+      // A removed source can have a surviving sibling test, but the parent
+      // may have been deleted or replaced by a non-directory in the same diff.
+      const absoluteDir = inRoot(dir);
+      if (!(yield* fs.exists(absoluteDir))) continue;
+      if ((yield* fs.stat(absoluteDir)).type !== "Directory") continue;
+    }
     const prefix = `${path.basename(file).replace(CODE, "")}.`;
     const entries = listings.get(dir) ?? (yield* fs.readDirectory(inRoot(dir)));
     listings.set(dir, entries);
@@ -523,6 +544,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       }
     }
   }
+  for (const test of docReaderTests(files)) tests.add(test);
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("noli")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
   const { vitestTests, nodeTests } = splitTests(tests, platform);
@@ -541,6 +563,14 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         /\.tsx?$/.test(file) && !/\.(test|browser)\.tsx?$/.test(file) && !file.endsWith(".gen.ts"),
       // Web has only per-file cases.
       always: [],
+    },
+    {
+      test: "apps/mobile/src/reactCompilerCoverage.test.ts",
+      root: "apps/mobile/src/",
+      name: (file: string) => file.slice("apps/mobile/".length),
+      compiled: (file: string) => /\.tsx?$/.test(file) && !/\.(test\.tsx?|d\.ts)$/.test(file),
+      // The Metro, cache, and stale-allowlist cases check more than one file, deletions included.
+      always: ["^(?!.*compiles )"],
     },
   ].flatMap(({ test, root: appRoot, name, compiled, always }) => {
     const changed = files.filter((file) => file.startsWith(appRoot) && compiled(file));
@@ -568,11 +598,13 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       file === "pnpm-lock.yaml" ||
       file === ".pnpmfile.cjs" ||
       file.startsWith("patches/") ||
+      file.startsWith("apps/mobile/deps/") ||
       file.startsWith("apps/web/deps/") ||
       path.basename(file) === "package.json",
   );
 
   // Resolve without the lockfile in a temp copy to preserve the working tree and lockfile.
+  // Copy mobile modules too: they are file: dependencies, not workspace packages.
   // Cached registry metadata limits this to patches stranded by local changes, not registry drift.
   const checkPatches = Effect.scoped(
     Effect.gen(function* () {
@@ -585,7 +617,16 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       yield* copy("package.json");
       yield* copy("pnpm-workspace.yaml");
       for (const pkg of packages) yield* copy(`${pkg.dir}/package.json`);
-      for (const extra of ["apps/web/deps", "patches", ".pnpmfile.cjs"]) {
+      const modulesDir = "apps/mobile/modules";
+      if (yield* fs.exists(inRoot(modulesDir))) {
+        for (const entry of directoryCandidateNames(
+          yield* fs.readDirectoryEntries(inRoot(modulesDir)),
+        )) {
+          const manifest = `${modulesDir}/${entry}/package.json`;
+          if (yield* fs.exists(inRoot(manifest))) yield* copy(manifest);
+        }
+      }
+      for (const extra of ["apps/mobile/deps", "apps/web/deps", "patches", ".pnpmfile.cjs"]) {
         if (yield* fs.exists(inRoot(extra))) yield* copy(extra);
       }
       const result = yield* vp(["install", "--lockfile-only", "--ignore-scripts"], temp);
@@ -609,7 +650,12 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
   // CI's Lint job checks the GT catalogs, which gt generates from these apps and the
   // packages they depend on.
-  const runI18n = ["@noli/desktop", "@noli/web"].some((app) => affected.includes(app));
+  const i18nApps = [
+    { dir: "apps/web", sources: ["@noli/web"] },
+    // Nitro's strings live in mobile's catalogs: apps/mobile/gt.config.json scans its source.
+    { dir: "apps/mobile", sources: ["@noli/mobile", "@noli/mobile-nitro"] },
+    { dir: "apps/desktop", sources: ["@noli/desktop"] },
+  ].flatMap(({ dir, sources }) => (sources.some((name) => affected.includes(name)) ? [dir] : []));
   // The affected packages include dependents, so a change is checked against its callers too.
   // A change that affects every package checks the whole workspace, root files included.
   const affectedDirs = packages.filter((pkg) => affected.includes(pkg.name)).map((pkg) => pkg.dir);
@@ -651,7 +697,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     ...(affected.includes("@noli/shared") || files.includes("scripts/generate-html-render.ts")
       ? [command("HTML preview assets", ["run", "html-render:generate", "--check"])]
       : []),
-    ...(runI18n ? [command("i18n", ["run", "i18n:check"])] : []),
+    ...(i18nApps.length > 0 ? [command("i18n", ["run", "i18n:check", ...i18nApps])] : []),
+    ...(affected.includes("@noli/marketing")
+      ? [command("astro check", ["run", "--filter", "@noli/marketing", "typecheck"])]
+      : []),
     // From the repo root, the root vite.config.ts hands each file to its package's config.
     ...(vitestTests.length > 0
       ? [

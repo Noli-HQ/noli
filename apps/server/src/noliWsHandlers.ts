@@ -1,17 +1,13 @@
 import { failure as friendsFailure } from "./friends/FriendStore.ts";
 import * as Friends from "./friends/Friends.ts";
-import {
-  isProfileCliTool,
-  type ManagedToolsState,
-  AccountsRpcError,
-  FleetRpcError,
-  MeshError,
-  WS_METHODS,
-  type WsRpcGroup,
-} from "@noli/contracts";
+import { AccountsRpcError } from "@noli/contracts/accounts";
+import { FleetRpcError } from "@noli/contracts/fleet";
+import { isProfileCliTool, type ManagedToolsState } from "@noli/contracts/managedTools";
+import { MeshError } from "@noli/contracts/mesh";
+import { WS_METHODS, type WsRpcGroup } from "@noli/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import type { RpcGroup } from "effect/rpc";
+import type * as RpcGroup from "effect/rpc/RpcGroup";
 
 import * as AccountStore from "./accounts/AccountStore.ts";
 import { accountsViewChanges } from "./accounts/accountsView.ts";

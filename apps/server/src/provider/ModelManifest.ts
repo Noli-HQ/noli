@@ -1,4 +1,6 @@
-import { ModelCapabilities, TrimmedNonEmptyString, type ProviderDriverKind } from "@noli/contracts";
+import { TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
+import { ModelCapabilities } from "@noli/contracts/model";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

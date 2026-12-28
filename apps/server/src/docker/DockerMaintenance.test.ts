@@ -1,10 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import {
-  DEFAULT_DOCKER_CLEANUP_RULES,
-  DOCKER_CLEANUP_OFF,
-  ProjectId,
-  ThreadId,
-} from "@noli/contracts";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_DOCKER_CLEANUP_RULES, DOCKER_CLEANUP_OFF } from "@noli/contracts/docker";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

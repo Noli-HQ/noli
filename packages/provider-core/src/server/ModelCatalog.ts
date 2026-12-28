@@ -1,4 +1,6 @@
-import type { ModelCapabilities, ProviderDriverKind, ServerProviderModel } from "@noli/contracts";
+import type { ModelCapabilities } from "@noli/contracts/model";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProviderModel } from "@noli/contracts/server";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 

@@ -6,19 +6,21 @@
 import {
   AUTO_EFFORT_CHOICE_ID,
   autoChoseLevel,
+  effortRank,
+  pickedRunModelSelection,
   type AutoEffortCap,
   type AutoEffortReason,
-  effortRank,
-  isCompactionCommandMessage,
-  type ModelSelection,
-  type OrchestrationV2Run,
   type OrchestrationV2RunAutoEffort,
+} from "@noli/contracts/autoSelection";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { SelectProviderOptionDescriptor } from "@noli/contracts/model";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import {
+  isCompactionCommandMessage,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
-  pickedRunModelSelection,
-  type ProjectId,
-  type SelectProviderOptionDescriptor,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import type { ServerProvider } from "@noli/contracts/server";
 import { autoEffortOptionId, onAutoEffort } from "@noli/shared/autoEffort";
 import { modelSelectionsEqual } from "@noli/shared/model";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";

@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { readCustomModelEntries } from "@noli/shared/model";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@noli/shared/nodeRuntime";
@@ -88,7 +88,7 @@ const makeLocalAcpAdapter = Effect.fn("makeLocalAcpAdapter")(function* (
   ): Effect.Effect<
     AcpSessionRuntime.AcpSessionRuntime["Service"],
     EffectAcpErrors.AcpError,
-    ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
+    ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   > =>
     Effect.gen(function* () {
       const { processEnvironment, ...runtimeInput } = input;

@@ -1,8 +1,6 @@
-import type {
-  ComposerContextClipboardFragment,
-  ScopedThreadRef,
-  ThreadPullRequestLink,
-} from "@noli/contracts";
+import type { ComposerContextClipboardFragment } from "@noli/contracts/composerContextClipboard";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ThreadPullRequestLink } from "@noli/contracts/threadPullRequest";
 import { threadContextRecord } from "@noli/shared/composerContextReferences";
 import { formatThreadLink } from "@noli/shared/threadLinks";
 

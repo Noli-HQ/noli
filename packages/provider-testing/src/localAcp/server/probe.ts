@@ -4,14 +4,13 @@ import {
   ACP_SESSION_CURSOR_MAX_LENGTH,
   AcpListProvidersResult,
   AcpOperationError,
-  type AcpListSessionsResult,
   AcpProbeResult,
+  type AcpListSessionsResult,
   type AcpProbeAuthMethod,
   type AcpProbeModel,
-  type ProviderInstanceId,
-  type ServerProviderSkill,
-  type ServerProviderSlashCommand,
-} from "@noli/contracts";
+} from "@noli/contracts/acpSessions";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProviderSkill, ServerProviderSlashCommand } from "@noli/contracts/server";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

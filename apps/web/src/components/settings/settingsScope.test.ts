@@ -1,5 +1,5 @@
 import { selectCheckoutAxis } from "./settingsScopeAxis";
-import { EnvironmentId, ProjectId } from "@noli/contracts";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import type {

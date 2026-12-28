@@ -2,8 +2,9 @@ import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
 import { scopedSettingsTargetMember } from "./scopedSettings";
-import { AuthSettingsWriteScope } from "@noli/contracts";
-import { EnvironmentId, type NoliProjectFileScript } from "@noli/contracts";
+import { AuthSettingsWriteScope } from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { NoliProjectFileScript } from "@noli/contracts/noliProjectFile";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,

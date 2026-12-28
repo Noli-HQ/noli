@@ -1,9 +1,9 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   PullRequestDetailView,
   PullRequestRef,
   PullRequestConversationThread,
-} from "@noli/contracts";
+} from "@noli/contracts/pullRequest";
 import { canResolvePullRequestThread } from "@noli/client-runtime/pull-request-editing";
 import { useMessages, msg, useGT } from "gt-react";
 import { useState } from "react";

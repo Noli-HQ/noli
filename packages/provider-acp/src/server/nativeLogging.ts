@@ -1,4 +1,5 @@
-import type { ProviderDriverKind, ThreadId } from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { causeErrorTag } from "@noli/shared/observability";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";

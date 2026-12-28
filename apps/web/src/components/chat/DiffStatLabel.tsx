@@ -4,6 +4,14 @@ import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
 import { DiffStatBar } from "../motion/DiffStatBar";
 
+let compactFormat: { locale: string | undefined; format: Intl.NumberFormat } | undefined;
+function compactDiffFormat(locale: string | undefined): Intl.NumberFormat {
+  if (compactFormat === undefined || compactFormat.locale !== locale) {
+    compactFormat = { locale, format: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }) };
+  }
+  return compactFormat.format;
+}
+
 function formatCompactDiffCount(value: number, decimal: Intl.NumberFormat): string {
   if (value < 1000) return decimal.format(value);
   if (value < 999_500) {
@@ -25,7 +33,7 @@ function formatCompactDiffCount(value: number, decimal: Intl.NumberFormat): stri
 export function useDiffTotalFormat(): (count: number) => string {
   const locale = useFormattingLocale();
   const exact = new Intl.NumberFormat(locale);
-  const decimal = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+  const decimal = compactDiffFormat(locale);
   return (count) =>
     count < 100_000 ? exact.format(count) : formatCompactDiffCount(count, decimal);
 }
@@ -38,7 +46,7 @@ export const DiffStatLabel = memo(function DiffStatLabel(props: {
 }) {
   const { additions, deletions, className, layout = "aligned" } = props;
   const gt = useGT();
-  const decimal = new Intl.NumberFormat(useFormattingLocale(), { maximumFractionDigits: 1 });
+  const decimal = compactDiffFormat(useFormattingLocale());
   return (
     <span
       role="group"

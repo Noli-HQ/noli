@@ -1,9 +1,6 @@
-import type {
-  AuthClientSession,
-  DesktopBridge,
-  DesktopWslState,
-  EnvironmentId,
-} from "@noli/contracts";
+import type { AuthClientSession } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DesktopBridge, DesktopWslState } from "@noli/contracts/ipc";
 import type { TimestampFormat } from "@noli/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import type { ServerClientSessionRecord } from "~/environments/primary";

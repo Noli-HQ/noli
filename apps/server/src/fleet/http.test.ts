@@ -1,10 +1,10 @@
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import {
-  AuthAccessWriteScope,
   FLEET_GATED_CAPABILITIES,
   FLEET_REPLICA_MAX_BODY_BYTES,
   type FleetReplicaRequest,
-  WS_METHODS,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

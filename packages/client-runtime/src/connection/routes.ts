@@ -178,3 +178,14 @@ export function isDirectUploadConnection(
     return false;
   }
 }
+
+export type IndirectUploadRoute = "other";
+
+export function indirectUploadRoute(
+  connection: Pick<PreparedConnection, "target" | "httpBaseUrl"> | null,
+  tailscalePeer = false,
+): IndirectUploadRoute | null {
+  return connection === null || isDirectUploadConnection(connection, tailscalePeer)
+    ? null
+    : "other";
+}

@@ -1,4 +1,5 @@
-import { EnvironmentId, meshPeerLinkUrl, ThreadId, TurnItemId } from "@noli/contracts";
+import { EnvironmentId, ThreadId, TurnItemId } from "@noli/contracts/baseSchemas";
+import { meshPeerLinkUrl } from "@noli/contracts/peerLink";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentPresentation } from "./connection/presentation.ts";

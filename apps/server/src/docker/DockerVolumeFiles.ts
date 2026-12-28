@@ -15,7 +15,7 @@ import {
   type DockerVolumeFilesInput,
   type DockerVolumeListing,
   type DockerVolumeRef,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

@@ -1,4 +1,4 @@
-import { effortRank } from "@noli/contracts";
+import { effortRank } from "@noli/contracts/autoSelection";
 
 import { AUTO_EFFORT_MIN_CONFIDENCE, capLevel } from "../../apps/server/src/routing/AutoEffort.ts";
 

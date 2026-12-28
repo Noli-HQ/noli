@@ -1,8 +1,6 @@
-import type {
-  ExecutionEnvironmentCapabilities,
-  ThreadId,
-  ThreadPullRequestKey,
-} from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@noli/contracts/environment";
+import type { ThreadPullRequestKey } from "@noli/contracts/threadPullRequest";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { normalizeThreadPullRequestKey } from "./threadPullRequests.ts";
 

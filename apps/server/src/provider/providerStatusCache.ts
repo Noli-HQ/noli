@@ -1,8 +1,8 @@
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
-  type ProviderInstanceId,
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
-} from "@noli/contracts";
+} from "@noli/contracts/server";
 import { withModelLabels } from "@noli/shared/model";
 import { causeErrorTag } from "@noli/shared/observability";
 import * as Effect from "effect/Effect";
@@ -35,6 +35,7 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "claudeAgent",
   "cursor",
   "opencode",
+  "githubCopilot",
   "antigravity",
   "fx",
   "kiro",
@@ -79,9 +80,10 @@ export const hydrateCachedProvider = (input: {
   }
 
   const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
+  const models = mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models);
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
-    models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
+    models,
     installed: input.cachedProvider.installed,
     version: input.cachedProvider.version,
     status: input.cachedProvider.status,
@@ -89,6 +91,9 @@ export const hydrateCachedProvider = (input: {
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
+    // Not from a probe of this run. An older build can have saved it without an endpoint marker,
+    // so analytics does not trust its model names. The first probe replaces it.
+    modelsIncomplete: true,
   };
 
   return input.cachedProvider.message

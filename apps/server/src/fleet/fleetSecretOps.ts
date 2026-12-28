@@ -2,7 +2,8 @@
  * `fleet.secrets` operations, after Noli's `secrets_sync::SecretOp`. Only public keys, leases,
  * ciphertext, status and vetoes are serialised; plaintext has no schema here.
  */
-import { AccountId, FLEET_MAX_AUTHORS, FleetOpId } from "@noli/contracts";
+import { AccountId } from "@noli/contracts/accounts";
+import { FLEET_MAX_AUTHORS, FleetOpId } from "@noli/contracts/fleet";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 

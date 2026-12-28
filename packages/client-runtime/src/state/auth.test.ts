@@ -1,4 +1,4 @@
-import { AuthSessionId } from "@noli/contracts";
+import { AuthSessionId } from "@noli/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 

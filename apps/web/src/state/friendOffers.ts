@@ -1,12 +1,8 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import {
-  EnvironmentId,
-  EnvironmentAuthorizationError,
-  FriendsAction,
-  FriendsError,
-  GuestShareId,
-} from "@noli/contracts";
+import { EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import { EnvironmentId, GuestShareId } from "@noli/contracts/baseSchemas";
+import { FriendsAction, FriendsError } from "@noli/contracts/friends";
 import {
   advanceShareOffer,
   canAdvanceShareOffer,

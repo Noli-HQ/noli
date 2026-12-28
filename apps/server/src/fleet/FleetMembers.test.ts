@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import type { FleetDomain } from "@noli/contracts";
+import type { FleetDomain } from "@noli/contracts/fleet";
 
 import * as FleetJournal from "./FleetJournal.ts";
 import { fleetRelayClosure } from "./FleetMembers.ts";

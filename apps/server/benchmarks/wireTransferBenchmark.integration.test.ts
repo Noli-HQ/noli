@@ -4,62 +4,68 @@ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { AuthOrchestrationReadScope } from "@noli/contracts/auth";
 import {
-  AuthOrchestrationReadScope,
   AuthSessionId,
   CheckpointId,
   CheckpointScopeId,
   CommandId,
-  EnvironmentAuthenticatedAuth,
-  EnvironmentAuthenticatedPrincipal,
-  EnvironmentHttpApi,
   EnvironmentId,
   EventId,
   MessageId,
   NodeId,
+  ProjectId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type IsoDateTime,
+} from "@noli/contracts/baseSchemas";
+import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
+} from "@noli/contracts/environment";
+import {
+  EnvironmentAuthenticatedAuth,
+  EnvironmentAuthenticatedPrincipal,
+  EnvironmentHttpApi,
+  type EnvironmentOrchestrationShellSnapshotQuery,
+  type EnvironmentOrchestrationThreadBoundedSnapshotQuery,
+  type EnvironmentOrchestrationThreadHistoryQuery,
+} from "@noli/contracts/environmentHttp";
+import type {
+  VcsStatusLocalResult,
+  VcsStatusRemoteResult,
+  VcsStatusStreamEvent,
+} from "@noli/contracts/git";
+import type { ModelCapabilities } from "@noli/contracts/model";
+import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ShellResumable,
   OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadHistoryPage,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderThreadId,
-  ProviderTurnId,
-  PullRequestDiffResult,
-  RunId,
-  SERVER_SETTINGS_DEFAULTS_DIGEST,
-  SourceControlProviderKind,
-  ThreadId,
-  TurnItemId,
-  WS_METHODS,
-  type EnvironmentOrchestrationShellSnapshotQuery,
-  type EnvironmentOrchestrationThreadBoundedSnapshotQuery,
-  type EnvironmentOrchestrationThreadHistoryQuery,
-  type IsoDateTime,
-  type ModelCapabilities,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2SubscribeShellInput,
   type OrchestrationV2SubscribeThreadInput,
   type OrchestrationV2ThreadStreamItem,
-  type ProjectEntry,
-  type PullRequestDiffInput,
-  type ResourceMonitorProcessSample,
-  type ResourceMonitorSnapshotEvent,
-  type ReviewDiffPreviewResult,
-  type ServerConfigStreamEvent,
-  type ServerProvider,
-  type TerminalAttachStreamEvent,
-  type VcsStatusLocalResult,
-  type VcsStatusRemoteResult,
-  type VcsStatusStreamEvent,
-  type WsSubscribeServerConfigRpc,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import type { ProjectEntry } from "@noli/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { PullRequestDiffResult, type PullRequestDiffInput } from "@noli/contracts/pullRequest";
+import type {
+  ResourceMonitorProcessSample,
+  ResourceMonitorSnapshotEvent,
+} from "@noli/contracts/resourceTelemetry";
+import type { ReviewDiffPreviewResult } from "@noli/contracts/review";
+import { WS_METHODS, type WsSubscribeServerConfigRpc } from "@noli/contracts/rpc";
+import type { ServerConfigStreamEvent, ServerProvider } from "@noli/contracts/server";
+import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@noli/contracts/settings";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
+import type { TerminalAttachStreamEvent } from "@noli/contracts/terminal";
 import { KEYBINDINGS_DEFAULTS_DIGEST } from "@noli/shared/keybindings";
 import * as PtyAdapter from "@noli/shared/PtyAdapter";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
@@ -77,7 +83,8 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as RpcServer from "effect/rpc/RpcServer";
-import { HttpRouter, HttpServer } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
@@ -152,7 +159,9 @@ const CLIENT_SHELL_OPT_INS = {
   omitOlderSettled: "1",
   compactShell: "1",
   compactIds: "1",
-} satisfies Required<Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom">>;
+} satisfies Required<
+  Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom" | "eventLogId">
+>;
 const CLIENT_THREAD_SUBSCRIPTION = {
   requestCompletionMarker: true,
   acceptBoundedSnapshot: true,
@@ -165,7 +174,9 @@ const CLIENT_THREAD_SUBSCRIPTION = {
   acceptTextDeltas: true,
   acceptPrunedOffWindowMessages: true,
   acceptHistoryGap: true,
-} satisfies Required<Omit<OrchestrationV2SubscribeThreadInput, "threadId" | "afterSequence">>;
+} satisfies Required<
+  Omit<OrchestrationV2SubscribeThreadInput, "eventLogId" | "threadId" | "afterSequence">
+>;
 const CLIENT_SHELL_SUBSCRIPTION = {
   requestCompletionMarker: true,
   omitIdleSubagents: true,
@@ -176,7 +187,7 @@ const CLIENT_SHELL_SUBSCRIPTION = {
 } satisfies Required<
   Omit<
     OrchestrationV2SubscribeShellInput,
-    "afterSequence" | "httpSnapshotFallback" | "knownProjectIdentities"
+    "eventLogId" | "afterSequence" | "httpSnapshotFallback" | "knownProjectIdentities"
   >
 >;
 const CLIENT_SERVER_CONFIG_OPT_INS = {
@@ -195,7 +206,9 @@ const CLIENT_SERVER_CONFIG_OPT_INS = {
   providerStatusDeltas: true,
   modelCapabilityProfiles: true,
   checkStampDeltas: true,
-} satisfies Required<typeof WsSubscribeServerConfigRpc.payloadSchema.Type>;
+} satisfies Required<
+  Omit<typeof WsSubscribeServerConfigRpc.payloadSchema.Type, "knownConfigDigest">
+>;
 
 const query = (optIns: Readonly<Record<string, string>>) => new URLSearchParams(optIns).toString();
 const CLIENT_BOUNDED_QUERY = query(CLIENT_BOUNDED_OPT_INS);

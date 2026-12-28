@@ -1,23 +1,24 @@
 import { runAtomCommand } from "@noli/client-runtime/state/runtime";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  ClientSettingsSchema,
-  type EnvironmentId,
   FLEET_PORTABLE_CLIENT_SETTINGS,
+  fleetClientSettingName,
+  fleetViewCapable,
   type FleetPortableClientSetting,
   type FleetSetClientSettingsInput,
   type FleetView,
-  fleetClientSettingName,
-  fleetViewCapable,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import {
   type ClientSettings,
   type ClientSettingsPatch,
   DEFAULT_CLIENT_SETTINGS,
+  ClientSettingsSchema,
 } from "@noli/contracts/settings";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import {
   readLocalStorageValue,

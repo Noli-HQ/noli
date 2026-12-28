@@ -1,12 +1,11 @@
 // oxlint-disable effecttsgo/node-builtin-import -- HTTP runs over an already authenticated Mesh socket.
 import * as NodeHttp from "node:http";
+import { GuestShareId } from "@noli/contracts/baseSchemas";
+import { FriendAssetChunk, type FriendsError } from "@noli/contracts/friends";
 import {
-  FriendAssetChunk,
   GUEST_PENDING_MESSAGE_LIMIT,
   GUEST_RESOLVED_MESSAGE_LIMIT,
-  GuestShareId,
-  type FriendsError,
-} from "@noli/contracts";
+} from "@noli/contracts/guestShare";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";

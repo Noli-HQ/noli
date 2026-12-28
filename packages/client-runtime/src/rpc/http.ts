@@ -1,7 +1,8 @@
 import { MarkedText, markedTextEnglish, translatableMessage } from "../errors/translatable.ts";
-import { msg } from "gt-i18n";
+import { msg, type Msg } from "gt-i18n";
+import { CLIENT_CAPABILITIES_QUERY_PARAM } from "@noli/contracts/environment";
+import type { EnvironmentScopeRequiredError } from "@noli/contracts/environmentConnectHttp";
 import {
-  CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
   type EnvironmentAuthInvalidError,
@@ -9,8 +10,7 @@ import {
   type EnvironmentOperationForbiddenError,
   type EnvironmentRequestInvalidError,
   type EnvironmentResourceNotFoundError,
-  type EnvironmentScopeRequiredError,
-} from "@noli/contracts";
+} from "@noli/contracts/environmentHttp";
 import * as HttpObservability from "@noli/shared/httpObservability";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -18,7 +18,10 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 import { clientCapabilitiesParam } from "../connection/compatibility.ts";
@@ -80,6 +83,26 @@ export class RemoteEnvironmentAuthTimeoutError extends Schema.TaggedError<Remote
 }
 
 const isRemoteEnvironmentAuthTimeoutError = Schema.is(RemoteEnvironmentAuthTimeoutError);
+const isUnansweredRequest = Schema.is(
+  Schema.Union([RemoteEnvironmentAuthTimeoutError, RemoteEnvironmentAuthFetchError]),
+);
+const isUnexpectedAnswer = Schema.is(
+  Schema.Union([RemoteEnvironmentAuthUndeclaredStatusError, RemoteEnvironmentAuthInvalidJsonError]),
+);
+
+/**
+ * A request to `environment` that failed on the way, without the address and status its error is
+ * worded with. Null for an error the environment itself explained.
+ */
+export const environmentRequestFailure = (
+  error: unknown,
+  environment: string,
+): string | Msg | null =>
+  isUnansweredRequest(error)
+    ? msg`${{ environment }} didn't answer.`
+    : isUnexpectedAnswer(error)
+      ? msg`${{ environment }} gave an unexpected answer.`
+      : null;
 
 export type RemoteEnvironmentRequestError =
   | EnvironmentRequestInvalidError

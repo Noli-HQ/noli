@@ -2,10 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthStandardClientScopes,
-  type AuthEnvironmentScope,
-  EnvironmentHttpApi,
   MCP_PEER_LINK_SOFTWARE_ID,
-} from "@noli/contracts";
+  type AuthEnvironmentScope,
+} from "@noli/contracts/auth";
+import { EnvironmentHttpApi } from "@noli/contracts/environmentHttp";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

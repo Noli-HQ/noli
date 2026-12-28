@@ -1,5 +1,5 @@
 import type { SDKAssistantMessageError, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts";
+import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

@@ -1,11 +1,7 @@
-import {
-  ANY_ACCOUNT_DRIVERS,
-  accountIdOfInstance,
-  anyAccountInstanceId,
-  PROVIDER_DISPLAY_NAMES,
-  type ServerProvider,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import { ANY_ACCOUNT_DRIVERS, anyAccountInstanceId } from "@noli/contracts/accountRouting";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import { PROVIDER_DISPLAY_NAMES } from "@noli/contracts/model";
+import type { ServerProvider, ServerProviderModel } from "@noli/contracts/server";
 
 const cache = new WeakMap<ReadonlyArray<ServerProvider>, ReadonlyArray<ServerProvider>>();
 

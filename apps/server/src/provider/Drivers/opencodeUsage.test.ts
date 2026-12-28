@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { AccountId, accountInstanceId, DEFAULT_SERVER_SETTINGS } from "@noli/contracts";
+import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";

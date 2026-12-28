@@ -1,5 +1,8 @@
-import type { HostPressure, HostPressureLevel } from "@noli/contracts";
-import { worstHostPressureLevel } from "@noli/contracts";
+import {
+  type HostPressure,
+  type HostPressureLevel,
+  worstHostPressureLevel,
+} from "@noli/contracts/resourceTelemetry";
 
 import { BRAILLE_CELL } from "@noli/shared/brand/braille";
 import { HOST_TRACE_CELLS, meterColumnX, sparklineLevels } from "@noli/shared/brand/meter";

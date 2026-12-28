@@ -1,4 +1,4 @@
-import { AcpRegistryOperationError } from "@noli/contracts";
+import { AcpRegistryOperationError } from "@noli/contracts/acpRegistry";
 import * as AcpRegistrySupport from "@noli/provider-acp-registry/server/AcpRegistrySupport";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";

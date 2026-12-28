@@ -10,7 +10,7 @@ import type {
   DesktopCaptureConfigApplied,
   DesktopCaptureConfigPreview,
   DesktopCaptureConfigRequest,
-} from "@noli/contracts";
+} from "@noli/contracts/ipc";
 import {
   captureConfigKeys,
   editCaptureConfig,

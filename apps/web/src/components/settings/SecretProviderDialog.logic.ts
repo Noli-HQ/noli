@@ -1,9 +1,9 @@
+import { SecretProviderId } from "@noli/contracts/secretReference";
 import {
-  SecretProviderId,
   SecretProviderKind,
   SecretProviderLabel,
   type SecretProviderConfig,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 import {
   OnePasswordSecretProviderConfig,
   type OnePasswordAccount,

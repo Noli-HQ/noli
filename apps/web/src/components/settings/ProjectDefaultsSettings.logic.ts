@@ -1,4 +1,6 @@
-import type { ModelSelection, ProjectId, ServerProvider } from "@noli/contracts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ServerProvider } from "@noli/contracts/server";
 import type { UnifiedSettings } from "@noli/contracts/settings";
 import { mSource, msg } from "gt-react";
 

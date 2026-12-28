@@ -3,6 +3,7 @@ import { translatableDetail } from "../errors/translatable.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -316,6 +317,7 @@ export class EnvironmentSupervisor extends Context.Service<
     /** Socket that is synchronizing initial config; lets shell sync pipeline on open. */
     readonly openingSession?: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession.RpcSession>>;
     readonly prepared: SubscriptionRef.SubscriptionRef<Option.Option<PreparedConnection>>;
+    readonly closed?: Effect.Effect<void>;
     readonly connect: Effect.Effect<void>;
     readonly disconnect: Effect.Effect<void>;
     readonly retryNow: Effect.Effect<void>;
@@ -356,6 +358,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     network: targetNetwork(yield* connectivity.status),
   };
   const intent = yield* Ref.make(initialIntent);
+  const closed = yield* Deferred.make<void>();
   const signals = yield* Queue.unbounded<SupervisorSignal>();
   const resetRetryState = yield* Ref.make(false);
   const probeUnanswered = yield* Ref.make(false);
@@ -1594,7 +1597,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   // Registered before the fibers below so closing the scope interrupts them first.
   // A loop still running when the queue shuts down would report that as a failure.
   yield* Effect.addFinalizer(() =>
-    Queue.shutdown(signals).pipe(Effect.andThen(dropReplacement), Effect.andThen(clearLease)),
+    Queue.shutdown(signals).pipe(
+      Effect.andThen(Deferred.succeed(closed, undefined)),
+      Effect.andThen(dropReplacement),
+      Effect.andThen(clearLease),
+    ),
   );
   // A defect in a background listener would otherwise end it for good, silently.
   // Untraced: a span here would stay open for the supervisor's whole lifetime.
@@ -1731,6 +1738,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const updateEntry = (next: ConnectionCatalogEntry) => Ref.set(currentEntry, next);
 
   return EnvironmentSupervisor.of({
+    closed: Deferred.await(closed),
     target,
     state,
     session,

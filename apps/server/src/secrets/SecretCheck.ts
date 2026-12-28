@@ -1,4 +1,5 @@
-import type { SecretReference, SecretSourceCheckResult } from "@noli/contracts";
+import type { SecretReference } from "@noli/contracts/secretReference";
+import type { SecretSourceCheckResult } from "@noli/contracts/settingsSecretValue";
 import * as SecretResolver from "@noli/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

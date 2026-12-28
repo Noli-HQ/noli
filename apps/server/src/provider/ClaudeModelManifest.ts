@@ -1,4 +1,4 @@
-import { TrimmedNonEmptyString } from "@noli/contracts";
+import { TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
 import { compareSemverVersions, parseSemver } from "@noli/shared/semver";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

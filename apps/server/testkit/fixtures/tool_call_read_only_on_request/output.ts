@@ -1,5 +1,8 @@
 import { assert } from "@effect/vitest";
-import type { OrchestrationV2TurnItem, ProviderReplayTranscript } from "@noli/contracts";
+import type {
+  OrchestrationV2TurnItem,
+  ProviderReplayTranscript,
+} from "@noli/contracts/orchestrationV2";
 
 import type { OrchestratorV2ScenarioResult } from "../../OrchestratorScenario.ts";
 import {

@@ -1,10 +1,7 @@
-import {
-  ProviderOptionDescriptor,
-  type ProviderInstanceId,
-  type ServerProvider,
-  type ServerProviderModel,
-  type ServerSettings,
-} from "@noli/contracts";
+import { ProviderOptionDescriptor } from "@noli/contracts/model";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@noli/contracts/server";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { createModelCapabilities } from "@noli/shared/model";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";

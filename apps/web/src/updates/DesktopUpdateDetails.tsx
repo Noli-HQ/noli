@@ -1,4 +1,4 @@
-import type { DesktopUpdateView } from "@noli/contracts";
+import type { DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import { CircleCheckIcon, XIcon } from "lucide-react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import type { ReactNode } from "react";

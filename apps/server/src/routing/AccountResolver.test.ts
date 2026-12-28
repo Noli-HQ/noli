@@ -1,11 +1,6 @@
-import {
-  AccountId,
-  type AccountRecord,
-  accountInstanceId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

@@ -1,4 +1,4 @@
-import type { ScopedProjectRef, ScopedThreadRef } from "@noli/contracts";
+import type { ScopedProjectRef, ScopedThreadRef } from "@noli/contracts/environment";
 import { scopedThreadKey } from "@noli/client-runtime/environment";
 
 import { type DraftId, useComposerDraftStore } from "../composerDraftStore";

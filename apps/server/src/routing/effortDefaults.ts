@@ -1,10 +1,8 @@
 /** What `auto` effort is when nothing rates the task: the model's own default level. */
-import {
-  AUTO_EFFORT_CHOICE_ID,
-  type ModelSelection,
-  type SelectProviderOptionDescriptor,
-  type ServerProvider,
-} from "@noli/contracts";
+import { AUTO_EFFORT_CHOICE_ID } from "@noli/contracts/autoSelection";
+import type { SelectProviderOptionDescriptor } from "@noli/contracts/model";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ServerProvider } from "@noli/contracts/server";
 import { DEFAULT_VARIANT_CHOICE_ID } from "@noli/shared/model";
 
 /**

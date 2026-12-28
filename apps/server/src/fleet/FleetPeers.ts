@@ -2,11 +2,11 @@ import {
   FLEET_ACTIVE_DOMAINS,
   FLEET_DEFAULT_GROUP,
   FLEET_POLICY_DOMAIN,
-  type FleetBootstrap,
-  type FleetRefusal,
   fleetMachineIdOf,
   fleetMachineTransports,
-} from "@noli/contracts";
+  type FleetBootstrap,
+  type FleetRefusal,
+} from "@noli/contracts/fleet";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

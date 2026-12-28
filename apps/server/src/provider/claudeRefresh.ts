@@ -1,4 +1,5 @@
-import { type AccountId, ClaudeSettings } from "@noli/contracts";
+import type { AccountId } from "@noli/contracts/accounts";
+import { ClaudeSettings } from "@noli/contracts/settings";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";

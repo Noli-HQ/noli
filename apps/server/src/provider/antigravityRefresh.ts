@@ -4,7 +4,7 @@
  * the client renews only a token it believes expired, and only for an authenticated request, so
  * the profile's copy is marked due and `usage --json`, its cheapest such request, runs the exchange.
  */
-import type { AccountId } from "@noli/contracts";
+import type { AccountId } from "@noli/contracts/accounts";
 import { collectUint8StreamText } from "@noli/provider-core/server/collectStreamText";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSpawnCommand } from "@noli/shared/shell";

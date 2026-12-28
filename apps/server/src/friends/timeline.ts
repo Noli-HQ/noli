@@ -1,13 +1,13 @@
-import {
-  type ChatAttachment,
-  ProjectId,
-  ProviderInstanceId,
-  type OrchestrationV2ThreadStreamItem as Entry,
-  type OrchestrationV2TurnItem as Item,
-  type OrchestrationV2ThreadProjection as Projection,
-  type OrchestrationV2DomainEvent as Event,
-  type OrchestrationV2ThreadHistoryPage as Page,
-} from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type {
+  OrchestrationV2ThreadStreamItem as Entry,
+  OrchestrationV2TurnItem as Item,
+  OrchestrationV2ThreadProjection as Projection,
+  OrchestrationV2DomainEvent as Event,
+  OrchestrationV2ThreadHistoryPage as Page,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { mcpAppFromToolItem } from "@noli/shared/toolOutput";
 
 function sharedAttachment(file: ChatAttachment): ChatAttachment {

@@ -11,7 +11,7 @@ Noli runs agent threads per project with live, structured activity: turns, tool 
 
 Download it from [Noli Releases](https://github.com/Noli-HQ/noli/releases). [What 0.2.0 adds, changes and leaves out](./docs/releases/v0.2.0.md) compares it with the version it is based on.
 
-Noli is licensed under AGPL-3.0-only, with an additional permission. It is based on the MIT-licensed source of T3 Code (v0.1.17). It is unofficial and is not affiliated with, endorsed by or maintained by T3 Tools, Inc. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
+Noli is licensed under AGPL-3.0-only, with an additional permission. It is based on the MIT-licensed source of T3 Code (v0.1.18). It is unofficial and is not affiliated with, endorsed by or maintained by T3 Tools, Inc. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
 
 ## Systems
 

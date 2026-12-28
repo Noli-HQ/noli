@@ -20,8 +20,9 @@ import type {
   SpeechTranscriptionOptions,
   SpeechStreamText,
   EnvironmentSpeechStatus,
-} from "@noli/contracts";
-import type { CloudSpeechModelId, CloudSpeechProvider } from "@noli/contracts";
+  CloudSpeechModelId,
+  CloudSpeechProvider,
+} from "@noli/contracts/speech";
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";

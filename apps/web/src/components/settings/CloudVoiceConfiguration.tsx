@@ -15,22 +15,24 @@ import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
+} from "@noli/contracts/auth";
+import type { SecretProviderId } from "@noli/contracts/secretReference";
+import type { VoiceTranscriptionDestination } from "@noli/contracts/settings";
+import { isSecretReference, type SettingsSecretValue } from "@noli/contracts/settingsSecretValue";
+import {
   CloudSpeechApiKey,
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   CLOUD_SPEECH_LABELS,
   CLOUD_SPEECH_PROVIDER_NAMES,
-  isSecretReference,
   type CloudSpeechModel,
   type CloudSpeechProvider,
-  type SecretProviderId,
-  type SettingsSecretValue,
-  type VoiceTranscriptionDestination,
-} from "@noli/contracts";
+} from "@noli/contracts/speech";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { HttpClient } from "effect/http";
-import { Atom, AsyncResult } from "effect/reactivity";
+import type * as HttpClient from "effect/http/HttpClient";
+import * as Atom from "effect/reactivity/Atom";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useId, useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {

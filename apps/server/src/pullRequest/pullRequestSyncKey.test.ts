@@ -1,4 +1,6 @@
-import { ProjectId, SourceControlProviderKind, type RepositoryIdentity } from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@noli/contracts/environment";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import { describe, expect, it } from "vite-plus/test";
 
 import { pullRequestSyncKey } from "./pullRequestSyncKey.ts";

@@ -4,7 +4,7 @@ import {
   type FleetOperation,
   type FleetUnsignedOperation,
   decodeFleetEnvelope,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";

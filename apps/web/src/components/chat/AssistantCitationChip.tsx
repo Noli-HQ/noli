@@ -1,5 +1,6 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
-import type { AssistantCitation, ResponseContextRecord } from "@noli/contracts";
+import type { AssistantCitation } from "@noli/contracts/assistantCitations";
+import type { ResponseContextRecord } from "@noli/contracts/composerContext";
 import {
   assistantCitationLabel,
   serializeAssistantCitation,

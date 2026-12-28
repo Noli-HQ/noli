@@ -1,5 +1,6 @@
-import { EnvironmentId, ProjectId, type ProjectCloneSnapshot } from "@noli/contracts";
-import type { Atom } from "effect/reactivity";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ProjectCloneSnapshot } from "@noli/contracts/projectClone";
+import type * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -77,6 +78,7 @@ describe("addProjectToMachine", () => {
     const added = addProjectToMachine(
       {
         source: { environmentId: EnvironmentId.make("source"), cwd: "/src/repo" },
+        base64: false,
         subdirectory: "",
         target: { environmentId: EnvironmentId.make("target"), label: "Target" },
         projectId: ProjectId.make("project-requested"),

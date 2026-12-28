@@ -1,4 +1,4 @@
-import type { DesktopBridge } from "@noli/contracts";
+import type { DesktopBridge } from "@noli/contracts/ipc";
 
 const FALLBACK_TRIAGE_COMMAND = "npx noli triage";
 const ISSUE_URL = "https://github.com/noli-hq/noli/issues/new";

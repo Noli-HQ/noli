@@ -1,5 +1,5 @@
 // This fork removed the forge app sign-in; the service keeps only starring.
-import type { SourceControlStarredInput } from "@noli/contracts";
+import type { SourceControlStarredInput } from "@noli/contracts/sourceControl";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

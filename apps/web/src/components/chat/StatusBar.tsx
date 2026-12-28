@@ -1,5 +1,6 @@
 import type { ThreadCostAmount, ThreadStatsDisplay } from "@noli/client-runtime/state/thread-stats";
-import type { EnvironmentId, ScopedThreadRef } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { formatLocale, formatUsd } from "@noli/shared/usageFormat";
 import { part, plural, useGT } from "gt-react";
 import { use } from "react";

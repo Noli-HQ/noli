@@ -3,7 +3,7 @@
  * the bound account's access-only profile, git's HTTPS helper per bound host, no host forge tokens.
  * Profiles are rewritten on a credential change; clients read them per call, so sessions follow.
  */
-import type { AccountForgeKind, AccountId } from "@noli/contracts";
+import type { AccountForgeKind, AccountId } from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import type { ManagedCliTool } from "@noli/source-control-core/server/ManagedCli";
 import * as Context from "effect/Context";

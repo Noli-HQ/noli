@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthSettingsWriteScope,
-  type EnvironmentId,
-  type SkillDetail,
-  type SkillFile,
-  type SkillOperation,
-  type SkillsInstallInput,
-  type SkillsState,
-} from "@noli/contracts";
+import { AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type {
+  SkillDetail,
+  SkillFile,
+  SkillOperation,
+  SkillsInstallInput,
+  SkillsState,
+} from "@noli/contracts/skills";
 import type { AtomCommandResult } from "@noli/client-runtime/state/runtime";
 import { useMessages } from "gt-react";
 

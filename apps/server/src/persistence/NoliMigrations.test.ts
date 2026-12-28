@@ -98,7 +98,10 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         assert.isTrue(yield* hasPendingMigrations());
-        assert.deepStrictEqual(yield* runMigrations(), upstreamAfter135);
+        assert.deepStrictEqual(yield* runMigrations(), [
+          ...upstreamAfter135,
+          ...noliMigrationManifest.slice(7),
+        ]);
 
         assert.deepStrictEqual(
           yield* ledger("effect_sql_migrations"),
@@ -134,10 +137,10 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
         // An older build opened meanwhile deletes the name it knows.
         yield* fs.remove(`${file}.pre-migration-v142`);
         yield* unblockUpgrade;
-        assert.deepStrictEqual(
-          yield* runMigrations(),
-          Migrations.migrationManifest.filter(([id]) => id > 143),
-        );
+        assert.deepStrictEqual(yield* runMigrations(), [
+          ...Migrations.migrationManifest.filter(([id]) => id > 143),
+          ...noliMigrationManifest.slice(7),
+        ]);
         assert.deepStrictEqual(yield* copies, [COPY]);
         assert.strictEqual(yield* copyHead(COPY), 142);
         assert.isFalse(yield* hasPendingMigrations());
@@ -195,6 +198,59 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
         // The next upgrade takes its own copy; this one still holds the previous build's data.
         assert.deepStrictEqual(yield* copies, [COPY]);
         assert.strictEqual(yield* copyHead(COPY), 142);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("upgrades a staging database with the Friends index at 165", () =>
+    Effect.gen(function* () {
+      const { layer, file } = yield* onDisk();
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* legacyDatabase();
+        yield* runMigrations({ toMigrationInclusive: 164 });
+        yield* (yield* Effect.promise(() => import("./NoliMigrations/008_SharedThreads.ts")))
+          .default;
+        yield* sql`
+          INSERT INTO effect_sql_migrations (migration_id, created_at, name)
+          VALUES (165, '2026-12-27 00:00:00', 'SharedThreads')
+        `;
+      }).pipe(Effect.provide(layer));
+      yield* checkDatabaseFile(file);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        assert.isTrue(yield* hasPendingMigrations());
+        // Stop just after upstream took 165. Both ledger heads still have their original numbers.
+        yield* sql`
+          CREATE TRIGGER stop_at_166 BEFORE INSERT ON effect_sql_migrations
+          WHEN NEW.migration_id = 166 BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+        `;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(runMigrations())));
+        assert.deepStrictEqual((yield* ledger("effect_sql_migrations")).at(-1), [
+          165,
+          "ProviderTurnUsageIndex",
+        ]);
+        yield* sql`DROP TRIGGER stop_at_166`;
+        yield* runMigrations();
+        assert.deepStrictEqual(
+          yield* ledger("effect_sql_migrations"),
+          Migrations.migrationManifest,
+        );
+        assert.deepStrictEqual(yield* ledger("noli_migrations"), noliMigrationManifest);
+        assert.lengthOf(
+          yield* sql`
+          SELECT name FROM sqlite_schema WHERE type = 'index'
+          AND name IN ('orchestration_v2_shared_threads', 'orchestration_v2_projection_provider_turns_usage_idx')
+        `,
+          2,
+        );
+        const backup = yield* ledger("effect_sql_migrations").pipe(
+          Effect.provide(
+            NodeSqliteClient.layer({ filename: `${file}.pre-migration-v165`, readonly: true }),
+          ),
+        );
+        assert.deepStrictEqual(backup.at(-1), [165, "SharedThreads"]);
+        assert.isFalse(yield* hasPendingMigrations());
       }).pipe(Effect.provide(layer));
     }),
   );

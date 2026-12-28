@@ -1,13 +1,12 @@
-import {
-  isRuntimeModeAbove,
-  type DockerApprovalAsk,
-  type DockerPolicy,
-  type DockerPolicyRule,
-  type DockerPolicyRules,
-  type DockerRuleMode,
-  type ProjectId,
-  type RuntimeMode,
-} from "@noli/contracts";
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type {
+  DockerApprovalAsk,
+  DockerPolicy,
+  DockerPolicyRule,
+  DockerPolicyRules,
+  DockerRuleMode,
+} from "@noli/contracts/docker";
+import { isRuntimeModeAbove, type RuntimeMode } from "@noli/contracts/providerPolicy";
 
 import {
   isWindowsDriveRoot,

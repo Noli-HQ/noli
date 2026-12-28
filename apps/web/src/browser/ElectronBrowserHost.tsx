@@ -1,11 +1,8 @@
 import { parseScopedThreadKey } from "@noli/client-runtime/environment";
-import {
-  AuthPreviewOperateScope,
-  type DesktopPreviewBridge,
-  type DesktopPreviewOpenLinkEvent,
-  type EnvironmentId,
-  FILL_PREVIEW_VIEWPORT,
-} from "@noli/contracts";
+import { AuthPreviewOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DesktopPreviewBridge, DesktopPreviewOpenLinkEvent } from "@noli/contracts/ipc";
+import { FILL_PREVIEW_VIEWPORT } from "@noli/contracts/preview";
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@noli/client-runtime/state/runtime";
 import { type ComponentProps, useState } from "react";

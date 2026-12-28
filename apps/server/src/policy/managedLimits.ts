@@ -1,4 +1,5 @@
-import type { ManagedPolicyClient, ManagedPolicyDocument, ServerAuthPolicy } from "@noli/contracts";
+import type { ServerAuthPolicy } from "@noli/contracts/auth";
+import type { ManagedPolicyClient, ManagedPolicyDocument } from "@noli/contracts/managedPolicy";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

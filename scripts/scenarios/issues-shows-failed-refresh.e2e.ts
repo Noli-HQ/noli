@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import type { IssueDetail, IssueRef } from "@noli/contracts";
+import type { IssueDetail, IssueRef } from "@noli/contracts/issue";
 import { expect } from "e2e";
 
 import { test, WEB } from "./noli.ts";

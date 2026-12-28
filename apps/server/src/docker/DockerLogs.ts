@@ -1,4 +1,4 @@
-import { DOCKER_LOG_BYTES_MAX, type DockerLogsChunk } from "@noli/contracts";
+import { DOCKER_LOG_BYTES_MAX, type DockerLogsChunk } from "@noli/contracts/docker";
 import * as Stream from "effect/Stream";
 
 /** Followed output is sent at most this often, so a chatty container costs one message per window. */

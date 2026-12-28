@@ -8,10 +8,10 @@ import {
   type AccountRecord,
   AccountsRpcError,
   accountDriverKind,
-  AuthProvidersManageScope,
-  type EnvironmentId,
   isMachineLocalAccountEndpoint,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
+import { AuthProvidersManageScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";

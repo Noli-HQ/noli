@@ -12,15 +12,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { mergeUsage } from "@noli/shared/usageMerge";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  EnvironmentId,
   ProviderDriverKind,
-  type ProviderInstanceConfig,
   ProviderInstanceId,
-  UsageDay,
-  type UsageSummary,
-  type UsageSummaryInput,
-} from "@noli/contracts";
+  type ProviderInstanceConfig,
+} from "@noli/contracts/providerInstance";
+import { UsageDay, type UsageSummary, type UsageSummaryInput } from "@noli/contracts/usage";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

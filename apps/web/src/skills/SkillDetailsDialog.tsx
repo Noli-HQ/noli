@@ -1,4 +1,5 @@
-import type { EnvironmentId, SkillDetail, SkillFile } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SkillDetail, SkillFile } from "@noli/contracts/skills";
 import { formatAttachmentSize } from "@noli/client-runtime/state/attachments";
 import { T, useMessages } from "gt-react";
 import { useRef, useState } from "react";

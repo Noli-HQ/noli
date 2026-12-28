@@ -1,10 +1,10 @@
+import { GuestShareId } from "@noli/contracts/baseSchemas";
 import {
-  GuestShareId,
   waitingSuggestions,
   type FriendsAction,
   type FriendsState,
   type FriendListing,
-} from "@noli/contracts";
+} from "@noli/contracts/friends";
 import { readOnly } from "@noli/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";

@@ -4,9 +4,8 @@ import {
   ThreadId,
   type EnvironmentId as EnvironmentIdType,
   type ProjectId as ProjectIdType,
-  type ScopedProjectRef,
-  type ScopedThreadRef,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@noli/contracts/environment";
 
 export function scopeProjectRef(
   environmentId: EnvironmentIdType,

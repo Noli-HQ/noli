@@ -1,4 +1,4 @@
-import type { DesktopUpdateView } from "@noli/contracts";
+import type { DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

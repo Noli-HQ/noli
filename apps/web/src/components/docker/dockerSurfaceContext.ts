@@ -1,9 +1,6 @@
-import {
-  AuthSettingsWriteScope,
-  AuthTerminalOperateScope,
-  type DockerResourceScope,
-  type EnvironmentId,
-} from "@noli/contracts";
+import { AuthSettingsWriteScope, AuthTerminalOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { DockerResourceScope } from "@noli/contracts/docker";
 import { createContext, use, useSyncExternalStore } from "react";
 
 import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";

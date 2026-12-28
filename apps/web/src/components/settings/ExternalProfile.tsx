@@ -1,12 +1,10 @@
 import * as Schema from "effect/Schema";
-import { SourceControlLoginKind } from "@noli/contracts";
+import { AuthTerminalOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SourceControlProfile } from "@noli/contracts/settings";
+import type { SourceControlProviderDiscoveryItem } from "@noli/contracts/sourceControl";
+import { SourceControlLoginKind } from "@noli/contracts/terminal";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthTerminalOperateScope,
-  type SourceControlProfile,
-  type EnvironmentId,
-  type SourceControlProviderDiscoveryItem,
-} from "@noli/contracts";
 import { useGT, useMessages, msg } from "gt-react";
 import { useEnvironmentQuery } from "../../state/query";
 import { sourceControlEnvironment } from "../../state/sourceControl";

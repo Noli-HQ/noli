@@ -1,4 +1,5 @@
-import { AuthFilesystemWriteScope, EnvironmentId, ProjectId } from "@noli/contracts";
+import { AuthFilesystemWriteScope } from "@noli/contracts/auth";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 import { describe, it } from "@effect/vitest";
 
 import type { EnvironmentProject } from "../src/state/models.ts";

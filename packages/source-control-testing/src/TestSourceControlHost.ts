@@ -1,12 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { GitCommandError } from "@noli/contracts/git";
 import {
   DEFAULT_SERVER_SETTINGS,
-  GitCommandError,
   type ServerSettings,
   type ServerSettingsPatch,
-  VcsProcessExitError,
-  VcsProcessSpawnError,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import { VcsProcessExitError, VcsProcessSpawnError } from "@noli/contracts/vcs";
 import { applyServerSettingsPatch } from "@noli/shared/serverSettings";
 import * as ManagedCli from "@noli/source-control-core/server/ManagedCli";
 import * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
@@ -74,9 +73,10 @@ export const layer = (
   Layer.effectContext(
     Effect.gen(function* () {
       const settings = yield* Ref.make(options.settings ?? DEFAULT_SERVER_SETTINGS);
-      const update = (patch: ServerSettingsPatch) =>
-        Ref.updateAndGet(settings, (current) => applyServerSettingsPatch(current, patch));
-
+      const update = (patch: ServerSettingsPatch, guard?: (current: ServerSettings) => boolean) =>
+        Ref.updateAndGet(settings, (current) =>
+          guard && !guard(current) ? current : applyServerSettingsPatch(current, patch),
+        );
       const host = SourceControlHost.SourceControlHost.of({
         ...(options.projectOf
           ? { projectOf: options.projectOf, remoteProject: options.projectOf }

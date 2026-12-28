@@ -1,12 +1,8 @@
-import {
-  AuthProvidersManageScope,
-  accountDriverKind,
-  accountInstanceId,
-  type EnvironmentId,
-  ProviderDriverKind,
-  type ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import { accountDriverKind, accountInstanceId } from "@noli/contracts/accounts";
+import { AuthProvidersManageScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import {
   isAtomCommandInterrupted,

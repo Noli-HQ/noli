@@ -1,13 +1,9 @@
-import type { SourceControlLoginKind } from "@noli/contracts";
+import { AuthTerminalOperateScope } from "@noli/contracts/auth";
+import { ThreadId, type EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ServerConfig, ServerProvider } from "@noli/contracts/server";
+import type { SourceControlLoginKind } from "@noli/contracts/terminal";
 import { Button } from "../ui/button";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import {
-  AuthTerminalOperateScope,
-  ThreadId,
-  type EnvironmentId,
-  type ServerConfig,
-  type ServerProvider,
-} from "@noli/contracts";
 import { scopeThreadRef } from "@noli/client-runtime/environment";
 import { T, useGT, Var } from "gt-react";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";

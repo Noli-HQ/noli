@@ -1,17 +1,16 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import type { McpServerConfig } from "@noli/contracts/agentTools";
 import {
-  DEFAULT_SERVER_SETTINGS,
   FLEET_ACCOUNTS_DOMAIN,
   FLEET_GATED_CAPABILITIES,
   FLEET_POLICY_DOMAIN,
   type FleetDesiredValue,
   type FleetEnvelope,
-  type ManagedPolicyDocument,
-  type McpServerConfig,
-  type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import type { ManagedPolicyDocument } from "@noli/contracts/managedPolicy";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";

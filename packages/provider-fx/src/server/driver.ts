@@ -1,4 +1,4 @@
-import { TextGenerationError } from "@noli/contracts";
+import { TextGenerationError } from "@noli/contracts/git";
 import { FxSettings } from "../settings.ts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import type * as SecureRandom from "effect/crypto/SecureRandom";

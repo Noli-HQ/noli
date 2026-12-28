@@ -1,27 +1,28 @@
 import { RegistryContext } from "@effect/atom-react";
+import { AccountId, type AccountRecord } from "@noli/contracts/accounts";
 import {
-  AccountId,
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   AuthTerminalOperateScope,
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type AccountRecord,
   type AuthSessionState,
-  type FleetView,
-  type ManagedToolKey,
-  type ManagedToolOperation,
-  type ManagedToolStatus,
-  type ManagedToolsState,
-  type ProviderAuthState,
-  type ServerProvider,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetView } from "@noli/contracts/fleet";
+import type {
+  ManagedToolKey,
+  ManagedToolOperation,
+  ManagedToolStatus,
+  ManagedToolsState,
+} from "@noli/contracts/managedTools";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderAuthState } from "@noli/contracts/providerSetup";
+import type { ServerProvider } from "@noli/contracts/server";
 import { useLocation } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { userEvent } from "vite-plus/test/browser";
 import { expect, it, vi } from "vite-plus/test";
 

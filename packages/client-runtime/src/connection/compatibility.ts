@@ -9,8 +9,8 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   type ExecutionEnvironmentDescriptor,
-  type MeshUpdateRequired,
-} from "@noli/contracts";
+} from "@noli/contracts/environment";
+import type { MeshUpdateRequired } from "@noli/contracts/mesh";
 
 import { ConnectionBlockedError, type ConnectionVersionSkew } from "./model.ts";
 

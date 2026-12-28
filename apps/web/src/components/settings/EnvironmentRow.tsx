@@ -1,5 +1,5 @@
 import { isMeshConnectionTarget } from "@noli/client-runtime/connection";
-import type { EnvironmentMachineKind } from "@noli/contracts";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import { mSource, msg, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 

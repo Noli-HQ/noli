@@ -1,4 +1,4 @@
-import { type EditorId, MESH_SSH_EDITOR_IDS } from "@noli/contracts";
+import { type EditorId, MESH_SSH_EDITOR_IDS } from "@noli/contracts/editor";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";

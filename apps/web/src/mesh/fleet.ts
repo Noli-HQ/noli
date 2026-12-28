@@ -1,6 +1,8 @@
 import { createFleetEnvironmentAtoms } from "@noli/client-runtime/state/fleet";
-import type { EnvironmentId, FleetView } from "@noli/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { FleetView } from "@noli/contracts/fleet";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 

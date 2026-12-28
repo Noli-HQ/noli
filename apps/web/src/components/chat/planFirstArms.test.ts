@@ -1,4 +1,4 @@
-import { ProviderInstanceId } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { createModelSelection } from "@noli/shared/model";
 import { expect, it } from "vite-plus/test";
 

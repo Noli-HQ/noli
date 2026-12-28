@@ -3,7 +3,10 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 
-import { DesktopAppActivationResponse, type DesktopAppActivationRequest } from "@noli/contracts";
+import {
+  DesktopAppActivationResponse,
+  type DesktopAppActivationRequest,
+} from "@noli/contracts/desktopAppActivation";
 import {
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
   type DesktopAppControlAddress,

@@ -1,10 +1,6 @@
-import {
-  isProviderAvailable,
-  type ProviderAuthInteraction,
-  type ProviderAuthState,
-  type ServerProvider,
-  type ServerSettings,
-} from "@noli/contracts";
+import type { ProviderAuthInteraction, ProviderAuthState } from "@noli/contracts/providerSetup";
+import { isProviderAvailable, type ServerProvider } from "@noli/contracts/server";
+import type { ServerSettings } from "@noli/contracts/settings";
 
 import { isProviderSetupFailure } from "./providerReadiness.logic";
 import { isBrokenVersion, welcomeAgentState } from "./welcomePage.logic";

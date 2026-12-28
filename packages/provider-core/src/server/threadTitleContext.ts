@@ -1,9 +1,9 @@
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
 import {
-  type ChatAttachment,
   isCompactionCommandMessage,
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import { assistantCitationsToPlainText } from "@noli/shared/assistantCitations";
 import { isAttachmentOnlyBootstrapPrompt } from "@noli/shared/composerContextReferences";
 import { voiceMessageDuration } from "@noli/shared/speech";

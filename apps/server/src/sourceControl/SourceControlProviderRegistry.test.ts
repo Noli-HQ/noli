@@ -1,5 +1,8 @@
 import { repositoryOwner } from "./profileEnvironment.ts";
-import { ProjectId, SourceControlProviderKind } from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
+import { VcsProcessSpawnError } from "@noli/contracts/vcs";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,7 +15,6 @@ import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { DEFAULT_SERVER_SETTINGS, VcsProcessSpawnError } from "@noli/contracts";
 import type {
   SourceControlCliDiscoverySpec,
   SourceControlManagedCliDiscoverySpec,

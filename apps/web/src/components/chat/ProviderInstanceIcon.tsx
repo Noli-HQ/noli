@@ -8,7 +8,7 @@ import {
   providerInstanceTabMetrics,
 } from "@noli/client-runtime/state/provider-instance-display";
 
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import {
   AnthropicIcon,
   AntigravityIcon,

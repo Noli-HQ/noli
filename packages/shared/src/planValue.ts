@@ -3,7 +3,7 @@
  * monthly plan price prorated to the period. Only known costs count; any unpriced or partly
  * priced turn marks the value and the ratio as a floor.
  */
-import type { FleetUsagePlanValue, FleetUsagePlanValues } from "@noli/contracts";
+import type { FleetUsagePlanValue, FleetUsagePlanValues } from "@noli/contracts/fleetUsage";
 
 const AVERAGE_MONTH_MS = 30.4375 * 24 * 3_600_000;
 

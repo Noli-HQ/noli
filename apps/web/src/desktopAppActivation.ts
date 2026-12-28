@@ -1,14 +1,11 @@
 import { openFriends } from "./state/friends";
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type {
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
   DesktopAppActivationResponse,
-  EnvironmentId,
-  ExecutionEnvironmentPlatformOs,
-  ProjectId,
-  ScopedProjectRef,
-  ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopAppActivation";
+import type { ExecutionEnvironmentPlatformOs, ScopedProjectRef } from "@noli/contracts/environment";
 
 export interface DesktopAppActivationProject {
   readonly id: ProjectId;

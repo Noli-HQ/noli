@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ProviderCredentials } from "@noli/provider-core/server/ProviderHost";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Deferred from "effect/Deferred";

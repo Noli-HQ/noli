@@ -1,4 +1,4 @@
-import { WS_METHODS } from "@noli/contracts";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,

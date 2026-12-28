@@ -1,4 +1,5 @@
-import type { AccountRecord, ServerProvider } from "@noli/contracts";
+import type { AccountRecord } from "@noli/contracts/accounts";
+import type { ServerProvider } from "@noli/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 

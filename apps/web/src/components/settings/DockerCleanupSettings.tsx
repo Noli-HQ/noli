@@ -6,7 +6,7 @@ import {
   type DockerFate,
   type DockerFateKind,
 } from "@noli/client-runtime/docker/fate";
-import type { DockerCleanupRules } from "@noli/contracts";
+import type { DockerCleanupRules } from "@noli/contracts/docker";
 import { resolveDockerCleanup } from "@noli/shared/projectSettings";
 import { T, useGT } from "gt-react";
 

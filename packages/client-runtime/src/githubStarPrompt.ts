@@ -1,4 +1,5 @@
-import { type EnvironmentId, SourceControlProviderKind } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 
 // The GitHub star prompt's rules, shared by every client: when to ask, what counts as a
 // dismissal, and which servers still need one written.

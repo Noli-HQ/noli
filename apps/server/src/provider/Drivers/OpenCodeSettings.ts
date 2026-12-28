@@ -1,4 +1,6 @@
-import { AccountEndpoint, CustomModelSetting, makeProviderSettingsSchema } from "@noli/contracts";
+import { AccountEndpoint } from "@noli/contracts/accounts";
+import { CustomModelSetting } from "@noli/contracts/model";
+import { makeProviderSettingsSchema } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

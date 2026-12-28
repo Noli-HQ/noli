@@ -1,4 +1,4 @@
-import { MessageId, ProjectId, ThreadId } from "@noli/contracts";
+import { MessageId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import { isMacPlatform } from "@noli/shared/keybindings";
 import { normalizeSearchText } from "@noli/shared/searchRanking";
 import { type CxOptions, cx } from "class-variance-authority";

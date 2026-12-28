@@ -3,7 +3,8 @@
  * §5.4). Installing and updating belong to `ManagedTools`; there is no PATH lookup and no
  * user-set binary.
  */
-import { ProviderDriverKind, type ServerProviderCompatibilityAdvisory } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProviderCompatibilityAdvisory } from "@noli/contracts/server";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

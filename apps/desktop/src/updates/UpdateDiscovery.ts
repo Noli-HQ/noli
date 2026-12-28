@@ -5,7 +5,7 @@
 import * as Schema from "effect/Schema";
 import { msg } from "gt-i18n";
 
-import type { DesktopUpdateOffer } from "@noli/contracts";
+import type { DesktopUpdateOffer } from "@noli/contracts/desktopUpdate";
 import * as UpdateFeed from "@noli/shared/updateFeed";
 import {
   UpdateManifestError,

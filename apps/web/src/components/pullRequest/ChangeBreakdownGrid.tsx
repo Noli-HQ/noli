@@ -1,5 +1,5 @@
 import { formatDiffCount } from "@noli/client-runtime/diff-count";
-import type { PullRequestChangeBreakdown } from "@noli/contracts";
+import type { PullRequestChangeBreakdown } from "@noli/contracts/pullRequest";
 import { msg, useGT, useMessages, type Msg } from "gt-react";
 
 const KIND_LABELS = {

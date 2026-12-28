@@ -1,4 +1,4 @@
-import type { ManagedToolsState } from "@noli/contracts";
+import type { ManagedToolsState } from "@noli/contracts/managedTools";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SubscriptionRef from "effect/SubscriptionRef";

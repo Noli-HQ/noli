@@ -1,4 +1,5 @@
-import { ProviderInstanceId, RoutingPolicy } from "@noli/contracts";
+import { RoutingPolicy } from "@noli/contracts/accountRouting";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 

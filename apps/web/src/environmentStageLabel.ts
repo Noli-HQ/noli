@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { DesktopAppStageLabel } from "@noli/contracts";
+import type { DesktopAppStageLabel } from "@noli/contracts/ipc";
 
 import { APP_STAGE_LABEL } from "./branding";
 import { resolveServerBackedAppStageLabel } from "./branding.logic";

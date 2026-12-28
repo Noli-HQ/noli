@@ -1,11 +1,11 @@
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import {
-  type EnvironmentMachineKind,
   FLEET_ACTIVE_DOMAINS,
+  fleetPeerProblemExcludes,
   type FleetDomain,
   type FleetView,
-  type MeshStatus,
-  fleetPeerProblemExcludes,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import type { MeshStatus } from "@noli/contracts/mesh";
 
 /** What the map draws: who can use whom, or how one category of sharing flows. */
 export type MeshMapLayer = "control" | FleetDomain;

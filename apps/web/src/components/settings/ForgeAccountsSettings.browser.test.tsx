@@ -1,11 +1,7 @@
-import {
-  type AccountRecord,
-  AccountId,
-  EnvironmentId,
-  ProjectId,
-  type ServerSettings,
-} from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { type AccountRecord, AccountId } from "@noli/contracts/accounts";
+import { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ServerSettings } from "@noli/contracts/settings";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

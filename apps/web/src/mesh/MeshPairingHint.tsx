@@ -1,4 +1,4 @@
-import { encodeMeshPairingHint } from "@noli/contracts";
+import { encodeMeshPairingHint } from "@noli/contracts/mesh";
 import { T, useGT } from "gt-react";
 import { type ComponentType, useEffect, useState } from "react";
 

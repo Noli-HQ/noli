@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
-import { CommandId, EnvironmentId, ProviderInstanceId, ThreadId } from "@noli/contracts";
+import { CommandId, EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
