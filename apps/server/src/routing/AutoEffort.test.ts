@@ -719,6 +719,7 @@ describe("heldEffort", () => {
     })) as unknown as ReadonlyArray<OrchestrationV2Run>;
     const turnItems = all.map((run) => ({
       type: "user_message",
+      inputIntent: "turn_start",
       runId: run.id,
       messageId: run.userMessageId,
       ordinal: run.ordinal,

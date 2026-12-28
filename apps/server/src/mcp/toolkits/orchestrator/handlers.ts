@@ -278,12 +278,12 @@ const handlers = {
         return yield* service.readThread(scope, { ...input, threadId });
       }),
     ),
-    (_input, _environmentId, read) =>
-      Effect.map(McpInvocationContext.McpInvocationContext, (scope) =>
-        scope.threadGroups !== true && "recentRuns" in read
-          ? { ...read, thread: withoutGroup(read.thread) }
-          : read,
-      ),
+    (input, _environmentId, read) =>
+      Effect.map(McpInvocationContext.McpInvocationContext, (scope) => {
+        if (!("recentRuns" in read)) return read;
+        const page = OrchestratorMcpService.threadReadPageFor(scope, input, read);
+        return scope.threadGroups === true ? page : { ...page, thread: withoutGroup(page.thread) };
+      }),
   ),
   noli_thread_update: McpToolAccess.writesThreads(
     (input) => [input.threadId],
