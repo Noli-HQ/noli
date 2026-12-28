@@ -53,10 +53,10 @@ describe("isDirectRouteRequest", () => {
       direct: true,
     },
     {
-      route: "Tailscale Serve",
+      route: "a loopback proxy forwarding a tailnet address",
       peer: "127.0.0.1",
       headers: { "x-forwarded-for": "100.101.102.103" },
-      direct: true,
+      direct: false,
     },
     // cloudflared reaches the server on loopback, so only its headers show the tunnel.
     {
