@@ -257,6 +257,10 @@ export type SidebarListMarker =
   | "snoozed-header"
   | "settled-header";
 
+export function sidebarGroupRowId(section: SidebarSection, groupId: string) {
+  return `group:${section}:${groupId}`;
+}
+
 export function sidebarMarkerId(marker: SidebarListMarker): string {
   return `${SIDEBAR_MARKER_PREFIX}${marker}`;
 }

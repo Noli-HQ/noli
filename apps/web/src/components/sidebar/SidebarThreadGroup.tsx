@@ -47,6 +47,7 @@ import { projectIconTintClassName } from "../../projectIconColors";
 import {
   animateSidebarLayoutChanges,
   resolveThreadLastVisitedAt,
+  sidebarGroupRowId,
   type SidebarSection,
   type ThreadGroupDestination,
 } from "../Sidebar.logic";
@@ -158,7 +159,7 @@ function sidebarOutlines(
   for (const [section, threads] of sections) {
     for (const [groupId, members] of threadGroups(threads)) {
       const keys = members.map((t) => scopedThreadKey(scopeThreadRef(t.environmentId, t.id)));
-      const id = `group:${section}:${groupId}`;
+      const id = sidebarGroupRowId(section, groupId);
       const group = members[0]!.group!;
       const icon = groupIcons.get(groupId);
       const outline = {

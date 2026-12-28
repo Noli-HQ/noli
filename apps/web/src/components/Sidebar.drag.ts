@@ -5,6 +5,7 @@ import {
   sidebarListItemId,
   sidebarDropItems,
   sidebarMarkerId,
+  sidebarGroupRowId,
   type SidebarDropTarget,
   type SidebarListItem,
   type SidebarListMarker,
@@ -278,8 +279,31 @@ export function createSidebarSortingStrategy(input: {
     const heading = group[index - 1];
     if (target.section === "settled" && heading?.kind === "group" && heading.group !== target.group)
       index -= 1;
+    if (index < 0) index = group.length;
+    const returningGroup =
+      active.kind === "thread" &&
+      (active.section === "snoozed" || active.section === "settled") &&
+      target.section === "active"
+        ? active.group
+        : undefined;
+    // The first member back from a shelf brings its heading back, even when collapsed.
+    if (
+      returningGroup &&
+      !group.some((row) => row.kind === "group" && row.group === returningGroup) &&
+      !groups.pinned.some((row) => row.kind === "group" && row.group === returningGroup)
+    ) {
+      const loose = group.findIndex((row) => row.kind === "thread" && row.group === undefined);
+      if (loose >= 0) index = Math.min(index, loose);
+      group.splice(index, 0, {
+        kind: "group",
+        key: sidebarGroupRowId("active", returningGroup),
+        group: returningGroup,
+        section: "active",
+      });
+      index++;
+    }
     group.splice(
-      index < 0 ? group.length : index,
+      index,
       0,
       ...block.flatMap((item) =>
         item.kind === "thread" && (item.hidden || (item === active && preview?.hideActive))
@@ -346,8 +370,12 @@ export function createSidebarSortingStrategy(input: {
         (item.section === "pinned" || item.section === "active" || item.section === "working")
           ? cardHeight
           : slimHeight;
-      const moved =
-        item.kind === "thread" && item.key === active.key && active.section !== item.section;
+      // Group members keep the same outline row on both shelves.
+      const changesHeight =
+        !returningGroup &&
+        item.kind === "thread" &&
+        item.key === active.key &&
+        active.section !== item.section;
       if (
         item.kind === "marker" &&
         (item.marker === "pinned-header" || item.marker === "pinned-divider")
@@ -360,7 +388,7 @@ export function createSidebarSortingStrategy(input: {
         ? active.kind === "group"
           ? (rect?.height ?? 0)
           : slimHeight
-        : moved
+        : changesHeight
           ? fallback
           : (rect?.height ?? fallback);
     });

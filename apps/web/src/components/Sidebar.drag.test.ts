@@ -376,6 +376,41 @@ describe("sidebar drag projection", () => {
     expect(closed.get(sidebarMarkerId("friend:demo"))).toEqual(stationary);
   });
 
+  it.each(["settled", "snoozed"] as const)(
+    "reserves the returning heading and any visible %s member",
+    (section) => {
+      const items: SidebarListItem[] = [
+        pinnedHeader,
+        divider,
+        marker("friend:demo"),
+        thread("loose", "active"),
+        section === "settled" ? settledHeader : marker("snoozed-header"),
+        { kind: "group", key: "heading", section, group: "G" },
+        { kind: "thread", key: "returning", section, group: "G" },
+      ];
+      if (section === "snoozed") items.push(settledHeader, marker("settled-placeholder"));
+      const args = layout(items, "returning", "loose");
+      const member = args.rects[args.activeIndex]!;
+      member.height = 54;
+      member.bottom = member.top + member.height;
+      const projection = (hideActive: boolean) =>
+        createSidebarSortingStrategy({
+          items,
+          settledOrder: [],
+          settledExpanded: true,
+          previewDrop: () => ({
+            hideActive,
+            shared: new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
+          }),
+        });
+      const loose = items.findIndex((item) => sidebarListItemId(item) === "loose");
+      const closed = projection(true);
+      expect(closed({ ...args, index: loose })?.y).toBe(37);
+      expect(projection(false)({ ...args, index: loose })?.y).toBe(37 + 55);
+      expect(closed({ ...args, index: loose - 1 })).toEqual(stationary);
+    },
+  );
+
   it("keeps the pinned header above the gap when a lower pin moves to the top", () => {
     const result = preview(
       { items: pinned, settledOrder: [], settledExpanded: true },
