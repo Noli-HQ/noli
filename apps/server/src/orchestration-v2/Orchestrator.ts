@@ -1,5 +1,9 @@
 import * as Result from "effect/Result";
-import { accountScheduleFor, anyAccountDriverOf } from "@noli/contracts/accountRouting";
+import {
+  accountScheduleFor,
+  anyAccountDriverOf,
+  threadRunInstanceId,
+} from "@noli/contracts/accountRouting";
 import { accountIdOfInstance } from "@noli/contracts/accounts";
 import { graphemeSegmenter } from "@noli/shared/graphemes";
 
@@ -3483,7 +3487,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     next: OrchestrationV2ProviderThread,
   ) =>
     next.id !== thread.activeProviderThreadId ||
-    next.providerInstanceId !== thread.modelSelection.instanceId;
+    next.providerInstanceId !== threadRunInstanceId(thread);
 
   // The request id survives completion. Check the effect under the command lock, including retries.
   const pendingRollback = Effect.fn("Orchestrator.pendingRollback")(function* (
@@ -3910,7 +3914,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         activeProviderDiffers ||
         (selectionChanged &&
-          projection.thread.modelSelection.instanceId !== queuedRun.providerInstanceId)
+          threadRunInstanceId(projection.thread) !== queuedRun.providerInstanceId)
       ) {
         projection = yield* readCommandProjection(threadId);
       }
@@ -9551,9 +9555,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const destination = command.modelSelection ?? projection.thread.modelSelection;
     const queuedDestination =
       command.modelSelection === undefined ? queueTailModelSelection(projection) : destination;
+    // The router can still move the turn. Compare the current pick on its last account here
+    // and check the actual destination once routing has finished.
+    const expectedInstance = (selection: ModelSelection) =>
+      selection.instanceId === projection.thread.modelSelection.instanceId
+        ? threadRunInstanceId(projection.thread)
+        : selection.instanceId;
+    const expectedDestination = { ...destination, instanceId: expectedInstance(destination) };
+    const queuedInstance = expectedInstance(queuedDestination);
     // A provider switch or a steer changing models can create a new native thread.
     // Its handoff reaches back to the last delivery on that thread.
-    if (
+    const needsHistory =
       !conversation.certain ||
       (command.idleCompaction === undefined &&
         (projection.contextTransfers.some(
@@ -9575,15 +9587,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ].some(
             (provider) =>
               provider !== undefined &&
-              (provider.providerInstanceId !== destination.instanceId ||
-                provider.providerInstanceId !== queuedDestination.instanceId),
+              (provider.providerInstanceId !== expectedDestination.instanceId ||
+                provider.providerInstanceId !== queuedInstance),
           ) ||
           (command.notification === undefined &&
             command.delegatedCompletion === undefined &&
             projection.runs.some(
-              (run) => isActiveRun(run) && !modelSelectionsEqual(run.modelSelection, destination),
-            ))))
-    ) {
+              (run) =>
+                isActiveRun(run) && !modelSelectionsEqual(run.modelSelection, expectedDestination),
+            ))));
+    if (needsHistory) {
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
     }
     if (command.manualContinuationOfRunId !== undefined) {
@@ -10040,6 +10053,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             routed: resolved.selection,
           });
     const routed = working ?? resolved;
+    if (
+      !needsHistory &&
+      command.idleCompaction === undefined &&
+      routed.selection.instanceId !== expectedDestination.instanceId
+    ) {
+      projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+    }
     if (command.planFirst === true && runPrewalk !== undefined) {
       const planner = yield* providerAdapters
         .get(routed.selection.instanceId)

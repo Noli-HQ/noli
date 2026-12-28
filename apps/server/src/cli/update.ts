@@ -50,7 +50,7 @@ const stepText = (version: string): Record<HeadlessUpdate.UpdateStep, string> =>
   unpack: "Unpacking and checking it...",
   switch: `Switching ~/.local/lib/noli/current to ${version}...`,
   restart: "Restarting the Noli service...",
-  health: `Waiting for the server to report ${version} (up to ${Duration.toMinutes(HeadlessUpdate.HEALTH_TIMEOUT)} minutes; a first start may migrate the database)...`,
+  health: `Waiting for the server to report ${version} (allow ${Duration.toMinutes(HeadlessUpdate.HEALTH_TIMEOUT)} minutes, plus up to ${Duration.toHours(HeadlessUpdate.STARTUP_LIMIT)} hours for database migration)...`,
 });
 
 /** Asks in a terminal; elsewhere only `--yes` answers. */

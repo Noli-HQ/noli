@@ -110,6 +110,8 @@ const adoptLegacyRows = Effect.fn("NoliMigrations.adoptLegacyRows")(function* ()
 const RECORD = "noli_upgrade";
 interface UpgradeRecord {
   readonly fromUpstream: number;
+  // The two migrations numbered 165 have different names. Older upgrade records only have ids.
+  readonly fromName: string | null;
   readonly fromNoli: number;
   readonly toUpstream: number;
   readonly toNoli: number;
@@ -121,12 +123,22 @@ const readRecord = Effect.fn("NoliMigrations.readRecord")(function* () {
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${RECORD}
   `;
   if (tables.length === 0) return undefined;
-  const [record] = yield* sql<UpgradeRecord>`
-    SELECT from_upstream AS fromUpstream, from_noli AS fromNoli,
-      to_upstream AS toUpstream, to_noli AS toNoli
-    FROM ${sql(RECORD)}
-  `;
-  return record;
+  const [row] = yield* sql<{
+    from_upstream: number;
+    from_name?: string | null;
+    from_noli: number;
+    to_upstream: number;
+    to_noli: number;
+  }>`SELECT * FROM ${sql(RECORD)}`;
+  return (
+    row && {
+      fromUpstream: row.from_upstream,
+      fromName: row.from_name ?? null,
+      fromNoli: row.from_noli,
+      toUpstream: row.to_upstream,
+      toNoli: row.to_noli,
+    }
+  );
 });
 
 const writeRecord = Effect.fn("NoliMigrations.writeRecord")(function* (record: UpgradeRecord) {
@@ -137,14 +149,15 @@ const writeRecord = Effect.fn("NoliMigrations.writeRecord")(function* (record: U
       yield* sql`
         CREATE TABLE ${sql(RECORD)} (
           from_upstream INTEGER NOT NULL,
+          from_name TEXT,
           from_noli INTEGER NOT NULL,
           to_upstream INTEGER NOT NULL,
           to_noli INTEGER NOT NULL
         )
       `;
       yield* sql`
-        INSERT INTO ${sql(RECORD)} (from_upstream, from_noli, to_upstream, to_noli)
-        VALUES (${record.fromUpstream}, ${record.fromNoli}, ${record.toUpstream}, ${record.toNoli})
+        INSERT INTO ${sql(RECORD)} (from_upstream, from_name, from_noli, to_upstream, to_noli)
+        VALUES (${record.fromUpstream}, ${record.fromName}, ${record.fromNoli}, ${record.toUpstream}, ${record.toNoli})
       `;
     }),
   );
@@ -229,7 +242,8 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
 ) {
   const work = yield* pendingWork(options.toMigrationInclusive);
   const { recorded, noliId, adopt, toUpstream, noli, record } = work;
-  const fromUpstream = highest(recorded);
+  const head = recorded.at(-1);
+  const fromUpstream = head?.id ?? 0;
   const pending = adopt || work.upstream || noli;
   const finished =
     record !== undefined && !adopt && fromUpstream >= record.toUpstream && noliId >= record.toNoli;
@@ -237,7 +251,7 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
   if (!pending) return [];
 
   // A new database has nothing to lose.
-  if (recorded.length > 0) {
+  if (head !== undefined) {
     // The desktop waits past its readiness budget from this line to the finished one.
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
     // Migrations commit one at a time. A copy taken now, halfway through an interrupted upgrade,
@@ -246,11 +260,14 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
     const interrupted =
       record !== undefined &&
       !finished &&
-      (fromUpstream !== record.fromUpstream || noliId !== record.fromNoli) &&
+      (fromUpstream !== record.fromUpstream ||
+        (record.fromName !== null && head.name !== record.fromName) ||
+        noliId !== record.fromNoli) &&
       (yield* reuseBackup(record.fromUpstream));
     if (!interrupted) yield* backupBeforeMigrating(fromUpstream);
     yield* writeRecord({
       fromUpstream: interrupted ? record.fromUpstream : fromUpstream,
+      fromName: interrupted ? record.fromName : head.name,
       fromNoli: interrupted ? record.fromNoli : noliId,
       toUpstream,
       toNoli: options.toMigrationInclusive === undefined ? latestNoliMigrationId : noliId,
@@ -261,7 +278,14 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
   const executed = [...(yield* Migrations.runMigrations(options))];
   if (noli) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
-    executed.push(...(yield* runNoli({ loader: noliLoader, table: LEDGER })));
+    const applied = yield* runNoli({ loader: noliLoader, table: LEDGER });
+    if (applied.at(-1)?.[0] !== latestNoliMigrationId) {
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message: "Noli migrations did not complete.",
+      });
+    }
+    executed.push(...applied);
   }
   const begun = yield* readRecord();
   if (begun !== undefined) yield* clearRecord(begun);

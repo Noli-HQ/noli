@@ -165,7 +165,7 @@ export function SettingsScopeSentence() {
 function AccessScopeSentence() {
   const { search, selectScope } = useSettingsScope();
   const machine = search.machine === undefined ? null : EnvironmentId.make(search.machine);
-  const { candidates } = useAccessEnvironment(machine);
+  const { candidates, environment } = useAccessEnvironment(machine);
   if (candidates.length < 2) return null;
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-1.5 px-3 text-sm text-muted-foreground sm:px-4">
@@ -173,10 +173,10 @@ function AccessScopeSentence() {
         <T>Showing access for</T>
       </span>
       <EnvironmentScopeMenu
-        value={{ machine: search.machine }}
+        value={{ machine: environment?.environmentId }}
         groups={[]}
         environments={candidates}
-        singleEnvironment={false}
+        singleEnvironment
         onChange={(next) => selectScope({ ...search, machine: next.machine })}
       />
     </p>

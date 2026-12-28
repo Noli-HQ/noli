@@ -492,13 +492,8 @@ function DeleteOldToolCallsRow() {
   const updateSettings = useUpdateScopedSettings();
   const gt = useGT();
   if (
-    scope.kind === "project" ||
-    scope.kind === "checkout" ||
-    connectedEnvironments.length === 0 ||
-    connectedEnvironments.some(
-      (environment) =>
-        environment.serverConfig?.environment.capabilities.deleteOldToolCalls !== true,
-    )
+    scope.kind !== "environment" ||
+    connectedEnvironments[0]?.serverConfig?.environment.capabilities.deleteOldToolCalls !== true
   )
     return null;
   return (

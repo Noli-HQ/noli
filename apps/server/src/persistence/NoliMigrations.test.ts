@@ -204,7 +204,7 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
 
   it.effect("upgrades a staging database with the Friends index at 165", () =>
     Effect.gen(function* () {
-      const { layer, file, copyHead } = yield* onDisk();
+      const { layer, file } = yield* onDisk();
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         yield* legacyDatabase();
@@ -220,6 +220,17 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         assert.isTrue(yield* hasPendingMigrations());
+        // Stop just after upstream took 165. Both ledger heads still have their original numbers.
+        yield* sql`
+          CREATE TRIGGER stop_at_166 BEFORE INSERT ON effect_sql_migrations
+          WHEN NEW.migration_id = 166 BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+        `;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(runMigrations())));
+        assert.deepStrictEqual((yield* ledger("effect_sql_migrations")).at(-1), [
+          165,
+          "ProviderTurnUsageIndex",
+        ]);
+        yield* sql`DROP TRIGGER stop_at_166`;
         yield* runMigrations();
         assert.deepStrictEqual(
           yield* ledger("effect_sql_migrations"),
@@ -233,7 +244,12 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
         `,
           2,
         );
-        assert.strictEqual(yield* copyHead("statev2.sqlite.pre-migration-v165"), 165);
+        const backup = yield* ledger("effect_sql_migrations").pipe(
+          Effect.provide(
+            NodeSqliteClient.layer({ filename: `${file}.pre-migration-v165`, readonly: true }),
+          ),
+        );
+        assert.deepStrictEqual(backup.at(-1), [165, "SharedThreads"]);
         assert.isFalse(yield* hasPendingMigrations());
       }).pipe(Effect.provide(layer));
     }),

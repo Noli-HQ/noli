@@ -192,7 +192,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
 
 /**
  * Sidebar groups. Secrets shows only when some environment's server enables secret providers,
- * Tools when an environment has MCP servers to manage or the Labs gateway on, and Docker only when
+ * Tools when a machine has sent its configuration, and Docker only when
  * a connected machine serves it.
  */
 export function settingsNavGroups(
@@ -749,7 +749,7 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "delete-old-tool-calls",
     title: msg("Delete old tool calls"),
     to: "/settings/labs",
-    scope: "environment-defaults",
+    scope: "environment",
     deleteOldToolCallsOnly: true,
     searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
   },

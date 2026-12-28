@@ -42,6 +42,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
+import { isServerOwnershipHeld } from "../serverOwnership.ts";
 import { isProcessAlive, readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import * as UserService from "../service/UserService.ts";
 
@@ -60,8 +61,8 @@ const VERSION_NAME = /^[0-9A-Za-z+-][0-9A-Za-z.+-]*$/;
 const COPY_MIGRATION_ID = /^\d+$/;
 const ARCHIVE_SUFFIX = ".tar.gz";
 const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
-// A first start may migrate a large database before the server answers.
 export const HEALTH_TIMEOUT = Duration.minutes(15);
+export const STARTUP_LIMIT = Duration.hours(2);
 const PACKAGE_PREFIX_BYTES = 64;
 const RELEASES_URL = `${DEFAULT_FEED_BASES.web}/${UPDATE_REPOSITORY}/releases/latest`;
 
@@ -495,10 +496,29 @@ async function downloadPayload(input: {
 
 const EnvironmentVersion = Schema.Struct({ serverVersion: Schema.String });
 
-const make = Effect.fn("HeadlessUpdate.make")(function* (options: {
+interface HealthOptions {
   readonly healthTimeout: Duration.Input;
   readonly healthInterval: Duration.Input;
-}) {
+}
+
+// Only the update CLI waits here. A server migrating its database owns the directory
+// before it publishes its runtime state. A live server on the wrong version is unhealthy.
+export const waitForServerVersion = Effect.fn("HeadlessUpdate.waitForServerVersion")(function* (
+  reportsVersion: Effect.Effect<boolean>,
+  starting: Effect.Effect<boolean>,
+  options: HealthOptions,
+) {
+  const reported = yield* Effect.gen(function* () {
+    while (!(yield* reportsVersion)) yield* Effect.sleep(options.healthInterval);
+  }).pipe(Effect.timeoutOption(options.healthTimeout));
+  if (Option.isSome(reported)) return true;
+  return yield* Effect.gen(function* () {
+    while (yield* starting) yield* Effect.sleep(options.healthInterval);
+    return yield* reportsVersion;
+  }).pipe(Effect.timeoutOrElse({ duration: STARTUP_LIMIT, orElse: () => Effect.succeed(false) }));
+});
+
+const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -745,13 +765,15 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: {
     Effect.orElseSucceed(() => false),
   );
 
-  /** Polls the running server until it reports `version`, for at most the health timeout. */
-  const waitForVersion = Effect.fn("HeadlessUpdate.waitForVersion")(function* (version: string) {
-    const reported = yield* Effect.gen(function* () {
-      while (!(yield* reportsVersion(version))) yield* Effect.sleep(options.healthInterval);
-    }).pipe(Effect.timeoutOption(options.healthTimeout));
-    return Option.isSome(reported);
-  });
+  const starting = readLiveServerRuntimeState(config.serverRuntimeStatePath).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.map(
+      (state) => Option.isNone(state) && isServerOwnershipHeld(config.serverRuntimeStatePath),
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+  const waitForVersion = (version: string) =>
+    waitForServerVersion(reportsVersion(version), starting, options);
 
   /**
    * The unresolved attempt. One whose version is up after all is over; only a holder of the
@@ -1296,8 +1318,5 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: {
 });
 
 export const layer = (
-  options: {
-    readonly healthTimeout: Duration.Input;
-    readonly healthInterval: Duration.Input;
-  } = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
+  options: HealthOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
 ) => Layer.effect(HeadlessUpdate, make(options));

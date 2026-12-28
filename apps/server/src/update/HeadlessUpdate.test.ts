@@ -19,7 +19,9 @@ import {
   UPDATE_REPOSITORY,
 } from "@noli/shared/updateManifest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -360,6 +362,26 @@ const update = (updates: HeadlessUpdate.HeadlessUpdate["Service"], steps: Array<
   );
 
 describe("HeadlessUpdate", () => {
+  it.effect("extends the health check only while startup is in progress, with a deadline", () =>
+    Effect.gen(function* () {
+      let starting = true;
+      const wait = HeadlessUpdate.waitForServerVersion(
+        Effect.sync(() => !starting),
+        Effect.sync(() => starting),
+        { healthTimeout: "1 minute", healthInterval: "1 minute" },
+      );
+      const slow = yield* wait.pipe(Effect.forkScoped);
+      yield* TestClock.adjust("3 minutes");
+      starting = false;
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Fiber.join(slow)).toBe(true);
+      starting = true;
+      const stuck = yield* wait.pipe(Effect.forkScoped);
+      yield* TestClock.adjust("122 minutes");
+      expect(yield* Fiber.join(stuck)).toBe(false);
+    }),
+  );
+
   it.live("installs a verified release, swaps current and keeps the previous version", () =>
     Effect.gen(function* () {
       const { lib, calls, provide } = yield* Effect.promise(() => fixture());

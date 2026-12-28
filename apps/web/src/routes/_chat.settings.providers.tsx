@@ -37,6 +37,7 @@ function SettingsProvidersRoute() {
   }
   return (
     <ProviderSettingsPanel
+      scoped
       environmentId={environment.environmentId}
       {...(target.instanceId === undefined ? {} : { instanceId: target.instanceId })}
       projectIds={

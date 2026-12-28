@@ -746,7 +746,16 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         );
       }
       if (index === 0 && prefetch) yield* prefetch;
-      executedMigrations.push(...(yield* run({ loader: makeMigrationLoader(id) })));
+      const stepMigrations = yield* run({ loader: makeMigrationLoader(id) });
+      // Effect treats a ledger constraint conflict as a competing migrator and returns [].
+      // This process owns the database. A skipped step must not release the upgrade backup.
+      if (stepMigrations.at(-1)?.[0] !== id) {
+        return yield* new Migrator.MigrationError({
+          kind: "BadState",
+          message: `Database migration ${id} did not complete.`,
+        });
+      }
+      executedMigrations.push(...stepMigrations);
     }
   }).pipe(
     Effect.scoped,

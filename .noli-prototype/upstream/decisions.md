@@ -189,7 +189,7 @@ Format: `- <tag> \`<commit>\` <upstream title>: **keep** | **drop** | **adapt**.
 - v0.1.18 `0d1b253d0` update audio.cpp on first playback and add new voices: **adapt**. System and hosted voices stay available. Local models and alignment downloads wait for a Noli runtime.
 - v0.1.18 `3db8f4d57` update a provider, remove its runtime and reuse saved ChatGPT accounts: **drop**. Mobile clients are maintained separately.
 - v0.1.18 `694b46994` settle and unsettle threads with t3 thread settle/unsettle: **keep**. Thread organization is also available through the local CLI.
-- v0.1.18 `c6c130895` an MCP server's arguments are a list of rows: **keep**. Each argument keeps its own spaces and quoting.
+- v0.1.18 `c6c130895` an MCP server's arguments are a list of rows: **drop**. Noli keeps its per-machine Tools dialog with one argument per line.
 - v0.1.18 `8f7a7374e` remember the pull request comment order: **keep**. The preference stays with the client.
 - v0.1.18 `6b7a0dedb` show who sent each message in t3 thread show --json: **keep**. Local JSON output includes the sender.
 - v0.1.18 `aa52d1a82` remove a project from the settings project list: **keep**. The settings list uses the same removal flow as the project page.
@@ -199,7 +199,7 @@ Format: `- <tag> \`<commit>\` <upstream title>: **keep** | **drop** | **adapt**.
 - v0.1.18 `14b1e5b69` add any provider, on several environments, from the phone: **drop**. Mobile clients are maintained separately.
 - v0.1.18 `7052e3a42` ask for a rating and offer new store releases: **drop**. Mobile clients are maintained separately.
 - v0.1.18 `e97577c6a` see who has access across environments in Settings → Sharing & access: **adapt**. Use the authorized client list and Friends over Mesh.
-- v0.1.18 `d4d66ae42` edit an MCP server that belongs to one project: **adapt**. Keep project overrides on Noli’s per-machine Tools page.
+- v0.1.18 `d4d66ae42` edit an MCP server that belongs to one project: **drop**. Noli’s per-machine Tools page lists project servers without adding the upstream editor.
 - v0.1.18 `cf5449bc4` list each provider account once across environments in Settings → Providers: **drop**. Mobile clients are maintained separately.
 - v0.1.18 `214f9a505` list each MCP server once across environments in Settings → Tools: **drop**. Mobile clients are maintained separately.
 - v0.1.18 `d45092b2d` manage pairing links and connected clients from Settings: **drop**. Mobile clients are maintained separately.

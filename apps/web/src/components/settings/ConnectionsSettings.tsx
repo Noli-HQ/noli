@@ -12,7 +12,6 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
-import { useSearch } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { EllipsisIcon } from "lucide-react";
@@ -26,9 +25,7 @@ import { desktopWslAccessStateAtom, refreshDesktopWslState } from "~/state/deskt
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { environmentCatalog } from "~/connection/catalog";
 import { useBroadcastModeEnabled } from "~/hooks/useBroadcastMode";
-import { textDirection } from "~/textDirection";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { openUseInAnotherApp } from "../mcp/useInAnotherAppDialogStore";
 import { Button } from "../ui/button";
 import { Menu, MenuPopup, MenuTrigger } from "../ui/menu";
@@ -62,6 +59,7 @@ import { MeshSettings } from "./MeshSettings";
 import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
+import { useSettingsScope } from "./SettingsScopeContext";
 import { useAccessEnvironment } from "./useAccessEnvironment";
 
 // Colons are invalid in distro names, keeping picker sentinels collision-free.
@@ -188,77 +186,13 @@ function SessionOnlyNotice({ environmentId }: { readonly environmentId: Environm
 }
 
 function AccessSettings() {
-  const gt = useGT();
-  // A link that names an environment, such as the MCP wizard's, opens the page on it. The
-  // settings layout remounts this page when the link changes.
-  const linkedEnvironmentId = useSearch({
-    strict: false,
-    select: (search) =>
-      typeof search.machine === "string" ? EnvironmentId.make(search.machine) : null,
-  });
-  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(linkedEnvironmentId);
-  const { candidates, environment: accessEnvironment } =
-    useAccessEnvironment(selectedEnvironmentId);
-  const accessEnvironmentId = accessEnvironment?.environmentId ?? null;
+  const { search } = useSettingsScope();
+  const machine = search.machine === undefined ? null : EnvironmentId.make(search.machine);
+  const { environment } = useAccessEnvironment(machine);
+  const accessEnvironmentId = environment?.environmentId ?? null;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const picker =
-    candidates.length > 1 && accessEnvironmentId !== null ? (
-      <div className="flex min-w-0 items-center gap-1.5 px-3 text-sm text-muted-foreground sm:px-4">
-        <span className="shrink-0">
-          <T>Showing access for</T>
-        </span>
-        <Select
-          value={accessEnvironmentId}
-          onValueChange={(next) => {
-            if (next !== null) setSelectedEnvironmentId(next);
-          }}
-        >
-          <SelectTrigger size="sm" className="w-auto max-w-72" aria-label={gt`Environment`}>
-            <SelectValue>
-              {(value: EnvironmentId) => {
-                const environment = candidates.find(
-                  (candidate) => candidate.environmentId === value,
-                );
-                if (!environment) return null;
-                const label = settingsScopeEnvironmentLabel(environment, candidates);
-                return <span dir={textDirection(label)}>{label}</span>;
-              }}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup alignItemWithTrigger={false}>
-            {candidates.map((environment) => {
-              const label = settingsScopeEnvironmentLabel(environment, candidates);
-              return (
-                <SelectItem
-                  hideIndicator
-                  key={environment.environmentId}
-                  value={environment.environmentId}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <EnvironmentMachineIcon
-                      aria-hidden
-                      kind={resolveEnvironmentMachineKind(environment.serverConfig)}
-                      className="size-3.5 shrink-0"
-                    />
-                    <span className="min-w-0 truncate" dir={textDirection(label)}>
-                      {label}
-                    </span>
-                    {environment.connection.phase !== "connected" ? (
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        <T>Offline</T>
-                      </span>
-                    ) : null}
-                  </span>
-                </SelectItem>
-              );
-            })}
-          </SelectPopup>
-        </Select>
-      </div>
-    ) : null;
   return (
     <SettingsPageContainer>
-      {picker}
       {accessEnvironmentId !== null ? (
         <ClientSessions key={accessEnvironmentId} environmentId={accessEnvironmentId} />
       ) : null}

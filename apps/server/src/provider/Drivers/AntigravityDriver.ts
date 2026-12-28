@@ -922,7 +922,8 @@ export const AntigravityDriver: ProviderDriver<
         return yield* makeAntigravityAdapter({
           instanceId,
           selfInvocation,
-          environment: processEnvironment,
+          // Managed commands start in makeRuntime. Omitting this would give the ACP relay the host environment.
+          environment: {},
           makeRuntime,
           withProcess: authFlow.withProcess,
           defaultModel,
