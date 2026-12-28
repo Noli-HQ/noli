@@ -221,6 +221,8 @@ import {
   resolveAdjacentThreadId,
   resolveSidebarSweepKeys,
   resolveSidebarDropTarget,
+  dropHidesThread,
+  type SidebarDropTarget,
   resolveSidebarDropVerb,
   resolveSidebarReorderableThreadKeys,
   shouldCreateNewThreadInCurrentProject,
@@ -380,7 +382,7 @@ function SidebarSortableContext({
   items,
   dragging,
   enabled,
-  sharedAfterDrop,
+  previewDrop,
   settledOrder,
   settledExpanded,
   settledVisibleCount,
@@ -396,7 +398,7 @@ function SidebarSortableContext({
     ? createSidebarSortingStrategy({
         items,
         enabled,
-        sharedAfterDrop,
+        previewDrop,
         settledOrder,
         settledExpanded,
         settledVisibleCount,
@@ -2707,9 +2709,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const draggedKey = dragState?.activeKey;
   const dragActivationY = dragState?.activationY;
-  // What dropping the dragged row on `overId` does. Null when the drop changes nothing.
-  const planDrop = (activeKey: string, overId: string) => {
-    const target = resolveSidebarDropTarget(dropItems, activeKey, overId);
+  const planTarget = (activeKey: string, target: SidebarDropTarget | null) => {
     if (target === null) return null;
     const outline = groupOutlines.get(activeKey);
     if (outline) {
@@ -2796,29 +2796,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     return { target, thread, source, group, plan };
   };
+  const planDrop = (activeKey: string, overId: string) =>
+    planTarget(activeKey, resolveSidebarDropTarget(dropItems, activeKey, overId));
   // Only moved threads get new order keys. Merge shares against those keys just as
   // the inbox will after the drop.
-  const sharedAfterDrop = (activeKey: string, overId: string) => {
-    const drop = planDrop(activeKey, overId);
-    if (!drop) return sharedPlacement.after;
-    const { plan, target } = drop;
+  const previewDrop = (activeKey: string, target: SidebarDropTarget) => {
+    if (!sharedRows.length && !target.collapsedGroup) return null;
+    const drop = planTarget(activeKey, target);
+    if (!drop) return { shared: sharedPlacement.after, hideActive: false };
+    const destinationGroup = (drop.group ? drop.group.to : drop.thread.group)?.id;
+    const hideActive = dropHidesThread(target, destinationGroup, activeKey, routeRowThreadKey);
+    if (!sharedRows.length) return { shared: sharedPlacement.after, hideActive };
+    const { plan } = drop;
     const assigned = new Map(
       plan.kind === "move-active" ? plan.assignments.map(({ id, orderKey }) => [id, orderKey]) : [],
     );
     const projected = new Map<string, string>();
     const firstInGroup = new Map<string, string>();
-    const destinationGroup = (drop.group ? drop.group.to : drop.thread.group)?.id;
     for (const key of target.activeOrder) {
       const order = assigned.get(key) ?? activeKeysById.get(key);
       if (order == null) continue;
       const outline = outlines.get(key);
       const group = key === activeKey ? destinationGroup : outline?.group.id;
       if (group && !firstInGroup.has(group)) firstInGroup.set(group, order);
-      const collapsed = key === activeKey ? target.collapsedGroup : outline?.collapsed;
-      if (collapsed && key !== routeRowThreadKey) continue;
+      if (key === activeKey ? hideActive : outline?.collapsed && key !== routeRowThreadKey)
+        continue;
       projected.set(key, group ? firstInGroup.get(group)! : order);
     }
-    return placeSharedRows(sharedRows, [...projected.keys()], null, projected).after;
+    return {
+      shared: placeSharedRows(sharedRows, [...projected.keys()], null, projected).after,
+      hideActive,
+    };
   };
   const dndCollisionDetection =
     draggedKey === undefined
@@ -4135,7 +4143,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 items={sidebarListItems}
                 dragging={dragState !== null}
                 enabled={!isContextDrag}
-                sharedAfterDrop={dragState && sharedRows.length ? sharedAfterDrop : null}
+                previewDrop={dragState ? previewDrop : null}
                 settledOrder={draggedSettledOrder}
                 settledExpanded={settledShelfExpanded}
                 settledVisibleCount={settledVisibleCount}

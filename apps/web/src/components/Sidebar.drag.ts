@@ -5,6 +5,7 @@ import {
   sidebarListItemId,
   sidebarDropItems,
   sidebarMarkerId,
+  type SidebarDropTarget,
   type SidebarListItem,
   type SidebarListMarker,
   type SidebarSection,
@@ -181,11 +182,14 @@ export function createSidebarCollisionDetection(
 export function createSidebarSortingStrategy(input: {
   items: readonly SidebarListItem[];
   enabled?: boolean;
-  sharedAfterDrop?:
+  previewDrop?:
     | ((
         activeKey: string,
-        overId: string,
-      ) => ReadonlyMap<string | null, readonly { sharedKey: SidebarListMarker }[]>)
+        target: SidebarDropTarget,
+      ) => {
+        hideActive: boolean;
+        shared: ReadonlyMap<string | null, readonly { sharedKey: SidebarListMarker }[]>;
+      } | null)
     | null;
   settledOrder: readonly string[];
   settledExpanded: boolean;
@@ -208,6 +212,7 @@ export function createSidebarSortingStrategy(input: {
     if (!active || active.kind === "marker" || !over || !rects[0]) return [];
     const target = resolveSidebarDropTarget(dropItems, active.key, sidebarListItemId(over));
     if (!target) return [];
+    const preview = input.previewDrop?.(active.key, target);
     // A heading drags its members with it.
     const block: Row[] = [active];
     if (active.kind === "group") {
@@ -277,8 +282,7 @@ export function createSidebarSortingStrategy(input: {
       index < 0 ? group.length : index,
       0,
       ...block.flatMap((item) =>
-        item.kind === "thread" &&
-        (item.hidden || (target.collapsedGroup && item.key !== input.routeThreadKey))
+        item.kind === "thread" && (item.hidden || (item === active && preview?.hideActive))
           ? []
           : [{ ...item, section: target.section }],
       ),
@@ -306,7 +310,7 @@ export function createSidebarSortingStrategy(input: {
     marker("pinned-header");
     projected.push(...groups.pinned);
     marker("pinned-divider");
-    const shared = input.sharedAfterDrop?.(active.key, sidebarListItemId(over));
+    const shared = preview?.shared;
     if (!shared?.size) section("active");
     else {
       const appendShares = (anchor: string | null) => {

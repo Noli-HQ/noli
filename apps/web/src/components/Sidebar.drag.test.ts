@@ -10,6 +10,7 @@ import {
 import {
   resolveSidebarDropTarget,
   placeSharedRows,
+  dropHidesThread,
   sidebarListItemId,
   sidebarMarkerId,
   type SidebarListItem,
@@ -309,8 +310,9 @@ describe("sidebar drag projection", () => {
       thread("s", "settled"),
     ];
     // Moving a below b leaves the share ahead of both, as b keeps its original key.
-    const sharedAfterDrop = () =>
-      placeSharedRows(
+    const previewDrop = () => ({
+      hideActive: false,
+      shared: placeSharedRows(
         [{ sharedKey: "friend:demo", order: "2" }] as const,
         ["b", "a"],
         null,
@@ -318,9 +320,10 @@ describe("sidebar drag projection", () => {
           ["b", "3"],
           ["a", "4"],
         ]),
-      ).after;
+      ).after,
+    });
     const result = preview(
-      { items, sharedAfterDrop, settledOrder: ["s"], settledExpanded: true },
+      { items, previewDrop, settledOrder: ["s"], settledExpanded: true },
       "a",
       "b",
     );
@@ -341,14 +344,25 @@ describe("sidebar drag projection", () => {
       settledHeader,
       marker("settled-placeholder"),
     ];
-    const input = {
-      items,
-      settledOrder: [],
-      settledExpanded: true,
-      sharedAfterDrop: () => new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
-    };
-    const closed = preview(input, "a", "heading");
-    const open = preview({ ...input, routeThreadKey: "a" }, "a", "heading");
+    const project = (group: string | undefined, routeThreadKey: string | null) =>
+      preview(
+        {
+          items,
+          settledOrder: [],
+          settledExpanded: true,
+          routeThreadKey,
+          previewDrop: (activeKey, target) => ({
+            shared: new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
+            hideActive: dropHidesThread(target, group, activeKey, routeThreadKey),
+          }),
+        },
+        "a",
+        "heading",
+      );
+    const closed = project("G", null);
+    const open = project("G", "a");
+    expect(project(undefined, null).get("b")).toEqual(open.get("b"));
+    expect(project("other", null).get("b")).toEqual(open.get("b"));
     expect(closed.get("b")!.y - open.get("b")!.y).toBe(-83);
     expect(closed.get(sidebarMarkerId("friend:demo"))).toEqual(stationary);
   });

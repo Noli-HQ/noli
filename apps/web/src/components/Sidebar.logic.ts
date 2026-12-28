@@ -303,7 +303,7 @@ function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number):
   return section;
 }
 
-type SidebarDropTarget = {
+export type SidebarDropTarget = {
   readonly section: "pinned" | "active" | "settled";
   readonly pinnedOrder: readonly string[];
   readonly activeOrder: readonly string[];
@@ -325,6 +325,18 @@ type SidebarDropTarget = {
   /** The row keeps its place and its group, so the drop changes nothing. */
   readonly stays?: true;
 };
+
+// A thread returning from Snoozed or Settled keeps its group even over a different heading.
+export function dropHidesThread(
+  target: SidebarDropTarget,
+  destinationGroup: string | undefined,
+  activeKey: string,
+  routeKey: string | null | undefined,
+) {
+  return (
+    target.collapsedGroup === true && destinationGroup === target.group && activeKey !== routeKey
+  );
+}
 
 const inGroup = (item: SidebarListItem | undefined, group: string) =>
   item?.kind === "thread" && item.group === group;
