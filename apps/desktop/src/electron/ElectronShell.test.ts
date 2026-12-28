@@ -2,27 +2,56 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { beforeEach, vi } from "vite-plus/test";
 
-const { openExternalMock, writeTextMock } = vi.hoisted(() => ({
+const { openExternalMock, clipboard, createFromBuffer } = vi.hoisted(() => ({
   openExternalMock: vi.fn(),
-  writeTextMock: vi.fn(),
+  clipboard: { writeText: vi.fn(), writeBuffer: vi.fn(), writeImage: vi.fn(), has: vi.fn() },
+  createFromBuffer: vi.fn(),
 }));
 
 vi.mock("electron", () => ({
   shell: {
     openExternal: openExternalMock,
   },
-  clipboard: {
-    writeText: writeTextMock,
-  },
+  ClipboardItem: undefined,
+  clipboard,
+  nativeImage: { createFromBuffer },
 }));
 
+import * as ElectronClipboard from "./ElectronClipboard.ts";
 import * as ElectronShell from "./ElectronShell.ts";
 
 describe("ElectronShell", () => {
   beforeEach(() => {
-    openExternalMock.mockReset();
-    writeTextMock.mockReset();
+    vi.resetAllMocks();
   });
+
+  it.effect("copies text when the Intel Mac clipboard returns synchronously", () =>
+    Effect.gen(function* () {
+      yield* ElectronShell.make.copyText("copied text");
+      assert.deepEqual(clipboard.writeText.mock.calls, [["copied text"]]);
+    }),
+  );
+
+  it.effect("detects when the Intel Mac pasteboard no longer holds the copied file", () =>
+    Effect.gen(function* () {
+      const uri = "file:///tmp/a%20file.png";
+      clipboard.has.mockReturnValue(false);
+      yield* ElectronClipboard.writeClipboardFile({ "text/uri-list": uri });
+      assert.deepEqual(clipboard.writeBuffer.mock.calls, [["public.file-url", Buffer.from(uri)]]);
+      assert.isFalse(yield* ElectronClipboard.hasClipboardFile);
+      assert.deepEqual(clipboard.has.mock.calls, [["public.file-url"]]);
+    }),
+  );
+
+  it.effect("copies only the selected PNG bytes as a native image on Intel Macs", () =>
+    Effect.gen(function* () {
+      const image = { isEmpty: () => false };
+      createFromBuffer.mockReturnValue(image);
+      yield* ElectronClipboard.writeClipboardPng(Buffer.from("_png_").subarray(1, 4));
+      assert.deepEqual(createFromBuffer.mock.calls, [[Buffer.from("png")]]);
+      assert.deepEqual(clipboard.writeImage.mock.calls, [[image]]);
+    }),
+  );
 
   it.effect("opens remote SSH editor URLs", () =>
     Effect.gen(function* () {

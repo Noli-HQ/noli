@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import * as HostProcess from "@noli/shared/HostProcess";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { m } from "../i18n/messages.ts";
 import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts";
@@ -111,9 +112,13 @@ const isTrustworthyOrigin = (origin: string) => {
   );
 };
 
-// Chromium already delegates to Windows Hello.
-const backendFor = (platform: NodeJS.Platform): PasskeyBackend | undefined =>
-  platform === "darwin" ? macPasskeyBackend : undefined;
+// The bundled objc-js addon targets macOS 13.3 (Darwin 22.4). Leave older Macs on Chromium.
+const backendFor = (platform: NodeJS.Platform, kernel: string): PasskeyBackend | undefined => {
+  const [major = 0, minor = 0] = kernel.split(".").map(Number);
+  return platform === "darwin" && (major > 22 || (major === 22 && minor >= 4))
+    ? macPasskeyBackend
+    : undefined;
+};
 
 const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -130,7 +135,10 @@ const make = Effect.gen(function* () {
           )
       : undefined;
   const keychainAccessGroup = metadata?.touchIdKeychainAccessGroup;
-  const backend = metadata?.browserPasskeys === true ? backendFor(environment.platform) : undefined;
+  const backend =
+    metadata?.browserPasskeys === true
+      ? backendFor(environment.platform, yield* HostProcess.KernelRelease)
+      : undefined;
   const bridgeEnabled = backend !== undefined;
   const sessionsWithHandlers = new WeakSet<Session>();
 
