@@ -216,7 +216,8 @@ patchedDependencies:
   "@cursor/sdk@1.7.0": patches/@cursor__sdk@1.7.0.patch
   # The MCP Events extension (SEP-3415) on effect/ai, until Effect ships it.
   effect@4.2.2: patches/effect@4.2.2.patch
-  # Track the SDK's CLI process in its agent scope.
+  # Track the SDK's CLI process in its agent scope. The single executable needs
+  # createRequire to load the native koffi package beside it.
   "@microsoft/copilot-sdk@2.0.16": patches/@microsoft__copilot-sdk@2.0.16.patch
   # A browser test's first tester socket can close before opening on a busy runner; the
   # reconnect then opens but the tester keeps waiting on the dead attempt and fails after 60s.
