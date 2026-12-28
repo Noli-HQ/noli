@@ -976,7 +976,7 @@ describe("resolveSidebarRouteReveal", () => {
         delegatedUnderParent: new Set(),
         findThread,
       }),
-    ).toEqual({ pendingKey: hiddenKey, hiddenThread: hidden });
+    ).toEqual({ pendingKey: hiddenKey, hiddenThread: hidden, widensScope: true });
   });
 });
 

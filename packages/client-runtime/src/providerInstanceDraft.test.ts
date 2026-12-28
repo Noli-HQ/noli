@@ -30,26 +30,29 @@ describe("provider instance draft", () => {
     });
 
   it("saves only the typed text, on top of what was saved meanwhile", () => {
-    const { instance } = describeSaved({ config: { binaryPath: "claude" } });
+    const { instance } = describeSaved({ config: { launchArgs: "--chrome" } });
     const draft = withProviderDraftText(
       EMPTY_PROVIDER_DRAFT,
       instance,
-      "config.binaryPath",
-      "/opt/claude",
+      "config.launchArgs",
+      "--no-chrome",
     );
 
     expect(
       applyProviderDraft(
         draft,
-        describeSaved({ enabled: false, config: { binaryPath: "claude", launchArgs: "--x" } }),
+        describeSaved({
+          enabled: false,
+          config: { launchArgs: "--chrome", autoCompactWindow: "300000" },
+        }),
       ),
     ).toEqual({
       driver,
       enabled: false,
-      config: { binaryPath: "/opt/claude", launchArgs: "--x" },
+      config: { launchArgs: "--no-chrome", autoCompactWindow: "300000" },
     });
     expect(
-      hasProviderDraft(withProviderDraftText(draft, instance, "config.binaryPath", "claude")),
+      hasProviderDraft(withProviderDraftText(draft, instance, "config.launchArgs", "--chrome")),
     ).toBe(false);
   });
 

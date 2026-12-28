@@ -295,12 +295,12 @@ it("shows routed accounts and updates the badge and hover when the family suppli
       updatedAt: projection.thread.updatedAt,
     })),
   };
-  const panel = () => (
+  const panel = (showSideChats = true) => (
     <ThreadRelationshipsPanel
       environmentId={environmentId}
       threadId={projection.thread.id}
       showLineage
-      showSideChats
+      showSideChats={showSideChats}
     />
   );
   await using screen = await render(panel());
@@ -319,7 +319,8 @@ it("shows routed accounts and updates the badge and hover when the family suppli
   await expect.element(page.getByText(/· high/)).toBeVisible();
   await expect.element(codexRow).toMatchTextContent(/^PE/);
   state.families.set(projection.thread.id, family);
-  await screen.rerender(panel());
+  // The mock query has no subscription. Change a prop so the memoized panel reads it again.
+  await screen.rerender(panel(false));
   await expect.element(codexRow).toMatchTextContent(/^WB/);
   await expect.element(page.getByText(/Work Bench/)).toBeVisible();
 });

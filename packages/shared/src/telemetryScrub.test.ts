@@ -11,9 +11,9 @@ describe("scrubFeedback", () => {
     ],
     [
       "known values only as whole words",
-      "noli_feedback failed for noli and Bob, not bobcat",
-      ["noli", "Bob", "x"],
-      "noli_feedback failed for noli and [redacted], not bobcat",
+      "noli_feedback failed for noli and Bob on xy, not bobcat",
+      ["noli", "Bob", "xy"],
+      "noli_feedback failed for [redacted] and [redacted] on xy, not bobcat",
     ],
     [
       "URLs with credentials before emails inside them",

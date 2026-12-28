@@ -134,7 +134,7 @@ describe("DesktopPreReadyPlatform", () => {
         assert.include(identity.desktopEntry ?? "", "Exec=/xdg/com.noli.Noli/open-url %U");
         assert.include(identity.handler ?? "", "app='/Applications/current.AppImage'");
         assert.include(identity.handler ?? "", "NOLI_HOME='/home/alice/.noli-desktop'");
-        assert.include(identity.desktopEntry ?? "", "Name=Noli (Beta)");
+        assert.include(identity.desktopEntry ?? "", "Name=Noli\n");
         assert.include(identity.desktopEntry ?? "", "MimeType=x-scheme-handler/noli;");
         assert.include(identity.desktopEntry ?? "", "Icon=/xdg/icons/com.noli.Noli.desktop.png");
         assert.equal(
@@ -147,15 +147,13 @@ describe("DesktopPreReadyPlatform", () => {
     ).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
   });
 
-  it.effect.each([{ relaunchedByUpdater: "true", restored: true }])(
-    "restores the versioned AppImage path an update removed (updater relaunch: $relaunchedByUpdater)",
-    ({ relaunchedByUpdater, restored }) => {
+  it.effect(
+    "points a stale entry at the current AppImage without recreating the old executable",
+    () => {
       vi.stubEnv("VITE_DEV_SERVER_URL", "");
       getSwitchValueMock.mockReturnValue("");
       const entryPath = "/xdg/applications/com.noli.Noli.desktop";
-      const files = new Map([
-        [entryPath, "Exec=/Applications/Noli-Code-0.1.8-x86_64.AppImage %U\n"],
-      ]);
+      const files = new Map([[entryPath, "Exec=/Applications/Noli_0.2.0_amd64.AppImage %U\n"]]);
       readFileSyncMock.mockImplementation((path: string) => files.get(path) ?? "{}");
       writeFileSyncMock.mockImplementation((path: string, contents: string | Buffer) => {
         files.set(path, String(contents));
@@ -169,21 +167,16 @@ describe("DesktopPreReadyPlatform", () => {
               Layer.provide(
                 DesktopConfig.layerTest({
                   XDG_DATA_HOME: "/xdg",
-                  APPIMAGE: "/Applications/Noli-Code-x86_64.AppImage",
-                  APPIMAGE_SILENT_INSTALL: relaunchedByUpdater,
+                  APPIMAGE: "/Applications/Noli_0.2.1_amd64.AppImage",
                 }),
               ),
             ),
           );
-          assert.deepEqual(
-            symlinkSyncMock.mock.calls,
-            restored
-              ? [["Noli-Code-x86_64.AppImage", "/Applications/Noli-Code-0.1.8-x86_64.AppImage"]]
-              : [],
-          );
+          assert.isEmpty(symlinkSyncMock.mock.calls);
+          assert.include(files.get(entryPath), "Exec=/xdg/com.noli.Noli/open-url %U");
           assert.include(
             files.get("/xdg/com.noli.Noli/open-url"),
-            "app='/Applications/Noli-Code-x86_64.AppImage'",
+            "app='/Applications/Noli_0.2.1_amd64.AppImage'",
           );
         }),
       ).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));

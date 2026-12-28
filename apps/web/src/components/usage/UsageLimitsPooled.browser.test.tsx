@@ -3,7 +3,7 @@ import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ServerProvider } from "@noli/contracts/server";
 import { expect, it } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
@@ -81,7 +81,10 @@ it.each([
     // The outgoing segment's panel stays mounted while the shared popover moves.
     const panel = () => page.getByRole("dialog").query()?.querySelector("[data-current]");
     await expect.poll(() => panel()?.textContent).toContain(left);
-    return panel()?.querySelector("[aria-hidden]:not(svg)")?.textContent;
+    const badge = panel()?.querySelector("[aria-hidden]:not(svg)")?.textContent;
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    return badge;
   };
   expect({
     default: await popoverBadge(/12% left/, "12%"),

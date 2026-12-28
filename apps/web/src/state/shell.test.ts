@@ -11,7 +11,7 @@ import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import { environmentCatalog } from "../connection/catalog";
 import {
@@ -179,12 +179,7 @@ describe("all environment shells bootstrapped", () => {
     ).toBe(true);
   });
 
-  it("settles with no environments when no primary is expected", () => {
-    vi.stubGlobal("window", { desktopBridge: { getLocalEnvironmentEnabled: () => false } });
-    try {
-      expect(bootstrapped(catalogState([]))).toBe(true);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+  it("waits for primary discovery even when the ready catalog is empty", () => {
+    expect(bootstrapped(catalogState([]))).toBe(false);
   });
 });
