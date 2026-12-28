@@ -770,6 +770,8 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
 it.effect.each([
   { status: "failed", error: "Weekly usage limit reached", mode: "queue", heldWarning: false },
   { status: "failed", error: "Weekly usage limit reached", mode: "auto", heldWarning: false },
+  { status: "failed", error: null, mode: "queue", heldWarning: false, rollover: "usage_limit" },
+  { status: "failed", error: null, mode: "queue", heldWarning: false, rollover: "auth" },
   // A declined steer: the active run completes without it and the message moves on to run:3.
   {
     status: "completed",
@@ -799,7 +801,7 @@ it.effect.each([
     heldWarning: true,
     movedTo: { runId: "run:1", status: "completed" },
   },
-] as const)("a $mode run that ends $status (held: $heldWarning) records it", (outcome) =>
+] as const)("a $mode run that ends $status (held: $heldWarning) records it [#%#]", (outcome) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const projectId = ProjectId.make("project:test");
@@ -963,8 +965,10 @@ it.effect.each([
                 updatedAt: finishAt,
                 type: "error",
                 failure: {
-                  class: "usage_limit",
-                  message: "Weekly usage limit reached",
+                  ...("rollover" in outcome ? { reason: outcome.rollover } : {}),
+                  ...("rollover" in outcome && outcome.rollover === "auth"
+                    ? { class: "provider_error" as const, message: "Account unavailable" }
+                    : { class: "usage_limit" as const, message: "Weekly usage limit reached" }),
                   code: null,
                   retryable: true,
                 },
@@ -979,6 +983,39 @@ it.effect.each([
             },
           ],
         });
+        if ("rollover" in outcome) {
+          // Let the watcher observe the failure before the worker dispatches a different message.
+          yield* service.subscribeList().pipe(
+            Stream.filter(({ tasks }) =>
+              tasks.some((current) => current.id === task.id && current.lastRunStatus === "failed"),
+            ),
+            Stream.runHead,
+          );
+          const to = { ...modelSelection, instanceId: ProviderInstanceId.make("account-b") };
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("seed:quota:rollover"),
+                type: "run.created",
+                threadId,
+                occurredAt: finishAt,
+                payload: makeRun(threadId, RunId.make("run:3"), finishAt, {
+                  ordinal: trackedRun.ordinal + 1,
+                  providerInstanceId: to.instanceId,
+                  modelSelection: to,
+                  userMessageId: MessageId.make(`fallback:${trackedRun.id}`),
+                  fallback: {
+                    ofRunId: trackedRun.id,
+                    reason: outcome.rollover,
+                    step: "account",
+                    count: 1,
+                    to,
+                  },
+                }),
+              },
+            ],
+          });
+        }
       } else if ("movedTo" in outcome && outcome.movedTo.runId === "run:3") {
         if (!("lateFallback" in outcome)) {
           yield* moveToRun3;
@@ -1038,6 +1075,7 @@ it.effect.each([
         ),
       );
       assert.equal(finalTask?.lastRunError, outcome.error);
+      assert.equal(finalTask?.lastRunStatus, outcome.error === null ? "succeeded" : "failed");
       assert.equal(finalTask?.runCount, 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

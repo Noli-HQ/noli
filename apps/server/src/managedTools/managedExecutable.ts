@@ -60,6 +60,8 @@ export type CodexRuntimeSettings = CodexSettings & {
   readonly binaryPath: string;
   /** The instance's `CODEX_HOME`. */
   readonly homePath: string;
+  /** Shared by managed accounts, unlike the directory holding each sign-in. */
+  readonly sqliteHomePath?: string | undefined;
 };
 export type ClaudeRuntimeSettings = ClaudeSettings & {
   readonly binaryPath: string;

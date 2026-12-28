@@ -84,6 +84,7 @@ import {
   usageLimitRecoveryResetAt,
 } from "@noli/shared/orchestrationV2ThreadError";
 import { MAX_OVERDUE_ARM_MS } from "../orchestration-v2/usageLimitRecovery.ts";
+import { fallbackTriggered } from "../orchestration-v2/FallbackPlan.ts";
 import {
   currentFixedTimeSlot,
   isMissedFixedTimeRun,
@@ -1140,7 +1141,8 @@ export const layer = Layer.effect(
       const isUnsentCancelledRetry = (candidate: OrchestrationV2Run) =>
         candidate.status === "cancelled" &&
         candidate.startedAt === null &&
-        (candidate.usageLimitContinuationOfRunId !== undefined ||
+        (candidate.fallback !== undefined ||
+          candidate.usageLimitContinuationOfRunId !== undefined ||
           candidate.manualContinuationOfRunId !== undefined);
       const followContinuation = (
         start: OrchestrationV2Run,
@@ -1154,6 +1156,7 @@ export const layer = Layer.effect(
               !seen.has(candidate.id) &&
               !isUnsentCancelledRetry(candidate) &&
               (candidate.restartContinuationOfRunId === active.id ||
+                candidate.fallback?.ofRunId === active.id ||
                 candidate.usageLimitContinuationOfRunId === active.id ||
                 (active.status === "failed" && candidate.manualContinuationOfRunId === active.id)),
           );
@@ -1328,8 +1331,19 @@ export const layer = Layer.effect(
           RETURNING task_id
         `;
         if (updated.length > 0 || (yield* markQueued(false))) yield* notifyChanged;
-        // Usage-limit recovery continues the thread in a new run; keep following until it settles.
-        if (run.status === "failed" && !undelivered && failure?.class === "usage_limit") {
+        // A fallback takes a new message ID. The worker may still be choosing its destination
+        // when the failure lands, so follow any move it can make, regardless of the current policy.
+        const mayMove =
+          failure?.reason !== undefined &&
+          fallbackTriggered(failure.reason, {
+            onUsageLimit: "move",
+            switchWhen: { limitReached: true, unavailable: true, overloaded: true },
+          });
+        if (
+          run.status === "failed" &&
+          !undelivered &&
+          (failure?.class === "usage_limit" || mayMove)
+        ) {
           const waitFromSequence = yield* threadManagement.getThreadEventSequence(threadId);
           const latestShell = yield* threadManagement.getThreadShell(threadId);
           if (latestShell === null || latestShell.deletedAt !== null) return yield* finished;
@@ -1350,8 +1364,9 @@ export const layer = Layer.effect(
                 })).turnItems;
           const resetAt = usageLimitRecoveryResetAt(run, chain, chainItems);
           const armed =
-            latestShell.limitRecovery?.runId === run.id &&
-            latestShell.limitRecovery.autoResume === true;
+            (latestShell.limitRecovery?.runId === run.id &&
+              latestShell.limitRecovery.autoResume === true) ||
+            (latestShell.rollover?.runId === run.id && latestShell.rollover.status !== "offered");
           const graceAnchorMs =
             resetAt !== null
               ? Date.parse(resetAt)
@@ -1365,6 +1380,9 @@ export const layer = Layer.effect(
                 Stream.filter(
                   ({ event }) =>
                     event.type === "thread.deleted" ||
+                    (event.type === "thread.metadata-updated" &&
+                      (event.payload.rollover !== undefined ||
+                        event.payload.limitRecovery !== undefined)) ||
                     (event.type === "run.created" && event.payload.id !== run.id) ||
                     (event.type === "run.updated" &&
                       event.payload.id !== run.id &&

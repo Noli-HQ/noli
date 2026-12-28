@@ -693,8 +693,10 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
  */
 export const codexAppServerEnvironment = (
   environment: NodeJS.ProcessEnv | undefined,
+  sqliteHomePath?: string,
 ): NodeJS.ProcessEnv => ({
   ...(environment === undefined ? {} : scrubHarnessEnvironment("codex", environment)),
+  ...(sqliteHomePath ? { CODEX_SQLITE_HOME: sqliteHomePath } : {}),
   CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
 });
 
@@ -711,27 +713,40 @@ export function buildCodexInitializeParams(): CodexSchema.InitializeParams {
   };
 }
 
-const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (input: {
+interface CodexLaunch {
+  readonly binaryPath: string;
   readonly homePath?: string | undefined;
+  readonly sqliteHomePath?: string | undefined;
+  readonly launchArgs?: string | undefined;
   readonly environment?: NodeJS.ProcessEnv | undefined;
-}) {
+}
+
+interface CodexLaunchInDirectory extends CodexLaunch {
+  readonly cwd: string;
+}
+
+interface CodexProviderProbe extends CodexLaunchInDirectory {
+  readonly probeTimeoutMs: number;
+  readonly skipNativeUsage?: boolean;
+  readonly startupWorkScope: Scope.Scope;
+}
+
+const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
+  input: CodexLaunch,
+) {
   // Expand CODEX_HOME explicitly: spawn passes a literal ~ that Codex rejects.
   const resolvedHomePath = input.homePath
     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
     : undefined;
   return {
-    ...codexAppServerEnvironment(input.environment),
+    ...codexAppServerEnvironment(input.environment, input.sqliteHomePath),
     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
   };
 });
 
-export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (input: {
-  readonly binaryPath: string;
-  readonly homePath?: string | undefined;
-  readonly launchArgs?: string | undefined;
-  readonly cwd: string;
-  readonly environment?: NodeJS.ProcessEnv | undefined;
-}) {
+export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (
+  input: CodexLaunchInDirectory,
+) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const CodexClient = yield* Effect.tryPromise({
     try: () => import("effect-codex-app-server/client"),
@@ -828,16 +843,9 @@ const readCodexRateLimits = (
     ),
   );
 
-const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (input: {
-  readonly probeTimeoutMs: number;
-  readonly binaryPath: string;
-  readonly homePath?: string;
-  readonly launchArgs?: string;
-  readonly cwd: string;
-  readonly environment?: NodeJS.ProcessEnv;
-  readonly skipNativeUsage?: boolean;
-  readonly startupWorkScope: Scope.Scope;
-}) {
+const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (
+  input: CodexProviderProbe,
+) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // Returning the snapshot must not wait for Codex's own startup work. Codex belongs to the
@@ -946,23 +954,18 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
 
 // Old CLIs can exit before initialize reports the version needed for compatibility advice.
 export const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
-  function* (input: {
-    readonly binaryPath: string;
-    readonly homePath?: string | undefined;
-    readonly cwd: string;
-    readonly environment?: NodeJS.ProcessEnv | undefined;
-  }) {
+  function* (input: CodexLaunchInDirectory) {
     const environment = yield* codexProcessEnvironment(input);
     const spawnCommand = yield* resolveSpawnCommand(input.binaryPath, ["--version"], {
       env: environment,
-      extendEnv: true,
+      extendEnv: input.environment === undefined,
     });
     const result = yield* spawnAndCollect(
       input.binaryPath,
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         cwd: input.cwd,
         env: environment,
-        extendEnv: true,
+        extendEnv: input.environment === undefined,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
         shell: spawnCommand.shell,
       }),
@@ -982,26 +985,18 @@ export const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
   ),
 );
 
-export const resolveCodexAppServerArgs = Effect.fn("resolveCodexAppServerArgs")(function* (input: {
-  readonly binaryPath: string;
-  readonly homePath?: string | undefined;
-  readonly launchArgs?: string | undefined;
-  readonly cwd: string;
-  readonly environment?: NodeJS.ProcessEnv | undefined;
-}) {
+export const resolveCodexAppServerArgs = Effect.fn("resolveCodexAppServerArgs")(function* (
+  input: CodexLaunchInDirectory,
+) {
   const version = codexUsesStrictConfig(input.launchArgs)
     ? yield* probeCodexCliVersion(input)
     : undefined;
   return codexAppServerArgs(input.launchArgs, version);
 });
 
-export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(function* (input: {
-  readonly binaryPath: string;
-  readonly homePath?: string;
-  readonly launchArgs?: string;
-  readonly cwd: string;
-  readonly environment?: NodeJS.ProcessEnv;
-}) {
+export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(function* (
+  input: CodexLaunchInDirectory,
+) {
   const { listSkills } = yield* withCodexAppServerClient({
     ...input,
     environment: providerProbeEnvironment(input.environment ?? process.env),
@@ -1016,12 +1011,7 @@ const CODEX_SKILLS_HELPER_IDLE_TTL = "30 seconds";
 /** Reuses one app-server per launch identity; each read runs on the warm process. */
 export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(function* () {
   const helpers = yield* RcMap.make({
-    lookup: (launch: {
-      readonly binaryPath: string;
-      readonly homePath?: string | undefined;
-      readonly launchArgs?: string | undefined;
-      readonly environment: NodeJS.ProcessEnv;
-    }) => withCodexAppServerClient({ ...launch, cwd: process.cwd() }),
+    lookup: (launch: CodexLaunch) => withCodexAppServerClient({ ...launch, cwd: process.cwd() }),
     idleTimeToLive: CODEX_SKILLS_HELPER_IDLE_TTL,
   });
   const invalidateAll = Effect.gen(function* () {
@@ -1029,12 +1019,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
     yield* Effect.forEach(keys, (key) => RcMap.invalidate(helpers, key), { discard: true });
   });
   const withClient = Effect.fn("CodexAppServerHelper.withClient")(function* <A, E>(
-    input: {
-      readonly binaryPath: string;
-      readonly homePath?: string | undefined;
-      readonly launchArgs?: string | undefined;
-      readonly environment?: NodeJS.ProcessEnv | undefined;
-    },
+    input: CodexLaunch,
     use: (
       opened: Effect.Success<ReturnType<typeof withCodexAppServerClient>>,
     ) => Effect.Effect<A, E>,
@@ -1042,6 +1027,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
     const launch = {
       binaryPath: input.binaryPath,
       ...(input.homePath !== undefined ? { homePath: input.homePath } : {}),
+      sqliteHomePath: input.sqliteHomePath,
       ...(input.launchArgs !== undefined ? { launchArgs: input.launchArgs } : {}),
       environment: providerProbeEnvironment(input.environment ?? process.env),
     };
@@ -1066,13 +1052,7 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
   existingHelper?: Effect.Success<ReturnType<typeof makeCodexAppServerHelper>>,
 ) {
   const helper = existingHelper ?? (yield* makeCodexAppServerHelper());
-  return Effect.fn("CodexSkillsProbe.probe")(function* (input: {
-    readonly binaryPath: string;
-    readonly homePath?: string;
-    readonly launchArgs?: string;
-    readonly cwd: string;
-    readonly environment?: NodeJS.ProcessEnv;
-  }) {
+  return Effect.fn("CodexSkillsProbe.probe")(function* (input: CodexLaunchInDirectory) {
     const { cwd, ...rest } = input;
     return yield* helper.withClient(rest, ({ listSkills }) => listSkills(cwd, true));
   });
@@ -1096,6 +1076,7 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
   const launch = {
     binaryPath: input.codexSettings.binaryPath,
     homePath: input.codexSettings.homePath,
+    sqliteHomePath: input.codexSettings.sqliteHomePath,
     launchArgs: resolveCodexLaunchArgs(input.codexSettings.launchArgs, resolvedEnvironment),
     environment: resolvedEnvironment,
   };
@@ -1286,16 +1267,9 @@ function accountProbeStatus(
 
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
   codexSettings: CodexRuntimeSettings,
-  probe: (input: {
-    readonly probeTimeoutMs: number;
-    readonly binaryPath: string;
-    readonly homePath?: string;
-    readonly launchArgs?: string;
-    readonly cwd: string;
-    readonly environment?: NodeJS.ProcessEnv;
-    readonly skipNativeUsage?: boolean;
-    readonly startupWorkScope: Scope.Scope;
-  }) => Effect.Effect<
+  probe: (
+    input: CodexProviderProbe,
+  ) => Effect.Effect<
     CodexAppServerProviderSnapshot,
     CodexErrors.CodexAppServerError,
     ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
@@ -1339,6 +1313,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probeTimeoutMs,
     binaryPath: codexSettings.binaryPath,
     homePath: codexSettings.homePath,
+    sqliteHomePath: codexSettings.sqliteHomePath,
     launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
     cwd: process.cwd(),
     environment: resolvedEnvironment,
@@ -1359,6 +1334,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       ? yield* probeCodexCliVersion({
           binaryPath: codexSettings.binaryPath,
           homePath: codexSettings.homePath,
+          sqliteHomePath: codexSettings.sqliteHomePath,
           cwd: process.cwd(),
           environment: resolvedEnvironment,
         })

@@ -159,6 +159,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
       expect(launches).toHaveLength(1);
       const settings = launches[0]!.settings;
       expect(settings.homePath).toBe(shadowHome);
+      expect(settings.sqliteHomePath).toBe(codexManagedSharedHome(path, stateDir));
       const bundledSource = path.join(shadowHome, ".tmp", "bundled-marketplaces", "openai-bundled");
       expect(codexAppServerArgs(settings.launchArgs)).toEqual([
         "app-server",

@@ -39,7 +39,11 @@ export function limitRecoveryCommand(
     const snoozes =
       snooze &&
       !(thread.rollover?.runId === thread.latestRunId && thread.rollover.status !== "waiting");
-    if (!autoResume && (!snoozes || resetMs <= nowMs)) return null;
+    // A per-thread resume of the run a refused continuation retries still applies.
+    const resumes =
+      autoResume ||
+      (recovery?.autoResume === true && recovery.runId === thread.refusedContinuationOfRunId);
+    if (!resumes && (!snoozes || resetMs <= nowMs)) return null;
     return {
       type: "thread.metadata.update",
       commandId: CommandId.make(`limit-arm:${identity}`),
@@ -47,7 +51,7 @@ export function limitRecoveryCommand(
       limitRecovery: {
         runId: thread.latestRunId,
         resetAt: thread.usageLimitResetAt,
-        autoResume,
+        autoResume: resumes,
         snooze: snoozes && resetMs > nowMs,
       },
     };

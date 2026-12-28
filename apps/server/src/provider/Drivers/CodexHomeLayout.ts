@@ -89,15 +89,6 @@ export function codexHomeLaunchArgs(path: Path.Path, layout: CodexHomeLayout, la
   return launchArgs.length > 0 ? `${override} ${launchArgs}` : override;
 }
 
-export function withCodexSqliteHome(
-  layout: CodexHomeLayout,
-  environment: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
-  // A root sqlite_home in the shared config.toml still wins over this, for every instance alike.
-  if (environment.CODEX_SQLITE_HOME?.trim()) return environment;
-  return { ...environment, CODEX_SQLITE_HOME: layout.sharedHomePath };
-}
-
 const CodexShadowHomeContext = {
   sharedHomePath: Schema.String,
   effectiveHomePath: Schema.String,

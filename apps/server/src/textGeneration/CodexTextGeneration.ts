@@ -237,11 +237,12 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const spawnCommand = yield* resolveSpawnCommand(
         input.binary,
         [...input.launchArgs, ...CODEX_NO_PLUGIN_ARGS, "mcp", "list", "--json"],
-        { env: input.env },
+        { env: input.env, extendEnv: false },
       );
       const child = yield* commandSpawner.spawn(
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
           env: input.env,
+          extendEnv: false,
           cwd: input.cwd,
           shell: spawnCommand.shell,
           forceKillAfter: "1 second",
@@ -309,7 +310,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     // The managed release through `current`: a managed runtime's config names no binary.
     const binary = codexConfig.binaryPath;
     const env = {
-      ...codexAppServerEnvironment(effectiveEnvironment),
+      ...codexAppServerEnvironment(effectiveEnvironment, effectiveConfig.sqliteHomePath),
       ...(effectiveConfig.homePath
         ? {
             CODEX_HOME: expandHomePath(effectiveConfig.homePath, yield* HostProcess.HomeDirectory),
@@ -329,7 +330,13 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     // Unknown versions leave the key unset.
     const strictConfig = execLaunchArgs.includes("--strict-config");
     const strictConfigVersion = strictConfig
-      ? yield* probeCodexCliVersion({ binaryPath: binary, cwd, environment: env })
+      ? yield* probeCodexCliVersion({
+          binaryPath: binary,
+          cwd,
+          environment: env,
+          homePath: effectiveConfig.homePath,
+          sqliteHomePath: effectiveConfig.sqliteHomePath,
+        })
       : null;
     const disableDaybreak =
       !strictConfig ||
@@ -383,7 +390,6 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         serviceTier,
         binary,
         env,
-        effectiveEnvironment,
         enabledMcpServers,
         execLaunchArgs,
         disableDaybreak,
@@ -422,10 +428,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
           "-",
         ],
-        { env: effectiveEnvironment },
+        { env, extendEnv: false },
       );
       const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         env,
+        extendEnv: false,
         cwd,
         shell: spawnCommand.shell,
         stdin: {
@@ -530,9 +537,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const launch = yield* resolveCodexLaunch("judge", modelSelection, judgeDirectory);
       const { client } = yield* withCodexAppServerClient({
         binaryPath: launch.binary,
-        ...(launch.effectiveConfig.homePath === undefined
-          ? {}
-          : { homePath: launch.effectiveConfig.homePath }),
+        homePath: launch.effectiveConfig.homePath,
+        sqliteHomePath: launch.effectiveConfig.sqliteHomePath,
         // A user's plugin, app or hook could act on the judge's prompt.
         launchArgs: [launch.launchArgs, ...CODEX_NO_PLUGIN_ARGS, ...CODEX_NO_HOOK_ARGS].join(" "),
         cwd: judgeDirectory,

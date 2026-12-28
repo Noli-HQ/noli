@@ -46,6 +46,7 @@ interface FakeCodexInput {
 
 function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
   const check = JSON.stringify({
+    sqliteHome: `${dir}/shared`,
     requireArg: input.requireArg ?? null,
     forbidArg: input.forbidArg ?? null,
     mcpServers: input.mcpServers ?? [],
@@ -64,6 +65,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
       source: [
         'import * as NodeFS from "node:fs";',
         `const check = ${check};`,
+        'if (process.env.CODEX_SQLITE_HOME !== check.sqliteHome) throw new Error("Missing managed SQLite home");',
         "const args = process.argv.slice(2);",
         'if (args.includes("--version")) {',
         '  console.log(check.cliProbeVersion === null ? "unknown" : `codex-cli ${check.cliProbeVersion}`);',
@@ -170,6 +172,7 @@ function withFakeCodexEnv<A, E, R>(
       ...decodeCodexSettings({ launchArgs: input.launchArgs }),
       binaryPath: codexPath,
       homePath: `${tempDir}/codex-home`,
+      sqliteHomePath: `${tempDir}/shared`,
     };
     const textGeneration = yield* makeCodexTextGeneration(
       config,

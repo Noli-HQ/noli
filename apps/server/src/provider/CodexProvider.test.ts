@@ -34,6 +34,7 @@ const defaultCodexSettings = {
 function makeFakeCodexAppServers(sound = false) {
   const helpers: Array<{
     readonly codexHome: unknown;
+    readonly sqliteHome: unknown;
     readonly crash: Effect.Effect<void>;
     readonly requests: Array<unknown>;
     closed: boolean;
@@ -74,6 +75,8 @@ function makeFakeCodexAppServers(sound = false) {
       );
       const helper = {
         codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
+        sqliteHome:
+          command._tag === "StandardCommand" ? command.options.env?.CODEX_SQLITE_HOME : undefined,
         crash,
         requests: [] as Array<unknown>,
         closed: false,
@@ -218,9 +221,13 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
       Scope.provide(providerScope),
     );
     const read = (cwd: string, homePath = "/home-a") =>
-      probe({ binaryPath: "codex", homePath, cwd, environment: {} }).pipe(
-        Effect.map((skills) => skills.map((skill) => skill.name)),
-      );
+      probe({
+        binaryPath: "codex",
+        homePath,
+        sqliteHomePath: "/shared",
+        cwd,
+        environment: { CODEX_SQLITE_HOME: "/ambient" },
+      }).pipe(Effect.map((skills) => skills.map((skill) => skill.name)));
 
     assert.deepStrictEqual(yield* read("/alpha"), ["skill-in-/alpha"]);
     assert.deepStrictEqual(yield* read("/beta"), ["skill-in-/beta"]);
@@ -235,6 +242,10 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     assert.strictEqual(helpers.length, 2);
     assert.strictEqual(helpers[0]!.closed, true);
     assert.strictEqual(helpers[1]!.codexHome, "/home-b");
+    assert.deepStrictEqual(
+      helpers.map((helper) => helper.sqliteHome),
+      ["/shared", "/shared"],
+    );
 
     // A helper that exits is replaced within the same read.
     yield* helpers[1]!.crash;

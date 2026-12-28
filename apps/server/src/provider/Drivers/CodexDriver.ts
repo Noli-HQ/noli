@@ -77,7 +77,6 @@ import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
-  withCodexSqliteHome,
 } from "./CodexHomeLayout.ts";
 import { makeCodexCliAuth } from "../CodexCliAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
@@ -151,10 +150,9 @@ export const CodexDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
     // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
-    const hostEnv = stripAppImageRuntimeEnv(yield* HostProcess.Environment);
+    const processEnv = stripAppImageRuntimeEnv(yield* HostProcess.Environment);
     const stateDir = (yield* ServerConfig.ServerConfig).stateDir;
     const homeLayout = yield* resolveCodexHomeLayout(stateDir, instanceId);
-    const processEnv = withCodexSqliteHome(homeLayout, hostEnv);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
     const continuationIdentity = codexContinuationIdentity(homeLayout);
     const accountApiKey = yield* readAccountApiKey(CODEX_API_KEY_NAMESPACE, instanceId).pipe(
@@ -235,6 +233,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       binaryPath: currentExecutablePath(store, "codex", yield* HostProcess.Platform),
       homePath: homeLayout.effectiveHomePath,
+      sqliteHomePath: homeLayout.sharedHomePath,
       launchArgs: `${CODEX_MANAGED_ARGS} ${codexHomeLaunchArgs(pathService, homeLayout, config.launchArgs)}`,
     };
     const resolveMaintenance = () =>
@@ -384,6 +383,7 @@ export const CodexDriver: ProviderDriver<
       launch: {
         binaryPath: effectiveConfig.binaryPath,
         homePath: homeLayout.effectiveHomePath,
+        sqliteHomePath: homeLayout.sharedHomePath,
         launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
         environment: processEnv,
       },
@@ -422,6 +422,7 @@ export const CodexDriver: ProviderDriver<
                 probeSkills({
                   binaryPath: effectiveConfig.binaryPath,
                   homePath: effectiveConfig.homePath,
+                  sqliteHomePath: effectiveConfig.sqliteHomePath,
                   launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
                   cwd,
                   environment: processEnv,
@@ -455,6 +456,7 @@ export const CodexDriver: ProviderDriver<
             const { client } = yield* withCodexAppServerClient({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
+              sqliteHomePath: effectiveConfig.sqliteHomePath,
               launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
               cwd: process.cwd(),
               environment: processEnv,

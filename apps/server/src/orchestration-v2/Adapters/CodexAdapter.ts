@@ -185,7 +185,6 @@ import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
-  withCodexSqliteHome,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
 import {
   boundProviderEventForLogging,
@@ -2454,7 +2453,7 @@ export const openCodexAppServerClient: (
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const scope = yield* Scope.Scope;
   const environment = {
-    ...codexAppServerEnvironment(input.environment),
+    ...codexAppServerEnvironment(input.environment, input.settings.sqliteHomePath),
     CODEX_HOME: input.settings.homePath,
   };
   // The active managed release, kept on disk for as long as this session runs.
@@ -2471,6 +2470,8 @@ export const openCodexAppServerClient: (
   onLaunch({ binaryPath, environment });
   const args = yield* resolveCodexAppServerArgs({
     binaryPath,
+    homePath: input.settings.homePath,
+    sqliteHomePath: input.settings.sqliteHomePath,
     launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
     cwd: yield* HostProcess.WorkingDirectory,
     environment,
@@ -2580,6 +2581,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     ...config,
     enabled,
     homePath: homeLayout.effectiveHomePath,
+    sqliteHomePath: homeLayout.sharedHomePath,
     launchArgs: `${CODEX_MANAGED_ARGS} ${codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs)}`,
   } satisfies CodexSessionSettings;
 
@@ -2587,7 +2589,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     instanceId,
     settings,
     // Commands the agent runs inherit this env; the AppImage mount's libraries would shadow the system's.
-    environment: withCodexSqliteHome(homeLayout, stripAppImageRuntimeEnv(hostEnvironment)),
+    environment: stripAppImageRuntimeEnv(hostEnvironment),
     clientFactory,
     digest,
     fileSystem,
