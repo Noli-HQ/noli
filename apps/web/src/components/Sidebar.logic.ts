@@ -311,7 +311,6 @@ export type SidebarDropTarget = {
   readonly rows: readonly string[];
   /** The group the dropped thread ends in. */
   readonly group: string | null;
-  readonly collapsedGroup?: true;
   /**
    * The threads whose order keys bound the dropped rows. Set when the target section lists a
    * group: a group takes the place of its first member, so the rows next to the drop are not
@@ -328,14 +327,12 @@ export type SidebarDropTarget = {
 
 // A thread returning from Snoozed or Settled keeps its group even over a different heading.
 export function dropHidesThread(
-  target: SidebarDropTarget,
+  isCollapsed: (group: string) => boolean,
   destinationGroup: string | undefined,
   activeKey: string,
   routeKey: string | null | undefined,
 ) {
-  return (
-    target.collapsedGroup === true && destinationGroup === target.group && activeKey !== routeKey
-  );
+  return activeKey !== routeKey && destinationGroup !== undefined && isCollapsed(destinationGroup);
 }
 
 const inGroup = (item: SidebarListItem | undefined, group: string) =>
@@ -469,11 +466,7 @@ export function resolveSidebarDropTarget(
       : undefined;
   let top = at;
   if (joins) while (inGroup(moved[top - 1], group)) top -= 1;
-  const heading = moved[top - 1];
   return {
-    ...(joins && heading?.kind === "group" && heading.group === group && heading.collapsed
-      ? { collapsedGroup: true as const }
-      : {}),
     ...(heir === undefined ? {} : { heir }),
     ...(joins ? { above: moved.slice(top, at).map(sidebarListItemId) } : {}),
     ...(at === activeIndex && group === own ? { stays: true as const } : {}),

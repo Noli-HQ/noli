@@ -1528,20 +1528,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
 
   const setThreadGroups = useSetThreadGroups();
-  const { outlines, groupOutlines, groupOutlinesByGroup, toggleGroup, orderedThreadKeys } =
-    useSidebarOutlines({
-      sections: [
-        ["pinned", pinnedThreads],
-        ["active", projectFolders === null ? activeThreads : []],
-        ["working", workingShelfExpanded ? visibleWorkingThreads : []],
-        ["snoozed", snoozedShelfExpanded ? visibleSnoozedThreads : []],
-        ["settled", settledShelfExpanded ? renderedSettledThreads : []],
-      ],
-      routeKey: routeRowThreadKey,
-      threadKeys: allOrderedThreadKeys,
-      settledThreads,
-      loadedThreads: threads,
-    });
+  const {
+    outlines,
+    groupOutlines,
+    groupOutlinesByGroup,
+    toggleGroup,
+    isGroupCollapsed,
+    orderedThreadKeys,
+  } = useSidebarOutlines({
+    sections: [
+      ["pinned", pinnedThreads],
+      ["active", projectFolders === null ? activeThreads : []],
+      ["working", workingShelfExpanded ? visibleWorkingThreads : []],
+      ["snoozed", snoozedShelfExpanded ? visibleSnoozedThreads : []],
+      ["settled", settledShelfExpanded ? renderedSettledThreads : []],
+    ],
+    routeKey: routeRowThreadKey,
+    threadKeys: allOrderedThreadKeys,
+    settledThreads,
+    loadedThreads: threads,
+  });
   const sharedRows = scopedProjectKeys === null ? availableSharedRows : [];
   const sharedByKey = new Map<string, SharedInboxThread>(
     sharedRows.map((row) => [row.sharedKey, row]),
@@ -2801,11 +2807,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Only moved threads get new order keys. Merge shares against those keys just as
   // the inbox will after the drop.
   const previewDrop = (activeKey: string, target: SidebarDropTarget) => {
-    if (!sharedRows.length && !target.collapsedGroup) return null;
+    if (!sharedRows.length && !target.group && !outlines.has(activeKey)) return null;
     const drop = planTarget(activeKey, target);
     if (!drop) return { shared: sharedPlacement.after, hideActive: false };
     const destinationGroup = (drop.group ? drop.group.to : drop.thread.group)?.id;
-    const hideActive = dropHidesThread(target, destinationGroup, activeKey, routeRowThreadKey);
+    const hideActive = dropHidesThread(
+      (group) => isGroupCollapsed(target.section, group),
+      destinationGroup,
+      activeKey,
+      routeRowThreadKey,
+    );
     if (!sharedRows.length) return { shared: sharedPlacement.after, hideActive };
     const { plan } = drop;
     const assigned = new Map(

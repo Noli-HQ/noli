@@ -341,10 +341,11 @@ describe("sidebar drag projection", () => {
       { kind: "thread", key: "hidden", section: "active", group: "G", hidden: true },
       thread("a", "active"),
       thread("b", "active"),
+      thread("c", "active"),
       settledHeader,
       marker("settled-placeholder"),
     ];
-    const project = (group: string | undefined, routeThreadKey: string | null) =>
+    const project = (group: string | undefined, routeThreadKey: string | null, over = "heading") =>
       preview(
         {
           items,
@@ -353,13 +354,21 @@ describe("sidebar drag projection", () => {
           routeThreadKey,
           previewDrop: (activeKey, target) => ({
             shared: new Map([[null, [{ sharedKey: "friend:demo" as const }]]]),
-            hideActive: dropHidesThread(target, group, activeKey, routeThreadKey),
+            hideActive: dropHidesThread(
+              (id) => target.section === "active" && id === "G",
+              group,
+              activeKey,
+              routeThreadKey,
+            ),
           }),
         },
         "a",
-        "heading",
+        over,
       );
     const closed = project("G", null);
+    // A restored thread can keep G even over a loose row. The row after the drop closes up.
+    expect(project("G", null, "b").get("c")).toEqual(closed.get("c"));
+    expect(project(undefined, null, "b").get("c")!.y - closed.get("c")!.y).toBe(83);
     const open = project("G", "a");
     expect(project(undefined, null).get("b")).toEqual(open.get("b"));
     expect(project("other", null).get("b")).toEqual(open.get("b"));
