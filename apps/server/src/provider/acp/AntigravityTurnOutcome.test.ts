@@ -891,14 +891,19 @@ describe("watchAntigravityPromptOutcome", () => {
         ...quotaReached,
         resetAt: "1970-01-01T00:04:42.000Z",
       });
-      const numericQuota = errorPayload(
-        "429 (code 429): Individual quota reached. Resets in 4m42s.",
-      );
-      assert.deepInclude(yield* turn(spentGroup(numericQuota), false), {
-        ...quotaReached,
-        code: "429",
-        resetAt: "1970-01-01T00:04:42.000Z",
-      });
+      for (const [code, error] of [
+        ["429", "429 (code 429): Individual quota reached. Resets in 4m42s."],
+        [
+          "429 Too Many Requests",
+          "Error 429, Message: Individual quota reached. Resets in 4m42s., Status: 429 Too Many Requests, Details: []",
+        ],
+      ] as const) {
+        assert.deepInclude(yield* turn(spentGroup(errorPayload(error)), false), {
+          ...quotaReached,
+          code,
+          resetAt: "1970-01-01T00:04:42.000Z",
+        });
+      }
       const withRetryHint = errorPayload(
         "Error 429, Message: Individual quota reached. Resets in 4m42s., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:42s]]",
       );

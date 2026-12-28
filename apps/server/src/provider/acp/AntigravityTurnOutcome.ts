@@ -362,7 +362,7 @@ function turnFailure(
   const quotaMessage = apiError?.[2]?.trim();
   if (
     apiError?.[1] === "429" &&
-    (apiError[3] === "RESOURCE_EXHAUSTED" || apiError[3] === "429") &&
+    (apiError[3] === "RESOURCE_EXHAUSTED" || /^429(?:\s|$)/.test(apiError[3] ?? "")) &&
     quotaMessage !== undefined &&
     INDIVIDUAL_QUOTA.test(quotaMessage) &&
     RESETS_IN.test(quotaMessage)
