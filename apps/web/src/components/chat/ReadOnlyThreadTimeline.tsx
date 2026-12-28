@@ -12,6 +12,7 @@ import {
 } from "@noli/contracts";
 import { useRef, useState, type ReactNode } from "react";
 
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEntries";
 import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -53,9 +54,13 @@ export function ReadOnlyThreadTimeline(props: {
   readonly onFileOpen: (file: ChatFileAttachment) => void;
   readonly renderHtmlRender: (row: Extract<TimelineRow, { kind: "html-render" }>) => ReactNode;
   readonly emptyDescription?: ReactNode;
+  readonly conversationLabel?: string;
   readonly renderFooter?: (items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>) => ReactNode;
   /** What stands below the timeline, where the composer would. */
-  readonly children: (controls: { readonly scrollToEnd: () => void }) => ReactNode;
+  readonly children: (controls: {
+    readonly scrollToEnd: () => void;
+    readonly scrollToEndShown: boolean;
+  }) => ReactNode;
 }) {
   const { threadKey, projection } = props;
   const listRef = useRef<LegendListRef | null>(null);
@@ -96,7 +101,12 @@ export function ReadOnlyThreadTimeline(props: {
   const scrollToEnd = useStableCallback(() => follow.scrollToEnd(true));
   return (
     <>
-      <div className="relative min-h-0 flex-1">
+      <div
+        {...(props.conversationLabel
+          ? workspaceAreaProps("conversation", 1, props.conversationLabel)
+          : {})}
+        className="relative min-h-0 flex-1"
+      >
         <SideThreadsOpenContext value={false}>
           <MessagesTimeline
             listRef={listRef}
@@ -140,7 +150,7 @@ export function ReadOnlyThreadTimeline(props: {
           <ScrollToEndButton summary={null} bottom={4} onScrollToEnd={scrollToEnd} />
         ) : null}
       </div>
-      {props.children({ scrollToEnd })}
+      {props.children({ scrollToEnd, scrollToEndShown: follow.showScrollToBottom })}
     </>
   );
 }

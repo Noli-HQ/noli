@@ -1516,12 +1516,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       onThreadActivate={onThreadActivate}
     />
   );
+  const rowLabel = props.shared
+    ? [accessibility.label, gt`Shared thread`].join(", ")
+    : accessibility.label;
   const sharedIndicator = props.shared ? (
-    <UsersIcon
-      role="img"
-      aria-label={gt`Shared thread`}
-      className="size-3.5 shrink-0 text-secondary-label"
-    />
+    <UsersIcon aria-hidden className="size-3.5 shrink-0 text-secondary-label" />
   ) : null;
   const draftIndicator = hasUnsentDraft ? (
     <SharedTooltipTrigger
@@ -1880,8 +1879,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const leadingTopTokens = topTokens[0]?.id === "projectIcon" ? 1 : 0;
   // Keep the share icon with the project name when hover controls take space from the spacer.
   const sharedAfter = props.shared
-    ? topTokens.findIndex((token) => token.id === "projectName") + 1
-    : 0;
+    ? topTokens.findIndex((token) => token.id === "projectName") + 1 ||
+      topTokens.findIndex((token) => token.id === "spacer")
+    : -1;
+  const sharedIndex = sharedAfter < 0 ? topTokens.length : sharedAfter;
   const metaLine = bottomFolds ? null : (
     <div
       className={cn(
@@ -1988,7 +1989,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               tabIndex={0}
               data-sidebar-row={threadKey}
               data-sidebar-parent={props.navigationParent}
-              aria-label={accessibility.label}
+              aria-label={rowLabel}
               aria-current={accessibility.current}
               data-testid={
                 outline
@@ -2234,7 +2235,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             tabIndex={0}
             data-sidebar-row={threadKey}
             data-sidebar-parent={props.navigationParent}
-            aria-label={accessibility.label}
+            aria-label={rowLabel}
             aria-current={accessibility.current}
             data-testid="sidebar-row-card"
             aria-busy={isRegeneratingTitle || undefined}
@@ -2278,9 +2279,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   label for the wider row controls. */}
               {pinIndicator}
               {hostPressureIcon}
-              {renderLine("top", topTokens.slice(leadingTopTokens, sharedAfter || undefined))}
+              {renderLine("top", topTokens.slice(leadingTopTokens, sharedIndex))}
               {sharedIndicator}
-              {sharedAfter ? renderLine("top", topTokens.slice(sharedAfter)) : null}
+              {sharedIndex < topTokens.length
+                ? renderLine("top", topTokens.slice(sharedIndex))
+                : null}
             </div>
             {sortable?.isDragging ? (
               dragDestination

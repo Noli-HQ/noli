@@ -248,6 +248,7 @@ export function placeSharedRows<T extends { sharedKey: string; order: string }>(
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
 export type SidebarListMarker =
+  | `friend:${string}`
   | "pinned-header"
   | "active-placeholder"
   | "settled-placeholder"
@@ -282,6 +283,11 @@ export type SidebarListItem =
 
 export function sidebarListItemId(item: SidebarListItem): string {
   return item.kind === "marker" ? sidebarMarkerId(item.marker) : item.key;
+}
+
+// A friend's row occupies space during a drag, but cannot reorder the owner's threads.
+export function sidebarDropItems(items: readonly SidebarListItem[]) {
+  return items.filter((item) => item.kind !== "marker" || !item.marker.startsWith("friend:"));
 }
 
 function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number): SidebarSection {

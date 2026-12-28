@@ -297,6 +297,22 @@ describe("sidebar drag projection", () => {
     thread("s1", "settled"),
   ];
 
+  it("reserves a shared row's measured height between active threads during a reorder", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a", "active"),
+      marker("friend:demo"),
+      thread("b", "active"),
+      settledHeader,
+      thread("s", "settled"),
+    ];
+    const result = preview({ items, settledOrder: ["s"], settledExpanded: true }, "a", "b");
+    expect(result.get(sidebarMarkerId("friend:demo"))).toEqual(stationary);
+    expect(result.get("b")).toEqual({ ...stationary, y: -(83 + 33) });
+    expect(result.get(sidebarMarkerId("settled-header"))).toEqual(stationary);
+  });
+
   it("keeps the pinned header above the gap when a lower pin moves to the top", () => {
     const result = preview(
       { items: pinned, settledOrder: [], settledExpanded: true },

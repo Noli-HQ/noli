@@ -314,7 +314,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
         </div>
       </WorkspacePageHeader>
       {!projection ? (
-        <div className="m-auto px-5 text-center text-sm text-muted-foreground">
+        <div className="m-auto max-w-full overflow-y-auto px-5 text-center text-sm text-muted-foreground">
           {away ? (
             <p role="status" className="text-sm text-muted-foreground">
               <T>Not available right now</T>
@@ -339,6 +339,16 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
               <T>Waiting for the thread…</T>
             </p>
           )}
+          {deliveries
+            .filter((d) => d.status === "failed" || d.status === "unsent")
+            .map((item) => (
+              <DeliveryRow
+                key={item.id}
+                item={item}
+                environmentId={target.environmentId}
+                address={address}
+              />
+            ))}
         </div>
       ) : (
         <>
@@ -350,6 +360,7 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
             </div>
           ) : null}
           <ReadOnlyThreadTimeline
+            conversationLabel={gt`Conversation`}
             threadKey={"friend-" + encodeURIComponent(JSON.stringify(target))}
             projection={projection}
             turnItemSource={source}
@@ -397,12 +408,13 @@ function FriendThread({ target, owner }: { target: FriendTarget; owner: Connecti
                 : undefined
             }
           >
-            {({ scrollToEnd }) => (
+            {({ scrollToEnd, scrollToEndShown }) => (
               <FriendComposer
                 target={target}
                 name={owner.name}
                 away={away}
                 onSend={scrollToEnd}
+                scrollToEndShown={scrollToEndShown}
                 pending={
                   messages.filter((m) => m.status === "pending").length +
                   deliveries.filter((d) => d.status !== "unsent").length

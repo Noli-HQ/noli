@@ -3,6 +3,7 @@ import type { SortingStrategy } from "@dnd-kit/sortable";
 import {
   resolveSidebarDropTarget,
   sidebarListItemId,
+  sidebarDropItems,
   sidebarMarkerId,
   type SidebarListItem,
   type SidebarListMarker,
@@ -190,6 +191,16 @@ export function createSidebarSortingStrategy(input: {
 }): SortingStrategy {
   if (input.enabled === false) return () => stationary;
   const { items } = input;
+  const dropItems = sidebarDropItems(items);
+  // Keep shared rows in their active-list slots, counting a heading and its members as one.
+  const sharedSlots: { slot: number; item: SidebarListItem }[] = [];
+  let slot = 0;
+  for (const item of items) {
+    if (item.kind === "marker") {
+      if (item.marker.startsWith("friend:")) sharedSlots.push({ slot, item });
+    } else if (item.section === "active" && (item.kind === "group" || item.group === undefined))
+      slot++;
+  }
   const indices = new Map(items.map((item, index) => [sidebarListItemId(item), index]));
   let previous: Pick<Layout, "rects" | "activeIndex" | "overIndex"> | undefined;
   let transforms: ReturnType<SortingStrategy>[] = [];
@@ -198,12 +209,12 @@ export function createSidebarSortingStrategy(input: {
     const active = items[activeIndex];
     const over = items[overIndex] ?? active;
     if (!active || active.kind === "marker" || !over || !rects[0]) return [];
-    const target = resolveSidebarDropTarget(items, active.key, sidebarListItemId(over));
+    const target = resolveSidebarDropTarget(dropItems, active.key, sidebarListItemId(over));
     if (!target) return [];
     // A heading drags its members with it.
     const block: Row[] = [active];
     if (active.kind === "group") {
-      for (const item of items.slice(activeIndex + 1)) {
+      for (const item of dropItems.slice(dropItems.indexOf(active) + 1)) {
         if (item.kind !== "thread" || item.group !== active.group) break;
         block.push(item);
       }
@@ -295,7 +306,21 @@ export function createSidebarSortingStrategy(input: {
     marker("pinned-header");
     projected.push(...groups.pinned);
     marker("pinned-divider");
-    section("active");
+    if (!sharedSlots.length) section("active");
+    else {
+      let next = 0;
+      let blocks = 0;
+      for (const row of groups.active) {
+        const member = row.key === active.key ? target.group !== null : row.group !== undefined;
+        if (row.kind === "group" || !member) {
+          while (sharedSlots[next]?.slot === blocks) projected.push(sharedSlots[next++]!.item);
+          blocks++;
+        }
+        projected.push(row);
+      }
+      for (; next < sharedSlots.length; next++) projected.push(sharedSlots[next]!.item);
+      if (!groups.active.length) marker("active-placeholder");
+    }
     if (items.some((item) => item.kind === "marker" && item.marker === "working-header")) {
       marker("working-header");
       projected.push(...groups.working);

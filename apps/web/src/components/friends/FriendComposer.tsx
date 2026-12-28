@@ -25,7 +25,10 @@ import { guestBubbleClassName } from "../chat/guestMessageStyle";
 import { cn, randomUUID } from "../../lib/utils";
 import { useDictationShortcut } from "../../speech/useDictationShortcut";
 import { useEnvironmentSpeechInput } from "../../speech/useEnvironmentSpeechInput";
-import { useFriendAction } from "../../state/friends";
+import { friendLocation, friendThreadListed, useFriendAction } from "../../state/friends";
+import { useNavigate } from "@tanstack/react-router";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
+import { hasActiveVoiceInput } from "../../speech/voiceInputSession";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import {
   ComposerPromptEditorTiptap,
@@ -106,8 +109,11 @@ function saveDraft(key: string, draft?: Draft) {
     next.delete(key);
     if (draft && (draft.text || draft.files.length)) {
       if (next.size >= 12) {
-        const first = next.keys().next();
-        if (!first.done) next.delete(first.value);
+        for (const candidate of next.keys()) {
+          if (hasActiveVoiceInput("friend-" + candidate)) continue;
+          next.delete(candidate);
+          break;
+        }
       }
       next.set(key, draft);
     }
@@ -195,16 +201,19 @@ export function FriendComposer({
   away,
   name,
   pending,
+  scrollToEndShown,
   onSend,
 }: {
   target: FriendTarget;
   away: boolean;
   name: string;
   pending: number;
+  scrollToEndShown: boolean;
   onSend: () => void;
 }) {
   const gt = useGT();
   const { act, operate } = useFriendAction(target.environmentId);
+  const navigate = useNavigate();
   const key = JSON.stringify(target);
   const draft = useDrafts((s) => s.get(key) ?? emptyDraft);
   const [cursor, setCursor] = useState(draft.text.length);
@@ -232,14 +241,6 @@ export function FriendComposer({
     saveDraft(key, { text, files, id: randomUUID() });
     setFailed(false);
   };
-  const addFiles = (files: File[]) => {
-    if (locked || !files.length) return;
-    if (draft.files.length + files.length > GUEST_MESSAGE_MAX_ATTACHMENTS) {
-      setFailed(true);
-      return;
-    }
-    update(draft.text, [...draft.files, ...files.map((file) => ({ file, id: randomUUID() }))]);
-  };
   const ownerKey = "friend-" + key;
   const speechInput = useEnvironmentSpeechInput({
     environmentId: target.environmentId,
@@ -248,8 +249,17 @@ export function FriendComposer({
     label: name,
     readsActivity: false,
     inlineSetup: true,
-    offerSetup: false,
     cleanup: false,
+    persistentDraft: {
+      readStoredText: () =>
+        friendThreadListed(target) ? (useDrafts.getState().get(key)?.text ?? "") : null,
+      commitStoredText: (text) => {
+        if (!friendThreadListed(target)) return;
+        const { files } = useDrafts.getState().get(key) ?? emptyDraft;
+        saveDraft(key, { text, files, id: randomUUID() });
+      },
+      open: () => void navigate(friendLocation(target)),
+    },
     waitForDraft: (signal) => editor.current?.waitForComposition(signal),
     readDraft: () => ({
       text: editor.current?.readSnapshot().value ?? draft.text,
@@ -261,6 +271,15 @@ export function FriendComposer({
       update(text, draft.files);
     },
   });
+  const attachmentsLocked = locked || speechInput.freezesEditor;
+  const addFiles = (files: File[]) => {
+    if (attachmentsLocked || !files.length) return;
+    if (draft.files.length + files.length > GUEST_MESSAGE_MAX_ATTACHMENTS) {
+      setFailed(true);
+      return;
+    }
+    update(draft.text, [...draft.files, ...files.map((file) => ({ file, id: randomUUID() }))]);
+  };
   const shortcut = useDictationShortcut({
     keybindings,
     speech: speechInput,
@@ -289,13 +308,15 @@ export function FriendComposer({
       locked ||
       notice ||
       text.length > GUEST_MESSAGE_MAX_LENGTH ||
-      (!text.trim() && !current.files.length)
+      (!text.trim() && !draft.files.length) ||
+      current.files !== draft.files ||
+      !friendThreadListed(target)
     )
       return;
     setBusy(true);
     try {
       const files = await Promise.all(
-        current.files.map(async ({ file: f }) => ({
+        draft.files.map(async ({ file: f }) => ({
           name: f.name,
           mimeType: f.type,
           data: await fileData(f),
@@ -310,7 +331,7 @@ export function FriendComposer({
         })
       ) {
         if (useDrafts.getState().get(key) === current) saveDraft(key);
-        onSend();
+        if (editor.current) onSend();
       }
     } catch {
       setFailed(true);
@@ -323,11 +344,16 @@ export function FriendComposer({
     speechInput.submitAfterDictation((text) => void submit(text));
   };
   return (
-    <div className="chat-composer-lane shrink-0 pt-2 pb-5">
+    <div {...workspaceAreaProps("composer", 2)} className="chat-composer-lane shrink-0 pt-2 pb-5">
       <ComposerSurface.Shell>
         {(speechInput.state.phase === "recording" ||
           speechInput.state.phase === "transcribing") && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-full z-20 mb-2 flex justify-center">
+          <div
+            className={cn(
+              "pointer-events-none absolute inset-x-0 bottom-full z-20 flex justify-center",
+              scrollToEndShown ? "mb-12" : "mb-2",
+            )}
+          >
             <ComposerDictationLevelPill
               ownerKey={ownerKey}
               live={speechInput.state.phase === "recording"}
@@ -368,7 +394,7 @@ export function FriendComposer({
                             type="button"
                             variant="ghost"
                             size="icon-xs"
-                            disabled={locked}
+                            disabled={attachmentsLocked}
                             aria-label={gt`Remove ${{ name: f.name }}`}
                             onClick={() =>
                               update(
@@ -391,7 +417,6 @@ export function FriendComposer({
                     contextRecords={EMPTY_COMPOSER_CONTEXT_RECORDS}
                     skills={[]}
                     disabled={locked || speechInput.freezesEditor}
-                    workspaceUnavailable
                     literalText
                     ariaLabel={gt`Suggest a message`}
                     placeholder={gt`Suggest a message to ${{ name }}`}
@@ -432,7 +457,7 @@ export function FriendComposer({
                   ) : null}
                 </ComposerSurface.Body>
                 <ComposerSurface.Footer>
-                  <fieldset disabled={locked}>
+                  <fieldset disabled={attachmentsLocked}>
                     <ComposerAttachButton onOpenPicker={() => picker.current?.click()} />
                   </fieldset>
                   <div

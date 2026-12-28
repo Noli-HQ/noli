@@ -44,6 +44,19 @@ export function useFriendHosts() {
     return { environmentId, label, key, state };
   });
 }
+export function friendThreadListed(target: FriendTarget) {
+  const state = AsyncResult.getOrElse(
+    appAtomRegistry.get(friends.watch(target.environmentId)),
+    () => null,
+  );
+  const owner = state?.connections.find((c) => c.address === target.address);
+  return (
+    !!owner?.threads.some((t) => t.shareId === target.shareId) &&
+    !owner.deliveries?.some(
+      (d) => d.shareId === target.shareId && d.id === "leave" && d.status === "pending",
+    )
+  );
+}
 export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2AppThreadLineage) {
   if (!canShareThreadLineage(lineage)) return false;
   const state = AsyncResult.getOrElse(
