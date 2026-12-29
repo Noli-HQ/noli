@@ -19,6 +19,7 @@ import {
 } from "@noli/contracts/fleet";
 import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import * as Digest from "effect/crypto/Digest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -289,12 +290,16 @@ const makeLink = (peers: FleetTransport.FleetTransportPeers, controllerId = CONT
     return link;
   });
 
-const start = (seed: Uint8Array, link: FakeLink, icon: EnvironmentMachineKind = "server") =>
+const startWithTransport = (
+  seed: Uint8Array,
+  transportLayer: Layer.Layer<FleetTransport.FleetTransport>,
+  icon: EnvironmentMachineKind = "server",
+) =>
   Effect.gen(function* () {
     const context = yield* Layer.build(
       FleetSync.layerWorker.pipe(
         Layer.provideMerge(layerFleet(seed)),
-        Layer.provide(fakeTransport(link)),
+        Layer.provide(transportLayer),
         Layer.provide(
           Layer.succeed(
             ServerMachine.ServerMachine,
@@ -319,6 +324,9 @@ const start = (seed: Uint8Array, link: FakeLink, icon: EnvironmentMachineKind = 
       return machine;
     }).pipe(Effect.provide(context));
   });
+
+const start = (seed: Uint8Array, link: FakeLink, icon: EnvironmentMachineKind = "server") =>
+  startWithTransport(seed, fakeTransport(link), icon);
 
 // Every exchange ends by publishing status, so a condition is rechecked after each one.
 const until = <E>(machine: Machine, check: Effect.Effect<boolean, E>) =>
@@ -1186,4 +1194,180 @@ it.effect("the pinned key coming back clears a key that waited instead", () =>
     assert.isFalse((yield* peers.pins).get("server.w")?.keyChanged);
     assert.strictEqual((yield* peers.members(["server.w"])).size, 1);
   }).pipe(Effect.provide(layerFleet(seedOf(1)))),
+);
+
+it("routes fleet frames onto control or bulk lanes exhaustively", () => {
+  assert.strictEqual(
+    FleetTransport.fleetFrameLane({ bootstrap: { publicKey: keyOf(1), group: null } }),
+    "control",
+  );
+  assert.strictEqual(FleetTransport.fleetFrameLane({ policy_capabilities: 1 }), "control");
+  assert.strictEqual(FleetTransport.fleetFrameLane({ watch: { revision: 0 } }), "control");
+  assert.strictEqual(
+    FleetTransport.fleetFrameLane({
+      envelope: {
+        protocol: 1,
+        group: "group.alpha",
+        sender: "author.1",
+        authors: {},
+        frontier: {},
+        operations: [],
+        more: false,
+      },
+    }),
+    "bulk",
+  );
+  assert.strictEqual(
+    FleetTransport.fleetFrameLane({ readings: { versions: {}, records: [] } }),
+    "bulk",
+  );
+});
+
+it.effect("bootstraps sequentially while solo so grouped and ungrouped peers join one group", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const groupedId = "1".repeat(64);
+      const ungroupedId = "2".repeat(64);
+      const toGrouped = yield* makeLink({
+        servers: [],
+        controllers: [{ controllerId: CONTROLLER_A, name: "A" }],
+      });
+      const grouped = yield* start(seedOf(21), toGrouped);
+      // Pre-seed `grouped` into a non-default fleet group.
+      yield* grouped.policy.join({
+        group: "group.alpha",
+        members: new Map(),
+        relayed: new Map(),
+      });
+
+      const toUngrouped = yield* makeLink({
+        servers: [],
+        controllers: [{ controllerId: CONTROLLER_A, name: "A" }],
+      });
+      const ungrouped = yield* start(seedOf(22), toUngrouped);
+
+      const peersRef = yield* SubscriptionRef.make<FleetTransport.FleetTransportPeers>({
+        servers: [
+          { instanceId: groupedId, name: "Grouped" },
+          { instanceId: ungroupedId, name: "Ungrouped" },
+        ],
+        controllers: [],
+      });
+      const multiTransport = Layer.succeed(
+        FleetTransport.FleetTransport,
+        FleetTransport.FleetTransport.of({
+          peers: SubscriptionRef.get(peersRef),
+          peerChanges: SubscriptionRef.changes(peersRef),
+          reached: Stream.empty,
+          post: (instanceId, frame) => {
+            const target = instanceId === groupedId ? grouped.sync : ungrouped.sync;
+            return target.serve(FleetSync.controllerTransport(CONTROLLER_A), frame);
+          },
+        }),
+      );
+      const a = yield* startWithTransport(seedOf(20), multiTransport);
+      yield* a.sync.statusChanges.pipe(
+        Stream.filter(
+          (status) =>
+            status.group === "group.alpha" &&
+            status.peers.length === 2 &&
+            status.peers.every((peer) => peer.problem === null && peer.lastExchangeMs !== null),
+        ),
+        Stream.runHead,
+      );
+      assert.strictEqual((yield* a.policy.authority).group, "group.alpha");
+      assert.strictEqual((yield* ungrouped.policy.authority).group, "group.alpha");
+    }),
+  ),
+);
+
+it.effect(
+  "syncs joined peers concurrently and never starts a watcher for a peer removed mid-exchange",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server1 = "3".repeat(64);
+        const server2 = "4".repeat(64);
+        const to1 = yield* makeLink({
+          servers: [],
+          controllers: [{ controllerId: CONTROLLER_A, name: "A" }],
+        });
+        const s1 = yield* start(seedOf(31), to1);
+        const to2 = yield* makeLink({
+          servers: [],
+          controllers: [{ controllerId: CONTROLLER_A, name: "A" }],
+        });
+        const s2 = yield* start(seedOf(32), to2);
+
+        const s1Blocked = yield* Deferred.make<void>();
+        const releaseS1 = yield* Deferred.make<void>();
+        const s2Reached = yield* Deferred.make<void>();
+        const watchedRemoved: Array<FleetReplicaRequest> = [];
+
+        const peersRef = yield* SubscriptionRef.make<FleetTransport.FleetTransportPeers>({
+          servers: [
+            { instanceId: server1, name: "S1" },
+            { instanceId: server2, name: "S2" },
+          ],
+          controllers: [],
+        });
+        let blockS1NextEnvelope = false;
+
+        const multiTransport = Layer.succeed(
+          FleetTransport.FleetTransport,
+          FleetTransport.FleetTransport.of({
+            peers: SubscriptionRef.get(peersRef),
+            peerChanges: SubscriptionRef.changes(peersRef),
+            reached: Stream.empty,
+            post: (instanceId, frame) =>
+              Effect.gen(function* () {
+                if (instanceId === server1 && "watch" in frame) {
+                  watchedRemoved.push(frame);
+                }
+                if (instanceId === server1 && blockS1NextEnvelope && "envelope" in frame) {
+                  blockS1NextEnvelope = false;
+                  yield* Deferred.succeed(s1Blocked, undefined);
+                  yield* Deferred.await(releaseS1);
+                }
+                if (instanceId === server2 && "envelope" in frame) {
+                  yield* Deferred.succeed(s2Reached, undefined);
+                }
+                const target = instanceId === server1 ? s1.sync : s2.sync;
+                return yield* target.serve(FleetSync.controllerTransport(CONTROLLER_A), frame);
+              }),
+          }),
+        );
+        const a = yield* startWithTransport(seedOf(30), multiTransport);
+        // Wait for initial sync so A is out of `solo.` and both peers are ready.
+        yield* a.sync.statusChanges.pipe(
+          Stream.filter(
+            (status) =>
+              status.group !== null &&
+              status.peers.length === 2 &&
+              status.peers.every((peer) => peer.lastExchangeMs !== null),
+          ),
+          Stream.runHead,
+        );
+        // Verify parallel sync + removal mid-exchange without orphaned watcher.
+        watchedRemoved.length = 0;
+        blockS1NextEnvelope = true;
+        yield* a.sync.syncNow;
+        yield* Deferred.await(s1Blocked);
+        // While S1 is blocked on its envelope POST, S2 still runs concurrently.
+        yield* Deferred.await(s2Reached);
+        // Remove S1 while its exchange is still in flight; reconcile must NOT block on S1's POST.
+        yield* SubscriptionRef.set(peersRef, {
+          servers: [{ instanceId: server2, name: "S2" }],
+          controllers: [],
+        });
+        yield* a.sync.statusChanges.pipe(
+          Stream.filter((status) => status.peers.length === 1),
+          Stream.runHead,
+        );
+        yield* Deferred.succeed(releaseS1, undefined);
+        yield* TestClock.adjust("1 minute");
+        assert.strictEqual(watchedRemoved.length, 0);
+        assert.isFalse((yield* a.policy.authority).members.has(FleetSync.serverTransport(server1)));
+      }),
+    ),
 );

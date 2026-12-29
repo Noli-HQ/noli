@@ -1,10 +1,14 @@
 import * as NodeNet from "node:net";
 
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import { FriendEntrance } from "@noli/contracts/friends";
 import {
@@ -20,6 +24,7 @@ import * as MeshPaths from "./MeshPaths.ts";
 
 const MAX_MESSAGE_BYTES = 1 << 20;
 const CONTROL_TIMEOUT = "30 seconds";
+const STATUS_STREAM_HANDSHAKE_TIMEOUT_MS = 30_000;
 /** The helper's own cap on `status_wait`, kept under `CONTROL_TIMEOUT`. */
 export const MAX_STATUS_WAIT_MS = 25_000;
 
@@ -95,6 +100,9 @@ const HELPER_SSH_NOT_GRANTED_TEXT = "the paired server does not allow SSH for th
 const HELPER_SSH_UNSUPPORTED_TEXT = "the paired server's operating system does not support SSH";
 // Mesh Core's `decodeContextResponse`: the referenced server refused this scoped request.
 const HELPER_CONTEXT_DENIED_TEXT = "context request denied";
+// Mesh Core's `control.go`: returned by older helpers on unrecognized ops or fields.
+const HELPER_UNKNOWN_CONTROL_OPERATION_TEXT = "unknown control operation";
+const HELPER_INVALID_CONTROL_REQUEST_TEXT = "invalid control request";
 
 export type MeshControlError =
   | MeshHelperUnavailableError
@@ -103,6 +111,10 @@ export type MeshControlError =
   | MeshHelperChatOnlyError
   | MeshHelperSshUnsupportedError
   | MeshHelperProtocolError;
+
+export const isUnknownControlOperation = (error: MeshControlError): boolean =>
+  error._tag === "MeshHelperRejectedError" &&
+  error.detail === HELPER_UNKNOWN_CONTROL_OPERATION_TEXT;
 
 /** The error for a refusal the helper reported as `text`. */
 export const helperRefusal = (text: string) =>
@@ -138,7 +150,31 @@ const HelperPairing = Schema.Struct({
   error: Schema.NullOr(Schema.String),
 });
 
-/** The helper's control JSON (desktop_ipc 4, with optional Friends from 5 and private shares from 6). Unknown fields are ignored. */
+const HelperPeer = Schema.Struct({
+  peer_id: Schema.String,
+  instance_id: Schema.String,
+  name: Schema.String,
+  online: Schema.Boolean,
+  paired: Schema.Boolean,
+});
+
+const HelperPairedServer = Schema.Struct({
+  instance_id: Schema.String,
+  peer_id: Schema.String,
+  name: Schema.String,
+});
+
+const HelperController = Schema.Struct({
+  controller_id: Schema.String,
+  name: Schema.String,
+  created_ms: Schema.Number,
+  /** Changes whenever the controller pairs again, even with the same key. */
+  generation: Schema.String,
+  request_id: Schema.String,
+  role: Schema.String,
+});
+
+/** The helper's control JSON (desktop_ipc 4–8). Unknown fields are ignored. */
 export const HelperStatus = Schema.Struct({
   friends: Schema.optionalKey(FriendEntrance),
   share_api: Schema.optionalKey(Schema.Number),
@@ -149,38 +185,136 @@ export const HelperStatus = Schema.Struct({
   error: Schema.NullOr(Schema.String),
   instance_id: Schema.String,
   name: Schema.String,
-  peers: Schema.Array(
-    Schema.Struct({
-      peer_id: Schema.String,
-      instance_id: Schema.String,
-      name: Schema.String,
-      online: Schema.Boolean,
-      paired: Schema.Boolean,
-    }),
-  ),
-  servers: Schema.Array(
-    Schema.Struct({ instance_id: Schema.String, peer_id: Schema.String, name: Schema.String }),
-  ),
-  controllers: Schema.Array(
-    Schema.Struct({
-      controller_id: Schema.String,
-      name: Schema.String,
-      created_ms: Schema.Number,
-      /** Changes whenever the controller pairs again, even with the same key. */
-      generation: Schema.String,
-      request_id: Schema.String,
-      role: Schema.String,
-    }),
-  ),
+  peers: Schema.Array(HelperPeer),
+  servers: Schema.Array(HelperPairedServer),
+  controllers: Schema.Array(HelperController),
   pairings: Schema.Array(HelperPairing),
-  /** 1 when the helper relays scoped context requests (`context_request`); absent before that. */
+  /** 1 when the helper relays scoped context requests (`context_request`); 0 or absent before that. */
   context_api: Schema.optionalKey(Schema.Number),
+  /** Present when the helper reset corrupt state on startup. */
+  state_reset: Schema.optionalKey(Schema.String),
 });
 export type HelperStatus = typeof HelperStatus.Type;
 
 /** `status_wait`'s answer: `status` is null when the wait timed out unchanged. */
 const HelperStatusWait = Schema.Struct({ seq: Schema.Number, status: Schema.NullOr(HelperStatus) });
 export type HelperStatusWait = typeof HelperStatusWait.Type;
+
+/** A reconstructed status snapshot delivered by `status_stream`. */
+export interface HelperStatusUpdate {
+  readonly seq: number;
+  readonly status: HelperStatus;
+}
+
+const listPatchSchema = <S extends Schema.Top>(item: S) =>
+  Schema.Struct({
+    upsert: Schema.optionalKey(Schema.Array(item)),
+    remove: Schema.optionalKey(Schema.Array(Schema.String)),
+  });
+
+/** Incremental delta payload emitted by `status_stream` (`desktop_ipc: 8`). */
+export const HelperStatusChanges = Schema.Struct({
+  friends: Schema.optionalKey(Schema.NullOr(FriendEntrance)),
+  share_api: Schema.optionalKey(Schema.Number),
+  tailnet: Schema.optionalKey(Schema.String),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  state: Schema.optionalKey(Schema.String),
+  auth_url: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  error: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  instance_id: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
+  peers: Schema.optionalKey(listPatchSchema(HelperPeer)),
+  servers: Schema.optionalKey(listPatchSchema(HelperPairedServer)),
+  controllers: Schema.optionalKey(listPatchSchema(HelperController)),
+  pairings: Schema.optionalKey(listPatchSchema(HelperPairing)),
+  context_api: Schema.optionalKey(Schema.Number),
+  state_reset: Schema.optionalKey(Schema.String),
+});
+export type HelperStatusChanges = typeof HelperStatusChanges.Type;
+
+const StatusStreamFrame = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("snapshot"),
+    seq: Schema.Number,
+    status: HelperStatus,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delta"),
+    seq: Schema.Number,
+    base_seq: Schema.Number,
+    changes: HelperStatusChanges,
+  }),
+]);
+
+export const HelperForward = Schema.Struct({
+  instance_id: Schema.String,
+  port: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(65535)),
+});
+export type HelperForward = typeof HelperForward.Type;
+
+const compareCodeUnits = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+const applyKeyedListPatch = <T>(
+  prev: ReadonlyArray<T>,
+  patch:
+    | { readonly upsert?: ReadonlyArray<T>; readonly remove?: ReadonlyArray<string> }
+    | undefined,
+  keyOf: (item: T) => string,
+): ReadonlyArray<T> => {
+  if (patch === undefined) return prev;
+  const byKey = new Map<string, T>();
+  for (const item of prev) byKey.set(keyOf(item), item);
+  if (patch.remove !== undefined) {
+    for (const key of patch.remove) byKey.delete(key);
+  }
+  if (patch.upsert !== undefined) {
+    for (const item of patch.upsert) byKey.set(keyOf(item), item);
+  }
+  return [...byKey.entries()].sort(([a], [b]) => compareCodeUnits(a, b)).map(([, item]) => item);
+};
+
+/**
+ * Applies a `status_stream` delta onto `prev`, matching Go's `omitempty` representation and sorted
+ * list ordering so reconstructed snapshots compare structurally equal to full snapshots.
+ */
+export const applyHelperStatusDelta = (
+  prev: HelperStatus,
+  changes: HelperStatusChanges,
+): HelperStatus => {
+  const friends = Object.hasOwn(changes, "friends") ? (changes.friends ?? undefined) : prev.friends;
+  const rawShareApi = Object.hasOwn(changes, "share_api") ? changes.share_api : prev.share_api;
+  const shareApi = rawShareApi === undefined || rawShareApi === 0 ? undefined : rawShareApi;
+  const rawTailnet = Object.hasOwn(changes, "tailnet") ? changes.tailnet : prev.tailnet;
+  const tailnet = rawTailnet === undefined || rawTailnet === "" ? undefined : rawTailnet;
+  const contextApi = Object.hasOwn(changes, "context_api") ? changes.context_api : prev.context_api;
+  const rawStateReset = Object.hasOwn(changes, "state_reset")
+    ? changes.state_reset
+    : prev.state_reset;
+  const stateReset =
+    rawStateReset === undefined || rawStateReset === "" ? undefined : rawStateReset;
+
+  return {
+    ...(friends === undefined ? {} : { friends }),
+    ...(shareApi === undefined ? {} : { share_api: shareApi }),
+    ...(tailnet === undefined ? {} : { tailnet }),
+    enabled: changes.enabled ?? prev.enabled,
+    state: changes.state ?? prev.state,
+    auth_url: Object.hasOwn(changes, "auth_url") ? (changes.auth_url ?? null) : prev.auth_url,
+    error: Object.hasOwn(changes, "error") ? (changes.error ?? null) : prev.error,
+    instance_id: changes.instance_id ?? prev.instance_id,
+    name: changes.name ?? prev.name,
+    peers: applyKeyedListPatch(prev.peers, changes.peers, (item) => item.peer_id),
+    servers: applyKeyedListPatch(prev.servers, changes.servers, (item) => item.instance_id),
+    controllers: applyKeyedListPatch(
+      prev.controllers,
+      changes.controllers,
+      (item) => item.controller_id,
+    ),
+    pairings: applyKeyedListPatch(prev.pairings, changes.pairings, (item) => item.request_id),
+    ...(contextApi === undefined ? {} : { context_api: contextApi }),
+    ...(stateReset === undefined ? {} : { state_reset: stateReset }),
+  };
+};
 
 export type HelperRequest =
   | { readonly op: "friends_on"; readonly public_name: string }
@@ -207,19 +341,36 @@ const ControlResponse = Schema.fromJsonString(
   ]),
 );
 const decodeControlResponse = Schema.decodeUnknownEffect(ControlResponse);
+const decodeControlResponseExit = Schema.decodeUnknownExit(ControlResponse);
 const decodeStatus = Schema.decodeUnknownEffect(HelperStatus);
 const decodePairing = Schema.decodeUnknownEffect(HelperPairing);
 const decodeSshInfo = Schema.decodeUnknownEffect(Schema.Struct({ host_key: Schema.String }));
 const decodeStatusWait = Schema.decodeUnknownEffect(HelperStatusWait);
+const decodeStatusStreamFrameExit = Schema.decodeUnknownExit(StatusStreamFrame);
 const decodeDialReply = Schema.decodeUnknownEffect(Schema.Struct({ forwarded: Schema.Boolean }));
+const decodeForward = Schema.decodeUnknownEffect(HelperForward);
+const decodeForwardList = Schema.decodeUnknownEffect(Schema.Array(HelperForward));
 
-export interface DialOptions {
-  /**
-   * The stream is bridged to something other than this server, such as a loopback port any
-   * local program can open. The paired server then grants nothing on this device's identity
-   * alone over it. Required, so every caller decides.
-   */
-  readonly forwarded: boolean;
+export type DialLane = "control" | "bulk";
+
+export type DialOptions =
+  | {
+      /**
+       * The stream is bridged to something other than this server, such as a loopback port any
+       * local program can open. The paired server then grants nothing on this device's identity
+       * alone over it. Forwarded streams always stay off the control mux lane.
+       */
+      readonly forwarded: true;
+      readonly lane?: "bulk";
+    }
+  | {
+      readonly forwarded: false;
+      readonly lane?: DialLane;
+    };
+
+export interface StatusStreamOptions {
+  /** Invoked synchronously for every decoded/folded frame before the `sliding(1)` buffer. */
+  readonly onFrame?: (update: HelperStatusUpdate) => void;
 }
 
 export class MeshControl extends Context.Service<
@@ -257,6 +408,19 @@ export class MeshControl extends Context.Service<
       afterSeq: number,
       timeoutMs: number,
     ) => Effect.Effect<HelperStatusWait, MeshControlError>;
+    /**
+     * Persistent NDJSON `status_stream` (`desktop_ipc: 8`): folds incremental deltas in the
+     * socket handler and keeps only the latest complete snapshot in a `sliding(1)` buffer.
+     */
+    readonly statusStream: (
+      options?: StatusStreamOptions,
+    ) => Stream.Stream<HelperStatusUpdate, MeshControlError>;
+    /** Opens (or reuses) a helper-owned loopback forwarder (`desktop_ipc: 7`). */
+    readonly forwardOpen: (instanceId: string) => Effect.Effect<number, MeshControlError>;
+    /** Closes a helper-owned loopback forwarder (`desktop_ipc: 7`). */
+    readonly forwardClose: (instanceId: string) => Effect.Effect<void, MeshControlError>;
+    /** Lists active helper-owned loopback forwarders (`desktop_ipc: 7`). */
+    readonly forwardList: Effect.Effect<ReadonlyArray<HelperForward>, MeshControlError>;
     /**
      * One scoped request to the server with this instance id, answered by its context endpoint.
      * Needs no pairing or tunnel; that server authorizes the request by the reference it names.
@@ -356,9 +520,27 @@ const make = Effect.gen(function* () {
       );
     }),
     dial: Effect.fn("MeshControl.dial")(function* (instanceId, options) {
-      const { value, socket } = yield* call(
-        { op: "dial", instance_id: instanceId, forwarded: options.forwarded },
-        true,
+      const sendDial = (withLane: boolean) =>
+        call(
+          {
+            op: "dial",
+            instance_id: instanceId,
+            forwarded: options.forwarded,
+            ...(withLane && !options.forwarded && options.lane !== undefined
+              ? { lane: options.lane }
+              : {}),
+          },
+          true,
+        );
+      const { value, socket } = yield* sendDial(true).pipe(
+        Effect.catchTags({
+          MeshHelperRejectedError: (error) =>
+            !options.forwarded &&
+            options.lane !== undefined &&
+            error.detail === HELPER_INVALID_CONTROL_REQUEST_TEXT
+              ? sendDial(false)
+              : Effect.fail(error),
+        }),
       );
       const echoed = yield* decodeDialReply(value).pipe(Effect.option);
       if (Option.isNone(echoed) || echoed.value.forwarded !== options.forwarded) {
@@ -389,6 +571,157 @@ const make = Effect.gen(function* () {
         Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
       );
     }),
+    statusStream: (options) =>
+      Stream.callback<HelperStatusUpdate, MeshControlError>(
+        (queue) =>
+          Effect.gen(function* () {
+            const address = yield* meshEndpointAddress(paths.controlPath).pipe(
+              Effect.mapError((cause) => new MeshHelperUnavailableError({ cause })),
+            );
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                const socket = NodeNet.createConnection(address);
+                let received: Buffer = Buffer.alloc(0);
+                let currentSeq = 0;
+                let currentStatus: HelperStatus | null = null;
+                let settled = false;
+
+                const finishWithError = (error: MeshControlError) => {
+                  if (settled) return;
+                  settled = true;
+                  socket.setTimeout(0);
+                  socket.destroy();
+                  Queue.failCauseUnsafe(queue, Cause.fail(error));
+                };
+
+                const onLine = (line: string) => {
+                  const envelope = decodeControlResponseExit(line);
+                  if (Exit.isFailure(envelope)) {
+                    finishWithError(new MeshHelperProtocolError({ cause: envelope.cause }));
+                    return;
+                  }
+                  if (!envelope.value.ok) {
+                    finishWithError(helperRefusal(envelope.value.error));
+                    return;
+                  }
+                  const frame = decodeStatusStreamFrameExit(envelope.value.value);
+                  if (Exit.isFailure(frame)) {
+                    finishWithError(new MeshHelperProtocolError({ cause: frame.cause }));
+                    return;
+                  }
+                  const payload = frame.value;
+                  let nextStatus: HelperStatus;
+                  if (payload.type === "snapshot") {
+                    if (currentStatus === null) {
+                      if (payload.seq < 1) {
+                        finishWithError(new MeshHelperProtocolError({}));
+                        return;
+                      }
+                      socket.setTimeout(0);
+                    } else if (payload.seq <= currentSeq) {
+                      finishWithError(new MeshHelperProtocolError({}));
+                      return;
+                    }
+                    nextStatus = payload.status;
+                  } else {
+                    if (
+                      currentStatus === null ||
+                      payload.base_seq !== currentSeq ||
+                      payload.seq <= payload.base_seq
+                    ) {
+                      finishWithError(new MeshHelperProtocolError({}));
+                      return;
+                    }
+                    nextStatus = applyHelperStatusDelta(currentStatus, payload.changes);
+                  }
+                  currentSeq = payload.seq;
+                  currentStatus = nextStatus;
+                  const update: HelperStatusUpdate = { seq: payload.seq, status: nextStatus };
+                  options?.onFrame?.(update);
+                  Queue.offerUnsafe(queue, update);
+                };
+
+                const onData = (chunk: Buffer) => {
+                  if (settled) return;
+                  received = received.length === 0 ? chunk : Buffer.concat([received, chunk]);
+                  let offset = 0;
+                  while (!settled) {
+                    const newline = received.indexOf(0x0a, offset);
+                    if (newline < 0) break;
+                    if (newline - offset > MAX_MESSAGE_BYTES) {
+                      finishWithError(new MeshHelperProtocolError({}));
+                      return;
+                    }
+                    const line = received.subarray(offset, newline).toString("utf8");
+                    offset = newline + 1;
+                    onLine(line);
+                  }
+                  if (settled) return;
+                  if (offset >= received.length) {
+                    received = Buffer.alloc(0);
+                    return;
+                  }
+                  if (offset > 0) {
+                    received = Buffer.from(received.subarray(offset));
+                  }
+                  if (received.length > MAX_MESSAGE_BYTES) {
+                    finishWithError(new MeshHelperProtocolError({}));
+                  }
+                };
+
+                socket.setTimeout(STATUS_STREAM_HANDSHAKE_TIMEOUT_MS);
+                socket.once("timeout", () => finishWithError(new MeshHelperUnavailableError({})));
+                socket.once("connect", () =>
+                  socket.write(`${JSON.stringify({ op: "status_stream" })}\n`),
+                );
+                socket.on("data", onData);
+                socket.once("error", (cause) =>
+                  finishWithError(new MeshHelperUnavailableError({ cause })),
+                );
+                socket.once("end", () => finishWithError(new MeshHelperUnavailableError({})));
+                socket.once("close", () => finishWithError(new MeshHelperUnavailableError({})));
+                return socket;
+              }),
+              (socket) =>
+                Effect.sync(() => {
+                  socket.setTimeout(0);
+                  socket.destroy();
+                }),
+            );
+          }),
+        { bufferSize: 1, strategy: "sliding" },
+      ),
+    forwardOpen: Effect.fn("MeshControl.forwardOpen")(function* (instanceId) {
+      const { value } = yield* call({ op: "forward_open", instance_id: instanceId }, false).pipe(
+        Effect.catchTags({
+          MeshHelperRejectedError: (error) =>
+            isUnknownControlOperation(error)
+              ? Effect.fail(
+                  new MeshHelperRejectedError({
+                    detail:
+                      "The running Noli Mesh helper is out of date and does not support loopback forwarding. Restart or update Noli and try again.",
+                  }),
+                )
+              : Effect.fail(error),
+        }),
+      );
+      const reply = yield* decodeForward(value).pipe(
+        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+      );
+      if (reply.instance_id !== instanceId) {
+        return yield* new MeshHelperProtocolError({});
+      }
+      return reply.port;
+    }),
+    forwardClose: Effect.fn("MeshControl.forwardClose")(function* (instanceId) {
+      yield* call({ op: "forward_close", instance_id: instanceId }, false);
+    }),
+    forwardList: Effect.gen(function* () {
+      const { value } = yield* call({ op: "forward_list" }, false);
+      return yield* decodeForwardList(value).pipe(
+        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+      );
+    }).pipe(Effect.withSpan("MeshControl.forwardList")),
     contextRequest: Effect.fn("MeshControl.contextRequest")(function* (instanceId, payload) {
       const { value } = yield* call(
         { op: "context_request", instance_id: instanceId, payload },

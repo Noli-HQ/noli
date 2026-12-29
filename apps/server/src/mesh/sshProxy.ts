@@ -20,6 +20,14 @@ export const sshProxyArgs = (controlPath: string, instanceId: string) => [
   instanceId,
 ];
 
+/** The direct helper arguments OpenSSH's ProxyCommand runs on Mesh Core 0.2.3+. */
+export const sshStdioArgs = (controlPath: string, instanceId: string) => [
+  "ssh-stdio",
+  "--control",
+  controlPath,
+  instanceId,
+];
+
 /**
  * The control socket and paired server named after `mesh ssh-proxy`, or undefined. Only the
  * helper's own absolute socket and a canonical instance id: nothing here names an address.

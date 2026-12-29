@@ -5,8 +5,13 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshPaths from "./MeshPaths.ts";
@@ -146,6 +151,49 @@ it.live("a scoped context request names only the server, and a refusal reads as 
   ),
 );
 
+/** A custom socket server for streaming or multi-frame control tests. */
+const withRawHelper = <A, E>(
+  onConnection: (socket: NodeNet.Socket) => void,
+  use: (control: MeshControl.MeshControl["Service"]) => Effect.Effect<A, E>,
+) =>
+  Effect.acquireRelease(
+    Effect.callback<{ readonly directory: string; readonly server: NodeNet.Server }>((resume) => {
+      const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-control-"));
+      const server = NodeNet.createServer(onConnection);
+      server.listen(NodePath.join(directory, "mesh.sock"), () =>
+        resume(Effect.succeed({ directory, server })),
+      );
+    }),
+    ({ directory, server }) =>
+      Effect.sync(() => {
+        server.close();
+        NodeFS.rmSync(directory, { recursive: true, force: true });
+      }),
+  ).pipe(
+    Effect.flatMap(({ directory }) =>
+      MeshControl.MeshControl.pipe(
+        Effect.flatMap(use),
+        Effect.provide(
+          MeshControl.layer.pipe(
+            Layer.provide(
+              Layer.succeed(
+                MeshPaths.MeshPaths,
+                MeshPaths.MeshPaths.of({
+                  stateDir: directory,
+                  controlPath: NodePath.join(directory, "mesh.sock"),
+                  ingressPath: "",
+                }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+    Effect.scoped,
+  );
+
+const line = (payload: unknown) => `${JSON.stringify(payload)}\n`;
+
 it.live("a dial goes ahead only when the helper echoes whether it is forwarded", () =>
   Effect.gen(function* () {
     const dialWith = (answer: (request: Record<string, unknown>) => unknown, forwarded: boolean) =>
@@ -171,4 +219,383 @@ it.live("a dial goes ahead only when the helper echoes whether it is forwarded",
     expect((yield* dialWith(() => null, true)).outcome).toBe("refused");
     expect((yield* dialWith(() => ({ forwarded: false }), true)).outcome).toBe("refused");
   }),
+);
+
+it.live(
+  "dial passes lanes on direct dials, omits lane when forwarded, and retries pre-IPC-8 helpers",
+  () =>
+    Effect.gen(function* () {
+      const server = "a".repeat(64);
+      yield* withHelper(
+        (request) => ({ forwarded: request.forwarded }),
+        (control, sent) =>
+          Effect.gen(function* () {
+            const ctrl = yield* control.dial(server, { forwarded: false, lane: "control" });
+            ctrl.destroy();
+            const bulk = yield* control.dial(server, { forwarded: false, lane: "bulk" });
+            bulk.destroy();
+            const fwd = yield* control.dial(server, { forwarded: true, lane: "bulk" });
+            fwd.destroy();
+            expect(sent).toEqual([
+              { op: "dial", instance_id: server, forwarded: false, lane: "control" },
+              { op: "dial", instance_id: server, forwarded: false, lane: "bulk" },
+              { op: "dial", instance_id: server, forwarded: true },
+            ]);
+          }),
+      );
+
+      yield* withHelper(
+        (request) =>
+          "lane" in request
+            ? new Refusal("invalid control request")
+            : { forwarded: request.forwarded },
+        (control, sent) =>
+          Effect.gen(function* () {
+            const socket = yield* control.dial(server, { forwarded: false, lane: "control" });
+            socket.destroy();
+            expect(sent).toEqual([
+              { op: "dial", instance_id: server, forwarded: false, lane: "control" },
+              { op: "dial", instance_id: server, forwarded: false },
+            ]);
+          }),
+      );
+    }),
+);
+
+it.live(
+  "forward_open, forward_close and forward_list validate replies and reject outdated helpers",
+  () =>
+    Effect.gen(function* () {
+      const server = "b".repeat(64);
+      yield* withHelper(
+        (request) => {
+          if (request.op === "forward_open")
+            return { instance_id: request.instance_id, port: 41234 };
+          if (request.op === "forward_list") return [{ instance_id: server, port: 41234 }];
+          return null;
+        },
+        (control, sent) =>
+          Effect.gen(function* () {
+            expect(yield* control.forwardOpen(server)).toBe(41234);
+            expect(yield* control.forwardList).toEqual([{ instance_id: server, port: 41234 }]);
+            yield* control.forwardClose(server);
+            expect(sent).toEqual([
+              { op: "forward_open", instance_id: server },
+              { op: "forward_list" },
+              { op: "forward_close", instance_id: server },
+            ]);
+          }),
+      );
+
+      // Mismatched instance_id or invalid port is a protocol error.
+      yield* withHelper(
+        () => ({ instance_id: "c".repeat(64), port: 41234 }),
+        (control) =>
+          Effect.gen(function* () {
+            const err = yield* control.forwardOpen(server).pipe(Effect.flip);
+            expect(err._tag).toBe("MeshHelperProtocolError");
+          }),
+      );
+      yield* withHelper(
+        () => ({ instance_id: server, port: 70_000 }),
+        (control) =>
+          Effect.gen(function* () {
+            const err = yield* control.forwardOpen(server).pipe(Effect.flip);
+            expect(err._tag).toBe("MeshHelperProtocolError");
+          }),
+      );
+
+      // Pre-IPC-7 helper fails closed with a restart/update message.
+      yield* withHelper(
+        () => new Refusal("unknown control operation"),
+        (control) =>
+          Effect.gen(function* () {
+            const err = yield* control.forwardOpen(server).pipe(Effect.flip);
+            expect(err._tag).toBe("MeshHelperRejectedError");
+            expect(err.message).toContain("Restart or update Noli");
+          }),
+      );
+    }),
+);
+
+it.live(
+  "status_stream folds incremental deltas canonically, supports resync, and fails on bad frames or EOF",
+  () =>
+    Effect.gen(function* () {
+      const initial: MeshControl.HelperStatus = {
+        ...STATUS,
+        friends: { state: "on", address: "box.example.ts.net" },
+        share_api: 1,
+        tailnet: "example.ts.net",
+        auth_url: "https://login.example/1",
+        error: "warn",
+        context_api: 1,
+        state_reset: "corrupt",
+        peers: [
+          { peer_id: "p2", instance_id: "i2", name: "two", online: false, paired: false },
+          { peer_id: "p1", instance_id: "i1", name: "one", online: true, paired: true },
+        ],
+        servers: [{ instance_id: "s2", peer_id: "p2", name: "two" }],
+        controllers: [
+          {
+            controller_id: "c2",
+            name: "two",
+            created_ms: 2,
+            generation: "g2",
+            request_id: "r2",
+            role: "control",
+          },
+        ],
+        pairings: [
+          {
+            request_id: "req2",
+            peer_id: "p2",
+            instance_id: "i2",
+            name: "two",
+            direction: "incoming",
+            code: "1111",
+            state: "pending",
+            expires_ms: 100,
+            error: null,
+          },
+        ],
+      };
+
+      const reconstructed = MeshControl.applyHelperStatusDelta(initial, {
+        friends: null,
+        share_api: 0,
+        tailnet: "",
+        auth_url: null,
+        error: null,
+        context_api: 0,
+        state_reset: "",
+        peers: {
+          remove: ["p2"],
+          upsert: [{ peer_id: "p0", instance_id: "i0", name: "zero", online: true, paired: false }],
+        },
+        servers: {
+          upsert: [{ instance_id: "s1", peer_id: "p1", name: "one" }],
+        },
+        controllers: {
+          remove: ["c2"],
+        },
+        pairings: {
+          upsert: [
+            {
+              request_id: "req1",
+              peer_id: "p1",
+              instance_id: "i1",
+              name: "one",
+              direction: "outgoing",
+              code: "2222",
+              state: "complete",
+              expires_ms: 200,
+              error: null,
+            },
+          ],
+        },
+      });
+      const fullExpected: MeshControl.HelperStatus = {
+        enabled: true,
+        state: "online",
+        auth_url: null,
+        error: null,
+        instance_id: "this-machine",
+        name: "this-machine",
+        peers: [
+          { peer_id: "p0", instance_id: "i0", name: "zero", online: true, paired: false },
+          { peer_id: "p1", instance_id: "i1", name: "one", online: true, paired: true },
+        ],
+        servers: [
+          { instance_id: "s1", peer_id: "p1", name: "one" },
+          { instance_id: "s2", peer_id: "p2", name: "two" },
+        ],
+        controllers: [],
+        pairings: [
+          {
+            request_id: "req1",
+            peer_id: "p1",
+            instance_id: "i1",
+            name: "one",
+            direction: "outgoing",
+            code: "2222",
+            state: "complete",
+            expires_ms: 200,
+            error: null,
+          },
+          {
+            request_id: "req2",
+            peer_id: "p2",
+            instance_id: "i2",
+            name: "two",
+            direction: "incoming",
+            code: "1111",
+            state: "pending",
+            expires_ms: 100,
+            error: null,
+          },
+        ],
+        context_api: 0,
+      };
+      expect(Equal.equals(reconstructed, fullExpected)).toBe(true);
+      expect("friends" in reconstructed).toBe(false);
+      expect("share_api" in reconstructed).toBe(false);
+      expect("tailnet" in reconstructed).toBe(false);
+      expect("state_reset" in reconstructed).toBe(false);
+      expect(reconstructed.context_api).toBe(0);
+
+      // Split chunk framing, delta folding, resync snapshot, and clean EOF -> MeshHelperUnavailableError.
+      const seenOnFrame: Array<number> = [];
+      yield* withRawHelper(
+        (socket) => {
+          socket.once("data", () => {
+            const payload =
+              line({ ok: true, value: { type: "snapshot", seq: 1, status: STATUS } }) +
+              line({
+                ok: true,
+                value: { type: "delta", seq: 2, base_seq: 1, changes: { name: "renamed" } },
+              }) +
+              line({
+                ok: true,
+                value: { type: "snapshot", seq: 5, status: { ...STATUS, name: "resynced" } },
+              });
+            // Split mid-JSON across two writes.
+            socket.write(payload.slice(0, 40));
+            socket.end(payload.slice(40));
+          });
+        },
+        (control) =>
+          Effect.gen(function* () {
+            const received: Array<MeshControl.HelperStatusUpdate> = [];
+            const err = yield* control
+              .statusStream({ onFrame: (update) => seenOnFrame.push(update.seq) })
+              .pipe(
+                Stream.runForEach((update) =>
+                  Effect.sync(() => {
+                    received.push(update);
+                  }),
+                ),
+                Effect.flip,
+              );
+            expect(err._tag).toBe("MeshHelperUnavailableError");
+            expect(seenOnFrame).toEqual([1, 2, 5]);
+            expect(received.at(-1)).toEqual({ seq: 5, status: { ...STATUS, name: "resynced" } });
+          }),
+      );
+
+      // Stalled consumer: sliding(1) drops intermediates while onFrame observes every frame synchronously.
+      const gate = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const allFourObserved = yield* Deferred.make<void>();
+      const deliveredFour = yield* Deferred.make<void>();
+      const burstObserved: Array<number> = [];
+      const burstDelivered: Array<number> = [];
+      const closedByCancel = yield* Deferred.make<void>();
+      let serverSocket: NodeNet.Socket | undefined;
+      const connected = yield* Deferred.make<void>();
+      yield* withRawHelper(
+        (socket) => {
+          socket.once("close", () => {
+            Deferred.doneUnsafe(closedByCancel, Exit.void);
+          });
+          socket.once("data", () => {
+            serverSocket = socket;
+            socket.write(line({ ok: true, value: { type: "snapshot", seq: 1, status: STATUS } }));
+            Deferred.doneUnsafe(connected, Exit.void);
+          });
+        },
+        (control) =>
+          Effect.gen(function* () {
+            const fiber = yield* control
+              .statusStream({
+                onFrame: (update) => {
+                  burstObserved.push(update.seq);
+                  if (update.seq === 4) Deferred.doneUnsafe(allFourObserved, Exit.void);
+                },
+              })
+              .pipe(
+                Stream.runForEach((update) =>
+                  Effect.gen(function* () {
+                    burstDelivered.push(update.seq);
+                    if (update.seq === 1) {
+                      yield* Deferred.succeed(gate, undefined);
+                      yield* Deferred.await(release);
+                    }
+                    if (update.seq === 4) {
+                      yield* Deferred.succeed(deliveredFour, undefined);
+                    }
+                  }),
+                ),
+                Effect.forkChild,
+              );
+            yield* Deferred.await(connected);
+            yield* Deferred.await(gate);
+            serverSocket!.write(
+              line({
+                ok: true,
+                value: {
+                  type: "delta",
+                  seq: 2,
+                  base_seq: 1,
+                  changes: { friends: { state: "starting" } },
+                },
+              }) +
+                line({
+                  ok: true,
+                  value: {
+                    type: "delta",
+                    seq: 3,
+                    base_seq: 2,
+                    changes: { friends: { state: "off" } },
+                  },
+                }) +
+                line({
+                  ok: true,
+                  value: { type: "delta", seq: 4, base_seq: 3, changes: { name: "final" } },
+                }),
+            );
+            yield* Deferred.await(allFourObserved);
+            yield* Deferred.succeed(release, undefined);
+            yield* Deferred.await(deliveredFour);
+            yield* Fiber.interrupt(fiber);
+            yield* Deferred.await(closedByCancel);
+            expect(burstObserved).toEqual([1, 2, 3, 4]);
+            expect(burstDelivered).toEqual([1, 4]);
+          }),
+      );
+
+      // Out-of-order base_seq or orphan delta fails with MeshHelperProtocolError.
+      yield* withRawHelper(
+        (socket) => {
+          socket.once("data", () => {
+            socket.write(
+              line({ ok: true, value: { type: "delta", seq: 2, base_seq: 1, changes: {} } }),
+            );
+          });
+        },
+        (control) =>
+          Effect.gen(function* () {
+            const err = yield* control.statusStream().pipe(Stream.runDrain, Effect.flip);
+            expect(err._tag).toBe("MeshHelperProtocolError");
+          }),
+      );
+      yield* withRawHelper(
+        (socket) => {
+          socket.once("data", () => {
+            socket.write(
+              line({ ok: true, value: { type: "snapshot", seq: 1, status: STATUS } }) +
+                line({
+                  ok: true,
+                  value: { type: "delta", seq: 3, base_seq: 2, changes: { name: "gap" } },
+                }),
+            );
+          });
+        },
+        (control) =>
+          Effect.gen(function* () {
+            const err = yield* control.statusStream().pipe(Stream.runDrain, Effect.flip);
+            expect(err._tag).toBe("MeshHelperProtocolError");
+          }),
+      );
+    }),
 );

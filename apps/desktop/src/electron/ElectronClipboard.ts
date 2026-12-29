@@ -41,26 +41,21 @@ const windowBlurred = Effect.callback<void>((resume) => {
   return Effect.sync(() => Electron.app.removeListener("browser-window-blur", onBlur));
 });
 
-// Electron 43 on Intel Macs has a synchronous clipboard and no ClipboardItem.
-const attempt = <A>(evaluate: () => A | PromiseLike<A>) =>
+const tryClipboard = <A>(evaluate: () => Promise<A>) =>
   Effect.tryPromise({
-    try: async () => evaluate(),
+    try: evaluate,
     catch: (cause) => new ClipboardWriteError({ cause }),
   });
 
 export const writeClipboardText = (text: string) =>
-  attempt(() => Electron.clipboard.writeText(text));
+  tryClipboard(() => Electron.clipboard.writeText(text));
 
-const MAC_FILE_URL = "public.file-url";
-
-export const hasClipboardFile = attempt(() =>
-  Electron.clipboard.has(
-    typeof Electron.ClipboardItem === "function" ? "text/uri-list" : MAC_FILE_URL,
-  ),
-).pipe(Effect.orElseSucceed(() => true));
+export const hasClipboardFile = tryClipboard(() => Electron.clipboard.has("text/uri-list")).pipe(
+  Effect.orElseSucceed(() => true),
+);
 
 const write = (formats: ClipboardFormats) =>
-  attempt(() => Electron.clipboard.write([new Electron.ClipboardItem(formats)]));
+  tryClipboard(() => Electron.clipboard.write([new Electron.ClipboardItem(formats)]));
 
 const isWayland = Effect.gen(function* () {
   return isWaylandSession(yield* HostProcess.Platform, yield* HostProcess.Environment);
@@ -78,7 +73,7 @@ const releaseDroppedWrite = Effect.fn("ElectronClipboard.releaseDroppedWrite")(f
 ) {
   if (Option.isNone(yield* windowBlurred.pipe(Effect.timeoutOption("1 second")))) return;
   yield* windowFocused;
-  const hasOwnCopy = attempt(() => Electron.clipboard.has(OWN_COPY_FORMAT));
+  const hasOwnCopy = tryClipboard(() => Electron.clipboard.has(OWN_COPY_FORMAT));
   if (current !== latestWrite || !(yield* hasOwnCopy)) return;
   // Only after Chromium gives up its claim does it show what the compositor holds. If that is not
   // this copy, the write was dropped and another app's copy must stay. X11 has no such second view,
@@ -111,15 +106,6 @@ const writeFocused = Effect.fn("ElectronClipboard.writeFocused")(function* (
 export const writeClipboardFile = Effect.fn("ElectronClipboard.writeFile")(function* (
   formats: ClipboardFormats & { "text/uri-list": string },
 ) {
-  if (typeof Electron.ClipboardItem !== "function") {
-    return yield* attempt(() => {
-      const { clipboard } = Electron;
-      if (!("writeBuffer" in clipboard) || typeof clipboard.writeBuffer !== "function") {
-        throw new Error("File clipboard unavailable");
-      }
-      clipboard.writeBuffer(MAC_FILE_URL, Buffer.from(formats["text/uri-list"]));
-    });
-  }
   if (!(yield* isWayland)) return yield* write(formats);
   yield* windowFocused;
   yield* writeFocused(formats);
@@ -129,19 +115,6 @@ export const writeClipboardFile = Effect.fn("ElectronClipboard.writeFile")(funct
 export const writeClipboardPng = Effect.fn("ElectronClipboard.writePng")(function* (
   png: Uint8Array,
 ) {
-  if (typeof Electron.ClipboardItem !== "function") {
-    return yield* attempt(() => {
-      const { clipboard } = Electron;
-      if (!("writeImage" in clipboard) || typeof clipboard.writeImage !== "function") {
-        throw new Error("Image clipboard unavailable");
-      }
-      const image = Electron.nativeImage.createFromBuffer(
-        Buffer.from(png.buffer, png.byteOffset, png.byteLength),
-      );
-      if (image.isEmpty()) throw new Error("Could not decode clipboard image");
-      clipboard.writeImage(image);
-    });
-  }
   const formats = { "image/png": new Blob([Uint8Array.from(png)], { type: "image/png" }) };
   if (!(yield* isWayland)) return yield* write(formats);
   if (!Electron.BrowserWindow.getFocusedWindow()) return yield* new ClipboardUnfocusedError();

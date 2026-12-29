@@ -20,30 +20,45 @@ import { makeMeshRouteFollower, type MeshRouteSource } from "./routes";
 // What the helper reports: at load every paired server reads offline until discovery reaches it.
 const helperStatus = (
   seq: number,
-  { online = false, state = "online" }: { readonly online?: boolean; readonly state?: string },
+  {
+    online = false,
+    state = "online",
+    available = true,
+    generation,
+  }: {
+    readonly online?: boolean;
+    readonly state?: string;
+    readonly available?: boolean;
+    readonly generation?: number;
+  },
   ...instanceIds: ReadonlyArray<string>
 ): MeshStatusUpdate => ({
   seq,
+  ...(generation === undefined ? {} : { generation }),
   status: {
-    available: true,
-    enabled: true,
-    state,
+    available,
+    enabled: available,
+    state: available ? state : "unavailable",
     authUrl: null,
     error: null,
-    instanceId: "this-machine",
-    name: "This machine",
-    peers: instanceIds.map((instanceId) => ({
-      peerId: `peer-${instanceId}`,
-      instanceId,
-      name: instanceId,
-      online,
-      paired: true,
-    })),
-    servers: instanceIds.map((instanceId) => ({
-      instanceId,
-      peerId: `peer-${instanceId}`,
-      name: instanceId,
-    })),
+    instanceId: available ? "this-machine" : "",
+    name: available ? "This machine" : "",
+    peers: available
+      ? instanceIds.map((instanceId) => ({
+          peerId: `peer-${instanceId}`,
+          instanceId,
+          name: instanceId,
+          online,
+          paired: true,
+        }))
+      : [],
+    servers: available
+      ? instanceIds.map((instanceId) => ({
+          instanceId,
+          peerId: `peer-${instanceId}`,
+          name: instanceId,
+        }))
+      : [],
     controllers: [],
     pairings: [],
   } satisfies MeshStatus,
@@ -214,5 +229,72 @@ describe("Mesh route follower", () => {
       expect(yield* Queue.take(stopped)).toBe("box");
       expect(yield* helper.follower.registrations).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
+  );
+
+  it.effect(
+    "reopens cached routes within the 20s refresh window on helper restart with equal or higher seq",
+    () =>
+      Effect.gen(function* () {
+        const helper = yield* fakeHelper((instanceId, attempt) =>
+          Effect.succeed({
+            ...opened(instanceId),
+            registration: new BearerConnectionRegistration({
+              ...opened(instanceId).registration,
+              profile: new BearerConnectionProfile({
+                ...opened(instanceId).registration.profile,
+                httpBaseUrl: `http://127.0.0.1:${4001 + attempt}/`,
+                wsBaseUrl: `ws://127.0.0.1:${4001 + attempt}/`,
+              }),
+            }),
+          }),
+        );
+        // Initial reply with generation: 1 opens once without false invalidation.
+        yield* Queue.offer(helper.updates, helperStatus(2, { generation: 1 }, "box"));
+        yield* helper.routed("box");
+        expect(helper.dialledAt.get("box")).toEqual([0]);
+
+        // Missed-downtime helper restart with EQUAL seq (2) and bumped generation (2).
+        yield* TestClock.adjust("5 seconds");
+        yield* Queue.offer(helper.updates, helperStatus(2, { generation: 2 }, "box"));
+        yield* Queue.take(helper.dials);
+        yield* Queue.take(helper.dials);
+        expect(helper.dialledAt.get("box")).toEqual([0, 5_000]);
+
+        // Missed-downtime helper restart with HIGHER seq (7) and bumped generation (3).
+        yield* TestClock.adjust("5 seconds");
+        yield* Queue.offer(helper.updates, helperStatus(7, { generation: 3 }, "box"));
+        yield* Queue.take(helper.dials);
+        expect(helper.dialledAt.get("box")).toEqual([0, 5_000, 10_000]);
+
+        // Backward seq rollback even with unchanged generation invalidates and reopens.
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.offer(helper.updates, helperStatus(1, { generation: 3 }, "box"));
+        yield* Queue.take(helper.dials);
+        expect(helper.dialledAt.get("box")).toEqual([0, 5_000, 10_000, 12_000]);
+      }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
+  );
+
+  it.effect(
+    "interrupts an unresolved opening and starts a replacement on online-to-online generation change",
+    () =>
+      Effect.gen(function* () {
+        const interrupted = yield* Queue.unbounded<number>();
+        const helper = yield* fakeHelper((instanceId, attempt) =>
+          attempt === 0
+            ? Effect.never.pipe(Effect.onInterrupt(() => Queue.offer(interrupted, attempt)))
+            : Effect.succeed(opened(instanceId)),
+        );
+        yield* Queue.offer(helper.updates, helperStatus(1, { generation: 1 }, "box"));
+        expect(yield* Queue.take(helper.dials)).toBe("box");
+
+        // Online-to-online generation bump must stop the hung attempt and immediately start a new one.
+        yield* Queue.offer(helper.updates, helperStatus(2, { generation: 2 }, "box"));
+        expect(yield* Queue.take(interrupted)).toBe(0);
+        expect(yield* Queue.take(helper.dials)).toBe("box");
+        yield* helper.routed("box");
+        expect((yield* helper.follower.registrations).map((r) => r.target.connectionId)).toEqual([
+          "mesh:box",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
   );
 });

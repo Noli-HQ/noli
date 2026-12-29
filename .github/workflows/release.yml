@@ -475,7 +475,7 @@ jobs:
           if [[ "$ARCH" == x64 ]]; then
             set -o pipefail
             minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
-            [[ "$minimum" == 12.0 || "$minimum" == 12.0.0 ]]
+            [[ "$minimum" == 13.0 || "$minimum" == 13.0.0 ]]
             test -x "$app/Contents/Resources/resource-monitor/noli-resource-monitor"
             find "$app/Contents" -type f -print0 | while IFS= read -r -d '' binary; do
               # AppleSpeech and PreviewPasskeys gate these optional helpers on the running OS.
@@ -484,14 +484,14 @@ jobs:
               esac
               kind=$(file -b "$binary")
               [[ "$kind" == Mach-O* ]] || continue
-              echo "Checking Monterey compatibility of $binary"
+              echo "Checking Ventura compatibility of $binary"
               # -m keeps a trailing "(GPU)" in the filename instead of parsing an archive member.
               xcrun otool -m -arch x86_64 -l "$binary" | awk '
                 $1 == "cmd" { cmd = $2 }
                 (cmd == "LC_BUILD_VERSION" && $1 == "minos") || (cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version") {
                   found = 1
                   split($2, v, /[.]/)
-                  if (v[1] + 0 > 12 || (v[1] + 0 == 12 && v[2] + v[3] > 0)) exit 1
+                  if (v[1] + 0 > 13 || (v[1] + 0 == 13 && v[2] + v[3] > 0)) exit 1
                 }
                 END { if (!found) exit 1 }'
             done

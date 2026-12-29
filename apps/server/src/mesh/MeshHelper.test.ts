@@ -14,7 +14,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as MeshHelper from "./MeshHelper.ts";
-import { reportsForwardedMark } from "./MeshHelper.ts";
+import { reportsForwardedMark, reportsSshStdio } from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";
 
 describe("reportsForwardedMark", () => {
@@ -41,6 +41,22 @@ describe("reportsForwardedMark", () => {
     ["noli-mesh 0.2.0-rc.9+build.42", true],
   ])("%j → %s", (output, expected) => {
     expect(reportsForwardedMark(output)).toBe(expected);
+  });
+});
+
+describe("reportsSshStdio", () => {
+  it.each([
+    ["noli-mesh 0.2.3\n", true],
+    ["noli-mesh 0.2.4", true],
+    ["noli-mesh 0.3.0-rc.1", true],
+    ["noli-mesh 0.2.3+build.1", true],
+    ["noli-mesh 0.2.3-rc.1", false],
+    ["noli-mesh 0.2.2", false],
+    ["noli-mesh 0.1.0", false],
+    ["", false],
+    ["noli-mesh 0.2", false],
+  ])("%j → %s", (output, expected) => {
+    expect(reportsSshStdio(output)).toBe(expected);
   });
 });
 

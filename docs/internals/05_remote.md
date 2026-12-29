@@ -208,29 +208,36 @@ when this machine is not paired to the controller's machine, which also covers p
 controller cannot unlink here (`access:write`); the way out is on its own machine: revoke the
 link's session in Sharing & access, or lower this machine's grant there.
 
-The controller's loopback forward port carries its identity for any program on that machine, so
-the controller's helper marks those streams forwarded and this server grants nothing on identity
-alone over them: no session bootstrap, update, fleet replication, or peer-link approval and token
-(one list in [`layerIngressGate`](../../apps/server/src/mesh/http.ts), checked again in each
-handler). The controller's own server reaches those over direct helper dials. A forwarded
-connection is still that controller's, so it keeps every other controller limit and works only
-with a token it already holds. The controller's clients always arrive forwarded, so a
-`link-controller` answer is accepted there: the session token it carries is what proves the
-controller machine's owner, not the identity. The mark needs Mesh Core 0.2.0-rc.8 on both
-machines: an older helper on either side leaves the port as it was. So a server whose helper
-reported at least that version when it started puts `forwardedGuard` in its session grant, and a
-client whose port any app on its device can open (the phone) forwards only on such a grant, since
-an older helper loses the mark silently. It is sent to every paired
-server, older ones included, as a documented exception to capability negotiation: Go's HTTP server
-ignores an unknown header, and the receiving server enforces the refusal either way.
+The controller's loopback forward port carries its identity for any program on that machine. From
+Mesh Core 0.2.3 (`desktop_ipc: 7`), the helper itself owns each loopback listener (`forward_open`,
+`forward_close`) and dials every accepted connection forwarded, retiring the listener automatically
+on revocation, disconnect, logout or `forget`. A local helper older than IPC 7 fails closed on
+`forward_open` with a restart/update message (remote `0.2.x` peers stay wire-compatible in both
+directions). This server grants nothing on identity alone over forwarded streams: no session
+bootstrap, update, fleet replication, or peer-link approval and token (one list in
+[`layerIngressGate`](../../apps/server/src/mesh/http.ts), checked again in each handler). The
+controller's own server reaches those over direct helper dials (`lane: "control"` for short RPCs
+and watches on the TLS 1.3 ALPN mux; `lane: "bulk"` for fleet journal/readings transfers; older
+helpers retry without `lane`). A forwarded connection is still that controller's, so it keeps every
+other controller limit and works only with a token it already holds. The controller's clients
+always arrive forwarded, so a `link-controller` answer is accepted there: the session token it
+carries is what proves the controller machine's owner, not the identity. The mark needs Mesh Core
+0.2.0-rc.8 on both machines: an older helper on either side leaves the port as it was. So a server
+whose helper reported at least that version when it started puts `forwardedGuard` in its session
+grant, and a client whose port any app on its device can open (the phone) forwards only on such a
+grant, since an older helper loses the mark silently. It is sent to every paired server, older ones
+included, as a documented exception to capability negotiation: Go's HTTP server ignores an unknown
+header, and the receiving server enforces the refusal either way.
 
 ## Editors, terminals and SSH reach a paired machine through this one
 
 "Open in editor" or "Terminal" for a workspace on a paired machine runs on this machine's own
 server, never on the paired one, which would open it on its own desktop. This server keeps a
 managed OpenSSH alias per paired machine ([`MeshSsh`](../../apps/server/src/mesh/MeshSsh.ts))
-whose ProxyCommand is `noli mesh ssh-proxy`, so the editor's SSH runs over the helper's `ssh_dial`
-and never names an address. The host key comes from the helper's `ssh_info` and is never
+whose ProxyCommand invokes `noli-mesh ssh-stdio` directly when a stable Mesh Core 0.2.3+ helper
+binary is available (falling back to `noli mesh ssh-proxy` for AppImage/temporary mounts, older
+helpers, or Windows paths containing `%` or `"`), so the editor's SSH runs over the helper's
+`ssh_dial` and never names an address. The host key comes from the helper's `ssh_info` and is never
 re-pinned. A chat-only grant refuses SSH; that is not a lost pairing, so it never asks to pair
 again, and the alias goes while the pin stays. The helper enforces SSH, but terminals, files and
 previews reach the server as RPCs, so its session for a chat-only controller also leaves out
@@ -252,9 +259,12 @@ those scopes ([`meshControllerScopes`](../../apps/server/src/mesh/MeshSessions.t
   checked before each atomic replace.
 - **Alias names are stored, never recomputed.** The name is chosen when the key is first pinned
   and kept beside the pin, so renaming a machine never breaks an editor's recent hosts.
-- **The ProxyCommand outlives the AppImage mount.** It runs the desktop's `noli` shim
-  (`NOLI_CLI_PATH`) when there is one, and the server rewrites the aliases from the stored pins at
-  start. SSH works only while this server runs anyway: the helper is its child.
+- **The ProxyCommand outlives the AppImage mount.** Direct `noli-mesh ssh-stdio` is written only
+  for stable, non-temporary absolute helper paths (preserving stable symlinks such as
+  `~/.local/lib/noli/current/noli-mesh` or Flatpak's `current/active/files/...`). AppImage runs
+  never persist paths inside `/tmp/.mount_*`; they run the desktop's `noli` shim (`NOLI_CLI_PATH`)
+  instead, and the server rewrites the aliases from the stored pins at start. SSH works only while
+  this server runs anyway: the helper is its child.
 
 ## The Mesh helper on Windows
 
@@ -270,6 +280,8 @@ but the file at that path holds a random key, and the pipe is named after the pa
   it to other accounts first. The same call protects secrets, since Windows ignores mode bits.
 - **The helper refuses administrator rights.** An elevated process's files and pipes belong to
   Administrators, not the user. Noli does not start it again, and Settings says why Mesh is off.
+  Direct `noli-mesh ssh-stdio` applies the same check (`secureProcess()`), so `ssh noli-*` must
+  likewise run from a standard, non-elevated Windows terminal.
 - **SSH needs Mesh Core 0.2.1 on the Windows side.** Its helper serves SSH itself, so Windows'
   OpenSSH Server is not involved. An older one answers `501`, which Noli reports as
   `ssh_unsupported`: that machine needs an update, not a new pairing. Reaching other machines from

@@ -14,6 +14,7 @@ import {
   filesMatch,
   handoff,
   installError,
+  macOsVersionSatisfies,
   placeAppImage,
   relaunchCommand,
   sameTeam,
@@ -236,6 +237,26 @@ describe("sameTeam", () => {
     [null, null, true, true],
   ] as const)("running %s, update %s, qualification %s: %s", (running, next, qualify, allowed) => {
     expect(sameTeam(running, next, qualify)).toBe(allowed);
+  });
+});
+
+describe("macOsVersionSatisfies", () => {
+  it.each([
+    ["12.7.6", "13.0", false],
+    ["12.7.6", "13.0.0", false],
+    ["13.0", "13.0", true],
+    ["13.0", "13.0.0", true],
+    ["13.0.0", "13.0", true],
+    ["13.5.1", "13.0", true],
+    ["13.5.1", "13.5.2", false],
+    ["26.0", "13.0", true],
+    ["13", "13.0.0", true],
+    ["", "13.0", false],
+    ["13.0", "", false],
+    ["13.0-beta", "13.0", false],
+    ["13.0", "13.0.0.1", false],
+  ] as const)("running %s against minimum %s: %s", (running, minimum, allowed) => {
+    expect(macOsVersionSatisfies(running, minimum)).toBe(allowed);
   });
 });
 
