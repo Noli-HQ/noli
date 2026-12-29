@@ -8,6 +8,7 @@ import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { MeshError, type MeshStatus, type MeshStatusUpdate } from "@noli/contracts/mesh";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -285,19 +286,42 @@ describe("Mesh route follower", () => {
       }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
   );
 
-  it.effect("clears cached routes and resets lastGeneration across a waitStatus failure", () =>
+  it.effect("expires cached routes and resets lastGeneration across a waitStatus failure", () =>
     Effect.gen(function* () {
       const answers = yield* Queue.unbounded<Effect.Effect<MeshStatusUpdate, MeshError>>();
       const dials = yield* Queue.unbounded<string>();
       const dialledAt = new Map<string, Array<number>>();
+      const askedAfter: Array<number> = [];
+      const failureServed = yield* Deferred.make<void>();
+      const retryAfterFailure = yield* Deferred.make<void>();
+      let failedOnce = false;
       const follower = yield* makeMeshRouteFollower({
-        waitStatus: () => Queue.take(answers).pipe(Effect.flatten),
+        waitStatus: (afterSeq) =>
+          Effect.gen(function* () {
+            askedAfter.push(afterSeq);
+            if (failedOnce && afterSeq === -1) {
+              yield* Deferred.succeed(retryAfterFailure, undefined);
+            }
+            return yield* Queue.take(answers).pipe(Effect.flatten);
+          }),
         open: (server) =>
           Effect.gen(function* () {
             const times = dialledAt.get(server.instanceId) ?? [];
+            const attempt = times.length;
             dialledAt.set(server.instanceId, [...times, yield* Clock.currentTimeMillis]);
             yield* Queue.offer(dials, server.instanceId);
-            return opened(server.instanceId);
+            const base = opened(server.instanceId);
+            return {
+              ...base,
+              registration: new BearerConnectionRegistration({
+                ...base.registration,
+                profile: new BearerConnectionProfile({
+                  ...base.registration.profile,
+                  httpBaseUrl: `http://127.0.0.1:${4001 + attempt}/`,
+                  wsBaseUrl: `ws://127.0.0.1:${4001 + attempt}/`,
+                }),
+              }),
+            };
           }),
         updateLaunchServers: () => Effect.void,
       });
@@ -305,29 +329,39 @@ describe("Mesh route follower", () => {
       expect(yield* Queue.take(dials)).toBe("box");
       yield* follower.changes.pipe(
         Stream.mapEffect(() => follower.registrations),
-        Stream.filter((regs) => regs.some((r) => r.target.connectionId === "mesh:box")),
+        Stream.filter((regs) =>
+          regs.some((r) => r.profile.httpBaseUrl === "http://127.0.0.1:4001/"),
+        ),
         Stream.runHead,
       );
 
-      // Local server outage invalidates cached routes and clears lastGeneration / afterSeq.
+      // Local server outage expires refresh deadlines (keeping existing registrations visible)
+      // and resets afterSeq / lastGeneration before retrying after 250ms.
       yield* Queue.offer(
         answers,
-        Effect.fail(new MeshError({ reason: "unavailable", detail: "server restarting" })),
+        Effect.sync(() => (failedOnce = true)).pipe(
+          Effect.andThen(Deferred.succeed(failureServed, undefined)),
+          Effect.andThen(
+            Effect.fail(new MeshError({ reason: "unavailable", detail: "server restarting" })),
+          ),
+        ),
       );
-      yield* follower.changes.pipe(
-        Stream.mapEffect(() => follower.registrations),
-        Stream.filter((regs) => regs.length === 0),
-        Stream.runHead,
-      );
+      yield* Deferred.await(failureServed);
       yield* TestClock.adjust("250 millis");
-      expect(yield* follower.registrations).toEqual([]);
+      yield* Deferred.await(retryAfterFailure);
+      expect(askedAfter).toEqual([-1, 2, -1]);
+      expect((yield* follower.registrations).map((r) => r.target.connectionId)).toEqual([
+        "mesh:box",
+      ]);
 
-      // Reconnecting to a fresh server at generation 1 reopens cleanly once without false rollback.
+      // Reconnecting to a fresh server at generation 1 reopens immediately within the 20s window.
       yield* Queue.offer(answers, Effect.succeed(helperStatus(1, { generation: 1 }, "box")));
       expect(yield* Queue.take(dials)).toBe("box");
       yield* follower.changes.pipe(
         Stream.mapEffect(() => follower.registrations),
-        Stream.filter((regs) => regs.some((r) => r.target.connectionId === "mesh:box")),
+        Stream.filter((regs) =>
+          regs.some((r) => r.profile.httpBaseUrl === "http://127.0.0.1:4002/"),
+        ),
         Stream.runHead,
       );
       // Follow-up at same generation 1 and higher seq stays cached within the 20s window.

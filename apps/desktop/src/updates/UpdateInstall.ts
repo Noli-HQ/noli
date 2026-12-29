@@ -284,6 +284,7 @@ export const readMacMinimumSystemVersion = async (
 ): Promise<string | null> => {
   let stdout: string;
   try {
+    // Assumes Electron's Info.plist contains only JSON-compatible types (no `<data>`/`<date>`).
     ({ stdout } = await runPlutil(["-convert", "json", "-o", "-", plist]));
   } catch (error) {
     throw new Error(

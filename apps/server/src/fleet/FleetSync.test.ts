@@ -1352,7 +1352,6 @@ it.effect(
           Stream.runHead,
         );
         // Verify parallel sync + removal mid-exchange without orphaned watcher.
-        watchedRemoved.length = 0;
         blockS1NextEnvelope = true;
         watchS2Concurrent = true;
         yield* a.sync.syncNow;
@@ -1368,6 +1367,8 @@ it.effect(
           Stream.filter((status) => status.peers.length === 1),
           Stream.runHead,
         );
+        // Reset after removal is confirmed so only stale post-removal watch frames are counted.
+        watchedRemoved.length = 0;
         yield* Deferred.succeed(releaseS1, undefined);
         yield* TestClock.adjust("1 minute");
         assert.strictEqual(watchedRemoved.length, 0);

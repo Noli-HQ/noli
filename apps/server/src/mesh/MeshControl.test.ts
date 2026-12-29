@@ -510,7 +510,13 @@ it.live(
               .statusStream({
                 onFrame: (update) => {
                   burstObserved.push(update.seq);
-                  if (update.seq === 4) Deferred.doneUnsafe(allFourObserved, Exit.void);
+                  // Defer signaling until after `onLine` offers `update` into the sliding queue so
+                  // synchronous `Deferred.doneUnsafe` cannot resume the consumer before seq 4 evicts seq 3.
+                  if (update.seq === 4) {
+                    queueMicrotask(() => {
+                      Deferred.doneUnsafe(allFourObserved, Exit.void);
+                    });
+                  }
                 },
               })
               .pipe(

@@ -746,7 +746,7 @@ it.effect(
       });
       yield* TestClock.adjust("10 millis");
       assert.equal(yield* Ref.get(friendsOnCalls), 4);
-      // Next backoff is 500ms (preserved, not reset to 250ms!).
+      // Backoff stays elevated past 250ms rather than resetting on the failure.
       yield* TestClock.adjust("300 millis");
       assert.equal(yield* Ref.get(friendsOnCalls), 4);
 

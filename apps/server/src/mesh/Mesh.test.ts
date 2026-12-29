@@ -688,20 +688,20 @@ describe("Mesh status push", () => {
             Effect.forkChild,
           );
           // Attempt 1 gets 1 immediate grace reconnect; attempt 2 fails after only 1 frame (snapshot)
-          // and must publish unavailable + enter 250ms backoff rather than spinning immediately.
+          // and must publish unavailable + enter 100ms backoff rather than spinning immediately.
           yield* takeUntilUnavailable;
           expect(yield* Ref.get(streamAttempts)).toBe(2);
-          yield* TestClock.adjust("100 millis");
+          yield* TestClock.adjust("50 millis");
           expect(yield* Ref.get(streamAttempts)).toBe(2);
-          yield* TestClock.adjust("150 millis");
+          yield* TestClock.adjust("50 millis");
           yield* Deferred.await(attempt3Started);
           expect(yield* Ref.get(streamAttempts)).toBe(3);
 
-          // Attempt 3 also fails after 1 snapshot: backoff must double to 500ms (not reset to 250ms).
+          // Attempt 3 also fails after 1 snapshot: backoff must double to 200ms (not reset to 100ms).
           yield* takeUntilUnavailable;
-          yield* TestClock.adjust("300 millis");
+          yield* TestClock.adjust("150 millis");
           expect(yield* Ref.get(streamAttempts)).toBe(3);
-          yield* TestClock.adjust("200 millis");
+          yield* TestClock.adjust("50 millis");
           yield* Deferred.await(attempt4Started);
           expect(yield* Ref.get(streamAttempts)).toBe(4);
           yield* Fiber.interrupt(sub);
@@ -907,8 +907,8 @@ describe("Mesh status push", () => {
             if (req.op === "friends_on") {
               friendsOnCount += 1;
               if (friendsOnCount === 1) {
-                Deferred.doneUnsafe(firstFriendsOnInFlight, Exit.void);
                 resolveFirstFriendsOn = () => socket.end(line({ ok: true, value: offStatus }));
+                Deferred.doneUnsafe(firstFriendsOnInFlight, Exit.void);
                 return;
               }
               socket.end(
