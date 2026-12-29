@@ -1,4 +1,5 @@
-import { AccountId, FleetOpId } from "@noli/contracts";
+import { AccountId } from "@noli/contracts/accounts";
+import { FleetOpId } from "@noli/contracts/fleet";
 import * as Schema from "effect/Schema";
 
 /**

@@ -2,9 +2,9 @@ import {
   isSecretReference,
   secretReferencesInSettings,
   SettingsSecretUnresolvedError,
-  type SettingsSecretValue,
   withSettingsSecrets,
-} from "@noli/contracts";
+  type SettingsSecretValue,
+} from "@noli/contracts/settingsSecretValue";
 import type * as SecretResolver from "@noli/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";

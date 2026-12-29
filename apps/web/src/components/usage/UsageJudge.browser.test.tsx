@@ -1,12 +1,8 @@
 import "~/index.css";
 
-import {
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type UsageJudgeSource,
-  type UsageSummary,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { UsageJudgeSource, UsageSummary } from "@noli/contracts/usage";
 import { expect, it } from "vite-plus/test";
 
 import { render } from "../../../test/render";

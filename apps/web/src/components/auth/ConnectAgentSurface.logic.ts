@@ -2,9 +2,9 @@ import {
   type AuthMcpApprovalDecision,
   type AuthMcpApprovalDetails,
   type AuthMcpClientAccess,
-  isRuntimeModeAbove,
   parseMcpApprovalCode,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { isRuntimeModeAbove } from "@noli/contracts/providerPolicy";
 import { isLoopbackHost } from "@noli/shared/preview";
 
 /**

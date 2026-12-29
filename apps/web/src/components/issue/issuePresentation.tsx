@@ -1,4 +1,4 @@
-import type { IssueState, IssueTrackerKind } from "@noli/contracts";
+import type { IssueState, IssueTrackerKind } from "@noli/contracts/issue";
 import { sourceControlClients } from "@noli/client-runtime/source-control-clients";
 import { CircleCheckIcon, CircleDotIcon, CircleSlashIcon, TicketIcon } from "lucide-react";
 

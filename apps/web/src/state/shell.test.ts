@@ -6,9 +6,11 @@ import {
 } from "@noli/client-runtime/connection";
 import type { EnvironmentCatalogState } from "@noli/client-runtime/state/connections";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "@noli/client-runtime/state/shell";
-import { EnvironmentId } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vite-plus/test";
 
 import { environmentCatalog } from "../connection/catalog";
@@ -175,5 +177,9 @@ describe("all environment shells bootstrapped", () => {
         LOCAL,
       ]),
     ).toBe(true);
+  });
+
+  it("waits for primary discovery even when the ready catalog is empty", () => {
+    expect(bootstrapped(catalogState([]))).toBe(false);
   });
 });

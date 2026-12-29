@@ -1,4 +1,6 @@
-import { CustomModelSetting, TrimmedString, makeProviderSettingsSchema } from "@noli/contracts";
+import { TrimmedString } from "@noli/contracts/baseSchemas";
+import { CustomModelSetting } from "@noli/contracts/model";
+import { makeProviderSettingsSchema } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

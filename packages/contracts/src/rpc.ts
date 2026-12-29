@@ -1,4 +1,14 @@
 import {
+  FriendsState,
+  FriendsAction,
+  FriendsError,
+  FriendThreadInput,
+  FriendHistoryInput,
+  FriendItemInput,
+  FriendAssetInput,
+  FriendAssetChunk,
+} from "./friends.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -421,7 +431,7 @@ import {
   ProviderConsumeResetCreditInput,
   ProviderConsumeResetCreditResult,
 } from "./providerUsageLimits.ts";
-import { UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
+import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import {
   SourceControlProfileId,
   StorageCleanupReport,
@@ -743,6 +753,13 @@ export const WS_METHODS = {
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   meshUpdateStatus: "mesh.updateStatus",
   meshRequestUpdate: "mesh.requestUpdate",
+  friendsWatch: "friends.watch",
+  friendsAction: "friends.action",
+  friendsThread: "friends.thread",
+  friendsHistory: "friends.history",
+  friendsAsset: "friends.asset",
+  friendsItem: "friends.item",
+  friendsOutput: "friends.output",
   threadReferencesPrepare: "threadReferences.prepare",
   threadReferencesDelegate: "threadReferences.delegate",
   threadReferencesActivate: "threadReferences.activate",
@@ -826,6 +843,7 @@ export const WS_METHODS = {
   serverSignalProcess: "server.signalProcess",
   serverReportClientActivity: "server.reportClientActivity",
   serverGetUsageSummary: "server.getUsageSummary",
+  serverRefreshUsageRates: "server.refreshUsageRates",
 
   workflowsSubscribe: "workflows.subscribe",
   workflowsCounts: "workflows.counts",
@@ -1169,6 +1187,45 @@ const WsMeshRequestUpdateRpc = Rpc.make(WS_METHODS.meshRequestUpdate, {
 });
 
 /** On the destination: the endpoint a source machine grants a reference to. */
+const WsFriendsWatchRpc = Rpc.make(WS_METHODS.friendsWatch, {
+  payload: Schema.Struct({ mesh: Schema.optionalKey(Schema.Boolean) }),
+  success: FriendsState,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+const WsFriendsActionRpc = Rpc.make(WS_METHODS.friendsAction, {
+  payload: FriendsAction,
+  success: Schema.Void,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsThreadRpc = Rpc.make(WS_METHODS.friendsThread, {
+  payload: FriendThreadInput,
+  success: OrchestrationV2RpcSchemas.subscribeThread.output,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+const WsFriendsHistoryRpc = Rpc.make(WS_METHODS.friendsHistory, {
+  payload: FriendHistoryInput,
+  success: OrchestrationV2ThreadHistoryPage,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsOutputRpc = Rpc.make(WS_METHODS.friendsOutput, {
+  payload: FriendItemInput,
+  success: OrchestrationV2RpcSchemas.subscribeCommandOutput.output,
+  stream: true,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsAssetRpc = Rpc.make(WS_METHODS.friendsAsset, {
+  payload: FriendAssetInput,
+  success: FriendAssetChunk,
+  stream: true,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
+const WsFriendsItemRpc = Rpc.make(WS_METHODS.friendsItem, {
+  payload: FriendItemInput,
+  success: OrchestrationV2RpcSchemas.getTurnItem.output,
+  error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
+});
 const WsThreadReferencesPrepareRpc = Rpc.make(WS_METHODS.threadReferencesPrepare, {
   payload: ThreadReferencePrepareInput,
   success: ThreadReferenceEndpoint,
@@ -1657,6 +1714,8 @@ const WsServerCheckOtlpEndpointRpc = Rpc.make(WS_METHODS.serverCheckOtlpEndpoint
   error: EnvironmentAuthorizationError,
 });
 
+/** Answers whether the report was queued; false below Full or when throttled. */
+
 const WsServerListTextGeneratorModelsRpc = Rpc.make(WS_METHODS.serverListTextGeneratorModels, {
   payload: ListTextGeneratorModelsInput,
   success: ListTextGeneratorModelsResult,
@@ -1673,6 +1732,12 @@ const WsServerGetUsageSummaryRpc = Rpc.make(WS_METHODS.serverGetUsageSummary, {
   payload: UsageSummaryInput,
   success: UsageSummary,
   error: Schema.Union([EnvironmentAuthorizationError, UsageReadError]),
+});
+
+const WsServerRefreshUsageRatesRpc = Rpc.make(WS_METHODS.serverRefreshUsageRates, {
+  payload: Schema.Struct({}),
+  success: UsagePricing,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsServerSignalProcessRpc = Rpc.make(WS_METHODS.serverSignalProcess, {
@@ -3032,6 +3097,12 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
     modelCapabilityProfiles: Schema.optional(Schema.Boolean),
     /** Send checkedAt-only provider and usage-limit polls as `checkStampsUpdated`; older clients reject the event type. */
     checkStampDeltas: Schema.optional(Schema.Boolean),
+    /**
+     * Digest from `serverConfigSnapshotDigest` of the `ServerConfig` this client already holds.
+     * When it matches, the server replies with `snapshotUnchanged` instead of resending the
+     * snapshot; older servers ignore it and send the full snapshot.
+     */
+    knownConfigDigest: Schema.optional(TrimmedNonEmptyString),
   }),
   success: ServerConfigStreamEvent,
   error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),
@@ -3245,6 +3316,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReclaimDatabaseSpaceRpc,
   WsMeshUpdateStatusRpc,
   WsMeshRequestUpdateRpc,
+  WsFriendsWatchRpc,
+  WsFriendsActionRpc,
+  WsFriendsThreadRpc,
+  WsFriendsHistoryRpc,
+  WsFriendsItemRpc,
+  WsFriendsAssetRpc,
+  WsFriendsOutputRpc,
   WsThreadReferencesPrepareRpc,
   WsThreadReferencesDelegateRpc,
   WsThreadReferencesActivateRpc,
@@ -3322,6 +3400,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerListTextGeneratorModelsRpc,
   WsServerPrepareTriageRpc,
   WsServerGetUsageSummaryRpc,
+  WsServerRefreshUsageRatesRpc,
   WsServerSignalProcessRpc,
   WsWorkflowsSubscribeRpc,
   WsWorkflowsCountsRpc,

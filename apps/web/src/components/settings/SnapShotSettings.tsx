@@ -1,13 +1,15 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import type {
+  DesktopSnapShotShortcutAvailability,
+  DesktopSnapShotSetupAction,
+} from "@noli/contracts/ipc";
 import {
   isModifierPairShortcut,
   type ClientSettingsPatch,
-  type DesktopSnapShotShortcutAvailability,
-  type DesktopSnapShotSetupAction,
   type SnapShotShortcut,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
 import { PlayIcon } from "lucide-react";
 import { settlePromise } from "@noli/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";

@@ -1,9 +1,9 @@
+import type { DockerCleanupRules } from "@noli/contracts/docker";
 import type {
-  DockerCleanupRules,
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
   OrchestrationV2ThreadProjection,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -27,6 +27,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     | "runtimeRequests"
     | "subagents"
     | "providerSessions"
+    | "providerThreads"
   >;
   readonly attachmentIds: ReadonlyArray<string>;
   /** The Docker rules resolved for this deletion; null when project removal cleans up instead. */
@@ -70,6 +71,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     occurredAt: now,
     payload: {
       ...projection.thread,
+      guestShare: null,
       deletedAt: projection.thread.deletedAt ?? now,
       titleRegeneration: null,
       updatedAt: now,
@@ -145,6 +147,20 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
       payload: { ...providerTurn, status: "cancelled", completedAt: now },
+    });
+  }
+  for (const providerThread of projection.providerThreads) {
+    // The records include delegated tasks' provider threads, which belong to their child threads.
+    if (providerThread.appThreadId !== command.threadId || providerThread.status !== "active") {
+      continue;
+    }
+    yield* emitEvent({
+      type: "provider-thread.updated",
+      threadId: command.threadId,
+      driver: providerThread.driver,
+      providerInstanceId: providerThread.providerInstanceId,
+      occurredAt: now,
+      payload: { ...providerThread, status: "idle", updatedAt: now },
     });
   }
   for (const request of projection.runtimeRequests.filter(

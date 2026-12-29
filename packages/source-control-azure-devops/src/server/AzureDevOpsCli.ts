@@ -9,10 +9,9 @@ import {
   NonNegativeInt,
   TrimmedNonEmptyString,
   trimAsciiWhitespace,
-  type SourceControlRepositoryVisibility,
-  type VcsError,
-  type VcsProcessExitFailureKind,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { SourceControlRepositoryVisibility } from "@noli/contracts/sourceControl";
+import type { VcsError, VcsProcessExitFailureKind } from "@noli/contracts/vcs";
 
 import * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@noli/shared/HostProcess";

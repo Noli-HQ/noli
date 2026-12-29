@@ -1,12 +1,11 @@
 import { assert, it } from "@effect/vitest";
+import { AccountId, type AccountKind } from "@noli/contracts/accounts";
 import {
-  AccountId,
-  type AccountKind,
   FLEET_ACCOUNTS_DOMAIN,
   FLEET_GATED_CAPABILITIES,
   FLEET_SECRETS_DOMAIN,
   type FleetEnvelope,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

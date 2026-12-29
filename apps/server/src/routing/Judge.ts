@@ -4,15 +4,15 @@
  * caller treats as its default. A fallback judge is asked at once when the first cannot answer,
  * and beside it when it is slow.
  */
+import type { ProjectId } from "@noli/contracts/baseSchemas";
+import { TextGenerationError } from "@noli/contracts/git";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
-  type ModelSelection,
-  type ProjectId,
-  type ProviderInstanceId,
   type ServerSettings as ServerSettingsValue,
-  TextGenerationError,
   textGeneratorForSelection,
-  type UsageTokenTotals,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import type { UsageTokenTotals } from "@noli/contracts/usage";
 import { modelSelectionsEqual } from "@noli/shared/model";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

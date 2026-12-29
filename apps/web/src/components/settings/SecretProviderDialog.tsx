@@ -1,4 +1,6 @@
-import type { EnvironmentId, SecretProviderConfig, SecretProviderId } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SecretProviderId } from "@noli/contracts/secretReference";
+import type { SecretProviderConfig } from "@noli/contracts/settings";
 import * as Result from "effect/Result";
 import { useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";

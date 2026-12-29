@@ -9,6 +9,7 @@ import {
 } from "./Sidebar.drag";
 import {
   resolveSidebarDropTarget,
+  dropHidesThread,
   sidebarListItemId,
   sidebarMarkerId,
   type SidebarListItem,
@@ -296,6 +297,166 @@ describe("sidebar drag projection", () => {
     settledHeader,
     thread("s1", "settled"),
   ];
+
+  it("previews the committed order when moving across a shared row", () => {
+    const items = [
+      pinnedHeader,
+      divider,
+      thread("a", "active"),
+      marker("friend:demo"),
+      thread("b", "active"),
+      settledHeader,
+      thread("s", "settled"),
+    ];
+    // Moving a below b leaves the share ahead of both, as b keeps its original key.
+    const previewDrop = () => ({
+      hideActive: false,
+      sharedRows: [{ sharedKey: "friend:demo", order: "2" }] as const,
+      activeOrder: new Map([
+        ["b", "3"],
+        ["a", "4"],
+      ]),
+    });
+    const result = preview(
+      { items, previewDrop, settledOrder: ["s"], settledExpanded: true },
+      "a",
+      "b",
+    );
+    expect(result.get(sidebarMarkerId("friend:demo"))).toEqual({ ...stationary, y: -83 });
+    expect(result.get("b")).toEqual({ ...stationary, y: -83 });
+    expect(result.get(sidebarMarkerId("settled-header"))).toEqual(stationary);
+  });
+
+  it("closes the gap for a drop into a collapsed group unless the thread is open", () => {
+    const items: SidebarListItem[] = [
+      pinnedHeader,
+      divider,
+      marker("friend:demo"),
+      { kind: "group", key: "heading", section: "active", group: "G", collapsed: true },
+      { kind: "thread", key: "hidden", section: "active", group: "G", hidden: true },
+      thread("a", "active"),
+      thread("b", "active"),
+      thread("c", "active"),
+      settledHeader,
+      marker("settled-placeholder"),
+    ];
+    const project = (group: string | undefined, routeThreadKey: string | null, over = "heading") =>
+      preview(
+        {
+          items,
+          settledOrder: [],
+          settledExpanded: true,
+          routeThreadKey,
+          previewDrop: (activeKey, target) => ({
+            sharedRows: [{ sharedKey: "friend:demo", order: "0" }],
+            activeOrder: new Map([
+              ["a", "1"],
+              ["b", "2"],
+              ["c", "3"],
+            ]),
+            hideActive: dropHidesThread(
+              (id) => target.section === "active" && id === "G",
+              group,
+              activeKey,
+              routeThreadKey,
+            ),
+          }),
+        },
+        "a",
+        over,
+      );
+    const closed = project("G", null);
+    // A restored thread can keep G even over a loose row. The row after the drop closes up.
+    expect(project("G", null, "b").get("c")).toEqual(closed.get("c"));
+    expect(project(undefined, null, "b").get("c")!.y - closed.get("c")!.y).toBe(83);
+    const open = project("G", "a");
+    expect(project(undefined, null).get("b")).toEqual(open.get("b"));
+    expect(project("other", null).get("b")).toEqual(open.get("b"));
+    expect(closed.get("b")!.y - open.get("b")!.y).toBe(-83);
+    expect(closed.get(sidebarMarkerId("friend:demo"))).toEqual(stationary);
+  });
+
+  it.each(["settled", "snoozed"] as const)(
+    "reserves the returning heading and any visible %s member",
+    (section) => {
+      const items: SidebarListItem[] = [
+        pinnedHeader,
+        divider,
+        thread("loose", "active"),
+        marker("friend:demo"),
+        thread("second", "active"),
+        section === "settled" ? settledHeader : marker("snoozed-header"),
+        { kind: "group", key: "heading", section, group: "G" },
+        { kind: "thread", key: "returning", section, group: "G" },
+      ];
+      if (section === "snoozed") items.push(settledHeader, marker("settled-placeholder"));
+      const args = layout(items, "returning", "second");
+      const member = args.rects[args.activeIndex]!;
+      member.height = 54;
+      member.bottom = member.top + member.height;
+      const projection = (hideActive: boolean) =>
+        createSidebarSortingStrategy({
+          items,
+          settledOrder: [],
+          settledExpanded: true,
+          previewDrop: () => ({
+            hideActive,
+            sharedRows: [{ sharedKey: "friend:demo", order: "3" }],
+            activeOrder: new Map([
+              ["loose", "1"],
+              ["returning", "2"],
+              ["second", "4"],
+            ]),
+          }),
+        });
+      const loose = items.findIndex((item) => sidebarListItemId(item) === "loose");
+      const closed = projection(true);
+      expect(closed({ ...args, index: loose })?.y).toBe(37);
+      const open = projection(false);
+      expect(open({ ...args, index: loose })?.y).toBe(37 + 55);
+      // The group lists first, but the share stays between the two loose rows.
+      expect(closed({ ...args, index: loose + 1 })?.y).toBe(37);
+      expect(open({ ...args, index: loose + 1 })?.y).toBe(37 + 55);
+    },
+  );
+
+  it("keeps another group together when a returning group is dragged over its members", () => {
+    const items: SidebarListItem[] = [
+      pinnedHeader,
+      divider,
+      { kind: "group", key: "heading", section: "active", group: "H" },
+      { kind: "thread", key: "first", section: "active", group: "H" },
+      { kind: "thread", key: "second", section: "active", group: "H" },
+      marker("friend:demo"),
+      settledHeader,
+      { kind: "group", key: "parked", section: "settled", group: "G" },
+      { kind: "thread", key: "returning", section: "settled", group: "G" },
+    ];
+    for (const over of ["first", "second"]) {
+      const result = preview(
+        {
+          items,
+          settledOrder: [],
+          settledExpanded: true,
+          previewDrop: () => ({
+            hideActive: false,
+            sharedRows: [{ sharedKey: "friend:demo", order: "3" }],
+            activeOrder: new Map([
+              ["first", "1"],
+              ["second", "1"],
+              ["returning", over === "first" ? "0" : "2"],
+            ]),
+          }),
+        },
+        "returning",
+        over,
+      );
+      for (const key of ["heading", "first", "second"]) {
+        expect(result.get(key)?.y).toBe(over === "first" ? 74 : 0);
+      }
+      expect(result.get(sidebarMarkerId("friend:demo"))?.y).toBe(74);
+    }
+  });
 
   it("keeps the pinned header above the gap when a lower pin moves to the top", () => {
     const result = preview(

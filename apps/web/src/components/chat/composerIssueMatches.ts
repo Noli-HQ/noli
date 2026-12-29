@@ -1,4 +1,4 @@
-import { threadIssueKeyOf, type IssueSummary } from "@noli/contracts";
+import { threadIssueKeyOf, type IssueSummary } from "@noli/contracts/issue";
 
 /**
  * The `!` menu's rows: an exact read first, then the listing, deduplicated by issue. Rows from a

@@ -4,11 +4,8 @@
  * build on its next start. Decisions live in `UpdateState.ts`; this service wires them to the
  * window, the backend pool and the app's lifecycle.
  */
-import type {
-  DesktopAppUpdateStatus,
-  DesktopUpdateInstallResult,
-  DesktopUpdateView,
-} from "@noli/contracts";
+import type { DesktopUpdateInstallResult, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
+import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import * as HostProcess from "@noli/shared/HostProcess";
 import type { UpdateFeed } from "@noli/shared/updateFeed";
 import type { UpdateTarget } from "@noli/shared/updateManifest";
@@ -27,7 +24,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 import { msg } from "gt-i18n";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -192,11 +189,12 @@ export const layer = Layer.effect(
     }).pipe(Effect.ensuring(Effect.sync(() => pendingDrafts.clear())));
 
     // Startup leaves `Starting` once the primary backend is ready (and the window exists) or failing.
+    const startupSettled = SubscriptionRef.changes(desktopState.primaryBackendStartup).pipe(
+      Stream.filter((current) => current._tag !== "Starting"),
+      Stream.runHead,
+    );
     const backendHealth: Effect.Effect<BackendHealth> = Effect.gen(function* () {
-      const startup = yield* SubscriptionRef.changes(desktopState.primaryBackendStartup).pipe(
-        Stream.filter((current) => current._tag !== "Starting"),
-        Stream.runHead,
-      );
+      const startup = yield* startupSettled;
       if (Option.isNone(startup)) {
         return { _tag: "Failed", reason: m(msg("The bundled server stopped.")) };
       }
@@ -551,7 +549,7 @@ export const layer = Layer.effect(
             ),
             isRendererReady: SubscriptionRef.get(rendererReady),
             health: backendHealth,
-            deadline: Effect.sleep(HEALTH_TIMEOUT),
+            deadline: startupSettled.pipe(Effect.andThen(Effect.sleep(HEALTH_TIMEOUT))),
             onConfirmed: (attempt) =>
               logInfo("Desktop update confirmed", {
                 version: attempt.to_version,

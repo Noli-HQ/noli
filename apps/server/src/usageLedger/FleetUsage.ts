@@ -7,11 +7,11 @@
 import {
   FLEET_MAX_PAGE_OPS,
   FLEET_USAGE_DOMAIN,
-  type FleetOperation,
-  type FleetUsageValue,
   fleetUsageKey,
   fleetUsageValueOf,
-} from "@noli/contracts";
+  type FleetOperation,
+  type FleetUsageValue,
+} from "@noli/contracts/fleet";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";

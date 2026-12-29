@@ -1,12 +1,12 @@
 import { mSource, useMessages, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import type { MessageResolver } from "~/i18n/messages";
-import {
-  type OrchestrationV2LimitRecovery,
-  type OrchestrationV2LimitRecoveryUpdate,
-  type OrchestrationV2Rollover,
-  type RunId,
-} from "@noli/contracts";
+import type { RunId } from "@noli/contracts/baseSchemas";
+import type {
+  OrchestrationV2LimitRecovery,
+  OrchestrationV2LimitRecoveryUpdate,
+  OrchestrationV2Rollover,
+} from "@noli/contracts/orchestrationV2";
 import { type TimestampFormat } from "@noli/contracts/settings";
 import { deadlineStore } from "@noli/client-runtime/clock";
 import { limitRecoveryOwnsSnooze } from "@noli/client-runtime/state/thread-execution";

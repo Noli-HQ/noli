@@ -1,16 +1,16 @@
 import { useAtomValue } from "@effect/atom-react";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  AuthAccessWriteScope,
-  type EnvironmentId,
   type MeshCommand,
   type MeshController,
-  MeshControllerRole,
   type MeshPairedServer,
   type MeshStatus,
+  MeshControllerRole,
   isMeshPairingHintInstanceId,
   meshControllerOffersFleetSync,
-} from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+} from "@noli/contracts/mesh";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
 import { type ReactNode, useState } from "react";

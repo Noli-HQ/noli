@@ -1,12 +1,9 @@
-import {
-  EventId,
-  MessageId,
-  type ThreadId,
-  TurnItemId,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
-} from "@noli/contracts";
+import { EventId, MessageId, TurnItemId, type ThreadId } from "@noli/contracts/baseSchemas";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 /** One message of a conversation that happened before its thread ran here. */

@@ -1,9 +1,6 @@
-import {
-  type EnvironmentId,
-  type VcsStatusResult,
-  type VcsStatusSubscriptionInput,
-  WS_METHODS,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { VcsStatusResult, VcsStatusSubscriptionInput } from "@noli/contracts/git";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import { applyGitStatusStreamEvent } from "@noli/shared/git";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

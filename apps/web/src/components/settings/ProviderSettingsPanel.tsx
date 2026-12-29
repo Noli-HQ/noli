@@ -1,6 +1,27 @@
+import { backgroundActivityOverrideSettings } from "@noli/client-runtime/provider-advanced";
+import {
+  deriveProviderInstanceRows,
+  type ProviderInstanceRow as InstanceRow,
+} from "@noli/client-runtime/provider-instance-settings";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
-import { AuthSettingsWriteScope, AuthOrchestrationReadScope } from "@noli/contracts";
+import { anyAccountDriverOf } from "@noli/contracts/accountRouting";
+import { type AccountRecord, accountIdOfInstance } from "@noli/contracts/accounts";
+import type { AcpRegistryUrlAuthAction } from "@noli/contracts/acpRegistry";
+import { AuthSettingsWriteScope, AuthOrchestrationReadScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import {
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type ProviderInstanceConfig,
+  type ProviderInstanceId,
+} from "@noli/contracts/providerInstance";
+import { type ServerProvider, resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import {
+  type UnifiedSettings,
+  resolveProjectProviderInstanceEnabled,
+  resolveProviderInstanceEnabled,
+} from "@noli/contracts/settings";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { connectionErrorText, connectionStatusTitle } from "@noli/client-runtime/connection";
@@ -11,33 +32,13 @@ import {
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
 import {
-  type AccountRecord,
-  AccountSignInKind,
-  anyAccountDriverOf,
-  accountDriverKind,
-  accountIdOfInstance,
-  accountInstanceId,
-  defaultInstanceIdForDriver,
-  type EnvironmentId,
-  type AcpRegistryUrlAuthAction,
-  ProviderDriverKind,
-  type ProjectId,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
-  type ServerProvider,
-  resolveEnvironmentMachineKind,
-  resolveProjectProviderInstanceEnabled,
-  resolveProviderInstanceEnabled,
-} from "@noli/contracts";
-import type { UnifiedSettings } from "@noli/contracts/settings";
-import {
   getBackgroundActivityPresetSettings,
   resolveServerBackgroundActivitySettings,
 } from "@noli/shared/backgroundActivitySettings";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Result from "effect/Result";
 import { PlusIcon } from "lucide-react";
 import { useContext, useRef, useState, type ReactNode } from "react";
@@ -74,11 +75,7 @@ import { useEnvironmentSessionState } from "../../state/session";
 import { useProjects } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useRelativeTimeState } from "../../hooks/useRelativeTimeState";
-import {
-  ConnectionStatusDot,
-  connectionPhaseDotClassName,
-  connectionPhasePingClassName,
-} from "../ConnectionStatusDot";
+import { ConnectionStatusDot, connectionPhaseDotClassName } from "../ConnectionStatusDot";
 import { Button } from "../ui/button";
 import {
   Empty,
@@ -103,17 +100,12 @@ import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { providerClients } from "./providerDriverMeta";
-import { ENDPOINT_ACCOUNT_DRIVER, EndpointAccountSection } from "./OpenCodeEndpointForm";
+import { EndpointAccountSection } from "./OpenCodeEndpointForm";
 import { useSearchableSetting } from "./settingsSearch";
 import { CompactIdleThreadsRow } from "./SettingsPanels";
 import { RoutingSettings } from "./RoutingSettings";
 import { FleetUnpairedAccountsHint } from "./FleetSync";
-import {
-  backgroundActivityOverrideSettings,
-  buildProviderInstanceUpdatePatch,
-  durationToSeconds,
-  PROVIDER_HEALTH_INTERVAL_STEP_SECONDS,
-} from "./SettingsPanels.logic";
+import { durationToSeconds, PROVIDER_HEALTH_INTERVAL_STEP_SECONDS } from "./SettingsPanels.logic";
 import {
   PolicyTooltip,
   SettingResetButton,
@@ -170,16 +162,6 @@ function providerConfigString(config: unknown, key: string): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-const PROVIDER_SETTINGS = providerClients.definitions.map((definition) => ({
-  provider: definition.driverKind,
-  hasDefaultInstance: definition.hasDefaultInstance !== false,
-}));
-
-/** Harnesses whose instances come only from accounts, signed in or custom endpoints. */
-const ACCOUNT_DRIVERS = new Set<string>([
-  ...AccountSignInKind.literals.flatMap((kind) => accountDriverKind(kind) ?? []),
-  ENDPOINT_ACCOUNT_DRIVER,
-]);
 const NO_ACCOUNTS: ReadonlyArray<AccountRecord> = [];
 
 // Subscribe only in the label so checkedAt updates and manual refreshes do not rerender the panel.
@@ -424,7 +406,6 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
                     {environment.connection.phase !== "connected" ? (
                       <ConnectionStatusDot
                         dotClassName={connectionPhaseDotClassName(environment.connection.phase)}
-                        pingClassName={connectionPhasePingClassName(environment.connection.phase)}
                       />
                     ) : null}
                     <span className="sr-only">
@@ -641,14 +622,6 @@ export function EnvironmentProviderSettings({
     },
   );
 
-  const visibleProviderSettings = PROVIDER_SETTINGS.filter(
-    (providerSettings) =>
-      providerSettings.provider !== "cursor" ||
-      serverProviders.some(
-        (provider) =>
-          provider.instanceId === defaultInstanceIdForDriver(ProviderDriverKind.make("cursor")),
-      ),
-  );
   const resolvedBackgroundActivity = resolveServerBackgroundActivitySettings(settings);
   const providerHealthPreset = getBackgroundActivityPresetSettings(
     resolvedBackgroundActivity.profile,
@@ -699,99 +672,7 @@ export function EnvironmentProviderSettings({
     })();
   };
 
-  interface InstanceRow {
-    readonly instanceId: ProviderInstanceId;
-    /** Undefined for a default slot the user never configured. */
-    readonly explicitInstance: ProviderInstanceConfig | undefined;
-    readonly driver: ProviderDriverKind;
-    readonly isDefault: boolean;
-    readonly isDirty?: boolean;
-    /** Harness rows are accounts; their instance's options stay in settings under its id. */
-    readonly account?: AccountRecord;
-  }
-
-  const instancesByDriver = new Map<
-    ProviderDriverKind,
-    Array<[ProviderInstanceId, ProviderInstanceConfig]>
-  >();
-  for (const [rawId, instance] of Object.entries(settings.providerInstances ?? {})) {
-    const driver = instance.driver;
-    const list = instancesByDriver.get(driver) ?? [];
-    list.push([rawId as ProviderInstanceId, instance]);
-    instancesByDriver.set(driver, list);
-  }
-
-  const rows: InstanceRow[] = [];
-  const visibleDriverKinds = new Set<ProviderDriverKind>(
-    visibleProviderSettings.map((providerSettings) => providerSettings.provider),
-  );
-
-  for (const providerSettings of visibleProviderSettings) {
-    const driver = providerSettings.provider;
-    if (ACCOUNT_DRIVERS.has(driver)) {
-      for (const account of accountList.toSorted((a, b) => a.order - b.order)) {
-        if (accountDriverKind(account.kind) !== driver) continue;
-        const instanceId = accountInstanceId(account.id);
-        const stored = settings.providerInstances?.[instanceId];
-        rows.push({
-          instanceId,
-          explicitInstance: {
-            ...(stored?.driver === driver ? stored : undefined),
-            driver,
-            displayName: account.label,
-            enabled: account.enabled,
-          },
-          driver,
-          isDefault: false,
-          account,
-        });
-      }
-      continue;
-    }
-    const defaultInstanceId = defaultInstanceIdForDriver(driver);
-    const explicitInstance = settings.providerInstances?.[defaultInstanceId];
-    // An instance of another driver can own this id; it is listed under its own driver.
-    const slotTakenByOtherDriver =
-      explicitInstance !== undefined && explicitInstance.driver !== driver;
-    const isDirty = explicitInstance !== undefined;
-    const hasDefaultSlot = providerSettings.hasDefaultInstance || explicitInstance !== undefined;
-    if (
-      hasDefaultSlot &&
-      !slotTakenByOtherDriver &&
-      (isDirty ||
-        resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
-        defaultInstanceId === targetInstanceId)
-    ) {
-      rows.push({
-        instanceId: defaultInstanceId,
-        explicitInstance,
-        driver,
-        isDefault: true,
-        isDirty,
-      });
-    }
-    for (const [id, instance] of instancesByDriver.get(providerSettings.provider) ?? []) {
-      if (id === defaultInstanceId) continue;
-      rows.push({
-        instanceId: id,
-        explicitInstance: instance,
-        driver: instance.driver,
-        isDefault: false,
-      });
-    }
-  }
-  for (const [driver, list] of instancesByDriver) {
-    if (visibleDriverKinds.has(driver) || ACCOUNT_DRIVERS.has(driver)) continue;
-    for (const [id, instance] of list) {
-      rows.push({
-        instanceId: id,
-        explicitInstance: instance,
-        driver: instance.driver,
-        isDefault: false,
-      });
-    }
-  }
-
+  const rows = deriveProviderInstanceRows(settings, serverProviders, accountList, targetInstanceId);
   // An Any-account pick is named by its driver and has no row; its accounts are that driver's rows.
   const anyAccountDriver =
     selectedInstanceId === null ? undefined : anyAccountDriverOf(selectedInstanceId);
@@ -807,16 +688,10 @@ export function EnvironmentProviderSettings({
   const persistInstance = async (
     instanceId: ProviderInstanceId,
     next: ProviderInstanceConfig,
-    textGenerationModelSelection?: Parameters<
-      typeof buildProviderInstanceUpdatePatch
-    >[0]["textGenerationModelSelection"],
+    textGenerationModelSelection?: UnifiedSettings["textGenerationModelSelection"],
   ) => {
-    const { providerInstances: _providerInstances, ...patch } = buildProviderInstanceUpdatePatch({
-      settings,
-      instanceId,
-      instance: next,
-      textGenerationModelSelection,
-    });
+    const patch =
+      textGenerationModelSelection === undefined ? {} : { textGenerationModelSelection };
     const result = await persistProviderInstance(
       { operation: "upsert", instanceId, instance: next },
       patch,

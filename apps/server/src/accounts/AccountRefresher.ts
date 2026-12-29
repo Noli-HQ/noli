@@ -4,13 +4,8 @@
  * access-only copy and take the lease over only from a holder that fails them for longer than the
  * lease: unreachable, or letting their copy expire.
  */
-import {
-  type AccountId,
-  type AccountRecord,
-  type FleetSyncStatus,
-  accountInstanceId,
-  fleetPeerProblemExcludes,
-} from "@noli/contracts";
+import { type AccountId, type AccountRecord, accountInstanceId } from "@noli/contracts/accounts";
+import { type FleetSyncStatus, fleetPeerProblemExcludes } from "@noli/contracts/fleet";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

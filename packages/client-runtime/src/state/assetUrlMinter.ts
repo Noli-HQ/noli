@@ -1,4 +1,6 @@
-import { type AssetCreateUrlInput, type EnvironmentId, WS_METHODS } from "@noli/contracts";
+import type { AssetCreateUrlInput } from "@noli/contracts/assets";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

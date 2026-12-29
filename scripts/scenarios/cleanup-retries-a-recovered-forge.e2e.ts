@@ -1,4 +1,5 @@
-import { CommandId, ProviderInstanceId, ThreadId } from "@noli/contracts";
+import { CommandId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { writeFakeCli } from "@noli/provider-testing/fakeCli";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";

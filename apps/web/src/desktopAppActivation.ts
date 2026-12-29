@@ -1,13 +1,11 @@
+import { openFriends } from "./state/friends";
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type {
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
   DesktopAppActivationResponse,
-  EnvironmentId,
-  ExecutionEnvironmentPlatformOs,
-  ProjectId,
-  ScopedProjectRef,
-  ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopAppActivation";
+import type { ExecutionEnvironmentPlatformOs, ScopedProjectRef } from "@noli/contracts/environment";
 
 export interface DesktopAppActivationProject {
   readonly id: ProjectId;
@@ -67,6 +65,15 @@ export async function handleDesktopAppActivationRequest(
     );
   }
 
+  if (request.type === "open-invite") {
+    openFriends({
+      type: "join",
+      invite: request.invite,
+      environmentId: target.environmentId,
+      requestId: request.requestId,
+    });
+    return { version: 1, requestId: request.requestId, ok: true, type: "invite-opened" };
+  }
   const requestPlatform = desktopPlatformToEnvironmentOs(request.platform);
   if (requestPlatform !== target.platform) {
     return failure(

@@ -217,57 +217,67 @@ describe("DesktopLifecycle", () => {
     }),
   );
 
-  it.effect("exits on a repeated quit only once shutdown has stalled", () =>
-    Effect.gen(function* () {
-      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
-      const exitCodes: number[] = [];
-      const exit = (code: number) =>
-        Effect.sync(() => {
-          exitCodes.push(code);
-        });
-      const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
-        platform: "darwin",
-        isDevelopment: false,
-      } as DesktopEnvironment.DesktopEnvironment["Service"]);
-      const layer = DesktopLifecycle.layer.pipe(
-        Layer.provideMerge(layerElectronApp(appListeners, Effect.void, exit)),
-        Layer.provideMerge(layerElectronTheme),
-        Layer.provideMerge(layerElectronWindow()),
-        Layer.provideMerge(layerDesktopWindow()),
-        Layer.provideMerge(layerEnvironment),
-        // Nothing marks this shutdown complete, so it stays pending.
-        Layer.provideMerge(DesktopShutdown.layer),
-        Layer.provideMerge(DesktopState.layer),
-      );
+  it.effect.each(["quit", "relaunch"] as const)(
+    "exits on Quit only once %s has stalled",
+    (action) =>
+      Effect.gen(function* () {
+        const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+        const exitCodes: number[] = [];
+        const completed = yield* Deferred.make<void>();
+        const exit = (code: number) =>
+          Effect.sync(() => {
+            exitCodes.push(code);
+            if (code === 75) Deferred.doneUnsafe(completed, Effect.void);
+          });
+        const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+          platform: action === "relaunch" ? "win32" : "darwin",
+          isDevelopment: true,
+        } as DesktopEnvironment.DesktopEnvironment["Service"]);
+        const layer = DesktopLifecycle.layer.pipe(
+          Layer.provideMerge(layerElectronApp(appListeners, Effect.void, exit)),
+          Layer.provideMerge(layerElectronTheme),
+          Layer.provideMerge(layerElectronWindow()),
+          Layer.provideMerge(layerDesktopWindow()),
+          Layer.provideMerge(layerEnvironment),
+          Layer.provideMerge(DesktopShutdown.layer),
+          Layer.provideMerge(DesktopState.layer),
+        );
 
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
-          yield* lifecycle.register;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+            yield* lifecycle.register;
 
-          let prevented = 0;
-          const event = {
-            preventDefault: () => {
-              prevented += 1;
-            },
-          } as Electron.Event;
-          appListeners.get("before-quit")?.(event);
-          appListeners.get("before-quit")?.(event);
-          yield* TestClock.adjust("9999 millis");
-          appListeners.get("before-quit")?.(event);
-          assert.deepEqual(
-            exitCodes,
-            [],
-            "a repeat before the threshold must not cut shutdown short",
-          );
+            let prevented = 0;
+            const event = {
+              preventDefault: () => {
+                prevented += 1;
+              },
+            } as Electron.Event;
+            if (action === "relaunch") {
+              yield* lifecycle.relaunch("wslOnly=true");
+              yield* (yield* DesktopShutdown.DesktopShutdown).awaitRequest;
+            } else {
+              appListeners.get("before-quit")?.(event);
+              appListeners.get("before-quit")?.(event);
+            }
+            yield* TestClock.adjust("9999 millis");
+            appListeners.get("before-quit")?.(event);
+            assert.deepEqual(
+              exitCodes,
+              [],
+              "a repeat before the threshold must not cut shutdown short",
+            );
 
-          yield* TestClock.adjust("1 millis");
-          appListeners.get("before-quit")?.(event);
+            yield* TestClock.adjust("1 millis");
+            appListeners.get("before-quit")?.(event);
 
-          assert.deepEqual(exitCodes, [0]);
-          assert.equal(prevented, 4);
-        }),
-      ).pipe(Effect.provide(layer));
-    }),
+            assert.deepEqual(exitCodes, [0]);
+            assert.equal(prevented, action === "relaunch" ? 2 : 4);
+            yield* (yield* DesktopShutdown.DesktopShutdown).markComplete;
+            if (action === "relaunch") yield* Deferred.await(completed);
+          }),
+        ).pipe(Effect.provide(layer));
+      }),
   );
 });

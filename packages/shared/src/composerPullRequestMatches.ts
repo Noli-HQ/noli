@@ -1,4 +1,7 @@
-import type { ThreadPullRequestKey, ThreadPullRequestLink } from "@noli/contracts";
+import type {
+  ThreadPullRequestKey,
+  ThreadPullRequestLink,
+} from "@noli/contracts/threadPullRequest";
 
 import { foldPullRequestCompletionSearch } from "./pullRequestComposerTrigger.ts";
 import { visibleThreadPullRequests } from "./threadPullRequests.ts";

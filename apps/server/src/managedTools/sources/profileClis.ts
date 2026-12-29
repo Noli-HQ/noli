@@ -1,4 +1,4 @@
-import type { ProfileCliTool } from "@noli/contracts";
+import type { ProfileCliTool } from "@noli/contracts/managedTools";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

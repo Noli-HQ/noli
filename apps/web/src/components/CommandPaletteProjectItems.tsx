@@ -1,4 +1,5 @@
-import type { EnvironmentId, EnvironmentMachineKind } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import { groupIconFallbacks } from "@noli/client-runtime/state/project-grouping";
 import { projectSearchPathTerm } from "@noli/shared/paletteSearch";
 import { mSource, T, useGT } from "gt-react";
@@ -163,7 +164,9 @@ function ProjectLocationDescription(props: {
         </span>
       </span>
       <CommandPaletteMetaDot />
-      <span className="min-w-0 flex-1 truncate">{props.workspaceRoot}</span>
+      <span dir="ltr" className="min-w-0 flex-1 truncate">
+        {props.workspaceRoot}
+      </span>
     </span>
   );
 }

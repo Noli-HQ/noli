@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { AccountId } from "@noli/contracts";
+import type { AccountId } from "@noli/contracts/accounts";
 
 import {
   FLEET_LEASE_PULL_MS as PULL_MS,

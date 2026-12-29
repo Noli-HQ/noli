@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { mediaMimeType } from "@noli/shared/mediaPreview";
 import {
   getProjectFaviconCacheKey,

@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, ThreadId } from "@noli/contracts";
+import { ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

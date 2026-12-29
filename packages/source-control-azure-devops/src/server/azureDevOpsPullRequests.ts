@@ -8,7 +8,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "@noli/contracts";
+import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
 import { decodeJsonResult } from "@noli/shared/schemaJson";
 
 export interface NormalizedAzureDevOpsPullRequestRecord {

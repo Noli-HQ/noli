@@ -2,11 +2,13 @@ import {
   DEFAULT_BROWSER_PROFILE_ID,
   resolveBrowserProfiles,
   type BrowserProfile,
-  type DesktopPreviewTabDefaults,
-  type PreviewAppearancePreference,
-  type PreviewViewportSetting,
-  type PreviewZoomFactor,
-} from "@noli/contracts";
+} from "@noli/contracts/browserProfile";
+import type { DesktopPreviewTabDefaults } from "@noli/contracts/ipc";
+import type {
+  PreviewAppearancePreference,
+  PreviewViewportSetting,
+  PreviewZoomFactor,
+} from "@noli/contracts/preview";
 
 import {
   ensureClientSettingsHydrated,

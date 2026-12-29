@@ -4,9 +4,9 @@ import {
   type AccountRecord,
   type AccountRenewer,
   type AccountState,
-  type EnvironmentId,
-} from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+} from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT } from "gt-react";
 import type { ReactNode } from "react";
 

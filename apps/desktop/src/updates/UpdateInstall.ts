@@ -12,7 +12,7 @@ import type * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { DesktopUpdateStage } from "@noli/contracts";
+import { DesktopUpdateStage } from "@noli/contracts/desktopUpdate";
 import { stripAppImageRuntimeEnv } from "@noli/shared/appImageRuntimeEnv";
 import { syncDir, syncFile } from "@noli/shared/fsync";
 import type { UpdateFeed } from "@noli/shared/updateFeed";

@@ -1,4 +1,4 @@
-import type { UsageTokenTotals } from "@noli/contracts";
+import type { UsageTokenTotals } from "@noli/contracts/usage";
 import { formatModelSlugName } from "@noli/shared/model";
 import {
   isModelCostUnknown,

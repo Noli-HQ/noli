@@ -1973,41 +1973,18 @@ const program = Effect.gen(function* () {
       }
 
       if (emitForeignSessionUpdates) {
-        yield* agent.client.sessionUpdate({
-          sessionId: requestedSessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            messageId: "mock-agent-message",
-            content: { type: "text", text: "root before child" },
-          },
-        });
-        yield* agent.client.sessionUpdate({
-          sessionId: "mock-child-session-1",
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            messageId: "mock-agent-message",
-            content: { type: "text", text: "child content" },
-          },
-        });
-        yield* agent.client.sessionUpdate({
-          sessionId: "mock-child-session-1",
-          update: {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "child-tool-call-1",
-            title: "Child-only tool",
-            kind: "other",
-            status: "pending",
-            rawInput: {},
-          },
-        });
-        yield* agent.client.sessionUpdate({
-          sessionId: requestedSessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            messageId: "mock-agent-message",
-            content: { type: "text", text: " root after child" },
-          },
-        });
+        for (const [target, name] of [
+          ["mock-child-session-1", "child"],
+          [requestedSessionId, "root"],
+        ] as const) {
+          yield* agent.client.sessionUpdate({
+            sessionId: target,
+            update: {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name, description: name }],
+            },
+          });
+        }
         return yield* finishPrompt(requestedSessionId, "end_turn");
       }
 

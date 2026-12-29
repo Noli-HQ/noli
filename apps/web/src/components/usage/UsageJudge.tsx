@@ -1,4 +1,5 @@
-import type { EnvironmentId, UsageSummary } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { UsageSummary } from "@noli/contracts/usage";
 import { formatCount, formatTokens } from "@noli/shared/usageFormat";
 import { T, useGT, useLocale } from "gt-react";
 

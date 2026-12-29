@@ -5,8 +5,8 @@ import {
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
-  EnvironmentHttpApi,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { EnvironmentHttpApi } from "@noli/contracts/environmentHttp";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

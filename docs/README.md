@@ -1,5 +1,7 @@
 # Noli docs
 
+[Share a thread with a friend](./friends.md)
+
 ## Working on Noli
 
 Start with the [development runbook](./operations/00_development.md).

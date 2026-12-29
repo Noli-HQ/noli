@@ -1,14 +1,12 @@
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
-import {
-  accountIdOfInstance,
-  ANTIGRAVITY_DEFAULT_MODEL,
-  AntigravitySettings,
-  ProviderDriverKind,
-  ProviderSetupError,
-  RuntimeMode,
-  type ServerProviderUsageLimits,
-  settingsSecretLiteral,
-} from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@noli/contracts/model";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { RuntimeMode } from "@noli/contracts/providerPolicy";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
+import type { ServerProviderUsageLimits } from "@noli/contracts/providerUsageLimits";
+import { AntigravitySettings } from "@noli/contracts/settings";
+import { settingsSecretLiteral } from "@noli/contracts/settingsSecretValue";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSelfInvocation } from "@noli/shared/nodeRuntime";
@@ -57,6 +55,8 @@ import {
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
+  ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+  AntigravityHelperResourceError,
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
@@ -116,6 +116,7 @@ const FLEET_READ_INTERVAL_MS = 5 * 60_000;
 const FLEET_READ_COALESCE_MS = 10_000;
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
+const isAntigravityHelperResourceError = Schema.is(AntigravityHelperResourceError);
 const isProviderSetupError = Schema.is(ProviderSetupError);
 const isAcpErrorDetails = Schema.is(Schema.Struct({ details: Schema.String }));
 const RememberedRuntimeModes = Schema.fromJsonString(
@@ -171,7 +172,6 @@ export const AntigravityDriver: ProviderDriver<
     config,
   }) {
     const digest = yield* Digest.Digest;
-    const random = yield* SecureRandom.SecureRandom;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -423,6 +423,16 @@ export const AntigravityDriver: ProviderDriver<
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.mapError((cause) =>
+          isAntigravityHelperResourceError(cause.cause)
+            ? new ProviderSetupError({
+                instanceId,
+                operation: "start",
+                detail: ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+                cause,
+              })
+            : cause,
+        ),
       );
       yield* writeLaunchToken.pipe(
         Effect.mapError(
@@ -516,7 +526,7 @@ export const AntigravityDriver: ProviderDriver<
         childProcessSpawner: spawner,
         spawn,
         profileMcpNames,
-      }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+      });
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         const refused = yield* runtimeIncompatibility(
           (yield* runtime.initialize()).agentInfo?.version,
@@ -925,9 +935,12 @@ export const AntigravityDriver: ProviderDriver<
         return yield* makeAntigravityAdapter({
           instanceId,
           selfInvocation,
+          // Managed commands start in makeRuntime. Omitting this would give the ACP relay the host environment.
+          environment: {},
           makeRuntime,
           withProcess: authFlow.withProcess,
           defaultModel,
+          models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
           supportsNativeGoals,
           profileDirectory,
           // Only a quota failure reads usage, so a refused prompt does not cool the account.

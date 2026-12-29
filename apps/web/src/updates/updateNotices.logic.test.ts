@@ -1,9 +1,6 @@
-import type {
-  EnvironmentId,
-  ManagedToolOperation,
-  ManagedToolStatus,
-  MeshUpdateStatus,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedToolOperation, ManagedToolStatus } from "@noli/contracts/managedTools";
+import type { MeshUpdateStatus } from "@noli/contracts/mesh";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

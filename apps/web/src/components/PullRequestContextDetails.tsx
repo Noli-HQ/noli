@@ -1,4 +1,4 @@
-import type { PullRequestContextMetadata } from "@noli/contracts";
+import type { PullRequestContextMetadata } from "@noli/contracts/composerContext";
 import { sourceControlClients } from "@noli/client-runtime/source-control-clients";
 import { useGT, useMessages, select } from "gt-react";
 import { ArrowRightIcon } from "lucide-react";

@@ -1,11 +1,9 @@
-import type {
-  EnvironmentId,
-  ManagedToolOperation,
-  ProviderAuthState,
-  ProviderInstanceId,
-  ServerProvider,
-  ServerSettings,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedToolOperation } from "@noli/contracts/managedTools";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderAuthState } from "@noli/contracts/providerSetup";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { resolveProviderInstanceDisplayName as agentName } from "@noli/client-runtime/state/provider-instance-display";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import {
@@ -13,12 +11,12 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
-import type { Atom } from "effect/reactivity";
+import type * as Atom from "effect/reactivity/Atom";
 import { type M, msg, T, useGT, useMessages } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { isWebUrl } from "../../browser/webUrl";
+import { isWebUrl } from "@noli/shared/url";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ensureLocalApi } from "../../localApi";
 import { cn, randomUUID } from "../../lib/utils";

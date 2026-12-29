@@ -1,15 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  SecretProviderId,
-  SecretProviderKind,
-  type SecretReference,
-  SettingsSecretValue,
-  type ServerProvider,
-} from "@noli/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { SecretProviderId, type SecretReference } from "@noli/contracts/secretReference";
+import type { ServerProvider } from "@noli/contracts/server";
+import { SecretProviderKind } from "@noli/contracts/settings";
+import { SettingsSecretValue } from "@noli/contracts/settingsSecretValue";
 import type { AnyProviderDriver, ProviderInstance } from "@noli/provider-core/server/driver";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@noli/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@noli/provider-core/server/ProviderLatestVersions";
@@ -18,7 +14,8 @@ import { defineSecretProviderDriver } from "@noli/secret-provider-core/server/dr
 import { defineSecretProvider } from "@noli/secret-provider-core/shared/definition";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";

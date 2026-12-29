@@ -1,4 +1,4 @@
-import { AcpOperationError, type AcpListSessionsResult } from "@noli/contracts";
+import { AcpOperationError, type AcpListSessionsResult } from "@noli/contracts/acpSessions";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

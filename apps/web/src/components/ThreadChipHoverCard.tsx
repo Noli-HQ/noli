@@ -1,8 +1,8 @@
 import { formatModelSlugName } from "@noli/shared/model";
 import { useAtomValue } from "@effect/atom-react";
-import type { ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { resolveProviderInstanceDisplayName } from "@noli/client-runtime/state/provider-instance-display";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { CircleAlertIcon, GitBranchIcon } from "lucide-react";
 import { useGT } from "gt-react";
 
@@ -55,7 +55,9 @@ export function ThreadChipHoverCard(props: {
     <ThreadHoverCard
       title={props.title}
       footer={
-        supportsMultiplePullRequests && shell && shell.pullRequests.length > 0 ? (
+        supportsMultiplePullRequests &&
+        shell &&
+        shell.pullRequests.some((link) => link.source !== "stack-dismissed") ? (
           <div className="border-t border-border/60 pt-2 pl-0.5 text-xs text-muted-foreground">
             <ThreadPullRequestsMiniList
               environmentId={shell.environmentId}

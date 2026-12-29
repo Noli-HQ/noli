@@ -1,4 +1,4 @@
-import type { ResolvedKeybindingsConfig } from "@noli/contracts";
+import type { ResolvedKeybindingsConfig } from "@noli/contracts/keybindings";
 import {
   parseScopedThreadKey,
   scopedThreadKey,

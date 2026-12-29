@@ -1,7 +1,7 @@
 import { seedDefaultAutoEffort } from "../../lib/seedDraftModelSelection";
 import { useMessages, msg } from "gt-react";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
-import type { UnifiedSettings } from "@noli/contracts";
+import type { UnifiedSettings } from "@noli/contracts/settings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { scopeProjectRef } from "@noli/client-runtime/environment";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";

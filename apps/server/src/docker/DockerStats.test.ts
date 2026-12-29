@@ -1,12 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
+import { ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_STATS_BUDGET_BYTES,
   DOCKER_STATS_LANES_MAX,
   DOCKER_STATS_STALE_MS,
   DOCKER_STATS_STREAMS_MAX,
   DockerStatsEvent,
-  ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as Schema from "effect/Schema";
 
 import {

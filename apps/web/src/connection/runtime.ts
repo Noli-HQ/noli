@@ -10,7 +10,7 @@ import {
 import { PullRequestDiffLoader } from "@noli/client-runtime/state/pull-requests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Layer from "effect/Layer";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 
 import * as Runtime from "../lib/runtime";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";

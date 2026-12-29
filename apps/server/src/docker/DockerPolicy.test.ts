@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { DockerPolicy as DockerPolicySchema, ProjectId } from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { DockerPolicy as DockerPolicySchema } from "@noli/contracts/docker";
 import * as Schema from "effect/Schema";
 
 import * as DockerPolicy from "./DockerPolicy.ts";

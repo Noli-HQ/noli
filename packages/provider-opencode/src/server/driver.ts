@@ -1,9 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@noli/provider-core/server/snapshotProbe";
-import {
-  ProviderDriverKind,
-  settingsSecretLiteral,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProviderModel } from "@noli/contracts/server";
+import { settingsSecretLiteral } from "@noli/contracts/settingsSecretValue";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -999,6 +997,7 @@ export const OpenCodeDriver: ProviderDriver<
                 }),
               ),
             ),
+      listsWorkspaceModels: true,
       workspaceRescans: Stream.merge(catalogWatch.rescans, Stream.fromQueue(skillRescans)),
       invalidateCaches: openCode2Server.forget,
       // On Windows a running server locks the executable the installer must replace.

@@ -1,8 +1,5 @@
-import {
-  type ProviderAuthMethod,
-  type ProviderInstanceId,
-  ProviderSetupError,
-} from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { type ProviderAuthMethod, ProviderSetupError } from "@noli/contracts/providerSetup";
 import type { ProviderAuthController } from "@noli/provider-core/server/auth";
 import { collectUint8StreamText } from "@noli/provider-core/server/collectStreamText";
 import type { ProviderCredentials } from "@noli/provider-core/server/ProviderHost";

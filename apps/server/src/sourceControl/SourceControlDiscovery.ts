@@ -1,8 +1,5 @@
-import {
-  type SourceControlDiscoveryResult,
-  type VcsDiscoveryItem,
-  type VcsDriverKind,
-} from "@noli/contracts";
+import type { SourceControlDiscoveryResult, VcsDiscoveryItem } from "@noli/contracts/sourceControl";
+import type { VcsDriverKind } from "@noli/contracts/vcs";
 import * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
 import type { ServerSettingsService } from "../serverSettings.ts";
 import * as Context from "effect/Context";

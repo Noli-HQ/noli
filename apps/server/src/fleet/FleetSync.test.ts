@@ -1,15 +1,14 @@
 import { assert, it } from "@effect/vitest";
+import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
+import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import {
-  AccountId,
-  accountInstanceId,
-  DEFAULT_SERVER_SETTINGS,
-  type EnvironmentMachineKind,
   FLEET_ACTIVE_DOMAINS,
   FLEET_DEFAULT_GROUP,
   FLEET_GATED_CAPABILITIES,
   FLEET_PORTABLE_SETTINGS,
   FLEET_SECRETS_DOMAIN,
   FLEET_USAGE_DOMAIN,
+  fleetSettingProvenance,
   type FleetDesiredValue,
   type FleetDomain,
   type FleetEnvelope,
@@ -17,8 +16,8 @@ import {
   type FleetReplicaRequest,
   type FleetReplicaResponse,
   type FleetView,
-  fleetSettingProvenance,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

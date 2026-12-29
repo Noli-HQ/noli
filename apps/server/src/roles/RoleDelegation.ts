@@ -1,13 +1,11 @@
+import { resolveRoutingRole } from "@noli/contracts/accountRouting";
+import type { CommandId, EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
-  type CommandId,
-  type EnvironmentId,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTarget,
-  resolveRoutingRole,
-  type ServerProvider,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestratorMcp";
+import type { ServerProvider } from "@noli/contracts/server";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 

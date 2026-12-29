@@ -1,6 +1,6 @@
 import { withDeviceHubQuery } from "@noli/client-runtime/state/deviceHubAccess";
 import type { DeviceHubAccess } from "@noli/client-runtime/state/deviceHubAccess";
-import type { DevicePlatform } from "@noli/contracts";
+import type { DevicePlatform } from "@noli/contracts/device";
 
 export interface DeviceAxElement {
   readonly id: string;

@@ -20,12 +20,14 @@ vi.mock("electron", () => ({
 }));
 vi.mock("electron-webauthn", () => webauthn);
 
+import * as HostProcess from "@noli/shared/HostProcess";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
-const layerFor = (packageJson: object, isPackaged = true) =>
+const layerFor = (packageJson: object, isPackaged = true, kernel = "22.4.0") =>
   PreviewPasskeys.layer.pipe(
+    Layer.provide(Layer.succeed(HostProcess.KernelRelease, kernel)),
     Layer.provide(
       Layer.succeed(
         DesktopEnvironment.DesktopEnvironment,
@@ -289,6 +291,11 @@ describe("PreviewPasskeys", () => {
       const { guest, handlers } = makeGuest();
       entitled.attachGuest(guest);
       assert.strictEqual(handlers.size, 0);
+
+      const monterey = yield* PreviewPasskeys.PreviewPasskeys.pipe(
+        Effect.provide(layerFor({ noliWebAuthn: { browserPasskeys: true } }, true, "21.6.0")),
+      );
+      assert.isFalse(monterey.bridgeEnabled);
 
       const unpackaged = yield* PreviewPasskeys.PreviewPasskeys.pipe(
         Effect.provide(

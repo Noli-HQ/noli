@@ -1,14 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import {
-  ComposerContextRecord,
-  EnvironmentId,
-  MessageId,
-  OrchestratorMcpThreadTimelineItem,
-  type OrchestrationV2Run,
-  ThreadId,
-  type ThreadReferenceGrant,
-  TurnItemId,
-} from "@noli/contracts";
+import { EnvironmentId, MessageId, ThreadId, TurnItemId } from "@noli/contracts/baseSchemas";
+import { ComposerContextRecord } from "@noli/contracts/composerContext";
+import type { OrchestrationV2Run } from "@noli/contracts/orchestrationV2";
+import { OrchestratorMcpThreadTimelineItem } from "@noli/contracts/orchestratorMcp";
+import type { ThreadReferenceGrant } from "@noli/contracts/threadReferences";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";

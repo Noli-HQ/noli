@@ -2,12 +2,10 @@ import * as NodeNet from "node:net";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  EnvironmentHttpApi,
-  EnvironmentId,
-  type AuthMcpClientAccess,
-  type ExecutionEnvironmentDescriptor,
-} from "@noli/contracts";
+import type { AuthMcpClientAccess } from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@noli/contracts/environment";
+import { EnvironmentHttpApi } from "@noli/contracts/environmentHttp";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

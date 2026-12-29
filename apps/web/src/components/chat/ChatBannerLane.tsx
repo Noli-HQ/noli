@@ -1,10 +1,7 @@
-import type {
-  EnvironmentId,
-  OrchestrationV2ProviderFailureClass,
-  ProviderInstanceId,
-  ServerProvider,
-  ThreadId,
-} from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ProviderFailureClass } from "@noli/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import type { Dispatch, SetStateAction } from "react";
 import {
   dismissProviderStatusBannerForSession,

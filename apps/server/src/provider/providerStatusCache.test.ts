@@ -1,9 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  defaultInstanceIdForDriver,
-  ProviderDriverKind,
-  type ServerProvider,
-} from "@noli/contracts";
+import { defaultInstanceIdForDriver, ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { createModelCapabilities } from "@noli/shared/model";
 import { assert, it } from "@effect/vitest";
 
@@ -34,6 +31,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
   it("hydrates cached provider status while preserving current settings-derived models", () => {
     const cachedCodex = makeProvider(CODEX_DRIVER, {
       checkedAt: "2026-04-10T12:00:00.000Z",
+      auth: { status: "authenticated" },
       models: [
         {
           slug: "gpt-5-mini",
@@ -45,6 +43,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
           slug: "gpt-5.4-2026-03-01",
           name: "gpt-5.4-2026-03-01",
           isCustom: false,
+          supportsAudioInput: true,
           capabilities: emptyCapabilities,
         },
       ],
@@ -59,6 +58,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       ],
     });
     const fallbackCodex = makeProvider(CODEX_DRIVER, {
+      auth: { status: "unknown" },
       models: [
         {
           slug: "gpt-5.4",
@@ -70,6 +70,11 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       message: "Pending refresh",
     });
 
+    const disabledCache = { ...cachedCodex, enabled: false };
+    assert.strictEqual(
+      hydrateCachedProvider({ cachedProvider: disabledCache, fallbackProvider: fallbackCodex }),
+      fallbackCodex,
+    );
     assert.deepStrictEqual(
       hydrateCachedProvider({
         cachedProvider: cachedCodex,
@@ -90,6 +95,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
             slug: "gpt-5.4-2026-03-01",
             name: "gpt-5.4-2026-03-01",
             isCustom: false,
+            supportsAudioInput: true,
             capabilities: emptyCapabilities,
           },
         ],
@@ -100,6 +106,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
         checkedAt: cachedCodex.checkedAt,
         slashCommands: cachedCodex.slashCommands,
         skills: cachedCodex.skills,
+        modelsIncomplete: true,
         message: cachedCodex.message,
       },
     );

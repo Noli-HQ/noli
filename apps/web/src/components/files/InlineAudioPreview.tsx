@@ -1,4 +1,5 @@
-import type { AssetResource, EnvironmentId } from "@noli/contracts";
+import type { AssetResource } from "@noli/contracts/assets";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { use, useEffect, useRef, useState } from "react";
 
 import { useAssetUrlState } from "~/assets/assetUrls";

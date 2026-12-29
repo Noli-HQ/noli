@@ -1,10 +1,7 @@
-import {
-  AuthOrchestrationOperateScope,
-  EnvironmentId,
-  ThreadId,
-  type ContextMenuItem,
-} from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { AuthOrchestrationOperateScope } from "@noli/contracts/auth";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContextMenuItem } from "@noli/contracts/ipc";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { ThreadActionMenuId } from "../components/threadActionMenu.logic";
@@ -48,10 +45,7 @@ vi.mock("../components/ThreadGroupDialog", () => ({
   ungrouped: vi.fn(),
   useSetThreadGroups: () => vi.fn(),
 }));
-vi.mock("react", () => ({
-  useCallback: (callback: unknown) => callback,
-  useMemo: (factory: () => unknown) => factory(),
-}));
+vi.mock("../state/friends", () => ({ canShare: () => false }));
 vi.mock("../threadPopoutActions", () => ({ popOutThread: vi.fn() }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => ({ navigate: async () => recordEffect("project-settings") }),
@@ -79,7 +73,8 @@ vi.mock("../state/entities", () => ({
 }));
 vi.mock("../state/threadWorkspace", () => ({
   openThreadWorkspaceDialog: () => recordEffect("move-workspace"),
-  readCanMoveThreadWorkspace: (environmentId: string) => state.granted.has(environmentId),
+  canMoveThreadWorkspace: ({ environmentId }: { environmentId: string }) =>
+    state.granted.has(environmentId),
 }));
 vi.mock("../state/threadHandoff", () => ({
   openThreadHandoffDialog: () => {},

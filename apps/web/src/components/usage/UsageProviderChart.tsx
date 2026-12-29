@@ -1,5 +1,5 @@
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
-import type { UsageProviderKind } from "@noli/contracts";
+import type { UsageProviderKind } from "@noli/contracts/usage";
 import { T, useGT, useLocale, useMessages, Var } from "gt-react";
 import { useState } from "react";
 

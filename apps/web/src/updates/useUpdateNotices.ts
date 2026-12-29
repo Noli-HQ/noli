@@ -1,10 +1,13 @@
 import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { meshInstanceId } from "@noli/client-runtime/connection";
-import { type EnvironmentId, type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts/mesh";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useGT, useMessages } from "gt-react";
 import { useContext } from "react";
 

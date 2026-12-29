@@ -16,7 +16,10 @@ import {
 import { useEnvironments } from "../state/environments";
 import { SettingsScopeNotice } from "../components/settings/SettingsScopeNotice";
 import { SETTINGS_DEVICE_ONLY_PATHS } from "../components/settings/SettingsScopeSentence";
-import { SettingsPageContainer } from "../components/settings/settingsLayout";
+import {
+  SettingsLoadingNotice,
+  SettingsPageContainer,
+} from "../components/settings/settingsLayout";
 import { useRenderedSettingsPathname } from "../components/settings/useRenderedSettingsPathname";
 import {
   redirectSettingsEntry,
@@ -25,8 +28,8 @@ import {
 } from "../components/settings/settingsScopeNavigation";
 import {
   getSettingsSearchTargetScope,
-  getThreadAutoSettlementSearchAvailability,
   isSettingsSearchScopeAvailable,
+  supportsSettingsSearchTarget,
 } from "../components/settings/settingsSearch";
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
@@ -47,7 +50,7 @@ function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void })
 }
 
 function SettingsScopeBoundary({ pathname, children }: { pathname: string; children: ReactNode }) {
-  const { scope, connectedEnvironments } = useSettingsScope();
+  const { scope, connectedEnvironments, configPending } = useSettingsScope();
   const { environments } = useEnvironments();
   const gt = useGT();
   const m = useMessages();
@@ -56,22 +59,26 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
     select: (location) => (location.pathname === pathname ? location.hash : ""),
   });
   const searchTarget = getSettingsSearchTargetScope(hash);
-  const targetAvailability = searchTarget?.requiresThreadAutoSettlement
-    ? getThreadAutoSettlementSearchAvailability(environments, scope)
-    : null;
+  const eligibleEnvironmentIds =
+    searchTarget?.requiresThreadAutoSettlement || searchTarget?.requiredCapability
+      ? environments
+          .filter(supportsSettingsSearchTarget(searchTarget.requiredCapability))
+          .map(({ environmentId }) => environmentId)
+      : undefined;
   if (
     scope.kind !== "unavailable" &&
+    !configPending &&
     searchTarget &&
-    targetAvailability &&
-    !targetAvailability.isTargetAvailable
+    eligibleEnvironmentIds &&
+    !eligibleEnvironmentIds.some((id) => scope.environmentIds.includes(id))
   ) {
     return (
       <SettingsScopeNotice
         target="environment"
         targetId={hash}
-        eligibleEnvironmentIds={targetAvailability.eligibleEnvironmentIds}
+        eligibleEnvironmentIds={eligibleEnvironmentIds}
       >
-        {targetAvailability.eligibleEnvironmentIds.length > 0
+        {eligibleEnvironmentIds.length > 0
           ? gt`${{ title: m(searchTarget.title) }} requires a supporting environment. Choose one to continue.`
           : gt`${{ title: m(searchTarget.title) }} requires a supporting environment. Connect or update an environment to continue.`}
       </SettingsScopeNotice>
@@ -89,7 +96,11 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         ? searchTarget.scope
         : "all";
     return (
-      <SettingsScopeNotice target={target} targetId={hash}>
+      <SettingsScopeNotice
+        target={target}
+        targetId={hash}
+        {...(eligibleEnvironmentIds ? { eligibleEnvironmentIds } : {})}
+      >
         {gt`${{ title: m(searchTarget.title) }} is not available for the selected target. Choose its owning scope to continue.`}
       </SettingsScopeNotice>
     );
@@ -108,6 +119,13 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         <p className="text-sm text-muted-foreground">{scope.message}</p>
       </SettingsPageContainer>
     );
+  if (scope.kind === "environment" && configPending) {
+    return (
+      <SettingsPageContainer>
+        <SettingsLoadingNotice />
+      </SettingsPageContainer>
+    );
+  }
   if (scope.kind === "environment" && connectedEnvironments.length === 0) {
     return (
       <SettingsPageContainer>

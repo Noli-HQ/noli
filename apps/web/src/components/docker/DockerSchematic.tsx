@@ -1,4 +1,4 @@
-import type { DockerContainerState, DockerEngineStatus } from "@noli/contracts";
+import type { DockerContainerState, DockerEngineStatus } from "@noli/contracts/docker";
 import * as DateTime from "effect/DateTime";
 import { part, plural, useGT } from "gt-react";
 import { ClockIcon } from "lucide-react";

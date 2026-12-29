@@ -1,4 +1,4 @@
-import type { ClientConnectionMethod, EnvironmentId } from "@noli/contracts";
+import type { ClientConnectionMethod, EnvironmentId } from "@noli/contracts/baseSchemas";
 import { msg } from "gt-i18n";
 import type { RemoteEnvironmentAuthError } from "../authorization/remote.ts";
 import { detailFromError, translatableDetail } from "../errors/translatable.ts";

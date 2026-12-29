@@ -12,15 +12,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { mergeUsage } from "@noli/shared/usageMerge";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  EnvironmentId,
   ProviderDriverKind,
-  type ProviderInstanceConfig,
   ProviderInstanceId,
-  UsageDay,
-  type UsageSummary,
-  type UsageSummaryInput,
-} from "@noli/contracts";
+  type ProviderInstanceConfig,
+} from "@noli/contracts/providerInstance";
+import { UsageDay, type UsageSummary, type UsageSummaryInput } from "@noli/contracts/usage";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -143,6 +141,13 @@ const WINDOW: UsageSummaryInput = {
   sinceDay: UsageDay.make("2026-07-31"),
   untilDay: UsageDay.make("2026-08-02"),
 };
+
+async function checkScanDelta(cachePath: string, base: { ino: number; size: number }) {
+  const saved = await NodeFSP.stat(cachePath);
+  assert.strictEqual(saved.ino, base.ino);
+  assert.strictEqual(saved.size, base.size);
+  assert.isBelow((await NodeFSP.stat(`${cachePath}.changes`)).size, base.size);
+}
 
 const setup = Effect.gen(function* () {
   const home = yield* Effect.promise(() =>
@@ -660,7 +665,7 @@ describe("UsageService", () => {
           const document = decodeUnknownJsonString(await NodeFSP.readFile(cachePath, "utf8")) as {
             files: Record<
               string,
-              { cs: Record<string, unknown>; r: unknown[]; t: unknown[]; mr: number }
+              { cs: Record<string, unknown>; r: unknown[]; t: unknown[]; mr: number; mt: number[] }
             >;
           };
           const archived = document.files[await NodeFSP.realpath(compressedPath)];
@@ -670,10 +675,12 @@ describe("UsageService", () => {
             r: [],
             t: [],
             mr: 1,
+            mt: [Date.parse("2026-08-01T10:00:00Z")],
             cs: { ...archived.cs, malformedRecords: 1 },
           };
           await NodeFSP.writeFile(cachePath, encodeUnknownJsonString(document));
         });
+        const base = yield* Effect.promise(() => NodeFSP.stat(cachePath));
         const restarted = yield* UsageService.make;
         const restored = yield* restarted.readSummary(WINDOW);
         assert.deepStrictEqual(restored.buckets, rewritten.buckets);
@@ -684,10 +691,7 @@ describe("UsageService", () => {
         );
         yield* restarted.awaitPersisted;
         yield* Effect.promise(async () => {
-          const document = decodeUnknownJsonString(await NodeFSP.readFile(cachePath, "utf8")) as {
-            files: Record<string, unknown>;
-          };
-          assert.strictEqual(document.files[originalPath], undefined);
+          await checkScanDelta(cachePath, base);
           await NodeFSP.rm(compressedPath);
         });
         const removed = yield* UsageService.make;
@@ -1911,11 +1915,7 @@ describe("UsageService", () => {
           const current = i === 0 ? service : yield* UsageService.make;
           assert.strictEqual(totalOutputTokens(yield* current.readSummary(WINDOW)), 18 + i * 2);
           yield* current.awaitPersisted;
-          const saved = yield* Effect.promise(() => NodeFSP.stat(cachePath));
-          assert.strictEqual(saved.ino, base.ino);
-          assert.strictEqual(saved.size, base.size);
-          const changes = yield* Effect.promise(() => NodeFSP.stat(`${cachePath}.changes`));
-          assert.isBelow(changes.size, base.size);
+          yield* Effect.promise(() => checkScanDelta(cachePath, base));
         }
         yield* Effect.forEach(paths, (file) => Effect.promise(() => NodeFSP.rm(file)));
         const restored = yield* UsageService.make;

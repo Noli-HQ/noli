@@ -14,8 +14,8 @@ import {
   type MeshPairedServer,
   type MeshStatus,
   type MeshStatusUpdate,
-  meshServerReach,
-} from "@noli/contracts";
+} from "@noli/contracts/mesh";
+import { meshServerReach } from "@noli/contracts/meshPresence";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -26,7 +26,8 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { FetchHttpClient, type HttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import type * as HttpClient from "effect/http/HttpClient";
 
 import * as MeshApi from "./api";
 import { updateLaunchMeshServers } from "./launchServers";

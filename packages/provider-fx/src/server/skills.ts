@@ -5,7 +5,7 @@
  *
  * @module provider-fx/server/skills
  */
-import type { ServerProviderSkill } from "@noli/contracts";
+import type { ServerProviderSkill } from "@noli/contracts/server";
 import { resolveEntryType } from "@noli/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

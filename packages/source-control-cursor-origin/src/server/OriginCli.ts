@@ -15,12 +15,16 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Cache from "effect/Cache";
 import * as Exit from "effect/Exit";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import { collectUint8StreamText } from "@noli/provider-core/server/collectStreamText";
 import { decodeJsonResult } from "@noli/shared/schemaJson";
 import { parseGitRemoteHost } from "@noli/source-control-core/shared/definition";
-import { CURSOR_ORIGIN_GIT_HOST } from "../shared/definition.ts";
+import {
+  CURSOR_ORIGIN_GIT_HOST,
+  CURSOR_ORIGIN_REPOSITORY_PAGE_PATH,
+} from "../shared/definition.ts";
 import { retryAtFromHeader } from "@noli/source-control-core/server/SourceControlRateLimit";
 import * as SourceControlHost from "@noli/source-control-core/server/SourceControlHost";
 import type { SourceControlProviderContext } from "@noli/source-control-core/server/SourceControlProvider";
@@ -100,8 +104,6 @@ export function originRepositoryPath(repository: string): string {
   return `/v1/origin/repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
 }
 
-const ORIGIN_WEB_REPOSITORY_PATH = /^\/codebase\/([^/]+\/[^/]+?)(?:\/(?:tree|blob)\/.+)?\/?$/u;
-
 const INVALID_REPOSITORY_SEGMENT = /[\s:@?#\\]/u;
 
 function normalizeOriginRepositoryPath(path: string): string | null {
@@ -141,7 +143,7 @@ export function parseOriginRepository(input: string): string | null {
     ) {
       return null;
     }
-    const webPath = ORIGIN_WEB_REPOSITORY_PATH.exec(url.pathname)?.[1];
+    const webPath = CURSOR_ORIGIN_REPOSITORY_PAGE_PATH.exec(url.pathname)?.[1];
     return webPath === undefined ? null : normalizeOriginRepositoryPath(webPath);
   }
   return normalizeOriginRepositoryPath(trimmed);

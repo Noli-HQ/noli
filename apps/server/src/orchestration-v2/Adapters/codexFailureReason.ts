@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts";
+import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts/orchestrationV2";
 
 const CODEX_REASON_BY_ERROR_CODE: Partial<Record<string, OrchestrationV2ProviderFailureReason>> = {
   usageLimitExceeded: "usage_limit",

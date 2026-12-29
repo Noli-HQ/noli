@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

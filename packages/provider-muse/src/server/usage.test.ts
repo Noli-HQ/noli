@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProviderInstanceId } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { totalTokens } from "@noli/provider-core/server/usage";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { SpawnExecutableResolution } from "@noli/shared/shell";

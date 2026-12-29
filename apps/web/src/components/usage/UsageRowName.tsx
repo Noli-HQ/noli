@@ -1,4 +1,4 @@
-import type { ProviderDriverKind } from "@noli/contracts";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { formatModelSlugName } from "@noli/shared/model";
 import type { ReactNode } from "react";
 

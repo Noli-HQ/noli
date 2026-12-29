@@ -1,10 +1,10 @@
 import { managedCapabilityDenial } from "@noli/client-runtime/contract-labels";
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
-import {
-  AuthTerminalOperateScope,
-  type WorktreeLayoutCommand,
-  type WorktreeLayoutCommandKind,
-} from "@noli/contracts";
+import { AuthTerminalOperateScope } from "@noli/contracts/auth";
+import type {
+  WorktreeLayoutCommand,
+  WorktreeLayoutCommandKind,
+} from "@noli/contracts/workspaceFolders";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
@@ -125,7 +125,7 @@ function CheckoutWorktreeLayout({
           </T>
         )}
         {showCheckout ? (
-          <span className="mt-1 block truncate">
+          <span dir="ltr" className="mt-1 block truncate">
             {member.environmentLabel ?? gt`Environment`} · {member.workspaceRoot}
           </span>
         ) : null}

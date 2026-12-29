@@ -1,4 +1,4 @@
-import type { OrchestrationV2PlanStep } from "@noli/contracts";
+import type { OrchestrationV2PlanStep } from "@noli/contracts/orchestrationV2";
 
 import "~/brand/motion.css";
 import { BRAILLE_CELL, BRAILLE_DOTS, brailleDots } from "@noli/shared/brand/braille";

@@ -1,5 +1,5 @@
 import { getFiletypeFromFileName } from "@pierre/diffs";
-import type { ProjectContentMatch } from "@noli/contracts";
+import type { ProjectContentMatch } from "@noli/contracts/project";
 import { splitMatchedLine } from "@noli/client-runtime/project-content-search";
 import { memo, Suspense, use, type CSSProperties } from "react";
 

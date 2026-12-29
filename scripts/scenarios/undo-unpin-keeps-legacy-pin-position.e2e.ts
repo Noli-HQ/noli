@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { CommandId, ThreadId } from "@noli/contracts";
+import { CommandId, ThreadId } from "@noli/contracts/baseSchemas";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 

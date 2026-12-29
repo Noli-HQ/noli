@@ -4,14 +4,13 @@
  * turns still waiting to settle, and the output rate of its latest measured response. Clients get
  * a snapshot when they subscribe, then a new one after each change, coalesced.
  */
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { FleetUsageCost, FleetUsageCostKind } from "@noli/contracts/fleetUsage";
 import {
-  type FleetUsageCost,
-  type FleetUsageCostKind,
   type ThreadCost,
-  type ThreadId,
   type ThreadStats as ThreadStatsValue,
   ThreadStatsError,
-} from "@noli/contracts";
+} from "@noli/contracts/threadStats";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

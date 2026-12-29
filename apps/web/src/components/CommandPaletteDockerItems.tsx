@@ -1,12 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_KEYBINDING_COMMANDS,
-  type EnvironmentId,
   type KeybindingCommand,
-  type ProjectId,
   type ResolvedKeybindingsConfig,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/keybindings";
 import { part, plural, useGT } from "gt-react";
 import { BrushCleaningIcon, ContainerIcon, SquareIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useEffectEvent } from "react";

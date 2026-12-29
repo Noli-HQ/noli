@@ -3,7 +3,7 @@ import {
   createPreviewStreamClient,
   type PreviewStreamClient,
 } from "@noli/client-runtime/preview/server-browser-stream";
-import type { EnvironmentId, ThreadId } from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import { scopedThreadKey } from "@noli/client-runtime/environment";
 import { previewPdfAssetUrl } from "@noli/shared/preview";
 import { useSyncExternalStore } from "react";

@@ -1,15 +1,11 @@
 import { useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
-import type {
-  KeybindingCommand,
-  ProjectId,
-  ProjectScript,
-  EnvironmentId,
-  ServerSettings,
-} from "@noli/contracts";
-import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@noli/contracts";
-import type { UnifiedSettings } from "@noli/contracts/settings";
+import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import type { ProjectId, EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { KeybindingCommand } from "@noli/contracts/keybindings";
+import type { ProjectScript } from "@noli/contracts/project";
+import type { ServerSettings, UnifiedSettings } from "@noli/contracts/settings";
 import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
@@ -19,7 +15,7 @@ import {
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import { resolveProjectScripts } from "@noli/shared/projectScripts";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useRef } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {

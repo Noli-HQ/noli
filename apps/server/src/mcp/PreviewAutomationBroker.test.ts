@@ -2,17 +2,16 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { PreviewTabId } from "@noli/contracts/preview";
 import {
-  EnvironmentId,
   PreviewAutomationClientDisconnectedError,
-  PreviewTabId,
-  ProviderInstanceId,
-  ThreadId,
+  SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   type PreviewAutomationHost,
   type PreviewAutomationRequest,
   type PreviewAutomationStreamEvent,
-  SERVER_BROWSER_AUTOMATION_CLIENT_ID,
-} from "@noli/contracts";
+} from "@noli/contracts/previewAutomation";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";

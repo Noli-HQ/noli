@@ -29,8 +29,8 @@ export const SYNTAX_SCOPES: ReadonlyArray<readonly [string, ...string[]]> = [
   ["emphasis.strong", "markup.bold"],
   ["link_uri", "markup.underline.link"],
   ["text.literal", "markup.inline.raw"],
-  ["diff.plus", "markup.inserted"],
-  ["diff.minus", "markup.deleted"],
+  ["diff.plus", "markup.inserted.diff"],
+  ["diff.minus", "markup.deleted.diff"],
 ];
 
 // Every dotted prefix of a looked-up scope: `keyword` and `keyword.control` match `keyword.control`.

@@ -1,4 +1,5 @@
-import type { ContextMenuItem, ScopedThreadRef } from "@noli/contracts";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { ContextMenuItem } from "@noli/contracts/ipc";
 import {
   ArchiveIcon,
   CheckIcon,
@@ -63,6 +64,7 @@ const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set([
   "rename",
   "project-settings",
   "copy-thread",
+  "share-friend",
 ]);
 
 const SEARCH_TERMS: Partial<Record<ThreadActionMenuId, ReadonlyArray<string>>> = {

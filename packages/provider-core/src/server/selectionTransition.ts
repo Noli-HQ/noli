@@ -1,4 +1,5 @@
-import type { ModelSelection, OrchestrationV2ProviderCapabilities } from "@noli/contracts";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts/orchestrationV2";
 
 export interface ProviderSelectionTransitionInput {
   readonly current: ModelSelection;

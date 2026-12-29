@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@noli/contracts";
+import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";

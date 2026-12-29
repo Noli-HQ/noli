@@ -1,8 +1,6 @@
-import {
-  ProviderDriverKind,
-  type ModelCapabilities,
-  type ServerProviderModel,
-} from "@noli/contracts";
+import type { ModelCapabilities } from "@noli/contracts/model";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProviderModel } from "@noli/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import { getProviderModelCapabilities } from "./providerModels";

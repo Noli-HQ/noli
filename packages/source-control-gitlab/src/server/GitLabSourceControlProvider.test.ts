@@ -1,4 +1,5 @@
-import { SourceControlProviderKind } from "@noli/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import { normalizeGitRemoteUrl } from "@noli/shared/git";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
 import { refineUnknownRemoteProvider } from "@noli/source-control-core/server/discovery";
@@ -8,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as TestSourceControlHost from "@noli/source-control-testing/TestSourceControlHost";
 import * as GitLabCli from "./GitLabCli.ts";
@@ -236,7 +237,20 @@ it.effect.each([
             "description=@-",
           ]);
           assert.strictEqual(input.stdin, "Body");
-          return Effect.succeed(processOutput("{}"));
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                iid: 42,
+                web_url: "https://gitlab.com/team/noli/-/merge_requests/42",
+                target_branch: "main",
+                source_branch: "feature/fix",
+                title: "Fix remote flow",
+                state: "opened",
+                source_project_id: 50,
+                target_project_id: 100,
+              }),
+            ),
+          );
         },
       },
     });
@@ -251,7 +265,7 @@ it.effect.each([
         ),
       ),
     );
-    yield* provider.createChangeRequest({
+    const created = yield* provider.createChangeRequest({
       cwd: "/repo",
       baseRefName: "main",
       headSelector: testCase.headSelector,
@@ -259,7 +273,56 @@ it.effect.each([
       title: "Fix remote flow",
       bodyFile: "/tmp/body.md",
     });
+    assert.deepInclude(created, {
+      number: 42,
+      url: "https://gitlab.com/team/noli/-/merge_requests/42",
+      baseRefName: "main",
+      headRefName: "feature/fix",
+      title: "Fix remote flow",
+      state: "open",
+      isCrossRepository: true,
+    });
     assert.strictEqual(requests.length, 2);
     assert.deepStrictEqual(requests[0], ["api", "projects/:fullpath"]);
+  }),
+);
+
+it.effect("pins both creation calls to the selected host even when the login default differs", () =>
+  Effect.gen(function* () {
+    const host = "other.example.test";
+    const api: Array<readonly [string | undefined, string | undefined]> = [];
+    const layer = TestSourceControlHost.layer({
+      process: {
+        run: ({ args, env }) => {
+          api.push([env?.GITLAB_HOST, args[1]]);
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                id: 1,
+                path_with_namespace: "team/demo",
+                web_url: `https://${host}/team/demo`,
+                http_url_to_repo: `https://${host}/team/demo.git`,
+                ssh_url_to_repo: `git@${host}:team/demo.git`,
+              }),
+            ),
+          );
+        },
+      },
+    });
+    const provider = yield* GitLabSourceControlProvider.make.pipe(
+      Effect.provide(
+        GitLabCli.layer.pipe(Layer.provideMerge(layer), Layer.provide(NodeServices.layer)),
+      ),
+    );
+    yield* provider.createRepository({
+      cwd: "/repo",
+      repository: "team/demo",
+      visibility: "private",
+      host,
+    });
+    assert.deepStrictEqual(api, [
+      [host, "namespaces/team"],
+      [host, "--method"],
+    ]);
   }),
 );

@@ -1,20 +1,20 @@
 import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   FLEET_PORTABLE_SETTINGS,
+  fleetClientSettingName,
+  fleetSettingProvenance,
+  fleetViewCapable,
   type FleetConflictView,
   type FleetPortableClientSetting,
   type FleetPortableSetting,
   type FleetSetTargetsInput,
   type FleetSettingProvenance,
-  fleetClientSettingName,
-  fleetSettingProvenance,
-  fleetViewCapable,
   type FleetView,
-  type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import type { ServerSettings } from "@noli/contracts/settings";
 import { useNavigate } from "@tanstack/react-router";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT } from "gt-react";
 import { useRef, useState } from "react";
 

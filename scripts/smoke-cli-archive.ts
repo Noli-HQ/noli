@@ -11,13 +11,18 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Command, Flag } from "effect/cli";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as NetService from "@noli/shared/Net";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { extractUpdateArchive, isUpdateArchiveError } from "@noli/shared/updateArchive";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 export class CliArchiveSmokeError extends Schema.TaggedError<CliArchiveSmokeError>()(
   "CliArchiveSmokeError",
@@ -74,22 +79,26 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     ),
   );
 
-  // Windows bsdtar reads zip; Git Bash's GNU tar does not.
-  const tar = platform === "win32" ? windowsSystemTar() : "tar";
-  const extract = yield* spawner
-    .spawn(ChildProcess.make(tar, ["-xf", input.archive, "-C", scratch]))
-    .pipe(Effect.flatMap((child) => child.exitCode));
-  if (Number(extract) !== 0) {
-    return yield* new CliArchiveSmokeError({
-      step: "extracting the archive",
-      detail: `tar exited with ${String(extract)}`,
-    });
-  }
-  const [root] = yield* fs.readDirectory(scratch);
-  if (root === undefined) {
-    return yield* new CliArchiveSmokeError({
-      step: "extracting the archive",
-      detail: "the archive was empty",
+  const root = path.basename(input.archive, platform === "win32" ? ".zip" : ".tar.gz");
+  if (platform === "win32") {
+    // Windows bsdtar reads zip; Git Bash's GNU tar does not.
+    const extract = yield* spawner
+      .spawn(ChildProcess.make(windowsSystemTar(), ["-xf", input.archive, "-C", scratch]))
+      .pipe(Effect.flatMap((child) => child.exitCode));
+    if (Number(extract) !== 0) {
+      return yield* new CliArchiveSmokeError({
+        step: "extracting the archive",
+        detail: `tar exited with ${String(extract)}`,
+      });
+    }
+  } else {
+    yield* Effect.tryPromise({
+      try: () => extractUpdateArchive(input.archive, scratch, (name) => name === root),
+      catch: (cause) =>
+        new CliArchiveSmokeError({
+          step: "unpacking with the headless updater",
+          detail: isUpdateArchiveError(cause) ? cause.message : "could not unpack the archive",
+        }),
     });
   }
   const contentDir = path.join(scratch, root);

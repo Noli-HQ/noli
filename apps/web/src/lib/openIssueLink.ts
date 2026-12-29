@@ -1,10 +1,7 @@
-import type {
-  EnvironmentId,
-  IssueContextRecord,
-  IssueTrackerConnectionList,
-  ProjectId,
-  ScopedThreadRef,
-} from "@noli/contracts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { IssueContextRecord } from "@noli/contracts/composerContext";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { IssueTrackerConnectionList } from "@noli/contracts/issue";
 import { resolveIssueLinkTarget } from "@noli/client-runtime/issue-links";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import { useNavigate } from "@tanstack/react-router";

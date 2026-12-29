@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@noli/contracts";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import "~/index.css";

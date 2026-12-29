@@ -1,5 +1,6 @@
 import { type LinkableMachine, rankMachinesByHint } from "@noli/client-runtime/link-request";
-import type { AuthMcpClientAccess, EnvironmentId } from "@noli/contracts";
+import type { AuthMcpClientAccess } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, useId, useRef, useState } from "react";
 

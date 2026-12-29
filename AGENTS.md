@@ -8,7 +8,7 @@ The port of Noli's features onto this codebase follows [the port plan](.noli-pro
 
 1. **Performance.** Follow [Noli's rules](#noli-rules) below. Too much data over WebSockets, timers or animations that keep running on hidden surfaces, unbounded lists and polling are the usual regressions.
 2. **Keep work moving.** A provider running out moves the turn to the next account or model with a quiet notice; it never ends in an error and a halt.
-3. **Remote over Mesh.** Every feature works for a thread on a paired machine, reached through Noli Mesh. There is no other remote route.
+3. **Remote over Mesh.** Every feature works for a thread on a paired machine, reached through Noli Mesh. Friends is the sole exception for people outside the fleet. Its isolated Tailscale Funnel listener serves individual shares. Paired machines always use Mesh.
 4. **Two surfaces.** **Desktop** (Electron, bundles the server) and **web** (served by the `noli` command). Mobile is built outside this repository.
 5. **Noli identity only.** No Noli name, mark, identifier, path or host in the product. `scripts/rebrand.ts` keeps upstream releases renamed.
 
@@ -34,7 +34,7 @@ The most common defect in this repo is a change that works on the path you teste
 - **Entry points.** Chat view, Settings, command palette, and keybindings. Fixing one is not fixing the feature.
 - **Clients.** Web and desktop (Electron shell/IPC). Shared logic lives in `packages/client-runtime`, which the mobile app outside this repository also uses.
 - **Providers.** Every provider adapter needs a decision, even if the decision is "not supported here".
-- **Agents.** Capabilities a user triggers should be service methods reachable by MCP tools and scheduled tasks, not inline handler code.
+- **Agents.** Capabilities a user triggers should be service methods reachable by MCP tools and scheduled tasks, not inline handler code. Friends is a human-only exception. Never expose its controls or suggestion delivery to agents, schedules or workflows.
 - **Contracts.** Wire changes go in `packages/contracts` so server, web and desktop follow.
 - **Reverse states.** Every way in needs a way out and a way to see it (snooze/unsnooze, close/reopen). A one-way door is a bug.
 - **Connection modes.** Local and Noli Mesh; multi-device and multi-environment.

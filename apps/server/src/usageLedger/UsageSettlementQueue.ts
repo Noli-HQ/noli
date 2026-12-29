@@ -3,7 +3,8 @@
  * `usage_settlement_queue` in the transaction of the event they come from. `UsageSettlement`
  * delivers them to the fleet database's ledger in order and deletes each one it delivered.
  */
-import type { OrchestrationV2ProviderTurn, RunId, ThreadId } from "@noli/contracts";
+import type { RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ProviderTurn } from "@noli/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
 

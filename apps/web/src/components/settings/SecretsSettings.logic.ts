@@ -1,21 +1,21 @@
+import { EasDeviceHostConfig, SimlockDeviceHostConfig } from "@noli/contracts/device";
 import {
-  CLOUD_SPEECH_LABELS,
-  CloudSpeechProvider,
-  EasDeviceHostConfig,
-  isSecretReference,
-  secretReferencesInSettings,
   type ServerSettings,
-  SimlockDeviceHostConfig,
   TextGeneratorConfig,
   UsageLimitSourceConfig,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import { isSecretReference, secretReferencesInSettings } from "@noli/contracts/settingsSecretValue";
+import { CLOUD_SPEECH_LABELS, CloudSpeechProvider } from "@noli/contracts/speech";
 import { getProviderClient } from "@noli/client-runtime/provider-clients";
 import { sourceControlClients } from "@noli/client-runtime/source-control-clients";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
 
-import { deriveProviderSettingsFields, type SettingsFormDefinition } from "./ProviderSettingsForm";
+import {
+  deriveProviderSettingsFields,
+  type SettingsFormDefinition,
+} from "@noli/client-runtime/provider-settings-form";
 
 type SecretUseSettings = Pick<
   ServerSettings,

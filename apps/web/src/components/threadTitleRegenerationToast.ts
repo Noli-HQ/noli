@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import type { ThreadTitleRegenerationOutcome } from "@noli/contracts";
+import type { ThreadTitleRegenerationOutcome } from "@noli/contracts/threadTitle";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,

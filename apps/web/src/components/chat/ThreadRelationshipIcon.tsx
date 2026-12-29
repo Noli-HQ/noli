@@ -1,4 +1,5 @@
-import type { ProviderDriverKind, ServerProvider } from "@noli/contracts";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { mSource, msg } from "gt-react";
 import { type LucideIcon } from "lucide-react";
 import { GhostIcon } from "../brand/GhostIcon";

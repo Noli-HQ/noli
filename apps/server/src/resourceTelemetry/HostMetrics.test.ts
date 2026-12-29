@@ -1,10 +1,10 @@
 import { assert, describe, it } from "@effect/vitest";
+import type { HostPowerSnapshot } from "@noli/contracts/background";
+import type { HostMetricsSample } from "@noli/contracts/hostMetrics";
 import type {
-  HostMetricsSample,
-  HostPowerSnapshot,
   ResourceMonitorHelloEvent,
   ResourceMonitorHostCountersPayload,
-} from "@noli/contracts";
+} from "@noli/contracts/resourceTelemetry";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

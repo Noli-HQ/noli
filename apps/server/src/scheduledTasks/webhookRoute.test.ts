@@ -10,11 +10,8 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
-import {
-  EnvironmentHttpApi,
-  ScheduledTaskWebhookDeliveryId,
-  ScheduledTaskError,
-} from "@noli/contracts";
+import { EnvironmentHttpApi } from "@noli/contracts/environmentHttp";
+import { ScheduledTaskWebhookDeliveryId, ScheduledTaskError } from "@noli/contracts/scheduledTask";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as Workflows from "../workflows/Workflows.ts";
 import { makeScheduledTaskServiceLayer } from "../../testkit/ScheduledTaskHarness.ts";

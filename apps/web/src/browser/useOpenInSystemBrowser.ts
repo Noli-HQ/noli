@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AuthTerminalOperateScope, type EnvironmentId } from "@noli/contracts";
+import { AuthTerminalOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { isWildcardHost } from "@noli/shared/hostClassification";
 import { isLoopbackHost } from "@noli/shared/preview";
 import { msg, useMessages } from "gt-react";

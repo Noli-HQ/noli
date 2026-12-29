@@ -4,7 +4,8 @@
  * `login --no-browser` in the account's private home, then `usage --json` as the account check.
  * The client owns PKCE, the state and the token exchange; Noli never reads the pasted code.
  */
-import { type ProviderInstanceId, ProviderSetupError } from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
 import { collectUint8StreamText } from "@noli/provider-core/server/collectStreamText";
 import type { ProviderCredentials } from "@noli/provider-core/server/ProviderHost";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";

@@ -1,9 +1,10 @@
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@noli/contracts/chatAttachment";
 import {
-  EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type ExecutionEnvironmentDescriptor,
-} from "@noli/contracts";
+} from "@noli/contracts/environment";
+import { findVoiceDecoder } from "@noli/shared/m4a";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { MAX_SOCKET_ACK_WINDOW } from "@noli/shared/socketFrameParts";
 import * as Context from "effect/Context";
@@ -218,6 +219,7 @@ export const make = Effect.gen(function* () {
       linkedThreadRefreshes: true,
       issueLinkedThreads: true,
       gitLabIssueSummaries: true,
+      reviewFileGroups: true,
       issueTrackerAccounts: true,
       sideChats: true,
       vcsBranchStatus: true,
@@ -228,6 +230,7 @@ export const make = Effect.gen(function* () {
       threadAutoSettlement: true,
       storageCleanup: true,
       storageCleanupRun: true,
+      deleteOldToolCalls: true,
       databaseStorage: true,
       managedSourceControl:
         managedToolTarget({ platform: hostPlatform, arch: hostArchitecture }) !== null,
@@ -238,11 +241,14 @@ export const make = Effect.gen(function* () {
       textGeneratorUpdates: true,
       agentMcpServerUpdates: true,
       mcpServerMachineOnly: true,
+      projectMcpServerEdits: true,
       secretSourceCheck: true,
       projectWorktreeCleanup: true,
       settledWorktreeCleanup: true,
       worktreesDirectory: true,
-      ...(hostPlatform === "darwin" ? { fastWorktreeCheckout: true } : {}),
+      fastWorktreeCheckout: true,
+      // A Mac clones its cached checkout instead, which is about as fast.
+      ...(hostPlatform === "darwin" ? {} : { createWorktreeAhead: true }),
       threadAutoSettlementScope: true,
       threadRestartContinuation: true,
       projectSettingsOverrides: true,
@@ -285,6 +291,7 @@ export const make = Effect.gen(function* () {
       projectOrganization: true,
       ignoredFileListing: true,
       ignoredFileSearch: true,
+      base64FileTransfer: true,
       windowsDrivePaths,
       triage: true,
       oneTimeSchedules: true,
@@ -296,9 +303,12 @@ export const make = Effect.gen(function* () {
       voiceTranscription: isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc),
       cloudVoiceTranscription: true,
       voicePcm16: true,
+      voiceM4a: (yield* findVoiceDecoder) ? "decode" : "passthrough",
       serverBrowser: true,
       peerLinks: true,
       threadReferences: true,
+      friends: true,
+      friendsMesh: true,
       threadHandoffBlocked: true,
       threadGroups: true,
       mcpModeLimitHeader: true,
@@ -311,6 +321,7 @@ export const make = Effect.gen(function* () {
       meshControllerLinkAnswers: true,
       shellThreadFamilies: true,
       shellOlderSettled: true,
+      wrappedHistory: true,
       htmlPreviewTheme: true,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },

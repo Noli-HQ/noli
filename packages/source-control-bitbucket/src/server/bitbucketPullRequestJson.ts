@@ -8,6 +8,7 @@ import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
 import type {
   PullRequestActor,
   PullRequestCheckStatus,
@@ -17,8 +18,7 @@ import type {
   PullRequestReviewThread,
   PullRequestReviewerCandidate,
   PullRequestState,
-} from "@noli/contracts";
-import { TrimmedNonEmptyString } from "@noli/contracts";
+} from "@noli/contracts/pullRequest";
 import { decodeJsonResult } from "@noli/shared/schemaJson";
 
 import { dedupeChecks } from "@noli/source-control-core/server/pullRequestChecks";

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId, SourceControlProviderKind, type PullRequestListEntry } from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import type { PullRequestListEntry } from "@noli/contracts/pullRequest";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 
 import {
   DEFAULT_PR_LIST_CONTROLS,

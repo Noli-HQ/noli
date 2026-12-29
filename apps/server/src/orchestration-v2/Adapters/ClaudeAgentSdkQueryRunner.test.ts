@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderSessionId, ThreadId } from "@noli/contracts";
+import { ProviderSessionId, ThreadId } from "@noli/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -94,18 +94,10 @@ it.effect("forks a session stored under the instance's own CLAUDE_CONFIG_DIR", (
       });
       const projectDir = yield* writeClaudeSession(configDir);
       const hostConfigDir = (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
-      let inProcessForkCalls = 0;
 
       const runner = yield* ClaudeAgentSdkQueryRunner.pipe(
         Effect.provide(
-          makeLayerQueryRunner({
-            forkSession: (...args) => {
-              inProcessForkCalls += 1;
-              return Promise.reject(
-                new Error(`Unexpected in-process forkSession call: ${JSON.stringify(args)}`),
-              );
-            },
-          }).pipe(
+          makeLayerQueryRunner({}).pipe(
             Layer.provide(PortScanner.layerTest),
             Layer.provide(
               Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
@@ -135,7 +127,6 @@ it.effect("forks a session stored under the instance's own CLAUDE_CONFIG_DIR", (
       assert.isString(inheritedHead);
       assert.equal(forked.headMessageId, inheritedHead);
       assert.equal((yield* HostProcess.Environment).CLAUDE_CONFIG_DIR, hostConfigDir);
-      assert.equal(inProcessForkCalls, 0);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -885,9 +876,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
   const rootRefusal =
     "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons";
 
-  const startupFailureMessage = (stderr: string) =>
+  const startupFailureMessage = (stderr: string, result?: object) =>
     Effect.gen(function* () {
-      const cli = fakeClaudeCli(`printf '%s\\n' '${stderr}' >&2\nexit 1`);
+      const output = result === undefined ? "" : `${JSON.stringify(result)}\n`;
+      const cli = fakeClaudeCli(
+        `printf '%s\\n' '${stderr}' >&2\n[ "$CLAUDE_CODE_STARTUP_FAILURE_RESULTS" = 1 ] && printf '%s' '${output}'\nexit 1`,
+      );
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => NodeFS.rmSync(NodePath.dirname(cli), { recursive: true, force: true })),
       );
@@ -914,6 +908,19 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       assert.notInclude(unknown, "sk-private-123");
       // The exit status carries no private text and tells the user the CLI itself died.
       assert.include(unknown, "Claude Code process exited with code 1");
+
+      const reported = yield* startupFailureMessage("token=sk-private-123", {
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        // What Claude Code 2.1.326 writes.
+        errors: [
+          'Invalid proxy URL in HTTPS_PROXY: "user:pa ss-private-123@proxy" cannot be parsed',
+        ],
+        startup_failure_reason: "proxy_invalid",
+      });
+      assert.include(reported, "HTTPS_PROXY is not a valid proxy URL");
+      assert.notInclude(reported, "private-123");
 
       const missingConversation = yield* startupFailureMessage(
         "No conversation found with session ID: sk-private-123",

@@ -3,15 +3,14 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
-import {
-  AuthAccessWriteScope,
-  type DockerPolicy,
-  type DockerPolicyRule,
-  type DockerProjectPolicy,
-  type DockerRuleMode,
-  type EnvironmentId,
-  type ProjectId,
-} from "@noli/contracts";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type {
+  DockerPolicy,
+  DockerPolicyRule,
+  DockerProjectPolicy,
+  DockerRuleMode,
+} from "@noli/contracts/docker";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 

@@ -2,27 +2,23 @@ import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceReg
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import { EventId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   DEFAULT_TERMINAL_ID,
-  EventId,
   TERMINAL_BRACKETED_PASTE_START,
   TERMINAL_BRACKETED_PASTE_END,
-  type TerminalWriteInput,
-  ProjectId,
-  ThreadId,
   TerminalCwdNotFoundError,
   TerminalAttachStreamEvent,
-  type TerminalEvent,
-  type TerminalOpenInput,
-  ProviderInstanceId,
-  AccountId,
-  type AccountRecord,
-  accountInstanceId,
   retainedTerminalHistory,
   terminalSequenceEnd,
   terminalSequenceStateAfter,
-} from "@noli/contracts";
+  type TerminalWriteInput,
+  type TerminalEvent,
+  type TerminalOpenInput,
+} from "@noli/contracts/terminal";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as FfiRs from "ffi-rs";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
@@ -485,7 +481,7 @@ it("stops holding a control sequence that outgrows its limit", () => {
       history: `\u001b\\${lineBreaks}\n\u001b[31m`,
     },
   ]) {
-    let held = "";
+    let held: TerminalManager.PendingHistorySequence = "";
     let visible = "";
     const feed = (data: string) => {
       const sanitized = TerminalManager.sanitizeTerminalHistoryChunk(held, data);
@@ -1086,6 +1082,37 @@ it.layer(
         expect(process.writes).toEqual(["y\r", first, second, first]);
         expect(yield* Queue.size(probes)).toBe(0);
       }).pipe(Effect.provide([TestClock.layer(), layerWithHostPlatform("linux")])),
+  );
+
+  it.effect("cancels a held line even after raw mode and accepts the next input", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<boolean>();
+      const authorizing = yield* Deferred.make<void>();
+      const allow = yield* Deferred.make<boolean>();
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        canonicalInput: () => Deferred.await(ready),
+      });
+      yield* manager.open(openInput());
+      const target = { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID };
+      const process = ptyAdapter.processes[0]!;
+      process.onKill = () => process.emitExit({ exitCode: 0, signal: 0 });
+      const pending = yield* manager
+        .writeAuthorized(
+          { ...target, data: "x".repeat(5_000) },
+          Deferred.succeed(authorizing, undefined).pipe(Effect.andThen(Deferred.await(allow))),
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(ready, false);
+      yield* Deferred.await(authorizing);
+      yield* manager.write({ ...target, data: "\x03" });
+      const next = yield* manager
+        .write({ ...target, data: "pwd\r" })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(allow, true);
+      expect((yield* Fiber.join(pending).pipe(Effect.flip))._tag).toBe("TerminalWriteError");
+      yield* Fiber.join(next);
+      expect(process.writes).toEqual(["\x03", "pwd\r"]);
+    }).pipe(Effect.provide(layerWithHostPlatform("linux"))),
   );
 
   it.effect("resumed attaches after close never respawn until the terminal is reopened", () =>
@@ -2155,16 +2182,18 @@ it.layer(
     }),
   );
 
-  it.effect("prefers the configured terminal shell on win32", () =>
+  it.effect.each([
+    ["pwsh", "pwsh.exe"],
+    [String.raw`C:\Program Files\Git\bin\bash.exe`, String.raw`C:\Program Files\Git\bin\bash.exe`],
+  ] as const)("prefers the configured terminal shell on win32 (%s)", ([shell, expected]) =>
     Effect.gen(function* () {
-      const shell = String.raw`C:\Program Files\Git\bin\bash.exe`;
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: { NOLI_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
       }).pipe(Effect.provide(layerWithHostPlatform("win32")));
 
       yield* manager.open(openInput());
 
-      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(shell);
+      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(expected);
     }),
   );
 
@@ -2531,7 +2560,7 @@ it.layer(
         ["linux", "/bin/bash", undefined],
         ["win32", "C:\\Program Files\\Git\\bin\\bash.exe", ["--login", "-i"]],
         ["win32", "C:/Program Files/Git/bin/bash.exe", ["--login", "-i"]],
-        ["darwin", "/bin/zsh", ["-o", "nopromptsp"]],
+        ["darwin", "/bin/zsh", ["-l", "-o", "nopromptsp"]],
         ["linux", "/bin/zsh", ["-o", "nopromptsp"]],
         ["linux", "/opt/team\\zsh", undefined],
         ["win32", "pwsh.exe", POWERSHELL_ARGS],
@@ -2541,6 +2570,20 @@ it.layer(
         }).pipe(Effect.provide(layerWithHostPlatform(platform)));
         yield* manager.open(openInput());
         expect.soft(ptyAdapter.spawnInputs[0]?.args, `${platform} ${shell}`).toEqual(args);
+      }
+    }),
+  );
+
+  it.effect("starts zsh as a login shell on macOS so ~/.zprofile is read", () =>
+    Effect.gen(function* () {
+      for (const shell of ["/bin/zsh", "/opt/homebrew/bin/zsh"]) {
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          shellResolver: () => shell,
+        }).pipe(Effect.provide(layerWithHostPlatform("darwin")));
+        yield* manager.open(openInput());
+        const args = ptyAdapter.spawnInputs[0]?.args ?? [];
+        expect.soft(args, shell).toContain("-l");
+        expect.soft(args, shell).toEqual(expect.arrayContaining(["-o", "nopromptsp"]));
       }
     }),
   );

@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
+import { SourceControlProfileKind } from "@noli/contracts/accounts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  type EnvironmentId,
   type ServerSettings,
   type ServerSettingsPatch,
-  type SourceControlProviderDiscoveryItem,
-  SourceControlProfileKind,
   FORGEJO_MACHINE_LOGIN,
   forgejoDefaultKey,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import type { SourceControlProviderDiscoveryItem } from "@noli/contracts/sourceControl";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 import { useState } from "react";

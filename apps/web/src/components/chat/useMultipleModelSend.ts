@@ -1,12 +1,9 @@
 import { useMessages, msg, plural, part } from "gt-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
-import {
-  type EnvironmentId,
-  type ModelSelection,
-  type RuntimeMode,
-  type ThreadId,
-} from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import { scopeThreadRef } from "@noli/client-runtime/environment";
 import { settlePromise, squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";

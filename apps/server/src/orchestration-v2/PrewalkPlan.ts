@@ -3,19 +3,18 @@
  * the implementation turn with `sourcePlanRef` and a checklist. Pure, so the worker and the
  * orchestrator's guard share it.
  */
-import {
-  CommandId,
-  MessageId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2PlanArtifact,
-  type OrchestrationV2PrewalkEndReason,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunPrewalk,
-  type OrchestrationV2ThreadProjection,
-  type PrewalkPolicy,
-} from "@noli/contracts";
+import type { PrewalkPolicy } from "@noli/contracts/accountRouting";
+import { CommandId, MessageId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2PlanArtifact,
+  OrchestrationV2PrewalkEndReason,
+  OrchestrationV2Run,
+  OrchestrationV2RunPrewalk,
+  OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
 import { latestExecutedRun, movedByFallback } from "@noli/shared/orchestrationV2ThreadError";
 
 import { requestedSelection } from "../routing/AutoPrewalk.ts";

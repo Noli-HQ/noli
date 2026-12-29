@@ -10,8 +10,9 @@ import {
   createArchivedThreadSnapshotsAtomFamily,
   makeArchivedThreadsEnvironmentKey,
 } from "@noli/client-runtime/state/threads";
-import type { EnvironmentId, ScopedProjectRef, ScopedThreadRef } from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@noli/contracts/environment";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import { orchestrationEnvironment } from "../state/orchestration";
 import { serverEnvironment } from "../state/server";

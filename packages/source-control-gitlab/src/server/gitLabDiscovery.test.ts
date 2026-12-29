@@ -6,7 +6,7 @@ import {
   probeSourceControlProvider,
   refineUnknownRemoteProvider,
 } from "@noli/source-control-core/server/discovery";
-import { VcsProcessExitError } from "@noli/contracts";
+import { VcsProcessExitError } from "@noli/contracts/vcs";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
 import {
@@ -16,7 +16,7 @@ import {
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
 

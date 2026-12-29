@@ -1,4 +1,5 @@
-import type { EnvironmentId, PullRequestAction } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestAction } from "@noli/contracts/pullRequest";
 import { type EnvironmentPullRequestEntry } from "@noli/client-runtime/pull-request-list-merge";
 import { EyeIcon, LayersIcon, PenLineIcon, UsersIcon, type LucideIcon } from "lucide-react";
 import { useMessages } from "gt-react";

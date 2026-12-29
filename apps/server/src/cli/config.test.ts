@@ -18,7 +18,7 @@ import * as Schema from "effect/Schema";
 import {
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopBootstrap";
 import * as NetService from "@noli/shared/Net";
 import { DEFAULT_SIGNAL_EXPORT } from "@noli/shared/observability";
 import * as OtelEnvironment from "@noli/shared/otelEnvironment";
@@ -433,6 +433,36 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     autoBootstrapProjectFromCwd: Option.none<boolean>(),
     logWebSocketEvents: Option.none<boolean>(),
   });
+
+  it.effect("reads env log levels in the spellings --log-level accepts", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "noli-cli-log-level-" })),
+      );
+      const resolveLevels = (env: Record<string, string>) =>
+        resolveServerConfig(minimalWebFlags(baseDir), Option.none()).pipe(
+          Effect.map((config) => [config.logLevel, config.traceMinLevel] as const),
+          Effect.provide(
+            Layer.merge(NetService.layer, ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          ),
+        );
+
+      for (const [value, level] of [
+        ["debug", "Debug"],
+        ["Debug", "Debug"],
+        ["WARN", "Warn"],
+        ["warning", "Warn"],
+        [" trace ", "Trace"],
+      ] as const) {
+        expect(
+          yield* resolveLevels({ NOLI_LOG_LEVEL: value, NOLI_TRACE_MIN_LEVEL: value }),
+        ).toEqual([level, level]);
+      }
+
+      const error = yield* resolveLevels({ NOLI_LOG_LEVEL: "bogus" }).pipe(Effect.flip);
+      expect(String(error)).toContain("Invalid log level. Use one of:");
+    }),
+  );
 
   it.effect("uses the automatic port selector only when no port is configured", () =>
     Effect.gen(function* () {

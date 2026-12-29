@@ -1,13 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2SubagentWorkflow,
-  type OrchestrationV2TurnItem,
-} from "@noli/contracts";
+import { RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type {
+  OrchestrationV2Subagent,
+  OrchestrationV2SubagentWorkflow,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -120,6 +118,45 @@ describe("projectedSubagentsToRuntime workflow expansion", () => {
       provider,
     });
     expect(formatSubagentEffort({ modelSlug, modelSelection, provider })).toBe("xhigh");
+  });
+
+  it("labels a reported ID outside the catalog by its catalog selection", () => {
+    const provider = {
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini Neon",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thought_level",
+                label: "Thinking",
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: [{ id: "high", label: "High" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    };
+    const { modelLabel, modelSlug } = resolveSubagentMetadata({
+      model: "gemini-4-neon-high",
+      modelSelection,
+      provider,
+    });
+    expect([modelLabel, modelSlug]).toEqual(["Neon", "gemini-4-neon"]);
+    expect(formatSubagentEffort({ modelSlug, modelSelection, provider })).toBe("High");
+    expect(resolveSubagentMetadata({ model: "gemini-4-neon-high", provider }).modelSlug).toBe(
+      "gemini-4-neon-high",
+    );
   });
 
   it.each(["completed"] as const)(

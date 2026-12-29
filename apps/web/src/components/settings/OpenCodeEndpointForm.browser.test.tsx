@@ -4,15 +4,18 @@ import {
   AccountId,
   AccountsRpcError,
   accountInstanceId,
+} from "@noli/contracts/accounts";
+import {
   AuthAccessWriteScope,
   AuthProvidersManageScope,
   type AuthSessionState,
-  EnvironmentId,
-  ProviderDriverKind,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as Redacted from "effect/Redacted";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

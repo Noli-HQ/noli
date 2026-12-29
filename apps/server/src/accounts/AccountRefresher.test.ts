@@ -1,11 +1,7 @@
 import { assert, it } from "@effect/vitest";
-import {
-  AccountId,
-  type AccountRecord,
-  DEFAULT_SERVER_SETTINGS,
-  type FleetSyncStatus,
-  accountInstanceId,
-} from "@noli/contracts";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import type { FleetSyncStatus } from "@noli/contracts/fleet";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";

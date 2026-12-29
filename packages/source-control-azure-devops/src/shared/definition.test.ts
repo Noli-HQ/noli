@@ -1,4 +1,4 @@
-import { SourceControlProviderKind } from "@noli/contracts";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import type { ChangeRequestProjectIdentity } from "@noli/source-control-core/shared/definition";
 import {
   makeSourceControlDefinitionRegistry,

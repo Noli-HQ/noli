@@ -1,4 +1,4 @@
-import type { EnvironmentId, ThreadId } from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { ClientSettings } from "@noli/contracts/settings";
 import { msg, type Msg } from "gt-react";
 

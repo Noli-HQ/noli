@@ -1,6 +1,7 @@
 import "~/index.css";
 
-import { MessageId, type OrchestrationV2Run, RunId, ThreadId } from "@noli/contracts";
+import { MessageId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@noli/contracts/orchestrationV2";
 import type { ThreadStructure } from "@noli/client-runtime/state/shell";
 import { useState } from "react";
 import { expect, it, vi } from "vite-plus/test";

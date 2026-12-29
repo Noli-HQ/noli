@@ -1,8 +1,9 @@
-import { SourceControlProviderKind, VcsProcessExitError } from "@noli/contracts";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
+import { VcsProcessExitError } from "@noli/contracts/vcs";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { providerAuth, isMissingExecutable } from "./discovery.ts";
 import * as ManagedCli from "./ManagedCli.ts";

@@ -1,9 +1,9 @@
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
-  EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
-  type MeshUpdateRequired,
-} from "@noli/contracts";
+} from "@noli/contracts/environment";
+import type { MeshUpdateRequired } from "@noli/contracts/mesh";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";

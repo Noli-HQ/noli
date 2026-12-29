@@ -12,8 +12,10 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Command, Flag } from "effect/cli";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as HostProcess from "@noli/shared/HostProcess";
 import { fromYaml } from "@noli/shared/schemaYaml";
@@ -30,7 +32,9 @@ import {
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
   stageMeshHelperResource,
+  pruneCursorSdkBuilds,
 } from "./build-desktop-artifact.ts";
+import { cliArchivePlatformKey, cliArchiveStem } from "./lib/build-target-arch.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
 import { signWithJsign } from "./lib/windows-jsign.ts";
@@ -93,20 +97,6 @@ export class CliArchiveInputMissingError extends Schema.TaggedError<CliArchiveIn
   override get message(): string {
     return `Missing ${this.inputPath}. ${this.hint}`;
   }
-}
-
-export function cliArchivePlatformKey(platform: BuildPlatform, arch: BuildArch): string {
-  const nodePlatform = platform === "mac" ? "darwin" : platform === "win" ? "win32" : "linux";
-  return `${nodePlatform}-${arch}`;
-}
-
-export function cliArchiveStem(version: string, platform: BuildPlatform, arch: BuildArch): string {
-  return `noli-${version}-${cliArchivePlatformKey(platform, arch)}`;
-}
-
-export function cliArchiveFileName(version: string, platform: BuildPlatform, arch: BuildArch) {
-  // Minimal hosts may lack xz, but tar and Node zlib handle gzip without it.
-  return `${cliArchiveStem(version, platform, arch)}.${platform === "win" ? "zip" : "tar.gz"}`;
 }
 
 const runCommand = Effect.fn("runCommand")(function* (
@@ -210,6 +200,7 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
   );
 
   yield* pruneOnnxBindings(input.stageDir, input.platform, input.arch);
+  yield* pruneCursorSdkBuilds(input.stageDir);
   const platformKey = cliArchivePlatformKey(input.platform, input.arch);
   const prebuildsDir = path.join(input.stageDir, "node_modules/node-pty/prebuilds");
   const foreignPrebuilds = (yield* fs
@@ -577,7 +568,7 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
   }
   yield* stripStaleAuthenticodeEntry(executablePath);
   if ((yield* HostProcess.Platform) !== "win32") {
-    yield* signWithJsign(executablePath);
+    yield* signWithJsign([executablePath]);
     yield* Effect.log("[cli-archive] Signed noli.exe (Azure Trusted Signing via jsign).");
     return;
   }
@@ -631,6 +622,71 @@ const stageHeadlessFiles = Effect.fn("stageHeadlessFiles")(function* (input: {
     yield* fs.copyFile(path.join(input.repoRoot, "scripts/headless/install.sh"), installer);
     yield* fs.chmod(installer, 0o755);
   }
+});
+
+// The server's ETags compare only size and mtime, so only web files with a content hash in their name
+// may get a fixed time.
+const HASHED_WEB_ASSET = /^client\/assets\/[^/]+-[\w-]{8}(\.[^/]+)?$/;
+const changesEveryRelease = (name: string) =>
+  name === "noli" ||
+  (/^client\/(?!assets$)/.test(name) &&
+    (!HASHED_WEB_ASSET.test(name) || /\.(js|css|json)$/.test(name)));
+const changesOften = (name: string) => /^node_modules\/@cursor(\/|$)/.test(name);
+
+export const writeLinuxCliArchive = Effect.fn("writeLinuxCliArchive")(function* (input: {
+  readonly stageRoot: string;
+  readonly stem: string;
+  readonly archivePath: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const list = path.join(input.stageRoot, "members");
+  // Unlike a recursive readDirectory, find does not descend into symlinked directories.
+  yield* runCommand(
+    ChildProcess.make("find", [".", "-mindepth", "1", "-fprintf", list, "%P\\0"], {
+      cwd: path.join(input.stageRoot, input.stem),
+    }),
+    "find",
+  );
+  const members = (yield* fs.readFileString(list)).split("\0").filter(Boolean).sort();
+  const append = Effect.fn("append")(function* (
+    names: ReadonlyArray<string>,
+    ...args: ReadonlyArray<string>
+  ) {
+    yield* fs.writeFileString(list, names.map((name) => `${input.stem}/${name}\0`).join(""));
+    yield* runCommand(
+      ChildProcess.make(
+        "tar",
+        [
+          // npm rejects Linux hardlink entries.
+          "--hard-dereference",
+          "--no-recursion",
+          "--owner=0",
+          "--group=0",
+          "--numeric-owner",
+          ...args,
+          "-rf",
+          "archive.tar",
+          "--null",
+          "-T",
+          list,
+        ],
+        { cwd: input.stageRoot },
+      ),
+      "tar",
+    );
+  });
+  const reused = members.filter((name) => !changesEveryRelease(name));
+  yield* append(
+    [...reused.filter((name) => !changesOften(name)), ...reused.filter(changesOften)],
+    "--mtime=@946684800",
+  );
+  yield* append(members.filter(changesEveryRelease));
+  yield* runCommand(
+    ChildProcess.make("gzip", ["-n", "archive.tar"], { cwd: input.stageRoot }),
+    "gzip",
+  );
+  yield* fs.copyFile(path.join(input.stageRoot, "archive.tar.gz"), input.archivePath);
 });
 
 const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
@@ -725,7 +781,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* fs.makeDirectory(input.outputDir, { recursive: true });
   const archivePath = path.join(
     input.outputDir,
-    cliArchiveFileName(input.version, input.platform, input.arch),
+    `${stem}.${input.platform === "win" ? "zip" : "tar.gz"}`,
   );
   yield* fs.remove(archivePath, { force: true });
   if (input.platform === "win" && hostPlatform !== "win32") {
@@ -743,17 +799,11 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
       ChildProcess.make(windowsSystemTar(), ["-a", "-c", "-f", archivePath, "-C", stageRoot, stem]),
       "tar (zip)",
     );
+  } else if (input.platform === "linux") {
+    yield* writeLinuxCliArchive({ stageRoot, stem, archivePath });
   } else {
-    // npm rejects Linux hardlink entries; macOS pnpm clones and bsdtar lacks this flag.
     yield* runCommand(
-      ChildProcess.make("tar", [
-        ...(input.platform === "linux" ? ["--hard-dereference"] : []),
-        "-czf",
-        archivePath,
-        "-C",
-        stageRoot,
-        stem,
-      ]),
+      ChildProcess.make("tar", ["-czf", archivePath, "-C", stageRoot, stem]),
       "tar (gzip)",
     );
   }

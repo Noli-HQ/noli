@@ -6,6 +6,8 @@ import { CloudSpeechProvider } from "./speech.ts";
 /** Hosted read-aloud APIs. OpenAI is left out: its speech models shut down on 6 January 2027. */
 export const CloudSpeechSynthesisProvider = Schema.Literals(["xai", "openrouter", "elevenlabs"]);
 export type CloudSpeechSynthesisProvider = typeof CloudSpeechSynthesisProvider.Type;
+// Keep the wire format while the local voice and alignment runtime has no Noli release.
+export const LOCAL_SPEECH_SYNTHESIS_AVAILABLE = false;
 /** `local` runs a downloaded model on the selected environment; the rest are hosted APIs. */
 export const SpeechSynthesisProvider = Schema.Union([
   CloudSpeechSynthesisProvider,
@@ -35,7 +37,12 @@ export const ReadAloudSettings = Schema.Struct({
     Schema.decodeTo(
       Schema.Literals(["off", "system", "local", "xai", "openrouter", "elevenlabs"]),
       SchemaTransformation.transform({
-        decode: (value) => (value === "chatgpt" || value === "openai" ? ("off" as const) : value),
+        decode: (value) =>
+          value === "chatgpt" ||
+          value === "openai" ||
+          (value === "local" && !LOCAL_SPEECH_SYNTHESIS_AVAILABLE)
+            ? ("off" as const)
+            : value,
         encode: (value) => value,
       }),
     ),

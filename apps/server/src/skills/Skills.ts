@@ -4,21 +4,21 @@
  * in `<stateDir>/skills/operations.json`; one executor then runs them in order. A restart turns
  * an unfinished operation into a failure and never replays it.
  */
+import type { ServerProvider } from "@noli/contracts/server";
 import {
-  type ServerProvider,
   type SkillDetail,
-  SkillEntry,
   type SkillFile,
   type SkillFileEntry,
   type SkillInstallSource,
-  SkillOperation,
-  SkillsError,
   type SkillsState,
   type SkillsDetailInput,
   type SkillsFileInput,
   type SkillsInstallInput,
   type SkillsRemoveInput,
-} from "@noli/contracts";
+  SkillEntry,
+  SkillOperation,
+  SkillsError,
+} from "@noli/contracts/skills";
 import { isSkillDisabled } from "@noli/shared/agentTools";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as Cause from "effect/Cause";

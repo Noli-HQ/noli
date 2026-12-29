@@ -401,6 +401,7 @@ const STEP_RUNNERS = {
     runAll(log, [
       ["gate typecheck", node, [".noli-prototype/checks/gate.mjs", "typecheck"]],
       ["gate rename", node, [".noli-prototype/checks/gate.mjs", "rename"]],
+      ["check-seams", node, ["scripts/check-seams.ts"]],
     ]),
   async mesh(log) {
     for (const [name, port] of Object.entries(SERVERS)) {

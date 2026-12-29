@@ -4,8 +4,8 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
-  WS_METHODS,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -78,7 +78,11 @@ const layerUnreached = Layer.mergeAll(
   ),
   Layer.succeed(
     MeshSessions.MeshSessions,
-    MeshSessions.MeshSessions.of({ tokenFor: unreached("tokenFor"), end: () => Effect.void }),
+    MeshSessions.MeshSessions.of({
+      beforeRemoval: new Set(),
+      tokenFor: unreached("tokenFor"),
+      end: () => Effect.void,
+    }),
   ),
   Layer.succeed(
     MeshSsh.MeshSsh,
@@ -390,6 +394,7 @@ describe("Mesh status push", () => {
               Layer.succeed(
                 MeshSessions.MeshSessions,
                 MeshSessions.MeshSessions.of({
+                  beforeRemoval: new Set(),
                   tokenFor: unreached("tokenFor"),
                   end: () => Effect.void,
                 }),

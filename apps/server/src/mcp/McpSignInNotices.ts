@@ -1,4 +1,4 @@
-import { CommandId, type ThreadId } from "@noli/contracts";
+import { CommandId, type ThreadId } from "@noli/contracts/baseSchemas";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

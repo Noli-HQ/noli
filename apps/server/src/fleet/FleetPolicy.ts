@@ -1,25 +1,27 @@
 import {
-  DEFAULT_SERVER_SETTINGS,
   FLEET_ACTIVE_DOMAINS,
   FLEET_MAX_PAGE_OPS,
   FLEET_MEMBERS_DOMAIN,
   FLEET_POLICY_DOMAIN,
-  type FleetDesiredValue,
-  type FleetPortableClientSetting,
   FleetDesiredValue as FleetDesiredValueSchema,
-  type FleetDomain,
-  type FleetGatedCapability,
   FleetPolicyValue,
-  type FleetOpId,
-  type FleetOperation,
-  type FleetPolicyConflict,
   FleetRpcError,
-  type ServerSettings,
   canonicalJson,
   decodeFleetPolicyValue,
   fleetOperationCapabilities,
+  type FleetDesiredValue,
+  type FleetPortableClientSetting,
+  type FleetDomain,
+  type FleetGatedCapability,
+  type FleetOpId,
+  type FleetOperation,
+  type FleetPolicyConflict,
+} from "@noli/contracts/fleet";
+import {
+  DEFAULT_SERVER_SETTINGS,
   withIdleCompaction,
-} from "@noli/contracts";
+  type ServerSettings,
+} from "@noli/contracts/settings";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

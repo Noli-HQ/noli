@@ -1,16 +1,14 @@
 import { createEnvironmentRpcCommand } from "@noli/client-runtime/state/runtime";
-import {
-  EnvironmentAuthorizationError,
-  type EnvironmentId,
-  MeshError,
-  type MeshUpdateStatus,
-  meshUpdateRunning,
-  WS_METHODS,
-} from "@noli/contracts";
+import { EnvironmentAuthorizationError } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { MeshError, meshUpdateRunning, type MeshUpdateStatus } from "@noli/contracts/mesh";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { getDocumentActivity, subscribeDocumentReturn } from "../lib/documentActivity";

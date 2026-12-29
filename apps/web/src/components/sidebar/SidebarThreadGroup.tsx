@@ -1,8 +1,10 @@
 import { scopedThreadKey, scopeThreadRef } from "@noli/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/models";
 import {
+  threadGroupPinnable,
   threadGroupPullRequestCount,
   threadGroups,
+  type ThreadGroupDestination,
 } from "@noli/client-runtime/state/thread-groups";
 import {
   canSnooze,
@@ -25,7 +27,9 @@ import { observeResize } from "~/lib/observeResize";
 import { useUiStateStore } from "../../uiStateStore";
 import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
 import { requestCustomSnooze } from "../customSnoozeDialogStore";
-import type { ProjectIconColor, ScopedProjectRef, ThreadGroup } from "@noli/contracts";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
+import type { ThreadGroup } from "@noli/contracts/orchestrationV2";
+import type { ProjectIconColor } from "@noli/contracts/project";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlarmClockOffIcon,
@@ -47,8 +51,8 @@ import { projectIconTintClassName } from "../../projectIconColors";
 import {
   animateSidebarLayoutChanges,
   resolveThreadLastVisitedAt,
+  sidebarGroupRowId,
   type SidebarSection,
-  type ThreadGroupDestination,
 } from "../Sidebar.logic";
 import {
   SIDEBAR_GROUP_DRAG_OFFSET,
@@ -139,10 +143,9 @@ function collapseKey(section: SidebarSection, groupId: string) {
   return startsCollapsed(section) ? `${section}:${groupId}` : groupId;
 }
 
-// One outline for each group in each section. `toggled` holds collapse keys.
 function sidebarOutlines(
   sections: ReadonlyArray<readonly [SidebarSection, readonly Thread[]]>,
-  toggled: ReadonlySet<string>,
+  isGroupCollapsed: (section: SidebarSection, groupId: string) => boolean,
   activeKey: string | null,
   settledThreads: readonly Thread[],
   loadedThreads: readonly Thread[],
@@ -158,7 +161,7 @@ function sidebarOutlines(
   for (const [section, threads] of sections) {
     for (const [groupId, members] of threadGroups(threads)) {
       const keys = members.map((t) => scopedThreadKey(scopeThreadRef(t.environmentId, t.id)));
-      const id = `group:${section}:${groupId}`;
+      const id = sidebarGroupRowId(section, groupId);
       const group = members[0]!.group!;
       const icon = groupIcons.get(groupId);
       const outline = {
@@ -169,7 +172,7 @@ function sidebarOutlines(
         partial:
           section === "settled" && (settledGroups.get(groupId)?.length ?? 0) > members.length,
         active: activeKey !== null && keys.includes(activeKey),
-        collapsed: toggled.has(collapseKey(section, groupId)) !== startsCollapsed(section),
+        collapsed: isGroupCollapsed(section, groupId),
         sharedWakeAt:
           section === "snoozed" && members.every((t) => t.snoozedUntil === members[0]!.snoozedUntil)
             ? (members[0]!.snoozedUntil ?? null)
@@ -216,9 +219,12 @@ export function useSidebarOutlines(input: {
         : [...ids, key].slice(-MAX_COLLAPSED_GROUPS),
     );
   };
+  const toggled = new Set(stored);
+  const isGroupCollapsed = (section: SidebarSection, groupId: string) =>
+    toggled.has(collapseKey(section, groupId)) !== startsCollapsed(section);
   const outlines = sidebarOutlines(
     input.sections,
-    new Set(stored),
+    isGroupCollapsed,
     routeKey,
     input.settledThreads,
     input.loadedThreads,
@@ -233,6 +239,7 @@ export function useSidebarOutlines(input: {
       [...outlines.values()].map((outline) => [outline.group.id, outline]),
     ),
     toggleGroup,
+    isGroupCollapsed,
     // A collapsed group still shows the open thread's row, so settling it finds the thread after it.
     orderedThreadKeys: threadKeys.filter(
       (key) => key === routeKey || !outlines.get(key)?.collapsed,
@@ -266,8 +273,6 @@ export function SidebarThreadGroup(props: {
   const { group, active, collapsed, members, id, section } = props.outline;
   const settled = section === "settled";
   const snoozed = section === "snoozed";
-  // Pinning promotes snoozed and settled threads, so those sections do not offer it.
-  const pinnable = !settled && !snoozed;
   const m = useMessages();
   const [presets, setPresets] = useState<readonly SnoozePreset[]>([]);
   const [destinations, setDestinations] = useState<readonly ThreadGroupDestination[]>([]);
@@ -528,7 +533,7 @@ export function SidebarThreadGroup(props: {
             </MenuItem>
           )}
           <MenuSeparator />
-          {pinnable ? (
+          {threadGroupPinnable(section) ? (
             <MenuItem disabled={!props.canPin} onClick={() => props.onPin(id)}>
               {section === "pinned" ? <PinOffIcon /> : <PinIcon />}
               {section === "pinned" ? <T>Unpin group</T> : <T>Pin group</T>}

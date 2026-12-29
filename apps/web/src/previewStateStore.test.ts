@@ -1,10 +1,6 @@
 import { scopedThreadKey, scopeThreadRef } from "@noli/client-runtime/environment";
-import {
-  type EnvironmentId,
-  type PreviewEvent,
-  type PreviewSessionSnapshot,
-  ThreadId,
-} from "@noli/contracts";
+import { type EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { PreviewEvent, PreviewSessionSnapshot } from "@noli/contracts/preview";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {

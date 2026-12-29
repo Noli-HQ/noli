@@ -43,6 +43,12 @@ describe("resolveNoliMcpSummaryAction", () => {
       "thread-transfers",
     );
     expect(resolveNoliMcpSummaryAction("noli_thread_configure", {})).toBe("thread-configuration");
+    expect(
+      resolveNoliMcpSummaryAction("noli_thread_configure", {
+        toolName: "noli_thread_configure",
+        args: { modelSelection: { provider: "codex", model: "gpt-5" } },
+      }),
+    ).toBe("thread-configure");
     expect(resolveNoliMcpSummaryAction("schedule_task", { scheduledTaskId: "task-1" })).toBe(
       "schedule-update",
     );

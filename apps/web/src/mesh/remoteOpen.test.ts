@@ -3,7 +3,7 @@ import {
   meshConnectionId,
   PrimaryConnectionTarget,
 } from "@noli/client-runtime/connection";
-import { EnvironmentId } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveRemoteOpenState } from "../remoteOpen";

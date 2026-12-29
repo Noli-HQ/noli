@@ -3,13 +3,12 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
-import {
-  type DockerAdoptInput,
-  type DockerPolicyBreaks,
-  type DockerResourceKey,
-  type EnvironmentId,
-  type ThreadId,
-} from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type {
+  DockerAdoptInput,
+  DockerPolicyBreaks,
+  DockerResourceKey,
+} from "@noli/contracts/docker";
 import { T, useGT, Var } from "gt-react";
 import { useRef, useState } from "react";
 

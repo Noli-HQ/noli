@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { useState } from "react";
 
@@ -21,7 +21,7 @@ import {
 } from "../state/environments";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
-import { formatRelativeTimeLabel } from "../timestampFormat";
+import { formatRelativeTimeLabel } from "@noli/client-runtime/relative-time";
 import {
   lastManagedToolsCheck,
   managedToolGroups,
@@ -196,7 +196,7 @@ export function ManagedToolsSettingsView(props: {
             : lastChecked === null
               ? gt`Not checked yet.`
               : gt`Last checked ${{
-                  time: formatRelativeTimeLabel(new Date(lastChecked).toISOString(), now, messages),
+                  time: formatRelativeTimeLabel(new Date(lastChecked).toISOString(), messages, now),
                 }}.`
         }
         control={

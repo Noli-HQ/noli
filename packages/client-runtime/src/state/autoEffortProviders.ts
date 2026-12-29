@@ -1,5 +1,7 @@
-import { AUTO_EFFORT_CHOICE_ID, type EnvironmentId, type ServerConfig } from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+import { AUTO_EFFORT_CHOICE_ID } from "@noli/contracts/autoSelection";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ServerConfig } from "@noli/contracts/server";
+import * as Atom from "effect/reactivity/Atom";
 
 type ServerProviderEntry = ServerConfig["providers"][number];
 

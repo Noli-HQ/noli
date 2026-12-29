@@ -16,18 +16,20 @@ import {
 import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import type { ProviderClientDefinition } from "@noli/provider-core/client";
 import {
-  type AcpRegistrySearchAgent,
   accountInstanceId,
   apiKeyKindForDriver,
-  AuthProvidersManageScope,
+  isMachineLocalAccountEndpoint,
+  signInKindForDriver,
+} from "@noli/contracts/accounts";
+import type { AcpRegistrySearchAgent } from "@noli/contracts/acpRegistry";
+import { AuthProvidersManageScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { isManagedDriverAllowed } from "@noli/contracts/managedPolicy";
+import {
   ProviderInstanceId,
   ProviderDriverKind,
-  type EnvironmentId,
   type ProviderInstanceConfig,
-  isMachineLocalAccountEndpoint,
-  isManagedDriverAllowed,
-  signInKindForDriver,
-} from "@noli/contracts";
+} from "@noli/contracts/providerInstance";
 
 import {
   useEnvironmentSettings,

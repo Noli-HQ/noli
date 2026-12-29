@@ -1,4 +1,4 @@
-import { dockerLaneId, type DockerLane, type DockerResource } from "@noli/contracts";
+import { dockerLaneId, type DockerLane, type DockerResource } from "@noli/contracts/docker";
 
 /** A volume a module mounts; `resource` is null when the lane did not send its row. */
 export interface DockerSchematicVolume {

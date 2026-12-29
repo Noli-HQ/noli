@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { accountIdOfInstance } from "@noli/contracts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
 
 import * as AccountStore from "../accounts/AccountStore.ts";
 import * as FleetUsageReadings from "../fleet/FleetUsageReadings.ts";

@@ -8,6 +8,10 @@ import {
   harnessOf,
   isNewMigration,
   isStableTag,
+  manifestSettles,
+  mergeCatalog,
+  mergeJsonKeys,
+  missingSeamSymbols,
   newestNightly,
   parseConventionalTitle,
   parseLog,
@@ -140,6 +144,84 @@ describe("classifyConflict", () => {
     });
     assert.strictEqual(binary.forkShape, "binary");
     assert.strictEqual(binary.kind, "content");
+  });
+
+  it("merges catalogs and manifests by key, but never generated or deleted ones", () => {
+    const catalog = "apps/web/src/i18n/translations/de.json";
+    assert.strictEqual(conflict(catalog, 40, 3).resolution, "merge-keys");
+    assert.strictEqual(conflict("packages/shared/package.json", 9, 9).resolution, "merge-keys");
+    assert.strictEqual(conflict(catalog, 40, 3, false).resolution, "manual");
+    const generated = "apps/server/src/provider/agentContextBudget.json";
+    assert.strictEqual(conflict(generated, 4, 4).resolution, "manual");
+  });
+});
+
+describe("mergeJsonKeys", () => {
+  it("keeps both sides' edits, additions and deletions, and the fork's side of a clash", () => {
+    const base = { kept: 1, mine: 1, theirs: 1, iDrop: 1, theyDrop: 1, both: 1, none: null };
+    const fork = { kept: 1, mine: 2, theirs: 1, theyDrop: 1, both: 2, none: null, added: { a: 1 } };
+    const upstream = { kept: 1, mine: 1, theirs: 3, iDrop: 1, both: 3, none: null, new: 1 };
+    assert.deepStrictEqual(mergeJsonKeys(base, fork, upstream), {
+      merged: { kept: 1, mine: 2, theirs: 3, both: 2, none: null, new: 1, added: { a: 1 } },
+      clashes: [{ key: "both", forkDeleted: false }],
+    });
+  });
+
+  it("settles a manifest whose clashes are cut entries and the version, not a dependency", () => {
+    const manifest = (version: string, exports: object, effect = "4.2.0") => ({
+      version,
+      exports,
+      dependencies: { effect },
+    });
+    const base = manifest("1.0.0", { "./a": "a", "./relay": "r" });
+    const cut = mergeJsonKeys(
+      base,
+      manifest("0.2.0", { "./a": "a", "./mesh": "m" }),
+      manifest("1.1.0", { "./a": "b", "./relay": "reformatted" }),
+    );
+    assert.deepStrictEqual(cut.merged, manifest("0.2.0", { "./a": "b", "./mesh": "m" }));
+    assert.isTrue(manifestSettles(cut.clashes));
+    const moved = mergeJsonKeys(
+      base,
+      manifest("1.0.0", {}, "4.2.1"),
+      manifest("1.0.0", {}, "4.2.2"),
+    );
+    assert.isFalse(manifestSettles(moved.clashes));
+  });
+});
+
+describe("mergeCatalog", () => {
+  it("keeps the fork's wording, and every message either side still has", () => {
+    const base = { start: "Start", signIn: "Anmeldung", old: "Alt" };
+    const fork = { start: "Starten", signIn: "Anmeldung", old: "Alt", mesh: "Mesh" };
+    const upstream = { start: "Beginnen", old: "Alt", tray: "Infobereich" };
+    assert.deepStrictEqual(mergeCatalog(base, fork, upstream).merged, {
+      start: "Starten",
+      old: "Alt",
+      tray: "Infobereich",
+      signIn: "Anmeldung",
+      mesh: "Mesh",
+    });
+  });
+});
+
+describe("missingSeamSymbols", () => {
+  it("wants a use, not only an import or a comment", () => {
+    const source = [
+      'import {\n  used,\n  dropped,\n} from "./noli.ts";',
+      "// dropped(value) ran here",
+      'const globs = ["apps/**/*.ts"];',
+      "used(globs);",
+    ].join("\n");
+    assert.deepStrictEqual(missingSeamSymbols(source, "used, dropped"), ["dropped"]);
+  });
+
+  it("tells Noli's module from upstream's of the same name, and counts repeated calls", () => {
+    const source = 'import { run } from "./Migrations.ts";\nrun(); run();';
+    assert.deepStrictEqual(missingSeamSymbols(source, "run, NoliMigrations.ts"), [
+      "NoliMigrations.ts",
+    ]);
+    assert.deepStrictEqual(missingSeamSymbols(source, "run", 3), ["run"]);
   });
 });
 

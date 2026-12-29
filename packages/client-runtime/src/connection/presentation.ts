@@ -1,4 +1,4 @@
-import type { ServerConfig } from "@noli/contracts";
+import type { ServerConfig } from "@noli/contracts/server";
 import { isLocalLoopbackHost } from "@noli/shared/hostClassification";
 import * as Option from "effect/Option";
 import { mSource, msg } from "gt-i18n";

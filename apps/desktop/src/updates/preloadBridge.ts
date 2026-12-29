@@ -1,4 +1,4 @@
-import type { DesktopUpdatesBridge, DesktopUpdateView } from "@noli/contracts";
+import type { DesktopUpdatesBridge, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import type { IpcRenderer, IpcRendererEvent } from "electron";
 
 import * as IpcChannels from "../ipc/channels.ts";

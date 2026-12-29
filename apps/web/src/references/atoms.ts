@@ -1,8 +1,9 @@
 import type { EnvironmentPresentation } from "@noli/client-runtime/connection";
 import { createEnvironmentRpcCommand } from "@noli/client-runtime/state/runtime";
-import { type EnvironmentId, WS_METHODS } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { shallow } from "zustand/shallow";
 
 import { connectionAtomRuntime } from "../connection/runtime";

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import { feedRateTable } from "./feedRates.ts";
-import { lookupRate, priceUsage } from "./usagePricing.ts";
+import { lookupRate, priceUsageWithCacheSavings } from "./usagePricing.ts";
 
 const price = (
   model: string,
@@ -37,7 +37,7 @@ describe("feedRateTable", () => {
   it("prices cache reads and writes at the feed's rates, from a dated slug too", () => {
     const table = feedRateTable([price("Claude-Opus-5-5", 0.5, 6.25)]);
     for (const model of ["claude-opus-5-5", "claude-opus-5-5-20261101"]) {
-      expect(priceUsage(table, record(model))).toMatchObject({
+      expect(priceUsageWithCacheSavings(table, record(model))).toMatchObject({
         costUsd: near(5 + 0.5 + 6.25 + 25),
         costSource: "modelPriced",
         categoryCostUsd: {
@@ -58,7 +58,7 @@ describe("feedRateTable", () => {
     ]);
     expect(lookupRate(table, "claude-haiku-5-5")).toBeNull();
     expect(lookupRate(table, "gpt-6-1-terra")).toBeNull();
-    expect(priceUsage(table, record("claude-sonnet-5-5")).categoryCostUsd).toEqual({
+    expect(priceUsageWithCacheSavings(table, record("claude-sonnet-5-5")).categoryCostUsd).toEqual({
       input: near(5),
       cacheRead: near(0.3),
       cacheWrite: near(5),

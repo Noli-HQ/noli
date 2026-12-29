@@ -4,13 +4,12 @@ import {
   EnvironmentId,
   MessageId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2DomainEvent,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@noli/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
@@ -222,6 +221,27 @@ describe("limitRecoveryCommand arming", () => {
     const arm = limitRecoveryCommand(offered, true, nowMs, true);
     assert.deepInclude(arm, { type: "thread.metadata.update" });
     assert.isFalse(arm?.type === "thread.metadata.update" && arm.limitRecovery?.snooze);
+    const previousRunId = RunId.make("run:before-refusal");
+    const retry = {
+      ...offered,
+      limitRecovery: {
+        runId: previousRunId,
+        resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        autoResume: true,
+      },
+    };
+    assert.isNull(limitRecoveryCommand(retry, false, nowMs, true));
+    const inherited = limitRecoveryCommand(
+      { ...retry, refusedContinuationOfRunId: previousRunId },
+      false,
+      nowMs,
+      true,
+    );
+    assert.deepInclude(inherited?.type === "thread.metadata.update" && inherited.limitRecovery, {
+      runId: offered.rollover.runId,
+      autoResume: true,
+      snooze: false,
+    });
     // A wait for another account leaves upstream's snooze as it was.
     const waiting = { ...offered, rollover: { ...offered.rollover, status: "waiting" as const } };
     const snoozed = limitRecoveryCommand(waiting, false, nowMs, true);

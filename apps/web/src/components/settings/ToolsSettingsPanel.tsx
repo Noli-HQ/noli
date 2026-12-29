@@ -1,25 +1,22 @@
+import type { McpServerConfig } from "@noli/contracts/agentTools";
+import { AuthAccessReadScope, AuthSettingsWriteScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 import {
-  AuthAccessReadScope,
-  AuthSettingsWriteScope,
-  codexMcpToolApprovalKey,
   fleetSettingProvenance,
   isMachineLocalMcpServer,
-  isManagedSettingPath,
   isPrivateNetworkMcpServer,
   mcpServerMissingSecrets,
-  type EnvironmentId,
-  type McpGatewayServer,
-  type McpServerConfig,
-  type ProjectId,
-  type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import { isManagedSettingPath } from "@noli/contracts/managedPolicy";
+import type { McpGatewayServer } from "@noli/contracts/provider";
+import { codexMcpToolApprovalKey, type ServerSettings } from "@noli/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
 import { NOLI_TOOLS_TITLE, alwaysAllowedCount } from "@noli/client-runtime/state/shared-settings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { scopeThreadRef } from "@noli/client-runtime/environment";
 import { writeAgentMcpServerOff } from "@noli/client-runtime/state/server";
 import { isAgentMcpServerOff, isNoliMcpServer } from "@noli/shared/agentTools";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import { BuildingIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
@@ -608,27 +605,21 @@ function McpGatewayOffRow({
   readonly environmentId: EnvironmentId;
   readonly impact: "sign-in-and-use" | "sign-in" | "use";
 }) {
+  const policy = useManagedPolicy(environmentId);
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5 first:rounded-t-xl">
-      <p className="min-w-0 text-xs text-muted-foreground">
-        {impact === "sign-in" ? (
-          <T>The MCP gateway is off, so you can't sign in here.</T>
-        ) : impact === "use" ? (
-          <T>The MCP gateway is off, so agents don't use these sign-ins.</T>
-        ) : (
-          <T>The MCP gateway is off. Turn it on in Labs to use sign-ins here.</T>
-        )}
-      </p>
-      <Button
-        variant="outline"
-        size="sm"
-        render={
-          <Link to="/settings/labs" search={{ machine: environmentId }} hash="mcp-gateway-beta" />
-        }
-      >
-        <T>Open Labs</T>
-      </Button>
-    </div>
+    <p className="px-4 py-2.5 text-xs text-muted-foreground first:rounded-t-xl">
+      {policy?.limits?.mcpGateway === false ? (
+        <T>Your administrator has disabled the MCP gateway on this machine.</T>
+      ) : impact === "sign-in" ? (
+        <T>The MCP gateway is off, so you can't sign in here.</T>
+      ) : impact === "use" ? (
+        <T>The MCP gateway is off, so agents don't use these sign-ins.</T>
+      ) : (
+        <T>
+          The MCP gateway is off, so you can't sign in here and agents can't use saved sign-ins.
+        </T>
+      )}
+    </p>
   );
 }
 

@@ -1,29 +1,30 @@
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 // oxlint-disable effecttsgo/node-builtin-import -- the upstream MCP server is a plain node:http server the gateway reaches over a real socket
 import * as NodeHttp from "node:http";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import type { ResolvedMcpServer } from "@noli/contracts/agentTools";
 import {
   CommandId,
   EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
-  type ResolvedMcpServer,
   RunId,
   ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import { FetchHttpClient, HttpRouter } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpRouter from "effect/http/HttpRouter";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -340,7 +341,7 @@ const handlerFor = (
     | EventSink.EventSinkV2
     | IdAllocator.IdAllocatorV2
   >,
-  options: { readonly enabled: boolean; readonly servers: ReadonlyArray<ResolvedMcpServer> },
+  options: { readonly servers: ReadonlyArray<ResolvedMcpServer> },
 ) =>
   Effect.acquireRelease(
     Effect.sync(() => {
@@ -352,7 +353,6 @@ const handlerFor = (
           Layer.provide(McpSignInNotices.layer.pipe(Layer.provide(layerServices))),
           Layer.provide(
             ServerSettings.ServerSettingsService.layerTest({
-              mcpGatewayEnabled: options.enabled,
               mcpServers: Object.fromEntries(
                 options.servers.map((server) => [
                   server.name,
@@ -556,7 +556,7 @@ it.live("relays a routed session to its upstream with Noli's token added only th
   Effect.gen(function* () {
     const { route, services, upstream, servers } = yield* setup;
     yield* route();
-    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    const { handler } = yield* handlerFor(services, { servers });
 
     const initialized = yield* call(handler, "/mcp/up/logs", {
       bearer: "session-a",
@@ -605,7 +605,7 @@ it.live("refuses every request it can't tie to the routed session and current se
   Effect.gen(function* () {
     const { route, services, upstream, servers, logs } = yield* setup;
     yield* route();
-    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    const { handler } = yield* handlerFor(services, { servers });
     const status = (
       relay: (request: Request) => Promise<Response>,
       path: string,
@@ -637,16 +637,11 @@ it.live("refuses every request it can't tie to the routed session and current se
       }),
       404,
     );
-    // Labs off, the server removed, or moved since the route was made: nothing gets through.
-    const { handler: off } = yield* handlerFor(services, { enabled: false, servers });
-    assert.strictEqual(yield* status(off, "/mcp/up/logs", { bearer: "session-a" }), 404);
     const { handler: removed } = yield* handlerFor(services, {
-      enabled: true,
       servers: servers.filter((server) => server.name !== "logs"),
     });
     assert.strictEqual(yield* status(removed, "/mcp/up/logs", { bearer: "session-a" }), 404);
     const { handler: moved } = yield* handlerFor(services, {
-      enabled: true,
       servers: [
         { ...logs, transport: { type: "http", url: `${upstream.base}/other`, headers: [] } },
       ],
@@ -663,7 +658,6 @@ it.live("refuses every request it can't tie to the routed session and current se
     ];
     for (const transport of rotated) {
       const { handler: changed } = yield* handlerFor(services, {
-        enabled: true,
         servers: [{ ...logs, transport }],
       });
       assert.strictEqual(yield* status(changed, "/mcp/up/logs", { bearer: "session-a" }), 404);
@@ -687,7 +681,7 @@ it.live("ends open streams when the credential is revoked or settings change", (
   Effect.gen(function* () {
     const { route, services, gateway, servers } = yield* setup;
     yield* route();
-    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    const { handler } = yield* handlerFor(services, { servers });
     yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
 
     const revoked = yield* openHeldStream(handler);
@@ -698,7 +692,7 @@ it.live("ends open streams when the credential is revoked or settings change", (
     yield* route();
     yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
     const changed = yield* openHeldStream(handler);
-    yield* gateway.policyChanged;
+    yield* gateway.policyChanged(DEFAULT_SERVER_SETTINGS).pipe(Effect.provide(services));
     assert.isTrue((yield* Effect.promise(() => changed.reader.read())).done);
 
     // A sign-out ends only that server's relays.
@@ -716,7 +710,7 @@ it.live("cancels the upstream call when the agent hangs up", () =>
   Effect.gen(function* () {
     const { route, services, upstream, servers } = yield* setup;
     yield* route();
-    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    const { handler } = yield* handlerFor(services, { servers });
     yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
     const held = yield* openHeldStream(handler);
     yield* Effect.promise(() => held.reader.cancel());
@@ -741,7 +735,7 @@ it.live("never follows an upstream redirect with the token", () =>
       authorizationHeader: "Bearer session-a",
       tools: agentTools([moved], []),
     });
-    const { handler } = yield* handlerFor(services, { enabled: true, servers: [moved] });
+    const { handler } = yield* handlerFor(services, { servers: [moved] });
     const response = yield* call(handler, "/mcp/up/moved", { bearer: "session-a" });
     assert.strictEqual(response.status, 502);
     assert.isNull(response.headers.get("location"));
@@ -756,7 +750,7 @@ it.live("ends routes and dispatches already waiting when the thread's route goes
   Effect.gen(function* () {
     const { route, services, gateway, upstream, servers } = yield* setup;
     yield* route();
-    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    const { handler } = yield* handlerFor(services, { servers });
     yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
 
     // A tool switch or other detach forgets the thread's route, open streams included.
@@ -789,7 +783,7 @@ it.live("asks for a sign-in when a routed grant is lost, and recovers without a 
         Effect.map((records) => records.turnItems.filter((item) => item.type === "system_notice")),
       );
     yield* route();
-    const { handler } = yield* handlerFor(services, { enabled: true, servers });
+    const { handler } = yield* handlerFor(services, { servers });
     yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
     upstream.refused.add("first");
     upstream.refused.add("second");

@@ -1,3 +1,4 @@
+import { ProjectId, ThreadId, TrimmedNonEmptyString } from "@noli/contracts/baseSchemas";
 import {
   IssueCapabilities,
   IssueCommentAudience,
@@ -6,13 +7,10 @@ import {
   IssueState,
   IssueTrackerKind,
   IssueUnavailableError,
-  McpCapabilityUnavailableError,
-  OrchestratorMcpFailure,
-  ProjectId,
-  ThreadId,
   ThreadIssueLinkSource,
-  TrimmedNonEmptyString,
-} from "@noli/contracts";
+} from "@noli/contracts/issue";
+import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
+import { McpCapabilityUnavailableError } from "@noli/contracts/previewAutomation";
 import * as Schema from "effect/Schema";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";

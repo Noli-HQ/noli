@@ -1,4 +1,4 @@
-import type { ContextMenuItem, ContextMenuSource } from "@noli/contracts";
+import type { ContextMenuItem, ContextMenuSource } from "@noli/contracts/ipc";
 import {
   type SourceControlDefinition,
   UNKNOWN_SOURCE_CONTROL_CLIENT,

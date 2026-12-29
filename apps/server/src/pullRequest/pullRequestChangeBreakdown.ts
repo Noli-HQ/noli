@@ -1,4 +1,4 @@
-import type { PullRequestChangeBreakdown } from "@noli/contracts";
+import type { PullRequestChangeBreakdown } from "@noli/contracts/pullRequest";
 import { summarizeChangedFiles } from "@noli/shared/changedFileKind";
 import type { ProviderFileStats } from "@noli/source-control-core/server/PullRequestProvider";
 

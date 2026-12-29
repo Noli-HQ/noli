@@ -1,15 +1,12 @@
 import { pullRequestAuthorPriority } from "@noli/client-runtime/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
-import type {
-  EnvironmentId,
-  PullRequestSummary,
-  OrchestrationV2PendingBackgroundTask,
-  PullRequestRef,
-  ScopedThreadRef,
-  ThreadPullRequestLink,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { OrchestrationV2PendingBackgroundTask } from "@noli/contracts/orchestrationV2";
+import type { PullRequestSummary, PullRequestRef } from "@noli/contracts/pullRequest";
+import type { ThreadPullRequestLink } from "@noli/contracts/threadPullRequest";
 import { pullRequestWatchTaskId } from "@noli/shared/orchestrationV2PendingBackgroundWork";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT, useMessages, plural, part } from "gt-react";
 import { useState, type MouseEvent } from "react";
 

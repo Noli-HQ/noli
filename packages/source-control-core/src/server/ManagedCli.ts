@@ -1,8 +1,5 @@
-import {
-  type SourceControlProviderDiscoveryItem,
-  VcsProcessSpawnError,
-  type VcsProcessExitError,
-} from "@noli/contracts";
+import type { SourceControlProviderDiscoveryItem } from "@noli/contracts/sourceControl";
+import { VcsProcessSpawnError, type VcsProcessExitError } from "@noli/contracts/vcs";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

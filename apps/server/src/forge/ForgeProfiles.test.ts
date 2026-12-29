@@ -3,7 +3,9 @@ import { checkoutProfile } from "@noli/source-control-core/server/SourceControlH
 import { checkoutScope } from "../sourceControl/profileEnvironment.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { AccountId, ProjectId, ServerSettingsError } from "@noli/contracts";
+import { AccountId } from "@noli/contracts/accounts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { ServerSettingsError } from "@noli/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";

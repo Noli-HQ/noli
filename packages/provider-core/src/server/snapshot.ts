@@ -1,8 +1,6 @@
-import type {
-  ProviderUsageLimitsUpdate,
-  ServerProvider,
-  ServerSettingsError,
-} from "@noli/contracts";
+import type { ProviderUsageLimitsUpdate } from "@noli/contracts/providerUsageLimits";
+import type { ServerProvider } from "@noli/contracts/server";
+import type { ServerSettingsError } from "@noli/contracts/settings";
 import type * as Effect from "effect/Effect";
 import type * as Stream from "effect/Stream";
 import type { ProviderMaintenanceCapabilities } from "./maintenance.ts";

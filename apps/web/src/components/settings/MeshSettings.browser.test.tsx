@@ -1,6 +1,8 @@
 import { type EnvironmentPresentation } from "@noli/client-runtime/connection";
-import type { MeshPresence, MeshStatus } from "@noli/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import type { MeshStatus } from "@noli/contracts/mesh";
+import type { MeshPresence } from "@noli/contracts/meshPresence";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useId, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";

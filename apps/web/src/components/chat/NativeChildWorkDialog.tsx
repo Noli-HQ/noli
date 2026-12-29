@@ -1,10 +1,9 @@
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   OrchestrationV2GetNativeChildWorkResult,
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
-  ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import { T, useGT } from "gt-react";
 import { GhostIcon } from "../brand/GhostIcon";
 import { useState } from "react";

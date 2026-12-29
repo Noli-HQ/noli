@@ -12,22 +12,19 @@ import {
   selectProjectGroupingSettings,
 } from "@noli/client-runtime/state/project-grouping";
 import { formatConjunctionList } from "@noli/client-runtime/list-format";
-import {
-  AccountId,
-  accountInstanceId,
-  type EnvironmentId,
-  type EnvironmentMachineKind,
-  type FleetUsageBucket,
-  type FleetUsageCost,
-  type FleetUsageCostKind,
-  type FleetUsageGroupBy,
-  type FleetUsagePeriod,
-  type FleetUsagePlanValue,
-  type FleetUsageSummary,
-  ProviderDriverKind,
-  type ScopedThreadRef,
-  ThreadId,
-} from "@noli/contracts";
+import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
+import { type EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { EnvironmentMachineKind, ScopedThreadRef } from "@noli/contracts/environment";
+import type {
+  FleetUsageBucket,
+  FleetUsageCost,
+  FleetUsageCostKind,
+  FleetUsageGroupBy,
+  FleetUsagePeriod,
+  FleetUsagePlanValue,
+  FleetUsageSummary,
+} from "@noli/contracts/fleetUsage";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { formatCount, formatTokens, formatUsd } from "@noli/shared/usageFormat";
 import * as Schema from "effect/Schema";
 import { msg, part, plural, T, useGT, useLocale, useMessages } from "gt-react";

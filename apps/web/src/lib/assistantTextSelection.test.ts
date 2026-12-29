@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  ASSISTANT_CITATION_CONTEXT_LENGTH,
-  EnvironmentId,
-  MessageId,
-  ThreadId,
-} from "@noli/contracts";
+import { ASSISTANT_CITATION_CONTEXT_LENGTH } from "@noli/contracts/assistantCitations";
+import { EnvironmentId, MessageId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   formatAssistantCitationHref,
   parseAssistantCitationHref,

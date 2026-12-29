@@ -1,4 +1,4 @@
-import { IssueTrackerKind } from "@noli/contracts";
+import { IssueTrackerKind } from "@noli/contracts/issue";
 
 export const LINEAR_KIND = IssueTrackerKind.make("linear");
 export const LINEAR_HOST = "linear.app";

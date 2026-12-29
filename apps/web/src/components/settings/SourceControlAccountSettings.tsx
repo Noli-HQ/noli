@@ -1,4 +1,5 @@
-import type { EnvironmentId, SourceControlProviderAuth } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { SourceControlProviderAuth } from "@noli/contracts/sourceControl";
 import { EyeIcon, EyeOffIcon } from "lucide-react";
 import { useState } from "react";
 import { T, useGT, Var } from "gt-react";

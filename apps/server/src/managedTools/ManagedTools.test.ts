@@ -1,11 +1,7 @@
-import {
-  isQualifiedDriver,
-  type ManagedToolOperation,
-  type ManagedToolsState,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-} from "@noli/contracts";
+import type { ManagedToolOperation, ManagedToolsState } from "@noli/contracts/managedTools";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { isQualifiedDriver } from "@noli/contracts/qualifiedDrivers";
+import type { ServerProvider } from "@noli/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import { DEFAULT_FEED_BASES, PRODUCTION_PUBLIC_KEY } from "@noli/shared/updateManifest";
 import * as Deferred from "effect/Deferred";

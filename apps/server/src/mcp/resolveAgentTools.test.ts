@@ -1,10 +1,7 @@
-import {
-  DEFAULT_SERVER_SETTINGS,
-  ProjectId,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerSettings,
-} from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@noli/contracts/settings";
 import { isAgentMcpServerOff } from "@noli/shared/agentTools";
 import { describe, expect, it } from "vite-plus/test";
 

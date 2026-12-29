@@ -1,4 +1,4 @@
-import { resolveEnvironmentMachineKind } from "@noli/contracts";
+import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 import { msg, T, useGT, useMessages } from "gt-react";
 
 import {

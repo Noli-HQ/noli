@@ -1,4 +1,4 @@
-import type { ProviderOptionDescriptor } from "@noli/contracts";
+import type { ProviderOptionDescriptor } from "@noli/contracts/model";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildTraitsTriggerDisplay, getDescriptorStringValue } from "./modelTraits.ts";

@@ -1,4 +1,4 @@
-import { EnvironmentId, ForwardCompatibleArray } from "@noli/contracts";
+import { EnvironmentId, ForwardCompatibleArray } from "@noli/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

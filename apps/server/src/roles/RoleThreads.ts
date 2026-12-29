@@ -1,8 +1,6 @@
-import {
-  type ModelSelection,
-  OrchestratorMcpDelegationModelRole,
-  type ThreadId,
-} from "@noli/contracts";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { OrchestratorMcpDelegationModelRole } from "@noli/contracts/orchestratorMcp";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

@@ -1,24 +1,32 @@
 import {
-  type ChatAttachment,
   type CommandId,
-  IsoDateTime,
   type MessageId,
-  type ModelSelection,
-  type OrchestrationV2Command,
-  type OrchestrationV2LinkedSender,
-  type OrchestrationV2Notification,
-  type OrchestrationV2StoredEvent,
-  type OrchestrationV2ThreadProjection,
   type ProjectId,
-  type ProviderApprovalDecision,
-  type ProviderInteractionMode,
-  type ProviderUserInputAnswers,
   type RunId,
   type ScheduledTaskId,
-  type RuntimeMode,
+  IsoDateTime,
   RuntimeRequestId,
   ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2LinkedSender,
+  OrchestrationV2Notification,
+  OrchestrationV2RemoteTaskChild,
+  OrchestrationV2Run,
+  OrchestrationV2ServerCommand,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
+import type {
+  ProviderApprovalDecision,
+  ProviderInteractionMode,
+  ProviderUserInputAnswers,
+  RuntimeMode,
+} from "@noli/contracts/providerPolicy";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -35,7 +43,7 @@ export interface CommandContext {
   readonly nextMessageId: (prefix: string) => MessageId;
 }
 
-type Built = Effect.Effect<OrchestrationV2Command, StepFailed>;
+type Built = Effect.Effect<OrchestrationV2ServerCommand, StepFailed>;
 
 interface CommandBuilderBase {
   readonly _tag: "CommandBuilder";
@@ -114,6 +122,7 @@ interface SendOptions {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly notification?: OrchestrationV2Notification;
   readonly explicitQueue?: true;
+  readonly outputSchema?: OrchestrationV2Run["outputSchema"];
 }
 
 const dispatchMessage = (
@@ -141,6 +150,7 @@ const dispatchMessage = (
   ...(options.scheduledTaskId === undefined ? {} : { scheduledTaskId: options.scheduledTaskId }),
   ...(options.notification === undefined ? {} : { notification: options.notification }),
   ...(options.explicitQueue === undefined ? {} : { explicitQueue: options.explicitQueue }),
+  ...(options.outputSchema === undefined ? {} : { outputSchema: options.outputSchema }),
   dispatchMode,
   createdBy: options.createdBy ?? "user",
   creationSource: options.creationSource ?? "web",
@@ -148,7 +158,7 @@ const dispatchMessage = (
 
 const quote = (text: string) => JSON.stringify(clip(text, 28));
 
-/** Builders for `OrchestrationV2Command`s that fill ids and defaults from the story. */
+/** Builders for server commands that fill ids and defaults from the story. */
 export const Thread = {
   ref: (id: string): ThreadId => ThreadId.make(id.startsWith("thread:") ? id : `thread:${id}`),
 
@@ -161,6 +171,10 @@ export const Thread = {
       readonly interactionMode?: ProviderInteractionMode;
       readonly branch?: string;
       readonly worktreePath?: string;
+      readonly importedNativeThread?: Extract<
+        OrchestrationV2Command,
+        { type: "thread.create" }
+      >["importedNativeThread"];
     } = {},
   ): CommandBuilder => ({
     _tag: "CommandBuilder",
@@ -178,6 +192,9 @@ export const Thread = {
         interactionMode: options.interactionMode ?? "default",
         branch: options.branch ?? null,
         worktreePath: options.worktreePath ?? null,
+        ...(options.importedNativeThread === undefined
+          ? {}
+          : { importedNativeThread: options.importedNativeThread }),
         createdBy: "user",
         creationSource: "web",
       }),
@@ -195,13 +212,13 @@ export const Thread = {
 
   continue: (threadId: ThreadId): CommandBuilder => ({
     _tag: "CommandBuilder",
-    label: "resume last interrupted run",
+    label: "resume last interrupted or failed run",
     threadId,
     build: Effect.fn("Story.Thread.continue")(function* (ctx, tid) {
       const { runs } = yield* projectionOf(ctx.orchestrator, tid);
       const source = yield* orFail(
-        runs.findLast((run) => run.status === "interrupted"),
-        `Thread.continue: ${tid} has no interrupted run`,
+        runs.findLast((run) => run.status === "interrupted" || run.status === "failed"),
+        `Thread.continue: ${tid} has no interrupted or failed run`,
       );
       return {
         ...dispatchMessage(ctx, tid, "continue", "", { type: "start_immediately" }, {}),
@@ -489,6 +506,21 @@ export const Thread = {
     }),
   }),
 
+  autoSettle: (threadId: ThreadId): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: "thread.auto-settle",
+    threadId,
+    build: Effect.fn("Story.Thread.autoSettle")(function* (ctx, tid) {
+      const { thread } = yield* projectionOf(ctx.orchestrator, tid);
+      return {
+        type: "thread.auto-settle" as const,
+        commandId: ctx.nextCommandId("auto-settle"),
+        threadId: tid,
+        snapshotAt: thread.updatedAt,
+      };
+    }),
+  }),
+
   unsettle: (threadId: ThreadId): CommandBuilder => ({
     _tag: "CommandBuilder",
     label: "thread.unsettle",
@@ -508,6 +540,7 @@ export const Thread = {
     task: string,
     options: {
       readonly as?: ThreadId;
+      readonly remoteChild?: OrchestrationV2RemoteTaskChild;
       readonly completionWake?: "always" | "settled_only";
     } = {},
   ): CommandBuilder => {
@@ -523,17 +556,28 @@ export const Thread = {
             message: `Thread.delegate: ${tid} has no run with a root node`,
           });
         }
-        return {
-          type: "delegated_task.request" as const,
+        const request = {
           commandId: ctx.nextCommandId("delegate"),
           parentThreadId: tid,
           parentRunId: parentRun.id,
           parentNodeId: parentRun.rootNodeId,
           task,
           modelSelection: ctx.defaultModel,
+          completionWake: options.completionWake ?? "always",
+        } as const;
+        if (options.remoteChild !== undefined) {
+          return {
+            ...request,
+            type: "delegated_task.remote.request" as const,
+            driver: ProviderDriverKind.make("remote"),
+            remoteChild: options.remoteChild,
+          };
+        }
+        return {
+          ...request,
+          type: "delegated_task.request" as const,
           runtimeMode: "full-access" as const,
           interactionMode: "default" as const,
-          completionWake: options.completionWake ?? "always",
           createdBy: "agent" as const,
           creationSource: "mcp" as const,
         };
@@ -552,6 +596,25 @@ export const Thread = {
           }),
     };
   },
+
+  completeRemoteDelegated: (
+    parentThreadId: ThreadId,
+    index: number,
+    remoteResultRunId: RunId,
+    result: string,
+  ): CommandBuilder =>
+    delegatedTaskCommand("completeRemote", parentThreadId, index, (ctx, projection, taskId) =>
+      Effect.succeed({
+        type: "delegated_task.remote.complete" as const,
+        commandId: ctx.nextCommandId("complete-remote"),
+        parentThreadId: projection.thread.id,
+        taskId,
+        status: "completed" as const,
+        result,
+        remoteResultRunId,
+        stoppedThere: "ran-out" as const,
+      }),
+    ),
 
   acknowledgeDelegated: (parentThreadId: ThreadId, child: ThreadId | number = 0): CommandBuilder =>
     delegatedTaskCommand("acknowledge", parentThreadId, child, (ctx, projection, taskId) =>
@@ -815,7 +878,7 @@ export const Thread = {
       readonly worktreePath?: string | null;
       readonly expectedWorktreePath?: string | null;
       readonly expectedEmpty?: boolean;
-      readonly continuation?: { readonly text: string } | "resume";
+      readonly continuation?: "resume";
     },
   ): CommandBuilder => ({
     _tag: "CommandBuilder",
@@ -824,14 +887,14 @@ export const Thread = {
     build: Effect.fn("Story.Thread.updateMetadata")(function* (ctx, tid) {
       const { continuation, ...rest } = fields;
       const input =
-        continuation === "resume"
-          ? {
+        continuation === undefined
+          ? undefined
+          : {
               resumeRunId: yield* orFail(
                 activeRunId(yield* projectionOf(ctx.orchestrator, tid)),
-                "thread.metadata.update: no run to resume",
+                "thread.metadata.update: no run to continue",
               ),
-            }
-          : continuation;
+            };
       return {
         type: "thread.metadata.update",
         commandId: ctx.nextCommandId("metadata"),
@@ -846,7 +909,7 @@ export const Thread = {
 };
 
 function delegatedTaskCommand(
-  action: "acknowledge" | "dispose",
+  action: "acknowledge" | "dispose" | "completeRemote",
   parentThreadId: ThreadId,
   child: ThreadId | number,
   build: (

@@ -21,6 +21,16 @@ import {
 
 export { shouldBundleCliDependency };
 
+const sourceDir = NodePath.join(import.meta.dirname, "src");
+const serverAssets = Object.fromEntries(
+  NodeFS.globSync("**/*.raw.{html,js,mjs,cjs}", { cwd: sourceDir })
+    .sort()
+    .map((file) => [
+      file.replaceAll("\\", "/"),
+      NodeFS.readFileSync(NodePath.join(sourceDir, file), "utf8"),
+    ]),
+);
+
 const repoEnv = loadRepoEnv();
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
 const benchmarkModulePath = NodePath.join(
@@ -125,11 +135,12 @@ export default mergeConfig(
         },
       ],
       // SEA embeds one entry; expose the workers as hidden subcommands.
+      // Desktop precompiles server.mjs. Shared chunks can also be named server-<hash>.mjs.
       entry: packBootstrap
         ? ["src/bin.ts"]
         : packExecutable
           ? ["src/binMain.ts"]
-          : ["src/bin.ts", "src/claude-history-worker.ts"],
+          : ["src/bin.ts", "src/claude-history-worker.ts", "src/server.ts"],
       outDir: packBootstrap ? "dist-exe" : packExecutable ? cliAssetDir : "dist",
       sourcemap: !packExecutable,
       // V8 keeps every loaded module's source resident.
@@ -171,6 +182,13 @@ export default mergeConfig(
         js: "#!/usr/bin/env node\n",
       },
       define: {
+        __NOLI_SERVER_ASSETS__: JSON.stringify(serverAssets),
+        __NOLI_PI_MCP_EXTENSION__: JSON.stringify(
+          NodeFS.readFileSync(
+            new URL("../../packages/provider-pi/src/server/mcpExtension.ts", import.meta.url),
+            "utf8",
+          ),
+        ),
         __NOLI_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __NOLI_BUILD_RELAY_URL__: JSON.stringify(repoEnv.NOLI_RELAY_URL?.trim() ?? ""),
         __NOLI_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(

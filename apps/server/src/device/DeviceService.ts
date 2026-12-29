@@ -1,3 +1,4 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import {
   type DeviceActionInput,
   type DeviceCloseInput,
@@ -5,31 +6,30 @@ import {
   type DeviceDetail,
   type DeviceDetailInput,
   type DeviceError,
-  DeviceHostId,
-  DeviceId,
-  DeviceHostUnavailableError,
-  DeviceNotFoundError,
-  DeviceOperationError,
   type DeviceOpenInput,
   type DevicePlatform,
-  DevicePlatformUnavailableError,
   type DeviceServiceState,
   type DeviceSession,
   type DeviceShutdownInput,
   type DeviceSummary,
   type DeviceEasAccount,
-  DeviceEasAccountError,
   type DeviceEasAccountInput,
   type DeviceSimlockIdentity,
-  DeviceSimlockIdentityError,
   type DeviceSimlockIdentityInput,
   type DeviceHostConfig,
   type EasDeviceHostConfig,
   type SimlockDeviceHostConfig,
+  DeviceHostId,
+  DeviceId,
+  DeviceHostUnavailableError,
+  DeviceNotFoundError,
+  DeviceOperationError,
+  DevicePlatformUnavailableError,
+  DeviceEasAccountError,
+  DeviceSimlockIdentityError,
   LOCAL_DEVICE_HOST_ID,
   LOCAL_DEVICE_HOST_LABEL,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/device";
 import { extractPng } from "@noli/shared/png";
 import * as FileSystem from "effect/FileSystem";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@noli/shared/nodeRuntime";
@@ -1080,6 +1080,13 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           );
           const closing =
             input.deviceId === undefined ? inScope : sessionsOpenedBy(inScope, input.deviceId);
+          if (input.shutdown && closing.length === 0)
+            return yield* new DeviceOperationError({
+              operation:
+                "session lookup (no matching session in this thread, so no shutdown was attempted)",
+              reason: "command_failed",
+              cause: { hostId: input.hostId, deviceId: input.deviceId },
+            });
           const ending = input.shutdown
             ? state.sessions.filter((session) =>
                 closing.some(
@@ -1765,13 +1772,9 @@ export const make = Effect.gen(function* () {
   const configuredHosts = (value: {
     readonly easDeviceHosts: ReadonlyArray<EasDeviceHostConfig>;
     readonly simlockDeviceHosts: ReadonlyArray<SimlockDeviceHostConfig>;
-    readonly simlockDeviceHostsEnabled: boolean;
   }): ReadonlyArray<DeviceHostConfig> => {
     const hosts: Array<DeviceHostConfig> = [];
-    for (const host of [
-      ...value.easDeviceHosts,
-      ...(value.simlockDeviceHostsEnabled ? value.simlockDeviceHosts : []),
-    ]) {
+    for (const host of [...value.easDeviceHosts, ...value.simlockDeviceHosts]) {
       if (!hosts.some((existing) => existing.id === host.id)) hosts.push(host);
     }
     return hosts;

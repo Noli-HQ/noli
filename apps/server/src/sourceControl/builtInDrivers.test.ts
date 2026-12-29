@@ -1,21 +1,19 @@
 import { routeDriver } from "./routeDriver.ts";
 import { makeCheckoutResolver, resolveAccount } from "./accountRouting.ts";
 import { checkoutScope, checkoutProject, profileSettings } from "./profileEnvironment.ts";
+import { AccountId, type SourceControlProfileKind } from "@noli/contracts/accounts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { IssueTrackerKind } from "@noli/contracts/issue";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@noli/contracts/settings";
 import {
-  AccountId,
+  SourceControlProviderKind,
   SourceControlProviderError,
-  IssueTrackerKind,
-  ProjectId,
-  DEFAULT_SERVER_SETTINGS,
-  type SourceControlProfileKind,
-  type ServerSettings,
-} from "@noli/contracts";
+} from "@noli/contracts/sourceControl";
 import * as Stream from "effect/Stream";
 import { checkoutProfile } from "@noli/source-control-core/server/SourceControlHost";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { SourceControlProviderKind } from "@noli/contracts";
 import * as SourceControlRateLimit from "@noli/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@noli/source-control-testing/TestSourceControlHost";
 import { fakeSourceControlDriverInstance } from "@noli/source-control-testing/fakeSourceControlDriver";
@@ -24,7 +22,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as BuiltInDrivers from "./builtInDrivers.ts";
 import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";

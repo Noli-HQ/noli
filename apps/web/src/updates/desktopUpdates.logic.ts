@@ -4,7 +4,7 @@ import type {
   DesktopUpdateOffer,
   DesktopUpdatePhase,
   DesktopUpdateView,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopUpdate";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";

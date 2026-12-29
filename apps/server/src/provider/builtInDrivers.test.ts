@@ -1,4 +1,4 @@
-import { DEV_DRIVERS, QUALIFIED_DRIVERS } from "@noli/contracts";
+import { DEV_DRIVERS, QUALIFIED_DRIVERS } from "@noli/contracts/qualifiedDrivers";
 import { describe, expect, it } from "vite-plus/test";
 
 import { BUILT_IN_DRIVERS, BUILT_IN_USAGE_DRIVERS } from "./builtInDrivers.ts";

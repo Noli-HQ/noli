@@ -10,28 +10,29 @@ import {
 } from "./ProviderTextDeltaCoalescer.ts";
 import {
   CheckpointId,
-  CodexSettings,
   EnvironmentId,
   MessageId,
-  type ModelSelection,
   NodeId,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ProviderTurn,
-  type OrchestrationV2RuntimeRequest,
-  type ProviderApprovalDecision,
-  ProviderInstanceId,
   ProviderSessionId,
-  ProviderSetupError,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
-  ServerSettingsError,
   ThreadId,
   TurnItemId,
-  type ServerProviderModel,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2RuntimeRequest,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
+import type { ServerProviderModel } from "@noli/contracts/server";
+import { CodexSettings, ServerSettingsError } from "@noli/contracts/settings";
 import { assert, describe, it } from "@effect/vitest";
 import * as CodexError from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
@@ -50,7 +51,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 import * as AdapterHarness from "@noli/provider-testing/adapterHarness";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
@@ -1771,6 +1772,20 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it("passes only Codex command server variables after merging the thread environment", () => {
+    const allowed = { HOME: "home", Path: "bin", LANG: "C" };
+    assert.deepEqual(
+      CodexAdapter.codexMcpServerEnvironment({
+        ...allowed,
+        GH_TOKEN: "private",
+        OPENAI_API_KEY: "private",
+        NODE_OPTIONS: "private",
+        CUSTOM_THREAD_VALUE: "private",
+      }),
+      allowed,
+    );
+  });
+
   it.effect("adds session MCP servers, stdio thread ids, user MCP servers and skill switches", () =>
     Effect.gen(function* () {
       const scenario = "launch-mcp-servers";
@@ -1866,10 +1881,8 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         args: [],
         env: { NOLI_THREAD_ID: `thread-${scenario}`, NOLI_MCP_SERVER: "1" },
       });
-      assert.deepEqual(config["mcp_servers.switched"], {
-        url: "https://example.com/mcp",
-        http_headers: {},
-      });
+      assert.notProperty(config, "mcp_servers.switched");
+      assert.notProperty(config, "mcp_servers.remote");
       assert.equal(config["mcp_servers.remote.enabled"], false);
       assert.deepEqual(config["mcp_servers.linear"], {
         url: "https://mcp.linear.app/mcp",
@@ -2900,7 +2913,9 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
     Buffer.from(box("ftyp", "isom\0\0\0\0") + box("mdat") + box("moov", tracks));
 
   it.effect.each([
-    { name: "mislabeled.wav", bytes: webp, wavSize: audioBudget, native: 1, noAudio: false },
+    // The largest PCM16 WAV whose data URL fits Codex's 52,428,800 characters, and the next one.
+    { name: "mislabeled.wav", bytes: webp, wavSize: 39_321_582, native: 1, noAudio: false },
+    { name: "url-limit.wav", bytes: webp, wavSize: 39_321_584, native: 0, noAudio: false },
     { name: "over-budget.mp3", bytes: mp3, wavSize: audioBudget, native: 0, noAudio: false },
     { name: "music.MP3", bytes: mp3, wavSize: 46, native: 0, noAudio: true },
     {
@@ -2934,7 +2949,7 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
         const wavPath = resolveAttachmentPath({ attachmentsDir, attachment: wav })!;
         const otherPath = resolveAttachmentPath({ attachmentsDir, attachment: file })!;
         const header = Buffer.from(
-          "524946460000000057415645666d74201000000001000100803e0000007d0000020010006461746100000000",
+          "524946460000000057415645666d74201000000001000100c05d000080bb0000020010006461746100000000",
           "hex",
         );
         header.writeUInt32LE(wavSize - 8, 4);
@@ -7095,7 +7110,7 @@ describe("CodexAdapter native goals", () => {
 });
 
 describe("CodexAdapter file-change approval paths", () => {
-  type FileUpdateChange = CodexSchema.V2ItemStartedNotification__FileUpdateChange;
+  type FileUpdateChange = CodexSchema.V2FileUpdateChange;
   const addA: FileUpdateChange = { path: "/w/a.ts", kind: { type: "add" }, diff: "export {};" };
   const updateB: FileUpdateChange = {
     path: "/w/b.ts",

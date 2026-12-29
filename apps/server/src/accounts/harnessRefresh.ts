@@ -1,5 +1,5 @@
 /** What each harness gives the account refresher; a leaf, so the handlers and the refresher share it. */
-import type { AccountId } from "@noli/contracts";
+import type { AccountId } from "@noli/contracts/accounts";
 import type * as Duration from "effect/Duration";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

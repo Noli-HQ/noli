@@ -1,9 +1,7 @@
-import {
-  ProjectId,
-  type PullRequestRef,
-  type RepositoryIdentity,
-  type ThreadPullRequestKey,
-} from "@noli/contracts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@noli/contracts/environment";
+import type { PullRequestRef } from "@noli/contracts/pullRequest";
+import type { ThreadPullRequestKey } from "@noli/contracts/threadPullRequest";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { normalizeThreadPullRequestKey } from "../sourceControl/threadPullRequests.ts";
 

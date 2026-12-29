@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
-import { DEFAULT_TERMINAL_ID, TERMINAL_WRITE_MAX_LENGTH, ThreadId } from "@noli/contracts";
+import { ThreadId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_TERMINAL_ID, TERMINAL_WRITE_MAX_LENGTH } from "@noli/contracts/terminal";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

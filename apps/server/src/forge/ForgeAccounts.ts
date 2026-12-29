@@ -8,15 +8,15 @@ import {
   type AccountForgeKind,
   type AccountId,
   type AccountRecord,
-  AccountSignInError,
   type AccountSignInPrompt,
-  FORGE_DEFAULT_HOSTS,
   type ForgeActingAccount,
   type ForgeActingAccountInput,
+  AccountSignInError,
+  FORGE_DEFAULT_HOSTS,
   forgeDeviceSignInAvailable,
   forgeAuthority,
   isAccountForgeKind,
-} from "@noli/contracts";
+} from "@noli/contracts/accounts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { readSourceControlHostSettings } from "@noli/source-control-core/shared/definition";
 import * as GitHubClient from "@noli/source-control-github/shared/definition";

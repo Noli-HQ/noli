@@ -1,4 +1,5 @@
-import type { OrchestrationV2RunStatus, RunId } from "@noli/contracts";
+import type { RunId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2RunStatus } from "@noli/contracts/orchestrationV2";
 import {
   backgroundWorkHoldsCompletion,
   monitorHoldsWakeCompletion,

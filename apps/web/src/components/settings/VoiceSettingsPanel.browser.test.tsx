@@ -3,11 +3,8 @@ import {
   PrimaryConnectionTarget,
   type PreparedConnection,
 } from "@noli/client-runtime/connection";
-import {
-  EnvironmentId,
-  type EnvironmentSpeechModel,
-  type EnvironmentSpeechStatus,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "@noli/contracts/speech";
 import { useState } from "react";
 import type { VoiceInputState } from "@noli/client-runtime/voice-input";
 import { expect, it, vi } from "vite-plus/test";

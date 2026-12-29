@@ -1,12 +1,12 @@
+import { ForwardCompatibleOptional } from "@noli/contracts/baseSchemas";
+import { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import {
-  EnvironmentMachineKind,
-  ForwardCompatibleOptional,
   MeshClientKind,
-  type MeshPresence as MeshPresenceSnapshot,
-  type MeshStatus,
   meshControllerRole,
   meshServerReach,
-} from "@noli/contracts";
+  type MeshPresence as MeshPresenceSnapshot,
+} from "@noli/contracts/meshPresence";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

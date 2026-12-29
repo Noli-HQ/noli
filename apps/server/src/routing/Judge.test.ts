@@ -1,14 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import {
-  AccountId,
-  accountInstanceId,
-  type ModelSelection,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  TextGenerationError,
-  type UsageTokenTotals,
-} from "@noli/contracts";
+import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
+import { TextGenerationError } from "@noli/contracts/git";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { UsageTokenTotals } from "@noli/contracts/usage";
 import type { ProviderInstance } from "@noli/provider-core/server/driver";
 import * as TextGenerationOperations from "@noli/provider-core/server/textGenerationOperations";
 import * as Deferred from "effect/Deferred";

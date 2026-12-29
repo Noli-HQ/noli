@@ -3,7 +3,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as GlobalFlag from "effect/cli/GlobalFlag";
+import * as Prompt from "effect/cli/Prompt";
 import * as CliError from "effect/cli/CliError";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
@@ -47,7 +50,7 @@ const stepText = (version: string): Record<HeadlessUpdate.UpdateStep, string> =>
   unpack: "Unpacking and checking it...",
   switch: `Switching ~/.local/lib/noli/current to ${version}...`,
   restart: "Restarting the Noli service...",
-  health: `Waiting for the server to report ${version} (up to ${Duration.toMinutes(HeadlessUpdate.HEALTH_TIMEOUT)} minutes; a first start may migrate the database)...`,
+  health: `Waiting for the server to report ${version} (allow ${Duration.toMinutes(HeadlessUpdate.HEALTH_TIMEOUT)} minutes, plus up to ${Duration.toHours(HeadlessUpdate.STARTUP_LIMIT)} hours for database migration)...`,
 });
 
 /** Asks in a terminal; elsewhere only `--yes` answers. */

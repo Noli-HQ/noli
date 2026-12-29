@@ -4,11 +4,11 @@
  * `DesktopUpdates.ts`, so these decisions are testable without Electron.
  */
 import type {
-  DesktopAppUpdateStatus,
   DesktopUpdateInstallResult,
   DesktopUpdatePhase,
   DesktopUpdateView,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopUpdate";
+import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

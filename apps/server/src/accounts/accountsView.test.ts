@@ -1,11 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import {
-  AccountId,
-  type AccountRecord,
-  type AccountsView,
-  type FleetPeerStatus,
-  type FleetSyncStatus,
-} from "@noli/contracts";
+import { AccountId, type AccountRecord, type AccountsView } from "@noli/contracts/accounts";
+import type { FleetPeerStatus, FleetSyncStatus } from "@noli/contracts/fleet";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";

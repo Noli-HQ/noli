@@ -1,8 +1,5 @@
-import {
-  ProviderSetupError,
-  type ProviderAuthMethod,
-  type ProviderInstanceId,
-} from "@noli/contracts";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ProviderSetupError, type ProviderAuthMethod } from "@noli/contracts/providerSetup";
 import * as ProviderAuthFlow from "@noli/provider-core/server/providerAuthFlow";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as Deferred from "effect/Deferred";
@@ -55,6 +52,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     readonly binaryPath: string;
     /** The instance's own home; an API-key login and sign-out run here. */
     readonly homePath: string;
+    readonly sqliteHomePath?: string | undefined;
     readonly launchArgs?: string | undefined;
     readonly environment?: NodeJS.ProcessEnv | undefined;
   };
@@ -76,7 +74,13 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     });
 
   const openClient = (operation: string, homePath: string) =>
-    withCodexAppServerClient({ ...options.launch, homePath, cwd: process.cwd() }).pipe(
+    withCodexAppServerClient({
+      ...options.launch,
+      homePath,
+      sqliteHomePath:
+        homePath === options.launch.homePath ? options.launch.sqliteHomePath : undefined,
+      cwd: process.cwd(),
+    }).pipe(
       Effect.map(({ client }) => client),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.mapError((cause) =>

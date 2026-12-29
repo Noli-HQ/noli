@@ -1,13 +1,15 @@
+import type {
+  AccountId,
+  AccountRecord,
+  AccountRenewer,
+  AccountsView,
+} from "@noli/contracts/accounts";
 import {
-  type AccountId,
-  type AccountRecord,
-  type AccountRenewer,
-  type AccountsView,
   FLEET_SECRETS_DOMAIN,
   type FleetDomainGrant,
   type FleetPeerStatus,
   type FleetSyncStatus,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import type * as SqlError from "effect/sql/SqlError";

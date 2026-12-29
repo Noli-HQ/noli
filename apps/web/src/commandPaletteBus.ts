@@ -1,4 +1,5 @@
-import type { EnvironmentId, PullRequestLinkedThreadsResult } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { PullRequestLinkedThreadsResult } from "@noli/contracts/pullRequest";
 
 import type { DraftId } from "./composerDraftStore";
 import {

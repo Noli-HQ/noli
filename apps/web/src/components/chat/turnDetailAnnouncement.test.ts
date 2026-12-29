@@ -1,4 +1,5 @@
-import { MessageId, RunId, type ScreenReaderAnnouncements } from "@noli/contracts";
+import { MessageId, RunId } from "@noli/contracts/baseSchemas";
+import type { ScreenReaderAnnouncements } from "@noli/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { TimelineEntry, WorkLogEntry } from "../../session-logic";

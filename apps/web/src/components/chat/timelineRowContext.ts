@@ -2,23 +2,23 @@ import type { ProviderMentionSkill } from "@noli/client-runtime/providerSkills";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type { SideThreadOpenIntent } from "@noli/client-runtime/side-thread";
 import type { ThreadRunSummary } from "@noli/client-runtime/state/models";
-import type {
-  ProviderApprovalDecision,
-  ResponseContextRecord,
-  RuntimeRequestId,
-  WorktreeSetupSnapshot,
-} from "@noli/contracts";
 import {
+  type RuntimeRequestId,
   type EnvironmentId,
   type MessageId,
-  type OrchestrationV2TurnItem,
   type RunAttemptId,
-  type ScopedThreadRef,
   type RunId,
-  ThreadId,
   type TurnItemId,
-} from "@noli/contracts";
-import type { AsyncResult, Atom } from "effect/reactivity";
+  ThreadId,
+} from "@noli/contracts/baseSchemas";
+import type { AssistantCitation } from "@noli/contracts/assistantCitations";
+import type { ResponseContextRecord } from "@noli/contracts/composerContext";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { OrchestrationV2TurnItem } from "@noli/contracts/orchestrationV2";
+import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
+import type { WorktreeSetupSnapshot } from "@noli/contracts/worktreeSetup";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
 import type { CommandOutputView } from "@noli/client-runtime/state/command-output";
 import type { WorkflowOpening } from "@noli/client-runtime/state/subagentRuntime";
 import { createContext, type MouseEvent, type ReactNode } from "react";
@@ -39,6 +39,9 @@ import { type HandoffTimelineRun } from "./V2LifecycleRow";
  * from the environment; the guest page reads them through its own routes.
  */
 export interface TurnItemSource {
+  readonly media?: (item: OrchestrationV2TurnItem) => ReactNode;
+  readonly outputImage?: (itemId: TurnItemId, index: number) => ReactNode;
+  readonly inlineDiff?: boolean;
   readonly detail: TurnItemDetailSource;
   /** Unset where output does not stream: a command row then shows the output its detail holds. */
   readonly commandOutput?: (target: {
@@ -54,6 +57,8 @@ export interface TimelineRowSharedState {
   onRespondToApproval:
     | ((requestId: RuntimeRequestId, decision: ProviderApprovalDecision) => Promise<unknown>)
     | undefined;
+  onCiteAssistantText: ((citation: AssistantCitation) => boolean) | undefined;
+  onAskAssistantTextInSideChat: ((citation: AssistantCitation) => boolean) | undefined;
   citationRequest: AssistantCitationTarget | null;
   /** Absent hides "Reply", as in the guest view. */
   onReplyToResponse: ((response: ResponseContextRecord) => boolean) | undefined;
@@ -61,11 +66,14 @@ export interface TimelineRowSharedState {
   timestampFormat: TimestampFormat;
   routeThreadKey: string;
   threadRef: ScopedThreadRef | null;
+  readAloudEnabled: boolean;
   markdownCwd: string | undefined;
   resolvedTheme: "light" | "dark";
   workspaceRoot: string | undefined;
   /** Bare commands on this host run in cmd or PowerShell. */
   windowsHost?: boolean;
+  /** The host's `windowsDrivePaths` capability; on `false` a prose `C:\x` is read aloud as written. */
+  windowsDrivePaths?: boolean | undefined;
   skills: ReadonlyArray<ProviderMentionSkill>;
   runs: ReadonlyArray<HandoffTimelineRun>;
   activeThreadEnvironmentId: EnvironmentId;

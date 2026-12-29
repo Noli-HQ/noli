@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import type { AcpListSessionsResult } from "@noli/contracts";
+import type { AcpListSessionsResult } from "@noli/contracts/acpSessions";
 import * as Effect from "effect/Effect";
 
 import { makeLocalAcpSessionPages } from "./server/sessionPages.ts";

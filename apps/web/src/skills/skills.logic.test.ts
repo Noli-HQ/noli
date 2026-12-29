@@ -1,4 +1,4 @@
-import type { SkillEntry } from "@noli/contracts";
+import type { SkillEntry } from "@noli/contracts/skills";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

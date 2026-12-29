@@ -1,17 +1,12 @@
 import { RegistryContext } from "@effect/atom-react";
-import {
-  type AccountRecord,
-  AccountId,
-  accountInstanceId,
-  DEFAULT_UNIFIED_SETTINGS,
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ProviderAuthState,
-  type ServerProvider,
-  type UnifiedSettings,
-} from "@noli/contracts";
-import { AsyncResult, type Atom } from "effect/reactivity";
+import { type AccountRecord, AccountId, accountInstanceId } from "@noli/contracts/accounts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ProviderAuthState } from "@noli/contracts/providerSetup";
+import type { ServerProvider } from "@noli/contracts/server";
+import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@noli/contracts/settings";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -320,7 +315,7 @@ describe("EnvironmentProviderSettings routing", () => {
 
   it("routes explicit ACP browser authentication consent to the selected environment", async () => {
     await setup();
-    const instanceId = ProviderInstanceId.make("acpRegistry_antigravity");
+    const instanceId = ProviderInstanceId.make("localAcp_antigravity");
     const action = {
       elicitationId: "google-login-1",
       url: "https://accounts.google.com/login",
@@ -330,7 +325,7 @@ describe("EnvironmentProviderSettings routing", () => {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
         [instanceId]: {
-          driver: ProviderDriverKind.make("acpRegistry"),
+          driver: ProviderDriverKind.make("localAcp"),
           enabled: true,
           config: { agentId: "antigravity" },
         },
@@ -340,7 +335,7 @@ describe("EnvironmentProviderSettings routing", () => {
       {
         ...provider(),
         instanceId,
-        driver: ProviderDriverKind.make("acpRegistry"),
+        driver: ProviderDriverKind.make("localAcp"),
         auth: { status: "unauthenticated", action },
       },
     ]);
@@ -362,7 +357,7 @@ describe("EnvironmentProviderSettings routing", () => {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
         [instanceId]: {
-          driver: ProviderDriverKind.make("acpRegistry"),
+          driver: ProviderDriverKind.make("localAcp"),
           enabled: true,
           displayName: "Antigravity",
           config: { source: "local", commandPath: "/path/to/acp-agent", commandArgs: ["acp"] },
@@ -373,7 +368,7 @@ describe("EnvironmentProviderSettings routing", () => {
       {
         ...provider(),
         instanceId,
-        driver: ProviderDriverKind.make("acpRegistry"),
+        driver: ProviderDriverKind.make("localAcp"),
         displayName: "Antigravity",
       },
     ]);
@@ -394,7 +389,7 @@ describe("EnvironmentProviderSettings instance removal", () => {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
         [instanceId]: {
-          driver: ProviderDriverKind.make("acpRegistry"),
+          driver: ProviderDriverKind.make("localAcp"),
           enabled: true,
           displayName: "Antigravity",
           config: { source: "local", commandPath: "/path/to/acp-agent", commandArgs: ["acp"] },

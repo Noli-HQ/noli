@@ -5,17 +5,20 @@ import {
   deriveThreadStructureRuntime,
 } from "@noli/client-runtime/state/thread-execution";
 import { createQuestionHistoryProjector } from "@noli/client-runtime/state/thread-requests";
-import {
-  EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ThreadProjection,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
 import { useRef, useState, type ReactNode } from "react";
 
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { useIncrementalTimelineEntries } from "~/hooks/useIncrementalTimelineEntries";
 import { SideThreadsOpenContext } from "~/hooks/useSideThreadTrigger";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useTheme } from "~/hooks/useTheme";
+import { cn } from "~/lib/utils";
+import { TIMELINE_SELECTION_DRAG_LOCK_CLASS } from "~/lib/timelineSelectionDragLock";
 import { deriveActiveWorkStartedAt, derivePhase } from "~/session-logic";
 import type { ChatFileAttachment } from "~/types";
 
@@ -52,12 +55,18 @@ export function ReadOnlyThreadTimeline(props: {
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
   readonly onFileOpen: (file: ChatFileAttachment) => void;
   readonly renderHtmlRender: (row: Extract<TimelineRow, { kind: "html-render" }>) => ReactNode;
+  readonly emptyDescription?: ReactNode;
+  readonly conversationLabel?: string;
   readonly renderFooter?: (items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>) => ReactNode;
   /** What stands below the timeline, where the composer would. */
-  readonly children: (controls: { readonly scrollToEnd: () => void }) => ReactNode;
+  readonly children: (controls: {
+    readonly scrollToEnd: () => void;
+    readonly scrollToEndShown: boolean;
+  }) => ReactNode;
 }) {
   const { threadKey, projection } = props;
   const listRef = useRef<LegendListRef | null>(null);
+  const composerSlotRef = useRef<HTMLDivElement | null>(null);
   const { resolvedTheme } = useTheme();
   // The rest is what ChatView derives from the same projection.
   const [projectQuestionHistory] = useState(() => createQuestionHistoryProjector());
@@ -84,7 +93,9 @@ export function ReadOnlyThreadTimeline(props: {
     activeThreadKey: threadKey,
     // Not a server thread: new turns follow the end instead of anchoring near the top.
     isServerThread: false,
-    serverProjection: null,
+    detailLoaded: false,
+    conversationRows: [],
+    workRows: [],
     threadStatus: "live",
     activeActivityRun: activityRun,
     activeRunningTurnId: runningRunId,
@@ -95,7 +106,12 @@ export function ReadOnlyThreadTimeline(props: {
   const scrollToEnd = useStableCallback(() => follow.scrollToEnd(true));
   return (
     <>
-      <div className="relative min-h-0 flex-1">
+      <div
+        {...(props.conversationLabel
+          ? workspaceAreaProps("conversation", 1, props.conversationLabel)
+          : {})}
+        className="relative min-h-0 flex-1"
+      >
         <SideThreadsOpenContext value={false}>
           <MessagesTimeline
             listRef={listRef}
@@ -127,6 +143,7 @@ export function ReadOnlyThreadTimeline(props: {
             onAnchorSizeChanged={ignore}
             contentInsetEndAdjustment={0}
             emptyPlaceholderInset={0}
+            emptyDescription={props.emptyDescription}
             liveFollowEnabled={follow.timelineLiveFollowEnabled}
             onIsAtEndChange={follow.onIsAtEndChangeStable}
             onViewportAttach={follow.attachTimelineViewport}
@@ -138,7 +155,9 @@ export function ReadOnlyThreadTimeline(props: {
           <ScrollToEndButton summary={null} bottom={4} onScrollToEnd={scrollToEnd} />
         ) : null}
       </div>
-      {props.children({ scrollToEnd })}
+      <div ref={composerSlotRef} className={cn("contents", TIMELINE_SELECTION_DRAG_LOCK_CLASS)}>
+        {props.children({ scrollToEnd, scrollToEndShown: follow.showScrollToBottom })}
+      </div>
     </>
   );
 }

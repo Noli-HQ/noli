@@ -1,9 +1,6 @@
-import {
-  EnvironmentId,
-  type ServerConfig,
-  type ServerLifecycleStreamEvent,
-  WS_METHODS,
-} from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { WS_METHODS } from "@noli/contracts/rpc";
+import type { ServerConfig, ServerLifecycleStreamEvent } from "@noli/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -17,7 +14,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-import { RpcClientError } from "effect/rpc";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 
 import {
   AVAILABLE_CONNECTION_STATE,

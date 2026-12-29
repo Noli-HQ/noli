@@ -1,19 +1,14 @@
-import {
-  CommandId,
-  MessageId,
-  type ModelSelection,
-  NodeId,
-  type OrchestrationV2Command,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2PlanArtifact,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunPrewalk,
-  type OrchestrationV2ThreadProjection,
-  PlanId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@noli/contracts";
+import { CommandId, MessageId, NodeId, PlanId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2PlanArtifact,
+  OrchestrationV2Run,
+  OrchestrationV2RunPrewalk,
+  OrchestrationV2ThreadProjection,
+} from "@noli/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "@effect/vitest";
 

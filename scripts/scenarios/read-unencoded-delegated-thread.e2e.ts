@@ -1,7 +1,10 @@
-import { CommandId, ProviderInstanceId, ThreadId } from "@noli/contracts";
+import { CommandId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import { NOLI_HOME } from "../e2e.config.ts";
 import { ScenarioError } from "./shell.ts";

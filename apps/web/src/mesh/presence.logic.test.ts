@@ -1,4 +1,4 @@
-import type { MeshStatus } from "@noli/contracts";
+import type { MeshStatus } from "@noli/contracts/mesh";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

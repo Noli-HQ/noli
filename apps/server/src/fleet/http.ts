@@ -2,13 +2,15 @@ import {
   FLEET_REPLICA_MAX_BODY_BYTES,
   FLEET_REPLICA_PATH,
   decodeFleetReplicaRequestJson,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as MeshControl from "../mesh/MeshControl.ts";
 import * as MeshIngress from "../mesh/MeshIngress.ts";

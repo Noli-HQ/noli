@@ -4,7 +4,7 @@ import type {
   DockerDeletionItem,
   DockerResourceKind,
   DockerThreadDeletionPreview,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import { msg, part, plural } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";

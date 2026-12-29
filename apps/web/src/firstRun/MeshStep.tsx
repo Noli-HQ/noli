@@ -1,4 +1,5 @@
-import { AuthAccessWriteScope, type MeshCommand, type MeshStatus } from "@noli/contracts";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
+import type { MeshCommand, MeshStatus } from "@noli/contracts/mesh";
 import { T, useGT } from "gt-react";
 import { MonitorIcon, NetworkIcon } from "lucide-react";
 

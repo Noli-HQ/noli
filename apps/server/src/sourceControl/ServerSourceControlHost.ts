@@ -6,7 +6,9 @@ import { makeCheckoutResolver, localProfileId } from "./accountRouting.ts";
 import * as ForgeProfiles from "../forge/ForgeProfiles.ts";
 
 import { ManagedToolStore } from "../managedTools/ManagedToolStore.ts";
-import { isProfileCliTool, ServerSettingsError, VcsProcessSpawnError } from "@noli/contracts";
+import { isProfileCliTool } from "@noli/contracts/managedTools";
+import { ServerSettingsError } from "@noli/contracts/settings";
+import { VcsProcessSpawnError } from "@noli/contracts/vcs";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import {
@@ -121,7 +123,8 @@ export const layer = Layer.effect(
               ),
             ),
           ),
-        update: serverSettings.updateSettings,
+        update: (patch, guard) =>
+          serverSettings.updateSettings(patch, guard === undefined ? {} : { guard }),
       },
       process: {
         hasManagedCli: (command) =>

@@ -1,4 +1,5 @@
-import type { ApplicationStoredEvent, ThreadId } from "@noli/contracts";
+import type { ApplicationStoredEvent } from "@noli/contracts/applicationEvent";
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 
 import {
   isSubagentTranscriptEvent,

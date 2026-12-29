@@ -7,14 +7,11 @@ import { useLogicalProjectEnvironments } from "../../hooks/useLogicalProjectEnvi
 import { useScratchProject } from "../../hooks/useScratchProject";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import type { MessageResolver } from "../../i18n/messages";
-import {
-  type EnvironmentId,
-  type ProviderDriverKind,
-  ProviderInstanceId,
-  resolveReportedProviderEnabled,
-  type ScopedProjectRef,
-  type ThreadContextRecord,
-} from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ThreadContextRecord } from "@noli/contracts/composerContext";
+import type { ScopedProjectRef } from "@noli/contracts/environment";
+import { type ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { resolveReportedProviderEnabled } from "@noli/contracts/settings";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
@@ -314,7 +311,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     }
     return loadBalancing.refreshSelection(loadBalancingCandidates).then(async (environmentId) => {
       const current = readCurrentRouting();
-      if (!current) return false;
+      if (!current) return "changed";
       const target = current.input.logicalProjectEnvironments.find(
         (candidate) => candidate.environmentId === environmentId,
       );
@@ -361,7 +358,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
             candidate.environmentId === environmentId && candidate.projectId === target.projectId,
         )
       )
-        return false;
+        return "changed";
 
       if (forcedBase === null || resolvedBase === null) {
         reportBaseLookupFailure(m);

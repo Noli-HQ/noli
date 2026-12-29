@@ -6,12 +6,13 @@ import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { FriendEntrance } from "@noli/contracts/friends";
 import {
   type MeshControllerRole,
   MeshError,
   meshControllerOffersFleetSync,
   meshOffersFleetSync,
-} from "@noli/contracts";
+} from "@noli/contracts/mesh";
 
 import type { MeshContextRequest } from "./MeshContextIngress.ts";
 import { meshEndpointAddress } from "./meshEndpoint.ts";
@@ -137,8 +138,11 @@ const HelperPairing = Schema.Struct({
   error: Schema.NullOr(Schema.String),
 });
 
-/** The helper's control JSON (desktop_ipc contract 4). Unknown fields are ignored. */
+/** The helper's control JSON (desktop_ipc 4, with optional Friends from 5 and private shares from 6). Unknown fields are ignored. */
 export const HelperStatus = Schema.Struct({
+  friends: Schema.optionalKey(FriendEntrance),
+  share_api: Schema.optionalKey(Schema.Number),
+  tailnet: Schema.optionalKey(Schema.String),
   enabled: Schema.Boolean,
   state: Schema.String,
   auth_url: Schema.NullOr(Schema.String),
@@ -179,6 +183,8 @@ const HelperStatusWait = Schema.Struct({ seq: Schema.Number, status: Schema.Null
 export type HelperStatusWait = typeof HelperStatusWait.Type;
 
 export type HelperRequest =
+  | { readonly op: "friends_on"; readonly public_name: string }
+  | { readonly op: "friends_off"; readonly public_name?: string }
   | { readonly op: "status" | "login" | "disconnect" | "logout" | "discover" }
   | { readonly op: "pair_start"; readonly peer_id: string }
   | {
@@ -237,6 +243,7 @@ export class MeshControl extends Context.Service<
     ) => Effect.Effect<NodeNet.Socket, MeshControlError>;
     /** The SSH host key a paired server's helper serves, checked by the helper against its pin. */
     readonly sshInfo: (instanceId: string) => Effect.Effect<string, MeshControlError>;
+    readonly shareDial: (instanceId: string) => Effect.Effect<NodeNet.Socket, MeshControlError>;
     /**
      * Like `dial`, to the paired server's SSH service. A chat-only grant refuses it, and so does a
      * Windows helper from before Mesh Core 0.2.1.
@@ -365,6 +372,9 @@ const make = Effect.gen(function* () {
       return (yield* decodeSshInfo(value).pipe(
         Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
       )).host_key;
+    }),
+    shareDial: Effect.fn("MeshControl.shareDial")(function* (instanceId) {
+      return (yield* call({ op: "share_dial", instance_id: instanceId }, true)).socket;
     }),
     sshDial: Effect.fn("MeshControl.sshDial")(function* (instanceId) {
       return (yield* call({ op: "ssh_dial", instance_id: instanceId }, true)).socket;

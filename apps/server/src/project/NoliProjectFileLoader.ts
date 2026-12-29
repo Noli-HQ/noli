@@ -6,7 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { NOLI_PROJECT_FILE_NAME, type NoliProjectFile } from "@noli/contracts";
+import { NOLI_PROJECT_FILE_NAME, type NoliProjectFile } from "@noli/contracts/noliProjectFile";
 import { NoliProjectFileFromJson } from "@noli/shared/noliProjectFile";
 
 const decodeNoliProjectFileJson = Schema.decodeEffect(NoliProjectFileFromJson);

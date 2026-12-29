@@ -1,4 +1,4 @@
-import { qualifiedOnly } from "@noli/contracts";
+import { qualifiedOnly } from "@noli/contracts/qualifiedDrivers";
 import {
   makeProviderClientRegistry,
   type ProviderClientDefinition,

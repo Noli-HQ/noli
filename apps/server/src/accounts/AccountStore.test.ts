@@ -4,7 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { AccountId, type AccountRecord, accountInstanceId } from "@noli/contracts";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

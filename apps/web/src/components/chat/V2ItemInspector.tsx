@@ -1,11 +1,13 @@
-import { T, Var, useGT } from "gt-react";
+import { providerErrorPresentation } from "@noli/client-runtime/work-log/presentation";
+import { toolCallDiff } from "../../lib/toolCallDiff";
+import { T, Var, useGT, useMessages } from "gt-react";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import type {
-  EnvironmentId,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
-  ScopedThreadRef,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
 import {
   fileReadExcerpt,
   fileSearchFailureText,
@@ -19,7 +21,7 @@ import {
 } from "@noli/client-runtime/work-log/item-detail";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { ExternalLinkIcon } from "lucide-react";
-import { memo, type ReactNode, Suspense, use } from "react";
+import { memo, type ReactNode, Suspense, use, useState } from "react";
 
 import { canOpenLinksInApp, resolveLinkTarget } from "../../browser/browserLinkTarget";
 import { useOpenLink } from "../../browser/useOpenLink";
@@ -36,7 +38,11 @@ import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { FileReadResult } from "./FileReadResult";
 import { FileSearchResults } from "./FileSearchResults";
-import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
+import {
+  CommandOutputNotice,
+  CommandOutputPanel,
+  useCommandOutputStreaming,
+} from "./CommandOutputPanel";
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
@@ -139,7 +145,6 @@ function useFetchedTurnItem(
   source: TurnItemSource | undefined,
   skip = false,
 ) {
-  const gt = useGT();
   const wireItem = projectedItem.item;
   const fetches = !skip && turnItemNeedsDetailFetch(wireItem);
   const detail = useTurnItemDetail(
@@ -160,24 +165,26 @@ function useFetchedTurnItem(
     output: {
       output: turnItemOutputText(item),
       images: turnItemOutputImages(item),
+      outputImage: source?.outputImage,
+      viewedMedia:
+        item.type === "dynamic_tool" && item.viewedImagePath ? source?.media?.(item) : null,
       environmentId,
       pending: item === wireItem && detail.isPending,
-      error:
-        item !== wireItem
-          ? null
-          : detail.data?.item === null
-            ? gt`Output is no longer available.`
-            : detail.error,
+      unavailable: item === wireItem && detail.data?.item === null,
+      error: item === wireItem ? detail.error : null,
       empty: fetches && item !== wireItem,
     },
   };
 }
 
 interface ToolOutputState {
+  readonly outputImage?: TurnItemSource["outputImage"];
+  readonly viewedMedia?: ReactNode;
   readonly output: string | null;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
+  readonly unavailable: boolean;
   readonly error: string | null;
   readonly empty: boolean;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
@@ -185,6 +192,13 @@ interface ToolOutputState {
 
 function ToolOutputImages(props: ToolOutputState) {
   const gt = useGT();
+  if (props.viewedMedia || props.outputImage)
+    return (
+      <>
+        {props.viewedMedia}
+        {props.images.map((resource) => props.outputImage?.(resource.itemId, resource.index))}
+      </>
+    );
   return props.images.map((resource) => (
     <ChatMarkdownAssetImage
       key={resource.index}
@@ -230,12 +244,15 @@ export function TurnItemDetailStatus(props: {
 }
 
 function ToolOutput(props: ToolOutputState) {
+  const gt = useGT();
   return props.output ? (
     <StructuredValue value={props.output} highlightJson />
   ) : props.pending ? (
     <div className="text-muted-foreground italic">
       <T>Loading output…</T>
     </div>
+  ) : props.unavailable ? (
+    <div className="text-muted-foreground italic">{gt`Output is no longer available.`}</div>
   ) : props.error ? (
     <div className="text-destructive">
       <T>
@@ -266,7 +283,7 @@ export function FetchedToolOutput(props: {
     props.source,
   );
   const excerpt =
-    props.fileRead && !props.showsViewedImage && output.images.length === 0
+    props.fileRead && !props.showsViewedImage && !output.viewedMedia && output.images.length === 0
       ? fileReadExcerpt(item)
       : null;
   if (excerpt) return <FileReadResult excerpt={excerpt} workspaceRoot={props.workspaceRoot} />;
@@ -362,9 +379,86 @@ function ToolCallBody(
   );
 }
 
+function DiffPages({ text }: { text: string }) {
+  const [page, setPage] = useState(0);
+  const size = 64000;
+  const count = Math.ceil(text.length / size);
+  const current = Math.min(page, Math.max(0, count - 1));
+  return (
+    <>
+      <StructuredValue value={text.slice(current * size, (current + 1) * size)} />
+      {count > 1 ? (
+        <div className="flex items-center gap-2 text-xs">
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={!current}
+            onClick={() => setPage(current - 1)}
+          >
+            <T>Back</T>
+          </Button>
+          <span>
+            {current + 1} / {count}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={current + 1 >= count}
+            onClick={() => setPage(current + 1)}
+          >
+            <T>Next</T>
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+}
+function InlineDiff({
+  row,
+  source,
+  environmentId,
+}: {
+  row: OrchestrationV2ProjectedTurnItem;
+  source: TurnItemSource;
+  environmentId: EnvironmentId;
+}) {
+  const [show, setShow] = useState(false);
+  const m = useMessages();
+  const result = useTurnItemDetail(
+    show
+      ? {
+          environmentId,
+          threadId: row.sourceThreadId,
+          itemId: row.sourceItemId,
+          revision: turnItemDetailRevision(row.item),
+        }
+      : null,
+    source.detail,
+  );
+  const item = result.data?.item;
+  const diff = item?.type === "file_change" ? toolCallDiff(item, undefined, m) : null;
+  return (
+    <div>
+      <Button size="xs" variant="outline" onClick={() => setShow(!show)}>
+        {show ? <T>Close</T> : <T>Open diff</T>}
+      </Button>
+      {show ? (
+        diff ? (
+          <DiffPages text={diff.patch || diff.content.map((c) => c.text).join("\n")} />
+        ) : result.isPending ? (
+          <T>Loading…</T>
+        ) : (
+          <T>Diff unavailable</T>
+        )
+      ) : null}
+    </div>
+  );
+}
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
   const gt = useGT();
-  const formatDiffCount = new Intl.NumberFormat(useFormattingLocale()).format;
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const formatDiffCount = new Intl.NumberFormat(locale).format;
   // Command rows stream their output, including the final output, from the server.
   const environmentStreamsOutput = useCommandOutputStreaming(props.environmentId);
   const streamsOutput =
@@ -387,12 +481,14 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
     filePaths?.filePath != null && labelNamesFile(props.rowLabel ?? "", filePaths.filePath);
   const fileSearchFailure = item.type === "file_search" ? fileSearchFailureText(item) : null;
   const outputState = fetched.output;
+  const showsOutputStatus =
+    outputState.pending || outputState.unavailable || outputState.error !== null;
   return (
     <div
       className={cn("space-y-2 text-xs", item.type === "command_execution" && "pt-1")}
       data-v2-item-inspector={item.type}
     >
-      {item.type === "reasoning" && (item.text || outputState.pending || outputState.error) ? (
+      {item.type === "reasoning" && (item.text || showsOutputStatus) ? (
         <div className="space-y-1.5">
           {item.text ? (
             <div className="rounded-md border border-border/45 bg-muted/15 p-2 italic text-muted-foreground">
@@ -407,9 +503,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               />
             </div>
           ) : null}
-          {outputState.pending || outputState.error ? (
-            <ToolOutput {...outputState} output={null} empty={false} />
-          ) : null}
+          {showsOutputStatus ? <ToolOutput {...outputState} output={null} empty={false} /> : null}
         </div>
       ) : null}
 
@@ -435,7 +529,12 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               resizable="full"
             />
           ) : (
-            <ToolOutput {...outputState} />
+            <>
+              <ToolOutput {...outputState} />
+              {item.savedOutputPath !== undefined ? (
+                <CommandOutputNotice path={item.savedOutputPath} />
+              ) : null}
+            </>
           )}
         </ShellCommandBlock>
       ) : null}
@@ -487,6 +586,13 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
                 </Button>
               ) : null}
             </div>
+          ) : null}
+          {props.source?.inlineDiff ? (
+            <InlineDiff
+              row={props.projectedItem}
+              source={props.source}
+              environmentId={props.environmentId}
+            />
           ) : null}
           {item.status === "failed" && item.diffStr?.trim() ? (
             <StructuredValue value={item.diffStr} />
@@ -565,7 +671,9 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         />
       ) : null}
       {item.type === "system_notice" ? <StructuredValue value={item.message} /> : null}
-      {item.type === "error" ? <StructuredValue value={item.failure.message} /> : null}
+      {item.type === "error" ? (
+        <StructuredValue value={providerErrorPresentation(item, m, locale).detail} />
+      ) : null}
       {item.type === "todo_list" ? (
         <StructuredValue
           value={item.steps

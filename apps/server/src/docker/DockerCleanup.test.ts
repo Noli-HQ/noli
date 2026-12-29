@@ -1,11 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_CLEANUP_DEFAULT_KINDS,
-  ProjectId,
-  ThreadId,
   type DockerCleanupKind,
   type DockerCleanupPreset,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 
 import { DockerCleanupPlans, planDockerCleanup } from "./DockerCleanup.ts";
 import { dockerEntryKey, type DockerEntry } from "./DockerInventory.ts";

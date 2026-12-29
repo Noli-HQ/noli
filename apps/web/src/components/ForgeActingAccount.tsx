@@ -1,9 +1,5 @@
-import {
-  type EnvironmentId,
-  isAccountForgeKind,
-  isSourceControlProfileKind,
-  type ProjectId,
-} from "@noli/contracts";
+import { isAccountForgeKind, isSourceControlProfileKind } from "@noli/contracts/accounts";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
 import { useGT, useMessages } from "gt-react";
 
 import { accounts } from "../state/accounts";

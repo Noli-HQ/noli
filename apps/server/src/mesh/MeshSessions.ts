@@ -1,6 +1,5 @@
 import {
   AuthAccessWriteScope,
-  type AuthEnvironmentScope,
   AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -10,8 +9,10 @@ import {
   AuthStandardClientScopes,
   AuthTerminalOperateScope,
   AuthTerminalReadScope,
-} from "@noli/contracts";
-import type { AuthSessionId, MeshClientKind } from "@noli/contracts";
+  type AuthEnvironmentScope,
+} from "@noli/contracts/auth";
+import type { AuthSessionId } from "@noli/contracts/baseSchemas";
+import type { MeshClientKind } from "@noli/contracts/meshPresence";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -72,12 +73,27 @@ export class MeshSessions extends Context.Service<
       peer: MeshIngress.MeshPeer,
       kind?: MeshClientKind,
     ) => Effect.Effect<string, MeshSessionError>;
+    readonly beforeRemoval: Set<
+      (key: string) => Effect.Effect<void, import("@noli/contracts/friends").FriendsError>
+    >;
     /** Ends a controller's session and closes its live connections now. Its grant is the caller's business. */
     readonly end: (controllerId: string) => Effect.Effect<void>;
   }
 >()("noli/mesh/MeshSessions") {}
 
+export const removeMachine = Effect.fn("MeshSessions.removeMachine")(function* (
+  sessions: Pick<MeshSessions["Service"], "beforeRemoval">,
+  control: MeshControl.MeshControl["Service"],
+  input: { op: "forget"; instance_id: string } | { op: "revoke"; controller_id: string },
+) {
+  for (const end of sessions.beforeRemoval)
+    yield* end(input.op === "forget" ? input.instance_id : input.controller_id).pipe(
+      Effect.mapError((cause) => new MeshControl.MeshHelperUnavailableError({ cause })),
+    );
+  return yield* control.request(input);
+});
 const make = Effect.gen(function* () {
+  const beforeRemoval: MeshSessions["Service"]["beforeRemoval"] = new Set();
   const sessions = yield* SessionStore.SessionStore;
   const control = yield* MeshControl.MeshControl;
   const ingress = yield* MeshIngress.MeshIngress;
@@ -214,9 +230,10 @@ const make = Effect.gen(function* () {
         Effect.matchEffect({
           onSuccess: () => Effect.void,
           onFailure: () =>
-            control
-              .request({ op: "revoke", controller_id: controllerId })
-              .pipe(Effect.andThen(ingress.closeController(controllerId))),
+            removeMachine({ beforeRemoval }, control, {
+              op: "revoke",
+              controller_id: controllerId,
+            }).pipe(Effect.andThen(ingress.closeController(controllerId))),
         }),
         Effect.ignore,
       );
@@ -224,7 +241,7 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return MeshSessions.of({ tokenFor, end });
+  return MeshSessions.of({ tokenFor, end, beforeRemoval });
 });
 
 export const layer = Layer.effect(MeshSessions, make);

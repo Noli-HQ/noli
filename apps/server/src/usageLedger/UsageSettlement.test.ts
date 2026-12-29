@@ -1,16 +1,18 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   NodeId,
-  type OrchestrationV2ProviderTurn,
-  OrchestrationV2ProviderTurnJson,
-  type PriceView,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type TurnTokenUsage,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import {
+  type OrchestrationV2ProviderTurn,
+  OrchestrationV2ProviderTurnJson,
+} from "@noli/contracts/orchestrationV2";
+import type { PriceView } from "@noli/contracts/pricing";
+import type { TurnTokenUsage } from "@noli/contracts/providerRuntime";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";

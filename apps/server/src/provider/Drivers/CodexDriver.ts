@@ -1,10 +1,8 @@
 import { resolveProviderProbeTimeoutMs } from "@noli/provider-core/server/snapshotProbe";
-import {
-  CodexSettings,
-  ProviderDriverKind,
-  ProviderSetupError,
-  TextGenerationError,
-} from "@noli/contracts";
+import { TextGenerationError } from "@noli/contracts/git";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
+import { ProviderSetupError } from "@noli/contracts/providerSetup";
+import { CodexSettings } from "@noli/contracts/settings";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -20,8 +18,8 @@ import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
-import { HttpClient } from "effect/http";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HttpClient from "effect/http/HttpClient";
 
 import type * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
@@ -33,6 +31,7 @@ import { turnScopedSelectionTransition } from "@noli/provider-core/server/select
 import {
   codexViewedIdlePolicy,
   CodexProviderCapabilities,
+  enabledSkillNames,
   type CodexAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -234,6 +233,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       binaryPath: currentExecutablePath(store, "codex", yield* HostProcess.Platform),
       homePath: homeLayout.effectiveHomePath,
+      sqliteHomePath: homeLayout.sharedHomePath,
       launchArgs: `${CODEX_MANAGED_ARGS} ${codexHomeLaunchArgs(pathService, homeLayout, config.launchArgs)}`,
     };
     const resolveMaintenance = () =>
@@ -241,6 +241,7 @@ export const CodexDriver: ProviderDriver<
         makeManualOnlyProviderMaintenanceCapabilities({ provider: DRIVER_KIND, packageName: null }),
       );
 
+    const skillNamesByCwd = new Map<string, ReadonlySet<string>>();
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
@@ -248,6 +249,7 @@ export const CodexDriver: ProviderDriver<
       viewedIdlePolicy: () => codexViewedIdlePolicy(Deferred.await(login.changed)),
       getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+      hasNeedsOwnTurn: true,
       loadModule: () => import("../../orchestration-v2/Adapters/CodexAdapter.ts"),
       create: ({ createCodexAdapter }) =>
         createCodexAdapter(
@@ -281,6 +283,7 @@ export const CodexDriver: ProviderDriver<
                   ),
                 }
               : {}),
+            skillNamesByCwd,
           },
         ),
     });
@@ -380,6 +383,7 @@ export const CodexDriver: ProviderDriver<
       launch: {
         binaryPath: effectiveConfig.binaryPath,
         homePath: homeLayout.effectiveHomePath,
+        sqliteHomePath: homeLayout.sharedHomePath,
         launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
         environment: processEnv,
       },
@@ -418,10 +422,14 @@ export const CodexDriver: ProviderDriver<
                 probeSkills({
                   binaryPath: effectiveConfig.binaryPath,
                   homePath: effectiveConfig.homePath,
+                  sqliteHomePath: effectiveConfig.sqliteHomePath,
                   launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
                   cwd,
                   environment: processEnv,
                 }),
+              ),
+              Effect.tap((skills) =>
+                Effect.sync(() => skillNamesByCwd.set(cwd, enabledSkillNames(skills))),
               ),
               Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv)),
             ),
@@ -448,6 +456,7 @@ export const CodexDriver: ProviderDriver<
             const { client } = yield* withCodexAppServerClient({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
+              sqliteHomePath: effectiveConfig.sqliteHomePath,
               launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
               cwd: process.cwd(),
               environment: processEnv,

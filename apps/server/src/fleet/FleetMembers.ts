@@ -4,6 +4,7 @@
  * on. Every hop must share the domain. A machine this one pinned, paired now or once, is decided
  * here alone: a statement never brings back what was unpaired or held back on this machine.
  */
+import { type EnvironmentMachineKind, isEnvironmentMachineKind } from "@noli/contracts/environment";
 import {
   FLEET_ACTIVE_DOMAINS,
   FLEET_GATED_CAPABILITIES,
@@ -13,15 +14,13 @@ import {
   FLEET_MEMBERS_DOMAIN,
   FLEET_MEMBERS_MAX,
   FLEET_MEMBERS_KEY,
-  type EnvironmentMachineKind,
+  canonicalJson,
+  fleetMembersStatementOf,
   type FleetDomain,
   type FleetMembersEntry,
   type FleetMembersStatement,
   type FleetOperation,
-  canonicalJson,
-  fleetMembersStatementOf,
-  isEnvironmentMachineKind,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

@@ -1,11 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  AccountId,
-  type AccountRecord,
-  DEFAULT_SERVER_SETTINGS,
-  accountInstanceId,
-} from "@noli/contracts";
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as ManagedCli from "@noli/source-control-core/server/ManagedCli";

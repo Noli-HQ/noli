@@ -1,3 +1,4 @@
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   DockerEngineUnavailable,
   type DockerAttribution,
@@ -9,9 +10,7 @@ import {
   type DockerRequestError,
   type DockerResourceKey,
   type DockerResourceKind,
-  type EnvironmentId,
-  type ThreadId,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

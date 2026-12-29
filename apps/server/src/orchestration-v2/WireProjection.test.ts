@@ -1,3 +1,5 @@
+import { sharedItem } from "../friends/timeline.ts";
+import { AccountId } from "@noli/contracts/accounts";
 import {
   CheckpointId,
   CheckpointRef,
@@ -8,20 +10,20 @@ import {
   NodeId,
   EventId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ThreadId,
   TurnItemId,
-  AccountId,
+  RunId,
+} from "@noli/contracts/baseSchemas";
+import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
-  RunId,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
-} from "@noli/contracts";
+} from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -308,9 +310,11 @@ describe("orchestration V2 wire projection", () => {
       type: "command_execution" as const,
       input: "cat missing-file",
       output: "cat: missing-file: No such file or directory",
+      savedOutputPath: "/logs/output.txt",
     };
     const projected = projectTurnItemForWire(item);
     expect(projected).not.toHaveProperty("output");
+    expect(projected).not.toHaveProperty("savedOutputPath");
     expect(projected).toMatchObject({ outputIndicatesFailure: true });
     expect(projectTurnItemForWire(projected)).toEqual(projected);
     expect(projectTurnItemForWire({ ...item, output: "", exitCode: 2 })).toMatchObject({
@@ -752,6 +756,12 @@ describe("compactItemBodies wire projection", () => {
   it("compacts settled subagent prompts and results while preserving fallback previews and active subagents", () => {
     const settled = makeSubagentItem();
     const compacted = projectTurnItemForWire(settled, { compactItemBodies: true });
+    expect(sharedItem(sharedItem(compacted))).toMatchObject({
+      type: "subagent",
+      promptOmitted: true,
+      resultOmitted: true,
+      childThreadId: null,
+    });
     expect(compacted.type).toBe("subagent");
     if (compacted.type !== "subagent") return;
     expect(compacted.prompt).toBe("");

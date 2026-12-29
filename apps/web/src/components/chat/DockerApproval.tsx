@@ -7,15 +7,15 @@ import {
   approvalTextParts,
   type ApprovalTextLimit,
 } from "@noli/client-runtime/state/thread-requests";
-import {
-  AuthAccessWriteScope,
-  type DockerApprovalAnswer,
-  type DockerApprovalAsk,
-  type DockerApprovalDetail,
-  type DockerPolicyRule,
-  type RuntimeRequestId,
-  type ScopedThreadRef,
-} from "@noli/contracts";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
+import type { RuntimeRequestId } from "@noli/contracts/baseSchemas";
+import type {
+  DockerApprovalAnswer,
+  DockerApprovalAsk,
+  DockerApprovalDetail,
+  DockerPolicyRule,
+} from "@noli/contracts/docker";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useState, type ReactNode } from "react";
 import { dockerEnvironment } from "../../state/docker";

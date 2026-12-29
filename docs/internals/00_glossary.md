@@ -13,6 +13,7 @@ Shared vocabulary across Noli. Architecture and lifecycle constraints belong in 
 | Workspace root | The project's base filesystem directory on the environment.                                     |
 | Worktree       | A separate Git checkout a thread can use instead of the project's main checkout.                |
 | Thread         | The durable conversation and work history for a project. Survives provider process exits.       |
+| Friend         | A person outside the fleet who can read explicitly shared threads and suggest messages.         |
 | Turn           | One user-to-agent cycle (a run). Provider work can end before checkpoint and diff work settles. |
 | Noli home      | The base data directory. Runtime state normally lives under its `userdata` directory.           |
 

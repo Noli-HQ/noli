@@ -1,4 +1,4 @@
-import type { ModelSelection } from "@noli/contracts";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,

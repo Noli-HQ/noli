@@ -15,6 +15,10 @@ import Migration0004 from "./NoliMigrations/004_DockerAccess.ts";
 import Migration0005 from "./NoliMigrations/005_DockerLifecycle.ts";
 import Migration0006 from "./NoliMigrations/006_DockerImageIntermediates.ts";
 import Migration0007 from "./NoliMigrations/007_DockerHelpers.ts";
+import Migration0008 from "./NoliMigrations/008_SharedThreads.ts";
+import Migration0009, {
+  createSharedThreadsIndex,
+} from "./NoliMigrations/009_GuardedSharedThreads.ts";
 import { backupBeforeMigrating, releaseBackup, reuseBackup } from "./PreMigrationBackup.ts";
 
 /**
@@ -30,6 +34,8 @@ const noliMigrationEntries = [
   [5, "DockerLifecycle", Migration0005],
   [6, "DockerImageIntermediates", Migration0006],
   [7, "DockerHelpers", Migration0007],
+  [8, "SharedThreads", Migration0008],
+  [9, "GuardedSharedThreads", Migration0009],
 ] as const;
 
 export const noliMigrationManifest = noliMigrationEntries.map(([id, name]) => [id, name] as const);
@@ -42,14 +48,21 @@ const latestNoliMigrationId = Math.max(...noliMigrationManifest.map(([id]) => id
  * upstream v0.1.17 uses for other migrations. Closed: a new migration never joins this list.
  */
 const LEGACY_ID_OFFSET = 135;
-const LEGACY_ROWS = noliMigrationManifest
+const PRE_SPLIT_ROWS = noliMigrationManifest
   .slice(0, 7)
   .map(([id, name]) => ({ id: id + LEGACY_ID_OFFSET, name }));
 
+// Staging used 165 for the Friends index. Run the idempotent step in order even if
+// this database has yet to run the earlier Noli steps.
+const SHARED_THREADS_ROW = { id: 165, name: "SharedThreads" };
+
 type MigrationRow = { readonly id: number; readonly name: string };
 
+const isPreSplitRow = (row: MigrationRow) =>
+  PRE_SPLIT_ROWS.some((legacy) => legacy.id === row.id && legacy.name === row.name);
+
 const isLegacyRow = (row: MigrationRow) =>
-  LEGACY_ROWS.some((legacy) => legacy.id === row.id && legacy.name === row.name);
+  isPreSplitRow(row) || (row.id === SHARED_THREADS_ROW.id && row.name === SHARED_THREADS_ROW.name);
 
 const recordedIn = Effect.fn("NoliMigrations.recordedIn")(function* (table: string) {
   const sql = yield* SqlClient.SqlClient;
@@ -76,7 +89,11 @@ const adoptLegacyRows = Effect.fn("NoliMigrations.adoptLegacyRows")(function* ()
     Effect.gen(function* () {
       // An empty run only creates the ledger.
       yield* runNoli({ loader: Migrator.fromRecord({}), table: LEDGER });
-      for (const { id, name } of LEGACY_ROWS) {
+      yield* sql`
+        DELETE FROM effect_sql_migrations
+        WHERE migration_id = ${SHARED_THREADS_ROW.id} AND name = ${SHARED_THREADS_ROW.name}
+      `;
+      for (const { id, name } of PRE_SPLIT_ROWS) {
         yield* sql`
           INSERT INTO ${sql(LEDGER)} (migration_id, created_at, name)
           SELECT migration_id - ${LEGACY_ID_OFFSET}, created_at, name FROM effect_sql_migrations
@@ -97,6 +114,8 @@ const adoptLegacyRows = Effect.fn("NoliMigrations.adoptLegacyRows")(function* ()
 const RECORD = "noli_upgrade";
 interface UpgradeRecord {
   readonly fromUpstream: number;
+  // The two migrations numbered 165 have different names. Older upgrade records only have ids.
+  readonly fromName: string | null;
   readonly fromNoli: number;
   readonly toUpstream: number;
   readonly toNoli: number;
@@ -108,12 +127,22 @@ const readRecord = Effect.fn("NoliMigrations.readRecord")(function* () {
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${RECORD}
   `;
   if (tables.length === 0) return undefined;
-  const [record] = yield* sql<UpgradeRecord>`
-    SELECT from_upstream AS fromUpstream, from_noli AS fromNoli,
-      to_upstream AS toUpstream, to_noli AS toNoli
-    FROM ${sql(RECORD)}
-  `;
-  return record;
+  const [row] = yield* sql<{
+    from_upstream: number;
+    from_name?: string | null;
+    from_noli: number;
+    to_upstream: number;
+    to_noli: number;
+  }>`SELECT * FROM ${sql(RECORD)}`;
+  return (
+    row && {
+      fromUpstream: row.from_upstream,
+      fromName: row.from_name ?? null,
+      fromNoli: row.from_noli,
+      toUpstream: row.to_upstream,
+      toNoli: row.to_noli,
+    }
+  );
 });
 
 const writeRecord = Effect.fn("NoliMigrations.writeRecord")(function* (record: UpgradeRecord) {
@@ -124,14 +153,15 @@ const writeRecord = Effect.fn("NoliMigrations.writeRecord")(function* (record: U
       yield* sql`
         CREATE TABLE ${sql(RECORD)} (
           from_upstream INTEGER NOT NULL,
+          from_name TEXT,
           from_noli INTEGER NOT NULL,
           to_upstream INTEGER NOT NULL,
           to_noli INTEGER NOT NULL
         )
       `;
       yield* sql`
-        INSERT INTO ${sql(RECORD)} (from_upstream, from_noli, to_upstream, to_noli)
-        VALUES (${record.fromUpstream}, ${record.fromNoli}, ${record.toUpstream}, ${record.toNoli})
+        INSERT INTO ${sql(RECORD)} (from_upstream, from_name, from_noli, to_upstream, to_noli)
+        VALUES (${record.fromUpstream}, ${record.fromName}, ${record.fromNoli}, ${record.toUpstream}, ${record.toNoli})
       `;
     }),
   );
@@ -191,7 +221,7 @@ const pendingWork = Effect.fn("NoliMigrations.pendingWork")(function* (through?:
   const recorded = yield* recordedIn("effect_sql_migrations");
   const noliId = highest(yield* recordedIn(LEDGER));
   const adopt = recorded.some(isLegacyRow);
-  const adoptedId = Math.max(noliId, highest(recorded.filter(isLegacyRow)) - LEGACY_ID_OFFSET);
+  const adoptedId = Math.max(noliId, highest(recorded.filter(isPreSplitRow)) - LEGACY_ID_OFFSET);
   const toUpstream = through ?? Migrations.BUILD_MIGRATION_HEAD;
   return {
     recorded,
@@ -216,7 +246,8 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
 ) {
   const work = yield* pendingWork(options.toMigrationInclusive);
   const { recorded, noliId, adopt, toUpstream, noli, record } = work;
-  const fromUpstream = highest(recorded);
+  const head = recorded.at(-1);
+  const fromUpstream = head?.id ?? 0;
   const pending = adopt || work.upstream || noli;
   const finished =
     record !== undefined && !adopt && fromUpstream >= record.toUpstream && noliId >= record.toNoli;
@@ -224,7 +255,7 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
   if (!pending) return [];
 
   // A new database has nothing to lose.
-  if (recorded.length > 0) {
+  if (head !== undefined) {
     // The desktop waits past its readiness budget from this line to the finished one.
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
     // Migrations commit one at a time. A copy taken now, halfway through an interrupted upgrade,
@@ -233,11 +264,14 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
     const interrupted =
       record !== undefined &&
       !finished &&
-      (fromUpstream !== record.fromUpstream || noliId !== record.fromNoli) &&
+      (fromUpstream !== record.fromUpstream ||
+        (record.fromName !== null && head.name !== record.fromName) ||
+        noliId !== record.fromNoli) &&
       (yield* reuseBackup(record.fromUpstream));
     if (!interrupted) yield* backupBeforeMigrating(fromUpstream);
     yield* writeRecord({
       fromUpstream: interrupted ? record.fromUpstream : fromUpstream,
+      fromName: interrupted ? record.fromName : head.name,
       fromNoli: interrupted ? record.fromNoli : noliId,
       toUpstream,
       toNoli: options.toMigrationInclusive === undefined ? latestNoliMigrationId : noliId,
@@ -248,7 +282,16 @@ export const runMigrations = Effect.fn("NoliMigrations.runMigrations")(function*
   const executed = [...(yield* Migrations.runMigrations(options))];
   if (noli) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
-    executed.push(...(yield* runNoli({ loader: noliLoader, table: LEDGER })));
+    // On upgrades through 008, its IF NOT EXISTS must not evaluate json_extract on a damaged row.
+    if (head !== undefined && noliId < 8) yield* createSharedThreadsIndex;
+    const applied = yield* runNoli({ loader: noliLoader, table: LEDGER });
+    if (applied.at(-1)?.[0] !== latestNoliMigrationId) {
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message: "Noli migrations did not complete.",
+      });
+    }
+    executed.push(...applied);
   }
   const begun = yield* readRecord();
   if (begun !== undefined) yield* clearRecord(begun);

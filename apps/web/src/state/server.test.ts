@@ -3,14 +3,17 @@ import {
   PrimaryConnectionTarget,
   type EnvironmentConnectionPhase,
 } from "@noli/client-runtime/connection";
-import { EnvironmentId, type KeybindingRule, type ServerConfig } from "@noli/contracts";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { KeybindingRule } from "@noli/contracts/keybindings";
+import type { ServerConfig } from "@noli/contracts/server";
 import {
   DEFAULT_KEYBINDINGS,
   DEFAULT_RESOLVED_KEYBINDINGS,
   compileResolvedKeybindingsConfig,
   extractKeybindingOverrides,
 } from "@noli/shared/keybindings";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {

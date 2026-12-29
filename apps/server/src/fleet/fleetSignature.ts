@@ -5,7 +5,7 @@ import {
   type FleetOperation,
   type FleetUnsignedOperation,
   fleetSignableBytes,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
 import * as Effect from "effect/Effect";
 
 const PKCS8_SEED_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");

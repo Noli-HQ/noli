@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Local socket ownership checks need lstat, an atomic rename, and a directory watch at the Node adapter boundary.
-import { pipe } from "effect/Function";
+import { parseFriendInvite } from "@noli/contracts/friends";
+import * as Function from "effect/Function";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -12,11 +13,12 @@ import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationRequest,
   type DesktopAppActivationResponse,
-} from "@noli/contracts";
+} from "@noli/contracts/desktopAppActivation";
 import {
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
   resolveDesktopAppControlAddress,
 } from "@noli/shared/desktopAppControl";
+import { sendDesktopAppActivationRequest } from "@noli/shared/desktopAppControlClient";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -34,6 +36,59 @@ import * as DesktopWindow from "../window/DesktopWindow.ts";
 import { DesktopAppActivationBroker } from "./DesktopAppActivationBroker.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
+
+let queuedInvite: DesktopAppActivationRequest | null = null;
+export const hasQueuedInvite = () => queuedInvite !== null;
+let showInvite: ((request: DesktopAppActivationRequest) => void) | undefined;
+export function receiveInvite(raw: string, platform: NodeJS.Platform) {
+  if (
+    !raw.startsWith("noli://join#") ||
+    (platform !== "win32" && platform !== "linux" && platform !== "darwin")
+  )
+    return false;
+  const invite = parseFriendInvite(raw);
+  if (!invite) return false;
+  const request = {
+    version: 1,
+    requestId: NodeCrypto.randomUUID(),
+    type: "open-invite",
+    platform,
+    invite,
+  } as const;
+  if (showInvite) showInvite(request);
+  else queuedInvite = request;
+  return true;
+}
+export const forwardPending = Effect.fn("DesktopAppActivation.forwardPending")(function* (
+  retryMs = 30000,
+) {
+  const request = queuedInvite;
+  if (!request) return null;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const userId = yield* HostProcess.UserId;
+  const path = yield* Path.Path;
+  const address = resolveDesktopAppControlAddress({
+    stateDir: path.resolve(environment.stateDir),
+    platform: environment.platform,
+    tempDir: NodeOS.tmpdir(),
+    userId,
+    joinPath: path.join,
+  });
+  return yield* Effect.tryPromise({
+    try: () => sendDesktopAppActivationRequest({ address, userId, request }, retryMs),
+    catch: (cause) =>
+      cause instanceof Error &&
+      "code" in cause &&
+      (cause.code === "ENOENT" || cause.code === "ECONNREFUSED")
+        ? ("absent" as const)
+        : ("failed" as const),
+  }).pipe(
+    Effect.map(
+      (response) => response.ok && "type" in response && response.type === "invite-opened",
+    ),
+    Effect.catch((cause) => Effect.succeed(retryMs === 0 && cause === "absent" ? null : false)),
+  );
+});
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -157,7 +212,7 @@ export async function startDesktopAppControlServer(input: {
       }
 
       if (!isDesktopAppActivationRequest(parsed)) {
-        pipe(
+        Function.pipe(
           requestIdFromUnknown(parsed),
           (requestId) => invalidResponse(requestId, "The desktop app request is invalid."),
           finish,
@@ -373,7 +428,13 @@ export const make = Effect.gen(function* () {
           Effect.catchCause((cause) =>
             logWarning("failed to close the desktop app control socket", { cause }),
           ),
-          Effect.ensuring(Effect.sync(() => broker.close())),
+          Effect.ensuring(
+            Effect.sync(() => {
+              showInvite = undefined;
+              clearRegisteredRenderer();
+              broker.close();
+            }),
+          ),
         ),
     ).pipe(Effect.asVoid),
     setRendererReady: Effect.fn("DesktopAppActivation.setRendererReady")(function* (ready) {
@@ -408,6 +469,15 @@ export const make = Effect.gen(function* () {
       broker.registerRenderer((request) => {
         webContents.send(DESKTOP_APP_ACTIVATION_REQUEST_CHANNEL, request);
       });
+      // macOS can deliver open-url while the last window is closed. Keep
+      // the broker available after the first renderer until app shutdown.
+      showInvite = (request) => {
+        void broker.request(request);
+      };
+      if (queuedInvite) {
+        showInvite(queuedInvite);
+        queuedInvite = null;
+      }
     }),
     // The IPC handler owns the activation-completion span.
     complete: Effect.fnUntraced(function* (response) {

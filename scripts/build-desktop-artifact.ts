@@ -31,7 +31,7 @@ import {
   resolveWebAssetBrandForChannel,
   type WebAssetBrand,
 } from "./lib/brand-assets.ts";
-import { getDefaultBuildArch } from "./lib/build-target-arch.ts";
+import { cliArchiveStem, getDefaultBuildArch } from "./lib/build-target-arch.ts";
 import {
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
@@ -52,12 +52,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import type { PlatformError } from "effect/PlatformError";
+import type * as PlatformError from "effect/PlatformError";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Command, Flag } from "effect/cli";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Command from "effect/cli/Command";
+import * as Flag from "effect/cli/Flag";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = "codes.noli";
@@ -163,8 +165,7 @@ export function resolveMeshHelperTargets(
     return [arch === "arm64" ? "darwin-arm64" : "darwin-amd64"];
   }
   if (platform === "linux") return [arch === "arm64" ? "linux-arm64" : "linux-amd64"];
-  // The lock pins no Windows arm64 helper; Windows on Arm runs the x64 one emulated.
-  return ["windows-amd64"];
+  return [arch === "arm64" ? "windows-arm64" : "windows-amd64"];
 }
 
 export function meshHelperExecutableName(platform: typeof BuildPlatform.Type): string {
@@ -734,6 +735,18 @@ export class WslRuntimeArchiveMissingError extends Schema.TaggedError<WslRuntime
   }
 }
 
+export class WslRuntimeArchiveNameError extends Schema.TaggedError<WslRuntimeArchiveNameError>()(
+  "WslRuntimeArchiveNameError",
+  {
+    archivePath: Schema.String,
+    expectedName: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `This build needs a WSL runtime archive named ${this.expectedName}, got ${this.archivePath}.`;
+  }
+}
+
 export class WindowsServerSidecarPackError extends Schema.TaggedError<WindowsServerSidecarPackError>()(
   "WindowsServerSidecarPackError",
   {
@@ -1063,6 +1076,11 @@ export const WINDOWS_SERVER_ASAR_IGNORE_GLOBS = [
   "**/*.map",
 ] as const;
 
+// Scripts and styles change every release, so keeping them loose would save nothing.
+const HASHED_CLIENT_ASSET =
+  /^apps\/server\/dist\/client\/assets\/[\w.-]+-[\w-]{8}\.(?!(?:js|css|json|node)$)\w+$/;
+const LARGE_ASSET_BYTES = 3_000_000;
+
 export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type) {
   const unusedArch = arch === "arm64" ? "x64" : "arm64";
   const unusedPrebuild = `**/node_modules/node-pty/prebuilds/win32-${unusedArch}`;
@@ -1077,7 +1095,8 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
   ];
 }
 
-export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80;
+// Loose files slow NSIS installs. Web assets over LARGE_ASSET_BYTES count toward this too.
+export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 90;
 export const WINDOWS_SERVER_RESOURCE_SOURCE_DIR = "apps/desktop/prod-resources/windows-server";
 export const WINDOWS_SERVER_EXTRA_RESOURCES = [
   {
@@ -1492,6 +1511,22 @@ export const pruneOnnxBindings = Effect.fn("pruneOnnxBindings")(function* (
   }
 });
 
+// The server loads the Cursor SDK with require(), which resolves to dist/cjs. The npm package
+// repeats the same code as ES modules and as a Bun bundle.
+export const pruneCursorSdkBuilds = Effect.fn("pruneCursorSdkBuilds")(function* (stageDir: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dist = yield* assertStagedPathWithinStageDir(
+    stageDir,
+    path.join(stageDir, "node_modules/@cursor/sdk/dist"),
+    "prune Cursor SDK builds",
+  );
+  if (!(yield* fs.exists(path.join(dist, "cjs/index.js")))) return;
+  for (const build of ["esm", "bundled"]) {
+    yield* fs.remove(path.join(dist, build), { recursive: true, force: true });
+  }
+});
+
 export function createStageWorkspaceConfig(input: {
   readonly platform: typeof BuildPlatform.Type;
   readonly arch: typeof BuildArch.Type;
@@ -1658,6 +1693,78 @@ const runCommand = Effect.fn("runCommand")(function* (
   }
 });
 
+const decodePackageVersion = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ version: Schema.String })),
+);
+
+// Both the npm binary and zlob's Zig target require Ventura. Use fff's Rust glob backend.
+const stageMontereyFff = Effect.fn("stageMontereyFff")(function* (
+  stageAppDir: string,
+  verbose: boolean,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "noli-fff-" });
+  const revision = "95fd777c2529fc7b4d7572dabff64cc07268f2c5";
+  const sha256 = "d2d96d7cc472571b23476b502a0b96f974f0e968c0f290b22078cc300bea6c64";
+  const destination = yield* assertStagedPathWithinStageDir(
+    stageAppDir,
+    path.join(stageAppDir, "node_modules/@ff-labs/fff-bin-darwin-x64/libfff_c.dylib"),
+    "replace the Ventura-only fff library",
+  );
+  const manifest = yield* fs.readFileString(
+    path.join(stageAppDir, "node_modules/@ff-labs/fff-node/package.json"),
+  );
+  const { version } = yield* decodePackageVersion(manifest);
+  const target = "x86_64-apple-darwin";
+  // Cargo build scripts do not need the signing credentials.
+  const { HOME, PATH, CARGO_HOME, RUSTUP_HOME, TMPDIR, DEVELOPER_DIR, SDKROOT } =
+    yield* HostProcess.Environment;
+  const env = {
+    HOME,
+    PATH,
+    CARGO_HOME,
+    RUSTUP_HOME,
+    TMPDIR,
+    DEVELOPER_DIR,
+    SDKROOT,
+    MACOSX_DEPLOYMENT_TARGET: "12.0",
+  };
+  const run = (command: string, args: string[]) =>
+    runCommand(ChildProcess.make(command, args, { cwd, env, extendEnv: false }), {
+      label: [command, ...args].join(" "),
+      verbose,
+    });
+  yield* run("curl", [
+    "-fsSL",
+    "--retry",
+    "3",
+    "https://codeload.github.com/dmtrKovalenko/fff/tar.gz/" + revision,
+    "-o",
+    "source.tar.gz",
+  ]);
+  yield* fs.writeFileString(path.join(cwd, "source.sha256"), sha256 + "  source.tar.gz\n");
+  yield* run("shasum", ["-a", "256", "-c", "source.sha256"]);
+  yield* run("tar", ["--strip-components=1", "-xzf", "source.tar.gz"]);
+  yield* run("grep", ["-Fx", `version = "${version}"`, "crates/fff-c/Cargo.toml"]);
+  yield* run("cargo", [
+    "build",
+    "--locked",
+    "--profile",
+    "ci",
+    "--target",
+    target,
+    "-p",
+    "fff-c",
+    "--no-default-features",
+    "--features",
+    "ripgrep",
+  ]);
+  // Unlink first so a hard link into the pnpm store cannot be overwritten.
+  yield* fs.remove(destination);
+  yield* fs.copyFile(path.join(cwd, "target", target, "ci", "libfff_c.dylib"), destination);
+});
+
 export class DesktopBuildAlreadyRunningError extends Schema.TaggedError<DesktopBuildAlreadyRunningError>()(
   "DesktopBuildAlreadyRunningError",
   { lockPath: Schema.String },
@@ -1791,9 +1898,10 @@ export const preflightMacDesktopBuild = Effect.fn("preflightMacDesktopBuild")(fu
   const reuseResourceMonitor = yield* Config.Boolean("NOLI_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
     Config.withDefault(false),
   );
+  const skipRust = reuseResourceMonitor && arch !== "x64";
   const checks = yield* Effect.all(
     {
-      rust: reuseResourceMonitor
+      rust: skipRust
         ? Effect.succeed(true)
         : Effect.all([
             desktopBuildProbeSucceeds(ChildProcess.make("cargo", ["--version"]), "cargo"),
@@ -1993,7 +2101,7 @@ export const copyDirectoryPreservingSymlinks = Effect.fn("copyDirectoryPreservin
       function* (
         sourceDirectory: string,
         destinationDirectory: string,
-      ): Effect.fn.Return<void, PlatformError | BundleNotSelfContainedError> {
+      ): Effect.fn.Return<void, PlatformError.PlatformError | BundleNotSelfContainedError> {
         for (const { name: entry, type } of yield* fs.readDirectoryEntries(sourceDirectory)) {
           const sourceEntry = path.join(sourceDirectory, entry);
           const destinationEntry = path.join(destinationDirectory, entry);
@@ -2880,8 +2988,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     } else if (signed) {
       const path = yield* Path.Path;
       const { publisherName } = yield* AzureTrustedSigningOptionsConfig;
+      const jsignHooks = yield* path.fromFileUrl(
+        new URL("./lib/windows-jsign.ts", import.meta.url),
+      );
+      buildConfig.afterSign = jsignHooks;
       winConfig.signtoolOptions = {
-        sign: yield* path.fromFileUrl(new URL("./lib/windows-jsign.ts", import.meta.url)),
+        sign: jsignHooks,
         signingHashAlgorithms: ["sha256"],
         publisherName: [publisherName],
       };
@@ -2940,10 +3052,6 @@ export const stageWslRuntimeArchive = Effect.fn("stageWslRuntimeArchive")(functi
   );
 });
 
-// Match cliArchiveStem without its circular import. WSL uses the Windows host's architecture.
-export const wslRuntimeArchiveStem = (version: string, arch: typeof BuildArch.Type): string =>
-  `noli-${version}-linux-${arch}`;
-
 export const parseWslRuntimeArchiveMembers = (listing: string): ReadonlyArray<string> =>
   listing
     .split(/\r?\n/)
@@ -2958,14 +3066,22 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   // Unpack/sign only Windows PE addons; packages also carry foreign prebuilds that Authenticode cannot sign.
+  // Large unchanged web assets stay loose too: inside the archive, any earlier change shifts them and
+  // the updater downloads them again.
   const unpackGlobs: string[] = [...WINDOWS_SERVER_ASAR_UNPACK_GLOBS];
   for (const entry of yield* fs.readDirectory(input.sourceDir, { recursive: true })) {
-    if (!entry.endsWith(".node")) continue;
-    const addonPath = path.join(input.sourceDir, entry);
-    if ((yield* fs.stat(addonPath)).type !== "File") continue;
-    const bytes = yield* fs.readFile(addonPath);
-    if (bytes[0] !== 0x4d || bytes[1] !== 0x5a) continue;
     const posixPath = entry.split(path.sep).join("/");
+    const isAsset = HASHED_CLIENT_ASSET.test(posixPath);
+    if (!isAsset && !entry.endsWith(".node")) continue;
+    const filePath = path.join(input.sourceDir, entry);
+    const info = yield* fs.stat(filePath);
+    if (info.type !== "File") continue;
+    if (isAsset) {
+      if (Number(info.size) < LARGE_ASSET_BYTES) continue;
+    } else {
+      const bytes = yield* fs.readFile(filePath);
+      if (bytes[0] !== 0x4d || bytes[1] !== 0x5a) continue;
+    }
     // Backslash escapes are path separators to minimatch on Windows.
     if (/[\\*?[\]{}(),]/.test(posixPath)) {
       return yield* new WindowsServerSidecarPackError({
@@ -2989,7 +3105,7 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
     catch: (cause) => new WindowsServerSidecarPackError({ asarPath: input.asarPath, cause }),
   });
   const unpackedDirPath = `${input.asarPath}.unpacked`;
-  if (!(yield* fs.exists(unpackedDirPath))) {
+  if (!(yield* fs.exists(path.join(unpackedDirPath, "node_modules")))) {
     return yield* new WindowsServerSidecarPackError({
       asarPath: input.asarPath,
       cause: new Error(`expected native binaries at ${unpackedDirPath}, but none were unpacked`),
@@ -3069,6 +3185,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   );
 
   yield* pruneOnnxBindings(serverStageDir, "win", input.arch);
+  yield* pruneCursorSdkBuilds(serverStageDir);
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
   yield* packWindowsServerAsar({
@@ -3078,7 +3195,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   });
   const packedStat = yield* fs.stat(input.asarPath);
   yield* Effect.log(
-    `[desktop-artifact] Packed server.asar (${String(packedStat.size)} bytes) + unpacked natives.`,
+    `[desktop-artifact] Packed server.asar (${String(packedStat.size)} bytes) + unpacked files.`,
   );
 });
 
@@ -3293,7 +3410,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
         cause,
       }),
   });
-  if (unpackedFiles.length === 0) {
+  if (!unpackedFiles.some((file) => file.startsWith("node_modules/"))) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "sidecar-invalid",
       packagedAppDir,
@@ -3397,7 +3514,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
     }
     const members = parseWslRuntimeArchiveMembers(listing.stdout);
     // The WSL installer finds noli under the archive's single stem-named directory.
-    const stem = wslRuntimeArchiveStem(input.appVersion, input.targetArch);
+    const stem = cliArchiveStem(input.appVersion, "linux", input.targetArch);
     const topLevel = new Set(members.map((member) => member.split("/")[0]));
     if (topLevel.size !== 1 || !topLevel.has(stem)) {
       return yield* invalidWslRuntime(
@@ -3449,7 +3566,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
   });
 
   yield* Effect.log(
-    `[desktop-artifact] Validated Windows payload (${String(fileCount)} files, ${String(unpackedFiles.length)} sidecar natives).`,
+    `[desktop-artifact] Validated Windows payload (${String(fileCount)} files, ${String(unpackedFiles.length)} sidecar files).`,
   );
   return { packagedAppDir, fileCount, unpackedFiles } as const;
 });
@@ -3744,7 +3861,9 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
-  const electronVersion = desktopPackageJson.dependencies.electron;
+  // Electron 44 requires Ventura. The Intel DMG and its updater archive share this runtime.
+  const intelMac = options.platform === "mac" && options.arch === "x64";
+  const electronVersion = intelMac ? "43.10.1" : desktopPackageJson.dependencies.electron;
 
   const serverDependencies = serverPackageJson.dependencies;
   if (!serverDependencies || Object.keys(serverDependencies).length === 0) {
@@ -4090,9 +4209,12 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
+  if (intelMac) yield* Effect.scoped(stageMontereyFff(stageAppDir, options.verbose));
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
-  if (options.platform !== "win")
+  if (options.platform !== "win") {
     yield* pruneOnnxBindings(stageAppDir, options.platform, options.arch);
+    yield* pruneCursorSdkBuilds(stageAppDir);
+  }
 
   if (options.platform === "win" && windowsServerAsarPath) {
     yield* stageWindowsServerSidecar({
@@ -4121,6 +4243,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     options.wslRuntime !== undefined &&
     bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime })
   ) {
+    const expectedName = `${cliArchiveStem(appVersion, "linux", options.arch)}.tar.gz`;
+    if (path.basename(options.wslRuntime) !== expectedName) {
+      return yield* new WslRuntimeArchiveNameError({
+        archivePath: options.wslRuntime,
+        expectedName,
+      });
+    }
     yield* stageWslRuntimeArchive({
       sourceArchivePath: options.wslRuntime,
       archivePath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE.from),
@@ -4232,8 +4361,11 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform === "linux") {
     yield* validateLinuxPackagedPayload({ stageDistDir, verbose: options.verbose });
   }
-  // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
-  if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
+  if (
+    options.platform === "mac" &&
+    hostPlatform === "darwin" &&
+    options.arch === (yield* HostProcess.Architecture)
+  ) {
     yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
   }
   if (options.platform === "mac") {

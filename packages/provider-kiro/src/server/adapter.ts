@@ -1,6 +1,7 @@
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@noli/shared/nodeRuntime";
-import { type ModelSelection, ProviderDriverKind } from "@noli/contracts";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import type { KiroSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@noli/shared/model";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -176,7 +177,7 @@ export interface KiroAdapterOptions {
   ) => Effect.Effect<
     AcpSessionRuntime.AcpSessionRuntime["Service"],
     EffectAcpErrors.AcpError,
-    ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
+    ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   >;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly testHooks?: Parameters<typeof makeAcpAdapter>[0]["testHooks"];
@@ -562,6 +563,7 @@ export const makeKiroAdapter = Effect.fn("makeKiroAdapter")(function* (
     instanceId: options.instanceId,
     flavor: makeKiroAcpAdapterFlavor(options),
     selfInvocation: options.selfInvocation,
+    environment: options.environment,
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.testHooks === undefined ? {} : { testHooks: options.testHooks }),
   });

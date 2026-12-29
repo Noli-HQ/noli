@@ -1,4 +1,5 @@
-import { EnvironmentId, ProjectId, SourceControlProviderKind, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { SourceControlProviderKind } from "@noli/contracts/sourceControl";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({ openIssue: vi.fn() }));
@@ -18,6 +19,8 @@ vi.mock("../rpc/atomRegistry", () => ({
     get: () => new Map([[environmentId, { environment: { capabilities: { issues: true } } }]]),
   },
 }));
+vi.mock("../browser/useOpenLink", () => ({ useOpenLink: () => vi.fn() }));
+vi.mock("../components/ui/toast", () => ({ stackedThreadToast: vi.fn(), toastManager: {} }));
 vi.mock("../state/server", () => ({
   environmentServerConfigsAtom: {},
 }));

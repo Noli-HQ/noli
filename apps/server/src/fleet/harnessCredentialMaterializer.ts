@@ -3,7 +3,7 @@
  * on withdraw (plan §6.2): Codex's shadow `auth.json` and Antigravity's launch token, both without
  * a refresh token. Claude reads the vault at each launch, so it needs nothing here.
  */
-import { type AccountId, type AccountKind, accountInstanceId } from "@noli/contracts";
+import { type AccountId, type AccountKind, accountInstanceId } from "@noli/contracts/accounts";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";

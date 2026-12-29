@@ -4,10 +4,11 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@noli/shared/Net";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
-import { Command } from "effect/cli";
+import * as Command from "effect/cli/Command";
 import * as CliError from "effect/cli/CliError";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
@@ -33,8 +34,14 @@ import type { threadCommand } from "./cli/thread.ts";
 import type { traceCommand } from "./cli/trace.ts";
 import type { triageCommand } from "./cli/triage.ts";
 import type { updateCommand } from "./cli/update.ts";
+import type { usageCommand } from "./cli/usage.ts";
 import type { workflowCommand } from "./cli/workflow.ts";
-import { extendConnectionAttemptTimeout, keepOutboundFetchOnHttp1 } from "./outboundHttp.ts";
+import { isServerRunning } from "./cli/serverStop.ts";
+import {
+  extendConnectionAttemptTimeout,
+  keepOutboundFetchOnHttp1,
+  trustSystemCertificates,
+} from "./outboundHttp.ts";
 
 const layerCliRuntime = Layer.mergeAll(
   NodeServices.layer,
@@ -81,6 +88,7 @@ type LoadedCliSubcommand =
   | typeof sandboxCommand
   | typeof projectCommand
   | typeof threadCommand
+  | typeof usageCommand
   | typeof workflowCommand
   | typeof serviceCommand
   | typeof updateCommand
@@ -188,6 +196,11 @@ const subcommandEntries: ReadonlyArray<CliSubcommand | LazySubcommandDescriptor>
     load: () => import("./cli/thread.ts").then((m) => m.threadCommand),
   },
   {
+    name: "usage",
+    description: "Read usage and subscription limits as JSON from the running local server.",
+    load: () => import("./cli/usage.ts").then((m) => m.usageCommand),
+  },
+  {
     name: "workflow",
     description: "Start, inspect and steer durable workflow runs on the running server.",
     load: () => import("./cli/workflow.ts").then((m) => m.workflowCommand),
@@ -286,6 +299,12 @@ export const runCliWith = (args: ReadonlyArray<string>, options?: { readonly ver
 export function runCli() {
   extendConnectionAttemptTimeout();
   keepOutboundFetchOnHttp1();
+  trustSystemCertificates();
+  let terminated = false;
+  const onSigterm = () => {
+    terminated = true;
+  };
+  process.on("SIGTERM", onSigterm);
   const args = process.argv.slice(2);
   makeCli({ args }).pipe(
     Effect.flatMap((command) => Command.run(command, { version: packageJson.version })),
@@ -297,6 +316,20 @@ export function runCli() {
         ? Effect.void
         : Effect.logError(cause).pipe(Effect.provideService(References.LogToStderr, true)),
     ),
-    NodeRuntime.runMain({ disableErrorReporting: true }),
+    NodeRuntime.runMain({
+      disableErrorReporting: true,
+      teardown: (exit, onExit) => {
+        process.removeListener("SIGTERM", onSigterm);
+        if (
+          terminated &&
+          isServerRunning() &&
+          Exit.isFailure(exit) &&
+          Cause.hasInterruptsOnly(exit.cause)
+        ) {
+          return onExit(0);
+        }
+        return Runtime.defaultTeardown(exit, onExit);
+      },
+    }),
   );
 }

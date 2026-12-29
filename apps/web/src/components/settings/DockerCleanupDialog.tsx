@@ -4,6 +4,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@noli/client-runtime/state/runtime";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_CLEANUP_DEFAULT_KINDS,
   DOCKER_CLEANUP_PLAN_TTL_MS,
@@ -16,17 +17,16 @@ import {
   type DockerOwner,
   type DockerResourceKey,
   type DockerResourceScope,
-  type EnvironmentId,
-  type ExecutionEnvironmentCapabilities,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
+import type { ExecutionEnvironmentCapabilities } from "@noli/contracts/environment";
 import * as DateTime from "effect/DateTime";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { getMessages, msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { formatRelativeTimeLabel } from "@noli/client-runtime/relative-time";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { dockerEnvironment } from "../../state/docker";
 import { closeDockerCleanup, type DockerCleanupRequest } from "../docker/dockerCleanupDialogStore";
@@ -670,8 +670,8 @@ export function DockerCleanupDialog({ request }: { readonly request: DockerClean
                   {gt`Disk counted ${{
                     when: formatRelativeTimeLabel(
                       DateTime.formatIso(shown.diskCountedAt),
-                      nowMs,
                       messages,
+                      nowMs,
                     ),
                   }}`}
                 </span>

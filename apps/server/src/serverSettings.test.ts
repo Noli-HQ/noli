@@ -1,27 +1,25 @@
 import { forgejoDefault, resolveAccount } from "./sourceControl/accountRouting.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import type { SimlockDeviceHostConfig } from "@noli/contracts/device";
+import type { ManagedPolicyDocument } from "@noli/contracts/managedPolicy";
+import { ModelSelection } from "@noli/contracts/modelSelection";
+import { ProjectScript } from "@noli/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { SecretProviderId } from "@noli/contracts/secretReference";
 import {
-  AccountId,
-  accountInstanceId,
   AntigravitySettings,
   ClaudeSettings,
   CodexSettings,
   DEFAULT_SERVER_SETTINGS,
-  type ManagedPolicyDocument,
-  ModelSelection,
-  ProjectId,
-  ProjectScript,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  SecretProviderId,
   ServerSettings,
   ServerSettingsPatch,
   UsageLimitSourceConfig,
-  UsageLimitSourceId,
-  type SettingsSecretValue,
-  type SimlockDeviceHostConfig,
-} from "@noli/contracts";
+} from "@noli/contracts/settings";
+import type { SettingsSecretValue } from "@noli/contracts/settingsSecretValue";
+import { UsageLimitSourceId } from "@noli/contracts/usageLimitSourceId";
 import { createModelSelection } from "@noli/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";

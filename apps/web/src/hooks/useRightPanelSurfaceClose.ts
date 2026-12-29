@@ -2,8 +2,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
-  type ScopedThreadRef,
-} from "@noli/contracts";
+} from "@noli/contracts/auth";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { scopeThreadRef } from "@noli/client-runtime/environment";
 import { getTerminalLabel } from "@noli/shared/terminalLabelsCopy";
 import { agentControlledBrowserCloseConfirmation } from "../components/ChatView.logic";

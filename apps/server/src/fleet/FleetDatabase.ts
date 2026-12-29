@@ -25,6 +25,16 @@ import Migration0014 from "./Migrations/014_RequeueOverlongUsage.ts";
 import Migration0015 from "./Migrations/015_AlignMachineGrants.ts";
 import Migration0016 from "./Migrations/016_KnownMachines.ts";
 import Migration0017 from "./Migrations/017_ThreadUsageTotals.ts";
+import Migration0018 from "./Migrations/018_Friends.ts";
+import Migration0019 from "./Migrations/019_FriendDelivery.ts";
+import Migration0020 from "./Migrations/020_FriendCleanup.ts";
+import Migration0021 from "./Migrations/021_RemoteShares.ts";
+import Migration0022 from "./Migrations/022_HostedShares.ts";
+import Migration0023 from "./Migrations/023_ProvisionalInvites.ts";
+import Migration0024 from "./Migrations/024_ForwardedDeliveries.ts";
+import Migration0025 from "./Migrations/025_LastFriendCleanup.ts";
+import Migration0026 from "./Migrations/026_ForwardedReads.ts";
+import Migration0027 from "./Migrations/027_ReadOrigins.ts";
 
 /**
  * The fleet journal's own SQLite file with its own `fleet_migrations` ledger, so fork migrations
@@ -55,6 +65,16 @@ const migrate = Migrator.make({})({
     "15_AlignMachineGrants": Migration0015,
     "16_KnownMachines": Migration0016,
     "17_ThreadUsageTotals": Migration0017,
+    "18_Friends": Migration0018,
+    "19_FriendDelivery": Migration0019,
+    "20_FriendCleanup": Migration0020,
+    "21_RemoteShares": Migration0021,
+    "22_HostedShares": Migration0022,
+    "23_ProvisionalInvites": Migration0023,
+    "24_ForwardedDeliveries": Migration0024,
+    "25_LastFriendCleanup": Migration0025,
+    "26_ForwardedReads": Migration0026,
+    "27_ReadOrigins": Migration0027,
   }),
   table: "fleet_migrations",
 });

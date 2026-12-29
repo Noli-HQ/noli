@@ -462,7 +462,7 @@ jobs:
             --build-version "$VERSION" --output-dir "$RUNNER_TEMP/desktop" --verbose "${signed[@]}"
           mkdir -p "$RUNNER_TEMP/out"
           mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_${APP_ARCH}.dmg" "$RUNNER_TEMP/desktop/Noli_${VERSION}_${APP_ARCH}.app.tar.gz" "$RUNNER_TEMP/out/"
-      - name: Check the bundle's Mesh helper and signature
+      - name: Check the bundle's native components and signature
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
@@ -472,6 +472,29 @@ jobs:
           apps=("$app_dir"/*.app)
           app=${apps[0]}
           helper="$app/Contents/Resources/mesh/noli-mesh"
+          if [[ "$ARCH" == x64 ]]; then
+            set -o pipefail
+            minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
+            [[ "$minimum" == 12.0 || "$minimum" == 12.0.0 ]]
+            test -x "$app/Contents/Resources/resource-monitor/noli-resource-monitor"
+            find "$app/Contents" -type f -print0 | while IFS= read -r -d '' binary; do
+              # AppleSpeech and PreviewPasskeys gate these optional helpers on the running OS.
+              case "$binary" in
+                */Resources/apple-speech/noli-apple-speech|*/node_modules/objc-js/prebuilds/darwin-x64/node.napi.node) continue ;;
+              esac
+              kind=$(file -b "$binary")
+              [[ "$kind" == Mach-O* ]] || continue
+              echo "Checking Monterey compatibility of $binary"
+              xcrun otool -arch x86_64 -l "$binary" | awk '
+                $1 == "cmd" { cmd = $2 }
+                (cmd == "LC_BUILD_VERSION" && $1 == "minos") || (cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version") {
+                  found = 1
+                  split($2, v, /[.]/)
+                  if (v[1] + 0 > 12 || (v[1] + 0 == 12 && v[2] + v[3] > 0)) exit 1
+                }
+                END { if (!found) exit 1 }'
+            done
+          fi
           test -x "$helper"
           file "$helper" | grep -F "Mach-O 64-bit executable ${APP_ARCH/aarch64/arm64}"
           if [[ "${NOLI_SIGNED:-}" == 1 ]]; then
@@ -480,6 +503,36 @@ jobs:
             codesign -dvv "$helper" 2>&1 | grep -Fx "Identifier=codes.noli.mesh"
             codesign -dvv "$helper" 2>&1 | grep -Fx "Authority=$APPLE_SIGNING_IDENTITY"
           fi
+      - name: Exercise file search through the packaged Intel Electron runtime
+        if: matrix.arch == 'x64'
+        run: |
+          apps=("$RUNNER_TEMP/app-check"/*.app)
+          app=${apps[0]}
+          executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+          probe=$(mktemp -d "$RUNNER_TEMP/fff.XXXXXX")
+          mkdir "$probe/src"
+          touch "$probe/src/example.ts"
+          ELECTRON_RUN_AS_NODE=1 "$app/Contents/MacOS/$executable" --no-global-search-paths --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const { FileFinder } = await import(pathToFileURL(process.argv[1]).href);
+            const basePath = process.argv[2];
+            const result = FileFinder.create({
+              basePath, disableWatch: true, disableMmapCache: true, disableContentIndexing: true,
+              frecencyDbPath: basePath + "/frecency.mdb", historyDbPath: basePath + "/history.mdb",
+            });
+            if (!result.ok) throw new Error(result.error);
+            const finder = result.value;
+            try {
+              const ready = await finder.waitForIndexReady(15000);
+              if (!ready.ok || !ready.value) throw new Error("File index unavailable");
+              const matches = finder.glob("**/*.ts");
+              if (!matches.ok || matches.value.items[0]?.relativePath !== "src/example.ts") {
+                throw new Error("Packaged file search failed to match the fixture");
+              }
+            } finally {
+              finder.destroy();
+            }
+          ' "$app/Contents/Resources/app.asar/node_modules/@ff-labs/fff-node/dist/index.js" "$probe"
       - name: Build and smoke the headless archive
         run: |
           node apps/server/scripts/cli.ts build-exe

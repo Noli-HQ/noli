@@ -1,4 +1,4 @@
-import { ProviderInstanceId } from "@noli/contracts";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { makeAcpContractDriver } from "@noli/provider-acp/testing";
 import * as AdapterContract from "@noli/provider-testing/adapterContract";
 import { resolveSelfInvocation } from "@noli/shared/nodeRuntime";

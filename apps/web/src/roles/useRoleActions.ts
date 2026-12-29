@@ -7,8 +7,9 @@ import {
   roleActionBlocks,
   roleActionTurnText,
 } from "@noli/client-runtime/role-actions";
-import type { EnvironmentId, ScopedThreadRef } from "@noli/contracts";
-import { Atom } from "effect/reactivity";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT } from "gt-react";
 import { type LucideIcon, ScanSearchIcon, UsersRoundIcon } from "lucide-react";
 

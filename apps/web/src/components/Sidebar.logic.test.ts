@@ -6,7 +6,7 @@ import {
 } from "@noli/client-runtime/state/thread-inbox";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
   hasUnseenCompletion,
   resolveThreadListStatus,
@@ -25,6 +25,7 @@ import {
   planSidebarGroupMove,
   planSidebarThreadDrop,
   applySidebarThreadDrop,
+  placeSharedRows,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   shouldNavigateAfterThreadPark,
@@ -33,7 +34,6 @@ import {
   type SidebarSection,
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
-  threadGroupDestinations,
   withoutRemovedCheckout,
 } from "./Sidebar.logic";
 import { scopeThreadRef, scopedThreadKey } from "@noli/client-runtime/environment";
@@ -43,7 +43,8 @@ import {
   sortPinnedThreadsByOrderKey,
 } from "@noli/client-runtime/state/thread-sort";
 import { adjacentGroupMembers, placePinnedGroups } from "@noli/client-runtime/state/thread-groups";
-import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 
 import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../types";
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
@@ -703,46 +704,6 @@ describe("Working shelf (beta)", () => {
         });
       });
 
-      it("offers a new thread only where one can start, and names machines when they differ", () => {
-        const local = EnvironmentId.make("local");
-        const remote = EnvironmentId.make("remote");
-        const offline = EnvironmentId.make("offline");
-        const web = ProjectId.make("web");
-        const destinations = (members: ReadonlyArray<readonly [EnvironmentId, string]>) =>
-          threadGroupDestinations({
-            members: members.map(([environmentId, projectId]) => ({
-              environmentId,
-              projectId: ProjectId.make(projectId),
-            })),
-            // The offline machine and the archived project take no new thread.
-            projectLabel: ({ environmentId, projectId }) =>
-              environmentId === offline || projectId === "archived" ? null : `Project ${projectId}`,
-            environmentLabel: (environmentId) => `Machine ${environmentId}`,
-          });
-
-        // One place to start: the menu item opens its draft with no submenu.
-        expect(
-          destinations([
-            [local, "web"],
-            [local, "web"],
-            [offline, "web"],
-            [local, "archived"],
-          ]),
-        ).toEqual([
-          {
-            projectRef: { environmentId: local, projectId: web },
-            projectLabel: "Project web",
-            environmentLabel: null,
-          },
-        ]);
-        expect(
-          destinations([
-            [local, "web"],
-            [remote, "web"],
-          ]).map((destination) => `${destination.projectLabel} on ${destination.environmentLabel}`),
-        ).toEqual(["Project web on Machine local", "Project web on Machine remote"]);
-      });
-
       it("moves a group as one block, past another group and never into it", () => {
         expect(resolveSidebarDropTarget(grouped, "heading:G", "s1")).toBeNull();
         expect(resolveSidebarDropTarget(grouped, "heading:G", "b")).toBeNull();
@@ -874,25 +835,7 @@ describe("Working shelf (beta)", () => {
     describe("reordering with cached offline configuration", () => {
       const onlineEnvironmentId = EnvironmentId.make("online");
       const offlineEnvironmentId = EnvironmentId.make("offline");
-      const capabilities = {
-        repositoryIdentity: true,
-        threadPinning: true,
-        threadPinReorder: true,
-        threadActiveReorder: true,
-      };
-      const config = (environmentId: EnvironmentId) => ({
-        environment: {
-          environmentId,
-          label: environmentId,
-          platform: { os: "linux" as const, arch: "x64" as const },
-          serverVersion: "0.1.1",
-          capabilities,
-        },
-      });
-      const serverConfigs = new Map([
-        [onlineEnvironmentId, config(onlineEnvironmentId)],
-        [offlineEnvironmentId, config(offlineEnvironmentId)],
-      ]);
+      const serverConfigs = new Set([onlineEnvironmentId, offlineEnvironmentId]);
       const thread = (
         id: string,
         environmentId = onlineEnvironmentId,
@@ -997,6 +940,31 @@ describe("resolveSidebarRouteReveal", () => {
   const hiddenKey = "environment-test:thread-test";
   const findThread = (key: string) => (key === hiddenKey ? hidden : undefined);
 
+  it("widens for a linked share only once its inbox row exists and search closes", () => {
+    const routeKey = "friend:remote:share";
+    const input = {
+      reveal: { observedKey: hiddenKey, pendingKey: null },
+      routeKey,
+      routeKeyInPlace: false,
+      isSearching: false,
+      scopedProjectKeys,
+      delegatedUnderParent: new Set<string>(),
+      findThread,
+    };
+    expect(resolveSidebarRouteReveal(input).widensScope).toBe(false);
+    expect(
+      resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey, isSearching: true })
+        .widensScope,
+    ).toBe(false);
+    expect(resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey }).widensScope).toBe(
+      true,
+    );
+    input.reveal.pendingKey = null;
+    expect(resolveSidebarRouteReveal({ ...input, listedSharedKey: routeKey }).widensScope).toBe(
+      false,
+    );
+  });
+
   it("widens the scope for a newly opened thread the scope hides", () => {
     expect(
       resolveSidebarRouteReveal({
@@ -1008,7 +976,7 @@ describe("resolveSidebarRouteReveal", () => {
         delegatedUnderParent: new Set(),
         findThread,
       }),
-    ).toEqual({ pendingKey: hiddenKey, widensScope: true });
+    ).toEqual({ pendingKey: hiddenKey, hiddenThread: hidden, widensScope: true });
   });
 });
 
@@ -1151,5 +1119,49 @@ describe("applySidebarThreadDrop", () => {
         (thread) => thread.id,
       ),
     ).toEqual(["b1", "a2"]);
+  });
+});
+
+describe("shared threads in the inbox", () => {
+  it("uses the same order for keyboard navigation and rendering, without splitting groups", () => {
+    const rows = [
+      { sharedKey: "new", order: "a" },
+      { sharedKey: "middle", order: "c" },
+      { sharedKey: "old", order: "f" },
+    ];
+    const placement = placeSharedRows(
+      rows,
+      ["pin", "a", "b", "c", "done"],
+      new Map([
+        ["pin", "pinned"],
+        ["a", "active"],
+        ["b", "active"],
+        ["c", "active"],
+        ["done", "settled"],
+      ]),
+      new Map([
+        ["a", "b"],
+        ["b", "b"],
+        ["c", "d"],
+      ]),
+    );
+    expect(placement.ordered).toEqual(["pin", "new", "a", "b", "middle", "c", "old", "done"]);
+    expect([...placement.after]).toEqual([
+      [null, [rows[0]]],
+      ["b", [rows[1]]],
+      ["c", [rows[2]]],
+    ]);
+    expect(placeSharedRows(rows, [], new Map(), new Map()).after.get(null)).toEqual(rows);
+    const folders = placeSharedRows(
+      rows,
+      ["pin", "folder-thread"],
+      new Map([
+        ["pin", "pinned"],
+        ["folder-thread", "active"],
+      ]),
+      new Map(),
+    );
+    expect(folders.ordered).toEqual(["pin", "new", "middle", "old", "folder-thread"]);
+    expect(folders.after.get(null)).toEqual(rows);
   });
 });

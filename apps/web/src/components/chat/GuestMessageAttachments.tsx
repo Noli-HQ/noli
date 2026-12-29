@@ -1,4 +1,4 @@
-import type { ChatAttachment } from "@noli/contracts";
+import type { ChatAttachment } from "@noli/contracts/chatAttachment";
 import { useGT, useMessages } from "gt-react";
 import { formatAttachmentSize } from "@noli/client-runtime/state/attachments";
 import { useFormattingLocale } from "~/i18n/I18nProvider";

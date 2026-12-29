@@ -1,13 +1,18 @@
 import {
   EventId,
+  GuestMessageId,
+  GuestShareId,
   MessageId,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2TurnItem,
   RunId,
   TurnItemId,
-} from "@noli/contracts";
+} from "@noli/contracts/baseSchemas";
+import type { ThreadGuestShare } from "@noli/contracts/guestShare";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -16,14 +21,20 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   followLinkedThread,
   LINKED_THREAD_RETRY_MS,
   type LinkedThreadView,
 } from "./linkedThread.ts";
-import { v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
+import {
+  advanceShareOffer,
+  canAdvanceShareOffer,
+  shareOfferRetryDelay,
+  trackSuggestions,
+} from "./state/friends.ts";
+import { v2MessageRow, v2Now, v2Projection } from "./state/orchestrationV2TestFixtures.ts";
 
 const snapshot = (
   snapshotSequence: number,
@@ -51,44 +62,46 @@ const retitled = (sequence: number, title: string): OrchestrationV2ThreadStreamI
 const failure = (reason: string) => ({ _tag: "PeerLinkThreadReadError", reason });
 const titleOf = (view: LinkedThreadView) => view.thread.projection?.thread.title ?? null;
 
-it.effect("keeps what it read while a linked environment is out of reach, and asks it again", () =>
-  Effect.gen(function* () {
-    const attempts = [
-      Stream.make(snapshot(1), retitled(2, "Renamed")).pipe(
-        Stream.concat(Stream.fail(failure("unreachable"))),
-      ),
-      Stream.make(snapshot(5)).pipe(Stream.concat(Stream.fail(failure("expired")))),
-    ];
-    let opened = 0;
-    const views = yield* Queue.unbounded<LinkedThreadView>();
-    const following = yield* followLinkedThread({
-      items: () => Stream.suspend(() => attempts[opened++]!),
-      historyPage: () => Effect.die("unused"),
-    }).pipe(
-      Stream.runForEach((view) => Queue.offer(views, view)),
-      Effect.flip,
-      Effect.forkChild,
-    );
+it.effect.each([failure("unreachable"), { _tag: "FriendsError", reason: "offline" }])(
+  "keeps what it read on $reason and asks again",
+  (transient) =>
+    Effect.gen(function* () {
+      const attempts = [
+        Stream.make(snapshot(1), retitled(2, "Renamed")).pipe(
+          Stream.concat(Stream.fail(transient)),
+        ),
+        Stream.make(snapshot(5)).pipe(Stream.concat(Stream.fail(failure("expired")))),
+      ];
+      let opened = 0;
+      const views = yield* Queue.unbounded<LinkedThreadView>();
+      const following = yield* followLinkedThread({
+        items: () => Stream.suspend(() => attempts[opened++]!),
+        historyPage: () => Effect.die("unused"),
+      }).pipe(
+        Stream.runForEach((view) => Queue.offer(views, view)),
+        Effect.flip,
+        Effect.forkChild,
+      );
 
-    expect(titleOf(yield* Queue.take(views))).toBe(v2Projection.thread.title);
-    expect(titleOf(yield* Queue.take(views))).toBe("Renamed");
-    // Out of reach: the thread stays as read, with the reason beside it.
-    const waiting = yield* Queue.take(views);
-    expect([titleOf(waiting), waiting.error]).toEqual(["Renamed", failure("unreachable")]);
-    expect(opened).toBe(1);
+      expect(titleOf(yield* Queue.take(views))).toBe(v2Projection.thread.title);
+      expect(titleOf(yield* Queue.take(views))).toBe("Renamed");
+      // Out of reach: the thread stays as read, with the reason beside it.
+      const waiting = yield* Queue.take(views);
+      expect([titleOf(waiting), waiting.error]).toEqual(["Renamed", transient]);
+      expect(opened).toBe(1);
 
-    yield* TestClock.adjust(LINKED_THREAD_RETRY_MS);
-    // It answers again: its snapshot replaces the thread and clears the reason.
-    const back = yield* Queue.take(views);
-    expect([titleOf(back), back.error, back.thread.sequence]).toEqual([
-      v2Projection.thread.title,
-      null,
-      5,
-    ]);
-    // A link that expired cannot come back by waiting, so the stream ends with it.
-    expect(yield* Fiber.join(following)).toEqual(failure("expired"));
-    expect(opened).toBe(2);
-  }),
+      yield* TestClock.adjust(LINKED_THREAD_RETRY_MS);
+      // It answers again: its snapshot replaces the thread and clears the reason.
+      const back = yield* Queue.take(views);
+      expect([titleOf(back), back.error, back.thread.sequence]).toEqual([
+        v2Projection.thread.title,
+        null,
+        5,
+      ]);
+      // A link that expired cannot come back by waiting, so the stream ends with it.
+      expect(yield* Fiber.join(following)).toEqual(failure("expired"));
+      expect(opened).toBe(2);
+    }),
 );
 
 it.effect("loads the turns before a snapshot's window once per request", () =>
@@ -314,3 +327,82 @@ it.effect(
       );
     }).pipe(Effect.scoped),
 );
+
+it("suspends admission with the gateway off while allowing each side to clean up independently", () => {
+  const online = { online: true };
+  const offline = { online: false };
+  for (const step of ["reserve", "host", "confirm", "waiting"] as const) {
+    expect(canAdvanceShareOffer(step, online, online, false)).toBe(false);
+    expect(canAdvanceShareOffer(step, online, offline, true)).toBe(false);
+    expect(canAdvanceShareOffer(step, offline, online, true)).toBe(false);
+    expect(canAdvanceShareOffer(step, online, online, true)).toBe(true);
+  }
+  expect(canAdvanceShareOffer("undo", offline, undefined, false)).toBe(true);
+  expect(canAdvanceShareOffer("cancel", undefined, offline, false)).toBe(true);
+  expect(shareOfferRetryDelay(shareOfferRetryDelay())).toBe(2000);
+  expect(shareOfferRetryDelay(60000)).toBe(60000);
+});
+
+it("revalidates a saved friend switch before replacing a share after a lost reply", async () => {
+  const calls: string[] = [];
+  const first = await advanceShareOffer("reserve", undefined, async (action) => {
+    calls.push(action);
+    return action === "reserve" ? "accepted" : "retry";
+  });
+  expect(first).toBeNull();
+  expect(calls).toEqual(["reserve", "host"]);
+  for (const step of ["reserve", "host"] as const) {
+    calls.length = 0;
+    const replay = async (action: string) => {
+      calls.push(action);
+      return action === "reserve" ? ("refused" as const) : ("accepted" as const);
+    };
+    const resumed = await advanceShareOffer(step, undefined, replay);
+    expect(resumed).toBe("undo");
+    const next = await advanceShareOffer("undo", undefined, replay);
+    expect(next).toBe("cancel");
+    expect(await advanceShareOffer("cancel", undefined, replay)).toBe("failed");
+    expect(calls).toEqual(["reserve", "undo", "cancel"]);
+  }
+});
+
+it("retains an accepted suggestion until its turn appears, without reviving old sends on reconnect", () => {
+  const tracker = trackSuggestions();
+  const shareId = GuestShareId.make("share-1");
+  const guestMessageId = GuestMessageId.make("suggestion-1");
+  const date = DateTime.formatIso(v2Now);
+  const share = (status: "pending" | "sent"): ThreadGuestShare => ({
+    id: shareId,
+    host: "self",
+    guestName: "Sam",
+    createdAt: date,
+    expiresAt: date,
+    messages: [{ id: guestMessageId, status, submittedAt: date, text: "Hello" }],
+  });
+  const refresh = (status: "pending" | "sent") =>
+    tracker.entry({
+      kind: "snapshot",
+      snapshotSequence: 1,
+      hasMoreHistory: true,
+      historyCursor: "older",
+      projection: {
+        ...v2Projection,
+        thread: { ...v2Projection.thread, guestShare: share(status) },
+      },
+    });
+  refresh("pending");
+  refresh("sent");
+  expect(tracker.remaining(share("sent"))).toHaveLength(1);
+  const { item } = v2MessageRow("Hello", 1);
+  if (item.type !== "user_message") throw new Error("Expected a user message");
+  tracker.placed({
+    ...item,
+    context: {
+      version: 1,
+      records: [],
+      guest: { name: "Sam", text: "Hello", shareId, guestMessageId },
+    },
+  });
+  refresh("sent");
+  expect(tracker.remaining(share("sent"))).toHaveLength(0);
+});

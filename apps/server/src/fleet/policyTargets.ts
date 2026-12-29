@@ -1,4 +1,4 @@
-import { type FleetDesiredValue, decodeFleetTargetsValue } from "@noli/contracts";
+import { type FleetDesiredValue, decodeFleetTargetsValue } from "@noli/contracts/fleet";
 import * as Exit from "effect/Exit";
 
 import { encodePolicyPointer, parsePolicyPointer, policyFieldClass } from "./policyFields.ts";

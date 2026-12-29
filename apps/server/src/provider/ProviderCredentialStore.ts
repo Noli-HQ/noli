@@ -1,4 +1,4 @@
-import { accountIdOfInstance, type AccountId } from "@noli/contracts";
+import { accountIdOfInstance, type AccountId } from "@noli/contracts/accounts";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";

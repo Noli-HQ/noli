@@ -1,12 +1,8 @@
-import {
-  AUTO_EFFORT_CHOICE_ID,
-  autoChoseLevel,
-  type ModelSelection,
-  type OrchestrationV2Run,
-  type ProviderOptionDescriptor,
-  type ProviderOptionSelection,
-  type RunId,
-} from "@noli/contracts";
+import { AUTO_EFFORT_CHOICE_ID, autoChoseLevel } from "@noli/contracts/autoSelection";
+import type { RunId } from "@noli/contracts/baseSchemas";
+import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@noli/contracts/model";
+import type { ModelSelection } from "@noli/contracts/modelSelection";
+import type { OrchestrationV2Run } from "@noli/contracts/orchestrationV2";
 import { getDescriptorStringValue, isReasoningSelect } from "@noli/client-runtime/model-traits";
 import { REASONING_EFFORT_OPTION_IDS } from "@noli/client-runtime/state/thread-execution";
 import {

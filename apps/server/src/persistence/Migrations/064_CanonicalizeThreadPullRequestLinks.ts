@@ -1,4 +1,4 @@
-import { ThreadLinkedPullRequest, ThreadPullRequestLink } from "@noli/contracts";
+import { ThreadLinkedPullRequest, ThreadPullRequestLink } from "@noli/contracts/threadPullRequest";
 import { legacyThreadPullRequestKey } from "./legacyThreadPullRequestKey.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

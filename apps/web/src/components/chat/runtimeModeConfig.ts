@@ -2,7 +2,9 @@ import {
   managedRuntimeModeDenial,
   providerRuntimeModeLimitMessage,
 } from "@noli/client-runtime/contract-labels";
-import type { ManagedPolicySummary, ProviderRuntimeModeLimit, RuntimeMode } from "@noli/contracts";
+import type { ManagedPolicySummary } from "@noli/contracts/managedPolicy";
+import type { RuntimeMode } from "@noli/contracts/providerPolicy";
+import type { ProviderRuntimeModeLimit } from "@noli/contracts/server";
 import { mSource, msg, type Msg } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
 import {

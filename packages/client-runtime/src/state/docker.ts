@@ -1,6 +1,6 @@
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
   DOCKER_LOG_BYTES_MAX,
-  WS_METHODS,
   type DockerCleanupResult,
   type DockerLogsChunk,
   type DockerEngineStatus,
@@ -9,13 +9,14 @@ import {
   type DockerResourceScope,
   type DockerResourcesEvent,
   type DockerResourcesSubscribeInput,
-  type EnvironmentId,
-  type ExecutionEnvironmentCapabilities,
-} from "@noli/contracts";
+} from "@noli/contracts/docker";
+import type { ExecutionEnvironmentCapabilities } from "@noli/contracts/environment";
+import { WS_METHODS } from "@noli/contracts/rpc";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { Atom, type AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { dockerStatsView } from "../docker/stats.ts";

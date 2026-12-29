@@ -1,4 +1,4 @@
-import type { FleetOperation, FleetUnsignedOperation } from "@noli/contracts";
+import type { FleetOperation, FleetUnsignedOperation } from "@noli/contracts/fleet";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

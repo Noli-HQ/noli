@@ -1,4 +1,5 @@
-import type { EnvironmentId, ServerSettingsPatch, UsageModelPriceOverride } from "@noli/contracts";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ServerSettingsPatch, UsageModelPriceOverride } from "@noli/contracts/settings";
 import { getMessages, msg } from "gt-react";
 
 export interface UsagePriceTarget {

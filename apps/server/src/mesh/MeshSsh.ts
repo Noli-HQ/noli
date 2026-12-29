@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- random temporary names and the home key from node:crypto; Effect has neither.
 import * as NodeCrypto from "node:crypto";
 
-import { MeshError, type MeshSshConfigState, type MeshSshStatus } from "@noli/contracts";
+import { MeshError, type MeshSshConfigState, type MeshSshStatus } from "@noli/contracts/mesh";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSelfInvocation, selfInvocationArgs } from "@noli/shared/nodeRuntime";
 import { windowsSystem32Path } from "@noli/shared/windowsSystem";

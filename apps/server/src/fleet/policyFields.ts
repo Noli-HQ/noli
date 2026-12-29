@@ -1,16 +1,11 @@
+import type { McpServerConfig, McpServers, McpServerVariable } from "@noli/contracts/agentTools";
 import {
-  ClientSettingsSchema,
   type FleetDesiredValue,
   type FleetOperation,
+  type FleetPortableSetting,
   FLEET_POLICY_DOMAIN,
   FLEET_PORTABLE_CLIENT_SETTINGS,
   FLEET_PORTABLE_SETTINGS,
-  type FleetPortableSetting,
-  type McpServerConfig,
-  type McpServers,
-  type McpServerVariable,
-  ServerSettings,
-  type TextGeneratorConfig,
   decodeFleetPolicyValue,
   decodeFleetTargetsValue,
   isFleetPolicyProfile,
@@ -19,7 +14,12 @@ import {
   portablePolicyValue,
   replicatedMcpServers,
   replicatedTextGenerators,
-} from "@noli/contracts";
+} from "@noli/contracts/fleet";
+import {
+  ClientSettingsSchema,
+  ServerSettings,
+  type TextGeneratorConfig,
+} from "@noli/contracts/settings";
 import * as Exit from "effect/Exit";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";

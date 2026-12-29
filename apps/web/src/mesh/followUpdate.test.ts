@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import type { MeshUpdateStatus } from "@noli/contracts";
+import type { MeshUpdateStatus } from "@noli/contracts/mesh";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";

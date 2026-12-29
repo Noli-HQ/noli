@@ -1,4 +1,4 @@
-import { MeshError } from "@noli/contracts";
+import { MeshError } from "@noli/contracts/mesh";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { isWindowsDrivePath } from "@noli/shared/path";
 import { isCommandAvailable } from "@noli/shared/shell";

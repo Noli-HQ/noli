@@ -1,4 +1,4 @@
-import { ORCHESTRATION_V2_WS_METHODS } from "@noli/contracts";
+import { ORCHESTRATION_V2_WS_METHODS } from "@noli/contracts/orchestrationV2";
 import { createOrchestrationEnvironmentAtoms } from "@noli/client-runtime/state/orchestration";
 import { createEnvironmentRpcCommand } from "@noli/client-runtime/state/runtime";
 

@@ -1,4 +1,4 @@
-import { AGENT_INSTRUCTIONS_MAX_CHARS } from "@noli/contracts";
+import { AGENT_INSTRUCTIONS_MAX_CHARS } from "@noli/contracts/settings";
 import { useGT } from "gt-react";
 import { useRef } from "react";
 

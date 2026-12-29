@@ -1,8 +1,6 @@
-import {
-  type EnvironmentId,
-  isPrivateNetworkMcpServer,
-  type McpServerConfig,
-} from "@noli/contracts";
+import type { McpServerConfig } from "@noli/contracts/agentTools";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { isPrivateNetworkMcpServer } from "@noli/contracts/fleet";
 import { T, useGT, useMessages } from "gt-react";
 import { PlusIcon, XIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";

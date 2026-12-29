@@ -1,4 +1,4 @@
-import type { KeybindingCommand } from "@noli/contracts";
+import type { KeybindingCommand } from "@noli/contracts/keybindings";
 
 import { isContextMenuOpen } from "../contextMenuFallback";
 

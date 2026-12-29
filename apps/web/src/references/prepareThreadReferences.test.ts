@@ -1,11 +1,10 @@
+import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ThreadContextRecord } from "@noli/contracts/composerContext";
 import {
-  EnvironmentId,
-  ThreadContextRecord,
-  ThreadId,
   ThreadReferenceError,
   ThreadReferenceGrant,
   type ThreadReferenceEndpoint,
-} from "@noli/contracts";
+} from "@noli/contracts/threadReferences";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

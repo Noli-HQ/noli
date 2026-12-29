@@ -1,4 +1,4 @@
-import type { SkillEntry, SkillOperation, SkillSource } from "@noli/contracts";
+import type { SkillEntry, SkillOperation, SkillSource } from "@noli/contracts/skills";
 import { msg } from "gt-react";
 
 export const SKILL_FILE_LIMIT = 16 * 1024 * 1024;

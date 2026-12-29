@@ -21,18 +21,17 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
-  EnvironmentId,
-  ClaudeSettings,
-  CodexSettings,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ServerProvider,
   type ServerProviderSlashCommand,
   type ServerProviderUpdateState,
-} from "@noli/contracts";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+} from "@noli/contracts/server";
+import { ClaudeSettings, CodexSettings } from "@noli/contracts/settings";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { WindowsShellEnvironment } from "@noli/shared/shell";
 import { createModelCapabilities } from "@noli/shared/model";
@@ -2733,6 +2732,130 @@ it.layer(
       }),
     );
 
+    it.effect("drops a delayed pre-update read without clearing a newer update failure", () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("antigravity");
+        const instanceId = ProviderInstanceId.make("antigravity");
+        const make = (version: string, second: number): ServerProvider => ({
+          instanceId,
+          driver,
+          status: "ready",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          checkedAt: `2026-06-10T00:00:0${second}.000Z`,
+          version,
+          models: [],
+          slashCommands: [],
+          skills: [],
+        });
+        const changes = yield* PubSub.unbounded<ServerProvider>();
+        const reading = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        let holdRead = false;
+        const stale = {
+          ...make("1.6.2", 2),
+          versionAdvisory: {
+            status: "current",
+            currentVersion: "1.6.2",
+            latestVersion: "1.6.2",
+            updateCommand: null,
+            canUpdate: true,
+            checkedAt: "2026-06-10T00:00:02.000Z",
+            message: null,
+          },
+        } satisfies ServerProvider;
+        const instance = {
+          instanceId,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: "antigravity" },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Effect.gen(function* () {
+              if (!holdRead) return make("1.6.2", 0);
+              yield* Deferred.succeed(reading, undefined);
+              yield* Deferred.await(release);
+              return stale;
+            }),
+            refresh: Effect.sync(() => {
+              holdRead = true;
+              return stale;
+            }),
+            streamChanges: Stream.fromPubSub(changes),
+            applyUsageLimits: () => Effect.void,
+          },
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        } satisfies ProviderInstance;
+
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderRegistry.ProviderRegistry;
+          const update = yield* registry
+            .refreshAfterUpdate(driver, instanceId)
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(reading);
+          const fresh = make("1.6.3", 3);
+          const persisted = yield* awaitPersistedProvider(registry, fresh.checkedAt);
+          yield* PubSub.publish(changes, fresh);
+          yield* Fiber.join(persisted);
+          const failedUpdate = {
+            status: "failed",
+            startedAt: "2026-06-10T00:00:03.000Z",
+            finishedAt: "2026-06-10T00:00:04.000Z",
+            message: "update failed",
+            output: null,
+          } satisfies ServerProviderUpdateState;
+          yield* registry.setProviderMaintenanceActionState({
+            instanceIds: [instanceId],
+            action: "update",
+            state: failedUpdate,
+          });
+
+          yield* Deferred.succeed(release, undefined);
+          assert.strictEqual((yield* Fiber.join(update))[0]?.version, "1.6.3");
+          const finalProvider = (yield* registry.getProviders)[0];
+          assert.strictEqual(finalProvider?.version, "1.6.3");
+          // The dropped snapshot says "current", which would otherwise clear the failure.
+          assert.deepStrictEqual(finalProvider?.updateState, failedUpdate);
+          const { providerStatusCacheDir } = yield* ServerConfig.ServerConfig;
+          const cached = yield* readProviderStatusCache(
+            yield* resolveProviderStatusCachePath({
+              cacheDir: providerStatusCacheDir,
+              instanceId,
+            }),
+          );
+          assert.strictEqual(cached?.version, "1.6.3");
+        }).pipe(
+          Effect.provide(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provideMerge(
+                Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                  getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+                  listInstances: Effect.succeed([instance]),
+                  listUnavailable: Effect.succeed([]),
+                  streamChanges: Stream.empty,
+                  subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+                }),
+              ),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), { prefix: "noli-stale-snapshot-" }),
+              ),
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ),
+        );
+      }),
+    );
+
     it.effect("keeps an enriched snapshot that streams in before a manual refresh returns", () =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("acpRegistry");
@@ -2907,7 +3030,30 @@ it.layer(
             models: [],
             message: "Failed to refresh OpenCode models.",
           } satisfies ServerProvider;
-          const changes = yield* PubSub.unbounded<ServerProvider>();
+          const changes = yield* Queue.unbounded<ServerProvider>();
+          const burstMerged = yield* Deferred.make<void>();
+          const writing = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          let writes = 0;
+          let blockWrites = false;
+          const layerSlowDisk = Layer.effect(
+            FileSystem.FileSystem,
+            Effect.map(FileSystem.FileSystem, (fs) => ({
+              ...fs,
+              makeTempDirectory: (
+                ...args: Parameters<FileSystem.FileSystem["makeTempDirectory"]>
+              ) =>
+                Effect.gen(function* () {
+                  if (blockWrites) {
+                    writes += 1;
+                    yield* Deferred.succeed(writing, undefined);
+                    yield* Deferred.await(release).pipe(Effect.interruptible);
+                  }
+                  return yield* fs.makeTempDirectory(...args);
+                }),
+            })),
+          ).pipe(Layer.provide(NodeServices.layer));
+          const snapshot = yield* Ref.make<ServerProvider>(initialProvider);
           const instance = {
             instanceId: openCodeInstanceId,
             driverKind: openCodeDriver,
@@ -2925,9 +3071,13 @@ it.layer(
                     packageName: null,
                   }),
                 ),
-              getSnapshot: Effect.succeed(initialProvider),
-              refresh: Effect.succeed(authoritativeProvider),
-              streamChanges: Stream.fromPubSub(changes),
+              getSnapshot: Ref.get(snapshot),
+              refresh: Ref.get(snapshot),
+              // After the two single updates and the three-item burst, all merges have run.
+              streamChanges: Stream.fromQueue(changes).pipe(
+                Stream.take(5),
+                Stream.concat(Stream.fromEffectDrain(Deferred.succeed(burstMerged, undefined))),
+              ),
               applyUsageLimits: () => Effect.void,
             },
             orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
@@ -2957,6 +3107,7 @@ it.layer(
                   prefix: "noli-provider-registry-opencode-authoritative-persist-",
                 }),
               ),
+              Layer.provideMerge(layerSlowDisk),
               Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
             ),
           ).pipe(Scope.provide(scope));
@@ -2973,7 +3124,7 @@ it.layer(
               registry,
               authoritativeProvider.checkedAt,
             );
-            yield* PubSub.publish(changes, authoritativeProvider);
+            yield* Queue.offer(changes, authoritativeProvider);
             yield* Fiber.join(authoritativePersisted);
             let cachedProvider = yield* readProviderStatusCache(filePath);
 
@@ -2983,7 +3134,7 @@ it.layer(
               registry,
               failedProvider.checkedAt,
             );
-            yield* PubSub.publish(changes, failedProvider);
+            yield* Queue.offer(changes, failedProvider);
             yield* Fiber.join(failedPersisted);
             cachedProvider = yield* readProviderStatusCache(filePath);
 
@@ -2991,6 +3142,33 @@ it.layer(
             assert.deepStrictEqual((yield* registry.getProviders)[0]?.models, [
               authoritativeProvider.models[0]!,
             ]);
+
+            // Block a targeted refresh on disk, then remove a model during two failed probes.
+            blockWrites = true;
+            yield* Ref.set(snapshot, { ...initialProvider, checkedAt: "2026-07-17T00:03:00.000Z" });
+            const refresh = yield* registry
+              .refreshInstance(openCodeInstanceId)
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(writing);
+            const last = { ...failedProvider, checkedAt: "2026-07-17T00:06:00.000Z" };
+            yield* Queue.offerAll(changes, [
+              { ...authoritativeProvider, checkedAt: "2026-07-17T00:04:00.000Z" },
+              { ...failedProvider, checkedAt: "2026-07-17T00:05:00.000Z" },
+              last,
+            ]);
+            yield* Deferred.await(burstMerged);
+            assert.deepStrictEqual(
+              (yield* registry.getProviders)[0]?.models,
+              authoritativeProvider.models,
+            );
+            yield* Deferred.succeed(release, undefined);
+            const returned = (yield* Fiber.join(refresh))[0];
+            assert.strictEqual(returned?.checkedAt, last.checkedAt);
+            assert.deepStrictEqual(returned?.models, authoritativeProvider.models);
+            assert.strictEqual(writes, 2);
+            cachedProvider = yield* readProviderStatusCache(filePath);
+            assert.strictEqual(cachedProvider?.checkedAt, last.checkedAt);
+            assert.deepStrictEqual(cachedProvider?.models, authoritativeProvider.models);
           }).pipe(Effect.provide(runtimeServices));
         }),
     );

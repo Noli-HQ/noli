@@ -1,9 +1,7 @@
 import { Link } from "@tanstack/react-router";
-import {
-  AuthEnvironmentMaintainScope,
-  type EnvironmentId,
-  type ManagedToolKey,
-} from "@noli/contracts";
+import { AuthEnvironmentMaintainScope } from "@noli/contracts/auth";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ManagedToolKey } from "@noli/contracts/managedTools";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import {
   type AtomCommandResult,

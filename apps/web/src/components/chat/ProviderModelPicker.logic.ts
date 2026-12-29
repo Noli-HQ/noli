@@ -1,4 +1,4 @@
-import type { ProviderDriverKind } from "@noli/contracts";
+import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 
 import type { ModelEsque } from "./providerIconUtils";
 

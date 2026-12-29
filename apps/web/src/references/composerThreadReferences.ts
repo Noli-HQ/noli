@@ -4,12 +4,8 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  ResponseContextRecord,
-  ThreadContextRecord,
-  ThreadId,
-} from "@noli/contracts";
+import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ResponseContextRecord, ThreadContextRecord } from "@noli/contracts/composerContext";
 import { collectComposerContextReferences } from "@noli/shared/composerContextReferences";
 import { getMessages, msg } from "gt-react";
 

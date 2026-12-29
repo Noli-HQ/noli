@@ -1,12 +1,7 @@
-import {
-  ContextHandoffId,
-  MessageId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  type OrchestrationV2ThreadProjection,
-  type ServerProvider,
-} from "@noli/contracts";
+import { ContextHandoffId, MessageId, RunId } from "@noli/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 import {
   accountSwitchedRunIds,

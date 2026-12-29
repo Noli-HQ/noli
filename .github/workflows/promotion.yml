@@ -62,6 +62,7 @@ jobs:
       - run: pnpm exec vp fmt --check
       - run: pnpm exec effect-tsgo vp lint --report-unused-disable-directives
       - run: node .noli-prototype/checks/typecheck.mjs
+      - run: node scripts/check-seams.ts
       - if: runner.os == 'Linux'
         run: node .noli-prototype/checks/unqualified-suites.mjs --run test
       - run: pnpm exec vp run build

@@ -1,6 +1,6 @@
 import { useAtomSet } from "@effect/atom-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
-import type { MeshCommand, MeshPairing, MeshStatus } from "@noli/contracts";
+import type { MeshCommand, MeshPairing, MeshStatus } from "@noli/contracts/mesh";
 import { comparisonEmoji } from "@noli/shared/meshComparison";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";

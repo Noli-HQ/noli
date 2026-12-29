@@ -1,6 +1,6 @@
 import type { DockerLaneStats, DockerStatsView } from "@noli/client-runtime/docker/stats";
-import type { DockerLaneId } from "@noli/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { DockerLaneId } from "@noli/contracts/docker";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { createContext, use, useEffect, useState } from "react";
 
 import { formatFixed } from "../../lib/formatBytes";

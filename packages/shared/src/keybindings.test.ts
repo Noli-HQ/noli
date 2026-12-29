@@ -1,9 +1,9 @@
+import { canonicalJsonDigest } from "@noli/contracts/canonicalDigest";
 import {
   MAX_KEYBINDINGS_COUNT,
-  canonicalJsonDigest,
   type KeybindingRule,
   type ResolvedKeybindingsConfig,
-} from "@noli/contracts";
+} from "@noli/contracts/keybindings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -5,7 +5,7 @@ import { Button, InlineButton } from "../components/ui/button";
 import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
 import { Switch } from "../components/ui/switch";
 import { useNowMinute } from "../hooks/useNowMinute";
-import { formatRelativeTimeLabel } from "../timestampFormat";
+import { formatRelativeTimeLabel } from "@noli/client-runtime/relative-time";
 import {
   DesktopUpdateOfferActions,
   DesktopUpdateOfferNotes,
@@ -64,7 +64,7 @@ function DesktopUpdatesSettingsContent() {
             : view.checkedMs === null
               ? gt`Not checked yet.`
               : gt`Last checked ${{
-                  time: formatRelativeTimeLabel(new Date(view.checkedMs).toISOString(), now, m),
+                  time: formatRelativeTimeLabel(new Date(view.checkedMs).toISOString(), m, now),
                 }}.`
         }
         status={

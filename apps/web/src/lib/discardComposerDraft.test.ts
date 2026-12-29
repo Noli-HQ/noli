@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import { scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 

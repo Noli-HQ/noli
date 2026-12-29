@@ -1,12 +1,8 @@
 import { managedCapabilityDenial } from "@noli/client-runtime/contract-labels";
 import { runAtomCommand, squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
-import {
-  AuthFilesystemReadScope,
-  AuthTerminalOperateScope,
-  type EnvironmentId,
-  type ProjectId,
-  type WorktreeLayoutCommand,
-} from "@noli/contracts";
+import { AuthFilesystemReadScope, AuthTerminalOperateScope } from "@noli/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { WorktreeLayoutCommand } from "@noli/contracts/workspaceFolders";
 import { getMessages, msg } from "gt-react";
 
 import { appAtomRegistry } from "./rpc/atomRegistry";

@@ -81,6 +81,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           DISABLE_ERROR_REPORTING: "1",
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           CLAUDE_CODE_MAX_RETRIES: "0",
+          CLAUDE_CODE_MCP_APPS_HOST: "1",
           CLAUDE_CODE_ENTRYPOINT: "noli-code",
           KEEP: "1",
         });

@@ -1,4 +1,4 @@
-import { isQualifiedDriver } from "@noli/contracts";
+import { isQualifiedDriver } from "@noli/contracts/qualifiedDrivers";
 import * as AcpRegistryRuntimeCoordinator from "@noli/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as AcpRegistrySupport from "@noli/provider-acp-registry/server/AcpRegistrySupport";
 import * as Effect from "effect/Effect";
