@@ -156,6 +156,7 @@ export const make = Effect.gen(function* () {
   // Another machine renews the account; its token reaches this one with the next replication.
   const renewedElsewhereWithin = Effect.fn("RenewalResume.renewedElsewhereWithin")(function* (
     accountId: AccountId,
+    before: number | undefined,
   ) {
     const right = yield* fleet.refreshRight(accountId).pipe(
       Effect.asSome,
@@ -168,8 +169,7 @@ export const make = Effect.gen(function* () {
     );
     if (Option.isNone(right) || right.value._tag !== "Peer") return false;
     const account = (yield* accounts.list).find((candidate) => candidate.id === accountId);
-    if (account === undefined) return false;
-    const before = account.credentialGeneration;
+    if (account === undefined || before === undefined) return false;
     // A holder that let its own sign-in expire is not renewing it: no token is on its way.
     if (yield* holderSignInExpired(accountId, account.kind)) return false;
     const renewed = yield* accounts.changes.pipe(
@@ -208,17 +208,23 @@ export const make = Effect.gen(function* () {
     accountId: AccountId,
   ) {
     const ignored = session.credentialIgnored ?? Effect.succeed(false);
+    // Read before the session's checks, so a renewal that arrives during them counts.
+    const before = generationOf(yield* accounts.list, accountId);
+    const changed = yield* session.credentialChanged ?? Effect.succeed(false);
+    const inPlace = !changed && (yield* session.credentialRenewedInPlace ?? Effect.succeed(false));
     // One renewal resumes a turn once: a process other threads share can stay on the old sign-in and
     // fail the continuation too. Only a process that ignored its new sign-in earns another: its
     // replacement launches with it, so that cannot happen twice.
     if (
       run.restartContinuationOfRunId !== undefined &&
       (yield* resumedRuns(accountId)).has(run.restartContinuationOfRunId)
-    )
-      return !(yield* renewedInPlace(session)) && (yield* ignored);
-    if (session.credentialChanged !== undefined && (yield* session.credentialChanged)) return true;
-    if (yield* renewedInPlace(session)) return true;
-    if (yield* renewedElsewhereWithin(accountId)) return true;
+    ) {
+      if (!inPlace && (yield* ignored)) return true;
+      // Refused on the sign-in this machine has, so the next one may be on its way.
+      return !changed && (yield* renewedElsewhereWithin(accountId, before));
+    }
+    if (changed || inPlace) return true;
+    if (yield* renewedElsewhereWithin(accountId, before)) return true;
     return yield* ignored;
   });
 

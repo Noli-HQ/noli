@@ -231,7 +231,7 @@ it.effect("keeps an auth failure on an unchanged sign-in a failure", () =>
 );
 
 it.effect("resumes a run chain once for each renewal", () =>
-  withRenewal({ credentialChanged: true, renewer: "Local" }, (harness) =>
+  withRenewal({ credentialChanged: true, renewer: "Peer" }, (harness) =>
     Effect.gen(function* () {
       const continuation = { ...run, id: RunId.make("run:2"), restartContinuationOfRunId: run.id };
       yield* harness.ingest(run);
@@ -286,6 +286,19 @@ it.effect("waits for another machine's renewal until its token arrives", () =>
         yield* Fiber.join(waiting);
         assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled"]);
         assert.lengthOf(harness.queued, 1);
+        // Its continuation waits for the renewal after that one too.
+        const continued = yield* Effect.forkChild(
+          harness.ingest({
+            ...run,
+            id: RunId.make("run:2"),
+            restartContinuationOfRunId: run.id,
+          }),
+        );
+        yield* TestClock.adjust("1 minute");
+        assert.lengthOf(harness.ingested, 1);
+        yield* SubscriptionRef.set(harness.accounts, [{ ...account, credentialGeneration: 5 }]);
+        yield* Fiber.join(continued);
+        assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled", "cancelled"]);
       }),
   ),
 );
