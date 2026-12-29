@@ -33,7 +33,7 @@ const HOSTS: { readonly [target: string]: readonly [platform: "linux" | "darwin"
     "linux-x86_64-appimage": ["linux", "x64"],
     "linux-aarch64-appimage": ["linux", "arm64"],
     "darwin-aarch64-app": ["darwin", "arm64"],
-    "darwin-x86_64-app": ["darwin", "x64"],
+    "darwin-x86_64-macos13-app": ["darwin", "x64"],
   };
 const isLinuxTarget = (target: string) => HOSTS[target]?.[0] === "linux";
 const USAGE = [
@@ -583,7 +583,7 @@ function macHost({ root, home, noliHome, old, candidate }: Scratch): Host {
       const kind = await run("/usr/bin/file", ["-b", helper]);
       NodeAssert.ok(
         kind.includes(
-          `Mach-O 64-bit executable ${values.target === "darwin-x86_64-app" ? "x86_64" : "arm64"}`,
+          `Mach-O 64-bit executable ${values.target === "darwin-x86_64-macos13-app" ? "x86_64" : "arm64"}`,
         ),
         `The installed Mesh helper is ${kind}`,
       );

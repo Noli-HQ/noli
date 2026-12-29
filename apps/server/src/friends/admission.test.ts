@@ -5,14 +5,20 @@ import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { GuestShareId } from "@noli/contracts/baseSchemas";
+import type { FriendEntrance } from "@noli/contracts/friends";
 import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
+import type * as Mesh from "../mesh/Mesh.ts";
+import * as MeshControl from "../mesh/MeshControl.ts";
 import { assert, it } from "@effect/vitest";
 import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
 import { canManage, canOperate, failure, initialAndChanges } from "./FriendStore.ts";
-import { stopEntrance } from "./Friends.ts";
+import { followFriendsEntrance, stopEntrance } from "./Friends.ts";
 import {
   acquireResponse,
   publicAnswers,
@@ -630,5 +636,225 @@ it.effect(
         ),
       );
       assert.equal(received, 1);
+    }),
+);
+
+const friendsHelperBase = (
+  overrides: Partial<MeshControl.HelperStatus> = {},
+): MeshControl.HelperStatus => ({
+  enabled: false,
+  state: "disabled",
+  auth_url: null,
+  error: null,
+  instance_id: "this-machine",
+  name: "this-machine",
+  peers: [],
+  servers: [],
+  controllers: [],
+  pairings: [],
+  friends: { state: "off" },
+  ...overrides,
+});
+
+it.effect(
+  "friends entrance pre-arms friends_on without self-interrupting login and preserves retry backoff on unrelated updates",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const friendsOnCalls = yield* Ref.make(0);
+      const loginCalls = yield* Ref.make(0);
+      let failFriendsOn = false;
+      const afterFirstFriendsOn = yield* Deferred.make<void>();
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.gen(function* () {
+              const count = yield* Ref.updateAndGet(friendsOnCalls, (n) => n + 1);
+              if (failFriendsOn) {
+                return yield* new MeshControl.MeshHelperUnavailableError({});
+              }
+              const next = friendsHelperBase({
+                enabled: false,
+                state: "disabled",
+                friends: { state: "needs_login" },
+              });
+              // Helper publishes a status update mid-call while friends_on is still returning.
+              yield* Queue.offer(updates, { helper: next, friendsSeq: count * 10 });
+              if (count === 1) yield* Deferred.succeed(afterFirstFriendsOn, undefined);
+              return next;
+            }),
+          request: () =>
+            Effect.gen(function* () {
+              yield* Ref.update(loginCalls, (n) => n + 1);
+              // Helper publishes a status update while login is still returning.
+              yield* Queue.offer(updates, {
+                helper: friendsHelperBase({
+                  enabled: true,
+                  state: "starting",
+                  friends: { state: "needs_login" },
+                }),
+                friendsSeq: 15,
+              });
+              return null;
+            }),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        entrance,
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      // 1. Initial disabled status with loginRequested triggers exactly 1 friends_on and 1 login,
+      // even though both calls publish status updates before returning.
+      yield* Queue.offer(updates, { helper: friendsHelperBase(), friendsSeq: 1 });
+      yield* Deferred.await(afterFirstFriendsOn);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 1);
+      assert.equal(yield* Ref.get(loginCalls), 1);
+
+      // 2. Helper restart (`null`) resets state; while `friends_on` fails, unrelated peer updates
+      // (same slice and same friendsSeq) must NOT wake or reset the 250ms -> 500ms backoff.
+      failFriendsOn = true;
+      yield* Queue.offer(updates, { helper: null, friendsSeq: 20 });
+      yield* TestClock.adjust("10 millis");
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "unavailable");
+      yield* Queue.offer(updates, { helper: friendsHelperBase(), friendsSeq: 21 });
+      yield* TestClock.adjust("100 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 2);
+      // Unrelated peer update leaves friendsSeq=21 unchanged: must not trigger an immediate retry.
+      yield* Queue.offer(updates, {
+        helper: friendsHelperBase({
+          peers: [{ peer_id: "p1", instance_id: "i1", name: "other", online: true, paired: false }],
+        }),
+        friendsSeq: 21,
+      });
+      yield* TestClock.adjust("100 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 2);
+      // Crossing the initial 250ms delay triggers retry #3; next backoff is 500ms.
+      yield* TestClock.adjust("100 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 3);
+
+      // 3. Genuine Friends-relevant change wakes backoff immediately, keeping backed-off delay on failure.
+      yield* Queue.offer(updates, {
+        helper: friendsHelperBase({ enabled: true, state: "online" }),
+        friendsSeq: 22,
+      });
+      yield* TestClock.adjust("10 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 4);
+      // Backoff stays elevated past 250ms rather than resetting on the failure.
+      yield* TestClock.adjust("300 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 4);
+
+      // 4. Helper goes down (`null`) mid-backoff: stops dead-helper retries cleanly.
+      yield* Queue.offer(updates, { helper: null, friendsSeq: 23 });
+      yield* TestClock.adjust("1 minute");
+      assert.equal(yield* Ref.get(friendsOnCalls), 4);
+
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it.effect(
+  "pre-arms friends_on when Mesh is disabled and login was not requested, without sending login",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const friendsOn = yield* Deferred.make<void>();
+      const logins = yield* Ref.make(0);
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Deferred.succeed(friendsOn, undefined).pipe(
+              Effect.as(
+                friendsHelperBase({
+                  enabled: false,
+                  state: "disabled",
+                  friends: { state: "needs_login" },
+                }),
+              ),
+            ),
+          request: () => Ref.update(logins, (n) => n + 1).pipe(Effect.as(null)),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: false,
+        isEnabled: () => true,
+        entrance,
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      yield* Queue.offer(updates, { helper: friendsHelperBase(), friendsSeq: 1 });
+      yield* Deferred.await(friendsOn);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(yield* Ref.get(logins), 0);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "needs_login");
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it.effect(
+  "recovers a collapsed needs_login -> starting -> needs_login transition via friendsSeq and sends login",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const loginSent = yield* Deferred.make<void>();
+      let friendsOnCalls = 0;
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.sync(() => {
+              friendsOnCalls += 1;
+              return friendsOnCalls === 1
+                ? friendsHelperBase({
+                    enabled: true,
+                    state: "starting",
+                    friends: { state: "starting" },
+                  })
+                : friendsHelperBase({
+                    enabled: true,
+                    state: "needs_login",
+                    friends: { state: "needs_login" },
+                  });
+            }),
+          request: () => Deferred.succeed(loginSent, undefined).pipe(Effect.as(null)),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        entrance,
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      const needsLogin = friendsHelperBase({
+        enabled: true,
+        state: "needs_login",
+        friends: { state: "needs_login" },
+      });
+      yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 1 });
+      yield* TestClock.adjust("50 millis");
+      // First `friends_on` returned `starting`, so `loginRequested` stays pending.
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "starting");
+      assert.equal(friendsOnCalls, 1);
+
+      // Collapsed `starting -> needs_login` arrives with identical slice but higher `friendsSeq`:
+      // must not be suppressed by slice deduplication, must send `login` and show `needs_login`.
+      yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 3 });
+      yield* Deferred.await(loginSent);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(friendsOnCalls, 2);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "needs_login");
+      yield* Fiber.interrupt(fiber);
     }),
 );

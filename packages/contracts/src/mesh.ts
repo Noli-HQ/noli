@@ -78,7 +78,12 @@ export const MeshStatus = Schema.Struct({
 export type MeshStatus = typeof MeshStatus.Type;
 
 /** `GET /api/mesh/status/wait`: the status once its sequence moved past the one the caller had. */
-export const MeshStatusUpdate = Schema.Struct({ seq: Schema.Number, status: MeshStatus });
+export const MeshStatusUpdate = Schema.Struct({
+  seq: Schema.Number,
+  status: MeshStatus,
+  /** Moves whenever the helper disconnects or restarts so clients reopen helper-owned routes. */
+  generation: Schema.optionalKey(Schema.Number),
+});
 export type MeshStatusUpdate = typeof MeshStatusUpdate.Type;
 
 /**

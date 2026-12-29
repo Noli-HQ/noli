@@ -218,9 +218,105 @@ const teamIdentifier = async (bundle: string): Promise<string | null> => {
 export const sameTeam = (running: string | null, next: string | null, qualification: boolean) =>
   running === next && (running !== null || qualification);
 
+const parseMacOsVersion = (value: string): readonly [number, number, number] | null => {
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(value.trim());
+  if (match === null) return null;
+  return [Number(match[1]), Number(match[2] ?? "0"), Number(match[3] ?? "0")];
+};
+
+/** Returns whether `running` meets or exceeds `minimum` (e.g. `"13.0"` / `"13.0.0"`). */
+export const macOsVersionSatisfies = (running: string, minimum: string): boolean => {
+  const current = parseMacOsVersion(running);
+  const required = parseMacOsVersion(minimum);
+  if (current === null || required === null) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (current[index]! !== required[index]!) return current[index]! > required[index]!;
+  }
+  return true;
+};
+
+/**
+ * Extracts `LSMinimumSystemVersion` from `plutil -convert json` output. Returns `null` only when
+ * the key is absent; fails closed on invalid JSON, non-object plists, or malformed version values.
+ */
+export const extractMacOsMinimumFromPlistJson = (jsonText: string): string | null => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch (error) {
+    throw new Error(
+      m(msg`Could not read the update's macOS version requirement: ${{ detail: describe(error) }}`),
+      { cause: error },
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(
+      m(
+        msg`Could not read the update's macOS version requirement: ${{ detail: "Info.plist root is not a dictionary" }}`,
+      ),
+    );
+  }
+  if (!Object.hasOwn(parsed, "LSMinimumSystemVersion")) return null;
+  const raw = (parsed as Record<string, unknown>).LSMinimumSystemVersion;
+  if (typeof raw !== "string") {
+    throw new Error(
+      m(
+        msg`Could not read the update's macOS version requirement: ${{ detail: "LSMinimumSystemVersion is not a string" }}`,
+      ),
+    );
+  }
+  const minimum = raw.trim();
+  if (parseMacOsVersion(minimum) === null) {
+    throw new Error(
+      m(
+        msg`Could not read the update's macOS version requirement: ${{ detail: minimum || "empty" }}`,
+      ),
+    );
+  }
+  return minimum;
+};
+
+/** Reads `LSMinimumSystemVersion` from a macOS `Info.plist`, failing closed on tool or format errors. */
+export const readMacMinimumSystemVersion = async (
+  plist: string,
+  runPlutil: (args: ReadonlyArray<string>) => Promise<{ readonly stdout: string }> = (args) =>
+    execFile("/usr/bin/plutil", args),
+): Promise<string | null> => {
+  let stdout: string;
+  try {
+    // Assumes Electron's Info.plist contains only JSON-compatible types (no `<data>`/`<date>`).
+    ({ stdout } = await runPlutil(["-convert", "json", "-o", "-", plist]));
+  } catch (error) {
+    throw new Error(
+      m(msg`Could not read the update's macOS version requirement: ${{ detail: describe(error) }}`),
+      { cause: error },
+    );
+  }
+  return extractMacOsMinimumFromPlistJson(stdout);
+};
+
+const macMinimumSystemVersion = (bundle: string): Promise<string | null> =>
+  readMacMinimumSystemVersion(NodePath.join(bundle, "Contents", "Info.plist"));
+
+const runningMacOsVersion = async (): Promise<string> => {
+  try {
+    const { stdout } = await execFile("/usr/bin/sw_vers", ["-productVersion"]);
+    const version = stdout.trim();
+    if (parseMacOsVersion(version) === null) {
+      throw new Error(version || "empty version");
+    }
+    return version;
+  } catch (error) {
+    throw new Error(
+      m(msg`Could not check this Mac's macOS version: ${{ detail: describe(error) }}`),
+      { cause: error },
+    );
+  }
+};
+
 /**
  * Unpacks the bundle beside the running one, then requires a valid deep signature from the same
- * team as the running app.
+ * team as the running app and a compatible `LSMinimumSystemVersion`.
  */
 export async function placeMacApp(
   staged: string,
@@ -249,6 +345,13 @@ export async function placeMacApp(
     ]);
     if (!sameTeam(running, next, qualification)) {
       throw new Error(m(msg("The update is not signed by the same team as this copy of Noli.")));
+    }
+    const minimum = await macMinimumSystemVersion(bundle);
+    if (minimum !== null) {
+      const current = await runningMacOsVersion();
+      if (!macOsVersionSatisfies(current, minimum)) {
+        throw new Error(m(msg`This update requires macOS ${{ version: minimum }} or later.`));
+      }
     }
     await NodeFSP.chmod(container, 0o755);
     return { path: bundle, discard };

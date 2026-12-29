@@ -43,7 +43,7 @@ export const SHIPPED_TARGETS: ReadonlyArray<UpdateTarget> = [
   "linux-x86_64-appimage",
   "linux-aarch64-appimage",
   "darwin-aarch64-app",
-  "darwin-x86_64-app",
+  "darwin-x86_64-macos13-app",
   "linux-x86_64-server",
   "linux-aarch64-server",
   "darwin-aarch64-server",

@@ -1,3 +1,9 @@
+// oxlint-disable effecttsgo/node-builtin-import -- openRoute and collapsed status_stream tests stand up real local sockets.
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import {
   AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
@@ -5,23 +11,28 @@ import {
   AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
 } from "@noli/contracts/auth";
+import type { FriendEntrance } from "@noli/contracts/friends";
 import { WS_METHODS } from "@noli/contracts/rpc";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import { followFriendsEntrance } from "../friends/Friends.ts";
 import * as Mesh from "./Mesh.ts";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshControlTestkit from "./MeshControl.testkit.ts";
 import * as MeshForward from "./MeshForward.ts";
 import * as MeshHelper from "./MeshHelper.ts";
+import * as MeshPaths from "./MeshPaths.ts";
 import * as MeshPresenceTestkit from "./MeshPresence.testkit.ts";
 import * as MeshSessions from "./MeshSessions.ts";
 import * as MeshSsh from "./MeshSsh.ts";
@@ -420,6 +431,572 @@ describe("Mesh status push", () => {
           expect((yield* Ref.get(calls)).toSorted()).toEqual(["prune", "prune", "rewrite"]);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect(
+    "follows status_stream solely for helperChanges / friendsHelperChanges and stops on unsubscribe",
+    () =>
+      Effect.gen(function* () {
+        const opened = yield* Ref.make(0);
+        const closed = yield* Deferred.make<void>();
+        const layer = Mesh.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+                statusStream: (options) =>
+                  Stream.unwrap(
+                    Effect.acquireRelease(
+                      Ref.update(opened, (n) => n + 1),
+                      () => Deferred.succeed(closed, undefined),
+                    ).pipe(
+                      Effect.as(
+                        Stream.concat(
+                          Stream.sync(() => {
+                            const update = { seq: 1, status: helperStatus };
+                            options?.onFrame?.(update);
+                            return update;
+                          }),
+                          Stream.never,
+                        ),
+                      ),
+                    ),
+                  ),
+              }),
+              layerUnreached,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          expect(yield* Ref.get(opened)).toBe(0);
+          const got = yield* Deferred.make<string | null>();
+          const sub = yield* mesh.helperChanges.pipe(
+            Stream.runForEach((helper) => Deferred.succeed(got, helper?.state ?? null)),
+            Effect.forkChild,
+          );
+          expect(yield* Deferred.await(got)).toBe("online");
+          expect(yield* Ref.get(opened)).toBe(1);
+          yield* Fiber.interrupt(sub);
+          yield* Deferred.await(closed);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "suppresses identical reconnect snapshot for sole-follower waitStatus and projects public fields only",
+    () =>
+      Effect.gen(function* () {
+        const opens = yield* Ref.make(0);
+        const layer = Mesh.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+                statusStream: (options) =>
+                  Stream.unwrap(
+                    Ref.update(opens, (n) => n + 1).pipe(
+                      Effect.as(
+                        Stream.concat(
+                          Stream.sync(() => {
+                            const update = { seq: 5, status: helperStatus };
+                            options?.onFrame?.(update);
+                            return update;
+                          }),
+                          Stream.never,
+                        ),
+                      ),
+                    ),
+                  ),
+              }),
+              layerUnreached,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          const first = yield* mesh.waitStatus(0);
+          // Public projection must never leak raw `helper` or internal `friendsSeq`.
+          expect(Object.keys(JSON.parse(JSON.stringify(first)) as object).toSorted()).toEqual([
+            "generation",
+            "seq",
+            "status",
+          ]);
+          expect(first.seq).toBe(1);
+          expect(first.generation).toBe(1);
+
+          // Second sole-follower waitStatus reopens status_stream, receives the identical snapshot,
+          // and must NOT return immediately — it waits until timeout.
+          const secondFiber = yield* Effect.forkChild(mesh.waitStatus(first.seq));
+          yield* TestClock.adjust("1 second");
+          expect(yield* Ref.get(opens)).toBe(2);
+          expect(secondFiber.pollUnsafe()).toBeUndefined();
+          yield* TestClock.adjust("25 seconds");
+          const second = yield* Fiber.join(secondFiber);
+          expect(Object.keys(JSON.parse(JSON.stringify(second)) as object).toSorted()).toEqual([
+            "generation",
+            "seq",
+            "status",
+          ]);
+          expect(second.seq).toBe(first.seq);
+          expect(second.generation).toBe(first.generation);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "reconnects once on protocol error without bumping generation, and uses raw helper seq on statusWait fallback",
+    () =>
+      Effect.gen(function* () {
+        const streamAttempts = yield* Ref.make(0);
+        const waitAsked = yield* Ref.make<ReadonlyArray<number>>([]);
+        const waitDone = yield* Deferred.make<void>();
+        const updated = { ...helperStatus, name: "renamed" };
+        const layer = Mesh.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+                statusStream: (options) =>
+                  Stream.unwrap(
+                    Ref.updateAndGet(streamAttempts, (n) => n + 1).pipe(
+                      Effect.map(
+                        (
+                          attempt,
+                        ): Stream.Stream<
+                          MeshControl.HelperStatusUpdate,
+                          MeshControl.MeshControlError
+                        > => {
+                          if (attempt === 1) {
+                            return Stream.concat(
+                              Stream.sync(() => {
+                                const u = { seq: 1, status: helperStatus };
+                                options?.onFrame?.(u);
+                                return u;
+                              }),
+                              Stream.fail(new MeshControl.MeshHelperProtocolError({})),
+                            );
+                          }
+                          if (attempt === 2) {
+                            return Stream.concat(
+                              Stream.sync(() => {
+                                const u = { seq: 2, status: updated };
+                                options?.onFrame?.(u);
+                                return u;
+                              }),
+                              Stream.fail(MeshControl.helperRefusal("unknown control operation")),
+                            );
+                          }
+                          return Stream.never;
+                        },
+                      ),
+                    ),
+                  ),
+                statusWait: (afterSeq) =>
+                  Ref.updateAndGet(waitAsked, (all) => [...all, afterSeq]).pipe(
+                    Effect.flatMap((all) => {
+                      if (all.length === 1) {
+                        // Helper seq 10 diverges from server-monotonic publishedSeq (3).
+                        return Effect.succeed({ seq: 10, status: { ...updated, name: "ten" } });
+                      }
+                      return Deferred.succeed(waitDone, undefined).pipe(
+                        Effect.andThen(Effect.never),
+                      );
+                    }),
+                  ),
+              }),
+              layerUnreached,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          const seenAvailable: Array<boolean> = [];
+          const sawTen = yield* Deferred.make<void>();
+          // Keep one continuous follower alive across attempt 1 -> protocol error -> attempt 2 -> fallback.
+          const sub = yield* mesh.statusChanges.pipe(
+            Stream.runForEach((s) =>
+              Effect.sync(() => void seenAvailable.push(s.available)).pipe(
+                Effect.andThen(
+                  s.name === "ten" ? Deferred.succeed(sawTen, undefined) : Effect.void,
+                ),
+              ),
+            ),
+            Effect.forkChild,
+          );
+          yield* Deferred.await(waitDone);
+          yield* Deferred.await(sawTen);
+          const afterFallback = yield* mesh.waitStatus(0);
+          expect(yield* Ref.get(streamAttempts)).toBe(2);
+          // Single protocol-error reconnect did not publish unavailable or bump generation.
+          expect(seenAvailable.length).toBeGreaterThan(0);
+          expect(seenAvailable.every((available) => available)).toBe(true);
+          expect(afterFallback.generation).toBe(1);
+          expect(afterFallback.status.name).toBe("ten");
+          // statusWait received raw helper sequences (2 then 10), never publishedSeq.
+          expect(yield* Ref.get(waitAsked)).toEqual([2, 10]);
+          yield* Fiber.interrupt(sub);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "publishes unavailable and backs off exponentially on repeated snapshot-then-protocol-error streams",
+    () =>
+      Effect.gen(function* () {
+        const streamAttempts = yield* Ref.make(0);
+        const attempt3Started = yield* Deferred.make<void>();
+        const attempt4Started = yield* Deferred.make<void>();
+        const availabilities = yield* Queue.unbounded<boolean>();
+        const layer = Mesh.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+                statusStream: (options) =>
+                  Stream.unwrap(
+                    Ref.updateAndGet(streamAttempts, (n) => n + 1).pipe(
+                      Effect.tap((attempt) =>
+                        attempt === 3
+                          ? Deferred.succeed(attempt3Started, undefined)
+                          : attempt === 4
+                            ? Deferred.succeed(attempt4Started, undefined)
+                            : Effect.void,
+                      ),
+                      Effect.as(
+                        Stream.concat(
+                          Stream.sync(() => {
+                            const u = { seq: 1, status: { ...helperStatus, pairings: [] } };
+                            options?.onFrame?.(u);
+                            return u;
+                          }),
+                          Stream.fail(new MeshControl.MeshHelperProtocolError({})),
+                        ),
+                      ),
+                    ),
+                  ),
+              }),
+              layerUnreached,
+            ),
+          ),
+        );
+        const takeUntilUnavailable = Effect.gen(function* () {
+          while (true) {
+            if (!(yield* Queue.take(availabilities))) return;
+          }
+        });
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          const sub = yield* mesh.statusChanges.pipe(
+            Stream.runForEach((s) => Queue.offer(availabilities, s.available)),
+            Effect.forkChild,
+          );
+          // Attempt 1 gets 1 immediate grace reconnect; attempt 2 fails after only 1 frame (snapshot)
+          // and must publish unavailable + enter 100ms backoff rather than spinning immediately.
+          yield* takeUntilUnavailable;
+          expect(yield* Ref.get(streamAttempts)).toBe(2);
+          yield* TestClock.adjust("50 millis");
+          expect(yield* Ref.get(streamAttempts)).toBe(2);
+          yield* TestClock.adjust("50 millis");
+          yield* Deferred.await(attempt3Started);
+          expect(yield* Ref.get(streamAttempts)).toBe(3);
+
+          // Attempt 3 also fails after 1 snapshot: backoff must double to 200ms (not reset to 100ms).
+          yield* takeUntilUnavailable;
+          yield* TestClock.adjust("150 millis");
+          expect(yield* Ref.get(streamAttempts)).toBe(3);
+          yield* TestClock.adjust("50 millis");
+          yield* Deferred.await(attempt4Started);
+          expect(yield* Ref.get(streamAttempts)).toBe(4);
+          yield* Fiber.interrupt(sub);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("discards stale discover results when a newer stream frame arrives via onFrame", () =>
+    Effect.gen(function* () {
+      const discoverStarted = yield* Deferred.make<void>();
+      const releaseDiscover = yield* Deferred.make<void>();
+      const streamReady = yield* Deferred.make<void>();
+      const unfound = { ...helperStatus, peers: [] };
+      const newer = { ...helperStatus, name: "newer-frame", pairings: [] };
+      let pushFrame: ((u: MeshControl.HelperStatusUpdate) => void) | undefined;
+      const layer = Mesh.layer.pipe(
+        Layer.provide(
+          Layer.merge(
+            MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+              statusStream: (options) =>
+                Stream.callback<MeshControl.HelperStatusUpdate, MeshControl.MeshControlError>(
+                  (queue) =>
+                    Effect.sync(() => {
+                      pushFrame = (u) => {
+                        options?.onFrame?.(u);
+                        Queue.offerUnsafe(queue, u);
+                      };
+                      pushFrame({ seq: 1, status: unfound });
+                      Deferred.doneUnsafe(streamReady, Effect.void);
+                    }),
+                  { bufferSize: 1, strategy: "sliding" },
+                ),
+              statusAfter: () =>
+                Deferred.succeed(discoverStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseDiscover)),
+                  Effect.as({ ...helperStatus, name: "stale-discover" }),
+                ),
+            }),
+            layerUnreached,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const mesh = yield* Mesh.Mesh;
+        const names = yield* Queue.unbounded<string>();
+        const sub = yield* mesh.statusChanges.pipe(
+          Stream.runForEach((s) => Queue.offer(names, s.name)),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(streamReady);
+        yield* Deferred.await(discoverStarted);
+        // Push seq 2 independently while seq 1 is blocked inside `discover`, matching real sockets.
+        pushFrame!({ seq: 2, status: newer });
+        yield* Deferred.succeed(releaseDiscover, undefined);
+        expect(yield* Queue.take(names)).toBe("newer-frame");
+        yield* Fiber.interrupt(sub);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.live(
+    "openRoute decodes session before opening a forward port, maps forward errors, and post forwards lane",
+    () =>
+      Effect.gen(function* () {
+        let requests = 0;
+        const grantBody = JSON.stringify({ bearerToken: "session-token" });
+        const server = NodeNet.createServer((socket) => {
+          socket.once("data", () => {
+            requests += 1;
+            const body = requests === 1 ? "bad" : grantBody;
+            socket.end(
+              `HTTP/1.1 200 OK\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
+            );
+          });
+        });
+        yield* Effect.acquireRelease(
+          Effect.callback<number>((resume) => {
+            server.listen(0, "127.0.0.1", () =>
+              resume(Effect.succeed((server.address() as NodeNet.AddressInfo).port)),
+            );
+          }),
+          () => Effect.sync(() => server.close()),
+        );
+        const port = (server.address() as NodeNet.AddressInfo).port;
+        const forwardCalls = yield* Ref.make(0);
+        const dialOptions = yield* Ref.make<ReadonlyArray<MeshControl.DialOptions>>([]);
+        const dialSocket = (options: MeshControl.DialOptions) =>
+          Ref.update(dialOptions, (all) => [...all, options]).pipe(
+            Effect.andThen(
+              Effect.callback<NodeNet.Socket>((resume) => {
+                const socket = NodeNet.createConnection(port, "127.0.0.1");
+                socket.once("connect", () => {
+                  socket.pause();
+                  resume(Effect.succeed(socket));
+                });
+              }),
+            ),
+          );
+        const layer = Mesh.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+                dial: (_id, options) => dialSocket(options),
+              }),
+              MeshPresenceTestkit.layerTemp,
+              MeshHelper.layerStopped,
+              Layer.succeed(
+                MeshForward.MeshForward,
+                MeshForward.MeshForward.of({
+                  portFor: () =>
+                    Ref.update(forwardCalls, (n) => n + 1).pipe(
+                      Effect.andThen(
+                        Effect.fail(
+                          new MeshControl.MeshHelperRejectedError({ detail: "restart required" }),
+                        ),
+                      ),
+                    ),
+                  close: () => Effect.void,
+                }),
+              ),
+              Layer.succeed(
+                MeshSessions.MeshSessions,
+                MeshSessions.MeshSessions.of({
+                  beforeRemoval: new Set(),
+                  tokenFor: unreached("tokenFor"),
+                  end: () => Effect.void,
+                }),
+              ),
+              Layer.succeed(
+                MeshSsh.MeshSsh,
+                MeshSsh.MeshSsh.of({
+                  status: unreached("status")(),
+                  refresh: unreached("refresh")(),
+                  aliasFor: unreached("aliasFor"),
+                  prune: Effect.void,
+                  rewrite: Effect.void,
+                }),
+              ),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          // Malformed 200 session body must fail before forward.portFor is called.
+          const badRoute = yield* mesh.openRoute(SERVER).pipe(Effect.flip);
+          expect(badRoute.reason).toBe("protocol");
+          expect(yield* Ref.get(forwardCalls)).toBe(0);
+          // Valid 200 session reaches forward.portFor and maps MeshControl errors into MeshError.
+          const rejectedForward = yield* mesh.openRoute(SERVER).pipe(Effect.flip);
+          expect(rejectedForward.reason).toBe("rejected");
+          expect(rejectedForward.detail).toBe("restart required");
+          expect(yield* Ref.get(forwardCalls)).toBe(1);
+          // Mesh.post propagates explicit bulk lane.
+          yield* mesh.post(
+            SERVER,
+            "/api/fleet/replica",
+            "{}",
+            { responseBytes: 1024, timeout: "5 seconds" },
+            "bulk",
+          );
+          expect(yield* Ref.get(dialOptions)).toEqual([
+            { forwarded: false, lane: "control" },
+            { forwarded: false, lane: "control" },
+            { forwarded: false, lane: "bulk" },
+          ]);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "preserves a collapsed starting -> off burst in one socket read through real status_stream to Friends",
+    () =>
+      Effect.gen(function* () {
+        const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-friends-burst-"));
+        const sock = NodePath.join(directory, "mesh.sock");
+        let streamSocket: NodeNet.Socket | undefined;
+        let friendsOnCount = 0;
+        const firstFriendsOnInFlight = yield* Deferred.make<void>();
+        const secondFriendsOnDone = yield* Deferred.make<void>();
+        let resolveFirstFriendsOn: (() => void) | undefined;
+
+        const line = (payload: unknown) => `${JSON.stringify(payload)}\n`;
+        const offStatus: MeshControl.HelperStatus = {
+          ...helperStatus,
+          pairings: [],
+          friends: { state: "off" },
+        };
+
+        const server = NodeNet.createServer((socket) => {
+          let buffer = "";
+          socket.on("data", (chunk) => {
+            buffer += chunk.toString("utf8");
+            const nl = buffer.indexOf("\n");
+            if (nl < 0) return;
+            const req = JSON.parse(buffer.slice(0, nl)) as { readonly op: string };
+            if (req.op === "status_stream") {
+              streamSocket = socket;
+              socket.write(
+                line({ ok: true, value: { type: "snapshot", seq: 1, status: offStatus } }),
+              );
+              return;
+            }
+            if (req.op === "friends_on") {
+              friendsOnCount += 1;
+              if (friendsOnCount === 1) {
+                resolveFirstFriendsOn = () => socket.end(line({ ok: true, value: offStatus }));
+                Deferred.doneUnsafe(firstFriendsOnInFlight, Exit.void);
+                return;
+              }
+              socket.end(
+                line({
+                  ok: true,
+                  value: { ...offStatus, friends: { state: "on", address: "demo.example.ts.net" } },
+                }),
+              );
+              Deferred.doneUnsafe(secondFriendsOnDone, Exit.void);
+              return;
+            }
+            socket.end(line({ ok: true, value: offStatus }));
+          });
+        });
+
+        yield* Effect.acquireRelease(
+          Effect.callback<void>((resume) => {
+            server.listen(sock, () => resume(Effect.void));
+          }),
+          () =>
+            Effect.sync(() => {
+              server.close();
+              NodeFS.rmSync(directory, { recursive: true, force: true });
+            }),
+        );
+
+        const controlLayer = MeshControl.layer.pipe(
+          Layer.provide(
+            Layer.succeed(
+              MeshPaths.MeshPaths,
+              MeshPaths.MeshPaths.of({ stateDir: directory, controlPath: sock, ingressPath: "" }),
+            ),
+          ),
+        );
+        const layer = Mesh.layer.pipe(
+          Layer.provideMerge(controlLayer),
+          Layer.provide(layerUnreached),
+        );
+
+        yield* Effect.gen(function* () {
+          const control = yield* MeshControl.MeshControl;
+          const mesh = yield* Mesh.Mesh;
+          const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+          const fiber = yield* followFriendsEntrance({
+            control,
+            friendsHelperChanges: mesh.friendsHelperChanges,
+            publicName: "demo",
+            initialLoginRequested: false,
+            isEnabled: () => true,
+            entrance,
+            show: (slice) =>
+              SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+          }).pipe(Effect.forkChild);
+
+          yield* Deferred.await(firstFriendsOnInFlight);
+          // Write both `starting` and `off` deltas in ONE socket.write while `friends_on` #1 is
+          // unresolved: MeshControl.statusStream's sliding(1) drops `starting`, yet pre-buffer
+          // `friendsTransitionSeq` survives so Friends re-arms instead of sticking in `off`.
+          streamSocket!.write(
+            line({
+              ok: true,
+              value: {
+                type: "delta",
+                seq: 2,
+                base_seq: 1,
+                changes: { friends: { state: "starting" } },
+              },
+            }) +
+              line({
+                ok: true,
+                value: {
+                  type: "delta",
+                  seq: 3,
+                  base_seq: 2,
+                  changes: { friends: { state: "off" } },
+                },
+              }),
+          );
+          yield* mesh.friendsHelperChanges.pipe(
+            Stream.filter((update) => update.friendsSeq >= 3),
+            Stream.runHead,
+          );
+          resolveFirstFriendsOn!();
+          yield* Deferred.await(secondFriendsOnDone);
+          expect(friendsOnCount).toBe(2);
+          yield* Fiber.interrupt(fiber);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped),
   );
 });
 

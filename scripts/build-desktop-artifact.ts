@@ -1693,78 +1693,6 @@ const runCommand = Effect.fn("runCommand")(function* (
   }
 });
 
-const decodePackageVersion = Schema.decodeEffect(
-  Schema.fromJsonString(Schema.Struct({ version: Schema.String })),
-);
-
-// Both the npm binary and zlob's Zig target require Ventura. Use fff's Rust glob backend.
-const stageMontereyFff = Effect.fn("stageMontereyFff")(function* (
-  stageAppDir: string,
-  verbose: boolean,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "noli-fff-" });
-  const revision = "95fd777c2529fc7b4d7572dabff64cc07268f2c5";
-  const sha256 = "d2d96d7cc472571b23476b502a0b96f974f0e968c0f290b22078cc300bea6c64";
-  const destination = yield* assertStagedPathWithinStageDir(
-    stageAppDir,
-    path.join(stageAppDir, "node_modules/@ff-labs/fff-bin-darwin-x64/libfff_c.dylib"),
-    "replace the Ventura-only fff library",
-  );
-  const manifest = yield* fs.readFileString(
-    path.join(stageAppDir, "node_modules/@ff-labs/fff-node/package.json"),
-  );
-  const { version } = yield* decodePackageVersion(manifest);
-  const target = "x86_64-apple-darwin";
-  // Cargo build scripts do not need the signing credentials.
-  const { HOME, PATH, CARGO_HOME, RUSTUP_HOME, TMPDIR, DEVELOPER_DIR, SDKROOT } =
-    yield* HostProcess.Environment;
-  const env = {
-    HOME,
-    PATH,
-    CARGO_HOME,
-    RUSTUP_HOME,
-    TMPDIR,
-    DEVELOPER_DIR,
-    SDKROOT,
-    MACOSX_DEPLOYMENT_TARGET: "12.0",
-  };
-  const run = (command: string, args: string[]) =>
-    runCommand(ChildProcess.make(command, args, { cwd, env, extendEnv: false }), {
-      label: [command, ...args].join(" "),
-      verbose,
-    });
-  yield* run("curl", [
-    "-fsSL",
-    "--retry",
-    "3",
-    "https://codeload.github.com/dmtrKovalenko/fff/tar.gz/" + revision,
-    "-o",
-    "source.tar.gz",
-  ]);
-  yield* fs.writeFileString(path.join(cwd, "source.sha256"), sha256 + "  source.tar.gz\n");
-  yield* run("shasum", ["-a", "256", "-c", "source.sha256"]);
-  yield* run("tar", ["--strip-components=1", "-xzf", "source.tar.gz"]);
-  yield* run("grep", ["-Fx", `version = "${version}"`, "crates/fff-c/Cargo.toml"]);
-  yield* run("cargo", [
-    "build",
-    "--locked",
-    "--profile",
-    "ci",
-    "--target",
-    target,
-    "-p",
-    "fff-c",
-    "--no-default-features",
-    "--features",
-    "ripgrep",
-  ]);
-  // Unlink first so a hard link into the pnpm store cannot be overwritten.
-  yield* fs.remove(destination);
-  yield* fs.copyFile(path.join(cwd, "target", target, "ci", "libfff_c.dylib"), destination);
-});
-
 export class DesktopBuildAlreadyRunningError extends Schema.TaggedError<DesktopBuildAlreadyRunningError>()(
   "DesktopBuildAlreadyRunningError",
   { lockPath: Schema.String },
@@ -1898,7 +1826,7 @@ export const preflightMacDesktopBuild = Effect.fn("preflightMacDesktopBuild")(fu
   const reuseResourceMonitor = yield* Config.Boolean("NOLI_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
     Config.withDefault(false),
   );
-  const skipRust = reuseResourceMonitor && arch !== "x64";
+  const skipRust = reuseResourceMonitor;
   const checks = yield* Effect.all(
     {
       rust: skipRust
@@ -3861,9 +3789,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
-  // Electron 44 requires Ventura. The Intel DMG and its updater archive share this runtime.
-  const intelMac = options.platform === "mac" && options.arch === "x64";
-  const electronVersion = intelMac ? "43.10.1" : desktopPackageJson.dependencies.electron;
+  const electronVersion = desktopPackageJson.dependencies.electron;
 
   const serverDependencies = serverPackageJson.dependencies;
   if (!serverDependencies || Object.keys(serverDependencies).length === 0) {
@@ -4209,7 +4135,6 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
-  if (intelMac) yield* Effect.scoped(stageMontereyFff(stageAppDir, options.verbose));
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
   if (options.platform !== "win") {
     yield* pruneOnnxBindings(stageAppDir, options.platform, options.arch);

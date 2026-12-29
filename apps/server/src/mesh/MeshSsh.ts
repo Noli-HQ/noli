@@ -1,5 +1,6 @@
-// oxlint-disable effecttsgo/node-builtin-import -- random temporary names and the home key from node:crypto; Effect has neither.
+// oxlint-disable effecttsgo/node-builtin-import -- random temporary names, the home key and os.tmpdir() checks; Effect has none of these.
 import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
 
 import { MeshError, type MeshSshConfigState, type MeshSshStatus } from "@noli/contracts/mesh";
 import * as HostProcess from "@noli/shared/HostProcess";
@@ -13,12 +14,15 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { lock as lockFile } from "proper-lockfile";
 
+import * as ServerConfig from "../config.ts";
 import { makeOwnerOnly, WindowsTool } from "../ownerOnlyDirectory.ts";
 import * as MeshControl from "./MeshControl.ts";
+import * as MeshHelper from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";
-import { sshProxyArgs } from "./sshProxy.ts";
+import { sshProxyArgs, sshStdioArgs } from "./sshProxy.ts";
 
 /** Starts the block this app keeps first in `~/.ssh/config`. */
 export const MESH_SSH_INCLUDE_MARKER = "# Noli Mesh SSH aliases (managed; paired machines only)";
@@ -217,11 +221,16 @@ const make = Effect.gen(function* () {
   const control = yield* MeshControl.MeshControl;
   const paths = yield* MeshPaths.MeshPaths;
   const fs = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const userId = yield* HostProcess.UserId;
   const environment = yield* HostProcess.Environment;
-  const windows = (yield* HostProcess.Platform) === "win32";
+  const platform = yield* HostProcess.Platform;
+  const isExecutable = yield* HostProcess.IsExecutable;
+  const executablePath = yield* HostProcess.ExecutablePath;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const windows = platform === "win32";
   const windowsTool = yield* WindowsTool;
   const invocation = yield* resolveSelfInvocation();
   const semaphore = yield* Semaphore.make(1);
@@ -460,36 +469,109 @@ const make = Effect.gen(function* () {
     (yield* fs.exists(launcher).pipe(Effect.orElseSucceed(() => false)))
       ? launcher
       : undefined;
-  const proxyWords = (instanceId: string) =>
-    stableLauncher === undefined
-      ? [
-          invocation.command,
-          ...selfInvocationArgs(invocation, sshProxyArgs(paths.controlPath, instanceId)),
-        ]
-      : [stableLauncher, ...sshProxyArgs(paths.controlPath, instanceId)];
-  const windowsProxyCommand = (instanceId: string) => {
-    const command = windowsCommand(proxyWords(instanceId));
-    // Only a script needs Node, which the desktop's Electron binary must be told to act as.
-    return stableLauncher !== undefined || invocation.entrypoint === undefined
-      ? command
-      : `${windowsCommand([windowsSystem32Path(environment, "cmd.exe")])} /d /s /c "set ELECTRON_RUN_AS_NODE=1&& ${command}"`;
+
+  const normalizePathForCompare = (value: string) =>
+    windows ? value.replaceAll("\\", "/").toLowerCase() : value;
+
+  const isAbsolutePath = (value: string) =>
+    windows
+      ? /^[A-Za-z]:[/\\]|^\\\\/.test(value) || path.isAbsolute(value)
+      : path.isAbsolute(value);
+
+  const isInsideDirectory = (dir: string, target: string) => {
+    const normalizedDir = normalizePathForCompare(dir).replace(/\/+$/, "");
+    const normalizedTarget = normalizePathForCompare(target);
+    return normalizedTarget === normalizedDir || normalizedTarget.startsWith(`${normalizedDir}/`);
   };
-  const posixProxyCommand = (instanceId: string) =>
-    stableLauncher === undefined
-      ? // Desktop builds run the CLI with the Electron binary, which needs this to act as Node.
-        [
-          "/usr/bin/env",
-          "ELECTRON_RUN_AS_NODE=1",
-          ...proxyWords(instanceId).map(proxyArgument),
-        ].join(" ")
-      : proxyWords(instanceId).map(proxyArgument).join(" ");
-  const proxyCommand = windows ? windowsProxyCommand : posixProxyCommand;
-  // ssh_config reads each line raw, and expands tokens in file paths: refused, never escaped.
-  const unwritable =
-    [...proxyWords("0".repeat(64)), homeDirectory].some((value) => CONTROL_CHARACTER.test(value)) ||
-    (windows
-      ? proxyWords("0".repeat(64)).some((word) => WINDOWS_COMMAND_UNSAFE.test(word))
-      : CONFIG_PATH_UNSAFE.test(managedRoot));
+
+  const isEphemeralHelperPath = Effect.fnUntraced(function* (candidate: string) {
+    if (environment.APPIMAGE || environment.APPDIR) return true;
+    if (!isAbsolutePath(candidate)) return true;
+    const realCandidate = yield* fs.realPath(candidate).pipe(Effect.orElseSucceed(() => candidate));
+    const tmpDir = NodeOS.tmpdir();
+    const realTmpDir = yield* fs.realPath(tmpDir).pipe(Effect.orElseSucceed(() => tmpDir));
+    const checks = [candidate, realCandidate];
+    const tmpDirs = [tmpDir, realTmpDir];
+    return checks.some(
+      (value) =>
+        /(?:^|[/\\])\.mount_/.test(value) || tmpDirs.some((dir) => isInsideDirectory(dir, value)),
+    );
+  });
+
+  type ProxyStrategy = {
+    readonly command: (instanceId: string) => string;
+    readonly unwritable: boolean;
+  };
+
+  const strategyFromWords = (
+    wordsFor: (instanceId: string) => ReadonlyArray<string>,
+    needsElectronNode: boolean,
+  ): ProxyStrategy => {
+    const sample = wordsFor("0".repeat(64));
+    const unwritable =
+      [...sample, homeDirectory].some((value) => CONTROL_CHARACTER.test(value)) ||
+      (windows
+        ? sample.some((word) => WINDOWS_COMMAND_UNSAFE.test(word))
+        : CONFIG_PATH_UNSAFE.test(managedRoot));
+    const command = windows
+      ? (instanceId: string) => {
+          const base = windowsCommand(wordsFor(instanceId));
+          return needsElectronNode
+            ? `${windowsCommand([windowsSystem32Path(environment, "cmd.exe")])} /d /s /c "set ELECTRON_RUN_AS_NODE=1&& ${base}"`
+            : base;
+        }
+      : (instanceId: string) =>
+          needsElectronNode
+            ? [
+                "/usr/bin/env",
+                "ELECTRON_RUN_AS_NODE=1",
+                ...wordsFor(instanceId).map(proxyArgument),
+              ].join(" ")
+            : wordsFor(instanceId).map(proxyArgument).join(" ");
+    return { command, unwritable };
+  };
+
+  const fallbackStrategy: ProxyStrategy = strategyFromWords(
+    (instanceId) =>
+      stableLauncher === undefined
+        ? [
+            invocation.command,
+            ...selfInvocationArgs(invocation, sshProxyArgs(paths.controlPath, instanceId)),
+          ]
+        : [stableLauncher, ...sshProxyArgs(paths.controlPath, instanceId)],
+    stableLauncher === undefined && (!windows || invocation.entrypoint !== undefined),
+  );
+
+  // Probed lazily outside `locked(...)` and cached for the service lifetime; never persists an
+  // ephemeral AppImage/temp mount path or a Windows-unsafe helper path into `~/.ssh/noli`.
+  const strategyLookup = Effect.gen(function* () {
+    const candidate = yield* MeshHelper.resolveHelperBinary();
+    if (candidate === undefined) return fallbackStrategy;
+    if (yield* isEphemeralHelperPath(candidate)) return fallbackStrategy;
+    if (CONTROL_CHARACTER.test(candidate) || (windows && WINDOWS_COMMAND_UNSAFE.test(candidate))) {
+      return fallbackStrategy;
+    }
+    const versionOutput = yield* MeshHelper.probeHelperVersion(candidate);
+    if (versionOutput === null || !MeshHelper.reportsSshStdio(versionOutput)) {
+      return fallbackStrategy;
+    }
+    return strategyFromWords(
+      (instanceId) => [candidate, ...sshStdioArgs(paths.controlPath, instanceId)],
+      false,
+    );
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    Effect.provideService(HostProcess.Platform, platform),
+    Effect.provideService(HostProcess.Environment, environment),
+    Effect.provideService(HostProcess.IsExecutable, isExecutable),
+    Effect.provideService(HostProcess.ExecutablePath, executablePath),
+  );
+  const resolveProxyStrategy = yield* Effect.cached(
+    Option.isSome(serverConfig)
+      ? Effect.provideService(strategyLookup, ServerConfig.ServerConfig, serverConfig.value)
+      : strategyLookup,
+  );
 
   /** One writer at a time across processes and homes: they share `~/.ssh/config`. */
   const locked = <A>(effect: Effect.Effect<A, MeshError | PlatformError.PlatformError>) =>
@@ -524,11 +606,12 @@ const make = Effect.gen(function* () {
    * when `servers` is undefined). A server that is no longer paired loses its alias and pin.
    */
   const write = Effect.fnUntraced(function* (
+    strategy: ProxyStrategy,
     servers: ReadonlyArray<PairedServer> | undefined,
     pins: Pins,
     include: IncludeMode,
   ) {
-    if (unwritable) {
+    if (strategy.unwritable) {
       return yield* rejected(
         "Noli's install or home folder path has characters an SSH configuration cannot hold.",
       );
@@ -562,7 +645,7 @@ const make = Effect.gen(function* () {
           renderHost({
             host: entry.host!,
             instanceId,
-            proxyCommand: proxyCommand(instanceId),
+            proxyCommand: strategy.command(instanceId),
             knownHostsFile: configPath(homeKey, "known_hosts"),
             windows,
           }),
@@ -655,12 +738,13 @@ const make = Effect.gen(function* () {
       if (state === "absent" || state === "moved" || state === "linked") {
         return yield* configRefusal(state);
       }
+      const strategy = yield* resolveProxyStrategy;
       const hostKey = yield* control.sshInfo(instanceId).pipe(
         Effect.tapError((error) =>
           refusesSsh(error)
             ? locked(
                 Effect.flatMap(readPins, (pins) =>
-                  disable(pins, instanceId) ? write(servers, pins, "keep") : Effect.void,
+                  disable(pins, instanceId) ? write(strategy, servers, pins, "keep") : Effect.void,
                 ),
               ).pipe(Effect.ignore)
             : Effect.void,
@@ -671,7 +755,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const pins = new Map(yield* readPins);
           yield* pinFresh(pins, instanceId, hostKey);
-          return yield* write(servers, pins, "require");
+          return yield* write(strategy, servers, pins, "require");
         }),
       );
       return pins.get(instanceId)!.host!;
@@ -680,6 +764,7 @@ const make = Effect.gen(function* () {
 
   const refresh: MeshSsh["Service"]["refresh"] = Effect.gen(function* () {
     const servers = yield* pairedServers;
+    const strategy = yield* resolveProxyStrategy;
     const served = yield* Effect.forEach(
       servers,
       (server) =>
@@ -704,7 +789,7 @@ const make = Effect.gen(function* () {
           // An offline server keeps the alias it had, or gets none.
           else if (refusesSsh(result.failure)) disable(pins, instanceId);
         }
-        yield* write(servers, pins, "add");
+        yield* write(strategy, servers, pins, "add");
       }),
     );
     return yield* status;
@@ -715,8 +800,8 @@ const make = Effect.gen(function* () {
   const prune: MeshSsh["Service"]["prune"] = Effect.gen(function* () {
     // Nothing to remove when no alias was ever written.
     if (!(yield* written)) return;
-    const servers = yield* pairedServers;
-    yield* locked(Effect.flatMap(readPins, (pins) => write(servers, pins, "keep")));
+    const [servers, strategy] = yield* Effect.all([pairedServers, resolveProxyStrategy]);
+    yield* locked(Effect.flatMap(readPins, (pins) => write(strategy, servers, pins, "keep")));
   }).pipe(
     Effect.catch((cause) => Effect.logWarning("Could not remove a Mesh SSH alias", { cause })),
     Effect.withSpan("MeshSsh.prune"),
@@ -724,7 +809,8 @@ const make = Effect.gen(function* () {
 
   const rewrite: MeshSsh["Service"]["rewrite"] = Effect.gen(function* () {
     if (!(yield* written)) return;
-    yield* locked(Effect.flatMap(readPins, (pins) => write(undefined, pins, "keep")));
+    const strategy = yield* resolveProxyStrategy;
+    yield* locked(Effect.flatMap(readPins, (pins) => write(strategy, undefined, pins, "keep")));
   }).pipe(
     Effect.catch((cause) => Effect.logWarning("Could not rewrite the Mesh SSH aliases", { cause })),
     Effect.withSpan("MeshSsh.rewrite"),

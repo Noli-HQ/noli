@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as Mesh from "../mesh/Mesh.ts";
+import type * as MeshControl from "../mesh/MeshControl.ts";
 import * as MeshPresence from "../mesh/MeshPresence.ts";
 
 export interface FleetTransportPeers {
@@ -108,6 +109,18 @@ export const samePeers = (a: FleetTransportPeers, b: FleetTransportPeers) =>
 
 const encodeRequest = Schema.encodeSync(Schema.fromJsonString(FleetReplicaRequest));
 
+/** Routes short control/watch RPCs onto the control mux lane and data transfers onto bulk. */
+export const fleetFrameLane = (frame: FleetReplicaRequest): MeshControl.DialLane => {
+  if ("bootstrap" in frame || "policy_capabilities" in frame || "watch" in frame) {
+    return "control";
+  }
+  if ("envelope" in frame || "readings" in frame) {
+    return "bulk";
+  }
+  const exhaustive: never = frame;
+  return exhaustive;
+};
+
 export const layerMesh = Layer.effect(
   FleetTransport,
   Effect.gen(function* () {
@@ -119,10 +132,16 @@ export const layerMesh = Layer.effect(
       reached: presence.reached,
       post: Effect.fn("FleetTransport.post")(function* (instanceId, frame, timeout) {
         const response = yield* mesh
-          .post(instanceId, FLEET_REPLICA_PATH, encodeRequest(frame), {
-            responseBytes: FLEET_REPLICA_MAX_BODY_BYTES,
-            timeout,
-          })
+          .post(
+            instanceId,
+            FLEET_REPLICA_PATH,
+            encodeRequest(frame),
+            {
+              responseBytes: FLEET_REPLICA_MAX_BODY_BYTES,
+              timeout,
+            },
+            fleetFrameLane(frame),
+          )
           .pipe(
             Effect.mapError((cause) => new FleetTransportError({ reason: "unreachable", cause })),
           );

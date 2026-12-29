@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshForward from "./MeshForward.ts";
@@ -16,8 +17,21 @@ const unavailable = () => Effect.fail(new MeshControl.MeshHelperUnavailableError
 export const layer = (
   status: Effect.Effect<MeshControl.HelperStatus, MeshControl.MeshControlError>,
   overrides: Partial<Shape> = {},
-) =>
-  Layer.succeed(
+) => {
+  const defaultStatusStream: Shape["statusStream"] = (options) =>
+    overrides.statusWait !== undefined
+      ? Stream.fail(MeshControl.helperRefusal("unknown control operation"))
+      : Stream.concat(
+          Stream.fromEffect(
+            Effect.map(status, (current) => {
+              const update: MeshControl.HelperStatusUpdate = { seq: 1, status: current };
+              options?.onFrame?.(update);
+              return update;
+            }),
+          ),
+          Stream.never,
+        );
+  return Layer.succeed(
     MeshControl.MeshControl,
     MeshControl.MeshControl.of({
       request: () => Effect.succeed(null),
@@ -29,13 +43,18 @@ export const layer = (
       shareDial: unavailable,
       sshDial: unavailable,
       contextRequest: unavailable,
+      forwardOpen: unavailable,
+      forwardClose: unavailable,
+      forwardList: unavailable(),
       statusWait: (afterSeq) =>
         afterSeq === 0
           ? Effect.map(status, (current) => ({ seq: 1, status: current }))
           : Effect.never,
+      statusStream: defaultStatusStream,
       ...overrides,
     }),
   );
+};
 
 /** No helper and no forward ports: for tests whose links never go over Mesh. */
 export const layerNoMesh = Layer.merge(

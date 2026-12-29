@@ -315,7 +315,7 @@ const make = Effect.gen(function* () {
             // a socket that arrives after the sign-in ended, so none is left holding a tunnel.
             runDial(
               Effect.uninterruptibleMask((restore) =>
-                restore(control.dial(instanceId, { forwarded: false })).pipe(
+                restore(control.dial(instanceId, { forwarded: false, lane: "control" })).pipe(
                   Effect.matchCause({
                     onFailure: (cause) => callback(new Error(Cause.pretty(cause)), null),
                     onSuccess: (socket) => {
