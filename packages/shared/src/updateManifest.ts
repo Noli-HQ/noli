@@ -30,7 +30,9 @@ export const UPDATE_TARGETS = [
   "linux-x86_64-appimage",
   "linux-aarch64-appimage",
   "darwin-aarch64-app",
-  "darwin-x86_64-app",
+  // Distinct from pre-0.2.2 `darwin-x86_64-app` so Monterey 12.7.6 installs (which lack the
+  // LSMinimumSystemVersion guard) receive a link-only offer instead of replacing themselves.
+  "darwin-x86_64-macos13-app",
   "windows-x86_64-nsis",
   // Headless installs: the server archives `scripts/build-cli-archive.ts` writes.
   "linux-x86_64-server",
@@ -45,7 +47,7 @@ const ASSET_NAME: Record<UpdateTarget, readonly [prefix: string, suffix: string]
   "linux-x86_64-appimage": ["Noli_", "_amd64.AppImage"],
   "linux-aarch64-appimage": ["Noli_", "_aarch64.AppImage"],
   "darwin-aarch64-app": ["Noli_", "_aarch64.app.tar.gz"],
-  "darwin-x86_64-app": ["Noli_", "_x86_64.app.tar.gz"],
+  "darwin-x86_64-macos13-app": ["Noli_", "_x86_64.app.tar.gz"],
   "windows-x86_64-nsis": ["Noli_", "_x64-setup.exe"],
   "linux-x86_64-server": ["noli-", "-linux-x64.tar.gz"],
   "linux-aarch64-server": ["noli-", "-linux-arm64.tar.gz"],
@@ -86,7 +88,7 @@ export function currentUpdateTarget(
     case "darwin/arm64/app":
       return "darwin-aarch64-app";
     case "darwin/x64/app":
-      return "darwin-x86_64-app";
+      return "darwin-x86_64-macos13-app";
     case "win32/x64/nsis":
       return "windows-x86_64-nsis";
     case "linux/x64/server":
@@ -1167,7 +1169,7 @@ export function checkPackage(target: UpdateTarget, prefix: Uint8Array): void {
       return;
     }
     case "darwin-aarch64-app":
-    case "darwin-x86_64-app":
+    case "darwin-x86_64-macos13-app":
     case "linux-x86_64-server":
     case "linux-aarch64-server":
     case "darwin-aarch64-server":

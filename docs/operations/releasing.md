@@ -13,6 +13,8 @@
 
 Never drop a system because nobody here can test it (port plan, section 9). If one breaks, fix it in a follow-up release and say so in the notes. A job that fails for any system stops the release, so what is published is always the whole set.
 
+The Intel macOS desktop updater target is `darwin-x86_64-macos13-app` (not the pre-0.2.2 `darwin-x86_64-app`), so existing macOS 12.7.6 Monterey installs receive a safe link-only offer instead of replacing themselves with a Ventura-only bundle, while Intel macOS 13+ installs on `0.2.2` and later self-update normally and verify `LSMinimumSystemVersion` before swapping.
+
 The Windows files are not code-signed, since Noli has no Windows certificate: SmartScreen warns on first run, and the release notes should say so. With `AZURE_TRUSTED_SIGNING_*` set and `--signed` passed, the packager already signs them.
 
 ## One-time setup

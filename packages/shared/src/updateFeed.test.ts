@@ -18,9 +18,13 @@ import {
   DEFAULT_FEED_BASES,
   feedUrls,
   MANIFEST_ASSET,
+  MANIFEST_SCHEMA,
   NIGHTLY_PUBLIC_KEY,
   PRODUCTION_PUBLIC_KEY,
+  targetAssetName,
+  UPDATE_REPOSITORY,
   type UpdateChannel,
+  type UpdateTarget,
 } from "./updateManifest.ts";
 
 const servers: Array<NodeHttp.Server> = [];
@@ -264,5 +268,89 @@ describe("discoverRelease", () => {
       "/api/repos/Noli-HQ/noli/releases?per_page=100",
     ]);
     await expect(discoverRelease(feed, "2.0.0-nightly.20261221.10", null)).resolves.toBeNull();
+  });
+
+  it("gives legacy darwin-x86_64-app installs a link-only offer while serving darwin-x86_64-macos13-app and other targets", async () => {
+    const version = "2.0.0";
+    const tag = `v${version}`;
+    const intelAsset = targetAssetName("darwin-x86_64-macos13-app", version);
+    const armAsset = targetAssetName("darwin-aarch64-app", version);
+    const sig = Buffer.from("signature").toString("base64");
+    const { feed } = await serve((path, response) => {
+      const urls = feedUrls(feed.bases);
+      const manifestBody = JSON.stringify({
+        version,
+        notes: urls.releasePage(tag),
+        pub_date: "2026-01-01T00:00:00Z",
+        platforms: {
+          "darwin-aarch64-app": {
+            url: urls.asset(tag, armAsset),
+            signature: sig,
+            name: armAsset,
+            size: 200,
+            sha256: "a".repeat(64),
+          },
+          "darwin-x86_64-macos13-app": {
+            url: urls.asset(tag, intelAsset),
+            signature: sig,
+            name: intelAsset,
+            size: 200,
+            sha256: "b".repeat(64),
+          },
+        },
+        noli: {
+          schema: MANIFEST_SCHEMA,
+          repository: UPDATE_REPOSITORY,
+          tag,
+          channel: "stable",
+        },
+      });
+      if (path.endsWith("/releases/latest")) {
+        const body = JSON.stringify({
+          tag_name: tag,
+          draft: false,
+          prerelease: false,
+          html_url: urls.releasePage(tag),
+          assets: [
+            {
+              name: MANIFEST_ASSET,
+              size: Buffer.byteLength(manifestBody),
+              state: "uploaded",
+              browser_download_url: urls.asset(tag, MANIFEST_ASSET),
+            },
+            {
+              name: intelAsset,
+              size: 200,
+              state: "uploaded",
+              browser_download_url: urls.asset(tag, intelAsset),
+            },
+            {
+              name: armAsset,
+              size: 200,
+              state: "uploaded",
+              browser_download_url: urls.asset(tag, armAsset),
+            },
+          ],
+        });
+        response.writeHead(200, { "content-type": "application/json" }).end(body);
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" }).end(manifestBody);
+    });
+
+    // Legacy v0.2.1 Intel Monterey/Ventura clients look up `darwin-x86_64-app` and get a safe
+    // link-only offer instead of self-installing a macOS 13+ bundle.
+    const legacyIntel = await discoverRelease(feed, "0.2.1", "darwin-x86_64-app" as UpdateTarget);
+    expect(legacyIntel?.release.tag).toBe(tag);
+    expect(legacyIntel?.payload).toBeNull();
+
+    // macOS 13+ Intel installs (0.2.2+) and existing ARM installs resolve their exact payloads.
+    const macos13Intel = await discoverRelease(feed, "0.2.2", "darwin-x86_64-macos13-app");
+    expect(macos13Intel?.payload?.target).toBe("darwin-x86_64-macos13-app");
+    expect(macos13Intel?.payload?.platform.name).toBe(intelAsset);
+
+    const arm = await discoverRelease(feed, "0.2.1", "darwin-aarch64-app");
+    expect(arm?.payload?.target).toBe("darwin-aarch64-app");
+    expect(arm?.payload?.platform.name).toBe(armAsset);
   });
 });

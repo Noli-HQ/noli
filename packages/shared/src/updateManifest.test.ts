@@ -559,7 +559,12 @@ describe("package checks", () => {
     const gzip = new Uint8Array(64);
     gzip.set([0x1f, 0x8b]);
     checkPackage("darwin-aarch64-server", gzip);
+    checkPackage("darwin-x86_64-macos13-app", gzip);
     checkPackage("linux-aarch64-server", gzip);
+    expect(currentUpdateTarget("darwin", "x64", "app")).toBe("darwin-x86_64-macos13-app");
+    expect(targetAssetName("darwin-x86_64-macos13-app", "2.0.0")).toBe(
+      "Noli_2.0.0_x86_64.app.tar.gz",
+    );
     expect(targetAssetName("darwin-aarch64-server", "2.0.0")).toBe(
       "noli-2.0.0-darwin-arm64.tar.gz",
     );

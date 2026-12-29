@@ -209,10 +209,10 @@ controller cannot unlink here (`access:write`); the way out is on its own machin
 link's session in Sharing & access, or lower this machine's grant there.
 
 The controller's loopback forward port carries its identity for any program on that machine. From
-Mesh Core 0.2.3 (`desktop_ipc: 7`), the helper itself owns each loopback listener (`forward_open`,
-`forward_close`) and dials every accepted connection forwarded, retiring the listener automatically
-on revocation, disconnect, logout or `forget`. A local helper older than IPC 7 fails closed on
-`forward_open` with a restart/update message (remote `0.2.x` peers stay wire-compatible in both
+Mesh Core 0.2.3 (`desktop_ipc: 8`; loopback forwarding was added in IPC 7), the helper itself owns
+each loopback listener (`forward_open`, `forward_close`) and dials every accepted connection
+forwarded, retiring the listener automatically on revocation, disconnect, logout or `forget`. A
+local helper older than IPC 7 fails closed on `forward_open` with a restart/update message (remote `0.2.x` peers stay wire-compatible in both
 directions). This server grants nothing on identity alone over forwarded streams: no session
 bootstrap, update, fleet replication, or peer-link approval and token (one list in
 [`layerIngressGate`](../../apps/server/src/mesh/http.ts), checked again in each handler). The
