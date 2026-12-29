@@ -43,7 +43,7 @@ const withService = <A, E>(
     return yield* body(yield* LocalSpeechSynthesis.LocalSpeechSynthesis);
   }).pipe(
     Effect.provide(
-      LocalSpeechSynthesis.layer.pipe(
+      LocalSpeechSynthesis.layerTest.pipe(
         Layer.provide(
           Layer.succeed(
             SpeechModelStore.SpeechModelStore,

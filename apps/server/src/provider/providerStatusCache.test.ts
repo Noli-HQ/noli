@@ -70,9 +70,9 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       message: "Pending refresh",
     });
 
-    const cliCache = { ...cachedCodex, auth: { status: "authenticated" as const } };
+    const disabledCache = { ...cachedCodex, enabled: false };
     assert.strictEqual(
-      hydrateCachedProvider({ cachedProvider: cliCache, fallbackProvider: fallbackCodex }),
+      hydrateCachedProvider({ cachedProvider: disabledCache, fallbackProvider: fallbackCodex }),
       fallbackCodex,
     );
     assert.deepStrictEqual(
@@ -88,7 +88,6 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
             slug: "gpt-5-mini",
             name: "GPT-5 Mini",
             isCustom: false,
-            supportsAudioInput: true,
             capabilities: emptyCapabilities,
           },
           // Its label would repeat the listed GPT-5.4.
@@ -96,6 +95,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
             slug: "gpt-5.4-2026-03-01",
             name: "gpt-5.4-2026-03-01",
             isCustom: false,
+            supportsAudioInput: true,
             capabilities: emptyCapabilities,
           },
         ],
