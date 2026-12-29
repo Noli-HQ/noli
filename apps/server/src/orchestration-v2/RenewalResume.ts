@@ -1,8 +1,8 @@
 /**
  * A provider revokes an access token the moment it is renewed, so a turn still running on the old
  * one fails with `auth`. Such a turn is a renewal interruption, not a failure: it settles as
- * cancelled, so no cooldown or fallback follows, and resumes once on the renewed sign-in through
- * restart continuation.
+ * cancelled, so no cooldown or fallback follows, and resumes on the renewed sign-in through
+ * restart continuation, once for each renewal.
  */
 import {
   type AccountId,
@@ -11,7 +11,7 @@ import {
   accountIdOfInstance,
   accountInstanceId,
 } from "@noli/contracts/accounts";
-import { CommandId } from "@noli/contracts/baseSchemas";
+import { CommandId, type RunId } from "@noli/contracts/baseSchemas";
 import type { OrchestrationV2Run } from "@noli/contracts/orchestrationV2";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as Clock from "effect/Clock";
@@ -186,15 +186,35 @@ export const make = Effect.gen(function* () {
     return yield* session.credentialRenewedInPlace ?? Effect.succeed(false);
   });
 
+  // The runs each account's current sign-in has resumed. Kept in memory: after a server restart
+  // every process launches with the current sign-in.
+  const resumed = new Map<
+    AccountId,
+    { readonly generation: number | undefined; readonly runIds: Set<RunId> }
+  >();
+  const resumedRuns = (accountId: AccountId) =>
+    Effect.map(accounts.list, (current) => {
+      const generation = generationOf(current, accountId);
+      const known = resumed.get(accountId);
+      if (known !== undefined && known.generation === generation) return known.runIds;
+      const runIds = new Set<RunId>();
+      resumed.set(accountId, { generation, runIds });
+      return runIds;
+    });
+
   const credentialRenewed = Effect.fn("RenewalResume.credentialRenewed")(function* (
     session: RenewalSession,
     run: RenewalRun,
     accountId: AccountId,
   ) {
     const ignored = session.credentialIgnored ?? Effect.succeed(false);
-    // A run chain resumes after a renewal at most once. Only a process that ignored its new
-    // sign-in earns another: its replacement launches with it, so that cannot happen twice.
-    if (run.restartContinuationOfRunId !== undefined)
+    // One renewal resumes a turn once: a process other threads share can stay on the old sign-in and
+    // fail the continuation too. Only a process that ignored its new sign-in earns another: its
+    // replacement launches with it, so that cannot happen twice.
+    if (
+      run.restartContinuationOfRunId !== undefined &&
+      (yield* resumedRuns(accountId)).has(run.restartContinuationOfRunId)
+    )
       return !(yield* renewedInPlace(session)) && (yield* ignored);
     if (session.credentialChanged !== undefined && (yield* session.credentialChanged)) return true;
     if (yield* renewedInPlace(session)) return true;
@@ -237,6 +257,7 @@ export const make = Effect.gen(function* () {
     )
       return yield* input.ingest(input.routed);
     const { terminal, accountId } = candidate;
+    (yield* resumedRuns(accountId)).add(input.run.id);
     const processStays = yield* renewedInPlace(input.session);
     yield* Effect.logInfo("orchestration-v2.renewal-resume.interrupted", {
       threadId: input.run.threadId,
