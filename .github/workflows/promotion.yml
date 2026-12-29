@@ -43,12 +43,14 @@ jobs:
         with:
           node-version-file: package.json
           cache: pnpm
+      # Only the lint plugin uses composite builds. A recursive glob walks pnpm's linked
+      # dependencies during the cache save, long after the tests have finished.
       - name: Restore test and type caches
         uses: actions/cache@v4
         with:
           path: |
             node_modules/.vitest-cache
-            **/*.tsbuildinfo
+            oxlint-plugin-noli/tsconfig.tsbuildinfo
           key: promotion-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.run_id }}
           restore-keys: promotion-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
       # The desktop suite builds the bundled libsecret helper, as qa.yml and release.yml do.

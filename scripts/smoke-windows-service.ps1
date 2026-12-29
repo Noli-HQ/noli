@@ -14,7 +14,18 @@ function Invoke-Service([string]$verb) {
     if ($LASTEXITCODE -ne 0) { throw "noli service $verb exited $LASTEXITCODE" }
     return $text
 }
-function Get-ServerIds { @(Get-Process noli, noli-mesh -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$scratch*" } | ForEach-Object { $_.Id }) }
+function Get-ServerProcesses {
+    Get-Process -Name noli, noli-mesh -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$scratch\*" }
+}
+function Assert-ServiceProcessesExited([System.Diagnostics.Process[]]$Processes, [string]$Action) {
+    $ErrorActionPreference = 'Stop'
+    # The home lock can be released before the server and its Mesh helper finish exiting.
+    foreach ($process in $Processes) {
+        if (-not $process.WaitForExit(10000)) {
+            throw "$($process.ProcessName) (PID $($process.Id)) still runs after $Action"
+        }
+    }
+}
 function Wait-Running {
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         if ((Invoke-Service 'status') -match 'Running: yes') { return $true }
@@ -27,10 +38,9 @@ try {
     Invoke-Service 'install' | Out-Null
     # Task Scheduler runs it only in an interactive sign-in, which a hosted runner may not have.
     if (Wait-Running) {
-        $before = Get-ServerIds
+        $before = @(Get-ServerProcesses)
         Invoke-Service 'restart' | Out-Null
-        $left = @(Get-ServerIds | Where-Object { $before -contains $_ })
-        if ($left) { throw "The old server still runs after a restart: $left" }
+        Assert-ServiceProcessesExited $before 'a restart'
         if (-not (Wait-Running)) { throw 'The service did not come back after a restart' }
     } else {
         Write-Host '::warning::The scheduled task was registered but did not start in this session'
@@ -39,6 +49,5 @@ try {
 } finally {
     Invoke-Service 'uninstall' | Out-Null
 }
-$left = Get-ServerIds
-if ($left) { throw "Noli still runs after the service was removed: $left" }
+Assert-ServiceProcessesExited @(Get-ServerProcesses) 'the service was removed'
 if ((Invoke-Service 'status') -notmatch 'not installed') { throw 'The service is still installed' }
