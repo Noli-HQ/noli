@@ -52,6 +52,20 @@ describe("pending context handoff", () => {
     expect(resolvePendingHandoff(projection, { instanceId: from, model: "other" }, [])).toBeNull();
   });
 
+  it("is none for any account of the harness that ran last", () => {
+    // Antigravity accounts keep separate conversations, and "any account" copies one account's group.
+    const provider = (instanceId: string, driver: string, groupKey: string) =>
+      ({ instanceId, driver, continuation: { groupKey } }) as unknown as ServerProvider;
+    const any = { instanceId: ProviderInstanceId.make("antigravity"), model: "second" };
+    const pending = (sourceDriver: string) =>
+      resolvePendingHandoff(projection, any, [
+        provider("antigravity", "antigravity", "another account"),
+        provider(from, sourceDriver, "own account"),
+      ]);
+    expect(pending("antigravity")).toBeNull();
+    expect(pending("codex")?.to).toEqual(any);
+  });
+
   it("is none for a fresh session until its run starts", () => {
     const selection = { instanceId: to, model: "first" };
     // Armed by /clear, before the send.

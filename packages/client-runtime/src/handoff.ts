@@ -134,6 +134,10 @@ export function resolvePendingHandoff(
   )?.modelSelection;
   if (from === undefined || selection == null) return null;
   const source = providers.find((provider) => provider.instanceId === from.instanceId);
+  // "Any account" names no destination: the router chooses one for each turn, mostly the account the
+  // thread is on, and a move to another commits its own handoff row.
+  const anyAccountDriver = anyAccountDriverOf(selection.instanceId);
+  if (anyAccountDriver !== undefined && source?.driver === anyAccountDriver) return null;
   const target = providers.find((provider) => provider.instanceId === selection.instanceId);
   const needsHandoff =
     from.instanceId !== selection.instanceId &&
