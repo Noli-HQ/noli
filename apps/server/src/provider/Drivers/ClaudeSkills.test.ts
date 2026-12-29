@@ -873,7 +873,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
     }),
   );
 
-  it.effect("honors CLAUDE_CONFIG_DIR from the environment when homePath is unset", () =>
+  it.effect("reads only the managed home even when CLAUDE_CONFIG_DIR is set", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -886,16 +886,12 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
         ["---", "name: env-skill", "description: From env config dir.", "---"].join("\n"),
       );
 
-      const skills = yield* discoverClaudeSkills({ homePath: "" }, undefined, {
+      const explicitHome = path.join(tempDir, "explicit-home");
+      const skills = yield* discoverClaudeSkills({ homePath: explicitHome }, undefined, {
         CLAUDE_CONFIG_DIR: environmentConfigDir,
       });
+      assert.deepEqual(skills, []);
 
-      assert.deepEqual(
-        skills.map((skill) => skill.name),
-        ["env-skill"],
-      );
-
-      const explicitHome = path.join(tempDir, "explicit-home");
       yield* writeSkill(
         path.join(explicitHome, "skills"),
         "explicit-skill",

@@ -45,10 +45,7 @@ vi.mock("../components/ThreadGroupDialog", () => ({
   ungrouped: vi.fn(),
   useSetThreadGroups: () => vi.fn(),
 }));
-vi.mock("react", () => ({
-  useCallback: (callback: unknown) => callback,
-  useMemo: (factory: () => unknown) => factory(),
-}));
+vi.mock("../state/friends", () => ({ canShare: () => false }));
 vi.mock("../threadPopoutActions", () => ({ popOutThread: vi.fn() }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => ({ navigate: async () => recordEffect("project-settings") }),

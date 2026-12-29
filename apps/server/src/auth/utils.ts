@@ -149,7 +149,7 @@ export function isDirectRouteRequest(request: HttpServerRequest.HttpServerReques
   if (request.headers["cf-ray"] !== undefined) return false;
   const address = resolveClientIpAddress(request);
   if (address === undefined || NodeNet.isIP(address) === 0) return false;
-  // A proxy can carry public traffic even on loopback. Tailscale Serve forwards a tailnet IP.
+  // A proxy can carry public traffic even on loopback. Only the peer address counts.
   if (isForwarded(request)) {
     return isTailnetHost(address) || isSharedAddressSpaceHost(address);
   }

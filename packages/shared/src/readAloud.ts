@@ -350,6 +350,7 @@ const SHORT_URL = 32;
  */
 function spokenUrl(href: string): {
   readonly lead?: string;
+  readonly suffix?: string;
   readonly escaped?: string;
   readonly words: string;
 } {
@@ -381,7 +382,7 @@ function sourceControlPlace(host: string, path: ReadonlyArray<string>) {
   if (kind === "commit" && id) return { words: `${repo} commit ${id.slice(0, 7)}` };
   const file = rest.at(-1);
   if (kind === "blob" && file) return { escaped: file, words: ` in ${repo}` };
-  return { words: `${repo} on ${site}` };
+  return { words: repo ?? "", suffix: ` on ${site}` };
 }
 
 const nodeText = (node: RootContent): string =>
@@ -578,13 +579,18 @@ function speechOf(
   };
   // An escaped part is said decoded; each of its words is cued by the whole part as shown.
   const sayUrl = (href: string, node: RootContent): Run => {
-    const { lead = "", escaped, words } = spokenUrl(href);
+    const { lead = "", escaped, words, suffix } = spokenUrl(href);
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
     // A thread link shows the thread's title, not its address.
     if (start !== undefined && end !== undefined && !parseThreadLinkHref(href, appOrigins))
       addresses.push({ start, end, text: nodeText(node) });
-    if (!escaped) return spread(words, node);
+    if (suffix && start !== undefined && end !== undefined) {
+      // Keep the block active for the spoken site name without matching part of the owner name.
+      named.push({ start, end: start + 1 });
+      return concat([spreadOver(words, start + 1, end), spreadOver(suffix, start, start + 1)]);
+    }
+    if (!escaped) return spread(words + (suffix ?? ""), node);
     const said = asSpoken ? unescaped(escaped) : escaped;
     const shown = start === undefined || end === undefined ? "" : markdown.slice(start, end);
     const at = shown.lastIndexOf(escaped, shown.search(/[?#>]|$/));

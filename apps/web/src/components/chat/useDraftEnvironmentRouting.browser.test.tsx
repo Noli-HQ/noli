@@ -402,7 +402,11 @@ it("sends a fresh draft when the picker fills its base during the wait", async (
   await screen.getByRole("button", { name: "Send" }).click();
   expect(prepared).not.toHaveBeenCalled();
   await act(async () =>
-    store.setDraftThreadContext(draftId, { branch: "main", environmentSelection: "auto" }),
+    store.setDraftThreadContext(draftId, {
+      branch: "main",
+      branchAutomatic: true,
+      environmentSelection: "auto",
+    }),
   );
   await act(async () =>
     appAtomRegistry.set(

@@ -2877,6 +2877,35 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     (yield* store.getThreadRecords(threadId, ["providerThreads"])).providerThreads,
     subagents.length,
   );
+  // A dispatch narrows to recent runs and still drops their settled tasks' nodes.
+  const dispatchTrace = traceSqlStatements();
+  const dispatchRecords = yield* store
+    .getThreadRecords(threadId, ["nodes", "subagents", "providerThreads"], {
+      omitSettledLeafNodes: true,
+      omitSettledSubagents: true,
+      omitSettledSubagentRecords: true,
+      recentCommandRuns: { keepRunIds: [settledRun.id] },
+    })
+    .pipe(Effect.withTracer(dispatchTrace.tracer));
+  assert.deepEqual(
+    dispatchRecords.nodes
+      .flatMap((node) => (node.kind === "subagent" ? [node.id.split(":").at(-1)] : []))
+      .toSorted(),
+    [...kept, "settled-subagent"],
+  );
+  // No read of a dispatch walks every task of the thread.
+  for (const table of ["nodes", "subagents", "provider_threads"]) {
+    const query = dispatchTrace.statements.find((statement) =>
+      statement.includes(`FROM orchestration_v2_projection_${table}`),
+    );
+    assert.isDefined(query);
+    const walks = (yield* sql.unsafe<{ readonly detail: string }>(
+      `EXPLAIN QUERY PLAN ${query}`,
+    )).filter((row) =>
+      /subagents_\w+ \(thread_id=\?\)|SCAN \w*(subagent|task|settled)/.test(row.detail),
+    );
+    assert.deepEqual(walks, [], table);
+  }
   // Both reads stay inside their indexes: no scan of the thread's nodes or provider threads.
   // A dispatcher's statistics: the mostly NULL owner and session indexes match every row.
   yield* sql`ANALYZE orchestration_v2_projection_provider_threads`;
@@ -2890,6 +2919,11 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     yield* sql`INSERT INTO sqlite_stat1 VALUES ('orchestration_v2_projection_provider_threads', ${index}, ${stat})`;
   }
   yield* sql`ANALYZE sqlite_schema`;
+  const unsettledTaskSeeks = [
+    "subagents_settled_idx (thread_id=? AND status=?)",
+    "subagents_settled_idx (thread_id=? AND status=? AND completion_delivery_state=?)",
+    "subagents_settled_idx (thread_id=? AND status=? AND completion_delivery_state=? AND run_id=?)",
+  ];
   for (const [table, seeks] of [
     [
       "nodes",
@@ -2897,8 +2931,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         "SEARCH node USING INTEGER PRIMARY KEY",
         "SEARCH settled USING COVERING INDEX",
         "SEARCH settled_node USING COVERING INDEX",
-        "subagents_settled_idx (thread_id=?)",
-        "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_run_status_idx",
+        ...unsettledTaskSeeks,
       ],
     ],
     [
@@ -2906,7 +2939,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       [
         "SEARCH orchestration_v2_projection_provider_threads USING INTEGER PRIMARY KEY",
         "provider_threads_session_idx (provider_session_id=?)",
-        "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_run_status_idx",
+        ...unsettledTaskSeeks,
       ],
     ],
   ] as const) {
@@ -2919,6 +2952,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       .join("\n");
     for (const seek of seeks) assert.include(plan, seek);
     assert.notInclude(plan, `SCAN orchestration_v2_projection_${table}`);
+    assert.notInclude(plan, "subagents_settled_idx (thread_id=?)");
   }
   const subagentNames = (records: {
     readonly subagents: ReadonlyArray<{ readonly title: string | null }>;
@@ -12833,7 +12867,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         recovery.runs.map((run) => run.id),
         [firstRunId, secondRunId],
       );
-      assert.lengthOf(statements, 2);
+      assert.lengthOf(statements, 1);
+      assert.include(statements[0]!, "orchestration_v2_projection_threads");
       for (const statement of statements.filter((query) => query.includes("turn_items"))) {
         const plan = (yield* sql.unsafe<{ readonly detail: string }>(
           `EXPLAIN QUERY PLAN ${statement}`,
@@ -16960,7 +16995,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* createCompletedRun(indexThread, runSel, nodeSel, promptSel, 2);
         yield* addUserPrompt(indexThread, runSel, nodeSel, promptSel, ord++, "Selected run");
         const selAnchorOrd = ord;
-        for (let i = 0; i < 10; i += 1) {
+        for (let i = 0; i < THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT; i += 1) {
           yield* addWork(indexThread, runSel, nodeSel, ord++);
         }
         const selIntermediate = yield* addAssistant(
@@ -16975,9 +17010,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           runSel,
           nodeSel,
           ord++,
-          `Completed the full review across every contract, store query, and client merge path, verified all wire bounds, and confirmed no duplicate rows remain across pages. ${"Detailed verification notes. ".repeat(15)}`,
+          `Completed the full review across every contract, store query, and client merge path, verified all wire bounds, and confirmed no duplicate rows remain across pages. ${"Detailed verification notes. ".repeat(5)}`,
         );
-        yield* addWork(indexThread, runSel, nodeSel, ord++, "mcp__noli-code__watch_pull_request");
+        // Three housekeeping tools require a second pass before the short sign-off.
+        const housekeepingIds = [];
+        for (const name of ["link_issue", "link_pull_request", "watch_pull_request"]) {
+          housekeepingIds.push(`item:${indexThread}:tool:${ord}`);
+          yield* addWork(indexThread, runSel, nodeSel, ord++, `mcp__noli-code__${name}`);
+        }
         const selSignoff = yield* addAssistant(indexThread, runSel, nodeSel, ord++, "Watching PR.");
 
         // Reply-only run after runSel, plus a latest cursor run.
@@ -17017,6 +17057,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           position: tailPromptOrd - 1,
           ordinal: tailPromptOrd,
         });
+
+        const older = yield* store.getThreadHistoryPage(
+          indexThread,
+          tailCursor,
+          undefined,
+          false,
+          "deferred-turns",
+        );
+        const olderIds = new Set(older.items.map((row) => row.sourceItemId));
+        assert.isTrue(olderIds.has(selSubstantive.itemId));
+        assert.isTrue(olderIds.has(selSignoff.itemId));
+        assert.isFalse(olderIds.has(selIntermediate.itemId));
 
         // Non-detached jump to replyOnlyAns uses readSnapshotTimelineIndex; no foldable run is in
         // the jumped page, so zero turn-fold metadata queries run and the index scan never reads $.text.
@@ -17059,25 +17111,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
         assert.isDefined(selAnchor?.item.deferredWork);
         assert.isTrue(selAnchor!.item.deferredWork!.deferredTurn);
-        // Full timeline index was cached and not re-read; only the scoped run metadata query ran.
+        // Keep the index cached and read only the tools needed to classify the sign-off.
         assert.isEmpty(
-          foldJumpTrace.statements.filter(
-            (stmt) =>
-              stmt.includes("FROM orchestration_v2_projection_turn_items AS item") &&
-              !stmt.includes("orchestration_v2_projection_turn_items_thread_run_idx"),
+          foldJumpTrace.statements.filter((stmt) =>
+            stmt.includes("FROM orchestration_v2_projection_turn_items AS item"),
           ),
         );
-        assert.equal(
-          foldJumpTrace.statements.filter((stmt) =>
-            stmt.includes("orchestration_v2_projection_turn_items_thread_run_idx"),
-          ).length,
-          1,
-        );
         const turnMetaQueries = foldJumpCompiled.filter(([query]) =>
-          query.includes("orchestration_v2_projection_turn_items_thread_run_idx"),
+          query.includes("orchestration_v2_projection_turn_items_fold_run_idx"),
         );
         assert.equal(turnMetaQueries.length, 1);
         const [turnMetaSql, turnMetaParams] = turnMetaQueries[0]!;
+        assert.notInclude(turnMetaSql, "$.input");
+        assert.notInclude(turnMetaSql, "$.toolName");
+        const detailQueries = foldJumpCompiled.filter(([query]) => query.includes("$.toolName"));
+        const requestedIds = detailQueries.flatMap(
+          ([, params]) => JSON.parse(String(params[0])) as string[],
+        );
+        assert.sameMembers(requestedIds, housekeepingIds);
         const wantedRunsClause = "FROM json_each(?) AS wanted";
         const wantedRunsIndex = turnMetaSql.indexOf(wantedRunsClause);
         assert.isAtLeast(wantedRunsIndex, 0);
@@ -17176,7 +17227,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
         const bytecode = yield* sql.unsafe<{ readonly p4: string | null }>(`EXPLAIN ${query}`);
         assert.isFalse(
-          bytecode.some((op) => typeof op.p4 === "string" && op.p4.includes("$.delegatedFrom")),
+          bytecode.some(
+            (op) => typeof op.p4 === "string" && /\$\.(delegatedFrom|lineage)/.test(op.p4),
+          ),
         );
 
         const awarenessTrace = traceSqlStatements();
@@ -17192,9 +17245,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .join("\n");
         assert.include(awarenessPlan, "orchestration_v2_projection_threads_active_shell_idx");
         assert.lengthOf(
-          awarenessPlan.match(/orchestration_v2_projection_messages_latest_user_idx/g) ?? [],
+          awarenessPlan.match(/orchestration_v2_projection_messages_latest_authored_idx/g) ?? [],
           1,
         );
+        assert.notInclude(awarenessPlan, "orchestration_v2_projection_messages_latest_user_idx");
         const awarenessBytecode = yield* sql.unsafe<{ readonly p4: string | null }>(
           `EXPLAIN ${awarenessQuery}`,
         );
@@ -17221,6 +17275,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .map((row) => row.detail)
           .join("\n");
         assert.include(unsettledPlan, "orchestration_v2_projection_threads_active_shell_idx");
+        assert.include(unsettledPlan, "orchestration_v2_projection_messages_latest_user_idx");
+        assert.include(unsettledPlan, "orchestration_v2_projection_messages_latest_authored_idx");
         const unsettledBytecode = yield* sql.unsafe<{ readonly p4: string | null }>(
           `EXPLAIN ${unsettledQuery}`,
         );

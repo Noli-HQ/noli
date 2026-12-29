@@ -19,6 +19,8 @@ vi.mock("../rpc/atomRegistry", () => ({
     get: () => new Map([[environmentId, { environment: { capabilities: { issues: true } } }]]),
   },
 }));
+vi.mock("../browser/useOpenLink", () => ({ useOpenLink: () => vi.fn() }));
+vi.mock("../components/ui/toast", () => ({ stackedThreadToast: vi.fn(), toastManager: {} }));
 vi.mock("../state/server", () => ({
   environmentServerConfigsAtom: {},
 }));

@@ -202,6 +202,41 @@ it.layer(NodeServices.layer)("NoliMigrations", (it) => {
     }),
   );
 
+  it.effect(
+    "upgrades past the Friends index with an unreadable thread and keeps shared rows indexed",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: Migrations.BUILD_MIGRATION_HEAD });
+        for (const [id, payload] of [
+          ["damaged", "{"],
+          ["shared", '{"guestShare":{"friendId":"friend"}}'],
+        ] as const) {
+          yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+             created_at, updated_at, payload_json)
+          VALUES (${id}, 'project', ${id}, 'codex', 'full-access', 'default',
+                  '2026-01-01', '2026-01-01', ${payload})
+        `;
+        }
+        yield* runMigrations();
+        assert.deepStrictEqual(
+          yield* sql`
+        SELECT thread_id FROM orchestration_v2_projection_threads INDEXED BY orchestration_v2_shared_threads
+        WHERE CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.guestShare.friendId') END IS NOT NULL
+      `,
+          [{ thread_id: "shared" }],
+        );
+        assert.deepStrictEqual(
+          yield* sql`
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = 'damaged'
+      `,
+          [{ payload_json: "{" }],
+        );
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("upgrades a staging database with the Friends index at 165", () =>
     Effect.gen(function* () {
       const { layer, file } = yield* onDisk();

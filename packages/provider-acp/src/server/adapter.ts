@@ -585,7 +585,6 @@ export interface AcpAdapterFlavor {
     ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   >;
   readonly resolveModelId?: (selection: ModelSelection) => string | undefined;
-  readonly reportsPerTurnPromptUsage?: boolean;
   readonly customModels?: ReadonlyArray<string>;
   /** The agent may run another model than session/new reports, so the model is always written. */
   readonly alwaysSetModel?: boolean;
@@ -11927,10 +11926,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   options.instanceId === DEV_REPLAY_INSTANCE_ID
                     ? devReplayGeneration(result._meta)
                     : undefined;
-                if (
-                  (flavor.reportsPerTurnPromptUsage === true || replay !== undefined) &&
-                  !context.finalized
-                ) {
+                if (!context.finalized && !followsAgentWorkState && result.usage != null) {
                   context.promptUsage = addAcpUsage(context.promptUsage, result.usage);
                   context.promptUsageCount += 1;
                 }
@@ -12312,7 +12308,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 providerThreadId: turnInput.providerThread.id,
               });
             }
-            yield* recordPickerModel(yield* runtime.getConfigOptions);
+            // A flavor can translate an alias before the picker reflects the applied model.
+            if ((yield* Ref.get(appliedModelId)) === undefined) {
+              yield* recordPickerModel(yield* runtime.getConfigOptions);
+            }
             yield* validateModelSelection(turnInput.modelSelection);
             yield* Ref.set(lastTurnRoute, {
               threadId: turnInput.threadId,

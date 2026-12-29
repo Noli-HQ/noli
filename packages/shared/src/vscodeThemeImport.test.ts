@@ -149,6 +149,7 @@ describe("VS Code theme import", () => {
         { scope: "variable", settings: { fontStyle: "italic bold" } },
         { scope: "variable.parameter", settings: { fontStyle: "" } },
         { scope: "markup.inserted.diff", settings: { foreground: "#a6e3a1" } },
+        { scope: "markup.inserted", settings: { foreground: "#00ff00" } },
         { scope: "markup.deleted", settings: { foreground: "#f38ba8" } },
       ],
     });
@@ -184,7 +185,7 @@ describe("VS Code theme import", () => {
         colors: { ...VSCODE_DARK.colors, ...(hover ? { "button.hoverBackground": hover } : {}) },
       }).colors;
     expect(asHex(imported("#8ac2ff").messageActionHover)).toBe("#8ac2ff");
-    expect(asHex(imported().messageActionHover)).toBe("#5f9fe3");
+    expect(asHex(imported().messageActionHover)).toBe("#7bbaff");
     expect(asHex(imported().update)).toBe("#69b1ff");
   });
 
@@ -251,10 +252,17 @@ describe("VS Code theme import", () => {
           "editor.foreground": type === "dark" ? "#e6e6e6" : "#1f1f1f",
         },
       });
-    const themes = pairVsCodeThemes([make("Ocean Light", "light"), make("Ocean Dark", "dark")]);
+    const themes = pairVsCodeThemes([
+      make("Evergruv Light", "light"),
+      make("Evergruv Dark", "dark"),
+    ]);
 
     expect(themes).toHaveLength(1);
-    expect(themes[0]).toMatchObject({ id: "ocean-vscode", label: "Ocean", appearance: "light" });
+    expect(themes[0]).toMatchObject({
+      id: "evergruv-vscode",
+      label: "Evergruv",
+      appearance: "light",
+    });
     expect(getThemeColorsForMode(themes[0]!, "light")).not.toBeNull();
     expect(getThemeColorsForMode(themes[0]!, "dark")).not.toBeNull();
   });

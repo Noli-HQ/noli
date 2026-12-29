@@ -1,5 +1,5 @@
+import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
 import { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { ProviderInstanceConfig } from "@noli/contracts/providerInstance";
 import type { ServerProvider } from "@noli/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
@@ -14,10 +14,7 @@ import {
 type Auth = Partial<ServerProvider["auth"]>;
 interface Claude {
   readonly auth: Auth;
-  /** A custom instance; the default one without it. */
   readonly name?: string;
-  /** The default one, renamed. */
-  readonly isDefault?: boolean;
 }
 
 const environment = (
@@ -25,10 +22,17 @@ const environment = (
   claudes: ReadonlyArray<Claude>,
   loaded = true,
 ): ProvidersEnvironment => {
-  const instances = claudes.map(({ auth, name, isDefault = name === undefined }) => ({
-    instanceId: isDefault ? "claudeAgent" : `claude_${name}`,
-    name,
-    auth,
+  const accounts = claudes.map(({ name, auth }, order): AccountRecord => ({
+    id: AccountId.make(`00000000-0000-4000-8000-${String(order).padStart(12, "0")}`),
+    kind: "claude",
+    label: name ?? "Claude",
+    identity: {},
+    state: auth.status === "unauthenticated" ? "needs_sign_in" : "ready",
+    scope: "this_machine",
+    enabled: true,
+    order,
+    weight: 1,
+    credentialGeneration: 1,
   }));
   return {
     environmentId: EnvironmentId.make(id),
@@ -40,22 +44,14 @@ const environment = (
     config: loaded
       ? ({
           environment: { label: id, capabilities: {} },
-          settings: {
-            ...DEFAULT_SERVER_SETTINGS,
-            providerInstances: Object.fromEntries([
-              ["codex", { driver: "codex", enabled: false }],
-              ...instances.map(({ instanceId, name }) => [
-                instanceId,
-                { driver: "claudeAgent", enabled: true, displayName: name },
-              ]),
-            ]) as unknown as Record<string, ProviderInstanceConfig>,
-          },
+          settings: DEFAULT_SERVER_SETTINGS,
         } as unknown as ProvidersEnvironment["config"])
       : null,
-    providers: instances.map(
-      ({ instanceId, auth }) =>
+    accounts,
+    providers: claudes.map(
+      ({ auth }, index) =>
         ({
-          instanceId,
+          instanceId: accountInstanceId(accounts[index]!.id),
           driver: "claudeAgent",
           enabled: true,
           installed: true,
@@ -145,11 +141,11 @@ describe("provider accounts across environments", () => {
       "Claude · Work (mac, mini) | on | on | none | unknown",
       "Claude · Work (box) | none | none | on | unknown",
     ]);
-    // Default ones share a row under any name; an added one only when all of them have its name.
+    // A matching identity cannot merge differently named accounts.
     const instances = [
-      environment("mac", [{ auth: maya, name: "Alpha", isDefault: true }]),
-      environment("mini", [{ auth: maya, name: "Beta", isDefault: true }]),
-      environment("box", [{ auth: maya, name: "Alpha" }]),
+      environment("mac", [{ auth: maya, name: "Alpha" }]),
+      environment("mini", [{ auth: maya, name: "alpha" }]),
+      environment("box", [{ auth: maya, name: "Beta" }]),
     ];
     for (const environments of [instances, instances.toReversed()]) {
       const rows = buildProviderRows(environments, [], null);
@@ -158,15 +154,16 @@ describe("provider accounts across environments", () => {
           .filter(({ driver }) => driver === "claudeAgent")
           .map(({ added }) => [...added].toSorted())
           .toSorted(),
-      ).toContainEqual(["mac", "mini"]);
+      ).toEqual([["box"], ["mac", "mini"]]);
     }
-    // Signed out, the added one goes by name alone, and still doesn't fit both of them.
+    // Signed out, a third machine cannot choose between two identities with the same name.
     expect(
       claudeRows([
-        ...instances.slice(0, 2),
+        instances[0]!,
+        environment("mini", [{ auth: work, name: "Alpha" }]),
         environment("box", [{ auth: signedOut, name: "Alpha" }]),
       ]),
-    ).toContain("Claude · Alpha (mac, mini) | on | on | none");
+    ).toContain("Claude · Alpha (box) | none | none | sign-in");
   });
 
   it("keeps an open page on its account while environments drop out in turn", () => {
@@ -191,14 +188,14 @@ describe("provider accounts across environments", () => {
     expect(visit(offline("mac"), environment("mini", [{ auth: work }]))).toBeNull();
     expect(visit(mac, environment("mini", [{ auth: work }]))).toEqual(["mac"]);
 
-    // With names that only fit while signed in, one signing out and in as someone else leaves the
-    // other, and signing back in brings it back.
-    const alpha = (auth: Auth) => environment("mac", [{ auth, name: "Alpha", isDefault: true }]);
-    const beta = environment("mini", [{ auth: maya, name: "Beta", isDefault: true }]);
-    page = openProviderPage(rowsOf(alpha(maya), beta)[0]!.keys);
-    expect(visit(alpha(maya), beta)).toEqual(["mac", "mini"]);
-    expect(visit(alpha(signedOut), beta)).toEqual(["mini"]);
-    expect(visit(alpha(work), beta)).toEqual(["mini"]);
+    // Changing the label and signing out splits the row until the same account returns.
+    const alpha = (auth: Auth) =>
+      environment("mac", [{ auth, name: auth === signedOut ? "Away" : "Alpha" }]);
+    const other = environment("mini", [{ auth: maya, name: "Alpha" }]);
+    page = openProviderPage(rowsOf(alpha(maya), other)[0]!.keys);
+    expect(visit(alpha(maya), other)).toEqual(["mac", "mini"]);
+    expect(visit(alpha(signedOut), other)).toEqual(["mini"]);
+    expect(visit(alpha(work), other)).toEqual(["mini"]);
     expect(visit(alpha(signedOut), offline("mini"))).toBeNull();
     expect(visit(alpha(maya), offline("mini"))).toEqual(["mac"]);
 

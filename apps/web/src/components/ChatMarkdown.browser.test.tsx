@@ -1036,24 +1036,18 @@ describe("ChatMarkdown media previews", () => {
     );
   });
 
-  it("names a linked audio file by its decoded filename and plays the escaped URL", async () => {
+  it("keeps external audio as escaped links until opened", async () => {
     setup();
-    // These URLs don't serve audio; a load error would swap each player for its failed chip.
-    const stopLoadError = (event: Event) => event.stopPropagation();
-    document.addEventListener("error", stopLoadError, true);
-    onTestFinished(() => document.removeEventListener("error", stopLoadError, true));
     await using screen = await renderText(
-      "![](https://example.com/My%20Song.mp3?v=1)\n\n![](https://example.com/bad%E0%A4%A.mp3)",
+      "![Song](https://example.com/My%20Song.mp3?v=1)\n\n![](https://example.com/bad%E0%A4%A.mp3)",
     );
-
-    await vi.waitFor(() => {
-      const audio = [...screen.container.querySelectorAll("audio")];
-      expect(audio.map((element) => element.getAttribute("aria-label"))).toEqual([
-        "My Song.mp3",
-        "bad%E0%A4%A.mp3",
-      ]);
-      expect(audio[0]!.getAttribute("src")).toBe("https://example.com/My%20Song.mp3?v=1");
-    });
+    await expect
+      .element(screen.getByRole("link", { name: "Song" }))
+      .toHaveAttribute("href", "https://example.com/My%20Song.mp3?v=1");
+    await expect
+      .element(screen.getByRole("link", { name: "Open external media" }))
+      .toHaveAttribute("href", "https://example.com/bad%E0%A4%A.mp3");
+    expect(screen.container.querySelector("audio")).toBeNull();
   });
 });
 

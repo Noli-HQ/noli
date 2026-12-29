@@ -2451,6 +2451,7 @@ describe("AcpRegistryAdapter", () => {
       assert.equal(terminal.status, "failed");
       assert.deepEqual(terminal.failure, {
         class: "usage_limit",
+        reason: "usage_limit",
         code: "-32003",
         message: "Weekly limit reached",
         retryable: null,

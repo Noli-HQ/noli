@@ -1372,7 +1372,7 @@ export function localSynthesisRuntime(host: {
   return { runtime };
 }
 
-const make = Effect.gen(function* () {
+const make = Effect.fnUntraced(function* (available: boolean) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
@@ -1383,7 +1383,7 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
-  const { runtime, error: unavailable } = LOCAL_SPEECH_SYNTHESIS_AVAILABLE
+  const { runtime, error: unavailable } = available
     ? localSynthesisRuntime({
         platform,
         architecture,
@@ -2041,4 +2041,5 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(LocalSpeechSynthesis, make);
+export const layer = Layer.effect(LocalSpeechSynthesis, make(LOCAL_SPEECH_SYNTHESIS_AVAILABLE));
+export const layerTest = Layer.effect(LocalSpeechSynthesis, make(true));

@@ -177,7 +177,7 @@ const make = Effect.gen(function* () {
            json_extract(payload_json, '$.guestShare.friendId') AS friend,
            json_extract(payload_json, '$.guestShare.host') AS host
     FROM orchestration_v2_projection_threads
-    WHERE json_extract(payload_json, '$.guestShare.friendId') IS NOT NULL
+    WHERE CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.guestShare.friendId') END IS NOT NULL
     ${threadId ? state`AND thread_id=${threadId}` : state``}
   `);
   const end = Effect.fn("FriendStore.end")(function* (thread: string, id: string) {

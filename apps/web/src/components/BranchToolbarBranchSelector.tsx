@@ -3,6 +3,7 @@ import { contextMenuSourceOf } from "../contextMenuSource";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { useRightPanelStore } from "../rightPanelStore";
 import { scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
+import { setWorktreeBaseBranch } from "../worktreeRepositoryChoiceStore";
 import { useRememberedWorktreeBase, usesCheckoutBranch } from "../lib/worktreeBase";
 import { resolveCheckoutBranch } from "@noli/client-runtime/checkout-branch";
 import {
@@ -567,7 +568,12 @@ export function BranchToolbarBranchSelector({
     let latest = readLatestThreadState();
     if (isSelectingWorktreeBase) {
       if (latest.worktreePath) return;
-      setThreadBranch(listedRef.name, null, false, listedRef.isRemote === true);
+      if (
+        activeProject &&
+        setThreadBranch(listedRef.name, null, false, listedRef.isRemote === true)
+      ) {
+        setWorktreeBaseBranch(activeProject, listedRef.name);
+      }
       handleOpenChange(false);
       onComposerFocusRequest?.();
       return;

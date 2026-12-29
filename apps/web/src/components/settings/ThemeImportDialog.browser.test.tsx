@@ -124,7 +124,7 @@ describe("ThemeImportDialog batch imports", () => {
         await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
       }
       expect(getCustomThemes().map((theme) => [theme.id, theme.label])).toEqual([
-        ["github", "GitHub"],
+        ["github-vscode", "GitHub"],
         ["github-2", "GitHub 2"],
       ]);
       if (!alreadyInstalled) expect(getCustomThemes()[0]!.variants?.dark).toBeDefined();

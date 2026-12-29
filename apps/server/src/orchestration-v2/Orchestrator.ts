@@ -4015,7 +4015,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         isBufferedProviderNotification(queuedMessage) ||
         canResumeAcrossInstances ||
         latestHandoffRun === undefined ||
-        (latestPromptedRun ?? latestHandoffRun).providerInstanceId === queuedRun.providerInstanceId
+        // A fresh scheduled run can be the latest prompt while the conversation is still elsewhere.
+        (!activeProviderDiffers &&
+          (latestPromptedRun ?? latestHandoffRun).providerInstanceId ===
+            queuedRun.providerInstanceId)
           ? []
           : projection.runs.filter(
               (run) =>

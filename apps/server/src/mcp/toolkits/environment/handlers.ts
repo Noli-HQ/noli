@@ -7,6 +7,7 @@ import type {
 } from "@noli/contracts/agentTools";
 import type { ProjectId, SecretRef } from "@noli/contracts/baseSchemas";
 import { isMachineLocalMcpServer, isPrivateNetworkMcpServer } from "@noli/contracts/fleet";
+import { isManagedSettingPath } from "@noli/contracts/managedPolicy";
 import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import type { ServerSettings } from "@noli/contracts/settings";
 import { mcpServerStartsEagerly } from "@noli/shared/agentTools";
@@ -417,6 +418,11 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
           const { caller } = yield* check;
           const { settings } = yield* access;
           const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
+          if (
+            server?.eager !== undefined &&
+            isManagedSettingPath(settings.managedPolicy, "eagerMcpServers")
+          )
+            return yield* invalid("A policy sets which servers start with every session.");
           if (projectId !== undefined) {
             yield* requireProject(projectId);
             const entry =
@@ -441,7 +447,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
                   ...(machineOnly === undefined ? {} : { machineOnly }),
                 };
           const saved = yield* (yield* McpSignIn.McpSignIn)
-            .saveServer({ threadId: scope.thread?.threadId, name, config })
+            .saveServer({ threadId: scope.thread?.threadId, name, config, eager: server?.eager })
             .pipe(
               Effect.mapError((error) =>
                 error._tag === "ProviderMcpSignInError"

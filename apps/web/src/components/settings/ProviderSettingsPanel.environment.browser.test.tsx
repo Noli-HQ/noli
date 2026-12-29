@@ -315,7 +315,7 @@ describe("EnvironmentProviderSettings routing", () => {
 
   it("routes explicit ACP browser authentication consent to the selected environment", async () => {
     await setup();
-    const instanceId = ProviderInstanceId.make("acpRegistry_antigravity");
+    const instanceId = ProviderInstanceId.make("localAcp_antigravity");
     const action = {
       elicitationId: "google-login-1",
       url: "https://accounts.google.com/login",
@@ -325,7 +325,7 @@ describe("EnvironmentProviderSettings routing", () => {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
         [instanceId]: {
-          driver: ProviderDriverKind.make("acpRegistry"),
+          driver: ProviderDriverKind.make("localAcp"),
           enabled: true,
           config: { agentId: "antigravity" },
         },
@@ -335,7 +335,7 @@ describe("EnvironmentProviderSettings routing", () => {
       {
         ...provider(),
         instanceId,
-        driver: ProviderDriverKind.make("acpRegistry"),
+        driver: ProviderDriverKind.make("localAcp"),
         auth: { status: "unauthenticated", action },
       },
     ]);
@@ -357,7 +357,7 @@ describe("EnvironmentProviderSettings routing", () => {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
         [instanceId]: {
-          driver: ProviderDriverKind.make("acpRegistry"),
+          driver: ProviderDriverKind.make("localAcp"),
           enabled: true,
           displayName: "Antigravity",
           config: { source: "local", commandPath: "/path/to/acp-agent", commandArgs: ["acp"] },
@@ -368,7 +368,7 @@ describe("EnvironmentProviderSettings routing", () => {
       {
         ...provider(),
         instanceId,
-        driver: ProviderDriverKind.make("acpRegistry"),
+        driver: ProviderDriverKind.make("localAcp"),
         displayName: "Antigravity",
       },
     ]);
@@ -389,7 +389,7 @@ describe("EnvironmentProviderSettings instance removal", () => {
       ...DEFAULT_UNIFIED_SETTINGS,
       providerInstances: {
         [instanceId]: {
-          driver: ProviderDriverKind.make("acpRegistry"),
+          driver: ProviderDriverKind.make("localAcp"),
           enabled: true,
           displayName: "Antigravity",
           config: { source: "local", commandPath: "/path/to/acp-agent", commandArgs: ["acp"] },

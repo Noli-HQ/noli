@@ -4247,7 +4247,7 @@ it.effect("snoozes a thread without reading its finished runs or answered reques
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("control and workspace commands do not read finished runs or answered requests", () =>
+it.effect("control and workspace commands skip older history and answered requests", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -4310,6 +4310,32 @@ it.effect("control and workspace commands do not read finished runs or answered 
         lastError: null,
       },
     });
+    // A manual model switch checks the eight most recent runs for an open prewalk.
+    for (let ordinal = 1; ordinal <= 8; ordinal++) {
+      yield* projections.apply({
+        id: EventId.make(`control-guards:run:${ordinal}`),
+        type: "run.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RunId.make(`run:control-guards:${ordinal}`),
+          threadId,
+          ordinal,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(`message:control-guards:${ordinal}`),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+    }
     // Unfiltered reads decode these rows and fail.
     yield* sql`INSERT INTO orchestration_v2_projection_runs
         (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)

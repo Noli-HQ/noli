@@ -335,9 +335,8 @@ export function FriendComposer({
       }
     } catch {
       setFailed(true);
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
   const requestSend = () => {
     if (locked || notice || speechInput.preparing) return;
