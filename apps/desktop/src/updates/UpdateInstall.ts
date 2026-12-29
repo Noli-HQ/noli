@@ -235,39 +235,67 @@ export const macOsVersionSatisfies = (running: string, minimum: string): boolean
   return true;
 };
 
-const macMinimumSystemVersion = async (bundle: string): Promise<string | null> => {
-  const plist = NodePath.join(bundle, "Contents", "Info.plist");
+/**
+ * Extracts `LSMinimumSystemVersion` from `plutil -convert json` output. Returns `null` only when
+ * the key is absent; fails closed on invalid JSON, non-object plists, or malformed version values.
+ */
+export const extractMacOsMinimumFromPlistJson = (jsonText: string): string | null => {
+  let parsed: unknown;
   try {
-    await execFile("/usr/bin/plutil", ["-lint", plist]);
+    parsed = JSON.parse(jsonText);
   } catch (error) {
     throw new Error(
       m(msg`Could not read the update's macOS version requirement: ${{ detail: describe(error) }}`),
       { cause: error },
     );
   }
-  try {
-    const { stdout } = await execFile("/usr/bin/plutil", [
-      "-extract",
-      "LSMinimumSystemVersion",
-      "raw",
-      "-o",
-      "-",
-      plist,
-    ]);
-    const minimum = stdout.trim();
-    if (minimum.length === 0) return null;
-    if (parseMacOsVersion(minimum) === null) {
-      throw new Error(
-        m(msg`Could not read the update's macOS version requirement: ${{ detail: minimum }}`),
-      );
-    }
-    return minimum;
-  } catch (error) {
-    // `-lint` already verified the plist; a missing key means no declared OS floor.
-    if (error instanceof Error && "code" in error) return null;
-    throw error;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(
+      m(
+        msg`Could not read the update's macOS version requirement: ${{ detail: "Info.plist root is not a dictionary" }}`,
+      ),
+    );
   }
+  if (!Object.hasOwn(parsed, "LSMinimumSystemVersion")) return null;
+  const raw = (parsed as Record<string, unknown>).LSMinimumSystemVersion;
+  if (typeof raw !== "string") {
+    throw new Error(
+      m(
+        msg`Could not read the update's macOS version requirement: ${{ detail: "LSMinimumSystemVersion is not a string" }}`,
+      ),
+    );
+  }
+  const minimum = raw.trim();
+  if (parseMacOsVersion(minimum) === null) {
+    throw new Error(
+      m(
+        msg`Could not read the update's macOS version requirement: ${{ detail: minimum || "empty" }}`,
+      ),
+    );
+  }
+  return minimum;
 };
+
+/** Reads `LSMinimumSystemVersion` from a macOS `Info.plist`, failing closed on tool or format errors. */
+export const readMacMinimumSystemVersion = async (
+  plist: string,
+  runPlutil: (args: ReadonlyArray<string>) => Promise<{ readonly stdout: string }> = (args) =>
+    execFile("/usr/bin/plutil", args),
+): Promise<string | null> => {
+  let stdout: string;
+  try {
+    ({ stdout } = await runPlutil(["-convert", "json", "-o", "-", plist]));
+  } catch (error) {
+    throw new Error(
+      m(msg`Could not read the update's macOS version requirement: ${{ detail: describe(error) }}`),
+      { cause: error },
+    );
+  }
+  return extractMacOsMinimumFromPlistJson(stdout);
+};
+
+const macMinimumSystemVersion = (bundle: string): Promise<string | null> =>
+  readMacMinimumSystemVersion(NodePath.join(bundle, "Contents", "Info.plist"));
 
 const runningMacOsVersion = async (): Promise<string> => {
   try {

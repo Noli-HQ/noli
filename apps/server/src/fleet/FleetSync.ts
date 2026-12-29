@@ -357,52 +357,50 @@ const make = Effect.gen(function* () {
     // A helper that is not on and online lists nothing, even when it answers: only a complete
     // listing says what is still paired.
     const complete = current.available !== false;
-    const removedWatchers = yield* stateLock.withPermits(1)(
-      Effect.gen(function* () {
-        if (complete) {
-          yield* peers.recordPairingBaseline([...listed.keys()]);
-          // From the recorded pairings, so one removed while this process was not watching goes too.
-          yield* peers.forgetUnlisted(
-            new Set(listed.keys()),
-            new Set(current.pairedControllers ?? []),
-          );
-        }
-        const watchers: Array<Fiber.Fiber<unknown>> = [];
-        for (const [key, state] of states) {
-          if (listed.has(key)) continue;
-          states.delete(key);
-          yield* policy.advertise(key, []);
-          if (state.watcher !== undefined) {
-            watchers.push(state.watcher);
-            state.watcher = undefined;
+    const removedWatchers: Array<Fiber.Fiber<unknown>> = [];
+    yield* stateLock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          if (complete) {
+            yield* peers.recordPairingBaseline([...listed.keys()]);
+            // From the recorded pairings, so one removed while this process was not watching goes too.
+            yield* peers.forgetUnlisted(
+              new Set(listed.keys()),
+              new Set(current.pairedControllers ?? []),
+            );
           }
-        }
-        for (const [key, peer] of listed) {
-          const state = states.get(key);
-          if (state !== undefined) {
-            state.name = peer.name;
-            continue;
+          for (const [key, state] of states) {
+            if (listed.has(key)) continue;
+            states.delete(key);
+            if (state.watcher !== undefined) {
+              removedWatchers.push(state.watcher);
+              state.watcher = undefined;
+            }
+            yield* policy.advertise(key, []);
           }
-          states.set(key, {
-            transport: key,
-            direction: peer.direction,
-            instanceId: peer.instanceId,
-            name: peer.name,
-            problem: null,
-            lastExchangeMs: null,
-            ready: false,
-            gated: NONE,
-            watcher: undefined,
-          });
-        }
-        yield* refreshMembershipUnlocked();
-        yield* publishStatusUnlocked;
-        return watchers;
-      }),
-    );
-    for (const watcher of removedWatchers) {
-      yield* Fiber.interrupt(watcher);
-    }
+          for (const [key, peer] of listed) {
+            const state = states.get(key);
+            if (state !== undefined) {
+              state.name = peer.name;
+              continue;
+            }
+            states.set(key, {
+              transport: key,
+              direction: peer.direction,
+              instanceId: peer.instanceId,
+              name: peer.name,
+              problem: null,
+              lastExchangeMs: null,
+              ready: false,
+              gated: NONE,
+              watcher: undefined,
+            });
+          }
+          yield* refreshMembershipUnlocked();
+          yield* publishStatusUnlocked;
+        }),
+      )
+      .pipe(Effect.ensuring(Effect.forEach(removedWatchers, Fiber.interrupt, { discard: true })));
   });
 
   // Reconciling writes pairings and forgets grants, so it runs one at a time on the newest

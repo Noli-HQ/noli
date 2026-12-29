@@ -799,3 +799,62 @@ it.effect(
       yield* Fiber.interrupt(fiber);
     }),
 );
+
+it.effect(
+  "recovers a collapsed needs_login -> starting -> needs_login transition via friendsSeq and sends login",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const loginSent = yield* Deferred.make<void>();
+      let friendsOnCalls = 0;
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.sync(() => {
+              friendsOnCalls += 1;
+              return friendsOnCalls === 1
+                ? friendsHelperBase({
+                    enabled: true,
+                    state: "starting",
+                    friends: { state: "starting" },
+                  })
+                : friendsHelperBase({
+                    enabled: true,
+                    state: "needs_login",
+                    friends: { state: "needs_login" },
+                  });
+            }),
+          request: () => Deferred.succeed(loginSent, undefined).pipe(Effect.as(null)),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        entrance,
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      const needsLogin = friendsHelperBase({
+        enabled: true,
+        state: "needs_login",
+        friends: { state: "needs_login" },
+      });
+      yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 1 });
+      yield* TestClock.adjust("50 millis");
+      // First `friends_on` returned `starting`, so `loginRequested` stays pending.
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "starting");
+      assert.equal(friendsOnCalls, 1);
+
+      // Collapsed `starting -> needs_login` arrives with identical slice but higher `friendsSeq`:
+      // must not be suppressed by slice deduplication, must send `login` and show `needs_login`.
+      yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 3 });
+      yield* Deferred.await(loginSent);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(friendsOnCalls, 2);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "needs_login");
+      yield* Fiber.interrupt(fiber);
+    }),
+);

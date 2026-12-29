@@ -260,11 +260,11 @@ those scopes ([`meshControllerScopes`](../../apps/server/src/mesh/MeshSessions.t
 - **Alias names are stored, never recomputed.** The name is chosen when the key is first pinned
   and kept beside the pin, so renaming a machine never breaks an editor's recent hosts.
 - **The ProxyCommand outlives the AppImage mount.** Direct `noli-mesh ssh-stdio` is written only
-  for stable, non-temporary absolute helper paths (preserving stable symlinks such as
-  `~/.local/lib/noli/current/noli-mesh` or Flatpak's `current/active/files/...`). AppImage runs
-  never persist paths inside `/tmp/.mount_*`; they run the desktop's `noli` shim (`NOLI_CLI_PATH`)
-  instead, and the server rewrites the aliases from the stored pins at start. SSH works only while
-  this server runs anyway: the helper is its child.
+  for stable, non-temporary absolute helper paths (preserving stable symlinks supplied via
+  `NOLI_MESH_BINARY` or Flatpak's `current/active/files/...`; `realPath` is checked only for
+  temporary-mount detection). AppImage runs never persist paths inside `/tmp/.mount_*`; they run
+  the desktop's `noli` shim (`NOLI_CLI_PATH`) instead, and the server rewrites the aliases from the
+  stored pins at start. SSH works only while this server runs anyway: the helper is its child.
 
 ## The Mesh helper on Windows
 

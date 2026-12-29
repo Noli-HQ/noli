@@ -271,7 +271,70 @@ describe("Mesh route follower", () => {
         yield* Queue.offer(helper.updates, helperStatus(1, { generation: 3 }, "box"));
         yield* Queue.take(helper.dials);
         expect(helper.dialledAt.get("box")).toEqual([0, 5_000, 10_000, 12_000]);
+
+        // Transitioning between numeric and undefined generation (server downgrade/upgrade) reopens.
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.offer(helper.updates, helperStatus(2, {}, "box"));
+        yield* Queue.take(helper.dials);
+        expect(helper.dialledAt.get("box")).toEqual([0, 5_000, 10_000, 12_000, 14_000]);
+
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.offer(helper.updates, helperStatus(3, { generation: 1 }, "box"));
+        yield* Queue.take(helper.dials);
+        expect(helper.dialledAt.get("box")).toEqual([0, 5_000, 10_000, 12_000, 14_000, 16_000]);
       }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
+  );
+
+  it.effect("clears cached routes and resets lastGeneration across a waitStatus failure", () =>
+    Effect.gen(function* () {
+      const answers = yield* Queue.unbounded<Effect.Effect<MeshStatusUpdate, MeshError>>();
+      const dials = yield* Queue.unbounded<string>();
+      const dialledAt = new Map<string, Array<number>>();
+      const follower = yield* makeMeshRouteFollower({
+        waitStatus: () => Queue.take(answers).pipe(Effect.flatten),
+        open: (server) =>
+          Effect.gen(function* () {
+            const times = dialledAt.get(server.instanceId) ?? [];
+            dialledAt.set(server.instanceId, [...times, yield* Clock.currentTimeMillis]);
+            yield* Queue.offer(dials, server.instanceId);
+            return opened(server.instanceId);
+          }),
+        updateLaunchServers: () => Effect.void,
+      });
+      yield* Queue.offer(answers, Effect.succeed(helperStatus(2, { generation: 1 }, "box")));
+      expect(yield* Queue.take(dials)).toBe("box");
+      yield* follower.changes.pipe(
+        Stream.mapEffect(() => follower.registrations),
+        Stream.filter((regs) => regs.some((r) => r.target.connectionId === "mesh:box")),
+        Stream.runHead,
+      );
+
+      // Local server outage invalidates cached routes and clears lastGeneration / afterSeq.
+      yield* Queue.offer(
+        answers,
+        Effect.fail(new MeshError({ reason: "unavailable", detail: "server restarting" })),
+      );
+      yield* follower.changes.pipe(
+        Stream.mapEffect(() => follower.registrations),
+        Stream.filter((regs) => regs.length === 0),
+        Stream.runHead,
+      );
+      yield* TestClock.adjust("250 millis");
+      expect(yield* follower.registrations).toEqual([]);
+
+      // Reconnecting to a fresh server at generation 1 reopens cleanly once without false rollback.
+      yield* Queue.offer(answers, Effect.succeed(helperStatus(1, { generation: 1 }, "box")));
+      expect(yield* Queue.take(dials)).toBe("box");
+      yield* follower.changes.pipe(
+        Stream.mapEffect(() => follower.registrations),
+        Stream.filter((regs) => regs.some((r) => r.target.connectionId === "mesh:box")),
+        Stream.runHead,
+      );
+      // Follow-up at same generation 1 and higher seq stays cached within the 20s window.
+      yield* Queue.offer(answers, Effect.succeed(helperStatus(2, { generation: 1 }, "box")));
+      yield* TestClock.adjust("1 second");
+      expect(dialledAt.get("box")).toEqual([0, 250]);
+    }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
   );
 
   it.effect(

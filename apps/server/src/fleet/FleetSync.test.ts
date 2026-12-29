@@ -236,6 +236,7 @@ interface Machine {
   readonly journal: FleetJournal.FleetJournal["Service"];
   readonly accounts: FleetAccounts.FleetAccounts["Service"];
   readonly readings: FleetUsageReadings.FleetUsageReadings["Service"];
+  readonly sql: SqlClient.SqlClient;
 }
 
 const CONTROLLER_A = "a".repeat(64);
@@ -320,6 +321,7 @@ const startWithTransport = (
         journal: yield* FleetJournal.FleetJournal,
         accounts: yield* FleetAccounts.FleetAccounts,
         readings: yield* FleetUsageReadings.FleetUsageReadings,
+        sql: (yield* FleetDatabase.FleetDatabase).sql,
       };
       return machine;
     }).pipe(Effect.provide(context));
@@ -1312,6 +1314,7 @@ it.effect(
           controllers: [],
         });
         let blockS1NextEnvelope = false;
+        let watchS2Concurrent = false;
 
         const multiTransport = Layer.succeed(
           FleetTransport.FleetTransport,
@@ -1329,7 +1332,7 @@ it.effect(
                   yield* Deferred.succeed(s1Blocked, undefined);
                   yield* Deferred.await(releaseS1);
                 }
-                if (instanceId === server2 && "envelope" in frame) {
+                if (instanceId === server2 && watchS2Concurrent && "envelope" in frame) {
                   yield* Deferred.succeed(s2Reached, undefined);
                 }
                 const target = instanceId === server1 ? s1.sync : s2.sync;
@@ -1351,6 +1354,7 @@ it.effect(
         // Verify parallel sync + removal mid-exchange without orphaned watcher.
         watchedRemoved.length = 0;
         blockS1NextEnvelope = true;
+        watchS2Concurrent = true;
         yield* a.sync.syncNow;
         yield* Deferred.await(s1Blocked);
         // While S1 is blocked on its envelope POST, S2 still runs concurrently.
@@ -1368,6 +1372,111 @@ it.effect(
         yield* TestClock.adjust("1 minute");
         assert.strictEqual(watchedRemoved.length, 0);
         assert.isFalse((yield* a.policy.authority).members.has(FleetSync.serverTransport(server1)));
+      }),
+    ),
+);
+
+it.effect(
+  "interrupts a removed peer's watcher even when membership refresh fails during reconcile",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server1 = "5".repeat(64);
+        const to1 = yield* makeLink({
+          servers: [],
+          controllers: [{ controllerId: CONTROLLER_A, name: "A" }],
+        });
+        const s1 = yield* start(seedOf(41), to1);
+
+        const watchStarted = yield* Deferred.make<void>();
+        const watcherInterrupted = yield* Deferred.make<void>();
+        let watchCalls = 0;
+        const peersRef = yield* SubscriptionRef.make<FleetTransport.FleetTransportPeers>({
+          servers: [{ instanceId: server1, name: "S1" }],
+          controllers: [],
+        });
+        const transportLayer = Layer.succeed(
+          FleetTransport.FleetTransport,
+          FleetTransport.FleetTransport.of({
+            peers: SubscriptionRef.get(peersRef),
+            peerChanges: SubscriptionRef.changes(peersRef),
+            reached: Stream.empty,
+            post: (_instanceId, frame) => {
+              if ("watch" in frame) {
+                watchCalls += 1;
+                return Deferred.succeed(watchStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(watcherInterrupted, undefined)),
+                );
+              }
+              return s1.sync.serve(FleetSync.controllerTransport(CONTROLLER_A), frame);
+            },
+          }),
+        );
+        const a = yield* startWithTransport(seedOf(40), transportLayer);
+        yield* Deferred.await(watchStarted);
+        // Break `peers.members` inside `refreshMembershipUnlocked` while leaving `forgetUnlisted`
+        // (which reads `known_machines` and `domain_grants`) intact so `states.delete` runs first.
+        yield* a.sql`DROP TABLE peers`;
+        yield* SubscriptionRef.set(peersRef, { servers: [], controllers: [] });
+        yield* Deferred.await(watcherInterrupted);
+        yield* TestClock.adjust("1 minute");
+        assert.strictEqual(watchCalls, 1);
+      }),
+    ),
+);
+
+it.effect(
+  "drops stale bootstrap commits and never starts a watcher for a peer removed mid-bootstrap",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server1 = "6".repeat(64);
+        const to1 = yield* makeLink({
+          servers: [],
+          controllers: [{ controllerId: CONTROLLER_A, name: "A" }],
+        });
+        const s1 = yield* start(seedOf(46), to1);
+
+        const bootstrapBlocked = yield* Deferred.make<void>();
+        const releaseBootstrap = yield* Deferred.make<void>();
+        const framesAfterRemoval: Array<FleetReplicaRequest> = [];
+        let removed = false;
+        const peersRef = yield* SubscriptionRef.make<FleetTransport.FleetTransportPeers>({
+          servers: [{ instanceId: server1, name: "S1" }],
+          controllers: [],
+        });
+        const transportLayer = Layer.succeed(
+          FleetTransport.FleetTransport,
+          FleetTransport.FleetTransport.of({
+            peers: SubscriptionRef.get(peersRef),
+            peerChanges: SubscriptionRef.changes(peersRef),
+            reached: Stream.empty,
+            post: (_instanceId, frame) =>
+              Effect.gen(function* () {
+                if (removed) framesAfterRemoval.push(frame);
+                if ("bootstrap" in frame) {
+                  yield* Deferred.succeed(bootstrapBlocked, undefined);
+                  yield* Deferred.await(releaseBootstrap);
+                }
+                return yield* s1.sync.serve(FleetSync.controllerTransport(CONTROLLER_A), frame);
+              }),
+          }),
+        );
+        const a = yield* startWithTransport(seedOf(45), transportLayer);
+        yield* Deferred.await(bootstrapBlocked);
+        // Remove S1 while bootstrap is still in flight; reconcile must complete without waiting.
+        removed = true;
+        yield* SubscriptionRef.set(peersRef, { servers: [], controllers: [] });
+        yield* a.sync.statusChanges.pipe(
+          Stream.filter((status) => status.peers.length === 0),
+          Stream.runHead,
+        );
+        yield* Deferred.succeed(releaseBootstrap, undefined);
+        yield* TestClock.adjust("1 minute");
+        assert.deepEqual(framesAfterRemoval, []);
+        assert.isFalse((yield* a.policy.authority).members.has(FleetSync.serverTransport(server1)));
+        assert.isEmpty((yield* a.sync.status).peers);
       }),
     ),
 );

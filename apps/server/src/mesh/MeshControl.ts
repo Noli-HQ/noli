@@ -680,13 +680,15 @@ const make = Effect.gen(function* () {
                 );
                 socket.once("end", () => finishWithError(new MeshHelperUnavailableError({})));
                 socket.once("close", () => finishWithError(new MeshHelperUnavailableError({})));
-                return socket;
+                return {
+                  close: () => {
+                    settled = true;
+                    socket.setTimeout(0);
+                    socket.destroy();
+                  },
+                };
               }),
-              (socket) =>
-                Effect.sync(() => {
-                  socket.setTimeout(0);
-                  socket.destroy();
-                }),
+              ({ close }) => Effect.sync(close),
             );
           }),
         { bufferSize: 1, strategy: "sliding" },

@@ -17,6 +17,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { lock as lockFile } from "proper-lockfile";
 
+import * as ServerConfig from "../config.ts";
 import { makeOwnerOnly, WindowsTool } from "../ownerOnlyDirectory.ts";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshHelper from "./MeshHelper.ts";
@@ -225,7 +226,11 @@ const make = Effect.gen(function* () {
   const home = yield* HostProcess.HomeDirectory;
   const userId = yield* HostProcess.UserId;
   const environment = yield* HostProcess.Environment;
-  const windows = (yield* HostProcess.Platform) === "win32";
+  const platform = yield* HostProcess.Platform;
+  const isExecutable = yield* HostProcess.IsExecutable;
+  const executablePath = yield* HostProcess.ExecutablePath;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const windows = platform === "win32";
   const windowsTool = yield* WindowsTool;
   const invocation = yield* resolveSelfInvocation();
   const semaphore = yield* Semaphore.make(1);
@@ -539,29 +544,33 @@ const make = Effect.gen(function* () {
 
   // Probed lazily outside `locked(...)` and cached for the service lifetime; never persists an
   // ephemeral AppImage/temp mount path or a Windows-unsafe helper path into `~/.ssh/noli`.
+  const strategyLookup = Effect.gen(function* () {
+    const candidate = yield* MeshHelper.resolveHelperBinary();
+    if (candidate === undefined) return fallbackStrategy;
+    if (yield* isEphemeralHelperPath(candidate)) return fallbackStrategy;
+    if (CONTROL_CHARACTER.test(candidate) || (windows && WINDOWS_COMMAND_UNSAFE.test(candidate))) {
+      return fallbackStrategy;
+    }
+    const versionOutput = yield* MeshHelper.probeHelperVersion(candidate);
+    if (versionOutput === null || !MeshHelper.reportsSshStdio(versionOutput)) {
+      return fallbackStrategy;
+    }
+    return strategyFromWords(
+      (instanceId) => [candidate, ...sshStdioArgs(paths.controlPath, instanceId)],
+      false,
+    );
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    Effect.provideService(HostProcess.Platform, platform),
+    Effect.provideService(HostProcess.Environment, environment),
+    Effect.provideService(HostProcess.IsExecutable, isExecutable),
+    Effect.provideService(HostProcess.ExecutablePath, executablePath),
+  );
   const resolveProxyStrategy = yield* Effect.cached(
-    Effect.gen(function* () {
-      const candidate = yield* MeshHelper.resolveHelperBinary();
-      if (candidate === undefined) return fallbackStrategy;
-      if (yield* isEphemeralHelperPath(candidate)) return fallbackStrategy;
-      if (
-        CONTROL_CHARACTER.test(candidate) ||
-        (windows && WINDOWS_COMMAND_UNSAFE.test(candidate))
-      ) {
-        return fallbackStrategy;
-      }
-      const versionOutput = yield* MeshHelper.probeHelperVersion(candidate);
-      if (versionOutput === null || !MeshHelper.reportsSshStdio(versionOutput)) {
-        return fallbackStrategy;
-      }
-      return strategyFromWords(
-        (instanceId) => [candidate, ...sshStdioArgs(paths.controlPath, instanceId)],
-        false,
-      );
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    ),
+    Option.isSome(serverConfig)
+      ? Effect.provideService(strategyLookup, ServerConfig.ServerConfig, serverConfig.value)
+      : strategyLookup,
   );
 
   /** One writer at a time across processes and homes: they share `~/.ssh/config`. */

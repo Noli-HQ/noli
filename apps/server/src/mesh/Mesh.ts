@@ -223,7 +223,8 @@ export class Mesh extends Context.Service<
     ) => Effect.Effect<MeshUpdateStatus, MeshError>;
     /**
      * The status now, then each change the helper reports. The helper is followed by one
-     * long poll, and only while something consumes this or `waitStatus`.
+     * shared persistent stream (falling back to long polls for older helpers), and only while
+     * something consumes this or `waitStatus`.
      */
     readonly statusChanges: Stream.Stream<MeshStatus>;
     readonly helperChanges: Stream.Stream<MeshControl.HelperStatus | null>;
@@ -315,33 +316,35 @@ const make = Effect.gen(function* () {
     });
   const publishUnavailable = unavailable.pipe(
     Effect.flatMap((next) =>
-      Effect.gen(function* () {
-        const current = yield* SubscriptionRef.get(latest);
-        if (!helperDisconnected) {
-          helperDisconnected = true;
-          lastHelperSeq = 0;
-          lastReported = null;
-          if (current !== null) helperGeneration += 1;
-        }
-        noteFriendsFrame(null);
-        const friendsSeq = friendsTransitionSeq;
-        if (
-          current !== null &&
-          !current.status.available &&
-          current.status.error === next.error &&
-          current.friendsSeq === friendsSeq
-        ) {
-          return;
-        }
-        publishedSeq += 1;
-        yield* SubscriptionRef.set(latest, {
-          seq: publishedSeq,
-          generation: helperGeneration,
-          status: next,
-          helper: null,
-          friendsSeq,
-        });
-      }),
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          const current = yield* SubscriptionRef.get(latest);
+          if (!helperDisconnected) {
+            helperDisconnected = true;
+            lastHelperSeq = 0;
+            lastReported = null;
+            if (current !== null) helperGeneration += 1;
+          }
+          noteFriendsFrame(null);
+          const friendsSeq = friendsTransitionSeq;
+          if (
+            current !== null &&
+            !current.status.available &&
+            current.status.error === next.error &&
+            current.friendsSeq === friendsSeq
+          ) {
+            return;
+          }
+          publishedSeq += 1;
+          yield* SubscriptionRef.set(latest, {
+            seq: publishedSeq,
+            generation: helperGeneration,
+            status: next,
+            helper: null,
+            friendsSeq,
+          });
+        }),
+      ),
     ),
   );
   const publish = Effect.fnUntraced(function* (
@@ -376,32 +379,30 @@ const make = Effect.gen(function* () {
     }
     const next = toStatus(helper);
     yield* presence.discovered(next, false);
-    let committed: LatestEntry | undefined;
-    yield* Effect.sync(() => {
-      if (isStale()) return;
-      const wasRollback = !helperDisconnected && lastHelperSeq > 0 && rawSeq < lastHelperSeq;
-      if (wasRollback) {
-        helperGeneration += 1;
-        noteFriendsFrame(null);
-        noteFriendsFrame(helper);
-      } else if (helper !== reported) {
-        noteFriendsFrame(helper);
-      }
-      helperDisconnected = false;
-      lastHelperSeq = rawSeq;
-      lastReported = reported;
-      publishedSeq += 1;
-      committed = {
-        seq: publishedSeq,
-        generation: helperGeneration,
-        status: next,
-        helper,
-        friendsSeq: friendsTransitionSeq,
-      };
-    });
-    if (committed !== undefined) {
-      yield* SubscriptionRef.set(latest, committed);
-    }
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (isStale()) return;
+        const wasRollback = !helperDisconnected && lastHelperSeq > 0 && rawSeq < lastHelperSeq;
+        if (wasRollback) {
+          helperGeneration += 1;
+          noteFriendsFrame(null);
+          noteFriendsFrame(helper);
+        } else if (helper !== reported) {
+          noteFriendsFrame(helper);
+        }
+        helperDisconnected = false;
+        lastHelperSeq = rawSeq;
+        lastReported = reported;
+        publishedSeq += 1;
+        yield* SubscriptionRef.set(latest, {
+          seq: publishedSeq,
+          generation: helperGeneration,
+          status: next,
+          helper,
+          friendsSeq: friendsTransitionSeq,
+        });
+      }),
+    );
   });
   // The helper is usually still starting when the first follower asks, so the first retry is
   // soon. Kept outside `follow` so a follower that stops and starts again keeps the backoff.
@@ -433,18 +434,26 @@ const make = Effect.gen(function* () {
         continue;
       }
       let latestStreamSeq = 0;
+      let framesInStream = 0;
+      let deliveredInStream = 0;
       const result = yield* control
         .statusStream({
           onFrame: (update) => {
             latestStreamSeq = update.seq;
+            framesInStream += 1;
             noteFriendsFrame(update.status);
           },
         })
         .pipe(
           Stream.runForEach((update) =>
             Effect.gen(function* () {
-              helperRetryMs = HELPER_RETRY_MIN_MS;
-              protocolReconnects = 0;
+              deliveredInStream += 1;
+              if (Math.max(framesInStream, deliveredInStream) >= 2) {
+                protocolReconnects = 0;
+                helperRetryMs = HELPER_RETRY_MIN_MS;
+              } else if (protocolReconnects === 0) {
+                helperRetryMs = HELPER_RETRY_MIN_MS;
+              }
               yield* publish(update.seq, update.status, () => latestStreamSeq > update.seq);
             }),
           ),
@@ -454,14 +463,23 @@ const make = Effect.gen(function* () {
       if (result._tag === "Failure") {
         if (MeshControl.isUnknownControlOperation(result.failure)) {
           useStatusWaitFallback = true;
+          protocolReconnects = 0;
           continue;
         }
-        if (result.failure._tag === "MeshHelperProtocolError" && protocolReconnects === 0) {
-          protocolReconnects = 1;
-          noteFriendsFrame(null);
+        if (result.failure._tag === "MeshHelperProtocolError") {
+          if (protocolReconnects === 0) {
+            protocolReconnects = 1;
+            noteFriendsFrame(null);
+            continue;
+          }
+          // Persistent protocol failure across reconnects: publish outage and keep the retry
+          // budget spent until a stream makes subsequent valid progress (`>= 2` frames).
+          yield* publishUnavailable;
+          yield* sleepRetry;
           continue;
         }
       }
+      if (Math.max(framesInStream, deliveredInStream) >= 1) helperRetryMs = HELPER_RETRY_MIN_MS;
       protocolReconnects = 0;
       yield* publishUnavailable;
       yield* sleepRetry;

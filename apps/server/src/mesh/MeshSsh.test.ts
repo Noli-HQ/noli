@@ -14,6 +14,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerConfig from "../config.ts";
 import { WindowsTool } from "../ownerOnlyDirectory.ts";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshControlTestkit from "./MeshControl.testkit.ts";
@@ -86,6 +87,8 @@ const sshFor = (
     readonly helperVersion?: string | null;
     /** Virtual files (path -> realpath) reported as existing outside `os.tmpdir()`. */
     readonly virtualFiles?: Readonly<Record<string, string>>;
+    /** Privately provided `ServerConfig.meshHelperPath` (mirrors `cli/mesh.ts`). */
+    readonly meshHelperPath?: string;
   } = {},
 ) => {
   const spawner = ChildProcessSpawner.make(() =>
@@ -131,11 +134,27 @@ const sshFor = (
             })),
           ).pipe(Layer.provide(NodeServices.layer)),
         );
+  const serverConfigLayer =
+    options.meshHelperPath === undefined
+      ? Layer.empty
+      : Layer.effect(
+          ServerConfig.ServerConfig,
+          Effect.map(ServerConfig.ServerConfig, (config) => ({
+            ...config,
+            meshHelperPath: options.meshHelperPath,
+          })),
+        ).pipe(
+          Layer.provide(ServerConfig.layerTest(home, home)),
+          Layer.provide(NodeServices.layer),
+          Layer.orDie,
+        );
   return MeshSsh.MeshSsh.pipe(
     Effect.provide(
       MeshSsh.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
+            baseServices,
+            serverConfigLayer,
             MeshControlTestkit.layer(
               Effect.suspend(() =>
                 fixture.helperDown
@@ -174,7 +193,6 @@ const sshFor = (
             Layer.succeed(HostProcess.Arguments, [EXECUTABLE, options.entrypoint ?? EXECUTABLE]),
             Layer.succeed(HostProcess.Environment, options.environment ?? {}),
             Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            baseServices,
           ),
         ),
       ),
@@ -981,6 +999,25 @@ describe("direct noli-mesh ssh-stdio ProxyCommand", () => {
           yield* fallbackSsh.refresh;
           const fallbackLine = /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!;
           expect(fallbackLine).toContain('"mesh" "ssh-proxy"');
+        }),
+      ),
+  );
+
+  it.effect(
+    "preserves privately provided ServerConfig.meshHelperPath across lazy Effect.cached strategy lookup",
+    () =>
+      withHome((home) =>
+        Effect.gen(function* () {
+          writeUserConfig(home);
+          const bundledHelper = "/opt/Noli/resources/mesh/noli-mesh";
+          const ssh = yield* sshFor(home, newFixture(), {
+            meshHelperPath: bundledHelper,
+            helperVersion: "noli-mesh 0.2.3\n",
+            virtualFiles: { [bundledHelper]: bundledHelper },
+          });
+          yield* ssh.refresh;
+          const line = /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!;
+          expect(line).toContain(`'${bundledHelper}' 'ssh-stdio' '--control'`);
         }),
       ),
   );
