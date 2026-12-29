@@ -230,28 +230,45 @@ it.effect("keeps an auth failure on an unchanged sign-in a failure", () =>
   ),
 );
 
-it.effect("resumes a run chain once: its continuation failing the same way is a failure", () =>
-  withRenewal({ credentialChanged: true, renewer: "Local" }, (harness) =>
+it.effect("resumes a run chain once for each renewal", () =>
+  withRenewal({ credentialChanged: true, renewer: "Peer" }, (harness) =>
     Effect.gen(function* () {
-      yield* harness.ingest({
-        ...run,
-        id: RunId.make("run:renewal-continuation"),
-        restartContinuationOfRunId: run.id,
-      });
-      assert.deepEqual(terminalStatuses(harness.ingested), ["failed"]);
-      assert.deepEqual(harness.queued, []);
+      const continuation = { ...run, id: RunId.make("run:2"), restartContinuationOfRunId: run.id };
+      yield* harness.ingest(run);
+      // It can reopen a process still on the old sign-in, and would then resume forever.
+      yield* harness.ingest(continuation);
+      assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled", "failed"]);
+      yield* SubscriptionRef.set(harness.accounts, [{ ...account, credentialGeneration: 4 }]);
+      yield* harness.ingest(continuation);
+      assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled", "failed", "cancelled"]);
+      assert.lengthOf(harness.queued, 2);
     }),
   ),
 );
 
-it.effect("resumes a continuation only when its process ignored the renewed sign-in", () =>
+it.effect("resumes a turn that a restart continued, as that used up no renewal", () =>
+  withRenewal({ credentialChanged: true, renewer: "Local" }, (harness) =>
+    Effect.gen(function* () {
+      yield* harness.ingest({ ...run, restartContinuationOfRunId: RunId.make("run:restarted") });
+      assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled"]);
+      assert.lengthOf(harness.queued, 1);
+    }),
+  ),
+);
+
+it.effect("resumes twice for one renewal only when the process ignored the renewed sign-in", () =>
   withRenewal(
     { credentialChanged: false, ignored: Effect.succeed(true), renewer: "Local" },
     (harness) =>
       Effect.gen(function* () {
-        yield* harness.ingest({ ...run, restartContinuationOfRunId: run.id });
-        assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled"]);
-        assert.lengthOf(harness.queued, 1);
+        yield* harness.ingest(run);
+        yield* harness.ingest({
+          ...run,
+          id: RunId.make("run:2"),
+          restartContinuationOfRunId: run.id,
+        });
+        assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled", "cancelled"]);
+        assert.lengthOf(harness.queued, 2);
         assert.equal(yield* Deferred.await(harness.released), "credential_changed");
       }),
   ),
@@ -269,6 +286,19 @@ it.effect("waits for another machine's renewal until its token arrives", () =>
         yield* Fiber.join(waiting);
         assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled"]);
         assert.lengthOf(harness.queued, 1);
+        // Its continuation waits for the renewal after that one too.
+        const continued = yield* Effect.forkChild(
+          harness.ingest({
+            ...run,
+            id: RunId.make("run:2"),
+            restartContinuationOfRunId: run.id,
+          }),
+        );
+        yield* TestClock.adjust("1 minute");
+        assert.lengthOf(harness.ingested, 1);
+        yield* SubscriptionRef.set(harness.accounts, [{ ...account, credentialGeneration: 5 }]);
+        yield* Fiber.join(continued);
+        assert.deepEqual(terminalStatuses(harness.ingested), ["cancelled", "cancelled"]);
       }),
   ),
 );
