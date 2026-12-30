@@ -195,22 +195,31 @@ function endListedProcesses(ffi: Ffi, folder: string): "none" | "ended" | "stays
   }
 
   const prefix = `${windowsPathKey(folder)}\\`;
+  const open = (access: number, pid: number) =>
+    call("OpenProcess", DataType.BigInt, [access, 0, pid]) as bigint;
+  const isInFolder = (handle: bigint) => {
+    const path = Buffer.alloc(MAX_PATH_CHARS * 2);
+    const chars = Buffer.alloc(4);
+    chars.writeUInt32LE(MAX_PATH_CHARS);
+    if (call("QueryFullProcessImageNameW", DataType.I32, [handle, 0, path, chars]) === 0) {
+      return false;
+    }
+    const program = path.toString("utf16le", 0, chars.readUInt32LE() * 2);
+    return windowsPathKey(program).startsWith(prefix);
+  };
   let found: "none" | "ended" | "stays" = "none";
   for (const pid of pids) {
     if (pid === 0 || pid === process.pid) continue;
-    const access = SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
-    const handle = call("OpenProcess", DataType.BigInt, [access, 0, pid]) as bigint;
-    // Another user's or a protected process: not one of this per-user install's.
+    const ending = open(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, pid);
+    // A Noli opened as administrator refuses to be ended, but still says where its program is.
+    const handle = ending === 0n ? open(PROCESS_QUERY_LIMITED_INFORMATION, pid) : ending;
     if (handle === 0n) continue;
     try {
-      const path = Buffer.alloc(MAX_PATH_CHARS * 2);
-      const chars = Buffer.alloc(4);
-      chars.writeUInt32LE(MAX_PATH_CHARS);
-      if (call("QueryFullProcessImageNameW", DataType.I32, [handle, 0, path, chars]) === 0) {
+      if (!isInFolder(handle)) continue;
+      if (ending === 0n) {
+        found = "stays";
         continue;
       }
-      const program = path.toString("utf16le", 0, chars.readUInt32LE() * 2);
-      if (!windowsPathKey(program).startsWith(prefix)) continue;
       call("TerminateProcess", DataType.I32, [handle, 1]);
       const waited = call("WaitForSingleObject", DataType.U32, [handle, END_TIMEOUT_MS]);
       if (waited !== WAIT_OBJECT_0) found = "stays";
