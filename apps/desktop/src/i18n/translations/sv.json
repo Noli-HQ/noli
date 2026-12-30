@@ -227,7 +227,7 @@
   "0c2702271118dd0b": ["Det gick inte att avvisa den avbrutna uppdateringen: ", ["detail"]],
   "38a233541ace7fb1": ["Det finns inte tillräckligt med ledigt diskutrymme för uppdateringen. Frigör minst ", ["megabytes"], " MB till."],
   "f9c60ef8db39ba35": ["Uppdateringen till Noli ", ["version"], " misslyckades och Noli kunde inte återställa den tidigare versionen. En kopia finns i ", ["path"], ". Steg: ", ["guide"]],
-  "8676888b9209e154": ["Uppdateringen till Noli ", ["version"], " misslyckades. Din tidigare version är tillbaka men öppnades inte. Öppna Noli igen."],
+  "613671b0e1107dcb": ["Uppdateringen till Noli ", ["version"], " misslyckades. Din tidigare version är fortfarande installerad men inte öppen. Öppna Noli igen."],
   "2c5f64cea5de9728": "Installationsprogrammet blev inte klart och Noli kunde inte återställa den tidigare versionen.",
   "9701ebb7963d763c": "Noli kunde inte slutföra en uppdatering",
   "c329a0b647fd4d9f": ["Det gick inte att starta uppdateringen: ", ["detail"]]

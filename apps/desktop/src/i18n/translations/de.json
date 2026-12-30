@@ -227,7 +227,7 @@
   "0c2702271118dd0b": ["Das unterbrochene Update konnte nicht ausgeblendet werden: ", ["detail"]],
   "38a233541ace7fb1": ["Für dieses Update ist nicht genug Speicherplatz frei. Gib mindestens ", ["megabytes"], " MB mehr frei."],
   "f9c60ef8db39ba35": ["Das Update auf Noli ", ["version"], " ist fehlgeschlagen, und Noli konnte die vorherige Version nicht wiederherstellen. Eine Kopie davon liegt in ", ["path"], ". Anleitung: ", ["guide"]],
-  "8676888b9209e154": ["Das Update auf Noli ", ["version"], " ist fehlgeschlagen. Deine vorherige Version ist wieder da, ließ sich aber nicht öffnen. Öffne Noli erneut."],
+  "613671b0e1107dcb": ["Das Update auf Noli ", ["version"], " ist fehlgeschlagen. Deine vorherige Version ist noch installiert, aber nicht geöffnet. Öffne Noli erneut."],
   "2c5f64cea5de9728": "Das Installationsprogramm wurde nicht fertig, und Noli konnte die vorherige Version nicht wiederherstellen.",
   "9701ebb7963d763c": "Noli konnte ein Update nicht abschließen",
   "c329a0b647fd4d9f": ["Das Update konnte nicht gestartet werden: ", ["detail"]]

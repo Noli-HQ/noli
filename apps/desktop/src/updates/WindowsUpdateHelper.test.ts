@@ -9,12 +9,8 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import type { UpdateInstall } from "./UpdateChannel.ts";
 import { isBeingReplaced, Journal } from "./UpdateJournal.ts";
-import {
-  type HelperHost,
-  type HelperInput,
-  type InstallerEnd,
-  runHelper,
-} from "./WindowsUpdateHelper.ts";
+import type { ContainedRun } from "./WindowsProcesses.ts";
+import { type HelperHost, type HelperInput, runHelper } from "./WindowsUpdateHelper.ts";
 
 const temps: Array<string> = [];
 afterEach(async () => {
@@ -38,7 +34,7 @@ async function writeBuild(root: string, version: string, program = "Noli.exe") {
 }
 
 /** An app at 1.0.0 whose update to 2.0.0 has been handed off, and a helper about to run it. */
-async function handedOff(install2: (root: string) => Promise<InstallerEnd>, program?: string) {
+async function handedOff(install2: (root: string) => Promise<ContainedRun>, program?: string) {
   const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "noli-helper-"));
   temps.push(dir);
   const root = NodePath.join(dir, "Programs", "noli");
@@ -145,8 +141,8 @@ describe("runHelper", () => {
 
   it("puts the old version back when the new one does not start, before anyone can open it", async () => {
     const { root, journal, log, host, input } = await handedOff(replaceWith());
-    const start: HelperHost["start"] = async (path, switches) => {
-      if ((await read(path)) !== "app 2.0.0") return host.start(path, switches);
+    const start: HelperHost["start"] = async (path, switches, attempt) => {
+      if ((await read(path)) !== "app 2.0.0") return host.start(path, switches, attempt);
       await expect(journal.lockExisting()).rejects.toMatchObject({ code: "EWOULDBLOCK" });
       throw new Error("no such program");
     };
@@ -161,11 +157,19 @@ describe("runHelper", () => {
     expect(log.at(-1)).toBe("Open it");
   });
 
-  it("replaces nothing while the old app still runs", async () => {
+  it.each([
+    // Ending the folder's programs can miss one that Windows does not let it open.
+    ["the old app still runs", [false, false], true, "Open it"],
+    ["another program of the old app stays", [false, true], false, "start Noli.exe app 1.0.0"],
+  ])("replaces nothing while %s", async (_, exits, endsPrograms, said) => {
     const { root, log, host, input } = await handedOff(replaceWith());
-    const stuck = { appExited: async () => false, endProcessesIn: () => false };
-    await runHelper(input, { ...host, ...stuck });
-    expect(log).toEqual(["export keys", "ready", "locked"]);
+    const answers = [...exits];
+    await runHelper(input, {
+      ...host,
+      appExited: async () => answers.shift()!,
+      endProcessesIn: () => endsPrograms,
+    });
+    expect(log).toEqual(["export keys", "ready", "locked", said]);
     expect(await read(NodePath.join(root, "Noli.exe"))).toBe("app 1.0.0");
   });
 
@@ -198,18 +202,18 @@ describe("runHelper", () => {
 });
 
 describe("isBeingReplaced", () => {
-  it("holds a second Noli off while the helper works, and lets the started build in", async () => {
+  it("holds a second Noli off while the helper works, and lets the one it started in", async () => {
     const { input, journal } = await handedOff(replaceWith());
-    const asked = (version: string, startedMs: number) =>
-      isBeingReplaced(input.install.executable, input.data, version, {
+    const asked = (startedFor: string | undefined, startedMs: number) =>
+      isBeingReplaced(input.install.executable, input.data, startedFor, {
         platform: "linux",
         startedMs,
       });
     // Nobody works on it: the attempt was left behind, for this Noli to settle.
-    expect(await asked("1.0.0", 0)).toBe(false);
+    expect(await asked(undefined, 0)).toBe(false);
     const lock = await journal.lockExisting();
-    expect(await asked("1.0.0", 60_000)).toBe(true);
-    const started = asked("2.0.0", 60_000);
+    expect(await asked(undefined, 60_000)).toBe(true);
+    const started = asked(input.attemptId, 60_000);
     await lock.release();
     expect(await started).toBe(false);
   });

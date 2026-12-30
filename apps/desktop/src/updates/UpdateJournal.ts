@@ -590,17 +590,20 @@ export const journalData = (
 ): string =>
   platform === "win32" && env.LOCALAPPDATA ? NodePath.join(env.LOCALAPPDATA, "noli") : userData;
 
+/** Set for the new build by the helper that starts it: the id of its attempt. */
+export const ATTEMPT_ENV = "NOLI_UPDATE_ATTEMPT";
 /** The helper lets go of the lock right after it started the new build. */
 const STARTED_MS = 10_000;
 
 /**
  * True while a helper replaces the Windows install this program belongs to. Its files are changing
  * then, and a backend started now could migrate data that a failed install still has to leave alone.
+ * Only the build that very helper started, for `startedFor`, waits for it to let go.
  */
 export async function isBeingReplaced(
   executablePath: string,
   data: string,
-  version: string,
+  startedFor: string | undefined,
   { platform = "win32" as NodeJS.Platform, startedMs = STARTED_MS } = {},
 ): Promise<boolean> {
   const executable = await NodeFSP.realpath(executablePath).catch(() =>
@@ -614,7 +617,7 @@ export async function isBeingReplaced(
   const journal = Journal.for(install, data, platform);
   const attempt = await journal?.read().catch(() => null);
   if (journal === null || attempt?.phase !== "handoff") return false;
-  const deadline = Date.now() + (attempt.to_version === version ? startedMs : 0);
+  const deadline = Date.now() + (attempt.id === startedFor ? startedMs : 0);
   for (;;) {
     try {
       await (await journal.lockExisting()).release();

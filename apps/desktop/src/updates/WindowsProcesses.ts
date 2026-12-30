@@ -10,7 +10,6 @@ const TH32CS_SNAPPROCESS = 0x2;
 // PROCESSENTRY32W on 64-bit Windows: th32ProcessID at 8.
 const PROCESS_ENTRY_SIZE = 568;
 const PROCESS_TERMINATE = 0x0001;
-const PROCESS_SET_QUOTA = 0x0100;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const SYNCHRONIZE = 0x00100000;
 const MAX_PATH_CHARS = 32_768;
@@ -18,6 +17,11 @@ const WAIT_OBJECT_0 = 0;
 const END_TIMEOUT_MS = 10_000;
 const POLL_MS = 100;
 const JOB_BASIC_ACCOUNTING = 1;
+const CREATE_SUSPENDED = 0x4;
+const RESUME_FAILED = 0xffff_ffff;
+// On 64-bit Windows: STARTUPINFOW, and PROCESS_INFORMATION with the process at 0, its thread at 8.
+const STARTUP_INFO_SIZE = 104;
+const PROCESS_INFORMATION_SIZE = 24;
 // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: ActiveProcesses at 40.
 const JOB_ACCOUNTING_SIZE = 48;
 
@@ -48,32 +52,89 @@ const kernel32 =
       paramsValue: [...params],
     } as Parameters<typeof load>[0]) as bigint | number;
 
-export interface ProcessTree {
-  /** Ends the process and all it started. False when one still runs after `withinMs`. */
-  readonly end: (withinMs: number) => Promise<boolean>;
-  readonly close: () => void;
+export interface ContainedRun {
+  /** Null when it ran out of time or could not be watched. */
+  readonly code: number | null;
+  /** Nothing it started runs any more. */
+  readonly ended: boolean;
 }
 
+const wide = (text: string) => Buffer.from(`${text}\0`, "utf16le");
+
 /**
- * Puts a process that was just started into a job, which everything it starts from then on joins:
- * the installer runs the old version's uninstaller from a temporary folder, where neither its path
- * nor, once its parent is gone, its parent says whose it is. Null when Windows refuses.
+ * Runs a program without a window in a job, waits for it, and ends whatever it left running: the
+ * installer runs the old version's uninstaller from a temporary folder, where nothing else says
+ * whose it is. Created suspended, so that it cannot start anything before it is in the job. Not
+ * through Node, which cannot do that. It gets this process's environment.
  */
-export function holdProcessTree(ffi: Ffi, pid: number): ProcessTree | null {
+export async function runContained(
+  ffi: Ffi,
+  input: {
+    readonly program: string;
+    readonly args: ReadonlyArray<string>;
+    readonly cwd: string;
+    readonly withinMs: number;
+    readonly endMs: number;
+  },
+): Promise<ContainedRun> {
   const { DataType } = ffi;
   const call = kernel32(ffi);
-  const close = (handle: bigint) => call("CloseHandle", DataType.I32, [handle]);
-  const access = PROCESS_SET_QUOTA | PROCESS_TERMINATE;
-  const target = call("OpenProcess", DataType.BigInt, [access, 0, pid]) as bigint;
-  if (target === 0n) return null;
+  const startup = Buffer.alloc(STARTUP_INFO_SIZE);
+  startup.writeUInt32LE(STARTUP_INFO_SIZE, 0);
+  const created = Buffer.alloc(PROCESS_INFORMATION_SIZE);
+  const started = call("CreateProcessW", DataType.I32, [
+    wide(input.program),
+    wide([`"${input.program}"`, ...input.args].join(" ")),
+    0n,
+    0n,
+    0,
+    CREATE_SUSPENDED,
+    0n,
+    wide(input.cwd),
+    startup,
+    created,
+  ]);
+  // Missing, or refused by a scanner or a policy. Nothing ran.
+  if (started === 0) return { code: 1, ended: true };
+  const child = created.readBigInt64LE(0);
+  const thread = created.readBigInt64LE(8);
   const job = call("CreateJobObjectW", DataType.BigInt, [0n, 0n]) as bigint;
-  const held = job !== 0n && call("AssignProcessToJobObject", DataType.I32, [job, target]) !== 0;
-  close(target);
-  if (!held) {
-    if (job !== 0n) close(job);
-    return null;
+  const hasEnded = (waitMs: number) =>
+    call("WaitForSingleObject", DataType.U32, [child, waitMs]) === WAIT_OBJECT_0;
+  try {
+    const watched =
+      job !== 0n &&
+      call("AssignProcessToJobObject", DataType.I32, [job, child]) !== 0 &&
+      call("ResumeThread", DataType.U32, [thread]) !== RESUME_FAILED;
+    if (!watched) {
+      // Still suspended, so it is alone.
+      call("TerminateProcess", DataType.I32, [child, 1]);
+      return { code: null, ended: hasEnded(input.endMs) };
+    }
+    const deadline = Date.now() + input.withinMs;
+    while (!hasEnded(0) && Date.now() < deadline) {
+      await NodeTimersPromises.setTimeout(POLL_MS);
+    }
+    const code = Buffer.alloc(4);
+    const read = hasEnded(0) && call("GetExitCodeProcess", DataType.I32, [child, code]) !== 0;
+    return { code: read ? code.readUInt32LE(0) : null, ended: await endJob() };
+  } finally {
+    for (const handle of [thread, child, job]) {
+      if (handle !== 0n) call("CloseHandle", DataType.I32, [handle]);
+    }
   }
-  const running = () => {
+
+  async function endJob(): Promise<boolean> {
+    const deadline = Date.now() + input.endMs;
+    call("TerminateJobObject", DataType.I32, [job, 1]);
+    while (running()) {
+      if (Date.now() >= deadline) return false;
+      await NodeTimersPromises.setTimeout(POLL_MS);
+    }
+    return true;
+  }
+
+  function running(): boolean {
     const accounting = Buffer.alloc(JOB_ACCOUNTING_SIZE);
     const read = call("QueryInformationJobObject", DataType.I32, [
       job,
@@ -83,19 +144,7 @@ export function holdProcessTree(ffi: Ffi, pid: number): ProcessTree | null {
       0n,
     ]);
     return read === 0 || accounting.readUInt32LE(40) > 0;
-  };
-  return {
-    end: async (withinMs) => {
-      const deadline = Date.now() + withinMs;
-      call("TerminateJobObject", DataType.I32, [job, 1]);
-      while (running()) {
-        if (Date.now() >= deadline) return false;
-        await NodeTimersPromises.setTimeout(POLL_MS);
-      }
-      return true;
-    },
-    close: () => void close(job),
-  };
+  }
 }
 
 /**

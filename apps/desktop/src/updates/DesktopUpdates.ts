@@ -76,6 +76,7 @@ import {
 } from "./UpdateInstall.ts";
 import {
   type Attempt,
+  ATTEMPT_ENV,
   isBeingReplaced,
   isJournalError,
   isRecoveryPhase,
@@ -141,7 +142,7 @@ const isInstallBeingReplaced = Effect.gen(function* () {
     isBeingReplaced(
       executablePath,
       journalData(environment.platform, env, userData),
-      environment.appVersion,
+      env[ATTEMPT_ENV],
     ),
   );
 }).pipe(Effect.withSpan("DesktopUpdates.isInstallBeingReplaced"));

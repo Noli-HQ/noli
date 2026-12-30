@@ -109,7 +109,7 @@ export async function handOver(input: HelperHandover): Promise<void> {
     const next = answers(helper);
     const send = (message: AppMessage) => helper.send(message);
     const notRestored = msg`The update to Noli ${{ version: attempt.to_version }} failed, and Noli could not put the previous version back. A copy of it is in ${{ path: backup }}. Steps: ${{ guide: DOCS_URL }}`;
-    const notReopened = msg`The update to Noli ${{ version: attempt.to_version }} failed. Your previous version is back, but it did not open. Open Noli again.`;
+    const notReopened = msg`The update to Noli ${{ version: attempt.to_version }} failed. Your previous version is still installed, but it is not open. Open Noli again.`;
     send({
       type: "start",
       input: {
@@ -143,8 +143,8 @@ export async function handOver(input: HelperHandover): Promise<void> {
     const detail = error instanceof Error ? error.message : String(error);
     const failed = installError("install", m(msg`Could not start the update: ${{ detail }}`));
     held ??= await journal.lockExisting().catch(() => null);
-    // Without the lock the attempt stays, and so do new installs' refusal.
-    if (held === null) throw installError(failed.stage, failed.message, true, attempt);
+    // Without the lock the attempt stays, and new installs are refused until the next start.
+    if (held === null) throw installError(failed.stage, failed.message, true);
     try {
       // A Noli that started in between may have taken the attempt for its own review.
       const current = await held.read();

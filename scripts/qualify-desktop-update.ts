@@ -649,8 +649,11 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
       "CSV",
       "/NH",
     ]);
-    const pid = /^"installer-[0-9a-f]+\.exe","(\d+)"/im.exec(stdout)?.[1];
-    return pid === undefined ? undefined : Number(pid);
+    const image = (await NodeFSP.readdir(host.journal)).find((name) =>
+      name.startsWith("installer-"),
+    );
+    const row = stdout.split("\n").find((line) => image && line.startsWith(`"${image}",`));
+    return row === undefined ? undefined : Number(row.split('","')[1]);
   };
   const json = async <T>(command: string): Promise<ReadonlyArray<T>> => {
     const out = await powershell(`ConvertTo-Json -Compress -InputObject @(${command})`);
@@ -681,10 +684,13 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
   const gone = (path: string) =>
     NodeFSP.stat(path).then(
       () => false,
-      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return true;
+        throw error;
+      },
     );
 
-  return {
+  const host: Host = {
     env: {
       ...(process.env as Record<string, string>),
       APPDATA: NodePath.join(root, "roaming"),
@@ -797,6 +803,7 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
       };
     },
   };
+  return host;
 }
 
 /** A headless server of its own, which no desktop update may touch. */

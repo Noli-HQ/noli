@@ -851,7 +851,7 @@ jobs:
         run: |
           node scripts/qualify-desktop-update.ts --target "${{ matrix.target }}" --old older/older-setup.exe \
             --new "payloads/Noli_${VERSION}_${ARCH}-setup.exe" --version "$VERSION" --fail-first damaged --no-powershell \
-            --headless "noli-$VERSION-win32-$ARCH/noli.exe" --report qualification-no-powershell.json
+            --headless "noli-$VERSION-win32-$ARCH/noli.exe" --report qualification/no-powershell.json
       - uses: actions/upload-artifact@v4
         with:
           name: update-qualification-${{ matrix.target }}

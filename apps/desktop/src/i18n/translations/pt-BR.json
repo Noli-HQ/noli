@@ -227,7 +227,7 @@
   "0c2702271118dd0b": ["Não foi possível dispensar a atualização interrompida: ", ["detail"]],
   "38a233541ace7fb1": ["Não há espaço livre suficiente em disco para esta atualização. Libere pelo menos mais ", ["megabytes"], " MB."],
   "f9c60ef8db39ba35": ["A atualização para o Noli ", ["version"], " falhou e o Noli não conseguiu restaurar a versão anterior. Há uma cópia em ", ["path"], ". Etapas: ", ["guide"]],
-  "8676888b9209e154": ["A atualização para o Noli ", ["version"], " falhou. Sua versão anterior está de volta, mas não abriu. Abra o Noli novamente."],
+  "613671b0e1107dcb": ["A atualização para o Noli ", ["version"], " falhou. Sua versão anterior continua instalada, mas não está aberta. Abra o Noli novamente."],
   "2c5f64cea5de9728": "O instalador não terminou e o Noli não conseguiu restaurar a versão anterior.",
   "9701ebb7963d763c": "O Noli não conseguiu concluir uma atualização",
   "c329a0b647fd4d9f": ["Não foi possível iniciar a atualização: ", ["detail"]]

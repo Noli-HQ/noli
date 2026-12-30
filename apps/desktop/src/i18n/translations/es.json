@@ -227,7 +227,7 @@
   "0c2702271118dd0b": ["No se pudo descartar la actualización interrumpida: ", ["detail"]],
   "38a233541ace7fb1": ["No hay suficiente espacio libre en disco para esta actualización. Libera al menos ", ["megabytes"], " MB más."],
   "f9c60ef8db39ba35": ["La actualización a Noli ", ["version"], " falló y Noli no pudo restaurar la versión anterior. Hay una copia en ", ["path"], ". Pasos: ", ["guide"]],
-  "8676888b9209e154": ["La actualización a Noli ", ["version"], " falló. Tu versión anterior está de vuelta, pero no se abrió. Vuelve a abrir Noli."],
+  "613671b0e1107dcb": ["La actualización a Noli ", ["version"], " falló. Tu versión anterior sigue instalada, pero no está abierta. Vuelve a abrir Noli."],
   "2c5f64cea5de9728": "El instalador no terminó y Noli no pudo restaurar la versión anterior.",
   "9701ebb7963d763c": "Noli no pudo completar una actualización",
   "c329a0b647fd4d9f": ["No se pudo iniciar la actualización: ", ["detail"]]

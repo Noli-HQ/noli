@@ -227,7 +227,7 @@
   "0c2702271118dd0b": ["Nie udało się odrzucić przerwanej aktualizacji: ", ["detail"]],
   "38a233541ace7fb1": ["Za mało wolnego miejsca na dysku na tę aktualizację. Zwolnij jeszcze co najmniej ", ["megabytes"], " MB."],
   "f9c60ef8db39ba35": ["Aktualizacja do Noli ", ["version"], " nie powiodła się, a Noli nie mogło przywrócić poprzedniej wersji. Jej kopia jest w ", ["path"], ". Kroki: ", ["guide"]],
-  "8676888b9209e154": ["Aktualizacja do Noli ", ["version"], " nie powiodła się. Poprzednia wersja została przywrócona, ale się nie otworzyła. Otwórz Noli ponownie."],
+  "613671b0e1107dcb": ["Aktualizacja do Noli ", ["version"], " nie powiodła się. Poprzednia wersja jest nadal zainstalowana, ale nie jest otwarta. Otwórz Noli ponownie."],
   "2c5f64cea5de9728": "Instalator nie zakończył pracy, a Noli nie mogło przywrócić poprzedniej wersji.",
   "9701ebb7963d763c": "Noli nie mogło ukończyć aktualizacji",
   "c329a0b647fd4d9f": ["Nie udało się rozpocząć aktualizacji: ", ["detail"]]

@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- A plain Node process that outlives the app; it has no Effect runtime.
-// oxlint-disable effecttsgo/global-timers, effecttsgo/global-date -- Deadlines and journal timestamps in promise code outside Effect.
+// oxlint-disable effecttsgo/global-date -- Deadlines and journal timestamps in promise code outside Effect.
 /**
  * Replaces the installed Windows app while it is closed. It runs as Node from the backup copy: the
  * installer ends whatever runs from the install folder. Until the new build has been started its
@@ -13,7 +13,7 @@ import * as NodeTimersPromises from "node:timers/promises";
 
 import { withoutAsar } from "./UpdateAsar.ts";
 import type { UpdateInstall } from "./UpdateChannel.ts";
-import { isJournalError, Journal, type LockedJournal } from "./UpdateJournal.ts";
+import { ATTEMPT_ENV, isJournalError, Journal, type LockedJournal } from "./UpdateJournal.ts";
 import {
   compareFolders,
   electronEnv,
@@ -25,9 +25,10 @@ import {
   verifyInstalledFiles,
 } from "./WindowsInstall.ts";
 import {
+  type ContainedRun,
   endProcessesIn,
-  holdProcessTree,
   loadKernel32,
+  runContained,
   showWindowsMessage,
 } from "./WindowsProcesses.ts";
 
@@ -64,6 +65,7 @@ export type HelperMessage =
 
 const TAKE_LOCK_MS = 15_000;
 const APP_EXIT_MS = 60_000;
+const APP_ENDED_MS = 10_000;
 const INSTALL_MS = 10 * 60_000;
 const END_MS = 30_000;
 /** Scanners and backup programs can hold a file that was just written for a while. */
@@ -80,20 +82,18 @@ export interface HelperHost {
   readonly exportKeys: (folder: string) => Promise<void>;
   readonly importKeys: (folder: string) => Promise<void>;
   readonly appExited: (pid: number, withinMs: number) => Promise<boolean>;
-  readonly runInstaller: (installer: string, withinMs: number) => Promise<InstallerEnd>;
+  readonly runInstaller: (installer: string, withinMs: number) => Promise<ContainedRun>;
   /** How long putting the old version back is tried. */
   readonly restoreMs: number;
   readonly probeVersion: (root: string, program: string) => Promise<string>;
   readonly endProcessesIn: (folder: string) => boolean;
-  readonly start: (program: string, switches: ReadonlyArray<string>) => Promise<void>;
+  /** `attempt` names the update the new build was started by. */
+  readonly start: (
+    program: string,
+    switches: ReadonlyArray<string>,
+    attempt: string | null,
+  ) => Promise<void>;
   readonly tell: (title: string, text: string) => void;
-}
-
-export interface InstallerEnd {
-  /** Null when it ran out of time. */
-  readonly code: number | null;
-  /** Nothing it started runs any more: the old version's uninstaller must not still be deleting. */
-  readonly ended: boolean;
 }
 
 async function takeLock(journal: Journal): Promise<LockedJournal> {
@@ -156,10 +156,14 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
   }
 
   async function replace(): Promise<void> {
-    // An app that hangs while it quits has saved its drafts. One that cannot be ended is still
-    // open, with nothing replaced; its next start says that the update was interrupted.
-    if (!(await host.appExited(input.pid, APP_EXIT_MS)) && !host.endProcessesIn(install.root)) {
-      return;
+    if (!(await host.appExited(input.pid, APP_EXIT_MS))) {
+      // It hangs while it quits, and has saved its drafts.
+      const ended = host.endProcessesIn(install.root);
+      if (!(await host.appExited(input.pid, APP_ENDED_MS))) {
+        await lock.release();
+        return host.tell(input.texts.title, input.texts.notReopened);
+      }
+      if (!ended) return reopen();
     }
     const { code, ended } = await host.runInstaller(input.installer, INSTALL_MS);
     const program = code === 0 ? await installedProgram(input, host) : null;
@@ -168,15 +172,8 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
     }
     // Started under the lock: nobody else can open the new build before this knows whether it ran,
     // and only one that never ran is undone. The new build waits for the lock (`isBeingReplaced`).
-    if (program !== null && (await started(program))) return;
-    if (ended && (await restored())) {
-      await lock.release();
-      // It finds the attempt at `handoff` with its own version, and says what happened.
-      if (!(await started(install.executable))) {
-        host.tell(input.texts.title, input.texts.notReopened);
-      }
-      return;
-    }
+    if (program !== null && (await started(program, attempt!.id))) return;
+    if (ended && (await restored())) return reopen();
     await lock
       .write({
         ...attempt!,
@@ -189,8 +186,16 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
     host.tell(input.texts.title, input.texts.notRestored);
   }
 
-  function started(program: string): Promise<boolean> {
-    return host.start(program, input.switches).then(
+  /** The old version finds the attempt at `handoff` with its own version, and says what happened. */
+  async function reopen(): Promise<void> {
+    await lock.release();
+    if (!(await started(install.executable, null))) {
+      host.tell(input.texts.title, input.texts.notReopened);
+    }
+  }
+
+  function started(program: string, attemptId: string | null): Promise<boolean> {
+    return host.start(program, input.switches, attemptId).then(
       () => true,
       () => false,
     );
@@ -222,14 +227,6 @@ const isRunning = (pid: number) => {
   }
 };
 
-async function gone(child: NodeChildProcess.ChildProcess, withinMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) return true;
-  const { promise, resolve } = Promise.withResolvers<boolean>();
-  child.once("exit", () => resolve(true));
-  const timer = setTimeout(() => resolve(false), withinMs);
-  return promise.finally(() => clearTimeout(timer));
-}
-
 function windowsHost(send: (message: HelperMessage) => void, released: Promise<void>): HelperHost {
   const ffi = loadKernel32();
   return {
@@ -247,39 +244,24 @@ function windowsHost(send: (message: HelperMessage) => void, released: Promise<v
       return true;
     },
     restoreMs: RESTORE_MS,
-    runInstaller: async (installer, withinMs) => {
-      const { promise, resolve } = Promise.withResolvers<number | null>();
-      const child = NodeChildProcess.spawn(installer, ["/S", "--updated"], {
+    runInstaller: (installer, withinMs) =>
+      runContained(ffi, {
+        program: installer,
+        args: ["/S", "--updated"],
         cwd: NodeOS.homedir(),
-        env: electronEnv(process.env, false),
-        detached: true,
-        stdio: "ignore",
-      });
-      child.once("error", () => resolve(1));
-      child.once("exit", (code) => resolve(code ?? 1));
-      if (child.pid === undefined) return { code: await promise, ended: true };
-      const tree = holdProcessTree(ffi, child.pid);
-      // One that cannot be watched must not start replacing anything.
-      const timer = setTimeout(() => resolve(null), tree === null ? 0 : withinMs);
-      const code = await promise;
-      clearTimeout(timer);
-      if (tree === null) {
-        child.kill();
-        return { code: null, ended: await gone(child, END_MS) };
-      }
-      try {
-        return { code, ended: code === 0 || (await tree.end(END_MS)) };
-      } finally {
-        tree.close();
-      }
-    },
+        withinMs,
+        endMs: END_MS,
+      }),
     probeVersion,
     endProcessesIn: (folder) => endProcessesIn(ffi, folder),
-    start: async (program, switches) => {
+    start: async (program, switches, attempt) => {
       const { promise, resolve, reject } = Promise.withResolvers<void>();
       const child = NodeChildProcess.spawn(program, [...switches], {
         cwd: NodeOS.homedir(),
-        env: electronEnv(process.env, false),
+        env: {
+          ...electronEnv(process.env, false),
+          ...(attempt === null ? {} : { [ATTEMPT_ENV]: attempt }),
+        },
         detached: true,
         stdio: "ignore",
       });
@@ -310,6 +292,8 @@ async function main(): Promise<void> {
     if (process.connected) process.send?.(message);
   };
   try {
+    // The installer gets this process's own environment.
+    delete process.env.ELECTRON_RUN_AS_NODE;
     const host = windowsHost(send, released.promise);
     const input = await started.promise;
     await withoutAsar(() => runHelper(input, host));

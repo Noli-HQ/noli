@@ -227,7 +227,7 @@
   "0c2702271118dd0b": ["Impossible d’ignorer la mise à jour interrompue : ", ["detail"]],
   "38a233541ace7fb1": ["Espace disque insuffisant pour cette mise à jour. Libérez au moins ", ["megabytes"], " Mo de plus."],
   "f9c60ef8db39ba35": ["La mise à jour vers Noli ", ["version"], " a échoué et Noli n’a pas pu rétablir la version précédente. Une copie se trouve dans ", ["path"], ". Étapes : ", ["guide"]],
-  "8676888b9209e154": ["La mise à jour vers Noli ", ["version"], " a échoué. Votre version précédente est rétablie, mais elle ne s’est pas ouverte. Ouvrez de nouveau Noli."],
+  "613671b0e1107dcb": ["La mise à jour vers Noli ", ["version"], " a échoué. Votre version précédente est toujours installée, mais elle n’est pas ouverte. Ouvrez de nouveau Noli."],
   "2c5f64cea5de9728": "L’installateur n’a pas terminé et Noli n’a pas pu rétablir la version précédente.",
   "9701ebb7963d763c": "Noli n’a pas pu terminer une mise à jour",
   "c329a0b647fd4d9f": ["Impossible de démarrer la mise à jour : ", ["detail"]]
