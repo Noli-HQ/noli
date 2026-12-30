@@ -40,6 +40,7 @@ import * as ManagedToolStore from "./ManagedToolStore.ts";
 import { admitOffer, installOffer } from "./offer.ts";
 import { antigravitySource } from "./sources/antigravity.ts";
 import { claudeCodeSource } from "./sources/claudeCode.ts";
+import { cloudflaredSource } from "./sources/cloudflared.ts";
 import { codexSource } from "./sources/codex.ts";
 import {
   DEFAULT_ENDPOINTS,
@@ -70,7 +71,10 @@ const TOOL_DRIVERS: Record<ManagedToolKey, ReadonlyArray<string>> = {
   cafe: [],
   gt: [],
   opencode: ["opencode"],
+  cloudflared: [],
 };
+
+export type ManagedToolSwapBarrier = <A, E>(swap: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 
 export interface ManagedToolsOptions {
   readonly sources: ReadonlyArray<ManagedToolSource>;
@@ -97,6 +101,11 @@ export class ManagedTools extends Context.Service<
     ) => Effect.Effect<ManagedToolOperation, ManagedToolsError>;
     /** Stops a running install or rollback; the active release stays. */
     readonly cancel: (tool: ManagedToolKey) => Effect.Effect<void>;
+    /** Registers a non-provider drain barrier run around `tool`'s activation/rollback swap. */
+    readonly registerSwapBarrier: (
+      tool: ManagedToolKey,
+      barrier: ManagedToolSwapBarrier,
+    ) => Effect.Effect<() => void>;
   }
 >()("noli/managedTools/ManagedTools") {}
 
@@ -143,6 +152,7 @@ export const make = Effect.fn("ManagedTools.make")(function* (options: ManagedTo
   // The checked release behind each published offer; plans stay on the server.
   const releases = new Map<ManagedToolKey, ManagedToolRelease>();
   const running = new Map<ManagedToolKey, Fiber.Fiber<unknown, unknown>>();
+  const swapBarriers = new Map<ManagedToolKey, Set<ManagedToolSwapBarrier>>();
   // Tools with an admitted operation, from admission until it finishes.
   const busy = new Set<ManagedToolKey>();
   let sequence = 0;
@@ -265,10 +275,21 @@ export const make = Effect.fn("ManagedTools.make")(function* (options: ManagedTo
     });
   });
 
-  const checkAll = Effect.forEach(offeredSources, (source) => checkTool(source.tool), {
-    concurrency: "unbounded",
-    discard: true,
-  });
+  const checkAll = Effect.forEach(
+    offeredSources,
+    (source) =>
+      Effect.gen(function* () {
+        if (source.onDemand === true) {
+          const status = yield* statusOf(source.tool);
+          if (status?.active === null) return;
+        }
+        yield* checkTool(source.tool);
+      }),
+    {
+      concurrency: "unbounded",
+      discard: true,
+    },
+  );
 
   const instancesOf = (tool: ManagedToolKey) =>
     providers.getProviders.pipe(
@@ -279,14 +300,20 @@ export const make = Effect.fn("ManagedTools.make")(function* (options: ManagedTo
       ),
     );
 
-  /** Swaps only after every session that may run the tool has finished; new ones wait. */
+  /** Swaps only after every session or registered service running the tool has drained. */
   const drained =
     (tool: ManagedToolKey) =>
     <A, E>(swap: Effect.Effect<A, E>) =>
       Effect.gen(function* () {
         yield* updateOperation(tool, (operation) => ({ ...operation, phase: "waiting" }));
         const instances = yield* instancesOf(tool);
-        return yield* instances.length === 0 ? swap : gate.update(instances, swap);
+        const providerGated = instances.length === 0 ? swap : gate.update(instances, swap);
+        const barriers = [...(swapBarriers.get(tool) ?? [])];
+        const wrapped = barriers.reduceRight<Effect.Effect<A, E>>(
+          (inner, barrier) => barrier(inner),
+          providerGated,
+        );
+        return yield* wrapped;
       });
 
   const finish = Effect.fn("ManagedTools.finish")(function* (
@@ -514,6 +541,17 @@ export const make = Effect.fn("ManagedTools.make")(function* (options: ManagedTo
     }
   }).pipe(Effect.forkIn(scope));
 
+  const registerSwapBarrier: ManagedTools["Service"]["registerSwapBarrier"] = (tool, barrier) =>
+    Effect.sync(() => {
+      const set = swapBarriers.get(tool) ?? new Set<ManagedToolSwapBarrier>();
+      set.add(barrier);
+      swapBarriers.set(tool, set);
+      return () => {
+        set.delete(barrier);
+        if (set.size === 0 && swapBarriers.get(tool) === set) swapBarriers.delete(tool);
+      };
+    });
+
   return ManagedTools.of({
     state: SubscriptionRef.changes(state),
     snapshot: SubscriptionRef.get(state),
@@ -521,6 +559,7 @@ export const make = Effect.fn("ManagedTools.make")(function* (options: ManagedTo
     install,
     rollback,
     cancel,
+    registerSwapBarrier,
   });
 });
 
@@ -533,6 +572,7 @@ export const DEFAULT_MANAGED_TOOLS_OPTIONS: ManagedToolsOptions = {
     glabSource,
     opencodeSource,
     ...profileCliSources,
+    cloudflaredSource,
   ],
   endpoints: DEFAULT_ENDPOINTS,
   compatibility: BUNDLED_TOOL_COMPATIBILITY,

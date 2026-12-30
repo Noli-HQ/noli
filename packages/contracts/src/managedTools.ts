@@ -7,6 +7,11 @@ export type ProfileCliTool = (typeof PROFILE_CLI_TOOLS)[number];
 export const isProfileCliTool = (tool: string): tool is ProfileCliTool =>
   PROFILE_CLI_TOOLS.some((key) => key === tool);
 
+export const ON_DEMAND_TOOLS = ["cloudflared"] as const;
+export type OnDemandTool = (typeof ON_DEMAND_TOOLS)[number];
+export const isOnDemandTool = (tool: string): tool is OnDemandTool =>
+  ON_DEMAND_TOOLS.some((key) => key === tool);
+
 /** Binaries the server installs and updates itself (port plan §5.4). */
 export const ManagedToolKey = Schema.Literals([
   "claude-code",
@@ -16,6 +21,7 @@ export const ManagedToolKey = Schema.Literals([
   "glab",
   "opencode",
   ...PROFILE_CLI_TOOLS,
+  ...ON_DEMAND_TOOLS,
 ]);
 export type ManagedToolKey = typeof ManagedToolKey.Type;
 
@@ -103,7 +109,11 @@ export const ManagedToolsState = Schema.Struct({
 });
 export type ManagedToolsState = typeof ManagedToolsState.Type;
 
-export const ManagedToolsCheckInput = Schema.Struct({ tool: Schema.optionalKey(ManagedToolKey) });
+export const ManagedToolsCheckInput = Schema.Struct({
+  tool: Schema.optionalKey(ManagedToolKey),
+  includeSourceControl: Schema.optionalKey(Schema.Boolean),
+  includePublicIngress: Schema.optionalKey(Schema.Boolean),
+});
 export type ManagedToolsCheckInput = typeof ManagedToolsCheckInput.Type;
 
 export const ManagedToolsInstallInput = Schema.Struct({

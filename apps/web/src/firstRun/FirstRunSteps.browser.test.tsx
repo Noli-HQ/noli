@@ -258,6 +258,7 @@ const OFFERS: Record<ManagedToolKey, string> = {
   origin: "2".repeat(32),
   cafe: "3".repeat(32),
   gt: "4".repeat(32),
+  cloudflared: "5".repeat(32),
 };
 const LABELS: Record<ManagedToolKey, string> = {
   "claude-code": "Claude Code",
@@ -269,6 +270,7 @@ const LABELS: Record<ManagedToolKey, string> = {
   origin: "Cursor Origin",
   cafe: "GitCafe",
   gt: "Gitea CLI",
+  cloudflared: "Cloudflare Tunnel (cloudflared)",
 };
 
 const toolStatus = (tool: ManagedToolKey): ManagedToolStatus => ({

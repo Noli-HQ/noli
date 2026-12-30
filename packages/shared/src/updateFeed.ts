@@ -325,6 +325,43 @@ export async function feedGet(
   }
 }
 
+/**
+ * Resolves a single allowed redirect `Location` without following it, reusing `requestOnce`,
+ * host allowlisting, and 429/403 rate-limit handling.
+ */
+export async function feedRedirectLocation(
+  feed: UpdateFeed,
+  rawUrl: string,
+  signal: AbortSignal,
+): Promise<URL> {
+  const url = new URL(rawUrl);
+  let response: NodeHttp.IncomingMessage;
+  try {
+    response = await requestOnce(feed, url, signal, "*/*");
+  } catch {
+    throw feedError("unreachable");
+  }
+  const status = response.statusCode ?? 0;
+  if ([301, 302, 303, 307, 308].includes(status)) {
+    response.resume();
+    const location = response.headers.location;
+    const next = location === undefined ? null : URL.parse(location, url.href);
+    if (next === null || !allowedRedirect(next, feed.qualificationPort)) {
+      throw feedError("redirect");
+    }
+    return next;
+  }
+  if (status === 429 || status === 403) {
+    const retryAfterMs = rateLimitDelayMs(response.headers, Date.now());
+    if (status === 429 || retryAfterMs !== null) {
+      response.resume();
+      throw feedError("rate_limited", { retryAfterMs });
+    }
+  }
+  response.resume();
+  throw feedError("http_status", { status });
+}
+
 /** A whole response body of at most `limit` bytes. */
 export async function feedRead(feed: UpdateFeed, url: string, limit: number): Promise<Uint8Array> {
   const signal = AbortSignal.timeout(METADATA_TIMEOUT_MS);

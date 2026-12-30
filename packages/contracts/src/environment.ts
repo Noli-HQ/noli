@@ -106,6 +106,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   databaseStorage: Schema.optionalKey(Schema.Boolean),
   /** Accepts the source control tool keys in managed tool requests. */
   managedSourceControl: Schema.optionalKey(Schema.Boolean),
+  /** Supports on-demand managed `cloudflared` and Friends public-ingress provider selection. */
+  friendsPublicIngress: Schema.optionalKey(Schema.Boolean),
+  /** Accepts strict public FQDN `FriendAddress` values beyond `*.ts.net`. */
+  friendsCustomDomain: Schema.optionalKey(Schema.Boolean),
   /** Supports named source control profiles and host access settings. */
   sourceControlProfiles: Schema.optionalKey(Schema.Boolean),
   batchUsageConsent: Schema.optionalKey(Schema.Boolean),

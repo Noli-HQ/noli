@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import { isOnDemandTool } from "@noli/contracts/managedTools";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { useState } from "react";
@@ -140,7 +141,22 @@ export function ManagedToolsSettingsView(props: {
   const [checking, setChecking] = useState(false);
   const { machines, writableIds } = props;
   const multipleMachines = machines.length > 1;
-  const groups = managedToolGroups(machines, messages);
+  // Hide uninstalled on-demand tools (like cloudflared) in Settings → Tools until opted in.
+  const visibleMachines = machines.map((machine) =>
+    machine.state === null
+      ? machine
+      : {
+          ...machine,
+          state: {
+            ...machine.state,
+            tools: machine.state.tools.filter(
+              (entry) =>
+                !isOnDemandTool(entry.tool) || entry.active !== null || entry.operation !== null,
+            ),
+          },
+        },
+  );
+  const groups = managedToolGroups(visibleMachines, messages);
   const reporting = machines.filter((machine) => machine.state !== null);
   const automatic = reporting.map((machine) => machine.state?.automaticChecks === true);
   const automaticChecked = automatic.length > 0 && automatic.every(Boolean);
