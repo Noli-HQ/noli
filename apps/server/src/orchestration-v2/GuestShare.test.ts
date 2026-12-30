@@ -16,6 +16,7 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ServerConfig from "../config.ts";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { assert, it } from "@effect/vitest";
 import {
@@ -42,6 +43,7 @@ import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapte
 
 import * as Result from "effect/Result";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import { makeFunnelIpcCoordinator, watchUndesiredFunnel } from "../friends/Friends.ts";
 import * as FriendStore from "../friends/FriendStore.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
@@ -1909,6 +1911,137 @@ it.effect(
       yield* sql`DELETE FROM friends WHERE id='0ee5647a-8085-4eff-b30c-9a0815ab7c97'`;
       assert.isUndefined(yield* store.pendingCleanup);
       assert.equal((yield* store.settings)?.cleanup_pending, 0);
+
+      // 6. disableIfProvider atomically disables a concurrent cloudflared enable serialized under switches.
+      const enableEntered = Deferred.makeUnsafe<void>();
+      const releaseEnable = Deferred.makeUnsafe<void>();
+      const enableFiber = yield* store
+        .setSharing(
+          {
+            type: "enable",
+            name: "Alex",
+            provider: "cloudflared",
+            customHostname: "friends.example.com",
+            loopbackPort: 7555,
+          },
+          undefined,
+          () =>
+            Deferred.succeed(enableEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseEnable)),
+            ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(enableEntered);
+      let disabledSaved: FriendStore.Preferences | undefined;
+      const disableFiber = yield* store
+        .disableIfProvider("cloudflared", (saved) =>
+          Effect.sync(() => {
+            disabledSaved = saved;
+          }),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.succeed(releaseEnable, undefined);
+      yield* Fiber.join(enableFiber);
+      yield* Fiber.join(disableFiber);
+      assert.equal(disabledSaved?.enabled, 0);
+      assert.equal((yield* store.settings)?.enabled, 0);
     }).pipe(Effect.provide(friendsFor(status)));
   },
+);
+
+it.effect(
+  "watchUndesiredFunnel skips SQLite reads on settled unchanged frames yet stops repeated collapsed on frames",
+  () =>
+    Effect.gen(function* () {
+      let stopCalls = 0;
+      let pendingReads = 0;
+      const helperUpdates = yield* Queue.unbounded<{
+        readonly helper: MeshControl.HelperStatus | null;
+        readonly friendsSeq: number;
+      }>();
+      const firstStopDone = Deferred.makeUnsafe<void>();
+      const secondStopDone = Deferred.makeUnsafe<void>();
+      const settledChecked = Deferred.makeUnsafe<void>();
+      const baseHelper: MeshControl.HelperStatus = {
+        enabled: true,
+        state: "online",
+        auth_url: null,
+        error: null,
+        instance_id: "a".repeat(64),
+        name: "Machine",
+        peers: [],
+        servers: [],
+        controllers: [],
+        pairings: [],
+        ipc_version: 9,
+        tailscale: {
+          enabled: true,
+          state: "online",
+          control_url: "",
+          auth_url: null,
+          error: null,
+        },
+        lan: { enabled: false, state: "disabled", error: null },
+      };
+      const offHelper: MeshControl.HelperStatus = {
+        ...baseHelper,
+        friends: { state: "off" },
+      };
+      const onHelper: MeshControl.HelperStatus = {
+        ...baseHelper,
+        friends: { state: "on", address: "demo.example.ts.net" },
+      };
+      const coordinator = yield* makeFunnelIpcCoordinator({
+        status: Effect.succeed(offHelper),
+        statusWait: () => Effect.succeed({ seq: 0, status: null }),
+        request: () => Effect.succeed(offHelper),
+        statusAfter: (req) =>
+          Effect.sync(() => {
+            if (req.op === "friends_off") {
+              stopCalls += 1;
+              if (stopCalls === 1) Deferred.doneUnsafe(firstStopDone, Exit.void);
+              if (stopCalls === 2) Deferred.doneUnsafe(secondStopDone, Exit.void);
+            }
+            return offHelper;
+          }),
+      });
+      const fiber = yield* watchUndesiredFunnel({
+        coordinator,
+        removals: Stream.never,
+        friendsHelperChanges: Stream.fromQueue(helperUpdates),
+        isFunnelUndesired: () => true,
+        pendingCleanup: Effect.sync(() => {
+          pendingReads += 1;
+          return undefined;
+        }),
+        confirmCleanup: () => Effect.succeed(true),
+        fallbackForgetName: Effect.succeed(true),
+        onCleanupState: (state) =>
+          Effect.sync(() => {
+            if (state === "idle" && pendingReads >= 1) {
+              Deferred.doneUnsafe(settledChecked, Exit.void);
+            }
+          }),
+      }).pipe(Effect.forkChild);
+
+      // Initial settled off frame queries once; repeated unchanged frames with same friendsSeq do zero reads.
+      yield* Queue.offer(helperUpdates, { helper: offHelper, friendsSeq: 1 });
+      yield* Deferred.await(settledChecked);
+      const readsAfterSettle = pendingReads;
+      yield* Queue.offer(helperUpdates, { helper: offHelper, friendsSeq: 1 });
+      yield* Queue.offer(helperUpdates, { helper: offHelper, friendsSeq: 1 });
+
+      // First late "on" frame triggers friends_off; a second collapsed "on" frame with higher friendsSeq
+      // must NOT be skipped even though helper.friends equals the previous "on" snapshot.
+      yield* Queue.offer(helperUpdates, { helper: onHelper, friendsSeq: 2 });
+      yield* Deferred.await(firstStopDone);
+      yield* Queue.offer(helperUpdates, { helper: onHelper, friendsSeq: 4 });
+      yield* Deferred.await(secondStopDone);
+
+      assert.equal(readsAfterSettle, 1);
+      // 1 initial settle + 0 for 2 duplicate off frames + 2 reads per handled "on" frame = 5.
+      assert.equal(pendingReads, 5);
+      assert.equal(stopCalls, 2);
+      yield* Fiber.interrupt(fiber);
+    }),
 );

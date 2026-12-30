@@ -1125,8 +1125,11 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                   return { _tag: "RetryBackoff", resetBackoff: false } as const;
                 }
 
+                const resolvedExecutablePath = yield* fs
+                  .realPath(lease.executablePath)
+                  .pipe(Effect.orElseSucceed(() => lease.executablePath));
                 const spawnSpec = buildCloudflaredSpawnSpec({
-                  executablePath: lease.executablePath,
+                  executablePath: resolvedExecutablePath,
                   runtimeDir,
                   emptyConfigPath,
                   metricsPort,
@@ -1157,9 +1160,6 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                     const startedAtMs = yield* Clock.currentTimeMillis;
                     const linuxIdentity =
                       platform === "linux" ? yield* captureLinuxProcessIdentity(pid) : {};
-                    const resolvedExecutablePath = yield* fs
-                      .realPath(lease.executablePath)
-                      .pipe(Effect.orElseSucceed(() => lease.executablePath));
                     const record: CloudflaredPidRecord = {
                       pid,
                       executablePath: resolvedExecutablePath,
@@ -1217,6 +1217,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
 
                 let becameReady = false;
                 let degraded = false;
+                let probeGen = 0;
                 let degradedSinceMs: number | null = null;
                 let consecutiveUnready = 0;
                 let degradedPollMs = args.timing.readyPollStartingMs;
@@ -1227,25 +1228,28 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                   Math.min(args.timing.readyPollHealthyMs, 10_000),
                 );
 
-                const launchProbe = Effect.gen(function* () {
-                  const nonce = NodeCrypto.randomBytes(16).toString("hex");
-                  activeProbeNonce = nonce;
-                  const result = yield* args.probe({ hostname: args.input.hostname, nonce }).pipe(
-                    Effect.ensuring(
-                      Effect.sync(() => {
-                        if (activeProbeNonce === nonce) activeProbeNonce = null;
-                      }),
-                    ),
-                  );
-                  if (degraded) return;
-                  yield* args.input.onStatus({
-                    state: "on",
-                    address: args.input.hostname,
-                    protocol: args.protocol,
-                    check: result.check,
-                    ...(result.probeIssue ? { probeIssue: result.probeIssue } : {}),
-                  });
-                }).pipe(Effect.ignore);
+                const launchProbe = Effect.fn("CloudflaredTunnel.launchProbe")(
+                  function* (myProbeGen: number) {
+                    const nonce = NodeCrypto.randomBytes(16).toString("hex");
+                    activeProbeNonce = nonce;
+                    const result = yield* args.probe({ hostname: args.input.hostname, nonce }).pipe(
+                      Effect.ensuring(
+                        Effect.sync(() => {
+                          if (activeProbeNonce === nonce) activeProbeNonce = null;
+                        }),
+                      ),
+                    );
+                    if (degraded || myProbeGen !== probeGen) return;
+                    yield* args.input.onStatus({
+                      state: "on",
+                      address: args.input.hostname,
+                      protocol: args.protocol,
+                      check: result.check,
+                      ...(result.probeIssue ? { probeIssue: result.probeIssue } : {}),
+                    });
+                  },
+                  (effect) => Effect.ignore(effect),
+                );
 
                 yield* Effect.gen(function* () {
                   for (;;) {
@@ -1262,6 +1266,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                         const firstReady = !becameReady;
                         becameReady = true;
                         degraded = false;
+                        const myProbeGen = ++probeGen;
                         if (firstReady) {
                           yield* args.input.onReady(args.input.hostname);
                         }
@@ -1271,7 +1276,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                           protocol: args.protocol,
                           check: "pending",
                         });
-                        yield* Effect.forkScoped(launchProbe);
+                        yield* Effect.forkScoped(launchProbe(myProbeGen));
                       }
                       yield* Effect.sleep(args.timing.readyPollHealthyMs);
                     } else {

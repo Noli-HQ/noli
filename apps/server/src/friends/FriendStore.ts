@@ -514,6 +514,37 @@ const make = Effect.gen(function* () {
       yield* changed;
     }).pipe(Effect.uninterruptible, switches.withPermits(1));
   });
+  /**
+   * Atomically disables sharing only when currently enabled on `provider`, serialized under the
+   * same `switches` permit as `setSharing` so token removal cannot race a concurrent enable.
+   */
+  const disableIfProvider = Effect.fn("FriendStore.disableIfProvider")(function* (
+    provider: FriendEntranceProvider,
+    publish: (saved: Preferences | undefined) => Effect.Effect<void>,
+  ) {
+    yield* Effect.gen(function* () {
+      const saved = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [updated] = yield* sql<Preferences>`
+            UPDATE friend_settings
+            SET enabled = 0,
+                cleanup_pending = CASE
+                  WHEN provider = 'tailscale_funnel' THEN 1
+                  ELSE cleanup_pending
+                END,
+                cleanup_revision = CASE
+                  WHEN provider = 'tailscale_funnel' THEN cleanup_revision + 1
+                  ELSE cleanup_revision
+                END
+            WHERE singleton = 1 AND enabled = 1 AND provider = ${provider}
+            RETURNING *`;
+          return updated;
+        }),
+      );
+      yield* publish(saved);
+      if (saved !== undefined) yield* changed;
+    }).pipe(Effect.uninterruptible, switches.withPermits(1));
+  });
   // The two local databases and the live share indexes must agree even if the
   // caller disconnects after Open commits. Only pre-write Mesh lookups are interruptible.
   const commit = Effect.fn("FriendStore.commit")(function* (
@@ -907,6 +938,7 @@ const make = Effect.gen(function* () {
         if (!machine || row.gateway === machine || row.controller === machine) yield* close(row);
     }, Effect.uninterruptible),
     setSharing,
+    disableIfProvider,
     resolve,
     admit,
     list,

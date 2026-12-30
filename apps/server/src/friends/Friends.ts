@@ -224,6 +224,7 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
 }) {
   let settled = false;
   let lastHelperFriends: FriendEntrance | null | undefined = undefined;
+  let lastFriendsSeq: number | null = null;
   const triggerStream = Stream.merge(
     input.removals.pipe(Stream.map(() => ({ kind: "removal" as const }))),
     input.friendsHelperChanges.pipe(Stream.map((update) => ({ kind: "helper" as const, update }))),
@@ -234,27 +235,31 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
         if (!input.isFunnelUndesired()) {
           settled = false;
           lastHelperFriends = undefined;
+          lastFriendsSeq = null;
           return;
         }
-        if (event.kind === "helper") {
-          const nextFriends = event.update.helper?.friends ?? null;
-          if (
-            settled &&
-            !input.coordinator.isAmbiguous() &&
-            Equal.equals(nextFriends, lastHelperFriends)
-          ) {
-            return;
-          }
-          lastHelperFriends = nextFriends;
-        } else {
-          settled = false;
-        }
-        const initialPending = yield* input.pendingCleanup;
         const helperFriends = event.kind === "helper" ? event.update.helper?.friends : undefined;
         const helperUnexpectedlyOn =
           helperFriends !== undefined &&
           helperFriends.state !== "off" &&
           helperFriends.state !== "unsupported";
+        if (event.kind === "helper") {
+          const nextFriends = helperFriends ?? null;
+          if (
+            settled &&
+            !helperUnexpectedlyOn &&
+            !input.coordinator.isAmbiguous() &&
+            event.update.friendsSeq === lastFriendsSeq &&
+            Equal.equals(nextFriends, lastHelperFriends)
+          ) {
+            return;
+          }
+          lastHelperFriends = nextFriends;
+          lastFriendsSeq = event.update.friendsSeq;
+        } else {
+          settled = false;
+        }
+        const initialPending = yield* input.pendingCleanup;
         const needsAmbiguousCheck =
           input.coordinator.isAmbiguous() &&
           (event.kind === "removal" || event.update.helper !== null);
@@ -266,6 +271,8 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
         }
 
         settled = false;
+        lastHelperFriends = undefined;
+        lastFriendsSeq = null;
         let delay = 1000;
         while (input.isFunnelUndesired()) {
           const pending = yield* input.pendingCleanup;
@@ -292,8 +299,10 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
           yield* Effect.sleep(delay);
           delay = Math.min(delay * 2, 60_000);
         }
-        settled = true;
-        yield* input.onCleanupState("idle");
+        if (input.isFunnelUndesired()) {
+          settled = true;
+          yield* input.onCleanupState("idle");
+        }
       }),
     ),
   );
@@ -925,18 +934,32 @@ const make = Effect.gen(function* () {
         if (!canManage(session) || session.meshController !== undefined) {
           return yield* failure("denied");
         }
-        hasToken = false;
-        yield* secrets.remove(CLOUDFLARED_TOKEN_SECRET);
-        gens.onTokenChanged();
-        if (enabled && prefs?.provider === "cloudflared") {
-          yield* applySharingChange({ type: "disable" }, undefined);
-        } else {
-          yield* publishEntrance();
-        }
-        // If a concurrent enable committed between validation and removal, disable it now.
-        if (enabled && prefs?.provider === "cloudflared" && !hasToken) {
-          yield* applySharingChange({ type: "disable" }, undefined);
-        }
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* secrets.remove(CLOUDFLARED_TOKEN_SECRET);
+            hasToken = false;
+            gens.onTokenChanged();
+            // Serialized under FriendStore's switches semaphore so a concurrent enable(cloudflared)
+            // that passed validation before removal is immediately disabled after committing.
+            yield* store.disableIfProvider("cloudflared", (saved) =>
+              Effect.gen(function* () {
+                if (saved !== undefined) {
+                  const wasEnabled = enabled;
+                  prefs = saved;
+                  enabled = false;
+                  if (wasEnabled) yield* remote.sharingChanged;
+                  gens.bumpCloudflared();
+                  cloudflaredListener?.disconnect();
+                  cloudflaredStopping = true;
+                  yield* publishEntrance();
+                  yield* PubSub.publish(cloudflaredSwitch, undefined);
+                } else {
+                  yield* publishEntrance();
+                }
+              }),
+            );
+          }),
+        );
         return;
       }
       case "clearCloudflaredOrphanRecord": {
