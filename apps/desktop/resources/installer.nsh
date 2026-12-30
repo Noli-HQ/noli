@@ -44,6 +44,16 @@
     ${EndIf}
   !endif
 
+  # Allow inbound LAN Mesh (TCP + mDNS) on Private/Domain profiles only when elevated.
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN TCP)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=TCP profile=private,domain enable=yes`
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN mDNS)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=UDP localport=5353 profile=private,domain enable=yes`
+  ${EndIf}
+
   # The template relaunches after a silent install only with --force-run, which WinGet does not pass.
   # With --updated the app's own helper starts the new version, once it has checked the files.
   ${If} ${Silent}
@@ -72,8 +82,26 @@
   ${EndIf}
 !macroend
 
+!macro customUnInstall
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+  ${EndIf}
+!macroend
+
 !macro customUnInstallCheck
   !insertmacro noliCheckUninstall
+!macroend
+
+!macro customUnInstall
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+  ${EndIf}
 !macroend
 
 !macro customUnInstallCheckCurrentUser

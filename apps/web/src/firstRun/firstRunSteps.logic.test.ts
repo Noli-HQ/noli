@@ -180,6 +180,12 @@ describe("the Mesh step", () => {
     expect(
       meshStep(mesh({ enabled: false, state: "disabled" }), true, NO_FIRST_RUN_CHOICES)?.phase,
     ).toBe("off");
+    expect(
+      meshStep(mesh({ state: "suspended_unrecognized" }), true, NO_FIRST_RUN_CHOICES)?.phase,
+    ).toBe("needsTrust");
+    expect(meshStep(mesh({ state: "needs_approval" }), true, NO_FIRST_RUN_CHOICES)?.phase).toBe(
+      "needsApproval",
+    );
     expect(meshStep(mesh({ state: "online" }), true, NO_FIRST_RUN_CHOICES)?.done).toBe(true);
   });
 

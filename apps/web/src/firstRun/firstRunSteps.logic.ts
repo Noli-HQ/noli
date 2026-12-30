@@ -50,7 +50,14 @@ export interface FirstRunChoices {
 
 export const NO_FIRST_RUN_CHOICES: FirstRunChoices = { meshSkipped: false, tools: {} };
 
-export type MeshStepPhase = "off" | "starting" | "needsLogin" | "online" | "error";
+export type MeshStepPhase =
+  | "off"
+  | "starting"
+  | "needsLogin"
+  | "needsApproval"
+  | "needsTrust"
+  | "online"
+  | "error";
 
 /**
  * The Mesh step, or null where it does not apply: only this machine's own server runs the Mesh
@@ -67,11 +74,15 @@ export function meshStep(
       ? "online"
       : status.state === "needs_login"
         ? "needsLogin"
-        : status.state === "starting"
-          ? "starting"
-          : status.state === "disabled" || !status.enabled
-            ? "off"
-            : "error";
+        : status.state === "needs_approval"
+          ? "needsApproval"
+          : status.state === "suspended_unrecognized"
+            ? "needsTrust"
+            : status.state === "starting"
+              ? "starting"
+              : status.state === "disabled" || !status.enabled
+                ? "off"
+                : "error";
   const skipped = choices.meshSkipped && phase === "off";
   return { phase, skipped, done: phase === "online" || skipped };
 }

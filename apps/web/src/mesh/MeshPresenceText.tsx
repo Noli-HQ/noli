@@ -100,7 +100,7 @@ function MeshServerStateText({ state }: { readonly state: MeshServerState }) {
     case "mesh_off":
       return gt`Offline. Noli Mesh is off on this machine.`;
     case "not_answering":
-      return gt`Offline. It is not answering on the tailnet.`;
+      return gt`Offline. It is not answering on Noli Mesh.`;
     case "needs_update":
       return gt`Offline. One of the two machines needs an update.`;
     case "not_discovered":
