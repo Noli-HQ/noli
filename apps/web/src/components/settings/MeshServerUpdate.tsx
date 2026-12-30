@@ -187,8 +187,10 @@ export function MeshServerUpdateText({
         return gt`GitHub has rate-limited update checks. Try again later.`;
       case "refused":
         return gt`The latest release did not pass Noli's checks.`;
-      default:
+      case "unreachable":
         return gt`Could not reach GitHub to check for updates.`;
+      default:
+        return gt`The check did not run. Try again.`;
     }
   }
 }

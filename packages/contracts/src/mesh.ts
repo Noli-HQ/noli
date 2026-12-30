@@ -328,8 +328,8 @@ export const MeshUpdateStatus = Schema.Struct({
   /** When the last successful check ended, epoch ms. */
   checkedAt: Schema.optionalKey(Schema.Number),
   /**
-   * The last check failed: `unreachable`, `rate_limited` or `refused` (the release did not pass
-   * Noli's checks); or none runs here, `off`. The asking machine words it.
+   * The last check failed: `unreachable`, `rate_limited`, `refused` (the release did not pass
+   * Noli's checks) or `not_run`; or none runs here, `off`. The asking machine words it.
    */
   checkError: Schema.optionalKey(
     Schema.Struct({ code: Schema.String, retryAt: Schema.optionalKey(Schema.Number) }),

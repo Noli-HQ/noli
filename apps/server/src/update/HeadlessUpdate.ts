@@ -1091,7 +1091,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     | { to: string; at: number; before: DesktopAppUpdateStatus | undefined }
     | undefined;
   /** The check the desktop app was asked for, and what it had said before that. */
-  let desktopCheck: { readonly at: number; readonly before: DesktopAppUpdateStatus } | undefined;
+  let desktopCheck:
+    | { readonly at: number; readonly before: DesktopAppUpdateStatus; readonly sent: boolean }
+    | undefined;
   const startPermit = yield* Semaphore.make(1);
 
   // It compares against this build's version, so a server that cannot update itself still names
@@ -1241,6 +1243,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
   /** The desktop app was asked for a check and has said nothing since. */
   const awaitsDesktopCheck = (app: DesktopAppUpdateStatus, now: number) =>
     desktopCheck?.before === app &&
+    desktopCheck.sent &&
     now >= desktopCheck.at &&
     now - desktopCheck.at < DESKTOP_CHECK_GRACE_MS;
 
@@ -1251,9 +1254,13 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       : yield* desktopApp.value.appUpdate;
     if (Option.isNone(said)) return null;
     const now = yield* Clock.currentTimeMillis;
-    const app = {
+    const awaited = awaitsDesktopCheck(said.value, now);
+    // Asked, and the app never reacted: what it said before is no answer to that.
+    const ignored = desktopCheck?.before === said.value && !awaited;
+    const app: DesktopAppUpdateStatus = {
       ...said.value,
-      checking: said.value.checking || awaitsDesktopCheck(said.value, now),
+      checking: said.value.checking || awaited,
+      ...(ignored ? { checkError: { code: "not_run", retryAt: null } } : {}),
     };
     const asked = desktopRequest;
     if (asked === undefined) return app;
@@ -1290,8 +1297,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     if (app.checking || awaitsDesktopCheck(app, now)) return;
     if (checkedRecently(now, app.checkEndedAt, app.checkError?.retryAt)) return;
     const sent = yield* Effect.result(desktopApp.value.checkAppUpdate);
-    // Not sent: the status then has no answer to this check, which is what the asker is told.
-    if (Result.isSuccess(sent)) desktopCheck = { at: now, before: app };
+    desktopCheck = { at: now, before: app, sent: Result.isSuccess(sent) };
   });
 
   const meshStatus: HeadlessUpdate["Service"]["meshStatus"] = Effect.gen(function* () {

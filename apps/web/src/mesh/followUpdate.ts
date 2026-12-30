@@ -30,7 +30,7 @@ type Page = readonly [ReadonlyArray<MeshUpdateStatus>, Option.Option<Following |
 const heard = (status: MeshUpdateStatus, checkMs = 0): Page => {
   const updating = meshUpdateRunning(status);
   if (!updating && status.checking === true && checkMs >= CHECK_LIMIT_MS) {
-    return [[{ ...status, checking: false }], Option.none()];
+    return [[{ ...status, checking: false, checkError: { code: "not_run" } }], Option.none()];
   }
   return [
     [status],

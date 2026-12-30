@@ -206,7 +206,8 @@ function UpdatablePairedServers({
             >
               {gt`Check for updates`}
             </Button>
-            {offered.length > 0 ? (
+            {/* Without a status this machine's own Update stands in this row. */}
+            {offered.length > (status === null ? 1 : 0) ? (
               <Button
                 size="sm"
                 disabled={pending}
