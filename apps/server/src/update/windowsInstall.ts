@@ -141,10 +141,18 @@ export const installThisFolder = Effect.fn("windowsInstall.installThisFolder")(f
       }
       // The service runs from the unpacked folder meanwhile, so that it has a program to start
       // whatever happens to this one.
-      yield* task.install(executablePath);
-      yield* folders
-        .place(staging, version)
-        .pipe(Effect.tapError(() => task.install(folders.executable(version)).pipe(Effect.ignore)));
+      yield* task.install(executablePath).pipe(
+        Effect.andThen(folders.place(staging, version)),
+        Effect.tapError(() =>
+          // `place` puts the old folder back when it can.
+          folders.isInstalled(version).pipe(
+            Effect.flatMap((back) =>
+              back ? task.register(folders.executable(version)) : Effect.void,
+            ),
+            Effect.ignore,
+          ),
+        ),
+      );
     }).pipe(
       Effect.ensuring(fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore)),
     );

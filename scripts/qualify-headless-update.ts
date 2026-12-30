@@ -139,8 +139,9 @@ async function qualify(target: UpdateTarget): Promise<void> {
     await execFile(system32("reg.exe"), ["add", ...entry]);
   };
   const unsetUser = async (name: UserVariable) => {
-    if (!set.delete(name)) return;
+    if (!set.has(name)) return;
     await execFile(system32("reg.exe"), ["delete", USER_ENVIRONMENT, "/v", name, "/f"]);
+    set.delete(name);
   };
 
   let feed: ReleaseFeed | undefined;
@@ -264,7 +265,10 @@ async function qualify(target: UpdateTarget): Promise<void> {
     const paste = async (line: string) => {
       console.log(`PS> ${line}`);
       const file = NodePath.join(root, "recover.ps1");
-      await NodeFSP.writeFile(file, `\uFEFF${line}\nif (-not $?) { exit 1 }\n`);
+      await NodeFSP.writeFile(
+        file,
+        `\uFEFFtrap { Write-Error $_; exit 1 }\n${line}\nexit $LASTEXITCODE\n`,
+      );
       const { stdout } = await execFile(
         windowsPowerShellPath(process.env),
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file],
@@ -314,6 +318,8 @@ async function qualify(target: UpdateTarget): Promise<void> {
   };
 
   let passedReport: Record<string, unknown> | undefined;
+  /** The unpacked older build, which can remove the service before anything is installed. */
+  let download: string | undefined;
   try {
     feed = await serveRelease({
       target,
@@ -332,25 +338,26 @@ async function qualify(target: UpdateTarget): Promise<void> {
     await NodeFSP.mkdir(unpacked);
     await execFile(system32("tar.exe"), ["-xf", NodePath.resolve(old), "-C", unpacked]);
     const [folder] = await NodeFSP.readdir(unpacked);
-    const download = NodePath.join(unpacked, folder!, "noli.exe");
-    const from = (await noli(download, "--version")).trim().replace("noli v", "");
+    const older = NodePath.join(unpacked, folder!, "noli.exe");
+    download = older;
+    const from = (await noli(older, "--version")).trim().replace("noli v", "");
     NodeAssert.notEqual(from, version, "The older archive is the release");
 
     await scenario(
       "noli.exe install, over a service that ran from the unpacked folder",
       async () => {
         // How Noli 0.2.1 and older run on Windows.
-        await noli(download, "service", "install");
+        await noli(older, "service", "install");
         await answers(from, UPDATE_MS);
-        NodeAssert.ok((await readTask())?.arguments.includes(download), "It runs from elsewhere");
-        await noli(download, "install");
+        NodeAssert.ok((await readTask())?.arguments.includes(older), "It runs from elsewhere");
+        await noli(older, "install");
         await answers(from, UPDATE_MS);
         await installedNoli("project", "add", project);
         await settled(from);
         // The command on the PATH, and the same version again while it runs.
         const { stdout } = await execFile(system32("cmd.exe"), ["/d", "/c", command, "--version"]);
         NodeAssert.equal(stdout.trim(), `noli v${from}`);
-        await noli(download, "install");
+        await noli(older, "install");
         await settled(from);
       },
     );
@@ -492,12 +499,23 @@ async function qualify(target: UpdateTarget): Promise<void> {
     feed?.close();
     const failures: Array<unknown> = [];
     const clean = (work: Promise<unknown>) => work.catch((error) => failures.push(error));
+    const installed = await current().then(programOf, () => null);
+    const program = installed !== null && (await exists(installed)) ? installed : download;
+    if (program !== undefined) await clean(noli(program, "service", "uninstall"));
+    // An enabled task must not outlive the files it starts, whatever the uninstall did.
+    const ours = `Get-ScheduledTask | Where-Object TaskName -in 'Noli server ${sid}', 'Noli update ${sid}'`;
+    await clean(
+      powershell(
+        `${ours} | Stop-ScheduledTask; ${ours} | Unregister-ScheduledTask -Confirm:$false`,
+      ),
+    );
+    await clean(
+      powershell(`(${ours}).TaskName`).then((left) =>
+        NodeAssert.equal(left, "", "Noli's tasks are still registered"),
+      ),
+    );
     // Deleting while iterating a set is well defined: each name comes up once.
     for (const name of set) await clean(unsetUser(name));
-    const program = await current().then(programOf, () => null);
-    if (program !== null && (await exists(program))) {
-      await clean(noli(program, "service", "uninstall"));
-    }
     for (const path of [lib, command, root]) {
       await clean(
         NodeFSP.rm(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }),

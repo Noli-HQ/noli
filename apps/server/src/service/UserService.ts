@@ -506,6 +506,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
         // A command that ran out of time may have done it all the same.
         inspectTask(nameOf).pipe(
           Effect.flatMap((now) =>
+            now.unit === "managed" &&
             windowsTaskRuns(now.definition, task.executablePath, task.args)
               ? Effect.void
               : Effect.fail(error),

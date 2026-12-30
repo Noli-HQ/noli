@@ -127,7 +127,8 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const powerShellQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
 /**
- * For PowerShell: stops the service and waits until no server runs from any of `executables`.
+ * For PowerShell: stops the service and waits until no server runs from any of `executables`. Not
+ * for this process, which may print it and then wait for an answer.
  * Disabled first, since the task's trigger would start it again within a minute. One line, so that
  * nothing after a step that failed runs.
  */
@@ -136,12 +137,12 @@ export const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
     `$task = "Noli server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
     "Disable-ScheduledTask $task -ErrorAction Stop",
     "Stop-ScheduledTask $task -ErrorAction Stop",
-    `while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object Path -in ${executables.map(powerShellQuote).join(", ")}) { Start-Sleep 1 }`,
+    `while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object { $_.Path -in ${executables.map(powerShellQuote).join(", ")} -and $_.Id -ne ${process.pid} }) { Start-Sleep 1 }`,
   ].join("; ");
 
-/** For PowerShell, as one line for the same reason. */
+/** For PowerShell, as one line for the same reason. Usually neither of the two files is there. */
 export const windowsRestoreCommand = (copy: string, database: string) =>
-  `Copy-Item -Force -LiteralPath ${powerShellQuote(copy)} ${powerShellQuote(database)} -ErrorAction Stop; Remove-Item -Force -LiteralPath ${powerShellQuote(`${database}-wal`)}, ${powerShellQuote(`${database}-shm`)} -ErrorAction SilentlyContinue`;
+  `Copy-Item -Force -LiteralPath ${powerShellQuote(copy)} -Destination ${powerShellQuote(database)} -ErrorAction Stop; foreach ($file in ${powerShellQuote(`${database}-wal`)}, ${powerShellQuote(`${database}-shm`)}) { if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file -ErrorAction Stop } }`;
 
 /** The steps back on Windows, for PowerShell. */
 function windowsRecoverySteps(attempt: UpdateAttempt, recovery: UpdateRecovery) {
@@ -406,7 +407,8 @@ class HeadlessUpdateServiceError extends Schema.TaggedError<HeadlessUpdateServic
   { version: Schema.String, cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return `Switched to Noli ${this.version}, but the service did not restart. Run: noli service install`;
+    const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
+    return `Switched to Noli ${this.version}, but the service did not restart.${reason} Run: noli service install`;
   }
 }
 
@@ -982,12 +984,19 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
         yield* onStep("switch");
         if (task !== undefined) {
           // Kept until the task and `current` name the same version and the old server has ended.
-          if (attempt === null) yield* newAttempt(from, to);
+          // Also over a failed update's: the newer server, still up, would call that one over.
+          const left =
+            from !== to || attempt === null
+              ? from
+              : attempt.from === to
+                ? attempt.to
+                : attempt.from;
+          yield* newAttempt(left, to);
           yield* task
             .register(folders.executable(to))
             .pipe(
               Effect.catch((cause) =>
-                (attempt === null ? clearAttempt : Effect.void).pipe(
+                (attempt === null ? clearAttempt : writeAttempt(attempt)).pipe(
                   Effect.andThen(new HeadlessUpdateTaskError({ cause })),
                 ),
               ),
@@ -1168,7 +1177,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       running,
       Effect.gen(function* () {
         const attempt = yield* over;
-        if (Option.isNone(attempt)) return;
+        if (Option.isNone(attempt) || !(yield* followsCurrent(running))) return;
         yield* clearAttempt;
         // `install.sh` may have switched to another version that waits for a restart.
         if ((yield* folders.readCurrent) !== running) return;

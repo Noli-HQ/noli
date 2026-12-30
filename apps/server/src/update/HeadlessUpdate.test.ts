@@ -316,7 +316,9 @@ async function fixture(options: FixtureOptions = {}) {
   const current = () => currentOf(lib);
   /** The version whose program the scheduled task runs. */
   const task = { version: "1.0.0" };
-  const scheduler = { refuses: false };
+  const scheduler: { refuses: boolean; sawAttempt?: ReturnType<typeof attemptOf> } = {
+    refuses: false,
+  };
   const versionAt = (executablePath: string) => NodePath.basename(NodePath.dirname(executablePath));
   const userService: UserService.UserService["Service"] = {
     install: Effect.sync(() => {
@@ -348,6 +350,7 @@ async function fixture(options: FixtureOptions = {}) {
             register: (executablePath) =>
               Effect.suspend(() => {
                 calls.push(`register ${versionAt(executablePath)}`);
+                scheduler.sawAttempt = attemptOf(lib);
                 if (scheduler.refuses) return refused;
                 task.version = versionAt(executablePath);
                 return Effect.void;
@@ -934,7 +937,7 @@ describe("HeadlessUpdate on Windows", () => {
   // Otherwise the task runs one version for good, while every check looks at the other.
   it.live("makes the task follow current when an update that ended early is settled", () =>
     Effect.gen(function* () {
-      const { lib, calls, provide, task } = yield* Effect.promise(() =>
+      const { lib, calls, provide, task, scheduler } = yield* Effect.promise(() =>
         fixture({ system: "win32" }),
       );
       installVersion(lib, "2.0.0", true);
@@ -972,6 +975,20 @@ describe("HeadlessUpdate on Windows", () => {
         "1.0.0",
       );
       expect(running).toMatchObject({ canUpdate: false, attempt: { phase: "interrupted" } });
+
+      // The newer server still runs, so the update's own record would soon read as settled.
+      interrupted("1.0.0", "2.0.0", "2.0.0");
+      scheduler.refuses = true;
+      yield* provide((updates) => Effect.flip(updates.rollback(() => Effect.void)), "2.0.0");
+      expect(scheduler.sawAttempt).toMatchObject({ from: "2.0.0", to: "1.0.0" });
+      expect(attemptOf(lib)).toMatchObject({ from: "1.0.0", to: "2.0.0", phase: "interrupted" });
+      scheduler.refuses = false;
+      // It got to `current`, and the older server came up later than the rollback waited.
+      interrupted("2.0.0", "1.0.0", "1.0.0");
+      yield* provide((updates) => updates.settleLateStart, "1.0.0");
+      expect(listing(lib)).not.toContain("update-attempt.json");
+
+      interrupted("2.0.0", "1.0.0", "2.0.0");
       const back = yield* provide((updates) => updates.rollback(() => Effect.void), "2.0.0");
       expect(back).toEqual({ from: "2.0.0", to: "1.0.0", restarted: true });
       expect(task.version).toBe("1.0.0");

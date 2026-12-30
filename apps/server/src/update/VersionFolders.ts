@@ -111,7 +111,8 @@ export const makeVersionFolders = Effect.gen(function* () {
   const path = yield* Path.Path;
   const homeDir = yield* HostProcess.HomeDirectory;
   const windows = (yield* HostProcess.Platform) === "win32";
-  const bootedAt = (yield* Clock.currentTimeMillis) - NodeOS.uptime() * 1000;
+  // Windows counts whole seconds, so a record from right after the start could look older.
+  const bootedAt = (yield* Clock.currentTimeMillis) - NodeOS.uptime() * 1000 - 5_000;
 
   /**
    * Whether the process that wrote a record still runs. Windows gives ids away again quickly, so

@@ -31,12 +31,14 @@ const serverTriggers = (userSid: string) => [
 const taskArguments = (executablePath: string, args: ReadonlyArray<string>) =>
   `<Arguments>${escapeXmlText(["--headless", executablePath, ...args].map(quoteArgument).join(" "))}</Arguments>`;
 
-/** Whether a registered definition, as `schtasks /Query /XML` prints it, runs this program. */
+/** Whether a registered definition, as `schtasks /Query /XML` prints it, is enabled and runs this program. */
 export const windowsTaskRuns = (
   definition: string,
   executablePath: string,
   args: ReadonlyArray<string>,
-) => definition.includes(taskArguments(executablePath, args));
+) =>
+  definition.includes(taskArguments(executablePath, args)) &&
+  !definition.includes("<Enabled>false</Enabled>");
 
 // conhost hides the console window, but reports exit code 0, so restart-on-failure never fires: the
 // repeating trigger starts a stopped server within a minute instead. LeastPrivilege keeps an

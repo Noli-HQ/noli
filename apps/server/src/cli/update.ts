@@ -104,7 +104,11 @@ const rollBack = Effect.fn("update.rollBack")(function* (yes: boolean) {
         );
     }
     const ok = yield* confirmed(yes, `Switch Noli back to ${status.previous} and restart it?`);
-    if (!ok) return yield* Console.log("Nothing changed.");
+    if (!ok) {
+      return yield* Console.log(
+        "Nothing changed. If you stopped the service, run: noli service restart",
+      );
+    }
   }
   const result = yield* updates.rollback((step) =>
     Console.log(stepText(status.previous ?? "")[step]),

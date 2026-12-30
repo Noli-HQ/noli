@@ -294,6 +294,7 @@ describe("UserService on Windows", () => {
       state?: string;
       /** Task Scheduler takes the definition, and the command fails all the same. */
       createTimesOut?: boolean;
+      createRefused?: boolean;
       packaged?: boolean;
       /** Prepares the home before the service is used. */
       home?: (home: string) => void;
@@ -313,9 +314,17 @@ describe("UserService on Windows", () => {
         if (verb === "/Query") {
           return input.registered === null
             ? { ...output(), code: ChildProcessSpawner.ExitCode(0x80070002) }
-            : output(definition || `<Task><Description>${input.registered}</Description></Task>`);
+            : output(
+                definition ||
+                  (input.registered.includes("<Task")
+                    ? input.registered
+                    : `<Task><Description>${input.registered}</Description></Task>`),
+              );
         }
         const file = rest[rest.indexOf("/XML") + 1];
+        if (verb === "/Create" && input.createRefused === true) {
+          return { ...output(), code: ChildProcessSpawner.ExitCode(1) };
+        }
         if (verb === "/Create") definition = NodeFS.readFileSync(file!, "utf16le");
         if (verb === "/End") input.ended?.(home);
         if (verb === "/Create" && input.createTimesOut === true) {
@@ -453,6 +462,15 @@ describe("UserService on Windows", () => {
         s.task!.register(NOLI),
       );
       expect(timedOut.definition).toContain("noli.exe");
+      // The same program, but switched off by hand: the change that would enable it did fail.
+      const disabled = timedOut.definition.replace(
+        "<Settings>",
+        "<Settings><Enabled>false</Enabled>",
+      );
+      const refused = yield* withTask({ registered: disabled, createRefused: true }, (s) =>
+        Effect.flip(s.task!.register(NOLI)),
+      );
+      expect(refused.value._tag).toBe("UserServiceCommandError");
     }),
   );
 
