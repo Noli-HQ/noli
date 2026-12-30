@@ -26,7 +26,7 @@
   "3530b77cb4d18e38": ["Nolis bakgrundstjänst använder den här Noli-hemkatalogen (PID ", ["pid"], ", port ", ["port"], ", version ", ["version"], "). Stoppa den med `", ["command"], "` och öppna Noli igen. Du kan också ange en separat NOLI_HOME och parkoppla med servern som körs."],
   "395116a45c15a572": ["Nolis bakgrundstjänst använder den här Noli-hemkatalogen (PID ", ["pid"], ", port ", ["port"], "). Stoppa den med `", ["command"], "` och öppna Noli igen. Du kan också ange en separat NOLI_HOME och parkoppla med servern som körs."],
   "98f22d2462790e6b": "Stänga av den lokala miljön?",
-  "04b7a56d33c1de83": "Bakgrundstjänsten körs redan, så Noli kan inte starta sin egen server. Tjänsten fortsätter köras och du kan ansluta till den under Inställningar → Miljöer.",
+  "46154836407850a2": "Bakgrundstjänsten körs redan, så Noli kan inte starta sin egen server. Tjänsten fortsätter köras och du kan ansluta till den under Inställningar → Noli Mesh.",
   "ef38662af2745542": "Stäng av och öppna",
   "8d0e24a49eef1cd1": "Kontrollera utvecklingsservern och försök igen.",
   "84da4a267b180590": "Bygg webbappen till den här mappen. Fönstret laddas om när index.html dyker upp.",

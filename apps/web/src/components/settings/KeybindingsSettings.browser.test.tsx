@@ -50,6 +50,7 @@ const shownCommands = new Set([
   "composer.sendBackground",
   "chat.citeSelection",
   "terminal.toggle",
+  "thread.shareFriend",
 ]);
 vi.mock(import("./KeybindingsSettings.logic"), async (original) => {
   const logic = await original();
@@ -159,4 +160,11 @@ it("re-enables Save when a When editor closes on an expression it could not pars
 
   await expect.element(expression).toHaveValue("terminalFocus");
   await expect.element(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+});
+
+it("hides Share with a friend from Keybindings while Friends is off in Labs", async () => {
+  await using screen = await render(<KeybindingsSettingsPanel />);
+
+  await expect.element(screen.getByText("Sidebar: Toggle")).toBeVisible();
+  await expect.element(screen.getByText("Share with a friend")).not.toBeInTheDocument();
 });

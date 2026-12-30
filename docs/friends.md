@@ -1,8 +1,9 @@
 # Share a thread with a friend
 
-Friends is an experimental feature. Choose **Settings → Friends** and select the machine
-your friend will connect to. This is your gateway. Choose a machine you trust with
-everything you share, and keep it online while your friend is reading.
+Friends is an experimental feature. Turn on **Friends** in **Settings → Labs** first, then
+open **Settings → Friends** and select the machine your friend will connect to. This is your
+gateway. Choose a machine you trust with everything you share, and keep it online while your
+friend is reading.
 
 Two public entrance options are supported:
 
@@ -52,6 +53,9 @@ and files into the agent conversation. Up to three suggestions can wait at once.
 - Owners can open the friend’s menu in the thread header and choose **Stop sharing**.
   Guests can choose **Leave**. The owner can invite that friend again.
 - Turning sharing off disconnects everyone. Turning it back on restores existing shares.
+- Turning **Friends** off in **Settings → Labs** stops active shares and managed public
+  entrances on connected machines and hides Friends settings. Machines that are not
+  connected keep their state until you reconnect or turn sharing off there.
 - In **Settings → Friends** on the gateway, switch off a machine under a friend to
   end its shares with them. Switching it back on allows new shares only.
 - **Stop all sharing** ends every share from or through the selected machine.

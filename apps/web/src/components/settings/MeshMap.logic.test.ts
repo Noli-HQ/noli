@@ -1,34 +1,89 @@
 import type { FleetPeerStatus, FleetView } from "@noli/contracts/fleet";
 import type { MeshStatus } from "@noli/contracts/mesh";
+import type { MeshPresence } from "@noli/contracts/meshPresence";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildMeshMap } from "./MeshMap.logic";
+import { buildUnifiedMachines } from "./EnvironmentsModel.logic";
+import {
+  buildMeshSharingTopology,
+  buildMeshSpatialTopology,
+  hasActiveFleetPeers,
+} from "./MeshMap.logic";
 
-const status = {
+const BOTH = "a".repeat(64);
+const CLOUD = "b".repeat(64);
+const OFF = "c".repeat(64);
+const PHONE = "d".repeat(64);
+
+const status: MeshStatus = {
+  available: true,
+  enabled: true,
+  state: "online",
+  authUrl: null,
+  error: null,
+  instanceId: "0".repeat(64),
   name: "desk",
+  ipcVersion: 9,
+  lan: {
+    enabled: true,
+    state: "online",
+    pairingWindowUntilMs: null,
+    currentNetworks: [],
+    trustedNetworks: [],
+    error: null,
+  },
+  tailscale: {
+    enabled: true,
+    state: "online",
+    controlUrl: "",
+    authUrl: null,
+    error: null,
+  },
+  peers: [
+    {
+      peerId: "p1",
+      instanceId: BOTH,
+      name: "box",
+      online: true,
+      paired: true,
+      transports: ["lan", "tailscale"],
+    },
+    {
+      peerId: "p2",
+      instanceId: CLOUD,
+      name: "cloud",
+      online: true,
+      paired: true,
+      transports: ["tailscale"],
+    },
+    { peerId: "p3", instanceId: OFF, name: "nas", online: false, paired: true },
+  ],
   servers: [
-    { instanceId: "both", peerId: "p1", name: "box" },
-    { instanceId: "dialed", peerId: "p2", name: "cloud" },
+    { instanceId: BOTH, peerId: "p1", name: "box" },
+    { instanceId: CLOUD, peerId: "p2", name: "cloud" },
+    { instanceId: OFF, peerId: "p3", name: "nas" },
   ],
   controllers: [
+    { controllerId: BOTH, name: "box", createdMs: 0, role: "control_fleet_sync" },
+    { controllerId: PHONE, name: "phone", createdMs: 0, role: "control" },
+  ],
+  pairings: [],
+};
+
+const presence: MeshPresence = {
+  controllers: [
     {
-      controllerId: "both",
-      name: "box",
-      createdMs: 0,
-      generation: "1",
-      requestId: "r1",
-      role: "control_fleet_sync",
-    },
-    {
-      controllerId: "laptop",
-      name: "laptop",
-      createdMs: 0,
-      generation: "1",
-      requestId: "r2",
-      role: "control",
+      controllerId: PHONE,
+      role: "client_only",
+      kind: "mobile",
+      app: "Noli 0.2.3",
+      connected: true,
+      transports: ["lan"],
+      lastSeenMs: null,
     },
   ],
-} as unknown as MeshStatus;
+  servers: [],
+};
 
 const peer = (transport: string, offers?: FleetPeerStatus["offers"]): FleetPeerStatus => ({
   transport,
@@ -44,51 +99,81 @@ const view = {
   status: {
     group: "fleet",
     recovering: false,
-    peers: [peer("server.both", ["fleet.policy"]), peer("server.dialed")],
+    peers: [peer(`server.${BOTH}`, ["fleet.policy"]), peer(`server.${CLOUD}`)],
     relayed: [
-      { author: "author-far", name: "far", via: "server.both", domains: ["fleet.secrets"] },
+      { author: "author-far", name: "far", via: `server.${BOTH}`, domains: ["fleet.secrets"] },
     ],
   },
   grants: [
-    { transport: "server.both", domain: "fleet.secrets", granted: true },
-    { transport: "server.both", domain: "fleet.policy", granted: true },
-    { transport: "server.dialed", domain: "fleet.secrets", granted: true },
+    { transport: `server.${BOTH}`, domain: "fleet.secrets", granted: true },
+    { transport: `server.${BOTH}`, domain: "fleet.policy", granted: true },
+    { transport: `server.${CLOUD}`, domain: "fleet.secrets", granted: true },
   ],
 } as unknown as FleetView;
 
-const statesOf = (layer: Parameters<typeof buildMeshMap>[2]) =>
-  Object.fromEntries(
-    buildMeshMap(status, view, layer).edges.map((edge) => [edge.to, edge.state] as const),
-  );
-
-describe("mesh map", () => {
-  it("draws each machine once, with who uses whom", () => {
-    const map = buildMeshMap(status, view, "control");
-    expect(map.nodes.map((node) => node.name).sort()).toEqual(["box", "cloud", "desk", "laptop"]);
-    expect(statesOf("control")).toEqual({
-      both: "uses_both",
-      dialed: "uses_it",
-      laptop: "uses_this",
+describe("mesh spatial & sharing topology", () => {
+  it("groups peers cleanly by Local network, Remote, live unknown, and Offline outside active zones", () => {
+    const machines = buildUnifiedMachines({
+      environments: [],
+      primaryEnvironmentId: null,
+      status,
+      presence,
+      fleetView: view,
     });
+    const spatial = buildMeshSpatialTopology(machines);
+    expect(spatial.lanPeers.map((m) => m.label)).toEqual(["box", "phone"]);
+    expect(spatial.remotePeers.map((m) => m.label)).toEqual(["cloud"]);
+    expect(spatial.inactivePeers.map((m) => m.label)).toEqual(["nas"]);
+    expect(spatial.lanPeers[0]?.dualPath).toBe(true);
   });
 
-  it("says only what this machine knows about each kind of sharing", () => {
-    // Shared back at the last exchange; not yet exchanged; a controller that does not sync.
-    expect(statesOf("fleet.policy")).toEqual({ both: "both", dialed: "off_here" });
-    expect(statesOf("fleet.secrets")).toEqual({
-      both: "waiting_there",
-      dialed: "unknown",
-      "relayed:author-far": "relayed",
+  it("keeps live IPC 8 or unknown-transport controllers out of the offline band", () => {
+    const legacyPresence: MeshPresence = {
+      controllers: [
+        {
+          controllerId: PHONE,
+          role: "client_only",
+          kind: "mobile",
+          app: "Noli 0.2.0",
+          connected: true,
+          lastSeenMs: null,
+        },
+      ],
+      servers: [],
+    };
+    const machines = buildUnifiedMachines({
+      environments: [],
+      primaryEnvironmentId: null,
+      status,
+      presence: legacyPresence,
+      fleetView: null,
     });
+    const spatial = buildMeshSpatialTopology(machines);
+    expect(spatial.liveUnknownPeers.map((m) => m.label)).toEqual(["phone"]);
+    expect(spatial.inactivePeers.map((m) => m.label)).toEqual(["nas"]);
   });
 
-  it("keeps every machine inside the drawing", () => {
-    const map = buildMeshMap(status, view, "fleet.secrets");
-    for (const node of map.nodes) {
-      expect(node.x).toBeGreaterThan(0);
-      expect(node.y).toBeGreaterThan(0);
-      expect(node.x).toBeLessThan(map.width);
-      expect(node.y).toBeLessThan(map.height);
-    }
+  it("computes sharing states and relayed nodes for each fleet domain", () => {
+    const machines = buildUnifiedMachines({
+      environments: [],
+      primaryEnvironmentId: null,
+      status,
+      presence,
+      fleetView: view,
+    });
+    expect(hasActiveFleetPeers(view)).toBe(true);
+    const policy = buildMeshSharingTopology(machines, status, view, "fleet.policy");
+    expect(policy.rows.map((row) => [row.machine.label, row.state])).toEqual([
+      ["box", "both"],
+      ["cloud", "off_here"],
+    ]);
+
+    const secrets = buildMeshSharingTopology(machines, status, view, "fleet.secrets");
+    expect(secrets.rows.map((row) => [row.machine.label, row.state, row.relayed.length])).toEqual([
+      ["box", "waiting_there", 1],
+      ["cloud", "unknown", 0],
+    ]);
+    expect(secrets.rows[0]?.relayed[0]?.name).toBe("far");
+    expect(secrets.presentStates).toContain("relayed");
   });
 });

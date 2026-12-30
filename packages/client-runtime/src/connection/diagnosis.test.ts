@@ -23,7 +23,7 @@ describe("presentConnectionDiagnosis", () => {
       });
 
       expect(diagnosis?.headline).toBe(
-        "Build Mac no longer accepts this device. Pair it again in Settings › Environments.",
+        "Build Mac no longer accepts this device. Pair it again in Settings › Noli Mesh.",
       );
       expect(diagnosis?.facts).toContainEqual(["Trace ID", "trace-1"]);
     },

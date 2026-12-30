@@ -6,8 +6,9 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { getMessages, msg, T, useGT, Var } from "gt-react";
-import { type ComponentType, type ReactNode, useState } from "react";
+import { type ComponentType, type ReactNode, useRef, useState } from "react";
 
+import { remoteProviderLabel } from "~/components/settings/EnvironmentsModel.logic";
 import { Button, type ButtonSize } from "~/components/ui/button";
 import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
@@ -29,12 +30,22 @@ type MeshAction = (label: string, command: MeshCommand, destructive?: boolean) =
 export function useMeshCommand() {
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  const seqRef = useRef(0);
   const run = async (command: MeshCommand, onSuccess?: () => void) => {
+    const seq = ++seqRef.current;
     setPending(true);
     setFailure(null);
     const exit = await Effect.runPromiseExit(MeshApi.run(command));
+    if (seq !== seqRef.current) {
+      setPending(false);
+      return;
+    }
     if (Exit.isFailure(exit)) {
       const m = await getMessages();
+      if (seq !== seqRef.current) {
+        setPending(false);
+        return;
+      }
       setFailure(
         thrownErrorMessage(Cause.squash(exit.cause), m) ?? m(msg("Noli Mesh did not answer.")),
       );
@@ -42,7 +53,11 @@ export function useMeshCommand() {
     setPending(false);
     if (Exit.isSuccess(exit)) onSuccess?.();
   };
-  return { pending, failure, run };
+  const clearFailure = () => {
+    seqRef.current += 1;
+    setFailure(null);
+  };
+  return { pending, failure, clearFailure, run };
 }
 
 /** What this machine's Mesh helper is doing, in a sentence. */
@@ -295,6 +310,7 @@ export function MeshPeerRows({
   readonly row: ComponentType<MeshRowProps>;
 }) {
   const gt = useGT();
+  const remoteLabel = remoteProviderLabel(status);
   const outgoing = status.pairings.filter(
     (pairing) => isShown(pairing) && pairing.direction === "outgoing",
   );
@@ -314,10 +330,10 @@ export function MeshPeerRows({
       const hasTailscale = peer.transports?.includes("tailscale") === true;
       const description =
         hasLan && hasTailscale
-          ? gt`On your local network and tailnet.`
+          ? gt`On your local network and ${{ remote: remoteLabel }}.`
           : hasLan
             ? gt`On your local network.`
-            : gt`On your tailnet, not paired.`;
+            : gt`On ${{ remote: remoteLabel }}, not paired.`;
       return (
         <Row
           key={peer.instanceId || peer.peerId}

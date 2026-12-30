@@ -528,7 +528,7 @@ it("installs nothing once a check finds no release, and says where to check", as
   await act(async () => {
     setTool("claude-code", { checkedAt: 10 });
   });
-  await vi.waitFor(() => expect(pageText()).toContain("Settings → About → Tools"));
+  await vi.waitFor(() => expect(pageText()).toContain("Settings → Noli Mesh → Tools"));
   expect(state.checkManagedTools).toHaveBeenCalledOnce();
   expect(state.installManagedTool).not.toHaveBeenCalled();
 });

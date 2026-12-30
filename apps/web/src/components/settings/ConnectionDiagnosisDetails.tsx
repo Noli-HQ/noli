@@ -86,7 +86,7 @@ export function VersionSkewNotice({
             {" "}
             <Link
               to="/settings/connections"
-              hash="connections-mesh"
+              hash="noli-updates"
               className="underline underline-offset-2"
             >
               <T>Open Noli updates</T>

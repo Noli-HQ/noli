@@ -2,6 +2,7 @@
 import type * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 
+import { MeshTransport } from "@noli/contracts/meshPresence";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -19,8 +20,7 @@ import * as MeshPresence from "./MeshPresence.ts";
 const PREFACE_LIMIT_BYTES = 1024;
 const PREFACE_TIMEOUT_MS = 3_000;
 
-/** Transport the helper verified for this ingress socket. Absent from helpers before IPC 9. */
-export type MeshTransport = "lan" | "tailscale";
+export type { MeshTransport };
 
 /** A paired controller, named by the helper after it verified the controller's pinned key. */
 export interface MeshPeer {
@@ -103,7 +103,7 @@ const Preface = Schema.fromJsonString(
     generation: Schema.optionalKey(Schema.String),
     // Only `true`: the helper omits the key otherwise, so any other value is not the helper.
     forwarded: Schema.optionalKey(Schema.Literal(true)),
-    transport: Schema.optionalKey(Schema.Literals(["lan", "tailscale"])),
+    transport: Schema.optionalKey(MeshTransport),
   }),
 );
 const decodePreface = Schema.decodeUnknownOption(Preface);
@@ -160,17 +160,18 @@ const make = Effect.gen(function* () {
         ...(forwarded === undefined ? {} : { forwarded }),
         ...(transport === undefined ? {} : { transport }),
       };
+      const socketToken = Symbol("mesh-ingress-socket");
       peers.set(socket, peer);
       const sockets = live.get(peer.controllerId) ?? new Set();
       live.set(peer.controllerId, sockets.add(socket));
-      publish(presence.connected(peer.controllerId));
+      publish(presence.connected(peer.controllerId, socketToken, peer.transport));
       socket.once("close", () => {
         sockets.delete(socket);
         if (sockets.size === 0 && live.get(peer.controllerId) === sockets) {
           live.delete(peer.controllerId);
         }
         publish(PubSub.publish(disconnects, peer));
-        publish(presence.disconnected(peer.controllerId));
+        publish(presence.disconnected(peer.controllerId, socketToken));
       });
       // Only the preface is consumed here: the bytes after it are already the controller's
       // HTTP request and go back in front of the stream for the HTTP parser.

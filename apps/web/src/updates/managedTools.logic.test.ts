@@ -7,6 +7,7 @@ import type {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  installableToolCandidates,
   lastManagedToolsCheck,
   managedInstallOutcome,
   managedToolGroups,
@@ -168,4 +169,28 @@ it("settles an install only on its own operation's end", () => {
   expect(managedInstallOutcome(started, withOperation({ state: "succeeded" }))).toBe(true);
   expect(managedInstallOutcome(started, withOperation({ state: "failed" }))).toBe(false);
   expect(managedInstallOutcome(started, withOperation({ state: "stale" }))).toBe(false);
+});
+
+it("classifies and orders installable tools by function", () => {
+  const candidates = installableToolCandidates([
+    machine("box", [
+      status({
+        tool: "cloudflared",
+        label: "Cloudflare Tunnel (cloudflared)",
+        active: null,
+        installation: "missing",
+      }),
+      status({ tool: "origin", label: "Cursor Origin", active: null, installation: "missing" }),
+      status({ tool: "opencode", label: "OpenCode", active: null, installation: "missing" }),
+      status({ tool: "gh", label: "GitHub CLI", active: null, installation: "missing" }),
+      status({ tool: "claude-code", label: "Claude Code", active: null, installation: "missing" }),
+    ]),
+  ]);
+  expect(candidates.map((c) => [c.tool, c.category])).toEqual([
+    ["claude-code", "harness"],
+    ["opencode", "harness"],
+    ["gh", "git"],
+    ["origin", "git"],
+    ["cloudflared", "tunnel"],
+  ]);
 });

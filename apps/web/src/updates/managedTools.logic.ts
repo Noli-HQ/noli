@@ -9,6 +9,50 @@ import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
 
+export type ManagedToolCategory = "harness" | "git" | "tunnel";
+
+export const MANAGED_TOOL_CATEGORIES: ReadonlyArray<ManagedToolCategory> = [
+  "harness",
+  "git",
+  "tunnel",
+];
+
+const MANAGED_TOOL_ORDER: ReadonlyArray<ManagedToolKey> = [
+  "claude-code",
+  "codex",
+  "antigravity",
+  "opencode",
+  "gh",
+  "glab",
+  "origin",
+  "gt",
+  "cafe",
+  "cloudflared",
+];
+
+export function managedToolCategory(tool: ManagedToolKey): ManagedToolCategory {
+  switch (tool) {
+    case "claude-code":
+    case "codex":
+    case "antigravity":
+    case "opencode":
+      return "harness";
+    case "gh":
+    case "glab":
+    case "origin":
+    case "gt":
+    case "cafe":
+      return "git";
+    case "cloudflared":
+      return "tunnel";
+  }
+}
+
+export function managedToolSortRank(tool: ManagedToolKey): number {
+  const index = MANAGED_TOOL_ORDER.indexOf(tool);
+  return index === -1 ? MANAGED_TOOL_ORDER.length : index;
+}
+
 /** One machine that serves `managedTools.state`, as Settings sees it. */
 export interface ManagedToolsMachine {
   readonly environmentId: EnvironmentId;
@@ -192,4 +236,114 @@ export function managedInstallOutcome(
   const operation = ownInstallOperation(started, status);
   if (operation.state === "running") return undefined;
   return operation.state === "succeeded";
+}
+
+export interface InstalledToolSummary {
+  readonly group: ManagedToolGroup;
+  /** Number of visible machines where the tool is currently installed (`active !== null`). */
+  readonly installedCount: number;
+  /** Total visible machines that support this tool. */
+  readonly supportedCount: number;
+  /** Uniform active version, or `"min – max"` when versions differ across machines. */
+  readonly versionSummary: string | null;
+  readonly hasRunning: boolean;
+  readonly hasDamaged: boolean;
+  readonly hasFailure: boolean;
+}
+
+/**
+ * Tools currently installed, updating, or damaged on at least one machine, summarized to one
+ * scannable row per tool for Settings → Noli Mesh → Updates & tools.
+ */
+export function installedToolSummaries(
+  machines: ReadonlyArray<ManagedToolsMachine>,
+  resolve: MessageResolver = mSource,
+): ReadonlyArray<InstalledToolSummary> {
+  return managedToolGroups(machines, resolve)
+    .filter((group) =>
+      group.rows.some(
+        (row) =>
+          row.status.active !== null ||
+          row.status.operation !== null ||
+          row.status.installation === "damaged",
+      ),
+    )
+    .sort((a, b) => managedToolSortRank(a.tool) - managedToolSortRank(b.tool))
+    .map((group) => {
+      const activeVersions = [
+        ...new Set(
+          group.rows.flatMap((row) =>
+            row.status.active === null ? [] : [row.status.active.version],
+          ),
+        ),
+      ].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const versionSummary =
+        activeVersions.length === 0
+          ? null
+          : activeVersions.length === 1
+            ? activeVersions[0]!
+            : `${activeVersions[0]} – ${activeVersions.at(-1)}`;
+      return {
+        group,
+        installedCount: group.rows.filter((row) => row.status.active !== null).length,
+        supportedCount: group.rows.length,
+        versionSummary,
+        hasRunning: group.rows.some((row) => row.running !== null),
+        hasDamaged: group.rows.some((row) => row.status.installation === "damaged"),
+        hasFailure: group.rows.some(
+          (row) => row.failure !== null || row.status.checkError !== null,
+        ),
+      };
+    });
+}
+
+export interface InstallableToolTarget {
+  readonly environmentId: EnvironmentId;
+  readonly machineLabel: string;
+  readonly status: ManagedToolStatus;
+}
+
+export interface InstallableToolCandidate {
+  readonly tool: ManagedToolKey;
+  readonly label: string;
+  readonly category: ManagedToolCategory;
+  readonly targets: ReadonlyArray<InstallableToolTarget>;
+}
+
+/**
+ * Lists tools missing on at least one connected maintainable machine, sorted by functional
+ * category (harnesses, git providers, tunnels) so the Install tool picker groups related tools.
+ */
+export function installableToolCandidates(
+  machines: ReadonlyArray<ManagedToolsMachine>,
+): ReadonlyArray<InstallableToolCandidate> {
+  const byTool = new Map<
+    ManagedToolKey,
+    { label: string; category: ManagedToolCategory; targets: InstallableToolTarget[] }
+  >();
+  for (const machine of machines) {
+    if (!machine.canMaintain || machine.state === null) continue;
+    for (const status of machine.state.tools) {
+      if (!status.supported || status.active !== null || status.operation?.state === "running") {
+        continue;
+      }
+      const existing = byTool.get(status.tool);
+      const target: InstallableToolTarget = {
+        environmentId: machine.environmentId,
+        machineLabel: machine.label,
+        status,
+      };
+      if (existing) existing.targets.push(target);
+      else {
+        byTool.set(status.tool, {
+          label: status.label,
+          category: managedToolCategory(status.tool),
+          targets: [target],
+        });
+      }
+    }
+  }
+  return [...byTool.entries()]
+    .map(([tool, entry]) => ({ tool, ...entry }))
+    .sort((a, b) => managedToolSortRank(a.tool) - managedToolSortRank(b.tool));
 }

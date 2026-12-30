@@ -26,7 +26,7 @@
   "3530b77cb4d18e38": ["The Noli background service is using this Noli home (PID ", ["pid"], ", port ", ["port"], ", version ", ["version"], "). Stop it with `", ["command"], "` and reopen Noli. You can also set a separate NOLI_HOME and pair with the running server."],
   "395116a45c15a572": ["The Noli background service is using this Noli home (PID ", ["pid"], ", port ", ["port"], "). Stop it with `", ["command"], "` and reopen Noli. You can also set a separate NOLI_HOME and pair with the running server."],
   "98f22d2462790e6b": "Turn off local environment?",
-  "04b7a56d33c1de83": "The background service is already running, so Noli can't start its own server. The service keeps running, and you can connect to it in Settings → Environments.",
+  "46154836407850a2": "The background service is already running, so Noli can't start its own server. The service keeps running, and you can connect to it in Settings → Noli Mesh.",
   "ef38662af2745542": "Turn off and open",
   "8d0e24a49eef1cd1": "Check the dev server, then try again.",
   "84da4a267b180590": "Build the web app into this folder. The window reloads when index.html appears.",

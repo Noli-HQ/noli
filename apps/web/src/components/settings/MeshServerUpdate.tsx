@@ -41,11 +41,13 @@ export const meshUpdateChecking = (result: MeshServerUpdateResult, asked: AskedC
 /** The key of a server's failure below; `null` is this machine. */
 export const updateFailureKey = (instanceId: string | null) => instanceId ?? "";
 
+export type MeshServerUpdateController = ReturnType<typeof useMeshServerUpdate>;
+
 /**
  * Asks servers, through this machine's server, to update themselves, then follows each. `null` is
  * this machine, which goes last. Answers the failures to show, by server.
  */
-export function useMeshServerUpdate(environmentId: EnvironmentId) {
+export function useMeshServerUpdate(environmentId: EnvironmentId | null) {
   const gt = useGT();
   const m = useMessages();
   const registry = useContext(RegistryContext);
@@ -53,6 +55,7 @@ export function useMeshServerUpdate(environmentId: EnvironmentId) {
   const [pending, setPending] = useState(false);
   const [failures, setFailures] = useState<Readonly<Record<string, string>>>({});
   const start = async (instanceIds: ReadonlyArray<string | null>) => {
+    if (environmentId === null) return;
     // The versions on screen at the click: a later answer must not change what it installs, and a
     // request that names none installs whatever is offered by then.
     const releases = new Map(
@@ -99,6 +102,23 @@ export function useMeshServerUpdate(environmentId: EnvironmentId) {
     setPending(false);
   };
   return { start, pending, failures };
+}
+
+/**
+ * True when `result` represents a failure that `MeshServerUpdateText` renders (excludes routine
+ * offline `unavailable` errors and non-Mesh failures on remote machines).
+ */
+export function isVisibleServerUpdateFailure(
+  result: MeshServerUpdateResult,
+  asked?: AskedCheck | null,
+  own = false,
+): boolean {
+  if (!AsyncResult.isFailure(result)) return false;
+  const error = Cause.squash(result.cause);
+  if (!isMeshError(error)) {
+    return own && Boolean(asked);
+  }
+  return error.reason !== "unavailable";
 }
 
 /**
@@ -202,38 +222,67 @@ export function MeshServerUpdateText({
 }
 
 /** Version-skew notices: updates the Mesh server that is behind, when this session may. */
-export function MeshServerUpdateAction({ target }: { readonly target: ConnectionTarget }) {
+export function MeshServerUpdateAction({
+  target,
+  controller,
+}: {
+  readonly target: ConnectionTarget;
+  readonly controller?: MeshServerUpdateController;
+}) {
   const environmentId = usePrimaryEnvironmentId();
   const instanceId = meshInstanceId(target);
   const allowed = useAtomValue(meshRequestUpdate.permissionAtom(environmentId));
   if (environmentId === null || instanceId === null || !allowed) return null;
-  return <FollowedServerUpdate environmentId={environmentId} instanceId={instanceId} />;
+  return (
+    <FollowedServerUpdate
+      environmentId={environmentId}
+      instanceId={instanceId}
+      {...(controller ? { controller } : {})}
+    />
+  );
 }
 
 /** This machine's own Noli update: its desktop app's, or its server's when this session may maintain it. */
-export function OwnUpdate() {
-  return getDesktopUpdatesBridge() ? <DesktopOwnUpdate /> : <OwnServerUpdate />;
+export function OwnUpdate({
+  controller,
+}: {
+  readonly controller?: MeshServerUpdateController;
+} = {}) {
+  return getDesktopUpdatesBridge() ? (
+    <DesktopOwnUpdate />
+  ) : (
+    <OwnServerUpdate {...(controller ? { controller } : {})} />
+  );
 }
 
-function OwnServerUpdate() {
+function OwnServerUpdate({ controller }: { readonly controller?: MeshServerUpdateController }) {
   const environmentId = usePrimaryEnvironmentId();
   const allowed = useAtomValue(meshRequestUpdate.permissionAtom(environmentId, {}));
   if (environmentId === null || !allowed) return null;
-  return <FollowedServerUpdate environmentId={environmentId} instanceId={null} />;
+  return (
+    <FollowedServerUpdate
+      environmentId={environmentId}
+      instanceId={null}
+      {...(controller ? { controller } : {})}
+    />
+  );
 }
 
 function FollowedServerUpdate({
   environmentId,
   instanceId,
+  controller,
 }: {
   readonly environmentId: EnvironmentId;
   /** Null for this machine's own server. */
   readonly instanceId: string | null;
+  readonly controller?: MeshServerUpdateController;
 }) {
   const gt = useGT();
   const result = useAtomValue(meshServerUpdateAtom(environmentId, instanceId));
   const asked = useAtomValue(serverCheckAskedAtom(environmentId, instanceId));
-  const { start, pending, failures } = useMeshServerUpdate(environmentId);
+  const fallback = useMeshServerUpdate(controller === undefined ? environmentId : null);
+  const { start, pending, failures } = controller ?? fallback;
   const failure = failures[updateFailureKey(instanceId)];
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">

@@ -1112,6 +1112,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   });
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const manualProjectOrder = useClientSettings(
     (settings) => settings.sidebarProjectSortOrder === "manual",
   );
@@ -3995,7 +3996,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
-          {!isSearchingThreads ? <FriendsNotices /> : null}
+          {friendsEnabled && !isSearchingThreads ? <FriendsNotices /> : null}
           {showRecentSearches ? (
             <>
               <SidebarRecentSearches

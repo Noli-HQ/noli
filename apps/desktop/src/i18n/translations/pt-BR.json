@@ -26,7 +26,7 @@
   "3530b77cb4d18e38": ["O serviço em segundo plano do Noli está usando este Noli home (PID ", ["pid"], ", porta ", ["port"], ", versão ", ["version"], "). Pare-o com `", ["command"], "` e reabra o Noli. Você também pode definir um NOLI_HOME separado e parear com o servidor em execução."],
   "395116a45c15a572": ["O serviço em segundo plano do Noli está usando este Noli home (PID ", ["pid"], ", porta ", ["port"], "). Pare-o com `", ["command"], "` e reabra o Noli. Você também pode definir um NOLI_HOME separado e parear com o servidor em execução."],
   "98f22d2462790e6b": "Desativar o ambiente local?",
-  "04b7a56d33c1de83": "O serviço em segundo plano já está em execução, então o Noli não pode iniciar o próprio servidor. O serviço continua em execução, e você pode se conectar a ele em Configurações → Ambientes.",
+  "46154836407850a2": "O serviço em segundo plano já está em execução, então o Noli não pode iniciar o próprio servidor. O serviço continua em execução, e você pode se conectar a ele em Configurações → Noli Mesh.",
   "ef38662af2745542": "Desativar e abrir",
   "8d0e24a49eef1cd1": "Verifique o servidor de desenvolvimento e tente novamente.",
   "84da4a267b180590": "Compile o app web nesta pasta. A janela recarrega quando o index.html aparecer.",

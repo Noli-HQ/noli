@@ -90,7 +90,7 @@ export const blockedHostDetail =
   "Host access is paused or the assigned account is unavailable. Check Settings → Source control.";
 /** The text a host shows for a tool with no managed release. */
 export const notInstalledDetail = (tool: ManagedCliTool) =>
-  `\`${tool}\` is not installed. Install it in Settings → About → Tools.`;
+  `\`${tool}\` is not installed. Install it in Settings → Noli Mesh → Tools.`;
 
 /**
  * `process` with each run of `tool` sent to its managed release, in the environment `cli` builds

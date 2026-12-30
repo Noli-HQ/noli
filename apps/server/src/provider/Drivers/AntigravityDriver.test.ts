@@ -94,7 +94,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     readonly environment?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
     /** Provider status saved by an earlier server run. */
     readonly statusCache?: (instanceId: ProviderInstanceId) => ServerProvider;
-    /** The version Settings → About → Tools offers, named by a not-installed status. */
+    /** The version Settings → Noli Mesh → Tools offers, named by a not-installed status. */
     readonly offeredVersion?: string;
     /** Replaces the chat default that the bundled manifest names. */
     readonly defaultChatModel?: string;
@@ -747,7 +747,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const h = yield* makeHarness({ offeredVersion: "1.5.29" });
         h.controls.notInstalled = true;
         const message =
-          "Antigravity is not installed. Install it in Settings → About → Tools. Version 1.5.29 is available.";
+          "Antigravity is not installed. Install it in Settings → Noli Mesh → Tools. Version 1.5.29 is available.";
         const error = yield* Effect.scoped(openThreadSession(h, "not-installed")).pipe(Effect.flip);
         expect(knownProviderFailureMessage(error)).toBe(message);
         expect((yield* h.refresh().pipe(Effect.flip)).detail).toBe(message);
@@ -801,11 +801,11 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   for (const [releaseVersion, message] of [
     [
       "1.4.5",
-      "Antigravity 1.4.5 does not work with this Noli release. Update it in Settings → About → Tools to >=1.5.22 <2, then retry.",
+      "Antigravity 1.4.5 does not work with this Noli release. Update it in Settings → Noli Mesh → Tools to >=1.5.22 <2, then retry.",
     ],
     [
       "1.5.0",
-      "Antigravity 1.5.0 does not work with this Noli release. Update it in Settings → About → Tools to >=1.5.22 <2, then retry.",
+      "Antigravity 1.5.0 does not work with this Noli release. Update it in Settings → Noli Mesh → Tools to >=1.5.22 <2, then retry.",
     ],
   ] as const) {
     it.effect.skipIf(windowsHost)(`never launches an installed release at ${releaseVersion}`, () =>
@@ -833,7 +833,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const old = yield* h.makeExecutable("runtime relabelled", { agentVersion: "1.4.5" });
         h.controls.selected = { ...old, version: "1.5.22" };
         const message =
-          "Antigravity 1.4.5 does not work with this Noli release. Update it in Settings → About → Tools to >=1.5.22 <2, then retry.";
+          "Antigravity 1.4.5 does not work with this Noli release. Update it in Settings → Noli Mesh → Tools to >=1.5.22 <2, then retry.";
         const error = yield* Effect.scoped(openThreadSession(h, "relabelled")).pipe(Effect.flip);
         expect(knownProviderFailureMessage(error)).toBe(message);
         expect((yield* h.refresh().pipe(Effect.flip)).detail).toBe(message);

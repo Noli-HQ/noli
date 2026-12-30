@@ -28,6 +28,7 @@ import { UsersIcon, LinkIcon, ChevronDownIcon } from "lucide-react";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../ui/menu";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { releaseCheckAnswered } from "../../firstRun/firstRunSteps.logic";
+import { useClientSettings } from "../../hooks/useSettings";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { offerShare } from "../../state/friendOffers";
 import {
@@ -385,6 +386,7 @@ export function ShareControl({
   jumpToReview,
 }: SharedThreadProps & { title: string; jumpToReview: () => void }) {
   const name = useRecipient({ thread, share });
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const gt = useGT();
   const stop = useStopSharing(thread.environmentId);
   const { operate } = useFriendAction(thread.environmentId);
@@ -407,9 +409,11 @@ export function ShareControl({
               <T>Jump to suggestions</T>
             </MenuItem>
           ) : null}
-          <MenuItem onClick={() => shareWithFriend(thread, title)}>
-            <T>Switch friends</T>
-          </MenuItem>
+          {friendsEnabled ? (
+            <MenuItem onClick={() => shareWithFriend(thread, title)}>
+              <T>Switch friends</T>
+            </MenuItem>
+          ) : null}
           <MenuItem onClick={() => stop(thread.threadId, share.id, waiting)}>
             <T>Stop sharing</T>
           </MenuItem>

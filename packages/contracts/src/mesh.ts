@@ -3,10 +3,9 @@ import * as Schema from "effect/Schema";
 import { EditorId, LaunchEditorInput } from "./editor.ts";
 import { ForwardCompatibleOptional } from "./baseSchemas.ts";
 import { EnvironmentMachineKind, ORCHESTRATION_PROTOCOL_VERSION } from "./environment.ts";
-import { MeshClientKind } from "./meshPresence.ts";
+import { MeshClientKind, MeshTransport } from "./meshPresence.ts";
 
-export const MeshTransport = Schema.Literals(["lan", "tailscale"]);
-export type MeshTransport = typeof MeshTransport.Type;
+export { MeshTransport };
 
 /** A Noli application the Mesh helper discovered over Tailscale or LAN. */
 export const MeshPeer = Schema.Struct({

@@ -144,7 +144,6 @@ import { useNewProject } from "../hooks/useNewProject";
 import { useSetEnvironmentPinned } from "../hooks/useEnvironmentPin";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
-import { getDesktopUpdatesBridge } from "../updates/desktopUpdates";
 import { useCheckForUpdates } from "../mesh/useCheckForUpdates";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useEnvironmentProviders } from "../state/environments";
@@ -542,6 +541,7 @@ function OpenCommandPaletteDialog(props: {
   }
   const clientSettings = useClientSettings(selectCommandPaletteClientSettings);
   const statusBarEnabled = useClientSettings((settings) => settings.statusBarEnabled);
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const boringSidebarEnabled = useClientSettings((settings) =>
     settings.labsWarningAccepted ? settings.boringSidebarEnabled : null,
   );
@@ -1805,32 +1805,34 @@ function OpenCommandPaletteDialog(props: {
   if (portForwardItem) actionItems.push(portForwardItem);
   actionItems.push(...dockerItems);
 
-  actionItems.push({
-    kind: "action",
-    value: "action:friend-invite",
-    searchTerms: ["join", "friends"],
-    title: gt`Open an invite`,
-    icon: <LinkIcon className={ITEM_ICON_CLASS} />,
-    run: async () =>
-      openFriends({
-        type: "join",
-        ...(activeThread ? { environmentId: activeThread.environmentId } : {}),
-      }),
-  });
-  if (activeThread && canShare(activeThread.environmentId, activeThread.lineage)) {
+  if (friendsEnabled) {
     actionItems.push({
       kind: "action",
-      value: "action:friend-share",
-      searchTerms: ["friends"],
-      title: gt`Share with a friend`,
-      shortcutCommand: "thread.shareFriend",
+      value: "action:friend-invite",
+      searchTerms: ["join", "friends"],
+      title: gt`Open an invite`,
       icon: <LinkIcon className={ITEM_ICON_CLASS} />,
       run: async () =>
-        shareWithFriend(
-          { environmentId: activeThread.environmentId, threadId: activeThread.id },
-          activeThread.title,
-        ),
+        openFriends({
+          type: "join",
+          ...(activeThread ? { environmentId: activeThread.environmentId } : {}),
+        }),
     });
+    if (activeThread && canShare(activeThread.environmentId, activeThread.lineage)) {
+      actionItems.push({
+        kind: "action",
+        value: "action:friend-share",
+        searchTerms: ["friends"],
+        title: gt`Share with a friend`,
+        shortcutCommand: "thread.shareFriend",
+        icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+        run: async () =>
+          shareWithFriend(
+            { environmentId: activeThread.environmentId, threadId: activeThread.id },
+            activeThread.title,
+          ),
+      });
+    }
   }
   if (activeThreadReferenceCopyTarget !== null) {
     actionItems.push({
@@ -2205,10 +2207,9 @@ function OpenCommandPaletteDialog(props: {
       icon: <RefreshCwIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         checkForUpdates();
-        // The desktop app's own update is in the section's first row.
         await navigate({
           to: "/settings/connections",
-          hash: getDesktopUpdatesBridge() ? "connections-mesh" : "noli-updates",
+          hash: "noli-updates",
         });
       },
     });

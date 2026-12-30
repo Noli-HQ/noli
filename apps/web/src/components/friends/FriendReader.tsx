@@ -1,8 +1,9 @@
 import { FriendAsset, FriendMedia } from "./FriendAsset";
 import { htmlRenderFromToolItem } from "@noli/shared/toolOutput";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { UsersIcon } from "lucide-react";
 import { isElectron } from "../../env";
+import { useClientSettings, useClientSettingsHydrationStatus } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   WorkspaceBreadcrumb,
@@ -436,6 +437,8 @@ export function FriendThreadPage({
   sharedId: string;
 }) {
   const gt = useGT();
+  const hydrationStatus = useClientSettingsHydrationStatus();
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const host = useFriendHosts().find((h) => h.environmentId === viaEnvironmentId);
   const state = host?.state;
   const owner = state?.connections.find((c) =>
@@ -456,7 +459,29 @@ export function FriendThreadPage({
     );
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
-      {host && owner && thread ? (
+      {hydrationStatus === "pending" ? (
+        <WorkspacePageHeader electron={isElectron}>
+          <UsersIcon className="size-4" />
+        </WorkspacePageHeader>
+      ) : !friendsEnabled ? (
+        <>
+          <WorkspacePageHeader electron={isElectron}>
+            <UsersIcon className="size-4" />
+          </WorkspacePageHeader>
+          <div className="m-auto flex flex-col items-center gap-3 px-5 text-center">
+            <p role="status" className="text-sm text-muted-foreground">
+              <T>Turn on Friends in Settings → Labs to view shared threads.</T>
+            </p>
+            <Button
+              size="sm"
+              variant="outline"
+              render={<Link to="/settings/labs" hash="friends-beta" />}
+            >
+              <T>Open Labs</T>
+            </Button>
+          </div>
+        </>
+      ) : host && owner && thread ? (
         <FriendThread
           key={viaEnvironmentId + sharedId}
           target={{
@@ -485,11 +510,47 @@ export function FriendThreadPage({
 }
 
 export function FriendsDialogs() {
+  const hydrationStatus = useClientSettingsHydrationStatus();
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const surface = useFriendsDialog((s) => s.surface);
   const hosts = useFriendHosts();
   useShareOffers(hosts);
   const local = useAtomValue(localEnvironmentIdAtom);
-  if (!surface) return null;
+  if (!surface || hydrationStatus === "pending") return null;
+  if (!friendsEnabled) {
+    if (surface.type !== "join" || !surface.invite) return null;
+    return (
+      <Dialog
+        open
+        onOpenChange={(open) => {
+          if (!open) openFriends(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <div className="flex min-h-0 flex-col gap-3 overflow-y-auto p-5">
+            <DialogTitle>
+              <T>Friends is turned off</T>
+            </DialogTitle>
+            <p className="text-sm text-muted-foreground">
+              <T>Turn on Friends in Settings → Labs, then open the invite link again.</T>
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => openFriends(null)}>
+                <T>Cancel</T>
+              </Button>
+              <Button
+                size="sm"
+                render={<Link to="/settings/labs" hash="friends-beta" />}
+                onClick={() => openFriends(null)}
+              >
+                <T>Open Labs</T>
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+    );
+  }
   const id =
     surface.type === "join" ? (surface.environmentId ?? local) : surface.thread.environmentId;
   const host = hosts.find((h) => h.environmentId === id);

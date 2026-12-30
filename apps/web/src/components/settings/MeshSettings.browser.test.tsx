@@ -1,12 +1,14 @@
-import { type EnvironmentPresentation } from "@noli/client-runtime/connection";
+import { meshConnectionId, type EnvironmentPresentation } from "@noli/client-runtime/connection";
+import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { DesktopUpdatesBridge, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import * as Effect from "effect/Effect";
 import { useId, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { appAtomRegistry, AppAtomRegistryProvider } from "~/rpc/atomRegistry";
@@ -15,21 +17,39 @@ import { render } from "../../../test/render";
 const state = vi.hoisted(() => ({
   status: null as unknown,
   presence: null as MeshPresence | null,
-  environments: new Map<string, unknown>(),
+  environments: [] as EnvironmentPresentation[],
+  meshCommands: [] as unknown[],
 }));
 
 const idle = () => Atom.make(AsyncResult.initial());
 
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- no router needed for MeshSettings unit rendering.
+vi.mock(import("@tanstack/react-router"), async (original) => ({
+  ...(await original()),
+  useLocation: (({
+    select,
+  }: { select?: (loc: { state: Record<string, unknown> }) => unknown } = {}) => {
+    const loc = { state: {} };
+    return select ? select(loc) : loc;
+  }) as never,
+}));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- this machine's Mesh helper, without a helper process.
 vi.mock(import("~/mesh/state"), async (original) => ({
   ...(await original()),
   meshStatusAtomFor: (() => state.status) as never,
 }));
-// oxlint-disable-next-line noli/no-mock-soup-in-tests -- what this machine's server saw of its paired devices, and the routes it registered.
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- records Mesh commands without calling a live helper HTTP endpoint.
+vi.mock(import("~/mesh/api"), async (original) => ({
+  ...(await original()),
+  run: ((command: unknown) => {
+    state.meshCommands.push(command);
+    return Effect.void;
+  }) as never,
+}));
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- what this machine's server saw of its paired devices.
 vi.mock(import("~/mesh/presence"), async (original) => ({
   ...(await original()),
   useMeshPresence: (() => state.presence) as never,
-  useMeshServerEnvironments: (() => state.environments) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- no fleet, and no remote updates offered: only presence is under test.
 vi.mock(import("~/mesh/fleet"), async (original) => ({
@@ -44,21 +64,41 @@ vi.mock(import("~/mesh/updates"), async (original) => {
     meshRequestUpdate: { ...actual.meshRequestUpdate, permissionAtom: () => Atom.make(false) },
   };
 });
-// oxlint-disable-next-line noli/no-mock-soup-in-tests -- this machine's own server, and a session that manages Mesh.
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- this machine's own server and registered environments.
 vi.mock(import("~/state/environments"), async (original) => ({
   ...(await original()),
-  usePrimaryEnvironmentId: (() => "primary") as never,
+  usePrimaryEnvironmentId: (() => "primary" as EnvironmentId) as never,
+  useEnvironments: (() => ({ environments: state.environments })) as never,
+}));
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- no peer link hosts in presence tests.
+vi.mock(import("~/state/peerLinks"), async (original) => ({
+  ...(await original()),
+  usePeerLinkHosts: (() => []) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- grants the session every scope it checks.
 vi.mock(import("~/state/session"), async (original) => ({
   ...(await original()),
   useEnvironmentScope: (() => true) as never,
 }));
-// oxlint-disable-next-line noli/no-mock-soup-in-tests -- plain rows, without the settings page's scope and search context.
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- plain sections and rows, without settings page router scroll context.
 vi.mock(import("./settingsLayout"), async (original) => ({
   ...(await original()),
-  SettingsSection: (({ children }: { children: ReactNode }) => (
-    <section>{children}</section>
+  useSettingsSearchTargetId: (() => null) as never,
+  SettingsSearchTarget: (({ children }: { children: ReactNode }) => <>{children}</>) as never,
+  SettingsSection: (({
+    title,
+    headerAction,
+    children,
+  }: {
+    title?: ReactNode;
+    headerAction?: ReactNode;
+    children: ReactNode;
+  }) => (
+    <section>
+      {title ? <h2>{title}</h2> : null}
+      {headerAction}
+      {children}
+    </section>
   )) as never,
   SettingsRow: (({
     title,
@@ -71,7 +111,6 @@ vi.mock(import("./settingsLayout"), async (original) => ({
     status?: ReactNode;
     control?: ReactNode;
   }) => {
-    // The title is an icon and a name, so the row is named by its heading.
     const titleId = useId();
     return (
       <div role="group" aria-labelledby={titleId}>
@@ -122,11 +161,38 @@ const meshStatus = (overrides: Partial<MeshStatus> = {}): MeshStatus => ({
   ...overrides,
 });
 
-const environment = (phase: string, machine?: string) =>
+const environment = (
+  environmentId: string,
+  label: string,
+  instanceId: string | null,
+  phase: string,
+  machine?: string,
+) =>
   ({
+    environmentId: environmentId as EnvironmentId,
+    label,
+    entry: {
+      target:
+        instanceId === null
+          ? { _tag: "PrimaryConnectionTarget" }
+          : {
+              _tag: "BearerConnectionTarget",
+              connectionId: meshConnectionId(instanceId),
+              httpBaseUrl: "http://127.0.0.1:0",
+              wsUrl: "ws://127.0.0.1:0/ws",
+            },
+    },
     connection: { phase, error: null, traceId: null },
     serverConfig:
-      machine === undefined ? null : { environment: { platform: { machine } }, settings: {} },
+      machine === undefined
+        ? null
+        : {
+            environment: {
+              platform: { machine },
+              capabilities: { managedTools: false },
+            },
+            settings: {},
+          },
   }) as unknown as EnvironmentPresentation;
 
 function setup(status: MeshStatus) {
@@ -152,21 +218,21 @@ function setup(status: MeshStatus) {
     ],
     servers: [{ instanceId: RACK, reachable: "offline", lastReachedMs: SEEN_MS }],
   };
-  state.environments = new Map([
-    [BOX, environment("connected", "mac-studio")],
-    [RACK, environment("offline")],
-    [STUDIO, environment("unsupported")],
-  ]);
+  state.environments = [
+    environment("primary", "this-machine", null, "connected", "mac-laptop"),
+    environment("env-box", "Box", BOX, "connected", "mac-studio"),
+    environment("env-rack", "Rack", RACK, "offline"),
+    environment("env-studio", "Studio", STUDIO, "unsupported"),
+  ];
 }
 
 describe("MeshSettings presence", () => {
   it("gives each paired server its state, and an offline one its reason", async () => {
     setup(meshStatus());
     await using _screen = await render(<MeshSettings />);
-    await expect.element(page.getByText("Online.", { exact: true })).toBeVisible();
-    await expect.element(page.getByRole("img", { name: "Workstation" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: /Box.*Tailscale/ })).toBeVisible();
     await expect
-      .element(page.getByText(/Offline\. It is not answering on the tailnet\. Last answered/))
+      .element(page.getByText(/Offline\. It is not answering on Noli Mesh\. Last answered/))
       .toBeVisible();
     await expect
       .element(page.getByText("Offline. One of the two machines needs an update."))
@@ -185,16 +251,192 @@ describe("MeshSettings presence", () => {
     expect(meshOff.elements()).toHaveLength(3);
   });
 
-  it("shows a phone as controller only and last seen, a laptop as connected now", async () => {
+  it("shows a phone as controller only and last seen, a laptop as connected now, and drills into a machine", async () => {
     setup(meshStatus());
     await using _screen = await render(<MeshSettings />);
-    const phone = page.getByRole("group", { name: "Phone Pixel" });
-    await expect.element(phone.getByText("Controller only")).toBeVisible();
+    const phone = page.getByRole("button", { name: /Pixel.*Controller only/ });
+    await expect.element(phone).toBeVisible();
     await expect.element(phone.getByText(/Last seen/)).toBeVisible();
     await expect.element(phone.getByText("Noli 0.2.0")).toBeVisible();
-    const laptop = page.getByRole("group", { name: "Desktop Laptop" });
-    await expect.element(laptop.getByText("Connected now")).toBeVisible();
+    const laptop = page.getByRole("button", { name: /Laptop.*Connected now/ });
+    await expect.element(laptop).toBeVisible();
     await expect.element(laptop.getByText("Client", { exact: true })).toBeVisible();
+
+    // Clicking a machine drills into the dedicated sub-view with breadcrumb navigation (zero accordions).
+    await userEvent.click(phone);
+    await expect.element(page.getByRole("button", { name: "Noli Mesh" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Revoke" })).toBeVisible();
+  });
+
+  it("presents Tailscale and Headscale as explicit choices in Remote access", async () => {
+    setup(
+      meshStatus({
+        lan: {
+          enabled: true,
+          state: "online",
+          error: null,
+          trustedNetworks: [],
+          currentNetworks: [],
+          pairingWindowUntilMs: null,
+        },
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await using screen = await render(<MeshSettings />);
+    await userEvent.click(page.getByRole("button", { name: "Configure" }));
+    await expect
+      .element(page.getByRole("heading", { name: "Tailscale or Headscale" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: /^Tailscale/ }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+
+    // Selecting Headscale previews the Headscale URL form without offering Tailscale Sign in.
+    await userEvent.click(page.getByRole("button", { name: /^Headscale/ }));
+    await expect.element(page.getByLabelText("Headscale server URL")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+
+    // When configured for Headscale, selecting Tailscale offers an explicit switch button.
+    setup(
+      meshStatus({
+        lan: {
+          enabled: true,
+          state: "online",
+          error: null,
+          trustedNetworks: [],
+          currentNetworks: [],
+          pairingWindowUntilMs: null,
+        },
+        tailscale: {
+          enabled: true,
+          state: "online",
+          controlUrl: "https://hs.example.com",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect
+      .element(page.getByRole("button", { name: /^Headscale/ }))
+      .toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(page.getByRole("button", { name: /^Tailscale/ }));
+    await expect.element(page.getByRole("button", { name: "Use Tailscale" })).toBeVisible();
+  });
+
+  it("clears pre-auth keys on control-server switches and holds selection until status updates", async () => {
+    state.meshCommands.length = 0;
+    const baseLan = {
+      enabled: true,
+      state: "online" as const,
+      error: null,
+      trustedNetworks: [],
+      currentNetworks: [],
+      pairingWindowUntilMs: null,
+    };
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await using screen = await render(<MeshSettings />);
+    await userEvent.click(page.getByRole("button", { name: "Configure" }));
+
+    // Enter a Tailscale pre-auth key, then switch to Headscale and save before status updates.
+    const authKeyInput = page.getByLabelText("Pre-auth key");
+    await userEvent.fill(authKeyInput, "tskey-auth-tailscale-secret");
+    await userEvent.click(page.getByRole("button", { name: /^Headscale/ }));
+    const urlInput = page.getByLabelText("Headscale server URL");
+    await userEvent.fill(urlInput, "https://hs1.example.com");
+    await userEvent.click(page.getByRole("button", { name: "Save server" }));
+
+    // Before the WebSocket status push arrives, Headscale stays selected and keeps the saved URL.
+    await expect
+      .element(page.getByRole("button", { name: /^Headscale/ }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(urlInput).toHaveValue("https://hs1.example.com");
+
+    // Once status reflects hs1, the old Tailscale pre-auth key is gone.
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "https://hs1.example.com",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+
+    // Enter a pre-auth key for hs1, then change to hs2: key is cleared and hs2 stays shown until push.
+    await userEvent.fill(page.getByLabelText("Pre-auth key"), "tskey-auth-hs1-secret");
+    await userEvent.clear(urlInput);
+    await userEvent.fill(urlInput, "https://hs2.example.com");
+    await expect.element(page.getByRole("button", { name: "Connect with key" })).toBeDisabled();
+    await userEvent.click(page.getByRole("button", { name: "Save server" }));
+    await expect.element(urlInput).toHaveValue("https://hs2.example.com");
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "https://hs2.example.com",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+
+    // Enter a pre-auth key for hs2, then switch back to Tailscale: Tailscale stays selected and key clears.
+    await userEvent.fill(page.getByLabelText("Pre-auth key"), "tskey-auth-hs2-secret");
+    await userEvent.click(page.getByRole("button", { name: /^Tailscale/ }));
+    await userEvent.click(page.getByRole("button", { name: "Use Tailscale" }));
+    await expect
+      .element(page.getByRole("button", { name: /^Tailscale/ }))
+      .toHaveAttribute("aria-pressed", "true");
+
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+    expect(state.meshCommands).toEqual([
+      { _tag: "setControlServer", controlUrl: "https://hs1.example.com" },
+      { _tag: "setControlServer", controlUrl: "https://hs2.example.com" },
+      { _tag: "setControlServer", controlUrl: "" },
+    ]);
   });
 });
 
@@ -239,11 +481,8 @@ describe("the desktop app's own update", () => {
           <MeshSettings />
         </AppAtomRegistryProvider>,
       );
-      const machine = page.getByRole("group", { name: "This machine" });
-      await expect.element(machine.getByText("Noli 1.1.0 is available.")).toBeVisible();
-      await expect
-        .element(machine.getByRole("button", { name: "Update and relaunch" }))
-        .toBeEnabled();
+      await expect.element(page.getByText("Noli 1.1.0 is available.")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Update and relaunch" })).toBeEnabled();
       await page.getByRole("button", { name: "Check for updates" }).click();
       expect(check).toHaveBeenCalledOnce();
     } finally {

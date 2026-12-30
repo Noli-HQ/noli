@@ -208,7 +208,7 @@ export function FleetUnpairedAccountsHint({
               one. To receive them, update Noli on every machine, or pair this machine with the
               machine they came from in{" "}
               <Link to="/settings/connections" className="underline underline-offset-2">
-                Environments
+                Noli Mesh
               </Link>
               .
             </>
@@ -218,7 +218,7 @@ export function FleetUnpairedAccountsHint({
           not reach this one. To receive them, update Noli on every machine, or pair this machine
           with the machines they came from in{" "}
           <Link to="/settings/connections" className="underline underline-offset-2">
-            Environments
+            Noli Mesh
           </Link>
           .
         </Plural>

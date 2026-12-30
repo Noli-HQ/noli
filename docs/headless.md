@@ -68,7 +68,7 @@ On Linux and macOS the service runs `~/.local/lib/noli/current/noli`, or `/usr/b
 Over Noli Mesh, and only after you pair. With the service running:
 
 1. On the server, run `noli mesh login`. It turns Noli Mesh on and, the first time, prints a Tailscale sign-in link to open in any browser.
-2. On the machine you work from, open **Settings → Environments**, choose **Find machines** under **Noli Mesh**, then **Pair** next to the server.
+2. On the machine you work from, open **Settings → Noli Mesh**, choose **Find machines**, then **Pair** next to the server.
 3. On the server, run `noli mesh status`. It lists the pairing request with its id and emoji. Run `noli mesh approve <request id>` only if both machines show the same emoji in the same order. Add `--fleet-sync` to also let the two machines share settings, accounts, sign-ins and usage, or `--chat-only` to keep it to chats. A new sync pairing shares all four once the machines sync. Turn a category off with `noli mesh share <machine> --sign-ins off` (or `--settings`, `--accounts`, `--usage`). `noli mesh share <machine>` alone shows what is on here and what still waits for the other machine.
 4. Confirm on the machine you work from. The server then appears under your connections. No code or sign-in is needed after that.
 
@@ -100,7 +100,7 @@ The service logs, above, show why the new version did not start.
 
 ## Can I update it from another machine?
 
-Yes, from any machine paired to it. When a newer Noli is out, the bottom of the sidebar names the machine and shows **Update**. In **Settings → Environments**, each paired server under **Noli Mesh** says when a newer Noli is available and shows **Update**. When a connection fails because the server runs an older Noli, the notice under that machine offers **Update** as well.
+Yes, from any machine paired to it. When a newer Noli is out, the bottom of the sidebar names the machine and shows **Update**. In **Settings → Noli Mesh**, **Updates & tools** says when a newer Noli is available and shows **Update**. When a connection fails because the server runs an older Noli, the notice under that machine offers **Update** as well.
 
 To look for a new version now, choose **Check for updates** there, or run **Check for updates** from the command palette. This machine and every paired one ask GitHub themselves, and each row shows what its machine found, when it last checked, or why it could not. A machine answers from its last check when that ended less than a minute ago, and waits when GitHub asks it to. **Update all** then updates every machine that has a newer version, this one last. A machine that runs Noli 0.2.1 or older cannot check when asked: its row shows what it already knew, which can be up to six hours old. Update it once, and it can.
 
