@@ -78,8 +78,12 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
         : Effect.fail(friendsFailure("denied")),
     [WS_METHODS.friendsItem]: (input) =>
       friends.mayRead(session) ? friends.relay.item(input) : Effect.fail(friendsFailure("denied")),
-    [WS_METHODS.meshUpdateStatus]: ({ instanceId }) =>
-      instanceId === undefined ? headlessUpdate.meshStatus : mesh.updateStatus(instanceId),
+    [WS_METHODS.meshUpdateStatus]: ({ instanceId, check }) =>
+      instanceId !== undefined
+        ? mesh.updateStatus(instanceId, check)
+        : check === true
+          ? headlessUpdate.meshCheck
+          : headlessUpdate.meshStatus,
     [WS_METHODS.meshRequestUpdate]: ({ instanceId, release }) =>
       instanceId === undefined
         ? headlessUpdate

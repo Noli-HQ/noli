@@ -26,6 +26,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -34,12 +35,14 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
@@ -55,6 +58,12 @@ const LAUNCHD_JOB_PREFIX = "codes.noli.update.";
 const START_GRACE_MS = 60 * 1000;
 const OFFER_TTL_MS = 30 * 60 * 1000;
 const OFFER_RETRY_MS = 5 * 60 * 1000;
+/** A check someone asks for is answered from the last one when that ended this recently. */
+const CHECK_GAP_MS = 60 * 1000;
+/** GitHub names a time to come back; a feed that names one further off is not believed. */
+const MAX_RETRY_AFTER_MS = 6 * 60 * 60 * 1000;
+/** How long a check the desktop app was asked for reads as running before the app says so. */
+const DESKTOP_CHECK_GRACE_MS = 10 * 1000;
 /** A folder name `install.sh` accepts as a version. */
 const VERSION_NAME = /^[0-9A-Za-z+-][0-9A-Za-z.+-]*$/;
 /** What follows `.pre-migration-v` in a finished copy; one being written adds `.partial` and more. */
@@ -243,6 +252,15 @@ const feedFailure = (cause: unknown) =>
           cause,
         });
 
+class HeadlessUpdateManagedError extends Schema.TaggedError<HeadlessUpdateManagedError>()(
+  "HeadlessUpdateManagedError",
+  { organization: Schema.String },
+) {
+  override get message(): string {
+    return `${this.organization} manages Noli updates on this machine. Ask your administrator for the new version.`;
+  }
+}
+
 class HeadlessUpdateNoPackageError extends Schema.TaggedError<HeadlessUpdateNoPackageError>()(
   "HeadlessUpdateNoPackageError",
   { version: Schema.String, releaseUrl: Schema.String },
@@ -378,6 +396,7 @@ class HeadlessUpdateDetachError extends Schema.TaggedError<HeadlessUpdateDetachE
 }
 
 type HeadlessUpdateError =
+  | HeadlessUpdateManagedError
   | HeadlessUpdateNotInstalledError
   | HeadlessUpdatePackagedError
   | HeadlessUpdateNotCurrentError
@@ -452,6 +471,11 @@ export class HeadlessUpdate extends Context.Service<
      */
     readonly meshStatus: Effect.Effect<MeshUpdateStatus>;
     /**
+     * `meshStatus` for someone who asked to look now (`?check=1`): starts a release check unless
+     * one runs or just ended, and answers without waiting for it.
+     */
+    readonly meshCheck: Effect.Effect<MeshUpdateStatus>;
+    /**
      * Starts `noli update --yes` outside the service's process tree, which a restart kills, and
      * answers as soon as it runs. A running update is answered as it is, not started twice.
      * With `release`, only that version: another offer by then is answered and nothing starts.
@@ -496,6 +520,11 @@ async function downloadPayload(input: {
 
 const EnvironmentVersion = Schema.Struct({ serverVersion: Schema.String });
 
+interface UpdateOptions extends HealthOptions {
+  /** Runs when a release check has ended and its answer can be read. */
+  readonly onCheckEnded?: Effect.Effect<void>;
+}
+
 interface HealthOptions {
   readonly healthTimeout: Duration.Input;
   readonly healthInterval: Duration.Input;
@@ -518,7 +547,7 @@ export const waitForServerVersion = Effect.fn("HeadlessUpdate.waitForServerVersi
   }).pipe(Effect.timeoutOrElse({ duration: STARTUP_LIMIT, orElse: () => Effect.succeed(false) }));
 });
 
-const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions) {
+const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -533,6 +562,13 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
   const uid = yield* HostProcess.UserId;
   // Only a server has it; `noli update` runs without one.
   const desktopApp = yield* Effect.serviceOption(DesktopTelemetryReceiver.DesktopTelemetryReceiver);
+  const scope = yield* Scope.Scope;
+  const { document: policy } = yield* ManagedPolicy.ManagedPolicy;
+  const updatesOff = policy?.limits?.updates?.mode === "off";
+  const assertAllowed =
+    policy !== undefined && updatesOff
+      ? Effect.fail(new HeadlessUpdateManagedError({ organization: policy.organization }))
+      : Effect.void;
 
   const libDir = path.join(homeDir, ".local", "lib", "noli");
   const currentLink = path.join(libDir, "current");
@@ -886,7 +922,8 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     };
   });
 
-  const check: HeadlessUpdate["Service"]["check"] = runningVersion.pipe(
+  const check: HeadlessUpdate["Service"]["check"] = assertAllowed.pipe(
+    Effect.andThen(runningVersion),
     Effect.flatMap(discover),
     Effect.withSpan("HeadlessUpdate.check"),
   );
@@ -988,6 +1025,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     offer: UpdateOffer,
     onStep: (step: UpdateStep) => Effect.Effect<void>,
   ) {
+    yield* assertAllowed;
     const from = yield* runningVersion;
     return yield* withLock(offer.version, installLocked(from, offer, onStep));
   });
@@ -1034,32 +1072,115 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     );
   }).pipe(Effect.withSpan("HeadlessUpdate.resolve"));
 
-  let offerCache: { readonly until: number; readonly offer: UpdateOffer | null } | undefined;
+  /** What the release checks last found. A failed one keeps the offer and time before it. */
+  let known:
+    | {
+        readonly offer: UpdateOffer | null;
+        readonly checkedAt: number | undefined;
+        readonly endedAt: number;
+        readonly until: number;
+        readonly error: MeshUpdateStatus["checkError"];
+      }
+    | undefined;
+  /** The one check that runs. `asked` once someone asked for it and follows it by asking again. */
+  let checking: { readonly done: Deferred.Deferred<void>; asked: boolean } | undefined;
   /** The update this server started; it restarts, and forgets it, once the update switches. */
   let requested: { readonly to: string; readonly at: number; locked: boolean } | undefined;
   /** The install the desktop app was asked for, and what it had said before that. */
   let desktopRequest:
     | { to: string; at: number; before: DesktopAppUpdateStatus | undefined }
     | undefined;
+  /** The check the desktop app was asked for, and what it had said before that. */
+  let desktopCheck:
+    | { readonly at: number; readonly before: DesktopAppUpdateStatus; readonly sent: boolean }
+    | undefined;
   const startPermit = yield* Semaphore.make(1);
 
-  /**
-   * Asking for a status costs no release check while an earlier answer is fresh. It compares
-   * against this build's version, so a server that cannot update itself still names the release.
-   */
-  const cachedOffer = Effect.gen(function* () {
+  // It compares against this build's version, so a server that cannot update itself still names
+  // the release.
+  const releaseCheck = Effect.gen(function* () {
+    const found = yield* Effect.result(discover(packageJson.version));
     const now = yield* Clock.currentTimeMillis;
-    if (offerCache !== undefined && now < offerCache.until) return offerCache.offer;
-    const found = yield* discover(packageJson.version).pipe(Effect.option);
-    offerCache = {
-      until: now + (Option.isSome(found) ? OFFER_TTL_MS : OFFER_RETRY_MS),
-      offer: Option.getOrNull(found),
+    if (Result.isSuccess(found)) {
+      const until = now + OFFER_TTL_MS;
+      known = { offer: found.success, checkedAt: now, endedAt: now, until, error: undefined };
+      return;
+    }
+    const { failure } = found;
+    const feed = failure._tag === "HeadlessUpdateFeedError" ? failure : null;
+    const wait = Math.min(feed?.retryAfterMs ?? 0, MAX_RETRY_AFTER_MS);
+    known = {
+      offer: known?.offer ?? null,
+      checkedAt: known?.checkedAt,
+      endedAt: now,
+      until: now + Math.max(OFFER_RETRY_MS, wait),
+      error: {
+        code: feed === null ? "refused" : UpdateFeed.checkFailureCode(feed.code),
+        ...(wait > 0 ? { retryAt: now + wait } : {}),
+      },
     };
-    return offerCache.offer;
   });
-  const offered = cachedOffer.pipe(
-    Effect.map((offer) => (offer?.payload ? { offer: { version: offer.version } } : {})),
-  );
+
+  /** Runs in the server's scope: a caller that goes away does not end it for the others. */
+  const startCheck = (asked: boolean) =>
+    Effect.suspend(() => {
+      // Two callers can get here at once; nothing yields between this look and the claim below.
+      if (checking !== undefined) {
+        checking.asked ||= asked;
+        return Effect.void;
+      }
+      const done = Deferred.makeUnsafe<void>();
+      checking = { done, asked };
+      return releaseCheck.pipe(
+        Effect.interruptible,
+        Effect.ensuring(
+          Effect.suspend(() => {
+            checking = undefined;
+            return Deferred.succeed(done, undefined);
+          }),
+        ),
+        Effect.andThen(options.onCheckEnded ?? Effect.void),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+    }).pipe(Effect.uninterruptible);
+
+  const checkedRecently = (
+    now: number,
+    endedAt: number | null | undefined,
+    retryAt: number | null | undefined,
+  ) =>
+    // A clock set back since then says nothing about how long ago it was.
+    typeof endedAt === "number" &&
+    now >= endedAt &&
+    (now - endedAt < CHECK_GAP_MS || (typeof retryAt === "number" && now < retryAt));
+
+  const requestCheck = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const recent = checkedRecently(now, known?.endedAt, known?.error?.retryAt);
+    if (checking !== undefined || !recent) yield* startCheck(true);
+  });
+
+  /**
+   * The release checks as a status shows them. An answer that is still fresh costs none. A stale
+   * one waits for a new check, which older controllers need: they do not ask again soon. While a
+   * check someone asked for runs, nobody waits.
+   */
+  const release = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    // Also when the clock was set back since: `until` then says nothing.
+    const stale = known === undefined || now >= known.until || now < known.endedAt;
+    if (checking === undefined && stale) yield* startCheck(false);
+    if (checking !== undefined && !checking.asked) yield* Deferred.await(checking.done);
+    return {
+      offer: known?.offer ?? null,
+      fields: {
+        checking: checking !== undefined,
+        ...(known?.checkedAt === undefined ? {} : { checkedAt: known.checkedAt }),
+        ...(known?.error === undefined ? {} : { checkError: known.error }),
+      },
+    };
+  });
 
   const storedAttempt = fs
     .readFileString(attemptPath)
@@ -1119,20 +1240,34 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     };
   });
 
-  /** What the desktop app said last, or the install it was asked for and has not reported yet. */
+  /** The desktop app was asked for a check and has said nothing since. */
+  const awaitsDesktopCheck = (app: DesktopAppUpdateStatus, now: number) =>
+    desktopCheck?.before === app &&
+    desktopCheck.sent &&
+    now >= desktopCheck.at &&
+    now - desktopCheck.at < DESKTOP_CHECK_GRACE_MS;
+
+  /** What the desktop app said last, or what it was asked for and has not reported yet. */
   const desktopAppUpdate = Effect.gen(function* () {
     const said = Option.isNone(desktopApp)
       ? Option.none<DesktopAppUpdateStatus>()
       : yield* desktopApp.value.appUpdate;
     if (Option.isNone(said)) return null;
-    const app = said.value;
+    const now = yield* Clock.currentTimeMillis;
+    const awaited = awaitsDesktopCheck(said.value, now);
+    // Asked, and the app never reacted: what it said before is no answer to that.
+    const ignored = desktopCheck?.before === said.value && !awaited;
+    const app: DesktopAppUpdateStatus = {
+      ...said.value,
+      checking: said.value.checking || awaited,
+      ...(ignored ? { checkError: { code: "not_run", retryAt: null } } : {}),
+    };
     const asked = desktopRequest;
     if (asked === undefined) return app;
-    if ((app !== asked.before && app.attempt !== null) || app.offer !== asked.to) {
+    if ((said.value !== asked.before && app.attempt !== null) || app.offer !== asked.to) {
       desktopRequest = undefined;
       return app;
     }
-    const now = yield* Clock.currentTimeMillis;
     const phase = now - asked.at < START_GRACE_MS ? "starting" : "failed";
     return { ...app, attempt: { phase, to: asked.to } };
   });
@@ -1151,12 +1286,35 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     desktopRequest = { to, at: yield* Clock.currentTimeMillis, before };
   });
 
+  /** Asks the desktop app for a check, unless one runs, just ended, or GitHub said to wait. */
+  const askDesktopCheck = Effect.gen(function* () {
+    if (Option.isNone(desktopApp)) return yield* requestCheck;
+    const said = yield* desktopApp.value.appUpdate;
+    // Until its app says something, this server names the release from its own check.
+    if (Option.isNone(said)) return yield* requestCheck;
+    const app = said.value;
+    const now = yield* Clock.currentTimeMillis;
+    if (app.checking || awaitsDesktopCheck(app, now)) return;
+    if (checkedRecently(now, app.checkEndedAt, app.checkError?.retryAt)) return;
+    const sent = yield* Effect.result(desktopApp.value.checkAppUpdate);
+    desktopCheck = { at: now, before: app, sent: Result.isSuccess(sent) };
+  });
+
   const meshStatus: HeadlessUpdate["Service"]["meshStatus"] = Effect.gen(function* () {
-    const base = { v: 1, version: packageJson.version };
+    const base = { v: 1, version: packageJson.version, checking: false };
+    if (updatesOff) {
+      return { ...base, canUpdate: false, reason: "managed", checkError: { code: "off" } };
+    }
     // The controller shows why only when there is a newer release, so every refusal names it.
     const cannot = (reason: string) =>
-      offered.pipe(
-        Effect.map((offer): MeshUpdateStatus => ({ ...base, canUpdate: false, reason, ...offer })),
+      release.pipe(
+        Effect.map(({ offer, fields }): MeshUpdateStatus => ({
+          ...base,
+          canUpdate: false,
+          reason,
+          ...(offer === null ? {} : { offer: { version: offer.version } }),
+          ...fields,
+        })),
       );
     // The desktop app updates the server it bundles, and says how that stands.
     if (config.mode === "desktop") {
@@ -1167,6 +1325,16 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
         desktop: true,
         ...(app.offer === null ? {} : { offer: { version: app.offer } }),
         ...(app.attempt === null ? {} : { attempt: app.attempt }),
+        checking: app.checking,
+        ...(app.checkedAt === null ? {} : { checkedAt: app.checkedAt }),
+        ...(app.checkError === null
+          ? {}
+          : {
+              checkError: {
+                code: app.checkError.code,
+                ...(app.checkError.retryAt === null ? {} : { retryAt: app.checkError.retryAt }),
+              },
+            }),
       };
       if (app.attempt !== null && app.attempt.phase !== "failed") {
         return meshUpdateRunning({ ...known, canUpdate: true })
@@ -1178,7 +1346,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
         : { ...known, canUpdate: false, reason: "desktop" };
     }
     if (platform !== "linux" && platform !== "darwin") {
-      return { ...base, canUpdate: false, reason: "unsupported_platform" };
+      return yield* cannot("unsupported_platform");
     }
     const running = yield* Effect.result(runningVersion);
     if (Result.isFailure(running)) {
@@ -1195,13 +1363,21 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       return meshUpdateRunning(status) ? status : { ...(yield* cannot("unresolved")), attempt };
     }
     if (!(yield* serviceInstalled)) return yield* cannot("no_service");
+    const { offer, fields } = yield* release;
+    const packaged = offer === null || offer.payload !== null;
     return {
       ...base,
-      canUpdate: true,
+      ...(packaged ? { canUpdate: true } : { canUpdate: false, reason: "no_package" }),
       ...(attempt === null ? {} : { attempt }),
-      ...(yield* offered),
+      ...(offer === null ? {} : { offer: { version: offer.version } }),
+      ...fields,
     };
   }).pipe(Effect.withSpan("HeadlessUpdate.meshStatus"));
+
+  const meshCheck: HeadlessUpdate["Service"]["meshCheck"] = Effect.suspend(() => {
+    if (updatesOff) return Effect.void;
+    return config.mode === "desktop" ? askDesktopCheck : requestCheck;
+  }).pipe(Effect.andThen(meshStatus), Effect.withSpan("HeadlessUpdate.meshCheck"));
 
   /**
    * systemd-run puts the update in a transient unit of its own. On macOS a one-shot job is
@@ -1271,7 +1447,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
 
   const startUpdate = Effect.fnUntraced(function* (release: string | undefined) {
     // The last try failed, perhaps because the release it named is no longer the latest.
-    if (requested !== undefined) offerCache = undefined;
+    if (requested !== undefined && known !== undefined) {
+      known = { ...known, until: known.error?.retryAt ?? 0 };
+    }
     const status = yield* meshStatus;
     if (!status.canUpdate || meshUpdateRunning(status) || status.offer === undefined) {
       return status;
@@ -1313,10 +1491,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     resolve,
     settleLateStart,
     meshStatus,
+    meshCheck,
     startDetached,
   });
 });
 
 export const layer = (
-  options: HealthOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
+  options: UpdateOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
 ) => Layer.effect(HeadlessUpdate, make(options));

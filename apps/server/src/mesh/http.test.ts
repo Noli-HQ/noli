@@ -17,6 +17,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as HeadlessUpdate from "../update/HeadlessUpdate.ts";
 import * as MeshHttp from "./http.ts";
 import * as MeshControl from "./MeshControl.ts";
@@ -83,6 +84,7 @@ let helperHonoursForwardedMark = true;
 // What the desktop app last said about its own update, and the releases it was asked to install.
 let appUpdate = Option.none<DesktopAppUpdateStatus>();
 const askedReleases: Array<string> = [];
+let askedChecks = 0;
 
 const layerServices = Layer.mergeAll(
   MeshIngressTestkit.layerHeader(PEER_HEADER),
@@ -132,14 +134,30 @@ const layerServices = Layer.mergeAll(
       DesktopTelemetryReceiver.layerTest({
         appUpdate: Effect.sync(() => appUpdate),
         installAppUpdate: (release) => Effect.sync(() => void askedReleases.push(release)),
+        checkAppUpdate: Effect.sync(() => void askedChecks++),
       }),
     ),
     Layer.provide(ProcessRunner.layer),
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(layerDesktopConfig),
+    Layer.provide(ManagedPolicy.layerTest()),
     Layer.provide(NodeServices.layer),
   ),
 );
+
+/** What a desktop app that has never checked says of its own update. */
+const appSays = (status: Partial<DesktopAppUpdateStatus> = {}): DesktopAppUpdateStatus => ({
+  version: 1,
+  type: "appUpdate",
+  canInstall: true,
+  offer: null,
+  attempt: null,
+  checking: false,
+  checkedAt: null,
+  checkEndedAt: null,
+  checkError: null,
+  ...status,
+});
 
 const updateRequest = (method: "GET" | "POST", controllerId?: string) =>
   new Request("http://mesh.invalid/api/mesh/update", {
@@ -186,16 +204,8 @@ describe("/api/mesh/update", () => {
 
   it.live("asks the desktop app to install its update, once, and follows what it reports", () =>
     withHandler(async (handler) => {
-      const said = (
-        attempt: DesktopAppUpdateStatus["attempt"],
-        canInstall = true,
-      ): DesktopAppUpdateStatus => ({
-        version: 1,
-        type: "appUpdate",
-        canInstall,
-        offer: "9.9.9",
-        attempt,
-      });
+      const said = (attempt: DesktopAppUpdateStatus["attempt"], canInstall = true) =>
+        appSays({ canInstall, offer: "9.9.9", attempt });
       const read = async () => (await handler(updateRequest("GET", GRANTED))).json();
       const offer = { version: "9.9.9" };
 
@@ -222,16 +232,49 @@ describe("/api/mesh/update", () => {
     }),
   );
 
+  it.live("has the desktop app look for a release when asked, without installing it", () =>
+    withHandler(async (handler) => {
+      askedChecks = 0;
+      askedReleases.length = 0;
+      const check = (controllerId: string) =>
+        handler(
+          new Request("http://mesh.invalid/api/mesh/update?check=1", {
+            headers: { [PEER_HEADER]: controllerId },
+          }),
+        );
+      appUpdate = Option.some(appSays());
+      expect((await check(STRANGER)).status).toBe(403);
+      expect(askedChecks).toBe(0);
+      // Asked twice before the app has said anything: one request, and both wait for it.
+      expect(await (await check(GRANTED)).json()).toMatchObject({ desktop: true, checking: true });
+      expect(await (await check(GRANTED)).json()).toMatchObject({ checking: true });
+      expect(askedChecks).toBe(1);
+
+      // The app may answer with nothing new: that ends the wait too.
+      appUpdate = Option.some(appSays());
+      expect(await (await handler(updateRequest("GET", GRANTED))).json()).toMatchObject({
+        checking: false,
+      });
+      // GitHub named a time to come back that has not passed.
+      const checkError = { code: "rate_limited", retryAt: Number.MAX_SAFE_INTEGER };
+      appUpdate = Option.some(
+        appSays({ offer: "9.9.9", checkedAt: 5, checkEndedAt: 6, checkError }),
+      );
+      expect(await (await check(GRANTED)).json()).toMatchObject({
+        offer: { version: "9.9.9" },
+        checkedAt: 5,
+        checkError,
+      });
+      expect(askedChecks).toBe(1);
+      expect(askedReleases).toEqual([]);
+      appUpdate = Option.none();
+    }),
+  );
+
   it.live("installs only the release that was clicked", () =>
     withHandler(async (handler) => {
       askedReleases.length = 0;
-      appUpdate = Option.some({
-        version: 1,
-        type: "appUpdate",
-        canInstall: true,
-        offer: "9.9.9",
-        attempt: null,
-      });
+      appUpdate = Option.some(appSays({ offer: "9.9.9" }));
       const click = (body: string) =>
         handler(
           new Request("http://mesh.invalid/api/mesh/update", {

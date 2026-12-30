@@ -187,6 +187,8 @@ export class DesktopTelemetryReceiver extends Context.Service<
     readonly announceServerReady: Effect.Effect<void, DesktopTelemetryControlError>;
     /** What the desktop app last said about its own update; none when no app hosts this server. */
     readonly appUpdate: Effect.Effect<Option.Option<DesktopAppUpdateStatus>>;
+    /** Asks the desktop app to look for a release now; the answer shows in `appUpdate`. */
+    readonly checkAppUpdate: Effect.Effect<void, DesktopTelemetryControlError>;
     /** Asks the desktop app to install `release`; how it goes shows in `appUpdate`. */
     readonly installAppUpdate: (
       release: string,
@@ -646,6 +648,17 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
           lastError: Option.some(error.message),
         })),
       ),
+      // Nothing more is heard from the app, so a check it had begun never ends.
+      Effect.andThen(
+        Ref.update(
+          appUpdate,
+          Option.map((said) =>
+            said.checking
+              ? { ...said, checking: false, checkError: { code: "not_run", retryAt: null } }
+              : said,
+          ),
+        ),
+      ),
       Effect.forkScoped,
     );
 
@@ -736,6 +749,9 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
       Effect.withSpan("DesktopTelemetryReceiver.announceServerReady"),
     ),
     appUpdate: Ref.get(appUpdate),
+    checkAppUpdate: sendControlMessage({ version: 1, type: "checkAppUpdate" }).pipe(
+      Effect.withSpan("DesktopTelemetryReceiver.checkAppUpdate"),
+    ),
     installAppUpdate: Effect.fn("DesktopTelemetryReceiver.installAppUpdate")(function* (release) {
       yield* sendControlMessage({ version: 1, type: "installAppUpdate", release });
     }),
@@ -790,6 +806,7 @@ export const layerTest = (
       }),
       announceServerReady: Effect.void,
       appUpdate: Effect.succeedNone,
+      checkAppUpdate: Effect.void,
       installAppUpdate: Effect.fn("DesktopTelemetryReceiver.installAppUpdate")(function () {
         return Effect.void;
       }),

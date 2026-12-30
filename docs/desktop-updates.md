@@ -27,7 +27,7 @@ The desktop app checks [the latest stable GitHub release](https://api.github.com
 
 A nightly (QA) build checks [the release list](https://api.github.com/repos/Noli-HQ/noli/releases) instead and is offered only the newest QA build signed with the nightly key, never a stable release. Stable builds never see QA builds.
 
-To stop the scheduled checks, turn off **Check automatically** in **Software updates**; Noli then makes no update request until you choose **Check for updates**, and a managed policy that turns updates off overrides the switch.
+To stop the scheduled checks, turn off **Check automatically** in **Software updates**; Noli then makes no update request until you choose **Check for updates**, here or on a paired machine with full control, and a managed policy that turns updates off overrides the switch.
 
 Checks read only bounded metadata. Noli never downloads a package until you choose **Update and relaunch**. It then checks, before anything on disk is replaced:
 

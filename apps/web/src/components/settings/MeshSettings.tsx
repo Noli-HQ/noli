@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import {
@@ -13,7 +13,7 @@ import {
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useContext, useState } from "react";
 
 import { ensureLocalApi } from "~/localApi";
 import {
@@ -32,12 +32,19 @@ import {
   useDescribeMeshState,
   useMeshCommand,
 } from "~/mesh/MeshPairingRows";
-import { meshRequestUpdate, meshServerUpdatesAtom } from "~/mesh/updates";
+import { checkForServerUpdates, meshRequestUpdate, meshServerUpdatesAtom } from "~/mesh/updates";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useEnvironmentScope } from "~/state/session";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import { MeshServerUpdateText, meshUpdateOffered, useMeshServerUpdate } from "./MeshServerUpdate";
+import {
+  MeshServerUpdateText,
+  meshUpdateChecking,
+  meshUpdateOffered,
+  OwnServerUpdate,
+  updateFailureKey,
+  useMeshServerUpdate,
+} from "./MeshServerUpdate";
 import { FleetConflictRows, FleetPeerSync } from "./FleetSync";
 import { useFleetView } from "./FleetScopeMarker";
 import { MeshMap } from "./MeshMap";
@@ -97,20 +104,29 @@ interface ReverseControl {
   readonly controls: ReactNode;
 }
 
-/** Paired servers, with Update for each that can update itself when this session may ask. */
+/**
+ * Paired servers, below a row that looks for a newer Noli on every machine this session may
+ * update, with Update for each that has one. That row needs no Mesh: without a status it is about
+ * this machine alone.
+ */
 function PairedServers({
   status,
   forget,
   reverseOf,
 }: {
-  readonly status: MeshStatus;
+  readonly status: MeshStatus | null;
   readonly forget: (server: MeshPairedServer) => ReactNode;
   readonly reverseOf: (server: MeshPairedServer) => ReverseControl | null;
 }) {
   const environmentId = usePrimaryEnvironmentId();
-  const allowed = useAtomValue(meshRequestUpdate.permissionAtom(environmentId));
-  if (environmentId === null || !allowed) {
-    return status.servers.map((server) => {
+  const mayUpdatePaired = useAtomValue(meshRequestUpdate.permissionAtom(environmentId));
+  const mayUpdateThis = useAtomValue(meshRequestUpdate.permissionAtom(environmentId, {}));
+  const machines = [
+    ...(mayUpdateThis ? [null] : []),
+    ...(mayUpdatePaired ? (status?.servers.map((server) => server.instanceId) ?? []) : []),
+  ];
+  if (environmentId === null || machines.length === 0) {
+    return status?.servers.map((server) => {
       const reverse = reverseOf(server);
       return (
         <PairedServerRow
@@ -131,6 +147,7 @@ function PairedServers({
   return (
     <UpdatablePairedServers
       environmentId={environmentId}
+      machines={machines}
       status={status}
       forget={forget}
       reverseOf={reverseOf}
@@ -140,44 +157,70 @@ function PairedServers({
 
 function UpdatablePairedServers({
   environmentId,
+  machines,
   status,
   forget,
   reverseOf,
 }: {
   readonly environmentId: EnvironmentId;
-  readonly status: MeshStatus;
+  /** The servers this session may update; `null` is this machine. */
+  readonly machines: ReadonlyArray<string | null>;
+  readonly status: MeshStatus | null;
   readonly forget: (server: MeshPairedServer) => ReactNode;
   readonly reverseOf: (server: MeshPairedServer) => ReverseControl | null;
 }) {
   const gt = useGT();
-  const servers = status.servers;
-  const updates = useAtomValue(
-    meshServerUpdatesAtom(
-      environmentId,
-      servers.map((server) => server.instanceId),
-    ),
-  );
+  const setting = useSearchableSetting();
+  const registry = useContext(RegistryContext);
+  const updates = useAtomValue(meshServerUpdatesAtom(environmentId, machines));
   const { start, pending, failures } = useMeshServerUpdate(environmentId);
-  const offered = updates.filter((entry) => meshUpdateOffered(entry.result));
+  const checking = updates.some(({ result, asked }) => meshUpdateChecking(result, asked));
+  const offered = updates.filter(({ result }) => meshUpdateOffered(result));
+  const ownFailure = failures[updateFailureKey(null)];
   return (
     <>
-      {offered.length > 1 ? (
-        <SettingsRow
-          title={gt`Paired servers`}
-          description={gt`Update every paired server that has a newer Noli.`}
-          control={
+      <SettingsRow
+        {...setting("noli-updates")}
+        description={
+          machines.length > 1
+            ? gt`Look for a newer Noli on this machine and every paired one. Nothing installs until you choose it.`
+            : gt`Look for a newer Noli. Nothing installs until you choose it.`
+        }
+        status={
+          <>
+            {status === null ? <OwnServerUpdate /> : null}
+            {ownFailure === undefined ? null : (
+              <span role="alert" className="block text-destructive">
+                {ownFailure}
+              </span>
+            )}
+          </>
+        }
+        control={
+          <div className="flex flex-wrap justify-end gap-2">
             <Button
               size="sm"
-              disabled={pending}
-              onClick={() => void start(offered.map((entry) => entry.instanceId))}
+              variant="outline"
+              disabled={checking}
+              onClick={() => checkForServerUpdates(registry, environmentId, machines)}
             >
-              {gt`Update all`}
+              {gt`Check for updates`}
             </Button>
-          }
-        />
-      ) : null}
-      {servers.map((server) => {
-        const result = updates.find((entry) => entry.instanceId === server.instanceId)?.result;
+            {/* Without a status this machine's own Update stands in this row. */}
+            {offered.length > (status === null ? 1 : 0) ? (
+              <Button
+                size="sm"
+                disabled={pending}
+                onClick={() => void start(offered.map(({ instanceId }) => instanceId))}
+              >
+                {gt`Update all`}
+              </Button>
+            ) : null}
+          </div>
+        }
+      />
+      {status?.servers.map((server) => {
+        const update = updates.find((entry) => entry.instanceId === server.instanceId);
         const failure = failures[server.instanceId];
         const reverse = reverseOf(server);
         return (
@@ -187,9 +230,11 @@ function UpdatablePairedServers({
             server={server}
             controller={reverse?.description}
             update={
-              result === undefined && failure === undefined ? undefined : (
+              update === undefined && failure === undefined ? undefined : (
                 <>
-                  {result === undefined ? null : <MeshServerUpdateText result={result} />}
+                  {update === undefined ? null : (
+                    <MeshServerUpdateText result={update.result} asked={update.asked} />
+                  )}
                   {failure === undefined ? null : (
                     <span role="alert" className="block text-destructive">
                       {failure}
@@ -201,7 +246,7 @@ function UpdatablePairedServers({
             control={
               <div className="flex flex-wrap items-start justify-end gap-2">
                 {reverse?.controls}
-                {result !== undefined && meshUpdateOffered(result) ? (
+                {update !== undefined && meshUpdateOffered(update.result) ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -343,6 +388,7 @@ export function MeshSettings() {
               : (status.error ?? gt`The Noli Mesh helper is not running on this machine.`)
           }
         />
+        <PairedServers status={null} forget={() => null} reverseOf={() => null} />
       </SettingsSection>
     );
   }
@@ -358,11 +404,14 @@ export function MeshSettings() {
         title={gt`This machine`}
         description={describeState(status)}
         status={
-          failure ? (
-            <span role="alert" className="block text-destructive">
-              {failure}
-            </span>
-          ) : null
+          <>
+            {failure ? (
+              <span role="alert" className="block text-destructive">
+                {failure}
+              </span>
+            ) : null}
+            <OwnServerUpdate />
+          </>
         }
         control={
           <div className="flex flex-wrap justify-end gap-2">

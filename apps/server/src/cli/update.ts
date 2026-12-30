@@ -11,6 +11,7 @@ import * as CliError from "effect/cli/CliError";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import * as HeadlessUpdate from "../update/HeadlessUpdate.ts";
@@ -144,6 +145,12 @@ const update = Effect.fn("update.update")(function* (input: {
   }
 });
 
+// The way out of a failed update must not depend on a policy file this build may refuse.
+const layerNoPolicy = Layer.effect(
+  ManagedPolicy.ManagedPolicy,
+  ManagedPolicy.fromDocument("", undefined),
+);
+
 export const updateCommand = Command.make("update", flags).pipe(
   Command.withDescription(
     "Update Noli installed by install.sh to the latest release, verified with Noli's signing key, and restart its service.",
@@ -173,6 +180,7 @@ export const updateCommand = Command.make("update", flags).pipe(
         ),
         Effect.provide(
           HeadlessUpdate.layer().pipe(
+            Layer.provide(input.resolve || input.rollback ? layerNoPolicy : ManagedPolicy.layer),
             Layer.provide(UserService.layer),
             Layer.provide(ProcessRunner.layer),
             Layer.provide(FetchHttpClient.layer),

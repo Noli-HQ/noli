@@ -85,6 +85,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  RefreshCwIcon,
   SquarePenIcon,
   TextSearchIcon,
   WorkflowIcon,
@@ -143,6 +144,7 @@ import { useNewProject } from "../hooks/useNewProject";
 import { useSetEnvironmentPinned } from "../hooks/useEnvironmentPin";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
+import { useCheckForUpdates } from "../mesh/useCheckForUpdates";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useEnvironmentProviders } from "../state/environments";
 import {
@@ -574,6 +576,7 @@ function OpenCommandPaletteDialog(props: {
   });
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const checkForUpdates = useCheckForUpdates();
   const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
@@ -2191,6 +2194,20 @@ function OpenCommandPaletteDialog(props: {
       await navigate({ to: "/settings" });
     },
   });
+
+  if (checkForUpdates !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:check-for-updates",
+      searchTerms: ["check for updates", "update", "upgrade", "version", "machines", "noli"],
+      title: gt`Check for updates`,
+      icon: <RefreshCwIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        checkForUpdates();
+        await navigate({ to: "/settings/connections", hash: "noli-updates" });
+      },
+    });
+  }
 
   // Every group, so an archived project's thread still opens its own settings.
   const currentProjectGroup =

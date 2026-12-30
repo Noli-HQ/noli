@@ -490,8 +490,8 @@ import {
   MeshError,
   MeshStatus,
   MeshRequestUpdateInput,
-  MeshUpdateInput,
   MeshUpdateStatus,
+  MeshUpdateStatusInput,
 } from "./mesh.ts";
 import { MeshPresence } from "./meshPresence.ts";
 import {
@@ -1174,7 +1174,7 @@ const WsServerReclaimDatabaseSpaceRpc = Rpc.make(WS_METHODS.serverReclaimDatabas
 
 /** Asks this server, or a paired one over Mesh, whether it can update and how that is going. */
 const WsMeshUpdateStatusRpc = Rpc.make(WS_METHODS.meshUpdateStatus, {
-  payload: MeshUpdateInput,
+  payload: MeshUpdateStatusInput,
   success: MeshUpdateStatus,
   error: Schema.Union([MeshError, EnvironmentAuthorizationError]),
 });
