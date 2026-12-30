@@ -74,7 +74,15 @@ import {
   type Replacement,
   sweepReplacements,
 } from "./UpdateInstall.ts";
-import { type Attempt, isJournalError, isRecoveryPhase, Journal, uuidV7 } from "./UpdateJournal.ts";
+import {
+  type Attempt,
+  isBeingReplaced,
+  isJournalError,
+  isRecoveryPhase,
+  Journal,
+  journalData,
+  uuidV7,
+} from "./UpdateJournal.ts";
 import {
   type ActiveInstall,
   appUpdateStatus,
@@ -88,6 +96,7 @@ import {
   resolveRecovery,
   UpdateState,
 } from "./UpdateState.ts";
+import { handOver, placeInstaller } from "./WindowsHandoff.ts";
 
 const { logInfo, logWarning } = makeComponentLogger("desktop-updates");
 
@@ -114,6 +123,19 @@ export class DesktopUpdates extends Context.Service<
     ) => Effect.Effect<DesktopUpdateView, DesktopUpdatesError>;
   }
 >()("@noli/desktop/updates/DesktopUpdates") {}
+
+/** Checked before a backend starts; only a Windows install is replaced while the app is closed. */
+export const isInstallBeingReplaced = Effect.gen(function* () {
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  if (environment.platform !== "win32" || !environment.isPackaged) return false;
+  const path = yield* Path.Path;
+  const env = yield* HostProcess.Environment;
+  const userData = resolveUserDataPath(path, environment);
+  const executablePath = yield* HostProcess.ExecutablePath;
+  return yield* Effect.promise(() =>
+    isBeingReplaced(executablePath, journalData(environment.platform, env, userData)),
+  );
+}).pipe(Effect.withSpan("DesktopUpdates.isInstallBeingReplaced"));
 
 interface UpdaterConfig {
   readonly feed: UpdateFeed | UpdateFetchError;
@@ -150,6 +172,11 @@ export const layer = Layer.effect(
     const argv = yield* HostProcess.Arguments;
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     const version = environment.appVersion;
+    const journalFolder = journalData(
+      environment.platform,
+      env,
+      resolveUserDataPath(path, environment),
+    );
 
     const sendToMain = (channel: string, payload: unknown) =>
       runSync(
@@ -370,7 +397,9 @@ export const layer = Layer.effect(
         replacement = yield* step("verify", () =>
           install.package === "appimage"
             ? placeAppImage(staged.path, install)
-            : placeMacApp(staged.path, install, feed.qualificationPort !== null),
+            : install.package === "nsis"
+              ? placeInstaller(staged.path, journal, install, size)
+              : placeMacApp(staged.path, install, feed.qualificationPort !== null),
         );
         if (!state.isActive(id)) return;
 
@@ -396,8 +425,9 @@ export const layer = Layer.effect(
           (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_QUIT_STOP_TIMEOUT }),
           { concurrency: "unbounded", discard: true },
         );
-        const handedOff = yield* step("install", () =>
-          handoff({
+        const switches = relaunchArguments(argv, environment.isDevelopment);
+        const handedOff = yield* step("install", async () => {
+          const recorded = await handoff({
             staged,
             replacement: replacement!,
             install,
@@ -407,8 +437,24 @@ export const layer = Layer.effect(
             fromVersion: version,
             toVersion: offer.view.version,
             redetect: () => detectInstall(current.probe).then((detected) => detected.install),
-          }),
-        ).pipe(
+          });
+          if (install.package === "nsis") {
+            await handOver({
+              ...recorded,
+              journal,
+              data: journalFolder,
+              install,
+              installer: replacement!.path,
+              switches,
+              env,
+              pid: process.pid,
+              arch: environment.processArch,
+            });
+            // The helper's now, and it removes it.
+            replacement = null;
+          }
+          return recorded;
+        }).pipe(
           Effect.tapError(() =>
             Effect.forEach(running, (instance) => instance.start, {
               concurrency: "unbounded",
@@ -418,9 +464,15 @@ export const layer = Layer.effect(
         );
 
         state.progress(id, "restarting", size);
+        if (install.package === "nsis") {
+          yield* logInfo("desktop update handed to its helper; quitting", {
+            fromVersion: version,
+            version: offer.view.version,
+          });
+          return yield* electronApp.quit;
+        }
         // The recorded attempt now fences other installers; the new build reconciles it.
         yield* Effect.promise(() => handedOff.lock.release());
-        const switches = relaunchArguments(argv, environment.isDevelopment);
         const relaunched = yield* step("relaunch", () =>
           relaunch(install, env, process.pid, switches),
         ).pipe(Effect.result);
@@ -494,13 +546,12 @@ export const layer = Layer.effect(
         executablePath,
         managedReason: offReason,
       };
-      const dataDir = resolveUserDataPath(path, environment);
       const prepared = yield* Effect.promise(async () => {
         const detected = await detectInstall(probe);
         const journal =
           detected.install === null
             ? null
-            : Journal.for(detected.install, dataDir, environment.platform);
+            : Journal.for(detected.install, journalFolder, environment.platform);
         let sweepError: string | null = null;
         if (journal !== null && detected.install !== null) {
           const install = detected.install;

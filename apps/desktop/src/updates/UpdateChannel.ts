@@ -9,16 +9,18 @@ import * as NodePath from "node:path";
 
 import type { DesktopUpdateInstallChannel } from "@noli/contracts/desktopUpdate";
 import { currentUpdateTarget, type UpdateTarget } from "@noli/shared/updateManifest";
+import { windowsUninstallerName } from "@noli/shared/windowsInstaller";
 import { msg } from "gt-i18n";
 
-import { m } from "../i18n/messages.ts";
+import { m } from "../i18n/gt.ts";
+import { readInstallLocation, windowsPathKey } from "./WindowsInstall.ts";
 
 /** The package format this build replaces in place. */
-export type UpdatePackage = "appimage" | "mac-app";
+export type UpdatePackage = "appimage" | "mac-app" | "nsis";
 
 export interface UpdateInstall {
   readonly package: UpdatePackage;
-  /** The outer AppImage file or the `.app` bundle. */
+  /** The outer AppImage file, the `.app` bundle or the Windows install folder. */
   readonly root: string;
   /** The running executable: the AppImage itself, or the binary inside `root`. */
   readonly executable: string;
@@ -36,10 +38,16 @@ export type InstallAccess =
   | "read-only-file"
   | "read-only-parent"
   | "translocated"
-  | "read-only-volume";
+  | "read-only-volume"
+  | "not-installed"
+  | "read-only-folder";
 
-export const backupName = (pkg: UpdatePackage) =>
-  pkg === "appimage" ? "previous.AppImage" : "previous.app";
+const BACKUP_NAMES: Record<UpdatePackage, string> = {
+  appimage: "previous.AppImage",
+  "mac-app": "previous.app",
+  nsis: "previous",
+};
+export const backupName = (pkg: UpdatePackage) => BACKUP_NAMES[pkg];
 
 export const channelView = (channel: UpdateChannel): DesktopUpdateInstallChannel =>
   channel.kind === "self"
@@ -75,10 +83,15 @@ export interface DetectedInstall {
 const expectedPackage = (probe: Pick<InstallProbe, "platform" | "isPackaged" | "appImagePath">) => {
   if (!probe.isPackaged) return null;
   if (probe.platform === "darwin") return "mac-app" as const;
+  if (probe.platform === "win32") return "nsis" as const;
   // A packaged Linux build without `$APPIMAGE` is the .deb or someone else's package.
   if (probe.platform === "linux" && probe.appImagePath !== null) return "appimage" as const;
   return "other" as const;
 };
+
+const NOT_INSTALLED = msg(
+  "The Noli installer did not put this copy here. Download the installer from the release page and run it.",
+);
 
 /** Pure classification, so every refusal reason is testable without an install. */
 export function classify(input: {
@@ -122,9 +135,11 @@ export function classify(input: {
   const unlocated =
     input.expected === "appimage"
       ? m(msg("Noli did not start from an outer AppImage file."))
-      : m(
-          msg`Noli did not start from its app bundle. Open ${{ bundle: "Noli.app" }}, then check again.`,
-        );
+      : input.expected === "nsis"
+        ? m(NOT_INSTALLED)
+        : m(
+            msg`Noli did not start from its app bundle. Open ${{ bundle: "Noli.app" }}, then check again.`,
+          );
   const located = input.located;
   if (located === null || located.install.package !== input.expected) {
     return { kind: "link", reason: unlocated };
@@ -166,6 +181,16 @@ export function classify(input: {
           ),
         ),
       };
+    case "read-only-folder":
+      return {
+        kind: "link",
+        reason: m(
+          msg(
+            "Your user can't change Noli's folder. Download the installer from the release page and run it.",
+          ),
+        ),
+      };
+    case "not-installed":
     case "invalid":
       return { kind: "link", reason: unlocated };
   }
@@ -256,6 +281,36 @@ export async function locateMacApp(
   return { install, access };
 }
 
+/**
+ * The folder the running Windows app was installed to. It updates itself only when the installer
+ * would replace this very copy: it goes where its registry key says, not where Noli runs.
+ */
+export async function locateNsis(
+  executablePath: string,
+  installLocation: () => Promise<string | null> = readInstallLocation,
+): Promise<{ readonly install: UpdateInstall; readonly access: InstallAccess } | null> {
+  const executable = await NodeFSP.realpath(executablePath).catch(() => null);
+  if (executable === null) return null;
+  const root = NodePath.dirname(executable);
+  const install: UpdateInstall = { package: "nsis", root, executable };
+  const uninstaller = NodePath.join(root, windowsUninstallerName(NodePath.basename(executable)));
+  const [location, missing] = await Promise.all([
+    installLocation(),
+    accessible(uninstaller, NodeFS.constants.F_OK),
+  ]);
+  if (missing !== null || location === null || windowsPathKey(location) !== windowsPathKey(root)) {
+    return { install, access: "not-installed" };
+  }
+  // Windows' access(2) reads only a file attribute; creating a file asks the folder's own rules.
+  const probe = NodePath.join(root, `.noli-update-${process.pid}`);
+  const writable = await NodeFSP.writeFile(probe, "", { flag: "wx" }).then(
+    () => true,
+    () => false,
+  );
+  if (writable) await NodeFSP.rm(probe, { force: true });
+  return { install, access: writable ? "writable" : "read-only-folder" };
+}
+
 export async function detectInstall(probe: InstallProbe): Promise<DetectedInstall> {
   const expected = expectedPackage(probe);
   const target =
@@ -263,13 +318,17 @@ export async function detectInstall(probe: InstallProbe): Promise<DetectedInstal
       ? currentUpdateTarget(probe.platform, probe.arch, "appimage")
       : probe.platform === "darwin"
         ? currentUpdateTarget(probe.platform, probe.arch, "app")
-        : null;
+        : probe.platform === "win32"
+          ? currentUpdateTarget(probe.platform, probe.arch, "nsis")
+          : null;
   const located =
     expected === "appimage" && probe.appImagePath !== null
       ? await locateAppImage(probe.appImagePath)
       : expected === "mac-app"
         ? await locateMacApp(probe.executablePath)
-        : null;
+        : expected === "nsis"
+          ? await locateNsis(probe.executablePath)
+          : null;
   const flatpak =
     probe.platform === "linux" &&
     (await NodeFSP.access("/.flatpak-info").then(

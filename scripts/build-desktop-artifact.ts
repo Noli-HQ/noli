@@ -17,6 +17,7 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
+import { WINDOWS_INSTALLER_GUID } from "@noli/shared/windowsInstaller";
 import { fromYaml } from "@noli/shared/schemaYaml";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSpawnCommand } from "@noli/shared/shell";
@@ -2898,8 +2899,14 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   }
 
   if (platform === "win") {
+    const path = yield* Path.Path;
     buildConfig.npmRebuild = false;
+    buildConfig.afterSign = yield* path.fromFileUrl(
+      new URL("./lib/windows-after-sign.ts", import.meta.url),
+    );
     buildConfig.nsis = {
+      // The id electron-builder would derive itself. The app reads the installer's keys by it.
+      guid: WINDOWS_INSTALLER_GUID,
       differentialPackage: true,
       include: "apps/desktop/resources/installer.nsh",
     };
@@ -2914,12 +2921,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     if (signed && (yield* HostProcess.Platform) === "win32") {
       winConfig.azureSignOptions = yield* AzureTrustedSigningOptionsConfig;
     } else if (signed) {
-      const path = yield* Path.Path;
       const { publisherName } = yield* AzureTrustedSigningOptionsConfig;
       const jsignHooks = yield* path.fromFileUrl(
         new URL("./lib/windows-jsign.ts", import.meta.url),
       );
-      buildConfig.afterSign = jsignHooks;
       winConfig.signtoolOptions = {
         sign: jsignHooks,
         signingHashAlgorithms: ["sha256"],

@@ -45,6 +45,8 @@
     "./shell": "./src/shell.ts",
     "./appImageRuntimeEnv": "./src/appImageRuntimeEnv.ts",
     "./windowsSystem": "./src/windowsSystem.ts",
+    "./ownerOnlyDirectory": "./src/ownerOnlyDirectory.ts",
+    "./windowsInstaller": "./src/windowsInstaller.ts",
     "./envTrampoline": "./src/envTrampoline.ts",
     "./semver": "./src/semver.ts",
     "./Net": "./src/Net.ts",

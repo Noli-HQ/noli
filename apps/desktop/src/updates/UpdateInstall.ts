@@ -170,6 +170,7 @@ const replacementPrefix = (install: UpdateInstall) =>
 
 /** Removes replacements a crash left beside the install. Call only while holding the journal lock. */
 export async function sweepReplacements(install: UpdateInstall): Promise<void> {
+  if (install.package === "nsis") return;
   const dir = NodePath.dirname(install.root);
   const prefix = replacementPrefix(install);
   const entries = await NodeFSP.readdir(dir).catch(() => []);
@@ -411,7 +412,8 @@ export interface HandoffInput {
 
 /**
  * Records the attempt and its backup, replaces the install and makes it durable. Backends must
- * already be stopped. On success the caller holds the lock until it relaunches.
+ * already be stopped. On success the caller holds the lock until it relaunches. Windows replaces
+ * nothing here: its installer runs once the app has quit (`WindowsHandoff.ts`).
  */
 export async function handoff(
   input: HandoffInput,
@@ -452,6 +454,7 @@ export async function handoff(
         false,
       );
     }
+    if (install.package === "nsis") return { lock, attempt };
     try {
       if (install.package === "appimage") await swapAppImage(input.replacement, install);
       else await swapMacApp(input.replacement, install, attempt.id);

@@ -18,7 +18,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { lock as lockFile } from "proper-lockfile";
 
 import * as ServerConfig from "../config.ts";
-import { makeOwnerOnly, WindowsTool } from "../ownerOnlyDirectory.ts";
+import { makeOwnerOnly, WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshHelper from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";

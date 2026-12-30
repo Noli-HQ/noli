@@ -20,7 +20,7 @@ import * as NodeTls from "node:tls";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import { WindowsTool } from "../ownerOnlyDirectory.ts";
+import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DockerApprovals from "./DockerApprovals.ts";

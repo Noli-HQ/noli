@@ -7,7 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 
-import { WindowsTool } from "../ownerOnlyDirectory.ts";
+import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import {
   claimEndpointFolder,
   openLoopbackEndpoint,

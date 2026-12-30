@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
-import { makeOwnerOnly } from "../ownerOnlyDirectory.ts";
+import { makeOwnerOnly } from "@noli/shared/ownerOnlyDirectory";
 import { routineSpan } from "@noli/shared/observability";
 
 const secretStoreErrorContext = {

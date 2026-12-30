@@ -10,7 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
-import { makeOwnerOnly } from "../ownerOnlyDirectory.ts";
+import { makeOwnerOnly } from "@noli/shared/ownerOnlyDirectory";
 
 // sockaddr_un holds 108 bytes on Linux and 104 on macOS, terminator included.
 const MAX_SOCKET_PATH_BYTES = 100;

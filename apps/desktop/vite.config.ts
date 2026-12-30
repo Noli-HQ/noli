@@ -138,6 +138,7 @@ export default defineConfig({
         "src/snapShot/GlobalShiftShortcutWorker.ts",
         "src/snapShot/RegionSnapShotWorker.ts",
         "src/snapShot/SnapShotAccessibilityWorker.ts",
+        "src/updates/WindowsUpdateHelper.ts",
       ],
       clean: false,
       deps: {

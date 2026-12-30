@@ -166,6 +166,7 @@
   "50a687194f208658": ["L’archive de mise à jour contient une entrée non prise en charge : ", ["path"]],
   "dff4d503a409d4d8": "L’archive de mise à jour ne contient aucun paquet d’app.",
   "71e11157b50ae163": "Noli détermine comment cette version a été installée.",
+  "45ed40120c647f7b": "Cette copie n’a pas été placée ici par l’installateur de Noli. Téléchargez l’installateur depuis la page de la version et exécutez-le.",
   "9b0842c5e418f0dd": ["Cette installation est gérée par Flatpak. Installez le paquet Flatpak de Noli avec ", ["command"], "."],
   "8056d3f249271f1f": "Il s’agit d’une version de développement ou compilée depuis les sources. Ouvrez la page de la version pour télécharger Noli.",
   "c575f1d3578e2dfc": "Cette cible d’installation ne prend pas en charge l’installation intégrée. Utilisez son gestionnaire de paquets ou la page de la version.",
@@ -176,6 +177,7 @@
   "05c5204ef28f866f": "Le dossier de l’AppImage est en lecture seule. Téléchargez la version et remplacez-le manuellement.",
   "88833a2e0e4373ef": "macOS exécute Noli depuis une copie temporaire. Déplacez Noli dans votre dossier Applications, ouvrez-le depuis cet emplacement, puis mettez-le à jour.",
   "025b2f3f3051c5c6": "Noli s’exécute depuis un volume en lecture seule, comme son image disque. Copiez Noli dans votre dossier Applications, ouvrez-le depuis cet emplacement, puis mettez-le à jour.",
+  "3f618ca873c6af2c": "Votre utilisateur ne peut pas modifier le dossier de Noli. Téléchargez l’installateur depuis la page de la version et exécutez-le.",
   "11a5d305f8a54b58": "Le flux de mises à jour a dépassé la taille de téléchargement autorisée.",
   "93508338192c0c9b": ["La dernière version n’a pas passé les vérifications de Noli (", ["code"], ")."],
   "45f8ba66a1ad6566": ["Le flux de qualification doit utiliser une seule origine ", ["origin"], "."],
@@ -222,5 +224,10 @@
   "835bcd5b51d9c724": "Le serveur intégré n’a pas terminé sa connexion en trois minutes.",
   "e79c7919adca8326": "La fenêtre de Noli n’était pas prête au bout de trois minutes.",
   "4e6e44bae0a312b8": "La tentative de récupération a changé. Consultez les détails de récupération actuels.",
-  "0c2702271118dd0b": ["Impossible d’ignorer la mise à jour interrompue : ", ["detail"]]
+  "0c2702271118dd0b": ["Impossible d’ignorer la mise à jour interrompue : ", ["detail"]],
+  "38a233541ace7fb1": ["Espace disque insuffisant pour cette mise à jour. Libérez au moins ", ["megabytes"], " Mo de plus."],
+  "f9c60ef8db39ba35": ["La mise à jour vers Noli ", ["version"], " a échoué et Noli n’a pas pu rétablir la version précédente. Une copie se trouve dans ", ["path"], ". Étapes : ", ["guide"]],
+  "2c5f64cea5de9728": "L’installateur n’a pas terminé et Noli n’a pas pu rétablir la version précédente.",
+  "9701ebb7963d763c": "Noli n’a pas pu terminer une mise à jour",
+  "c329a0b647fd4d9f": ["Impossible de démarrer la mise à jour : ", ["detail"]]
 }

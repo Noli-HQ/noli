@@ -136,7 +136,7 @@ const unsignedAppFiles: Array<string> = [];
 
 /**
  * electron-builder's `sign` hook. It is called for one file at a time, so files of the
- * unpacked app only queue here; `afterSign` signs them together before anything packs the app.
+ * unpacked app only queue here; `signQueuedAppFiles` signs them together.
  */
 export async function sign(configuration: { readonly path: string }): Promise<void> {
   if (/\/win(?:-\w+)?-unpacked\//.test(configuration.path)) {
@@ -150,7 +150,8 @@ export async function sign(configuration: { readonly path: string }): Promise<vo
   await run(signWithJsign([configuration.path]));
 }
 
-export async function afterSign(): Promise<void> {
+/** Signs what `sign` queued; `windows-after-sign.ts` calls it before anything packs the app. */
+export async function signQueuedAppFiles(): Promise<void> {
   const files = unsignedAppFiles.splice(0);
   const batches = Array.from({ length: Math.min(JSIGN_PROCESSES, files.length) }, (_, index) =>
     files.filter((_, position) => position % JSIGN_PROCESSES === index),
