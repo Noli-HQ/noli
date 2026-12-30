@@ -231,8 +231,12 @@ function UpdatablePairedServers({
     updates.some(({ result, asked }) => meshUpdateChecking(result, asked));
   const offered = updates.filter(({ result }) => meshUpdateOffered(result));
   const card = app.view === null ? null : describeOffer(app.view);
+  // One that asks for a password, or cannot be retried, is for its own button alone.
   const ownOffer =
-    card !== null && card.action !== null && canInstallDesktopUpdate(app, card.offer.id)
+    card !== null &&
+    card.action !== null &&
+    card.note === null &&
+    canInstallDesktopUpdate(app, card.offer.id)
       ? card.offer.id
       : null;
   const updateAll = async () => {
@@ -246,7 +250,8 @@ function UpdatablePairedServers({
       <SettingsRow
         {...setting("noli-updates")}
         description={
-          machines.some((machine) => machine !== null)
+          machines.some((machine) => machine !== null) &&
+          (machines.includes(null) || getDesktopUpdatesBridge() !== undefined)
             ? gt`Look for a newer Noli on this machine and every paired one. Nothing installs until you choose it.`
             : gt`Look for a newer Noli. Nothing installs until you choose it.`
         }

@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({
@@ -233,7 +234,11 @@ describe("the desktop app's own update", () => {
     vi.stubGlobal("desktopBridge", { updates });
     try {
       setup(meshStatus());
-      await using _screen = await render(<MeshSettings />);
+      await using _screen = await render(
+        <AppAtomRegistryProvider>
+          <MeshSettings />
+        </AppAtomRegistryProvider>,
+      );
       const machine = page.getByRole("group", { name: "This machine" });
       await expect.element(machine.getByText("Noli 1.1.0 is available.")).toBeVisible();
       await expect
