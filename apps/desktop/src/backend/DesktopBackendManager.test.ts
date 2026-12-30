@@ -193,6 +193,7 @@ function makeTestInstance(input: MakeInstanceInput) {
       removeControlSource: () => Effect.void,
       publishAppUpdate: () => Effect.void,
       appUpdateRequests: Stream.empty,
+      appUpdateCheckRequests: Stream.empty,
       ...input.desktopTelemetryPublisher,
     }),
     DesktopBrowserHost.layer,

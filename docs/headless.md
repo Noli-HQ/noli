@@ -92,7 +92,9 @@ The service logs, above, show why the new version did not start.
 
 ## Can I update it from another machine?
 
-Yes, from any machine paired to it. When a newer Noli is out, the bottom of the sidebar names the machine and shows **Update**. In **Settings → Environments**, each paired server under **Noli Mesh** says when a newer Noli is available and shows **Update**. **Update all** appears when more than one can update. When a connection fails because the server runs an older Noli, the notice under that machine offers **Update** as well.
+Yes, from any machine paired to it. When a newer Noli is out, the bottom of the sidebar names the machine and shows **Update**. In **Settings → Environments**, each paired server under **Noli Mesh** says when a newer Noli is available and shows **Update**. When a connection fails because the server runs an older Noli, the notice under that machine offers **Update** as well.
+
+To look for a new version now, choose **Check for updates** there, or run **Check for updates** from the command palette. This machine and every paired one ask GitHub themselves, and each row shows what its machine found, when it last checked, or why it could not. A machine answers from its last check when that ended less than a minute ago, and waits when GitHub asks it to. **Update all** then updates every machine that has a newer version, this one last. A machine that runs Noli 0.2.1 or older cannot check when asked: its row shows what it already knew, which can be up to six hours old. Update it once and it can.
 
 The server starts `noli update --yes --release <version> --base-dir <its Noli home>`, for the version you clicked, on its own, outside the service, so restarting the service does not stop it: on Linux as a systemd user unit named `noli-update-<id>`, on macOS as a one-shot launch agent `codes.noli.update.<id>`. The row then shows the update until it ends. Logs: `journalctl --user -u 'noli-update-*'` on Linux, `~/Library/Logs/codes.noli.update.log` on macOS.
 
@@ -100,6 +102,8 @@ A server that cannot update from here says why instead of showing **Update**:
 
 - it runs in a desktop app that cannot replace itself, such as a Flatpak: update the app on that machine. An AppImage or `Noli.app` updates from here, closing and reopening on that machine;
 - it was not installed with `install.sh`, or it does not run as a service: update it on that machine;
+- the release has no package for it, or it runs Windows, where Noli does not update itself yet: update it on that machine;
+- a managed policy turns updates off: it neither checks nor updates, and `noli update` refuses too;
 - an earlier update did not finish: run `noli update` on that machine for the steps above.
 
 The sidebar shows only updates that **Update** can install. Tools such as Claude Code and Codex show there too, for this machine and for every paired machine that gives you full control. Nothing installs until you choose it, and dismissing a notice hides it until the next version.

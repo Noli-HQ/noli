@@ -74,6 +74,21 @@ export class UpdateFeedError extends Schema.TaggedError<UpdateFeedError>()("Upda
 }
 
 export const isUpdateFeedError = Schema.is(UpdateFeedError);
+
+/** A failed check as a paired machine is told of it, in `MeshUpdateStatus.checkError`. */
+export function checkFailureCode(error: unknown): "unreachable" | "rate_limited" | "refused" {
+  if (!isUpdateFeedError(error)) return "refused";
+  switch (error.code) {
+    case "rate_limited":
+      return "rate_limited";
+    case "unreachable":
+    case "http_status":
+    case "interrupted":
+      return "unreachable";
+    default:
+      return "refused";
+  }
+}
 const isUpdateManifestError = Schema.is(UpdateManifestError);
 
 const feedError = (

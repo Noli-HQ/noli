@@ -54,27 +54,51 @@ describe("appUpdateStatus", () => {
     state.unresolved = false;
     state.finishCheck(1, { ok: true, offer: offer("a") });
     // Still finding out how it was installed.
-    expect(appUpdateStatus(state.view)).toMatchObject({ canInstall: false, offer: "2.0.0" });
+    expect(appUpdateStatus(state)).toMatchObject({ canInstall: false, offer: "2.0.0" });
     state.update({ install: { kind: "self", requiresAdmin: true } });
-    expect(appUpdateStatus(state.view).canInstall).toBe(false);
+    expect(appUpdateStatus(state).canInstall).toBe(false);
     state.update({ install: { kind: "self", requiresAdmin: false } });
-    expect(appUpdateStatus(state.view)).toMatchObject({ canInstall: true, attempt: null });
+    expect(appUpdateStatus(state)).toMatchObject({ canInstall: true, attempt: null });
 
     expect(state.admit("a", false, newId)._tag).toBe("Admitted");
-    expect(appUpdateStatus(state.view).attempt).toEqual({ phase: "downloading", to: "2.0.0" });
-    const before = appUpdateStatus(state.view);
+    expect(appUpdateStatus(state).attempt).toEqual({ phase: "downloading", to: "2.0.0" });
+    const before = appUpdateStatus(state);
     state.progress("install-id", "downloading", 2);
     // Each chunk is not a new status, or the pipe would carry every one.
-    expect(Equal.equals(before, appUpdateStatus(state.view))).toBe(true);
+    expect(Equal.equals(before, appUpdateStatus(state))).toBe(true);
     state.fail("install-id", installError("download", "offline"));
-    expect(appUpdateStatus(state.view).attempt).toEqual({ phase: "failed", to: "2.0.0" });
-    expect(appUpdateStatus(state.view).canInstall).toBe(true);
+    expect(appUpdateStatus(state).attempt).toEqual({ phase: "failed", to: "2.0.0" });
+    expect(appUpdateStatus(state).canInstall).toBe(true);
     // Every install is refused until that machine settles its journal, so none is offered.
     state.journalFailure("unreadable");
-    expect(appUpdateStatus(state.view).canInstall).toBe(false);
+    expect(appUpdateStatus(state).canInstall).toBe(false);
     // The journal is read before the first check, so an offer arrives after this failure.
     state.finishCheck(2, { ok: true, offer: offer("b") });
-    expect(appUpdateStatus(state.view)).toMatchObject({ canInstall: false, offer: "2.0.0" });
+    expect(appUpdateStatus(state)).toMatchObject({ canInstall: false, offer: "2.0.0" });
+  });
+});
+
+describe("appUpdateStatus of a check", () => {
+  it("keeps the last success and offer beside a failure, and says when checks are off", () => {
+    const state = new UpdateState("1.0.0", () => undefined);
+    state.finishCheck(1, { ok: true, offer: offer("a") });
+    state.finishCheck(2, {
+      ok: false,
+      message: "wait",
+      code: "rate_limited",
+      retryAtMs: 900,
+      refusedUntilMs: 600,
+    });
+    expect(appUpdateStatus(state)).toMatchObject({
+      offer: "2.0.0",
+      checkedAt: 1,
+      checkEndedAt: 2,
+      checkError: { code: "rate_limited", retryAt: 600 },
+    });
+    state.finishCheck(3, { ok: true, offer: null });
+    expect(appUpdateStatus(state)).toMatchObject({ offer: null, checkedAt: 3, checkError: null });
+    state.update({ automaticChecks: { enabled: false, lockedReason: "Acme manages updates." } });
+    expect(appUpdateStatus(state).checkError).toMatchObject({ code: "off" });
   });
 });
 

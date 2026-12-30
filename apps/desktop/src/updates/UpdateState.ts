@@ -79,7 +79,10 @@ const MESH_PHASES: Record<DesktopUpdatePhase, string> = {
 };
 
 /** What the bundled server answers a paired machine about this app's update. */
-export function appUpdateStatus(view: DesktopUpdateView): DesktopAppUpdateStatus {
+export function appUpdateStatus({
+  view,
+  lastCheck,
+}: Pick<UpdateState, "view" | "lastCheck">): DesktopAppUpdateStatus {
   const { install, offer, operation, recovery, failure } = view;
   return {
     version: 1,
@@ -102,8 +105,15 @@ export function appUpdateStatus(view: DesktopUpdateView): DesktopAppUpdateStatus
           : failure !== null && failure.version !== null
             ? { phase: failure.retryable ? "failed" : "interrupted", to: failure.version }
             : null,
+    checking: view.checking,
+    checkedAt: lastCheck.succeededMs,
+    checkEndedAt: view.checkedMs,
+    checkError: view.automaticChecks.lockedReason === null ? lastCheck.error : CHECKS_OFF,
   };
 }
+
+/** The managed policy decides, so no check runs even when asked for. */
+const CHECKS_OFF = { code: "off", retryAt: null };
 
 /**
  * Installs the release a paired machine's user clicked, and only while it is still the one this
@@ -124,6 +134,11 @@ export const installRequestedRelease = Effect.fn("UpdateState.installRequestedRe
 export class UpdateState {
   view: DesktopUpdateView;
   offer: DiscoveredOffer | null = null;
+  /** What paired machines are told of checks; the view words the same for this window. */
+  lastCheck: {
+    readonly succeededMs: number | null;
+    readonly error: DesktopAppUpdateStatus["checkError"];
+  } = { succeededMs: null, error: null };
   /** False until startup detection finishes, and while updates are off. */
   available = false;
   /** Installs stay refused until the journal is read and any attempt is resolved. */
@@ -177,9 +192,20 @@ export class UpdateState {
     nowMs: number,
     result:
       | { readonly ok: true; readonly offer: DiscoveredOffer | null }
-      | { readonly ok: false; readonly message: string; readonly retryAtMs: number },
+      | {
+          readonly ok: false;
+          readonly message: string;
+          readonly code: string;
+          readonly retryAtMs: number;
+          /** Set when the feed itself named a time to come back. */
+          readonly refusedUntilMs: number | null;
+        },
   ): void {
     if (!result.ok) {
+      this.lastCheck = {
+        ...this.lastCheck,
+        error: { code: result.code, retryAt: result.refusedUntilMs },
+      };
       this.update({
         checking: false,
         checkedMs: nowMs,
@@ -189,6 +215,7 @@ export class UpdateState {
     }
     const changed = this.view.offer?.id !== result.offer?.view.id;
     this.offer = result.offer;
+    this.lastCheck = { succeededMs: nowMs, error: null };
     this.update({
       checking: false,
       checkedMs: nowMs,

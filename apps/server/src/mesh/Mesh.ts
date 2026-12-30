@@ -215,7 +215,11 @@ export class Mesh extends Context.Service<
       machine?: EnvironmentMachineKind,
     ) => Effect.Effect<MeshRoute, MeshError>;
     /** Whether a paired server can update itself, and how its update is going. */
-    readonly updateStatus: (instanceId: string) => Effect.Effect<MeshUpdateStatus, MeshError>;
+    readonly updateStatus: (
+      instanceId: string,
+      /** Have it look for a release now, and answer without waiting for that. */
+      check?: boolean,
+    ) => Effect.Effect<MeshUpdateStatus, MeshError>;
     /** Tells a paired server to update itself; answers once its update has started. */
     readonly requestUpdate: (
       instanceId: string,
@@ -684,9 +688,10 @@ const make = Effect.gen(function* () {
   const update = Effect.fnUntraced(function* (
     instanceId: string,
     method: "GET" | "POST",
-    body?: string,
+    options: { readonly body?: string | undefined; readonly check?: boolean | undefined } = {},
   ) {
-    const response = yield* exchange(instanceId, method, MESH_UPDATE_PATH, body);
+    const path = options.check === true ? `${MESH_UPDATE_PATH}?check=1` : MESH_UPDATE_PATH;
+    const response = yield* exchange(instanceId, method, path, options.body);
     // A 409 carries the status too: the server did not start an update, and the status says why.
     if (response.status === 200 || response.status === 202 || response.status === 409) {
       return yield* decodeUpdateStatus(response.body).pipe(
@@ -732,15 +737,13 @@ const make = Effect.gen(function* () {
       // Fleet sync is the only caller: its own requests must not wake it again.
       return yield* exchange(instanceId, "POST", path, body, limits, false, lane);
     }),
-    updateStatus: Effect.fn("Mesh.updateStatus")(function* (instanceId) {
-      return yield* update(instanceId, "GET");
+    updateStatus: Effect.fn("Mesh.updateStatus")(function* (instanceId, check) {
+      return yield* update(instanceId, "GET", { check });
     }),
     requestUpdate: Effect.fn("Mesh.requestUpdate")(function* (instanceId, release) {
-      return yield* update(
-        instanceId,
-        "POST",
-        release === undefined ? undefined : encodeUpdateRequest({ release }),
-      );
+      return yield* update(instanceId, "POST", {
+        body: release === undefined ? undefined : encodeUpdateRequest({ release }),
+      });
     }),
   });
 });

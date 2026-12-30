@@ -76,6 +76,8 @@ export class DesktopTelemetryPublisher extends Context.Service<
     readonly publishAppUpdate: (status: DesktopAppUpdateStatus) => Effect.Effect<void>;
     /** The releases a bundled server was asked, from a paired machine, to have installed. */
     readonly appUpdateRequests: Stream.Stream<string>;
+    /** Each time a paired machine's user asked whether there is a newer app. */
+    readonly appUpdateCheckRequests: Stream.Stream<void>;
   }
 >()("@noli/desktop/telemetry/DesktopTelemetryPublisher") {}
 
@@ -183,6 +185,7 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
   const sequence = yield* Ref.make(0);
   const appUpdate = yield* SubscriptionRef.make(Option.none<DesktopAppUpdateStatus>());
   const appUpdateRequests = yield* PubSub.sliding<string>(1);
+  const appUpdateCheckRequests = yield* PubSub.sliding<void>(1);
 
   const offer = (event: PowerEvent): void => {
     Queue.offerUnsafe(powerEvents, event);
@@ -375,6 +378,8 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
         return shell.showItemInFolder(message.path);
       case "installAppUpdate":
         return PubSub.publish(appUpdateRequests, message.release).pipe(Effect.asVoid);
+      case "checkAppUpdate":
+        return PubSub.publish(appUpdateCheckRequests, undefined).pipe(Effect.asVoid);
       case "serverReady":
         return Effect.void;
     }
@@ -434,6 +439,7 @@ export const make = Effect.fn("desktop.telemetryPublisher.make")(function* () {
       yield* SubscriptionRef.set(appUpdate, Option.some(status));
     }),
     appUpdateRequests: Stream.fromPubSub(appUpdateRequests),
+    appUpdateCheckRequests: Stream.fromPubSub(appUpdateCheckRequests),
   });
 });
 

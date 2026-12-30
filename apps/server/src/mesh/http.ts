@@ -209,7 +209,10 @@ export const layerUpdateRoutes = Layer.mergeAll(
     Effect.gen(function* () {
       const refused = yield* updateRefusal();
       if (Option.isSome(refused)) return refused.value;
-      const status = yield* (yield* HeadlessUpdate.HeadlessUpdate).meshStatus;
+      const { url } = yield* HttpServerRequest.HttpServerRequest;
+      const check = new URL(url, "http://mesh.invalid").searchParams.get("check") === "1";
+      const updates = yield* HeadlessUpdate.HeadlessUpdate;
+      const status = yield* check ? updates.meshCheck : updates.meshStatus;
       return HttpServerResponse.jsonUnsafe(status, { headers: NO_STORE });
     }),
   ),

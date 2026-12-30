@@ -6,7 +6,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 
-import { followUpdate } from "./followUpdate";
+import { followUpdate, updateInOrder } from "./followUpdate";
 
 const status = (phase: string | null, version = "1.0.0"): MeshUpdateStatus => ({
   v: 1,
@@ -59,6 +59,27 @@ describe("followUpdate", () => {
       }),
   );
 
+  it.effect("asks for a check once and follows it to its answer, or gives up on a silence", () =>
+    Effect.gen(function* () {
+      const checking: MeshUpdateStatus = { ...status(null), checking: true };
+      const answer: MeshUpdateStatus = { ...status(null), checkedAt: 1 };
+      const followCheck = (server: ReturnType<typeof script>) =>
+        followUpdate({
+          first: Effect.succeed(checking),
+          ask: server.ask,
+          known: null,
+          whenVisible: Effect.void,
+          refused: () => false,
+        }).pipe(Stream.runCollect, Effect.result, Effect.forkChild);
+      const found = yield* followCheck(script(checking, answer));
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Fiber.join(found)).toMatchObject({ success: [checking, checking, answer] });
+      const silent = yield* followCheck(script("away"));
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Fiber.join(silent)).toMatchObject({ _tag: "Failure" });
+    }),
+  );
+
   it.effect("ends when the server keeps refusing this device", () =>
     Effect.gen(function* () {
       const server = script("refused");
@@ -80,4 +101,19 @@ describe("followUpdate", () => {
       expect(yield* Fiber.join(fiber)).toMatchObject({ _tag: "Failure", failure: "away" });
     }),
   );
+});
+
+describe("updateInOrder", () => {
+  it("updates this machine only after every paired one has answered", async () => {
+    const order: Array<string | null> = [];
+    const slow = Promise.withResolvers<void>();
+    const done = updateInOrder([null, "slow", "quick"], async (machine) => {
+      if (machine === "slow") await slow.promise;
+      order.push(machine);
+    });
+    slow.resolve();
+    await done;
+    expect(order.at(-1)).toBe(null);
+    expect(order).toHaveLength(3);
+  });
 });

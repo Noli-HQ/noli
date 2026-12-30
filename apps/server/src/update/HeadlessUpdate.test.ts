@@ -25,7 +25,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import type { ManagedPolicyDocument } from "@noli/contracts/managedPolicy";
+
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import * as HeadlessUpdate from "./HeadlessUpdate.ts";
@@ -130,6 +133,7 @@ interface FixtureOptions {
   readonly executable?: "installed" | "elsewhere" | "package";
   /** The system the server runs on; the release has a package for both. */
   readonly system?: "linux" | "darwin";
+  readonly policy?: ManagedPolicyDocument;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -157,7 +161,21 @@ async function fixture(options: FixtureOptions = {}) {
 
   const served = { version: "1.0.0" };
   const routes = new Map<string, () => Buffer>();
-  const server = NodeHttp.createServer((request, response) => {
+  /** How the release feed answers, and how often it was asked for the latest release. */
+  const feed: {
+    asked: number;
+    opens: Promise<void> | undefined;
+    refusal: { readonly status: number; readonly headers?: Record<string, string> } | undefined;
+  } = { asked: 0, opens: undefined, refusal: undefined };
+  const server = NodeHttp.createServer(async (request, response) => {
+    if (request.url === latestPath) {
+      feed.asked += 1;
+      await feed.opens;
+      if (feed.refusal !== undefined) {
+        response.writeHead(feed.refusal.status, feed.refusal.headers).end();
+        return;
+      }
+    }
     if (request.url === "/.well-known/noli/environment") {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ serverVersion: served.version }));
@@ -223,7 +241,8 @@ async function fixture(options: FixtureOptions = {}) {
     }),
   );
   const path = (url: string) => new URL(url).pathname;
-  routes.set(path(urls.latestRelease), () => release);
+  const latestPath = path(urls.latestRelease);
+  routes.set(latestPath, () => release);
   routes.set(path(urls.asset(TAG, MANIFEST_ASSET)), () => manifest);
   routes.set(path(urls.asset(TAG, ARCHIVE)), () => archive);
   routes.set(path(urls.asset(TAG, DARWIN_ARCHIVE)), () => archive);
@@ -311,6 +330,7 @@ async function fixture(options: FixtureOptions = {}) {
           Layer.provide(layerRunner),
           Layer.provide(FetchHttpClient.layer),
           Layer.provide(ServerConfig.layerTest(root, baseDir)),
+          Layer.provide(ManagedPolicy.layerTest(options.policy)),
           Layer.provide(NodeServices.layer),
         ),
       ),
@@ -334,7 +354,7 @@ async function fixture(options: FixtureOptions = {}) {
   const comeUp = () => {
     served.version = current();
   };
-  return { home, lib, baseDir, calls, detached, provide, comeUp };
+  return { home, lib, baseDir, calls, detached, provide, comeUp, feed };
 }
 
 const listing = (lib: string) => NodeFS.readdirSync(lib).toSorted();
@@ -360,6 +380,107 @@ const update = (updates: HeadlessUpdate.HeadlessUpdate["Service"], steps: Array<
         : updates.install(offer, (step) => Effect.sync(() => steps.push(step))),
     ),
   );
+
+/** The status once the check it reports has ended. Each yield lets the feed's sockets run. */
+const checked = (updates: HeadlessUpdate.HeadlessUpdate["Service"]) =>
+  updates.meshStatus.pipe(
+    Effect.tap(Effect.yieldNow),
+    Effect.repeat({ while: (status) => status.checking === true }),
+  );
+
+describe("a release check a paired machine asks for", () => {
+  it.effect("is answered before the feed is, shared, and not repeated within a minute", () =>
+    Effect.gen(function* () {
+      const { provide, feed } = yield* Effect.promise(() => fixture());
+      const open = Promise.withResolvers<void>();
+      feed.opens = open.promise;
+      yield* provide((updates) =>
+        Effect.gen(function* () {
+          const first = yield* updates.meshCheck;
+          expect(first).toMatchObject({ canUpdate: true, checking: true });
+          expect(first).not.toHaveProperty("offer");
+          expect(yield* updates.meshCheck).toMatchObject({ checking: true });
+          expect(yield* updates.meshStatus).toMatchObject({ checking: true });
+
+          open.resolve();
+          const answer = yield* checked(updates);
+          expect(answer).toMatchObject({ offer: { version: "2.0.0" }, checkedAt: 0 });
+          expect(answer).not.toHaveProperty("checkError");
+          expect(feed.asked).toBe(1);
+
+          yield* TestClock.adjust("59 seconds");
+          expect(yield* updates.meshCheck).toEqual(answer);
+          yield* TestClock.adjust("1 second");
+          yield* updates.meshCheck;
+          yield* checked(updates);
+          expect(feed.asked).toBe(2);
+        }),
+      );
+    }),
+  );
+
+  it.effect("says why it failed, keeps the last offer and waits as long as GitHub asks", () =>
+    Effect.gen(function* () {
+      const { provide, feed } = yield* Effect.promise(() => fixture());
+      yield* provide((updates) =>
+        Effect.gen(function* () {
+          yield* updates.meshCheck;
+          yield* checked(updates);
+
+          feed.refusal = { status: 503 };
+          yield* TestClock.adjust("1 minute");
+          yield* updates.meshCheck;
+          const failed = yield* checked(updates);
+          expect(failed).toMatchObject({
+            offer: { version: "2.0.0" },
+            checkedAt: 0,
+            checkError: { code: "unreachable" },
+          });
+          // A failure counts as a check that just ended.
+          expect(yield* updates.meshCheck).toEqual(failed);
+          expect(feed.asked).toBe(2);
+
+          feed.refusal = { status: 429, headers: { "retry-after": "600" } };
+          yield* TestClock.adjust("1 minute");
+          yield* updates.meshCheck;
+          expect(yield* checked(updates)).toMatchObject({
+            checkError: { code: "rate_limited", retryAt: 720_000 },
+          });
+          yield* TestClock.adjust("9 minutes");
+          yield* updates.meshCheck;
+          yield* updates.meshStatus;
+          expect(feed.asked).toBe(3);
+          feed.refusal = undefined;
+          yield* TestClock.adjust("1 minute");
+          yield* updates.meshCheck;
+          expect(yield* checked(updates)).not.toHaveProperty("checkError");
+        }),
+      );
+    }),
+  );
+
+  it.effect("neither checks nor installs where the managed policy turns updates off", () =>
+    Effect.gen(function* () {
+      const { provide, feed, detached } = yield* Effect.promise(() =>
+        fixture({
+          policy: { schemaVersion: 1, organization: "Acme", limits: { updates: { mode: "off" } } },
+        }),
+      );
+      yield* provide((updates) =>
+        Effect.gen(function* () {
+          const off = { canUpdate: false, reason: "managed", checkError: { code: "off" } };
+          expect(yield* updates.meshCheck).toMatchObject(off);
+          expect(yield* updates.startDetached("2.0.0")).toMatchObject(off);
+          expect(yield* updates.check.pipe(Effect.flip)).toMatchObject({
+            _tag: "HeadlessUpdateManagedError",
+          });
+        }),
+      );
+      expect(feed.asked).toBe(0);
+      expect(detached).toEqual([]);
+    }),
+  );
+});
 
 describe("HeadlessUpdate", () => {
   it.effect("extends the health check only while startup is in progress, with a deadline", () =>

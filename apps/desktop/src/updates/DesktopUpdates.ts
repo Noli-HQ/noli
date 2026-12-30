@@ -166,7 +166,7 @@ export const layer = Layer.effect(
     let published: DesktopAppUpdateStatus | null = null;
     const state = new UpdateState(version, (view) => {
       sendToMain(UPDATES_STATE_CHANNEL, view);
-      const status = appUpdateStatus(view);
+      const status = appUpdateStatus({ view, lastCheck: state.lastCheck });
       // Each downloaded chunk changes the view; a paired machine only follows the phases.
       if (published !== null && Equal.equals(published, status)) return;
       published = status;
@@ -264,7 +264,12 @@ export const layer = Layer.effect(
           state.finishCheck(now, {
             ok: false,
             message: result.failure.message,
+            code: result.failure.code,
             retryAtMs: now + wait,
+            refusedUntilMs:
+              result.failure.retryAfterMs === null
+                ? null
+                : now + Math.min(result.failure.retryAfterMs, CADENCE_MS),
           });
           delay = Duration.millis(wait);
         }
@@ -584,6 +589,26 @@ export const layer = Layer.effect(
       return { ok: true } as const;
     });
 
+    const check = Effect.gen(function* () {
+      const started = state.requestCheck(
+        yield* Ref.get(desktopState.quitting),
+        config?.offReason ?? null,
+      );
+      if (isDesktopUpdatesError(started)) return yield* started;
+      if (started) yield* Queue.offer(checkRequests, undefined);
+      return state.view;
+    });
+
+    // A check that cannot run still answers, or the paired machine would wait for one.
+    yield* publisher.appUpdateCheckRequests.pipe(
+      Stream.runForEach(() =>
+        check.pipe(
+          Effect.catch(() => publisher.publishAppUpdate(appUpdateStatus(state))),
+          Effect.asVoid,
+        ),
+      ),
+      Effect.forkScoped,
+    );
     yield* publisher.appUpdateRequests.pipe(
       Stream.runForEach((release) =>
         installRequestedRelease(release, state, install).pipe(
@@ -604,15 +629,7 @@ export const layer = Layer.effect(
 
     return DesktopUpdates.of({
       getState: Effect.sync(() => state.view),
-      check: Effect.gen(function* () {
-        const started = state.requestCheck(
-          yield* Ref.get(desktopState.quitting),
-          config?.offReason ?? null,
-        );
-        if (isDesktopUpdatesError(started)) return yield* started;
-        if (started) yield* Queue.offer(checkRequests, undefined);
-        return state.view;
-      }),
+      check,
       install,
       resolveRecovery: Effect.fn("DesktopUpdates.resolveRecovery")(function* (attemptId) {
         return yield* resolveRecovery(state, config?.journal ?? null, attemptId);

@@ -546,7 +546,8 @@ export type DesktopShellEnvironmentSnapshot = typeof DesktopShellEnvironmentSnap
 
 /**
  * The desktop app's own updater, as the server it bundles answers for it on `/api/mesh/update`:
- * `offer` and `attempt` mean what they mean in `MeshUpdateStatus`.
+ * `offer`, `attempt`, `checking`, `checkedAt` and `checkError` mean what they mean in
+ * `MeshUpdateStatus`.
  */
 export const DesktopAppUpdateStatus = Schema.Struct({
   version: Schema.Literal(1),
@@ -555,6 +556,13 @@ export const DesktopAppUpdateStatus = Schema.Struct({
   canInstall: Schema.Boolean,
   offer: Schema.NullOr(Schema.String),
   attempt: Schema.NullOr(Schema.Struct({ phase: Schema.String, to: Schema.String })),
+  checking: Schema.Boolean,
+  checkedAt: Schema.NullOr(Schema.Number),
+  /** When the last check ended, whatever its result. */
+  checkEndedAt: Schema.NullOr(Schema.Number),
+  checkError: Schema.NullOr(
+    Schema.Struct({ code: Schema.String, retryAt: Schema.NullOr(Schema.Number) }),
+  ),
 });
 export type DesktopAppUpdateStatus = typeof DesktopAppUpdateStatus.Type;
 /** Why Electron reports that the main window's renderer process is gone. */
@@ -624,8 +632,15 @@ export const DesktopTelemetryInstallAppUpdate = Schema.Struct({
 });
 export type DesktopTelemetryInstallAppUpdate = typeof DesktopTelemetryInstallAppUpdate.Type;
 
+/** A paired machine's user asked whether there is a newer app; it answers with `appUpdate`. */
+export const DesktopTelemetryCheckAppUpdate = Schema.Struct({
+  version: Schema.Literal(1),
+  type: Schema.Literal("checkAppUpdate"),
+});
+
 export const DesktopTelemetryControlMessage = Schema.Union([
   DesktopTelemetryInstallAppUpdate,
+  DesktopTelemetryCheckAppUpdate,
   DesktopTelemetryServerReady,
   DesktopTelemetryRevealItemInFolder,
   DesktopTelemetrySetDiagnosticsDemand,

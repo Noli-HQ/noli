@@ -60,17 +60,33 @@ const acceptedFamily = Atom.family((key: string) =>
   Atom.make<MeshUpdateStatus | null>(null).pipe(Atom.withLabel(`mesh:update-accepted:${key}`)),
 );
 
-/** A server's update status, followed while its update runs; see `followUpdate`. */
+/** A click asked this server to look for a release, and no ask has carried that yet. */
+const checkDueFamily = Atom.family((key: string) =>
+  Atom.make(false).pipe(Atom.keepAlive, Atom.withLabel(`mesh:update-check-due:${key}`)),
+);
+
+/** The servers a click in this window had look for a release. */
+const checksAskedAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mesh:update-checks-asked"),
+);
+
+/** A server's update status, followed while its update or check runs; see `followUpdate`. */
 const serverUpdateFamily = Atom.family((key: string) => {
   const [environmentId = "", instanceId = ""] = key.split(KEY_DELIMITER);
   return Atom.make((get) => {
     const known = get.registry.get(acceptedFamily(key));
     if (known !== null) get.registry.set(acceptedFamily(key), null);
-    return followUpdate({
-      ask: meshUpdateStatus.run(get.registry, {
+    const checkDue = get.registry.get(checkDueFamily(key));
+    if (checkDue) get.registry.set(checkDueFamily(key), false);
+    const ask = (check: boolean) =>
+      meshUpdateStatus.run(get.registry, {
         environmentId: environmentId as EnvironmentId,
-        input: instanceId === "" ? {} : { instanceId },
-      }),
+        input: { ...(instanceId === "" ? {} : { instanceId }), ...(check ? { check } : {}) },
+      });
+    return followUpdate({
+      ask: ask(false),
+      ...(checkDue ? { first: ask(true) } : {}),
       known,
       whenVisible,
       refused: isUpdateRefusal,
@@ -93,6 +109,30 @@ export function followServerUpdate(
   registry.set(acceptedFamily(key), accepted);
   registry.refresh(serverUpdateFamily(key));
 }
+
+/**
+ * Has each server look for a release now; `null` is `environmentId` itself. A status nothing shows
+ * yet carries the request when it is first shown.
+ */
+export function checkForServerUpdates(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  instanceIds: ReadonlyArray<string | null>,
+): void {
+  const keys = instanceIds.map((instanceId) => updateKey(environmentId, instanceId));
+  registry.set(checksAskedAtom, new Set([...registry.get(checksAskedAtom), ...keys]));
+  for (const key of keys) {
+    registry.set(checkDueFamily(key), true);
+    registry.refresh(serverUpdateFamily(key));
+  }
+}
+
+const checkAskedFamily = Atom.family((key: string) =>
+  Atom.make((get) => get(checksAskedAtom).has(key)).pipe(Atom.withLabel("mesh:update-check-asked")),
+);
+/** Whether a click in this window had the server look for a release. */
+export const serverCheckAskedAtom = (environmentId: EnvironmentId, instanceId: string | null) =>
+  checkAskedFamily(updateKey(environmentId, instanceId));
 
 /**
  * While something shows it, asks for the status again every 35 minutes that the window is visible,
@@ -144,16 +184,27 @@ export const meshServerUpdateRecheckAtom = Atom.family(
 
 /** Every listed server's update status in one subscription, for "Update all". */
 const serverUpdatesFamily = Atom.family((key: string) => {
-  const [environmentId = "", ...instanceIds] = key.split(KEY_DELIMITER);
+  const [environmentId = "", ...ids] = key.split(KEY_DELIMITER);
   return Atom.make((get) =>
-    instanceIds.map((instanceId) => ({
-      instanceId,
-      result: get(meshServerUpdateAtom(environmentId as EnvironmentId, instanceId)),
-    })),
+    ids.map((id) => {
+      const instanceId = id === "" ? null : id;
+      const of = environmentId as EnvironmentId;
+      return {
+        instanceId,
+        result: get(meshServerUpdateAtom(of, instanceId)),
+        asked: get(serverCheckAskedAtom(of, instanceId)),
+      };
+    }),
   ).pipe(Atom.withLabel("mesh:updates"));
 });
 
+/** `null` among the ids is `environmentId` itself. Without an environment there is nothing to ask. */
 export const meshServerUpdatesAtom = (
-  environmentId: EnvironmentId,
-  instanceIds: ReadonlyArray<string>,
-) => serverUpdatesFamily([environmentId, ...instanceIds].join(KEY_DELIMITER));
+  environmentId: EnvironmentId | null,
+  instanceIds: ReadonlyArray<string | null>,
+) =>
+  serverUpdatesFamily(
+    environmentId === null
+      ? ""
+      : [environmentId, ...instanceIds.map((id) => id ?? "")].join(KEY_DELIMITER),
+  );

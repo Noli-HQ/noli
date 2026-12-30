@@ -194,6 +194,10 @@ describe("DesktopTelemetryPublisher", () => {
           canInstall: true,
           offer: "2.0.0",
           attempt: null,
+          checking: false,
+          checkedAt: 1,
+          checkEndedAt: 1,
+          checkError: null,
         } as const;
         yield* publisher.publishAppUpdate(appUpdate);
         const published = yield* publisher.encoded.pipe(
@@ -210,6 +214,13 @@ describe("DesktopTelemetryPublisher", () => {
           release: "2.0.0",
         });
         assert.deepEqual(yield* Fiber.join(asked), Option.some("2.0.0"));
+        const askedCheck = yield* publisher.appUpdateCheckRequests.pipe(
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+        yield* publisher.handleControlForSource("primary", { version: 1, type: "checkAppUpdate" });
+        assert.isTrue(Option.isSome(yield* Fiber.join(askedCheck)));
 
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(Effect.forkDetach);
         yield* Effect.yieldNow;

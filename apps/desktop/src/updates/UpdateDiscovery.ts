@@ -22,13 +22,18 @@ export class UpdateFetchError extends Schema.TaggedError<UpdateFetchError>()("Up
   message: Schema.String,
   /** The server asked to wait this long before checking again. */
   retryAfterMs: Schema.NullOr(Schema.Number),
+  /** What a paired machine is told: `UpdateFeed.checkFailureCode`. */
+  code: Schema.String,
 }) {}
 
 export const isUpdateFetchError = Schema.is(UpdateFetchError);
 const isUpdateManifestError = Schema.is(UpdateManifestError);
 
-export const fetchError = (message: string, retryAfterMs: number | null = null) =>
-  new UpdateFetchError({ message, retryAfterMs });
+export const fetchError = (
+  message: string,
+  retryAfterMs: number | null = null,
+  code: string = "refused",
+) => new UpdateFetchError({ message, retryAfterMs, code });
 
 export const overLimitMessage = () => m(msg("The update feed exceeded the allowed download size."));
 
@@ -65,7 +70,9 @@ function feedMessage(error: UpdateFeed.UpdateFeedError): string {
 
 /** Rewords a shared feed failure; anything else passes through. */
 const translated = (error: unknown) =>
-  UpdateFeed.isUpdateFeedError(error) ? fetchError(feedMessage(error), error.retryAfterMs) : error;
+  UpdateFeed.isUpdateFeedError(error)
+    ? fetchError(feedMessage(error), error.retryAfterMs, UpdateFeed.checkFailureCode(error))
+    : error;
 
 /** 15 minutes doubling per failure, capped at 6 hours and never shorter than the server asked. */
 export function retryDelayMs(failures: number, retryAfterMs: number | null): number {

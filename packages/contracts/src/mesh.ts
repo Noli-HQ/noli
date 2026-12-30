@@ -229,6 +229,17 @@ export const MeshUpdateInput = Schema.Struct({ instanceId: Schema.optionalKey(Sc
 export type MeshUpdateInput = typeof MeshUpdateInput.Type;
 
 /**
+ * What `mesh.updateStatus` takes. `check` asks for a release check now and does not wait for it.
+ * Over Mesh it travels as `GET /api/mesh/update?check=1`, never in a `POST` body: released servers
+ * drop fields they do not know, and a `POST` without a release installs what is offered.
+ */
+export const MeshUpdateStatusInput = Schema.Struct({
+  ...MeshUpdateInput.fields,
+  check: Schema.optionalKey(Schema.Boolean),
+});
+export type MeshUpdateStatusInput = typeof MeshUpdateStatusInput.Type;
+
+/**
  * The version whose Update was clicked. A server that offers another one by then starts nothing
  * and answers with the new offer. Older controllers name none and get what is offered.
  */
@@ -295,7 +306,8 @@ export const MeshUpdateStatus = Schema.Struct({
   canUpdate: Schema.Boolean,
   /**
    * Why it cannot: `desktop`, `not_installed`, `package_manager` (the `.deb`; apt replaces it),
-   * `no_service`, `unsupported_platform`, `unresolved`.
+   * `no_service`, `unsupported_platform`, `unresolved`, `managed` (the policy turns updates off),
+   * `no_package` (the release has none for this machine).
    */
   reason: Schema.optionalKey(Schema.String),
   /** A newer release: this server can install it, or with `reason`, it is what it is missing. */
@@ -308,6 +320,20 @@ export const MeshUpdateStatus = Schema.Struct({
   attempt: Schema.optionalKey(Schema.Struct({ phase: Schema.String, to: Schema.String })),
   /** The desktop app runs this server and updates it, so `noli update` does not apply there. */
   desktop: Schema.optionalKey(Schema.Boolean),
+  /**
+   * A release check runs now; ask again for its answer. A server that has none of `checking`,
+   * `checkedAt` and `checkError`, and no `attempt`, is too old to check when asked.
+   */
+  checking: Schema.optionalKey(Schema.Boolean),
+  /** When the last successful check ended, epoch ms. */
+  checkedAt: Schema.optionalKey(Schema.Number),
+  /**
+   * The last check failed: `unreachable`, `rate_limited` or `refused` (the release did not pass
+   * Noli's checks); or none runs here, `off`. The asking machine words it.
+   */
+  checkError: Schema.optionalKey(
+    Schema.Struct({ code: Schema.String, retryAt: Schema.optionalKey(Schema.Number) }),
+  ),
 });
 export type MeshUpdateStatus = typeof MeshUpdateStatus.Type;
 
@@ -320,6 +346,13 @@ const FINAL_UPDATE_PHASES: Record<string, true> = {
 /** An update is running on that server: worth asking again until it ends. */
 export const meshUpdateRunning = (status: MeshUpdateStatus) =>
   status.attempt !== undefined && !Object.hasOwn(FINAL_UPDATE_PHASES, status.attempt.phase);
+
+/** The server says how its release checks stand; one too old to check when asked does not. */
+export const meshUpdateNamesCheck = (status: MeshUpdateStatus) =>
+  status.checking !== undefined ||
+  status.checkedAt !== undefined ||
+  status.checkError !== undefined ||
+  status.attempt !== undefined;
 
 /**
  * The QR pairing hint names this machine for a phone's discovery; it never pairs, and the emoji
