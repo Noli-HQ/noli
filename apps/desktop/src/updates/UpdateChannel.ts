@@ -13,7 +13,7 @@ import { windowsUninstallerName } from "@noli/shared/windowsInstaller";
 import { msg } from "gt-i18n";
 
 import { m } from "../i18n/gt.ts";
-import { readInstallLocation, windowsPathKey } from "./WindowsInstall.ts";
+import { readInstallLocation, retryBusy, windowsPathKey } from "./WindowsInstall.ts";
 
 /** The package format this build replaces in place. */
 export type UpdatePackage = "appimage" | "mac-app" | "nsis";
@@ -310,11 +310,13 @@ export async function locateNsis(
   }
   // Windows' access(2) reads only a file attribute; creating a file asks the folder's own rules.
   const probe = NodePath.join(root, `.noli-update-${process.pid}`);
-  const writable = await NodeFSP.writeFile(probe, "", { flag: "wx" }).then(
-    () => true,
-    () => false,
-  );
-  if (writable) await NodeFSP.rm(probe, { force: true });
+  const writable = await NodeFSP.writeFile(probe, "", { flag: "wx" })
+    // A folder whose files cannot be removed cannot be updated either.
+    .then(() => retryBusy(() => NodeFSP.rm(probe, { force: true })))
+    .then(
+      () => true,
+      () => false,
+    );
   return { install, access: writable ? "writable" : "read-only-folder" };
 }
 
