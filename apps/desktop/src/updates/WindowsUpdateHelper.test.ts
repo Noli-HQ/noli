@@ -161,6 +161,8 @@ describe("runHelper", () => {
     // Ending the folder's programs can miss one that Windows does not let it open.
     ["the old app still runs", [false, false], true, "Open it"],
     ["another program of the old app stays", [false, true], false, "start Noli.exe app 1.0.0"],
+    // It looked at the lock just before the helper took it.
+    ["a second Noli stays", [true], false, "start Noli.exe app 1.0.0"],
   ])("replaces nothing while %s", async (_, exits, endsPrograms, said) => {
     const { root, log, host, input } = await handedOff(replaceWith());
     const answers = [...exits];
@@ -179,7 +181,9 @@ describe("runHelper", () => {
     ["the installer cannot be ended", { code: null, ended: false }, true],
   ])("keeps the backup and starts nothing when %s", async (_, end, endsPrograms) => {
     const { journal, log, host, input } = await handedOff(async () => end);
-    await runHelper(input, { ...host, endProcessesIn: () => endsPrograms });
+    // Nothing keeps the installer from running; it is what comes after it that does not end.
+    let asked = 0;
+    await runHelper(input, { ...host, endProcessesIn: () => asked++ === 0 || endsPrograms });
     expect(log.at(-1)).toBe("Restore it");
     expect(log.filter((entry) => entry.startsWith("start"))).toEqual([]);
     const attempt = await journal.read();

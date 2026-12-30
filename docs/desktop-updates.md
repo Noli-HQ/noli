@@ -39,7 +39,7 @@ Checks read only bounded metadata. Noli never downloads a package until you choo
 
 Noli then asks the window to save unsent drafts and waits up to 10 seconds; if they can't be saved it stays open and installs nothing. It stops the servers it started for itself (its bundled local server), checks that the running app is still the file it started from, and records the attempt with a backup of the current app. On Linux it renames the new AppImage over the old one. On macOS it moves the current `Noli.app` aside, moves the new bundle into its place and then deletes the old one. Noli quits, and the new build starts once the old process has exited: an AppImage without the old AppImage runtime's environment or open files, a bundle with `open -n`.
 
-Windows cannot replace a program while it runs, so there a small helper does it after Noli has quit. The helper runs from the backup. It starts the verified installer without a window, checks every installed file against the list the new build ships, has the new version start its server far enough to name its version, and only then opens it. If any of that fails, or the installer takes longer than ten minutes, it ends the installer and puts back every file and the installer's registry entries and opens the previous version, which says that the update was interrupted. The new version has not run by then, so your data is unchanged. While the helper works, opening Noli does nothing; it opens by itself. The update also closes any `noli` command started from the app's own folder. It leaves a separate headless server alone.
+Windows cannot replace a program while it runs, so there a small helper does it after Noli has quit. The helper runs from the backup. It starts the verified installer without a window, checks every installed file against the list the new build ships, has the new version start its server far enough to name its version, and only then opens it. If any of that fails, or the installer takes longer than ten minutes, it ends the installer and puts back every file and the installer's registry entries and opens the previous version, which says that the update was interrupted. The new version has not run by then, so your data is unchanged. If the installer cannot be stopped, or the old files cannot be put back within two minutes, the helper keeps the backup and says so instead; follow [Interrupted Windows replacement](#interrupted-windows-replacement). While the helper works, opening Noli does nothing; it opens by itself. The update also closes any `noli` command started from the app's own folder. It leaves a separate headless server alone.
 
 Before it starts, a Windows update makes sure there is room for a backup and an unpacked copy, about four times the size of the installed app.
 
@@ -71,9 +71,10 @@ If the new build never started, quit Noli first. If `Noli.app` is missing from i
 
 A power cut, a restart or signing out of Windows while the installer runs can leave no app, or an incomplete one. Your data is not affected.
 
-1. Look in `attempt.json` for `install_path`, normally `%LOCALAPPDATA%\Programs\noli`, and `backup_path`.
-2. If `backup_path` exists, the simplest way back is to run the installer of either version from [Noli Releases](https://github.com/Noli-HQ/noli/releases). It installs over whatever is left.
-3. Without a download, copy everything in `backup_path` except `noli-update-helper.exe` to `install_path`, then open the two `installer-key-*.reg` files beside the backup, which put the installer's registry entries back. Then start Noli from `install_path`.
+1. In Task Manager, end any `installer-*.exe` or `old-uninstaller.exe` that still runs. It could change files while you repair them.
+2. Look in `attempt.json` for `install_path`, normally `%LOCALAPPDATA%\Programs\noli`, and `backup_path`.
+3. If `backup_path` exists, the simplest way back is to run the installer of either version from [Noli Releases](https://github.com/Noli-HQ/noli/releases). It installs over whatever is left.
+4. Without a download, move what is left in `install_path` aside, so that no file of the other version stays. Then copy everything in `backup_path` except `noli-update-helper.exe` into an empty `install_path`, and open the two `installer-key-*.reg` files beside the backup, which put the installer's registry entries back. Then start Noli from `install_path`.
 
 ### Health check failed after relaunch
 

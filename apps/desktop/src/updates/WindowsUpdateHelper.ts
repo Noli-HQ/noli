@@ -156,15 +156,15 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
   }
 
   async function replace(): Promise<void> {
-    if (!(await host.appExited(input.pid, APP_EXIT_MS))) {
-      // It hangs while it quits, and has saved its drafts.
-      const ended = host.endProcessesIn(install.root);
-      if (!(await host.appExited(input.pid, APP_ENDED_MS))) {
-        await lock.release();
-        return host.tell(input.texts.title, input.texts.notReopened);
-      }
-      if (!ended) return reopen();
+    const quit = await host.appExited(input.pid, APP_EXIT_MS);
+    // What still runs from the folder: an app that hangs while it quits, and has saved its drafts,
+    // or a second Noli that looked at the lock just before this took it.
+    const emptied = host.endProcessesIn(install.root);
+    if (!quit && !(await host.appExited(input.pid, APP_ENDED_MS))) {
+      await lock.release();
+      return host.tell(input.texts.title, input.texts.notReopened);
     }
+    if (!emptied) return reopen();
     const { code, ended } = await host.runInstaller(input.installer, INSTALL_MS);
     const program = code === 0 && ended ? await installedProgram(input, host) : null;
     if (program !== null) {
