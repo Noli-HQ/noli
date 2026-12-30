@@ -803,9 +803,12 @@ export interface CloudflaredRunInput {
     readonly readyPollStartingMs?: number;
     readonly readyPollHealthyMs?: number;
     readonly quicStallMs?: number;
+    readonly postReadyRestartMs?: number;
     readonly healthyBackoffResetMs?: number;
     readonly initialBackoffMs?: number;
     readonly maxBackoffMs?: number;
+    readonly orphanGracefulWaitMs?: number;
+    readonly orphanForceWaitMs?: number;
   };
 }
 
@@ -856,7 +859,24 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
     return true;
   });
 
-  const reapOrphanOnStartup = Effect.fn("CloudflaredTunnel.reapOrphanOnStartup")(function* () {
+  const probeOrphan = Effect.fn("CloudflaredTunnel.probeOrphan")(function* (
+    record: CloudflaredPidRecord,
+  ) {
+    let verdict: OrphanInspectVerdict = { _tag: "Ambiguous", detail: "uninitialized" };
+    for (let attempt = 0; attempt < ORPHAN_PROBE_ATTEMPTS; attempt++) {
+      verdict = yield* orphanInspector.inspect(record);
+      if (verdict._tag !== "Ambiguous") break;
+      if (attempt < ORPHAN_PROBE_ATTEMPTS - 1) {
+        yield* Effect.sleep((attempt + 1) * 250);
+      }
+    }
+    return verdict;
+  });
+
+  const reapOrphanOnStartup = Effect.fn("CloudflaredTunnel.reapOrphanOnStartup")(function* (
+    gracefulWaitMs = 5_000,
+    forceWaitMs = 2_000,
+  ) {
     const raw = yield* fs.readFileString(pidFilePath).pipe(
       Effect.asSome,
       Effect.catchIf(
@@ -877,15 +897,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
       return;
     }
 
-    let verdict: OrphanInspectVerdict = { _tag: "Ambiguous", detail: "uninitialized" };
-    for (let attempt = 0; attempt < ORPHAN_PROBE_ATTEMPTS; attempt++) {
-      verdict = yield* orphanInspector.inspect(record);
-      if (verdict._tag !== "Ambiguous") break;
-      if (attempt < ORPHAN_PROBE_ATTEMPTS - 1) {
-        yield* Effect.sleep((attempt + 1) * 250);
-      }
-    }
-
+    const verdict = yield* probeOrphan(record);
     if (verdict._tag === "Gone") {
       yield* removePidFile;
       return;
@@ -902,13 +914,35 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
     }
 
     orphanInspector.signal(record.pid, "SIGTERM");
-    const stoppedGracefully = yield* waitForExit(record.pid, 5_000);
+    const stoppedGracefully = yield* waitForExit(record.pid, gracefulWaitMs);
     if (!stoppedGracefully) {
-      orphanInspector.signal(record.pid, "SIGKILL");
-      const stoppedForced = yield* waitForExit(record.pid, 2_000);
-      if (!stoppedForced) {
+      // Re-verify process identity before escalating to SIGKILL in case the original child
+      // exited and the OS reused its PID during the graceful wait window.
+      const beforeKill = yield* probeOrphan(record);
+      if (beforeKill._tag === "Gone") {
+        yield* removePidFile;
+        return;
+      }
+      if (beforeKill._tag === "Ambiguous") {
+        yield* Effect.logWarning("Ambiguous cloudflared PID before SIGKILL; leaving record", {
+          pid: record.pid,
+          detail: beforeKill.detail,
+        });
         return yield* new CloudflaredOrphanError({
-          reason: "kill_failed",
+          reason: "ambiguous_probe",
+          pid: record.pid,
+        });
+      }
+      orphanInspector.signal(record.pid, "SIGKILL");
+      const stoppedForced = yield* waitForExit(record.pid, forceWaitMs);
+      if (!stoppedForced) {
+        const afterKill = yield* probeOrphan(record);
+        if (afterKill._tag === "Gone") {
+          yield* removePidFile;
+          return;
+        }
+        return yield* new CloudflaredOrphanError({
+          reason: afterKill._tag === "Ambiguous" ? "ambiguous_probe" : "kill_failed",
           pid: record.pid,
         });
       }
@@ -934,6 +968,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
       readyPollStartingMs: input.timing?.readyPollStartingMs ?? READY_POLL_STARTING_MS,
       readyPollHealthyMs: input.timing?.readyPollHealthyMs ?? READY_POLL_HEALTHY_MS,
       quicStallMs: input.timing?.quicStallMs ?? QUIC_STALL_MS,
+      postReadyRestartMs: input.timing?.postReadyRestartMs ?? 45_000,
       healthyBackoffResetMs: input.timing?.healthyBackoffResetMs ?? HEALTHY_BACKOFF_RESET_MS,
       initialBackoffMs: input.timing?.initialBackoffMs ?? INITIAL_BACKOFF_MS,
       maxBackoffMs: input.timing?.maxBackoffMs ?? MAX_BACKOFF_MS,
@@ -942,7 +977,10 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
     const probe = input.probe ?? probePublicIngress;
     const reservePort = input.reserveMetricsPort ?? reserveEphemeralLoopbackPort;
 
-    const orphanResult = yield* reapOrphanOnStartup().pipe(Effect.result);
+    const orphanResult = yield* reapOrphanOnStartup(
+      input.timing?.orphanGracefulWaitMs,
+      input.timing?.orphanForceWaitMs,
+    ).pipe(Effect.result);
     if (Result.isFailure(orphanResult)) {
       yield* input.onStatus({ state: "bind_error" });
       return;
@@ -999,6 +1037,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
       readonly readyPollStartingMs: number;
       readonly readyPollHealthyMs: number;
       readonly quicStallMs: number;
+      readonly postReadyRestartMs: number;
       readonly healthyBackoffResetMs: number;
     };
     readonly checkReady: (metricsPort: number, childPid: number) => Effect.Effect<boolean>;
@@ -1118,9 +1157,12 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                     const startedAtMs = yield* Clock.currentTimeMillis;
                     const linuxIdentity =
                       platform === "linux" ? yield* captureLinuxProcessIdentity(pid) : {};
+                    const resolvedExecutablePath = yield* fs
+                      .realPath(lease.executablePath)
+                      .pipe(Effect.orElseSucceed(() => lease.executablePath));
                     const record: CloudflaredPidRecord = {
                       pid,
-                      executablePath: lease.executablePath,
+                      executablePath: resolvedExecutablePath,
                       startedAtMs,
                       ...linuxIdentity,
                     };
@@ -1174,8 +1216,16 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                 );
 
                 let becameReady = false;
+                let degraded = false;
+                let degradedSinceMs: number | null = null;
+                let consecutiveUnready = 0;
+                let degradedPollMs = args.timing.readyPollStartingMs;
                 let healthySinceMs: number | null = null;
                 const attemptStartMs = yield* Clock.currentTimeMillis;
+                const maxDegradedPollMs = Math.max(
+                  args.timing.readyPollStartingMs * 8,
+                  Math.min(args.timing.readyPollHealthyMs, 10_000),
+                );
 
                 const launchProbe = Effect.gen(function* () {
                   const nonce = NodeCrypto.randomBytes(16).toString("hex");
@@ -1187,6 +1237,7 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                       }),
                     ),
                   );
+                  if (degraded) return;
                   yield* args.input.onStatus({
                     state: "on",
                     address: args.input.hostname,
@@ -1201,12 +1252,19 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                     const ready = yield* args.checkReady(metricsPort, childPid);
                     const now = yield* Clock.currentTimeMillis;
                     if (ready) {
+                      consecutiveUnready = 0;
+                      degradedSinceMs = null;
+                      degradedPollMs = args.timing.readyPollStartingMs;
                       if (healthySinceMs === null) {
                         healthySinceMs = now;
                       }
-                      if (!becameReady) {
+                      if (!becameReady || degraded) {
+                        const firstReady = !becameReady;
                         becameReady = true;
-                        yield* args.input.onReady(args.input.hostname);
+                        degraded = false;
+                        if (firstReady) {
+                          yield* args.input.onReady(args.input.hostname);
+                        }
                         yield* args.input.onStatus({
                           state: "on",
                           address: args.input.hostname,
@@ -1218,15 +1276,40 @@ export const make = Effect.fn("CloudflaredTunnel.make")(function* (
                       yield* Effect.sleep(args.timing.readyPollHealthyMs);
                     } else {
                       healthySinceMs = null;
-                      if (
-                        !becameReady &&
-                        args.protocol === "quic" &&
-                        now - attemptStartMs >= args.timing.quicStallMs
-                      ) {
-                        yield* Deferred.succeed(abortOutcome, { _tag: "FailoverHttp2" });
-                        return;
+                      if (!becameReady) {
+                        if (
+                          args.protocol === "quic" &&
+                          now - attemptStartMs >= args.timing.quicStallMs
+                        ) {
+                          yield* Deferred.succeed(abortOutcome, { _tag: "FailoverHttp2" });
+                          return;
+                        }
+                        yield* Effect.sleep(args.timing.readyPollStartingMs);
+                      } else {
+                        consecutiveUnready += 1;
+                        if (degradedSinceMs === null) {
+                          degradedSinceMs = now;
+                        }
+                        if (!degraded && consecutiveUnready >= 2) {
+                          degraded = true;
+                          yield* args.input.onStatus({
+                            state: "starting",
+                            protocol: args.protocol,
+                          });
+                        }
+                        if (now - degradedSinceMs >= args.timing.postReadyRestartMs) {
+                          yield* Deferred.succeed(
+                            abortOutcome,
+                            args.protocol === "quic"
+                              ? { _tag: "FailoverHttp2" }
+                              : { _tag: "RetryBackoff", resetBackoff: false },
+                          );
+                          return;
+                        }
+                        const sleepMs = degradedPollMs;
+                        degradedPollMs = Math.min(degradedPollMs * 2, maxDegradedPollMs);
+                        yield* Effect.sleep(sleepMs);
                       }
-                      yield* Effect.sleep(args.timing.readyPollStartingMs);
                     }
                   }
                 }).pipe(Effect.forkScoped);

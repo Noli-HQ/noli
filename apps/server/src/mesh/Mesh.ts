@@ -626,7 +626,7 @@ const make = Effect.gen(function* () {
           return yield* control
             .request({ op: "enable" })
             .pipe(
-              Effect.catchIf(MeshControl.isUnknownControlOperation, () =>
+              Effect.catchIf(MeshControl.isUnsupportedControlError, () =>
                 current.lan?.enabled === true && current.tailscale?.enabled === false
                   ? control.request({ op: "lan_set_enabled", enabled: true })
                   : control.request({ op: "login" }),

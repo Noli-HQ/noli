@@ -302,7 +302,15 @@ export function MeshStep({
                   const token = nextPairingWindowToken();
                   pairingTokenRef.current = token;
                   registry.set(meshPairingWindowOwnerAtom, { owner: "manual", token });
-                  void run({ _tag: "openPairingWindow" });
+                  void run({ _tag: "openPairingWindow" }, () => {
+                    const currentOwner = registry.get(meshPairingWindowOwnerAtom);
+                    if (pairingTokenRef.current !== token || currentOwner?.token !== token) {
+                      if (currentOwner === null || currentOwner.token === token) {
+                        registry.set(meshPairingWindowOwnerAtom, null);
+                        void run({ _tag: "closePairingWindow" });
+                      }
+                    }
+                  });
                 }}
               >
                 {gt`Let another machine pair`}

@@ -6,6 +6,7 @@ import { assert, describe, it } from "@effect/vitest";
 import type * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -28,6 +29,7 @@ import {
   classifyProbeError,
   classifyProbeResponse,
   CLOUDFLARED_PID_FILENAME,
+  CloudflaredListenerError,
   CloudflaredTunnel,
   make as makeCloudflaredTunnel,
   makeStderrRingBuffer,
@@ -671,4 +673,122 @@ describe("CloudflaredTunnel supervision and orphan reaping", () => {
       ),
     );
   });
+
+  it.live("does not send SIGKILL when PID is reused between SIGTERM and escalation", () => {
+    const events: Array<string> = [];
+    const signals: Array<string> = [];
+    let inspectCalls = 0;
+    const inspector: CloudflaredOrphanInspector = {
+      isAlive: () => true,
+      inspect: () =>
+        Effect.sync(() => {
+          inspectCalls += 1;
+          return inspectCalls === 1 ? ({ _tag: "Match" } as const) : ({ _tag: "Gone" } as const);
+        }),
+      signal: (_pid, sig) => {
+        signals.push(sig);
+      },
+    };
+    return Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const pidFile = NodePath.join(config.stateDir, CLOUDFLARED_PID_FILENAME);
+      yield* fs.writeFileString(
+        pidFile,
+        JSON.stringify({ pid: 42424, executablePath: "/fake/cloudflared", startedAtMs: 1_000 }),
+      );
+      const tunnel = yield* CloudflaredTunnel;
+      yield* tunnel.run({
+        hostname: "friends.example.com",
+        loopbackPort: 7444,
+        canonicalToken: VALID_STD_BASE64,
+        timing: { orphanGracefulWaitMs: 20, orphanForceWaitMs: 20 },
+        bindListener: () =>
+          Effect.fail(new CloudflaredListenerError({ cause: new Error("stop after reap") })),
+        onStatus: () => Effect.void,
+        onReady: () => Effect.void,
+      });
+      assert.deepEqual(signals, ["SIGTERM"]);
+      assert.isFalse(yield* fs.exists(pidFile));
+    }).pipe(Effect.provide(tunnelLayer({ events, plans: [], orphanInspector: inspector })));
+  });
+
+  it.live(
+    "publishes degraded state on sustained post-ready loss, fails over to HTTP/2, and re-probes on recovery",
+    () => {
+      const events: Array<string> = [];
+      const statuses: Array<CloudflaredTunnelState> = [];
+      let probeCount = 0;
+      let readyCalls = 0;
+      const recovered = Deferred.makeUnsafe<void>();
+
+      const plans: Array<FakeChildPlan> = [
+        {
+          pid: 3001,
+          onSpawn: () => Effect.void,
+        },
+        {
+          pid: 3002,
+          onSpawn: () => Effect.void,
+        },
+      ];
+      const inspector: CloudflaredOrphanInspector = {
+        isAlive: () => false,
+        inspect: () => Effect.succeed({ _tag: "Gone" }),
+        signal: () => undefined,
+      };
+
+      return Effect.gen(function* () {
+        const tunnel = yield* CloudflaredTunnel;
+        const fiber = yield* tunnel
+          .run({
+            hostname: "friends.example.com",
+            loopbackPort: 7444,
+            canonicalToken: VALID_STD_BASE64,
+            reserveMetricsPort: Effect.succeed(41600),
+            timing: {
+              readyPollStartingMs: 10,
+              readyPollHealthyMs: 10,
+              quicStallMs: 200,
+              postReadyRestartMs: 40,
+            },
+            checkReady: (_port, childPid) =>
+              Effect.sync(() => {
+                readyCalls += 1;
+                if (childPid === 3001) return readyCalls === 1;
+                return true;
+              }),
+            probe: () =>
+              Effect.sync(() => {
+                probeCount += 1;
+                if (probeCount >= 2) Deferred.doneUnsafe(recovered, Exit.void);
+                return { check: "reachable" as const };
+              }),
+            bindListener: () => Effect.succeed({ count: () => 0, disconnect: () => undefined }),
+            onStatus: (status) =>
+              Effect.sync(() => {
+                statuses.push(status);
+              }),
+            onReady: () => Effect.void,
+          })
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(recovered);
+        yield* Fiber.interrupt(fiber);
+
+        const quicOnIdx = statuses.findIndex((s) => s.state === "on" && s.protocol === "quic");
+        assert.isAtLeast(quicOnIdx, 0);
+        const degradedIdx = statuses.findIndex(
+          (s, index) => index > quicOnIdx && s.state === "starting" && s.protocol === "quic",
+        );
+        assert.isAbove(degradedIdx, quicOnIdx);
+        assert.isTrue(
+          statuses.some(
+            (s, index) => index > degradedIdx && s.state === "on" && s.protocol === "http2",
+          ),
+        );
+        assert.isAtLeast(probeCount, 2);
+      }).pipe(Effect.provide(tunnelLayer({ events, plans, orphanInspector: inspector })));
+    },
+  );
 });

@@ -222,6 +222,8 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
   readonly fallbackForgetName: Effect.Effect<boolean>;
   readonly onCleanupState: (state: "idle" | "stopping" | "cleanup_failed") => Effect.Effect<void>;
 }) {
+  let settled = false;
+  let lastHelperFriends: FriendEntrance | null | undefined = undefined;
   const triggerStream = Stream.merge(
     input.removals.pipe(Stream.map(() => ({ kind: "removal" as const }))),
     input.friendsHelperChanges.pipe(Stream.map((update) => ({ kind: "helper" as const, update }))),
@@ -229,7 +231,24 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
   yield* triggerStream.pipe(
     Stream.runForEach((event) =>
       Effect.gen(function* () {
-        if (!input.isFunnelUndesired()) return;
+        if (!input.isFunnelUndesired()) {
+          settled = false;
+          lastHelperFriends = undefined;
+          return;
+        }
+        if (event.kind === "helper") {
+          const nextFriends = event.update.helper?.friends ?? null;
+          if (
+            settled &&
+            !input.coordinator.isAmbiguous() &&
+            Equal.equals(nextFriends, lastHelperFriends)
+          ) {
+            return;
+          }
+          lastHelperFriends = nextFriends;
+        } else {
+          settled = false;
+        }
         const initialPending = yield* input.pendingCleanup;
         const helperFriends = event.kind === "helper" ? event.update.helper?.friends : undefined;
         const helperUnexpectedlyOn =
@@ -241,10 +260,12 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
           (event.kind === "removal" || event.update.helper !== null);
 
         if (initialPending === undefined && !helperUnexpectedlyOn && !needsAmbiguousCheck) {
+          settled = true;
           yield* input.onCleanupState("idle");
           return;
         }
 
+        settled = false;
         let delay = 1000;
         while (input.isFunnelUndesired()) {
           const pending = yield* input.pendingCleanup;
@@ -271,6 +292,7 @@ export const watchUndesiredFunnel = Effect.fn("Friends.watchUndesiredFunnel")(fu
           yield* Effect.sleep(delay);
           delay = Math.min(delay * 2, 60_000);
         }
+        settled = true;
         yield* input.onCleanupState("idle");
       }),
     ),
@@ -283,6 +305,8 @@ export const followFriendsEntrance = Effect.fn("Friends.followEntrance")(functio
   readonly publicName: string;
   readonly initialLoginRequested: boolean;
   readonly isEnabled: () => boolean;
+  readonly isAmbiguous?: () => boolean;
+  readonly clearAmbiguous?: () => void;
   readonly setEntrance: (next: FriendEntrance) => Effect.Effect<void>;
   readonly show: (status: FriendHelperSlice) => Effect.Effect<void, E>;
 }) {
@@ -374,6 +398,7 @@ export const followFriendsEntrance = Effect.fn("Friends.followEntrance")(functio
         }
         const needsFriendsOn =
           !announced ||
+          input.isAmbiguous?.() === true ||
           (slice.friends.state === "off" && !offSent) ||
           (loginRequested && slice.state !== "starting");
         if (!needsFriendsOn) {
@@ -407,6 +432,7 @@ export const followFriendsEntrance = Effect.fn("Friends.followEntrance")(functio
             continue;
           }
           const startedSlice = projectFriendsSlice(started.value)!;
+          input.clearAmbiguous?.();
           delay = 250;
           if (startedSlice.friends?.state === "unsupported") {
             if (startedSlice.controlUrl !== "") {
@@ -622,6 +648,8 @@ const make = Effect.gen(function* () {
       initialLoginRequested: explicit === true,
       isEnabled: () =>
         enabled && prefs?.provider === "tailscale_funnel" && gens.isFunnelCurrent(expectedGen),
+      isAmbiguous: funnelCoordinator.isAmbiguous,
+      clearAmbiguous: funnelCoordinator.clearAmbiguous,
       setEntrance: Effect.fn("Friends.setFunnelEntrance")(function* (next) {
         if (!gens.isFunnelCurrent(expectedGen)) return;
         funnelState = next;
@@ -679,6 +707,7 @@ const make = Effect.gen(function* () {
       }),
     );
 
+    startupOrphanError = false;
     yield* cloudflaredTunnel.run({
       hostname,
       loopbackPort,
@@ -704,6 +733,7 @@ const make = Effect.gen(function* () {
       },
       onStatus: Effect.fn("Friends.onCloudflaredStatus")(function* (status) {
         if (!gens.isCloudflaredCurrent(expectedGen)) return;
+        if (status.state !== "bind_error") startupOrphanError = false;
         cloudflaredState = status;
         yield* publishEntrance();
       }),
@@ -895,13 +925,17 @@ const make = Effect.gen(function* () {
         if (!canManage(session) || session.meshController !== undefined) {
           return yield* failure("denied");
         }
-        yield* secrets.remove(CLOUDFLARED_TOKEN_SECRET);
         hasToken = false;
+        yield* secrets.remove(CLOUDFLARED_TOKEN_SECRET);
         gens.onTokenChanged();
         if (enabled && prefs?.provider === "cloudflared") {
           yield* applySharingChange({ type: "disable" }, undefined);
         } else {
           yield* publishEntrance();
+        }
+        // If a concurrent enable committed between validation and removal, disable it now.
+        if (enabled && prefs?.provider === "cloudflared" && !hasToken) {
+          yield* applySharingChange({ type: "disable" }, undefined);
         }
         return;
       }

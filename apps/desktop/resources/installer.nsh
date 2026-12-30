@@ -49,9 +49,13 @@
   Pop $0
   ${If} $0 == "Admin"
     nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    Pop $0
     nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    Pop $0
     nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN TCP)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=TCP profile=private,domain enable=yes`
+    Pop $0
     nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN mDNS)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=UDP localport=5353 profile=private,domain enable=yes`
+    Pop $0
   ${EndIf}
 
   # The template relaunches after a silent install only with --force-run, which WinGet does not pass.
@@ -87,21 +91,14 @@
   Pop $0
   ${If} $0 == "Admin"
     nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    Pop $0
     nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    Pop $0
   ${EndIf}
 !macroend
 
 !macro customUnInstallCheck
   !insertmacro noliCheckUninstall
-!macroend
-
-!macro customUnInstall
-  UserInfo::GetAccountType
-  Pop $0
-  ${If} $0 == "Admin"
-    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
-    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
-  ${EndIf}
 !macroend
 
 !macro customUnInstallCheckCurrentUser

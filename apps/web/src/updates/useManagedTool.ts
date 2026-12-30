@@ -95,5 +95,11 @@ export function useManagedTool(environmentId: EnvironmentId, tool: ManagedToolKe
           ],
           messages,
         )[0]?.rows[0] ?? null);
-  return { status, row, error: query.error, refresh: query.refresh };
+  return {
+    status,
+    row,
+    loaded: query.data !== null,
+    error: query.error,
+    refresh: query.refresh,
+  };
 }

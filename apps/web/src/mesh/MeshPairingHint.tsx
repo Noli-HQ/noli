@@ -162,6 +162,14 @@ export function MeshPairingHintRow({
     setOpening(true);
     await Effect.runPromiseExit(MeshApi.run({ _tag: "openPairingWindow" }));
     setOpening(false);
+    // Unmounted, closed, or taken over by a QR pairing window while the open call was in flight.
+    const currentOwner = registry.get(meshPairingWindowOwnerAtom);
+    if (manualTokenRef.current !== token || currentOwner?.token !== token) {
+      if (currentOwner === null || currentOwner.token === token) {
+        registry.set(meshPairingWindowOwnerAtom, null);
+        void Effect.runPromiseExit(MeshApi.run({ _tag: "closePairingWindow" }));
+      }
+    }
   };
 
   const closeManualPairingWindow = async () => {

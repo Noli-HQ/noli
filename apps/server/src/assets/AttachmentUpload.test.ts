@@ -400,6 +400,14 @@ describe("AttachmentUpload", () => {
         }
 
         const diskReadsBeforeReject = diskReads;
+        let removeCallsOnReject = 0;
+        const countingFs: FileSystem.FileSystem = {
+          ...fileSystem,
+          remove: (target, options) => {
+            removeCallsOnReject += 1;
+            return fileSystem.remove(target, options);
+          },
+        };
         // 4th and 5th uploads for controllerA are rejected without reading the body, touching disk,
         // or decrementing active slots.
         for (const extraName of ["a-extra-1.bin", "a-extra-2.bin"]) {
@@ -408,10 +416,11 @@ describe("AttachmentUpload", () => {
               yield* largeClaims(extraName),
               Stream.die("A 429-rejected upload must not be read."),
               { controllerId: controllerA },
-            ),
+            ).pipe(Effect.provideService(FileSystem.FileSystem, countingFs)),
           ).toMatchObject({ ok: false, status: 429 });
         }
         expect(diskReads).toBe(diskReadsBeforeReject);
+        expect(removeCallsOnReject).toBe(0);
 
         // A different controller is admitted independently.
         expect(

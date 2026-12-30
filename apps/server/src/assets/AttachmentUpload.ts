@@ -288,6 +288,9 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
         detail: "Not enough disk space for this file.",
       } satisfies StoreAttachmentUploadResult;
     }
+    yield* Effect.addFinalizer(() =>
+      fileSystem.remove(partPath, { force: true }).pipe(Effect.orElseSucceed(() => undefined)),
+    );
     yield* Stream.run(
       bodyStream.pipe(
         Stream.takeWhile((chunk) => {
@@ -364,9 +367,6 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
           detail: "Failed to persist upload.",
         } satisfies StoreAttachmentUploadResult),
       ),
-    ),
-    Effect.ensuring(
-      fileSystem.remove(partPath, { force: true }).pipe(Effect.orElseSucceed(() => undefined)),
     ),
   );
 });

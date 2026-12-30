@@ -538,13 +538,13 @@ function Entrance({
       entrance.state === "tool_damaged");
   const cloudflaredTool = useManagedTool(environmentId, showCloudflared ? "cloudflared" : null);
   const toolStatus = cloudflaredTool.status;
+  const toolLoaded = cloudflaredTool.loaded;
   const toolRunning = toolStatus?.operation?.state === "running" ? toolStatus.operation : null;
   const toolInstalled = toolStatus?.active !== null && toolStatus?.active !== undefined;
   const toolUnsupported =
     showCloudflared &&
     cloudflaredTool.error === null &&
-    toolStatus === null &&
-    toolPending === null;
+    (toolStatus !== null ? !toolStatus.supported : toolLoaded);
 
   const publicName =
     (!state.enabled && !state.friends.length ? publicNameDraft : undefined) ??
@@ -611,7 +611,22 @@ function Entrance({
   };
 
   const saveDisplayName = async () => {
-    if (await act(enableInputFor(savedProvider, name.trim()))) {
+    const renameInput: Extract<FriendsAction, { type: "enable" }> =
+      savedProvider === "cloudflared"
+        ? {
+            type: "enable",
+            name: name.trim(),
+            provider: "cloudflared",
+            ...(entrance.hostname ? { customHostname: entrance.hostname } : {}),
+            ...(entrance.loopbackPort !== undefined ? { loopbackPort: entrance.loopbackPort } : {}),
+          }
+        : {
+            type: "enable",
+            name: name.trim(),
+            ...(supportsPublicIngress ? { provider: "tailscale_funnel" as const } : {}),
+            publicName,
+          };
+    if (await act(renameInput)) {
       setPublicNameDraft(undefined);
     }
   };
@@ -884,7 +899,9 @@ function Entrance({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={!canMaintain || toolPending !== null || toolRunning !== null}
+                    disabled={
+                      !toolLoaded || !canMaintain || toolPending !== null || toolRunning !== null
+                    }
                     onClick={installCloudflared}
                   >
                     <T>Install cloudflared</T>

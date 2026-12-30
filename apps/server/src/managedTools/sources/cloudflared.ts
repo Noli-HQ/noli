@@ -129,10 +129,11 @@ function resolveVerifiedDigest(input: {
   return digest === null ? null : { hex, digest };
 }
 
-function tagFromLatestRedirect(location: URL): string | null {
-  const prefix = `/${REPOSITORY}/releases/tag/`;
-  if (!location.pathname.startsWith(prefix)) return null;
-  const rawTag = location.pathname.slice(prefix.length);
+function tagFromLatestRedirect(location: URL, githubWeb: string): string | null {
+  if (location.search !== "" || location.hash !== "") return null;
+  const prefix = `${githubWeb}/${REPOSITORY}/releases/tag/`;
+  if (!location.href.startsWith(prefix)) return null;
+  const rawTag = location.href.slice(prefix.length);
   return CALVER_TAG.test(rawTag) ? rawTag : null;
 }
 
@@ -181,7 +182,7 @@ export const cloudflaredSource: ManagedToolSource = {
       feed: context.feed,
       url: `${context.endpoints.githubWeb}/${REPOSITORY}/releases/latest`,
     });
-    const version = tagFromLatestRedirect(location);
+    const version = tagFromLatestRedirect(location, context.endpoints.githubWeb);
     if (version === null) {
       return yield* new ManagedToolSourceError({ tool: TOOL, reason: "identity" });
     }
