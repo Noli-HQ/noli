@@ -10,6 +10,8 @@ import * as Prompt from "effect/cli/Prompt";
 import * as CliError from "effect/cli/CliError";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
+import * as HostProcess from "@noli/shared/HostProcess";
+
 import * as ServerConfig from "../config.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -49,7 +51,7 @@ const flags = {
 const stepText = (version: string): Record<HeadlessUpdate.UpdateStep, string> => ({
   download: `Downloading and verifying Noli ${version}...`,
   unpack: "Unpacking and checking it...",
-  switch: `Switching ~/.local/lib/noli/current to ${version}...`,
+  switch: `Switching to Noli ${version}...`,
   restart: "Restarting the Noli service...",
   health: `Waiting for the server to report ${version} (allow ${Duration.toMinutes(HeadlessUpdate.HEALTH_TIMEOUT)} minutes, plus up to ${Duration.toHours(HeadlessUpdate.STARTUP_LIMIT)} hours for database migration)...`,
 });
@@ -145,6 +147,35 @@ const update = Effect.fn("update.update")(function* (input: {
   }
 });
 
+/**
+ * What the Windows release qualification changes, only together with its loopback feed: how long
+ * the new version may take, and a step after which the updater is killed or held up.
+ */
+const qualification = (environment: NodeJS.ProcessEnv) => {
+  const defaults = {
+    healthTimeout: HeadlessUpdate.HEALTH_TIMEOUT,
+    healthInterval: Duration.seconds(1),
+  };
+  if (environment.NOLI_UPDATE_QUALIFICATION !== "1") return { update: defaults, service: {} };
+  const [action, step] = (environment.NOLI_UPDATE_QUALIFICATION_AFTER ?? "").split(":");
+  const after = (done: string) =>
+    done !== step
+      ? Effect.void
+      : action === "wait"
+        ? // Longer than the minute after which the task's trigger starts a stopped server.
+          Effect.sleep("75 seconds")
+        : Effect.sync(() => process.kill(process.pid, "SIGKILL"));
+  const seconds = Number(environment.NOLI_UPDATE_QUALIFICATION_HEALTH_SECONDS);
+  return {
+    update: {
+      ...defaults,
+      ...(seconds > 0 ? { healthTimeout: Duration.seconds(seconds) } : {}),
+      qualify: after,
+    },
+    service: { onEnded: after("ended") },
+  };
+};
+
 // The way out of a failed update must not depend on a policy file this build may refuse.
 const layerNoPolicy = Layer.effect(
   ManagedPolicy.ManagedPolicy,
@@ -153,7 +184,7 @@ const layerNoPolicy = Layer.effect(
 
 export const updateCommand = Command.make("update", flags).pipe(
   Command.withDescription(
-    "Update Noli installed by install.sh to the latest release, verified with Noli's signing key, and restart its service.",
+    "Update an installed Noli to the latest release, verified with Noli's signing key, and restart its service.",
   ),
   Command.withHandler((input) =>
     Effect.gen(function* () {
@@ -167,6 +198,7 @@ export const updateCommand = Command.make("update", flags).pipe(
         quietLogs: true,
         prepareDirectories: false,
       });
+      const updating = qualification(yield* HostProcess.Environment);
       const program = input.resolve
         ? resolveAttempt
         : input.rollback
@@ -179,9 +211,14 @@ export const updateCommand = Command.make("update", flags).pipe(
             : new CliError.UserError({ cause: error, userMessage: error.message }),
         ),
         Effect.provide(
-          HeadlessUpdate.layer().pipe(
+          HeadlessUpdate.layer(updating.update).pipe(
             Layer.provide(input.resolve || input.rollback ? layerNoPolicy : ManagedPolicy.layer),
-            Layer.provide(UserService.layer),
+            Layer.provide(
+              UserService.layerWith({
+                ...updating.service,
+                serverRuntimeStatePath: config.serverRuntimeStatePath,
+              }),
+            ),
             Layer.provide(ProcessRunner.layer),
             Layer.provide(FetchHttpClient.layer),
             Layer.provideMerge(ServerConfig.layer(config)),

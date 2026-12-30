@@ -12622,7 +12622,7 @@
   "1d24841728311c01": ["Auf dem neuesten Stand. Zuletzt geprüft: ", ["time"], "."],
   "6e0045ae531eeccb": ["Noli ", ["version"], " ist verfügbar, aber diese Installation kann sich von hier aus nicht selbst aktualisieren."],
   "17d67a565555735a": "Aktualisiere die Desktop-App auf diesem Rechner.",
-  "15dfd692bf565604": "Er wurde nicht mit install.sh installiert. Aktualisiere ihn auf diesem Rechner.",
+  "91fac95f8b825446": "Noli wurde dort entpackt, aber nicht installiert, und kann sich deshalb nicht selbst aktualisieren. Aktualisiere es auf diesem Rechner.",
   "3fa1e61a957c69e0": "Er wurde aus dem .deb-Paket installiert. Installiere das neuere .deb auf diesem Rechner und starte dann seinen Dienst neu.",
   "dae231aeb752924e": ["Für diesen Rechner gibt es kein Paket von Noli ", ["version"], "."],
   "9a53adb0de2f1d75": "Er läuft nicht als Dienst und kann sich daher nicht selbst neu starten. Aktualisiere ihn auf diesem Rechner.",

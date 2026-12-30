@@ -38,7 +38,7 @@ import {
   targetAssetVersion,
 } from "@noli/shared/updateManifest";
 
-/** The Flatpak, the .debs and the Windows headless archives are missing on purpose: they update outside Noli. */
+/** The Flatpak and the .debs are missing on purpose: they update outside Noli. */
 export const SHIPPED_TARGETS: ReadonlyArray<UpdateTarget> = [
   "linux-x86_64-appimage",
   "linux-aarch64-appimage",
@@ -50,6 +50,8 @@ export const SHIPPED_TARGETS: ReadonlyArray<UpdateTarget> = [
   "linux-aarch64-server",
   "darwin-aarch64-server",
   "darwin-x86_64-server",
+  "windows-x86_64-server",
+  "windows-aarch64-server",
 ];
 
 const BUILD =

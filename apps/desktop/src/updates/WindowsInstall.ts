@@ -5,14 +5,13 @@
  * Callers that touch an app folder run inside `withoutAsar`.
  */
 import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
+import { compareFolders, fileSha256 } from "@noli/shared/folderContents";
 import {
   WINDOWS_FILE_LIST,
   WINDOWS_INSTALLER_KEYS,
@@ -107,55 +106,13 @@ export function electronEnv(env: NodeJS.ProcessEnv, asNode: boolean): NodeJS.Pro
   return { ...Object.fromEntries(kept), ...(asNode ? { ELECTRON_RUN_AS_NODE: "1" } : {}) };
 }
 
-async function sha256(path: string): Promise<string> {
-  const hash = NodeCrypto.createHash("sha256");
-  for await (const chunk of NodeFS.createReadStream(path)) hash.update(chunk as Buffer);
-  return hash.digest("hex");
-}
-
-/** Every file below `root`, relative with `/`, and its size. */
-export async function listFiles(root: string): Promise<ReadonlyMap<string, number>> {
-  const files = new Map<string, number>();
-  const walk = async (relative: string): Promise<void> => {
-    const entries = await NodeFSP.readdir(NodePath.join(root, relative), { withFileTypes: true });
-    for (const entry of entries) {
-      const path = relative === "" ? entry.name : `${relative}/${entry.name}`;
-      if (entry.isDirectory()) await walk(path);
-      else files.set(path, (await NodeFSP.lstat(NodePath.join(root, path))).size);
-    }
-  };
-  await walk("");
-  return files;
-}
-
-export interface TreeDifference {
-  /** In `wanted`, and missing or different in the other folder. */
-  readonly changed: ReadonlyArray<string>;
-  /** Only in the other folder. */
-  readonly extra: ReadonlyArray<string>;
-}
-
-/** How `actual` differs from `wanted`, by content. The helper beside a backup is not part of it. */
-export async function compareFolders(wanted: string, actual: string): Promise<TreeDifference> {
-  const [left, right] = await Promise.all([
-    listFiles(wanted),
-    listFiles(actual).catch(() => new Map<string, number>()),
-  ]);
-  const changed: Array<string> = [];
-  for (const [path, size] of left) {
-    if (path === HELPER_PROGRAM) continue;
-    const same =
-      right.get(path) === size &&
-      (await sha256(NodePath.join(wanted, path))) === (await sha256(NodePath.join(actual, path)));
-    if (!same) changed.push(path);
-  }
-  const extra = [...right.keys()].filter((path) => path !== HELPER_PROGRAM && !left.has(path));
-  return { changed, extra };
-}
+/** How `actual` differs from `wanted`. The helper beside a backup is not part of it. */
+export const compareInstalls = (wanted: string, actual: string) =>
+  compareFolders(wanted, actual, (path) => path === HELPER_PROGRAM);
 
 /** Makes `root` the backup again, file by file. True only when every file then matches. */
 export async function restoreFolder(backup: string, root: string): Promise<boolean> {
-  const { changed, extra } = await compareFolders(backup, root);
+  const { changed, extra } = await compareInstalls(backup, root);
   for (const path of extra) {
     await retryBusy(() => NodeFSP.rm(NodePath.join(root, path), { force: true }));
   }
@@ -166,7 +123,7 @@ export async function restoreFolder(backup: string, root: string): Promise<boole
     await retryBusy(() => NodeFSP.rm(target, { recursive: true, force: true }));
     await retryBusy(() => NodeFSP.copyFile(NodePath.join(backup, path), target));
   }
-  const left = await compareFolders(backup, root);
+  const left = await compareInstalls(backup, root);
   return left.changed.length === 0 && left.extra.length === 0;
 }
 
@@ -195,7 +152,7 @@ export async function verifyInstalledFiles(
       (stat) => stat.size,
       () => null,
     );
-    if (size !== file.size || (await sha256(path)) !== file.sha256) {
+    if (size !== file.size || (await fileSha256(path)) !== file.sha256) {
       throw new Error(`${file.path} is missing or damaged`);
     }
   }

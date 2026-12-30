@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-timers, effecttsgo/global-date, effecttsgo/global-fetch, effecttsgo/extends-native-error -- A release qualification script that drives the built app from Node.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-timers, effecttsgo/global-fetch -- A release qualification script that drives the built app from Node.
 // Qualifies a desktop release (port plan 8.1): an older package finds a signed offer on a loopback
 // feed, a real click on "Update and relaunch" installs it, and the new build relaunches with the
 // unsent draft intact. Linux needs xvfb-run, dbus-run-session, xdotool and ss; without FUSE,
@@ -12,21 +12,13 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeHttp from "node:http";
-import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
 import type { DesktopUpdateView } from "@noli/contracts/desktopUpdate";
-import {
-  MANIFEST_ASSET,
-  UPDATE_REPOSITORY,
-  type UpdateTarget,
-  feedUrls,
-  targetAssetName,
-} from "@noli/shared/updateManifest";
+import { targetAssetName, type UpdateTarget } from "@noli/shared/updateManifest";
 import {
   WINDOWS_FILE_LIST,
   type WindowsFileList,
@@ -34,7 +26,13 @@ import {
 } from "@noli/shared/windowsInstaller";
 import { windowsPowerShellPath, windowsSystem32Path } from "@noli/shared/windowsSystem";
 
-import { run as updateManifest } from "./update-manifest.ts";
+import {
+  digest,
+  Fatal,
+  type ReleaseFeed,
+  serveRelease,
+  until,
+} from "./lib/update-qualification.ts";
 
 const HOSTS: {
   readonly [target: string]: readonly [platform: "linux" | "darwin" | "win32", arch: string];
@@ -88,78 +86,6 @@ const { values } = NodeUtil.parseArgs({
 });
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
-
-/** Thrown to end a wait at once instead of retrying until its deadline. */
-class Fatal extends Error {}
-
-async function until<T>(
-  name: string,
-  check: () => Promise<T | undefined>,
-  ms = 90_000,
-  interval = 250,
-): Promise<T> {
-  let last: unknown;
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    try {
-      const value = await check();
-      if (value !== undefined) return value;
-    } catch (error) {
-      if (error instanceof Fatal) throw error;
-      last = error;
-    }
-    await NodeTimersPromises.setTimeout(interval);
-  }
-  throw new Error(
-    `${name} deadline: ${last instanceof Error ? last.message : String(last ?? "condition not met")}`,
-  );
-}
-
-async function digest(path: string, algorithm = "sha256"): Promise<Buffer> {
-  const hash = NodeCrypto.createHash(algorithm);
-  for await (const chunk of NodeFS.createReadStream(path)) hash.update(chunk as Buffer);
-  return hash.digest();
-}
-
-const base64 = (bytes: Buffer | string) => Buffer.from(bytes).toString("base64");
-
-interface ThrowawayKey {
-  readonly privateKey: NodeCrypto.KeyObject;
-  readonly keyId: Buffer;
-  /** The minisign public key as the updater's `_PUBKEY` takes it. */
-  readonly wrapped: string;
-}
-
-/** A throwaway minisign key: generated per run, never the production key. */
-function throwawayKey(): ThrowawayKey {
-  const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ed25519");
-  const keyId = NodeCrypto.randomBytes(8);
-  const raw = Buffer.from(publicKey.export({ format: "jwk" }).x!, "base64url");
-  const label = Buffer.from(keyId).reverse().toString("hex").toUpperCase();
-  const wrapped = base64(
-    `untrusted comment: minisign public key: ${label}\n${base64(Buffer.concat([Buffer.from("Ed"), keyId, raw]))}\n`,
-  );
-  return { privateKey, keyId, wrapped };
-}
-
-/** A prehashed minisign signature bound to the asset name and version, as Tauri's signer emits. */
-async function signPayload(
-  key: ThrowawayKey,
-  path: string,
-  name: string,
-  version: string,
-): Promise<string> {
-  const signature = NodeCrypto.sign(null, await digest(path, "blake2b512"), key.privateKey);
-  const comment = `timestamp:${Math.floor(Date.now() / 1000)}\tfile:${name}\tversion:${version}`;
-  const global = NodeCrypto.sign(
-    null,
-    Buffer.concat([signature, Buffer.from(comment)]),
-    key.privateKey,
-  );
-  return base64(
-    `untrusted comment: signature from qualification key\n${base64(Buffer.concat([Buffer.from("ED"), key.keyId, signature]))}\ntrusted comment: ${comment}\n${base64(global)}\n`,
-  );
-}
 
 /** One Chrome DevTools Protocol session on a page target. */
 class DevTools {
@@ -871,8 +797,6 @@ async function qualify(target: UpdateTarget): Promise<void> {
   const host = hosts[platform](scratch);
   const { noliHome } = scratch;
   const assets = NodePath.join(root, "assets");
-  const payload = NodePath.join(assets, asset);
-  const manifestPath = NodePath.join(assets, MANIFEST_ASSET);
   const logs = [NodePath.join(root, "old.log"), NodePath.join(root, "verify.log")] as const;
 
   const stopOwned = async (first?: number) => {
@@ -891,50 +815,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     for (const pid of await host.owned()) signal(pid, "SIGKILL");
   };
 
-  let apiRequests = 0;
-  let manifestRequests = 0;
-  let payloadRequests = 0;
-  const violations: string[] = [];
-  let release: object | undefined;
-  const tag = `v${version}`;
-  const feed = NodeHttp.createServer((request, response) => {
-    if (request.headers.authorization !== undefined) violations.push("authorization header");
-    if (!/^Noli\//.test(request.headers["user-agent"] ?? "")) {
-      violations.push(`user-agent ${request.headers["user-agent"] ?? "(none)"}`);
-    }
-    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
-    const send = (file: string) => {
-      response.writeHead(200, {
-        "content-type": "application/octet-stream",
-        "content-length": NodeFS.statSync(file).size,
-      });
-      NodeFS.createReadStream(file).pipe(response);
-    };
-    if (path === `/api/repos/${UPDATE_REPOSITORY}/releases/latest` && release !== undefined) {
-      apiRequests++;
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify(release));
-    } else if (path === `${tagPath}/${MANIFEST_ASSET}`) {
-      manifestRequests++;
-      send(manifestPath);
-    } else if (path === `${tagPath}/${asset}`) {
-      payloadRequests++;
-      response.writeHead(302, { location: "/asset" });
-      response.end();
-    } else if (path === "/asset") {
-      send(payload);
-    } else {
-      violations.push(`unexpected ${request.method} ${path}`);
-      response.writeHead(404);
-      response.end();
-    }
-  });
-  feed.listen(0, "127.0.0.1");
-  await NodeEvents.EventEmitter.once(feed, "listening");
-  const origin = `http://127.0.0.1:${(feed.address() as NodeNet.AddressInfo).port}`;
-  const bases = { api: `${origin}/api`, web: `${origin}/web` };
-  const tagPath = new URL(feedUrls(bases).asset(tag, "x")).pathname.slice(0, -2);
-
+  let feed: ReleaseFeed | undefined;
   let stopHeadless: (() => void) | undefined;
   const sessions: DevTools[] = [];
   /** The window the current step drives; captured when the run fails. */
@@ -1002,60 +883,11 @@ async function qualify(target: UpdateTarget): Promise<void> {
     }
     // An older snapshot on purpose, as smoke-desktop-app.ts seeds: one project, two threads.
     await NodeFSP.copyFile(FIXTURE_DB, NodePath.join(noliHome, "userdata/statev2.sqlite"));
-    await NodeFSP.copyFile(scratch.candidate, payload);
-    const sha = (await digest(scratch.candidate)).toString("hex");
+    feed = await serveRelease({ target, version, candidate: scratch.candidate, assets });
+    const { sha, requests, violations } = feed;
     await host.install(sha);
 
-    const key = throwawayKey();
-    await NodeFSP.writeFile(`${payload}.sig`, await signPayload(key, payload, asset, version));
-    const published = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-    await updateManifest([
-      "build",
-      "--version",
-      version,
-      "--tag",
-      tag,
-      "--assets",
-      assets,
-      "--published-at",
-      published,
-      "--public-key",
-      key.wrapped,
-      "--qualification-target",
-      target,
-      "--qualification-web",
-      bases.web,
-      "--out",
-      manifestPath,
-    ]);
-    const manifest = JSON.parse(await NodeFSP.readFile(manifestPath, "utf8")) as {
-      platforms: Record<string, { sha256: string }>;
-    };
-    NodeAssert.equal(manifest.platforms[target]?.sha256, sha, "Manifest and payload bytes differ");
-    const urls = feedUrls(bases);
-    release = {
-      tag_name: tag,
-      draft: false,
-      prerelease: false,
-      published_at: published,
-      html_url: urls.releasePage(tag),
-      assets: await Promise.all(
-        [MANIFEST_ASSET, asset].map(async (name) => ({
-          name,
-          size: (await NodeFSP.stat(NodePath.join(assets, name))).size,
-          state: "uploaded",
-          browser_download_url: urls.asset(tag, name),
-        })),
-      ),
-    };
-
-    const env = {
-      ...host.env,
-      NOLI_UPDATE_QUALIFICATION: "1",
-      NOLI_UPDATE_QUALIFICATION_API: bases.api,
-      NOLI_UPDATE_QUALIFICATION_WEB: bases.web,
-      NOLI_UPDATE_QUALIFICATION_PUBKEY: key.wrapped,
-    };
+    const env = { ...host.env, ...feed.env };
 
     const journalEntries = async () =>
       (await NodeFSP.readdir(host.journal).catch(() => [])).filter(
@@ -1121,7 +953,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
       // Dismissing keeps the backup, and the next update must work beside it.
       kept = await journalEntries();
       NodeAssert.equal(kept.length, 1, `The dismissed update left ${kept.join(", ")}`);
-      [apiRequests, manifestRequests, payloadRequests] = [0, 0, 0];
+      Object.assign(requests, { api: 0, manifest: 0, payload: 0 });
       console.log(`A failed install (${how}) was undone, and the app can update again`);
     };
 
@@ -1145,10 +977,10 @@ async function qualify(target: UpdateTarget): Promise<void> {
     NodeAssert.notEqual(offered.currentVersion, version, "The baseline already runs the release");
     NodeAssert.equal(offered.offer?.version, version);
     NodeAssert.ok(
-      apiRequests > 0 && manifestRequests > 0,
+      requests.api > 0 && requests.manifest > 0,
       "Discovery did not use the qualification feed",
     );
-    NodeAssert.equal(payloadRequests, 0, "Discovery must not fetch the payload");
+    NodeAssert.equal(requests.payload, 0, "Discovery must not fetch the payload");
     NodeAssert.deepEqual(await journalEntries(), kept, "Discovery wrote a journal");
 
     const input = await host.input(session);
@@ -1229,7 +1061,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     ]);
     NodeAssert.ok(phases.length > 0, "The click did not start an update");
     NodeAssert.equal(code, 0, `The baseline exited with ${code ?? signal}`);
-    NodeAssert.equal(payloadRequests, 1, "An update must fetch the payload exactly once");
+    NodeAssert.equal(requests.payload, 1, "An update must fetch the payload exactly once");
     if (host.replacedAfterExit !== true) await host.installed(sha);
     NodeAssert.equal(
       (await digest(scratch.candidate)).toString("hex"),
@@ -1321,7 +1153,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
         serverVersion,
         offerId: offered.offer?.id,
         phases,
-        feed: { apiRequests, manifestRequests, payloadRequests },
+        feed: requests,
         draftRestored: true,
         journalResolved: true,
         ...extra,
@@ -1367,8 +1199,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     throw error;
   } finally {
     for (const session of sessions) session.close();
-    feed.closeAllConnections();
-    feed.close();
+    feed?.close();
     await stopOwned();
     stopHeadless?.();
     await host.remove?.();

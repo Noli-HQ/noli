@@ -12361,7 +12361,7 @@
   "1d24841728311c01": ["Actualizado. Última comprobación: ", ["time"], "."],
   "6e0045ae531eeccb": ["Noli ", ["version"], " está disponible, pero esta instalación no puede actualizarse desde aquí."],
   "17d67a565555735a": "Actualiza la aplicación de escritorio en esa máquina.",
-  "15dfd692bf565604": "No se instaló con install.sh. Actualízalo en esa máquina.",
+  "91fac95f8b825446": "Noli se descomprimió allí, pero no se instaló, así que no puede actualizarse solo. Actualízalo en ese equipo.",
   "3fa1e61a957c69e0": "Se instaló desde el paquete .deb. Instala el .deb más reciente en esa máquina y luego reinicia su servicio.",
   "dae231aeb752924e": ["Noli ", ["version"], " no tiene paquete para ese equipo."],
   "9a53adb0de2f1d75": "No se ejecuta como servicio, así que no puede reiniciarse solo. Actualízalo en esa máquina.",

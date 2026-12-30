@@ -36,16 +36,14 @@ function Wait-Running {
 
 try {
     Invoke-Service 'install' | Out-Null
-    # Task Scheduler runs it only in an interactive sign-in, which a hosted runner may not have.
-    if (Wait-Running) {
-        $before = @(Get-ServerProcesses)
-        Invoke-Service 'restart' | Out-Null
-        Assert-ServiceProcessesExited $before 'a restart'
-        if (-not (Wait-Running)) { throw 'The service did not come back after a restart' }
-    } else {
-        Write-Host '::warning::The scheduled task was registered but did not start in this session'
+    if (-not (Wait-Running)) {
         & "$env:SystemRoot\System32\schtasks.exe" /Query /TN "Noli server $(([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value)" /V /FO LIST
+        throw 'The scheduled task was registered but did not start'
     }
+    $before = @(Get-ServerProcesses)
+    Invoke-Service 'restart' | Out-Null
+    Assert-ServiceProcessesExited $before 'a restart'
+    if (-not (Wait-Running)) { throw 'The service did not come back after a restart' }
 } finally {
     Invoke-Service 'uninstall' | Out-Null
 }

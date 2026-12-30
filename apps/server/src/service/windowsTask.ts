@@ -1,11 +1,32 @@
 /**
- * The scheduled task that is Noli's background service on Windows: upstream's definition, without
- * its launcher. Task Scheduler keeps the task itself, so no file of ours describes it.
+ * The scheduled tasks of Noli's background service on Windows: the server's, upstream's definition
+ * without its launcher, and the one that updates it. Task Scheduler keeps the task itself, so no
+ * file of ours describes it.
  */
 export const windowsTaskName = (userSid: string) => `Noli server ${userSid}`;
+export const windowsUpdateTaskName = (userSid: string) => `Noli update ${userSid}`;
 
 const escapeXmlText = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+/** A Windows path or version holds no `"`, but a backslash before the closing one would escape it. */
+const quoteArgument = (value: string) =>
+  /^[\w.=+-]+$/.test(value) ? value : `"${value.replace(/\\+$/, "$&$&")}"`;
+
+// Starts the server at sign-in and within a minute of it stopping.
+const serverTriggers = (userSid: string) => [
+  `  <Triggers>`,
+  `    <LogonTrigger>`,
+  `      <UserId>${userSid}</UserId>`,
+  `    </LogonTrigger>`,
+  `    <TimeTrigger>`,
+  `      <StartBoundary>2000-01-01T00:00:00</StartBoundary>`,
+  `      <Repetition>`,
+  `        <Interval>PT1M</Interval>`,
+  `      </Repetition>`,
+  `    </TimeTrigger>`,
+  `  </Triggers>`,
+];
 
 // conhost hides the console window, but reports exit code 0, so restart-on-failure never fires: the
 // repeating trigger starts a stopped server within a minute instead. LeastPrivilege keeps an
@@ -15,24 +36,17 @@ export const renderWindowsTask = (input: {
   readonly userSid: string;
   readonly conhostPath: string;
   readonly executablePath: string;
+  readonly args: ReadonlyArray<string>;
   readonly homeDir: string;
+  /** `once` runs only when it is told to. */
+  readonly starts: "always" | "once";
 }) =>
   [
     `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
     `  <RegistrationInfo>`,
     `    <Description>${escapeXmlText(input.description)}</Description>`,
     `  </RegistrationInfo>`,
-    `  <Triggers>`,
-    `    <LogonTrigger>`,
-    `      <UserId>${input.userSid}</UserId>`,
-    `    </LogonTrigger>`,
-    `    <TimeTrigger>`,
-    `      <StartBoundary>2000-01-01T00:00:00</StartBoundary>`,
-    `      <Repetition>`,
-    `        <Interval>PT1M</Interval>`,
-    `      </Repetition>`,
-    `    </TimeTrigger>`,
-    `  </Triggers>`,
+    ...(input.starts === "always" ? serverTriggers(input.userSid) : []),
     `  <Principals>`,
     `    <Principal id="Author">`,
     `      <UserId>${input.userSid}</UserId>`,
@@ -50,8 +64,7 @@ export const renderWindowsTask = (input: {
     `  <Actions Context="Author">`,
     `    <Exec>`,
     `      <Command>${escapeXmlText(input.conhostPath)}</Command>`,
-    // A Windows path holds no `"`.
-    `      <Arguments>--headless "${escapeXmlText(input.executablePath)}" serve</Arguments>`,
+    `      <Arguments>${escapeXmlText(["--headless", input.executablePath, ...input.args].map(quoteArgument).join(" "))}</Arguments>`,
     `      <WorkingDirectory>${escapeXmlText(input.homeDir)}</WorkingDirectory>`,
     `    </Exec>`,
     `  </Actions>`,

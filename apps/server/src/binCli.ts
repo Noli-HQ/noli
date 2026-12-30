@@ -33,6 +33,7 @@ import type { themeCommand } from "./cli/theme.ts";
 import type { threadCommand } from "./cli/thread.ts";
 import type { traceCommand } from "./cli/trace.ts";
 import type { triageCommand } from "./cli/triage.ts";
+import type { installCommand } from "./cli/install.ts";
 import type { updateCommand } from "./cli/update.ts";
 import type { usageCommand } from "./cli/usage.ts";
 import type { workflowCommand } from "./cli/workflow.ts";
@@ -91,6 +92,7 @@ type LoadedCliSubcommand =
   | typeof usageCommand
   | typeof workflowCommand
   | typeof serviceCommand
+  | typeof installCommand
   | typeof updateCommand
   | typeof claudeHistoryCommand
   | typeof speechWorkerCommand
@@ -170,9 +172,15 @@ const subcommandEntries: ReadonlyArray<CliSubcommand | LazySubcommandDescriptor>
     load: () => import("./cli/service.ts").then((m) => m.serviceCommand),
   },
   {
+    name: "install",
+    description:
+      "On Windows, install this unpacked Noli for your account, run it as a background service and let it update itself. Elsewhere, run install.sh.",
+    load: () => import("./cli/install.ts").then((m) => m.installCommand),
+  },
+  {
     name: "update",
     description:
-      "Update Noli installed by install.sh to the latest release, verified with Noli's signing key, and restart its service.",
+      "Update an installed Noli to the latest release, verified with Noli's signing key, and restart its service.",
     load: () => import("./cli/update.ts").then((m) => m.updateCommand),
   },
   {

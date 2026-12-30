@@ -40,6 +40,8 @@ export const UPDATE_TARGETS = [
   "linux-aarch64-server",
   "darwin-aarch64-server",
   "darwin-x86_64-server",
+  "windows-x86_64-server",
+  "windows-aarch64-server",
 ] as const;
 export type UpdateTarget = (typeof UPDATE_TARGETS)[number];
 
@@ -55,6 +57,8 @@ const ASSET_NAME: Record<UpdateTarget, readonly [prefix: string, suffix: string]
   "linux-aarch64-server": ["noli-", "-linux-arm64.tar.gz"],
   "darwin-aarch64-server": ["noli-", "-darwin-arm64.tar.gz"],
   "darwin-x86_64-server": ["noli-", "-darwin-x64.tar.gz"],
+  "windows-x86_64-server": ["noli-", "-win32-x64.zip"],
+  "windows-aarch64-server": ["noli-", "-win32-arm64.zip"],
 };
 
 export function isUpdateTarget(key: string): key is UpdateTarget {
@@ -103,6 +107,10 @@ export function currentUpdateTarget(
       return "darwin-aarch64-server";
     case "darwin/x64/server":
       return "darwin-x86_64-server";
+    case "win32/x64/server":
+      return "windows-x86_64-server";
+    case "win32/arm64/server":
+      return "windows-aarch64-server";
     default:
       return null;
   }
@@ -185,6 +193,7 @@ const ERROR_MESSAGES = {
   architecture: "The AppImage architecture does not match this update target.",
   gzip: "The updater package is not a gzip archive.",
   windows_exe: "The Windows updater package is not an MZ executable.",
+  zip: "The updater package is not a zip archive.",
 } as const;
 
 export type UpdateManifestErrorCode = keyof typeof ERROR_MESSAGES;
@@ -1184,6 +1193,10 @@ export function checkPackage(target: UpdateTarget, prefix: Uint8Array): void {
     case "windows-x86_64-nsis":
     case "windows-aarch64-nsis":
       if (!startsWith(prefix, [0x4d, 0x5a])) fail("windows_exe");
+      return;
+    case "windows-x86_64-server":
+    case "windows-aarch64-server":
+      if (!startsWith(prefix, [0x50, 0x4b, 0x03, 0x04])) fail("zip");
       return;
   }
 }
