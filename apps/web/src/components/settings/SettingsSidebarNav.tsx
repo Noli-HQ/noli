@@ -149,7 +149,8 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [scrollActiveResult, setScrollActiveResult] = useState(true);
   const mcpIssues = useAtomValue(mcpFailuresByEnvironmentAtom);
   const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
-  const searchableItems = useAvailableSettingsSearchItems();
+  const isSearching = query.trim().length > 0;
+  const searchableItems = useAvailableSettingsSearchItems(isSearching);
   const navGroups = settingsNavGroups(
     useHasSecretProvidersEnvironment(),
     useHasMcpGatewayEnvironment(),
@@ -157,7 +158,6 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     friendsEnabled,
   );
   const results = searchSettings(query, searchableItems, m);
-  const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
   const maxResultIndex = Math.max(results.length - 1, 0);
   // Persist the clamp so a shrink-then-recover of results keeps the clamped highlight.

@@ -214,8 +214,21 @@ describe("searchSettings", () => {
       isWslSettingsRowVisible: false,
       hasThreadAutoSettlement: false,
       hasManagedToolsEnvironment: true,
+      hasPrimaryEnvironment: true,
     });
     expect(withTools.some((item) => item.id === "managed-tools")).toBe(true);
+    expect(withTools.some((item) => item.id === "mesh-core-version")).toBe(false);
+
+    const withMeshVersion = filterAvailableSettingsSearchItems({
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      hasPrimaryEnvironment: true,
+      isMeshCoreVersionVisible: true,
+    });
+    expect(withMeshVersion.some((item) => item.id === "mesh-core-version")).toBe(true);
   });
 
   it("finds keybinding commands by label, command id, and default key", () => {

@@ -1,12 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -14,8 +16,22 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as MeshHelper from "./MeshHelper.ts";
-import { reportsForwardedMark, reportsSshStdio } from "./MeshHelper.ts";
+import { parseHelperVersion, reportsForwardedMark, reportsSshStdio } from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";
+
+describe("parseHelperVersion", () => {
+  it.each([
+    ["noli-mesh 0.2.5\n", "0.2.5"],
+    ["noli-mesh 0.2.0-rc.8+build.42", "0.2.0-rc.8+build.42"],
+    ["noli-mesh 0.1.0", "0.1.0"],
+    ["", null],
+    ["noli-mesh", null],
+    ["noli-mesh v0.2.5", null],
+    ["tailscale 1.80.0", null],
+  ])("%j → %j", (output, expected) => {
+    expect(parseHelperVersion(output)).toBe(expected);
+  });
+});
 
 describe("reportsForwardedMark", () => {
   it.each([
@@ -69,19 +85,33 @@ const withHelperThatWrites = <A>(
     /** One entry per run the supervisor has finished with. */
     readonly ended: Queue.Queue<void>;
     readonly reason: Effect.Effect<string | null>;
+    readonly version: Effect.Effect<string | null>;
   }) => Effect.Effect<A>,
+  options?: {
+    readonly versionStdout?: string;
+    readonly holdExit?: Deferred.Deferred<void>;
+  },
 ) =>
   Effect.gen(function* () {
     const starts = yield* Queue.unbounded<void>();
     const ended = yield* Queue.unbounded<void>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
-        const serves = (command as { readonly args: ReadonlyArray<string> }).args[0] === "serve";
+        const args = (command as { readonly args: ReadonlyArray<string> }).args;
+        const serves = args[0] === "serve";
+        const probesVersion = args[0] === "--version";
         if (serves) {
           yield* Queue.offer(starts, undefined);
           yield* Effect.addFinalizer(() => Queue.offer(ended, undefined));
         }
-        const exitCode = Effect.succeed(ChildProcessSpawner.ExitCode(1));
+        const exitCode =
+          serves && options?.holdExit !== undefined
+            ? Deferred.await(options.holdExit).pipe(Effect.as(ChildProcessSpawner.ExitCode(1)))
+            : Effect.succeed(
+                ChildProcessSpawner.ExitCode(
+                  probesVersion && options?.versionStdout !== undefined ? 0 : 1,
+                ),
+              );
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode,
@@ -90,7 +120,10 @@ const withHelperThatWrites = <A>(
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
-          stdout: Stream.empty,
+          stdout:
+            probesVersion && options?.versionStdout !== undefined
+              ? Stream.encodeText(Stream.make(options.versionStdout))
+              : Stream.empty,
           stderr: Stream.encodeText(Stream.make(serves ? stderr : "")),
           all: Stream.empty,
           getInputFd: () => Sink.drain,
@@ -100,11 +133,18 @@ const withHelperThatWrites = <A>(
     );
     return yield* Effect.gen(function* () {
       const stopped = yield* MeshHelper.MeshHelperStopped;
-      return yield* use({ starts, ended, reason: Ref.get(stopped) });
+      const version = yield* MeshHelper.MeshHelperVersion;
+      return yield* use({
+        starts,
+        ended,
+        reason: Ref.get(stopped),
+        version: SubscriptionRef.get(version),
+      });
     }).pipe(
       Effect.provide(
         MeshHelper.layer.pipe(
           Layer.provideMerge(MeshHelper.layerStopped),
+          Layer.provideMerge(MeshHelper.layerVersion),
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(HostProcess.Environment, { NOLI_MESH_BINARY: process.execPath }),
@@ -162,5 +202,24 @@ describe("a helper that stops", () => {
         );
       }),
     ),
+  );
+
+  it.effect("publishes the probed helper SemVer before spawn and clears it on exit", () =>
+    Effect.gen(function* () {
+      const holdExit = yield* Deferred.make<void>();
+      yield* withHelperThatWrites(
+        "",
+        ({ starts, ended, version }) =>
+          Effect.gen(function* () {
+            // `supervise` sets `MeshHelperVersion` before calling `spawner.spawn`.
+            yield* Queue.take(starts);
+            expect(yield* version).toBe("0.2.5");
+            yield* Deferred.succeed(holdExit, undefined);
+            yield* Queue.take(ended);
+            expect(yield* version).toBeNull();
+          }),
+        { versionStdout: "noli-mesh 0.2.5\n", holdExit },
+      );
+    }),
   );
 });

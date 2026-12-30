@@ -26,7 +26,7 @@ export interface EnvironmentUsageStatus {
 /** Adds up the environments that answered; `keepBucket` narrows each answer first. */
 export function mergeAnsweredUsage(
   environments: readonly EnvironmentUsageStatus[],
-  keepBucket?: (bucket: UsageBucket) => boolean,
+  keepBucket?: (bucket: UsageBucket, summary: UsageSummary) => boolean,
 ): MergedUsage {
   const answered: EnvironmentUsage[] = environments.flatMap(({ environmentId, label, summary }) =>
     summary === null
@@ -38,7 +38,10 @@ export function mergeAnsweredUsage(
             summary:
               keepBucket === undefined
                 ? summary
-                : { ...summary, buckets: summary.buckets.filter(keepBucket) },
+                : {
+                    ...summary,
+                    buckets: summary.buckets.filter((bucket) => keepBucket(bucket, summary)),
+                  },
           },
         ],
   );

@@ -80,6 +80,7 @@ export interface SettingsSearchItem {
   readonly providerSettingsOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
   readonly primaryEnvironmentOnly?: boolean;
+  readonly meshCoreVersionOnly?: boolean;
   readonly wslAvailableOnly?: boolean;
   readonly peerLinksOnly?: boolean;
   readonly managedToolsOnly?: boolean;
@@ -104,6 +105,7 @@ export interface SettingsSearchAvailability {
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
   readonly hasPrimaryEnvironment?: boolean;
+  readonly isMeshCoreVersionVisible?: boolean;
   readonly hasSecretProvidersEnvironment?: boolean;
 }
 
@@ -1261,6 +1263,14 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("about installed application version")],
   },
   {
+    id: "mesh-core-version",
+    title: msg("Noli Mesh Core"),
+    to: "/settings/about",
+    primaryEnvironmentOnly: true,
+    meshCoreVersionOnly: true,
+    searchTerms: [msg("about noli mesh core helper version")],
+  },
+  {
     id: "cli-command",
     title: msg("noli command"),
     to: "/settings/about",
@@ -2002,6 +2012,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
       (!item.primaryEnvironmentOnly || availability.hasPrimaryEnvironment === true) &&
+      (!item.meshCoreVersionOnly || availability.isMeshCoreVersionVisible === true) &&
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&

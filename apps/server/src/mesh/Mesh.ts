@@ -29,13 +29,14 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshForward from "./MeshForward.ts";
-import { MeshHelperStopped } from "./MeshHelper.ts";
+import { MeshHelperStopped, MeshHelperVersion } from "./MeshHelper.ts";
 import * as MeshPresence from "./MeshPresence.ts";
 import * as MeshSessions from "./MeshSessions.ts";
 import * as MeshSsh from "./MeshSsh.ts";
@@ -61,7 +62,10 @@ const UNAVAILABLE: MeshStatus = {
   pairings: [],
 };
 
-const toStatus = (status: MeshControl.HelperStatus): MeshStatus => {
+const toStatus = (
+  status: MeshControl.HelperStatus,
+  coreVersion: string | null = null,
+): MeshStatus => {
   const ipc9 = MeshControl.isHelperIpc9(status);
   return {
     available: true,
@@ -102,6 +106,7 @@ const toStatus = (status: MeshControl.HelperStatus): MeshStatus => {
       error: pairing.error,
     })),
     ipcVersion: ipc9 ? 9 : 8,
+    ...(coreVersion === null ? {} : { coreVersion }),
     ...(status.tailscale === undefined
       ? {}
       : {
@@ -316,12 +321,12 @@ const make = Effect.gen(function* () {
   const sessions = yield* MeshSessions.MeshSessions;
   const ssh = yield* MeshSsh.MeshSsh;
   const presence = yield* MeshPresence.MeshPresence;
+  const version = yield* MeshHelperVersion;
   const unavailable = Effect.map(Ref.get(yield* MeshHelperStopped), (error): MeshStatus =>
     error === null ? UNAVAILABLE : { ...UNAVAILABLE, error },
   );
 
-  const status = control.status.pipe(
-    Effect.map(toStatus),
+  const status = Effect.zipWith(control.status, SubscriptionRef.get(version), toStatus).pipe(
     Effect.catch(() => unavailable),
   );
 
@@ -358,6 +363,9 @@ const make = Effect.gen(function* () {
     }
   };
   const latest = yield* SubscriptionRef.make<LatestEntry | null>(null);
+  // Serializes pure in-memory commits to `latest` and `publishedSeq` across `publish`,
+  // `publishUnavailable`, and live `MeshHelperVersion` updates.
+  const latestLock = yield* Semaphore.make(1);
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   // A pairing the host revoked or this device forgot elsewhere leaves with its SSH alias.
   let pairedServers: string | undefined;
@@ -383,34 +391,36 @@ const make = Effect.gen(function* () {
     });
   const publishUnavailable = unavailable.pipe(
     Effect.flatMap((next) =>
-      Effect.uninterruptible(
-        Effect.gen(function* () {
-          const current = yield* SubscriptionRef.get(latest);
-          if (!helperDisconnected) {
-            helperDisconnected = true;
-            lastHelperSeq = 0;
-            lastReported = null;
-            if (current !== null) helperGeneration += 1;
-          }
-          noteFriendsFrame(null);
-          const friendsSeq = friendsTransitionSeq;
-          if (
-            current !== null &&
-            !current.status.available &&
-            current.status.error === next.error &&
-            current.friendsSeq === friendsSeq
-          ) {
-            return;
-          }
-          publishedSeq += 1;
-          yield* SubscriptionRef.set(latest, {
-            seq: publishedSeq,
-            generation: helperGeneration,
-            status: next,
-            helper: null,
-            friendsSeq,
-          });
-        }),
+      latestLock.withPermit(
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            const current = yield* SubscriptionRef.get(latest);
+            if (!helperDisconnected) {
+              helperDisconnected = true;
+              lastHelperSeq = 0;
+              lastReported = null;
+              if (current !== null) helperGeneration += 1;
+            }
+            noteFriendsFrame(null);
+            const friendsSeq = friendsTransitionSeq;
+            if (
+              current !== null &&
+              !current.status.available &&
+              current.status.error === next.error &&
+              current.friendsSeq === friendsSeq
+            ) {
+              return;
+            }
+            publishedSeq += 1;
+            yield* SubscriptionRef.set(latest, {
+              seq: publishedSeq,
+              generation: helperGeneration,
+              status: next,
+              helper: null,
+              friendsSeq,
+            });
+          }),
+        ),
       ),
     ),
   );
@@ -420,6 +430,7 @@ const make = Effect.gen(function* () {
     isStale: () => boolean,
   ) {
     const current = yield* SubscriptionRef.get(latest);
+    const initialCoreVersion = yield* SubscriptionRef.get(version);
     const restarted = helperDisconnected || (lastHelperSeq > 0 && rawSeq < lastHelperSeq);
     // Planned stopFollowing -> startFollowing reconnects return the unchanged initial snapshot;
     // suppressing it avoids waking sole-follower `waitStatus` callers in a tight loop.
@@ -430,6 +441,7 @@ const make = Effect.gen(function* () {
       rawSeq === lastHelperSeq &&
       lastReported !== null &&
       Equal.equals(reported, lastReported) &&
+      current.status.coreVersion === (initialCoreVersion ?? undefined) &&
       current.friendsSeq === friendsTransitionSeq
     ) {
       return;
@@ -444,31 +456,33 @@ const make = Effect.gen(function* () {
       pairedServers = servers;
       runFork(ssh.prune);
     }
-    const next = toStatus(helper);
-    yield* presence.discovered(next, false);
-    yield* Effect.uninterruptible(
-      Effect.gen(function* () {
-        if (isStale()) return;
-        const wasRollback = !helperDisconnected && lastHelperSeq > 0 && rawSeq < lastHelperSeq;
-        if (wasRollback) {
-          helperGeneration += 1;
-          noteFriendsFrame(null);
-          noteFriendsFrame(helper);
-        } else if (helper !== reported) {
-          noteFriendsFrame(helper);
-        }
-        helperDisconnected = false;
-        lastHelperSeq = rawSeq;
-        lastReported = reported;
-        publishedSeq += 1;
-        yield* SubscriptionRef.set(latest, {
-          seq: publishedSeq,
-          generation: helperGeneration,
-          status: next,
-          helper,
-          friendsSeq: friendsTransitionSeq,
-        });
-      }),
+    yield* presence.discovered(toStatus(helper), false);
+    yield* latestLock.withPermit(
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (isStale()) return;
+          const next = toStatus(helper, yield* SubscriptionRef.get(version));
+          const wasRollback = !helperDisconnected && lastHelperSeq > 0 && rawSeq < lastHelperSeq;
+          if (wasRollback) {
+            helperGeneration += 1;
+            noteFriendsFrame(null);
+            noteFriendsFrame(helper);
+          } else if (helper !== reported) {
+            noteFriendsFrame(helper);
+          }
+          helperDisconnected = false;
+          lastHelperSeq = rawSeq;
+          lastReported = reported;
+          publishedSeq += 1;
+          yield* SubscriptionRef.set(latest, {
+            seq: publishedSeq,
+            generation: helperGeneration,
+            status: next,
+            helper,
+            friendsSeq: friendsTransitionSeq,
+          });
+        }),
+      ),
     );
   });
   // The helper is usually still starting when the first follower asks, so the first retry is
@@ -479,79 +493,111 @@ const make = Effect.gen(function* () {
     helperRetryMs = Math.min(helperRetryMs * 2, HELPER_RETRY_MAX_MS);
     return Effect.sleep(delayMs);
   });
-  const follow = Effect.gen(function* () {
-    while (true) {
-      if (useStatusWaitFallback) {
-        yield* control.statusWait(lastHelperSeq, MeshControl.MAX_STATUS_WAIT_MS).pipe(
-          Effect.matchEffect({
-            onSuccess: Effect.fnUntraced(function* (answer) {
-              helperRetryMs = HELPER_RETRY_MIN_MS;
-              protocolReconnects = 0;
-              if (answer.status === null) return;
-              noteFriendsFrame(answer.status);
-              yield* publish(answer.seq, answer.status, () => false);
-            }),
-            onFailure: () =>
-              Effect.sync(() => {
-                useStatusWaitFallback = false;
-                protocolReconnects = 0;
-              }).pipe(Effect.andThen(publishUnavailable), Effect.andThen(sleepRetry)),
-          }),
-        );
-        continue;
-      }
-      let latestStreamSeq = 0;
-      let framesInStream = 0;
-      let deliveredInStream = 0;
-      const result = yield* control
-        .statusStream({
-          onFrame: (update) => {
-            latestStreamSeq = update.seq;
-            framesInStream += 1;
-            noteFriendsFrame(update.status);
-          },
-        })
-        .pipe(
-          Stream.runForEach((update) =>
-            Effect.gen(function* () {
-              deliveredInStream += 1;
-              if (Math.max(framesInStream, deliveredInStream) >= 2) {
-                protocolReconnects = 0;
-                helperRetryMs = HELPER_RETRY_MIN_MS;
-              } else if (protocolReconnects === 0) {
-                helperRetryMs = HELPER_RETRY_MIN_MS;
-              }
-              yield* publish(update.seq, update.status, () => latestStreamSeq > update.seq);
-            }),
+  const follow = Effect.scoped(
+    Effect.gen(function* () {
+      yield* SubscriptionRef.changes(version).pipe(
+        Stream.runForEach(() =>
+          latestLock.withPermit(
+            Effect.uninterruptible(
+              Effect.gen(function* () {
+                const current = yield* SubscriptionRef.get(latest);
+                const coreVersion = yield* SubscriptionRef.get(version);
+                if (
+                  current === null ||
+                  !current.status.available ||
+                  current.status.coreVersion === (coreVersion ?? undefined)
+                ) {
+                  return;
+                }
+                publishedSeq += 1;
+                const nextStatus: MeshStatus =
+                  coreVersion === null
+                    ? (({ coreVersion: _omitted, ...rest }) => rest)(current.status)
+                    : { ...current.status, coreVersion };
+                yield* SubscriptionRef.set(latest, {
+                  ...current,
+                  seq: publishedSeq,
+                  status: nextStatus,
+                });
+              }),
+            ),
           ),
-          Effect.result,
-        );
-      latestStreamSeq = 0;
-      if (result._tag === "Failure") {
-        if (MeshControl.isUnknownControlOperation(result.failure)) {
-          useStatusWaitFallback = true;
-          protocolReconnects = 0;
+        ),
+        Effect.forkScoped,
+      );
+      while (true) {
+        if (useStatusWaitFallback) {
+          yield* control.statusWait(lastHelperSeq, MeshControl.MAX_STATUS_WAIT_MS).pipe(
+            Effect.matchEffect({
+              onSuccess: Effect.fnUntraced(function* (answer) {
+                helperRetryMs = HELPER_RETRY_MIN_MS;
+                protocolReconnects = 0;
+                if (answer.status === null) return;
+                noteFriendsFrame(answer.status);
+                yield* publish(answer.seq, answer.status, () => false);
+              }),
+              onFailure: () =>
+                Effect.sync(() => {
+                  useStatusWaitFallback = false;
+                  protocolReconnects = 0;
+                }).pipe(Effect.andThen(publishUnavailable), Effect.andThen(sleepRetry)),
+            }),
+          );
           continue;
         }
-        if (result.failure._tag === "MeshHelperProtocolError") {
-          if (protocolReconnects === 0) {
-            protocolReconnects = 1;
-            noteFriendsFrame(null);
+        let latestStreamSeq = 0;
+        let framesInStream = 0;
+        let deliveredInStream = 0;
+        const result = yield* control
+          .statusStream({
+            onFrame: (update) => {
+              latestStreamSeq = update.seq;
+              framesInStream += 1;
+              noteFriendsFrame(update.status);
+            },
+          })
+          .pipe(
+            Stream.runForEach((update) =>
+              Effect.gen(function* () {
+                deliveredInStream += 1;
+                if (Math.max(framesInStream, deliveredInStream) >= 2) {
+                  protocolReconnects = 0;
+                  helperRetryMs = HELPER_RETRY_MIN_MS;
+                } else if (protocolReconnects === 0) {
+                  helperRetryMs = HELPER_RETRY_MIN_MS;
+                }
+                yield* publish(update.seq, update.status, () => latestStreamSeq > update.seq);
+              }),
+            ),
+            Effect.result,
+          );
+        latestStreamSeq = 0;
+        if (result._tag === "Failure") {
+          if (MeshControl.isUnknownControlOperation(result.failure)) {
+            useStatusWaitFallback = true;
+            protocolReconnects = 0;
             continue;
           }
-          // Persistent protocol failure across reconnects: publish outage and keep the retry
-          // budget spent until a stream makes subsequent valid progress (`>= 2` frames).
-          yield* publishUnavailable;
-          yield* sleepRetry;
-          continue;
+          if (result.failure._tag === "MeshHelperProtocolError") {
+            if (protocolReconnects === 0) {
+              protocolReconnects = 1;
+              noteFriendsFrame(null);
+              continue;
+            }
+            // Persistent protocol failure across reconnects: publish outage and keep the retry
+            // budget spent until a stream makes subsequent valid progress (`>= 2` frames).
+            yield* publishUnavailable;
+            yield* sleepRetry;
+            continue;
+          }
         }
+        if (Math.max(framesInStream, deliveredInStream) >= 1) helperRetryMs = HELPER_RETRY_MIN_MS;
+        protocolReconnects = 0;
+        yield* publishUnavailable;
+        yield* sleepRetry;
       }
-      if (Math.max(framesInStream, deliveredInStream) >= 1) helperRetryMs = HELPER_RETRY_MIN_MS;
-      protocolReconnects = 0;
-      yield* publishUnavailable;
-      yield* sleepRetry;
-    }
-  });
+    }),
+  );
   // The launcher in each alias's ProxyCommand may have moved since the last run.
   yield* Effect.forkScoped(ssh.rewrite);
   let followers = 0;

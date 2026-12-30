@@ -28,7 +28,7 @@ export function useCommandPaletteSettingsItems(
   const messages = useMessages();
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
-  const availableSettingsSearchItems = useAvailableSettingsSearchItems();
+  const availableSettingsSearchItems = useAvailableSettingsSearchItems(searching);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const requiresModifier = useClientSettings((settings) =>
     composerRequiresModifier(settings.sendShortcut, ""),

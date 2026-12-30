@@ -121,6 +121,8 @@ export const MeshStatus = Schema.Struct({
   pairings: Schema.Array(MeshPairing),
   /** Negotiated helper desktop IPC version (8 for legacy helpers, 9 when LAN/Headscale sub-states are present). */
   ipcVersion: Schema.optionalKey(Schema.Number),
+  /** SemVer reported by the running Noli Mesh Core helper (`noli-mesh --version`). */
+  coreVersion: Schema.optionalKey(Schema.String),
   tailscale: Schema.optionalKey(MeshTailscaleStatus),
   lan: Schema.optionalKey(MeshLanStatus),
 });

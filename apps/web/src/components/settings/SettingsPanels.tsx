@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { scopedIdleCompaction } from "@noli/client-runtime/provider-advanced";
 
 import { NotificationSettings } from "./NotificationSettings";
@@ -12,6 +13,7 @@ import { CheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import { UsageLimitAction } from "@noli/contracts/accountRouting";
 import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
 import {
@@ -31,8 +33,10 @@ import {
 } from "@noli/contracts/settings";
 import { createModelSelection, pickModelSelection } from "@noli/shared/model";
 import { resolvePastedPath } from "@noli/shared/path";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
+import { meshStatusAtomFor } from "../../mesh/state";
 import { AboutVersionTitle } from "./AboutVersionTitle";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
@@ -76,6 +80,7 @@ import {
   useEnvironmentProvidersIgnoringCheckedAt,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
+import { useEnvironmentScope } from "../../state/session";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
@@ -2404,6 +2409,13 @@ export function AboutSettingsPanel() {
   const primaryPolicy = usePrimaryManagedPolicy();
   // The Welcome page sets up this computer, so it needs one.
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const canReadMesh = useEnvironmentScope(primaryEnvironmentId, AuthAccessWriteScope);
+  const meshStatus = AsyncResult.getOrElse(
+    useAtomValue(meshStatusAtomFor(canReadMesh ? primaryEnvironmentId : null)),
+    () => null,
+  );
+  const meshCoreVersion = meshStatus?.coreVersion ?? null;
+  const meshCoreSetting = setting("mesh-core-version");
   return (
     <SettingsPageContainer>
       <SettingsSection id="about" title={gt`App`}>
@@ -2431,6 +2443,13 @@ export function AboutSettingsPanel() {
           title={<AboutVersionTitle />}
           description={gt`Current version of the application.`}
         />
+        {meshCoreVersion === null ? null : (
+          <SettingsRow
+            id={meshCoreSetting.id}
+            title={<AboutVersionTitle label={meshCoreSetting.title} version={meshCoreVersion} />}
+            description={gt`Current version of Noli Mesh Core.`}
+          />
+        )}
         {primaryEnvironmentId === null ? null : (
           <SettingsRow
             {...setting("welcome-page")}

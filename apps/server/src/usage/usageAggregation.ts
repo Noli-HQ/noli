@@ -10,6 +10,7 @@ import type {
 } from "@noli/contracts/usage";
 
 import { EMPTY_TOTALS, type UsageRecord } from "@noli/provider-core/server/usage";
+import { canonicalAntigravityUsageModel } from "@noli/shared/usageMerge";
 import { formatUsageDay } from "@noli/shared/usageFormat";
 import { lookupRate, priceUsageWithCacheSavings, type RateTable } from "./usagePricing.ts";
 
@@ -237,6 +238,39 @@ export type PreAggregateOptions = Pick<
 >;
 
 /**
+ * Resolves explicit user model aliases (raw ID first, then Antigravity base slug) and chooses the
+ * bucket model. Unaliased Antigravity variants keep their raw `record.model` for exact override
+ * matching while bucketing under their canonical base slug.
+ */
+function resolveBucketedRecord(
+  input: UsageRecord,
+  options: Pick<AggregateOptions, "rates" | "modelAliases" | "rateModel">,
+): { readonly record: UsageRecord; readonly bucketModel: string } {
+  const canonical =
+    input.provider === "antigravity" ? canonicalAntigravityUsageModel(input.model) : input.model;
+  const aliasedModel =
+    options.modelAliases?.get(input.model) ??
+    (canonical !== input.model ? options.modelAliases?.get(canonical) : undefined);
+  if (aliasedModel !== undefined) {
+    const { rateModel: _rateModel, ...rest } = input;
+    const rateModel =
+      lookupRate(options.rates, aliasedModel) === null
+        ? options.rateModel?.(input.provider, aliasedModel)
+        : undefined;
+    const record =
+      rateModel === undefined
+        ? { ...rest, model: aliasedModel }
+        : { ...rest, model: aliasedModel, rateModel };
+    return { record, bucketModel: aliasedModel };
+  }
+  const record =
+    canonical !== input.model && input.rateModel === undefined
+      ? { ...input, rateModel: canonical }
+      : input;
+  return { record, bucketModel: canonical };
+}
+
+/**
  * Pre-aggregates an isolated file's records into per-(day, provider, model) buckets independent of
  * the date window, so repeated scans across windows or unchanged historical files skip per-record pricing.
  */
@@ -262,33 +296,21 @@ export function preAggregateFileRecords(
     if (day === null) continue;
     rawDays.add(day);
     if (!keepsUsageRecord(options.modelFilter, input)) continue;
-    const aliasedModel = options.modelAliases?.get(input.model);
-    let record = input;
-    if (aliasedModel !== undefined) {
-      const { rateModel: _rateModel, ...rest } = input;
-      const rateModel =
-        lookupRate(options.rates, aliasedModel) === null
-          ? options.rateModel?.(input.provider, aliasedModel)
-          : undefined;
-      record =
-        rateModel === undefined
-          ? { ...rest, model: aliasedModel }
-          : { ...rest, model: aliasedModel, rateModel };
-    }
+    const { record, bucketModel } = resolveBucketedRecord(input, options);
     let entry = previous;
     if (
       entry === undefined ||
       entry.day !== day ||
       entry.provider !== record.provider ||
-      entry.model !== record.model
+      entry.model !== bucketModel
     ) {
-      const key = `${day}\u0000${record.provider}\u0000${record.model}`;
+      const key = `${day}\u0000${record.provider}\u0000${bucketModel}`;
       entry = buckets.get(key);
       if (entry === undefined) {
         entry = {
           day: day as UsageDay,
           provider: record.provider,
-          model: record.model,
+          model: bucketModel,
           bucket: {
             totals: { ...EMPTY_TOTALS },
             costUsd: 0,
@@ -509,7 +531,7 @@ export class UsageAggregator {
 
   add(input: UsageRecord, sourcePath?: string, sessionId = input.sessionId): boolean {
     if (!keepsUsageRecord(this.#options.modelFilter, input)) return false;
-    const record = this.#mapModel(input);
+    const { record, bucketModel } = resolveBucketedRecord(input, this.#options);
     if (record.dedupeKey !== null) {
       const held = this.#seen.get(record.dedupeKey);
       if (held !== undefined) {
@@ -524,7 +546,7 @@ export class UsageAggregator {
       }
     }
 
-    const bucket = this.#placeInWindow(record, sourcePath ?? "");
+    const bucket = this.#placeInWindow(record, bucketModel, sourcePath ?? "");
     if (record.dedupeKey !== null) {
       this.#seen.set(record.dedupeKey, { record, bucket, ranByNoli: this.#ranByNoli(sessionId) });
     }
@@ -587,7 +609,7 @@ export class UsageAggregator {
     return true;
   }
 
-  #placeInWindow(record: UsageRecord, source: string): MutableBucket | null {
+  #placeInWindow(record: UsageRecord, bucketModel: string, source: string): MutableBucket | null {
     if (
       this.#hourlyWindow !== null &&
       (record.timestampMs < this.#hourlyWindow.sinceTimeMs ||
@@ -609,7 +631,7 @@ export class UsageAggregator {
       this.#hourlyWindow === null
         ? -1
         : Math.floor((record.timestampMs - this.#hourlyWindow.sinceTimeMs) / HOUR_MS);
-    return this.#bucketFor(day, hourIndex, record.provider, record.model, source);
+    return this.#bucketFor(day, hourIndex, record.provider, bucketModel, source);
   }
 
   #ranByNoli(sessionId: string): boolean {
@@ -620,18 +642,6 @@ export class UsageAggregator {
     const before = bucket.costUsd;
     accumulateRecord(bucket, record, this.#options.rates, this.#options.priceOverrides);
     if (ranByNoli) bucket.noliCostUsd += bucket.costUsd - before;
-  }
-
-  // Aliases use the target's rate. Only an unpriced target goes through the provider's own rate naming.
-  #mapModel(record: UsageRecord): UsageRecord {
-    const model = this.#options.modelAliases?.get(record.model);
-    if (model === undefined) return record;
-    const { rateModel: _rateModel, ...rest } = record;
-    const rateModel =
-      lookupRate(this.#options.rates, model) === null
-        ? this.#options.rateModel?.(record.provider, model)
-        : undefined;
-    return rateModel === undefined ? { ...rest, model } : { ...rest, model, rateModel };
   }
 
   // Time-ordered records usually reuse the previous bucket; avoid rebuilding its key.

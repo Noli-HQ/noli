@@ -7,7 +7,13 @@ import { InlineButton } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-export function AboutVersionTitle() {
+export function AboutVersionTitle({
+  label,
+  version = APP_VERSION,
+}: {
+  readonly label?: string;
+  readonly version?: string;
+} = {}) {
   const gt = useGT();
   const messages = useMessages();
   const { copyToClipboard } = useCopyToClipboard<void>({
@@ -29,18 +35,20 @@ export function AboutVersionTitle() {
 
   return (
     <span className="inline-flex items-baseline gap-2">
-      <span>
-        <T>Version</T>
-      </span>
+      <span>{label ?? <T>Version</T>}</span>
       <code className="text-2xs font-medium">
         <SharedTooltipTrigger
           render={
             <InlineButton
               tone="muted"
-              aria-label={gt`Copy version ${{ version: APP_VERSION }}`}
-              onClick={() => copyToClipboard(APP_VERSION, undefined)}
+              aria-label={
+                label === undefined
+                  ? gt`Copy version ${{ version }}`
+                  : gt`Copy ${{ label }} version ${{ version }}`
+              }
+              onClick={() => copyToClipboard(version, undefined)}
             >
-              {APP_VERSION}
+              {version}
             </InlineButton>
           }
           label={

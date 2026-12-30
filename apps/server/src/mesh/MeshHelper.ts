@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -39,19 +40,23 @@ const HELPER_VERSION = new RegExp(
     String.raw`(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$`,
 );
 
+/** Parses SemVer from `<helper> --version` output (`noli-mesh <version>`), or null when unrecognized. */
+export const parseHelperVersion = (versionOutput: string): string | null =>
+  HELPER_VERSION.exec(versionOutput.trim())?.[1] ?? null;
+
 /**
  * Whether `<helper> --version` output (`noli-mesh <version>`) names a helper that honours the
  * forwarded mark. A source build reports `0.1.0` and does not.
  */
 export const reportsForwardedMark = (versionOutput: string): boolean => {
-  const version = HELPER_VERSION.exec(versionOutput.trim())?.[1];
-  return version !== undefined && compareSemverVersions(version, FORWARDED_MARK_SINCE) >= 0;
+  const version = parseHelperVersion(versionOutput);
+  return version !== null && compareSemverVersions(version, FORWARDED_MARK_SINCE) >= 0;
 };
 
 /** Whether `<helper> --version` names a helper that serves `ssh-stdio` directly. */
 export const reportsSshStdio = (versionOutput: string): boolean => {
-  const version = HELPER_VERSION.exec(versionOutput.trim())?.[1];
-  return version !== undefined && compareSemverVersions(version, SSH_STDIO_SINCE) >= 0;
+  const version = parseHelperVersion(versionOutput);
+  return version !== null && compareSemverVersions(version, SSH_STDIO_SINCE) >= 0;
 };
 
 // Mesh Core's `errElevated`, told apart by its opening words.
@@ -81,6 +86,20 @@ export class MeshHelperStopped extends Context.Service<MeshHelperStopped, Ref.Re
 ) {}
 
 export const layerStopped = Layer.effect(MeshHelperStopped, Ref.make<string | null>(null));
+
+/**
+ * SemVer reported by the running helper's `--version`, or null while none runs. Kept apart from
+ * `MeshHelper`, which starts after the services that read it.
+ */
+export class MeshHelperVersion extends Context.Service<
+  MeshHelperVersion,
+  SubscriptionRef.SubscriptionRef<string | null>
+>()("noli/mesh/MeshHelper/MeshHelperVersion") {}
+
+export const layerVersion = Layer.effect(
+  MeshHelperVersion,
+  SubscriptionRef.make<string | null>(null),
+);
 
 export class MeshHelper extends Context.Service<
   MeshHelper,
@@ -181,6 +200,7 @@ export const probeHelperVersion = Effect.fn("MeshHelper.probeHelperVersion")(fun
 const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) {
   const paths = yield* MeshPaths.MeshPaths;
   const stopped = yield* MeshHelperStopped;
+  const version = yield* MeshHelperVersion;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const binary = yield* resolveHelperBinary();
   if (binary === undefined) {
@@ -206,12 +226,17 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
 
   // The binary that is about to run, which `NOLI_MESH_BINARY` may have replaced. Anything but a
   // clean exit with a qualifying version gives no guard.
-  const honoursForwardedMark = probeHelperVersion(binary, environment).pipe(
-    Effect.map((output) => output !== null && reportsForwardedMark(output)),
+  const probeHelperInfo = probeHelperVersion(binary, environment).pipe(
+    Effect.map((output) => ({
+      coreVersion: output === null ? null : parseHelperVersion(output),
+      honoursForwardedMark: output !== null && reportsForwardedMark(output),
+    })),
   );
 
   const runOnce = Effect.gen(function* () {
-    const marks = yield* honoursForwardedMark;
+    const info = yield* probeHelperInfo;
+    // Publish the probed version before spawning so the first helper status frame already sees it.
+    yield* SubscriptionRef.set(version, info.coreVersion);
     const child = yield* spawner.spawn(
       ChildProcess.make(
         binary,
@@ -237,10 +262,11 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
         },
       ),
     );
-    yield* Ref.set(forwardedMark, marks);
+    yield* Ref.set(forwardedMark, info.honoursForwardedMark);
     yield* Effect.logInfo("Noli Mesh helper started", {
       pid: Number(child.pid),
-      honoursForwardedMark: marks,
+      coreVersion: info.coreVersion,
+      honoursForwardedMark: info.honoursForwardedMark,
     });
     const stderr = yield* child.stderr.pipe(Stream.decodeText(), Stream.mkString);
     const exitCode = yield* child.exitCode;
@@ -253,7 +279,9 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     );
     return permanent;
   }).pipe(
-    Effect.ensuring(Ref.set(forwardedMark, false)),
+    Effect.ensuring(
+      Ref.set(forwardedMark, false).pipe(Effect.andThen(SubscriptionRef.set(version, null))),
+    ),
     Effect.scoped,
     Effect.catch((cause) =>
       Effect.logWarning("Could not start the Noli Mesh helper", { cause }).pipe(Effect.as(false)),

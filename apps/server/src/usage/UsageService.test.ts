@@ -2236,6 +2236,24 @@ describe("UsageService", () => {
           assert.isTrue(yield* fileSystem.exists(summaryPath));
           const persistedText = yield* fileSystem.readFileString(summaryPath);
           assert.notInclude(persistedText, mcpSecret);
+          assert.strictEqual(initial.antigravityModelsCanonical, true);
+
+          // A legacy version-1 summary cache file is discarded on upgrade rather than served stale.
+          const legacySummary = JSON.parse(persistedText) as {
+            version: number;
+            entries: Array<{ summary: { antigravityModelsCanonical?: true } }>;
+          };
+          assert.strictEqual(legacySummary.version, 2);
+          legacySummary.version = 1;
+          for (const entry of legacySummary.entries) {
+            delete entry.summary.antigravityModelsCanonical;
+          }
+          yield* fileSystem.writeFileString(summaryPath, JSON.stringify(legacySummary));
+          const upgraded = yield* UsageService.make;
+          const rebuilt = yield* upgraded.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(rebuilt), 5);
+          assert.strictEqual(rebuilt.antigravityModelsCanonical, true);
+          yield* fileSystem.writeFileString(summaryPath, persistedText);
 
           // Restart serves provisional directly from usage-summary-cache-v1.json with refreshing: true.
           yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 9)));

@@ -10,7 +10,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
-import { mergeUsage, type EnvironmentUsage } from "./usageMerge.ts";
+import { canonicalAntigravityUsageModel, mergeUsage, type EnvironmentUsage } from "./usageMerge.ts";
 
 const decodeSummary = Schema.decodeUnknownSync(UsageSummary);
 
@@ -392,6 +392,207 @@ describe("mergeUsage", () => {
         expect(merged.contributingEnvironments).toEqual(["wsl"]);
         expect(merged.duplicateSources).toEqual([`windows: ${windows.homePath}`]);
       }
+    });
+  });
+
+  describe("Antigravity effort and routing variant grouping", () => {
+    it("canonicalizes Antigravity Gemini and Claude variants while preserving distinct models", () => {
+      expect(canonicalAntigravityUsageModel("gemini-4-neon")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-h")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-b")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-high")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-xhigh")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-extra-high")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-control")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-control-high")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-pro-orchestrator-neon")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-3-flash-agent")).toBe("gemini-3.5-flash");
+      expect(canonicalAntigravityUsageModel("gemini-3-flash-high")).toBe("gemini-3-flash-preview");
+      expect(canonicalAntigravityUsageModel("gemini-2.5-flash-lite")).toBe("gemini-2.5-flash-lite");
+      expect(canonicalAntigravityUsageModel("claude-opus-5-5-high")).toBe("claude-opus-5-5");
+      expect(canonicalAntigravityUsageModel("claude-opus-5-5-thinking-high")).toBe(
+        "claude-opus-5-5",
+      );
+      expect(canonicalAntigravityUsageModel("claude-opus-5-5-(thinking)-high")).toBe(
+        "claude-opus-5-5",
+      );
+      expect(canonicalAntigravityUsageModel("claude-opus-5-5(thinking)")).toBe("claude-opus-5-5");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-()")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-n")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("gemini-4-neon-r")).toBe("gemini-4-neon");
+      expect(canonicalAntigravityUsageModel("glm-4.7-h")).toBe("glm-4.7-h");
+      expect(canonicalAntigravityUsageModel("command-r")).toBe("command-r");
+      expect(canonicalAntigravityUsageModel("()")).toBe("()");
+      expect(canonicalAntigravityUsageModel("---")).toBe("---");
+    });
+
+    it("preserves server-aliased Antigravity targets when antigravityModelsCanonical is true", () => {
+      const merged = mergeUsage(
+        [
+          environment("env-a", {
+            ...summary(
+              [bucket({ provider: "antigravity", model: "my-custom-high", costUsd: 42 })],
+              [{ provider: "antigravity", hostId: "a", homePath: "/agy" }],
+            ),
+            antigravityModelsCanonical: true,
+          }),
+        ],
+        USAGE_CONTRACT_VERSION,
+      );
+
+      expect(
+        merged.models.map(({ provider, model, costUsd }) => ({ provider, model, costUsd })),
+      ).toEqual([{ provider: "antigravity", model: "my-custom-high", costUsd: 42 }]);
+    });
+
+    it("condenses Antigravity variants under their base model and keeps Antigravity Claude separate from Claude Code", () => {
+      const merged = mergeUsage(
+        [
+          environment(
+            "env-a",
+            summary(
+              [
+                bucket({ provider: "antigravity", model: "gemini-4-neon", costUsd: 100 }),
+                bucket({ provider: "antigravity", model: "gemini-4-neon-control", costUsd: 20 }),
+                bucket({ provider: "antigravity", model: "gemini-4-neon-h", costUsd: 2 }),
+                bucket({ provider: "antigravity", model: "gemini-4-neon-high", costUsd: 1 }),
+                bucket({ provider: "antigravity", model: "claude-opus-5-5", costUsd: 5 }),
+                bucket({ provider: "antigravity", model: "claude-opus-5-5-high", costUsd: 18 }),
+                bucket({ provider: "claude", model: "claude-opus-5-5", costUsd: 500 }),
+              ],
+              [
+                { provider: "antigravity", hostId: "a", homePath: "/agy" },
+                { provider: "claude", hostId: "a", homePath: "/claude" },
+              ],
+            ),
+          ),
+        ],
+        USAGE_CONTRACT_VERSION,
+      );
+
+      expect(
+        merged.models.map(({ provider, model, costUsd }) => ({ provider, model, costUsd })),
+      ).toEqual([
+        { provider: "claude", model: "claude-opus-5-5", costUsd: 500 },
+        { provider: "antigravity", model: "gemini-4-neon", costUsd: 123 },
+        { provider: "antigravity", model: "claude-opus-5-5", costUsd: 23 },
+      ]);
+    });
+
+    it("dedupes overlapping canonical cells across mixed-version scans while keeping multi-variant cells on unowned days", () => {
+      const source = { provider: "antigravity" as const, hostId: "box", homePath: "/agy" };
+      const owner: UsageSummary = {
+        ...summary(
+          [
+            bucket({
+              day: "2026-08-07" as UsageDay,
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              costUsd: 10,
+            }),
+          ],
+          [source],
+        ),
+        antigravityModelsCanonical: true,
+      };
+      const newerPartial: UsageSummary = {
+        ...summary(
+          [
+            // Overlaps owner's canonical 2026-08-07 cell -> must not double-count.
+            bucket({
+              day: "2026-08-07" as UsageDay,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              costUsd: 4,
+            }),
+            // Two uncondensed variants from one older partial scan on an unowned day -> keep both.
+            bucket({
+              day: "2026-08-08" as UsageDay,
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              costUsd: 7,
+            }),
+            bucket({
+              day: "2026-08-08" as UsageDay,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              costUsd: 3,
+            }),
+          ],
+          [source],
+        ),
+        readAt: "2026-08-08T01:00:00.000Z",
+        sources: [
+          {
+            ...owner.sources[0]!,
+            status: "partial",
+          },
+        ],
+      };
+
+      const merged = mergeUsage(
+        [environment("upgraded", owner), environment("older", newerPartial)],
+        USAGE_CONTRACT_VERSION,
+      );
+
+      expect(merged.costUsd).toBe(20);
+      expect(merged.models).toHaveLength(1);
+      expect(merged.models[0]).toMatchObject({
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        costUsd: 20,
+      });
+
+      // Reverse mixed-version direction: older ok owner + upgraded newer partial.
+      const olderOwner = summary(
+        [
+          bucket({
+            day: "2026-08-07" as UsageDay,
+            provider: "antigravity",
+            model: "gemini-4-neon-high",
+            costUsd: 10,
+          }),
+        ],
+        [source],
+      );
+      const upgradedPartial: UsageSummary = {
+        ...summary(
+          [
+            bucket({
+              day: "2026-08-07" as UsageDay,
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              costUsd: 10,
+            }),
+            bucket({
+              day: "2026-08-08" as UsageDay,
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              costUsd: 6,
+            }),
+          ],
+          [source],
+        ),
+        readAt: "2026-08-08T01:00:00.000Z",
+        antigravityModelsCanonical: true,
+        sources: [
+          {
+            ...olderOwner.sources[0]!,
+            status: "partial",
+          },
+        ],
+      };
+      const reverseMerged = mergeUsage(
+        [environment("older", olderOwner), environment("upgraded", upgradedPartial)],
+        USAGE_CONTRACT_VERSION,
+      );
+      expect(reverseMerged.costUsd).toBe(16);
+      expect(reverseMerged.models).toHaveLength(1);
+      expect(reverseMerged.models[0]).toMatchObject({
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        costUsd: 16,
+      });
     });
   });
 });

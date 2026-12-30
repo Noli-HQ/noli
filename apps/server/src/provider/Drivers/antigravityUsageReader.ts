@@ -6,6 +6,7 @@ import * as NodeUtil from "node:util";
 import * as Function from "effect/Function";
 
 import type { UsageRecord } from "@noli/provider-core/server/usage";
+import { canonicalAntigravityUsageModel } from "@noli/shared/usageMerge";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -161,30 +162,8 @@ const MODEL_IDS: Record<number, string> = {
   1681: "gemini-pro-orchestrator-argon",
 };
 
-// Effort and routing variants share the base model's price. `-h` is
-// Gemini-only: LiteLLM prices other `-h` ids (e.g. glm-4.7-h) separately.
-export const antigravityRateModel = (model: string) => {
-  const base =
-    model.startsWith("gemini-") && /-[bh]$/.test(model)
-      ? model.slice(0, -2)
-      : model.replace(
-          /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator|trial|n|r)$/,
-          "",
-        );
-  return /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
-    ? "gemini-3.5-flash"
-    : model === "gemini-3.7-flash-safety-le"
-      ? "gemini-3.7-flash"
-      : model === "gemini-pro-orchestrator-neon"
-        ? "gemini-4-neon"
-        : model === "gemini-pro-orchestrator-argon" || model === "gemini-pro-orchestrator-g1-pro"
-          ? "gemini-4-argon"
-          : model === "gemini-pro-orchestrator"
-            ? "gemini-4-carbon"
-            : base === "gemini-3-flash"
-              ? "gemini-3-flash-preview"
-              : base;
-};
+// Effort and routing variants share the base model's slug and price.
+export const antigravityRateModel = canonicalAntigravityUsageModel;
 
 function withRateModel(record: UsageRecord): UsageRecord {
   const rateModel = antigravityRateModel(record.model);

@@ -34,6 +34,7 @@ import * as MeshControlTestkit from "./MeshControl.testkit.ts";
 import * as MeshForward from "./MeshForward.ts";
 import * as MeshHelper from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";
+import * as MeshPresence from "./MeshPresence.ts";
 import * as MeshPresenceTestkit from "./MeshPresence.testkit.ts";
 import * as MeshSessions from "./MeshSessions.ts";
 import * as MeshSsh from "./MeshSsh.ts";
@@ -84,6 +85,7 @@ const unreached = (name: string) => () => Effect.die(`${name} is not reached by 
 const layerUnreached = Layer.mergeAll(
   MeshPresenceTestkit.layerTemp,
   MeshHelper.layerStopped,
+  MeshHelper.layerVersion,
   Layer.succeed(
     MeshForward.MeshForward,
     MeshForward.MeshForward.of({ portFor: unreached("portFor"), close: () => Effect.void }),
@@ -396,6 +398,7 @@ describe("Mesh status push", () => {
               }),
               MeshPresenceTestkit.layerTemp,
               MeshHelper.layerStopped,
+              MeshHelper.layerVersion,
               Layer.succeed(
                 MeshForward.MeshForward,
                 MeshForward.MeshForward.of({
@@ -809,6 +812,7 @@ describe("Mesh status push", () => {
               }),
               MeshPresenceTestkit.layerTemp,
               MeshHelper.layerStopped,
+              MeshHelper.layerVersion,
               Layer.succeed(
                 MeshForward.MeshForward,
                 MeshForward.MeshForward.of({
@@ -1300,6 +1304,88 @@ describe("Mesh IPC 9 commands and Friends projection", () => {
           { op: "lan_set_enabled", enabled: true },
           { op: "lan_trust_network", network_id: "a".repeat(64), label: "192.168.10.0/24" },
         ]);
+      }),
+  );
+
+  it.effect("surfaces MeshHelperVersion on MeshStatus and pushes live updates to subscribers", () =>
+    Effect.gen(function* () {
+      const version = yield* SubscriptionRef.make<string | null>(null);
+      const layer = Mesh.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+              statusWait: (afterSeq) =>
+                afterSeq === 0 ? Effect.succeed({ seq: 1, status: helperStatus }) : Effect.never,
+            }),
+            layerUnreached,
+            Layer.succeed(MeshHelper.MeshHelperVersion, version),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const mesh = yield* Mesh.Mesh;
+        const first = yield* mesh.waitStatus(0);
+        expect(first.status.coreVersion).toBeUndefined();
+
+        const nextFiber = yield* Effect.forkChild(mesh.waitStatus(first.seq));
+        yield* SubscriptionRef.set(version, "0.2.5");
+        const updated = yield* Fiber.join(nextFiber);
+        expect(updated.status.coreVersion).toBe("0.2.5");
+        expect((yield* mesh.status).coreVersion).toBe("0.2.5");
+
+        const clearedFiber = yield* Effect.forkChild(mesh.waitStatus(updated.seq));
+        yield* SubscriptionRef.set(version, null);
+        const cleared = yield* Fiber.join(clearedFiber);
+        expect(cleared.status.coreVersion).toBeUndefined();
+        expect((yield* mesh.status).coreVersion).toBeUndefined();
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "preserves a MeshHelperVersion update that arrives while presence.discovered is in flight",
+    () =>
+      Effect.gen(function* () {
+        const version = yield* SubscriptionRef.make<string | null>(null);
+        const discoveredEntered = yield* Deferred.make<void>();
+        const releaseDiscovered = yield* Deferred.make<void>();
+        const pausedPresence = Layer.effect(
+          MeshPresence.MeshPresence,
+          Effect.map(MeshPresence.MeshPresence, (base) =>
+            MeshPresence.MeshPresence.of({
+              ...base,
+              discovered: (status, fresh) =>
+                Deferred.succeed(discoveredEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseDiscovered)),
+                  Effect.andThen(base.discovered(status, fresh)),
+                ),
+            }),
+          ),
+        ).pipe(Layer.provide(MeshPresenceTestkit.layerTemp));
+        const unpaired = { ...helperStatus, pairings: [] };
+        const layer = Mesh.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              MeshControlTestkit.layer(Effect.succeed(unpaired), {
+                statusWait: (afterSeq) =>
+                  afterSeq === 0 ? Effect.succeed({ seq: 1, status: unpaired }) : Effect.never,
+              }),
+              layerUnreached,
+              pausedPresence,
+              Layer.succeed(MeshHelper.MeshHelperVersion, version),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          const waitFiber = yield* Effect.forkChild(mesh.waitStatus(0));
+          yield* Deferred.await(discoveredEntered);
+          // Version arrives after `presence.discovered` began and before `publish` commits `latest`.
+          yield* SubscriptionRef.set(version, "0.2.5");
+          yield* Deferred.succeed(releaseDiscovered, undefined);
+          const first = yield* Fiber.join(waitFiber);
+          expect(first.status.coreVersion).toBe("0.2.5");
+        }).pipe(Effect.scoped, Effect.provide(layer));
       }),
   );
 });

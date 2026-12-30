@@ -231,6 +231,36 @@ describe("readAntigravityUsage", () => {
               ]),
             ),
           ]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            5,
+            new Uint8Array(
+              protoBytes(1, [
+                ...protoText(19, "Gemini 4 Neon Control"),
+                ...protoBytes(4, [...protoNumber(2, 15), ...protoText(11, "response-control")]),
+              ]),
+            ),
+          ]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            6,
+            new Uint8Array(
+              protoBytes(1, [
+                ...protoText(19, "Claude Opus 5.5 High"),
+                ...protoBytes(4, [...protoNumber(2, 10), ...protoText(11, "response-claude-hi")]),
+              ]),
+            ),
+          ]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            7,
+            new Uint8Array(
+              protoBytes(1, [
+                ...protoText(19, "Claude Opus 5.5 (Thinking) (High)"),
+                ...protoBytes(4, [
+                  ...protoNumber(2, 12),
+                  ...protoText(11, "response-claude-think-hi"),
+                ]),
+              ]),
+            ),
+          ]);
         }),
       );
       const result = yield* readAntigravityUsage(dir, 0);
@@ -243,6 +273,9 @@ describe("readAntigravityUsage", () => {
           ["gemini-3.5-flash-high", "gemini-3.5-flash"],
           ["gemini-3.8-flash-high", "gemini-3.8-flash"],
           ["gemini-4-neon-h", "gemini-4-neon"],
+          ["gemini-4-neon-control", "gemini-4-neon"],
+          ["claude-opus-5-5-high", "claude-opus-5-5"],
+          ["claude-opus-5-5-(thinking)-high", "claude-opus-5-5"],
         ],
       );
       const table = parseRateTable({
@@ -250,13 +283,16 @@ describe("readAntigravityUsage", () => {
         "gemini-3.8-flash": { input_cost_per_token: 0.75e-6, output_cost_per_token: 3.75e-6 },
         "gemini-3.5-flash": { input_cost_per_token: 0.5e-6, output_cost_per_token: 3e-6 },
         "gemini-4-neon": { input_cost_per_token: 2e-6, output_cost_per_token: 12e-6 },
+        "claude-opus-5-5": { input_cost_per_token: 5e-6, output_cost_per_token: 25e-6 },
       });
       const priced = records(result).map((record) => priceUsageWithCacheSavings(table, record));
       assert.deepStrictEqual(
         priced.map(({ costSource }) => costSource),
-        Array(5).fill("modelPriced"),
+        Array(8).fill("modelPriced"),
       );
-      for (const [index, expected] of [7.5e-6, 8.25e-6, 6e-6, 75e-6, 40e-6].entries()) {
+      for (const [index, expected] of [
+        7.5e-6, 8.25e-6, 6e-6, 75e-6, 40e-6, 30e-6, 50e-6, 60e-6,
+      ].entries()) {
         assert.closeTo(priced[index]!.costUsd, expected, 1e-12);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
