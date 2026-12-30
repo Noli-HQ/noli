@@ -177,7 +177,6 @@ describe("runHelper", () => {
     ["programs in the folder cannot be ended", { code: 2, ended: true }, false],
     // Its uninstaller could delete what is put back.
     ["the installer cannot be ended", { code: null, ended: false }, true],
-    ["something the installer started still runs", { code: 0, ended: false }, true],
   ])("keeps the backup and starts nothing when %s", async (_, end, endsPrograms) => {
     const { journal, log, host, input } = await handedOff(async () => end);
     await runHelper(input, { ...host, endProcessesIn: () => endsPrograms });
@@ -186,6 +185,16 @@ describe("runHelper", () => {
     const attempt = await journal.read();
     expect(attempt).toMatchObject({ phase: "interrupted", message: "not restored" });
     expect(await read(NodePath.join(attempt!.backup_path, "Noli.exe"))).toBe("app 1.0.0");
+  });
+
+  it("does not trust a whole new version while something of the installer still runs", async () => {
+    const { journal, log, host, input } = await handedOff(async (root) => {
+      await replaceWith()(root);
+      return { code: 0, ended: false };
+    });
+    await runHelper(input, host);
+    expect(log.slice(3)).toEqual(["Restore it"]);
+    expect((await journal.read())?.phase).toBe("interrupted");
   });
 
   it("changes nothing when another Noli settled the attempt first", async () => {
