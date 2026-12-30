@@ -1,4 +1,5 @@
 import { type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts/mesh";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -22,23 +23,26 @@ interface Following {
   readonly misses: number;
   readonly refusals: number;
   readonly silentMs: number;
-  /** How long a release check has been followed. */
-  readonly checkMs: number;
+  /** When the release check that is followed was first seen, on this clock. */
+  readonly checkingSince: number;
 }
 type Page = readonly [ReadonlyArray<MeshUpdateStatus>, Option.Option<Following | null>];
 
-const heard = (status: MeshUpdateStatus, checkMs = 0): Page => {
+const heard = (status: MeshUpdateStatus, now: number, checkingSince = now): Page => {
   const updating = meshUpdateRunning(status);
-  if (!updating && status.checking === true && checkMs >= CHECK_LIMIT_MS) {
+  if (!updating && status.checking === true && now - checkingSince >= CHECK_LIMIT_MS) {
     return [[{ ...status, checking: false, checkError: { code: "not_run" } }], Option.none()];
   }
   return [
     [status],
     updating || status.checking === true
-      ? Option.some({ last: status, misses: 0, refusals: 0, silentMs: 0, checkMs })
+      ? Option.some({ last: status, misses: 0, refusals: 0, silentMs: 0, checkingSince })
       : Option.none(),
   ];
 };
+
+const hear = (status: MeshUpdateStatus, checkingSince?: number) =>
+  Clock.currentTimeMillis.pipe(Effect.map((now) => heard(status, now, checkingSince)));
 
 /**
  * A server's update status: asked once, then followed until its update or release check ends. A
@@ -58,8 +62,8 @@ export const followUpdate = <E>(options: {
   Stream.paginate<Following | null, MeshUpdateStatus, E>(null, (following) => {
     if (following === null) {
       return options.known === null
-        ? (options.first ?? options.ask).pipe(Effect.map((status) => heard(status)))
-        : Effect.succeed(heard(options.known));
+        ? (options.first ?? options.ask).pipe(Effect.flatMap((status) => hear(status)))
+        : hear(options.known);
     }
     const updating = meshUpdateRunning(following.last);
     const wait = Math.min(
@@ -67,11 +71,11 @@ export const followUpdate = <E>(options: {
       MAX_POLL_MS,
     );
     const silenceLimit = updating ? SILENCE_LIMIT_MS : CHECK_SILENCE_LIMIT_MS;
-    const checkMs = updating ? 0 : following.checkMs + wait;
+    const { checkingSince } = following;
     return Effect.sleep(Duration.millis(wait)).pipe(
       Effect.andThen(options.whenVisible),
       Effect.andThen(options.ask),
-      Effect.map((status) => heard(status, checkMs)),
+      Effect.flatMap((status) => hear(status, updating ? undefined : checkingSince)),
       Effect.catch((error) => {
         const refusals = options.refused(error) ? following.refusals + 1 : 0;
         const silentMs = following.silentMs + wait;
@@ -79,7 +83,7 @@ export const followUpdate = <E>(options: {
           return Effect.fail(error);
         }
         const { last, misses } = following;
-        const next: Following = { last, misses: misses + 1, refusals, silentMs, checkMs };
+        const next: Following = { last, misses: misses + 1, refusals, silentMs, checkingSince };
         return Effect.succeed<Page>([[], Option.some(next)]);
       }),
     );

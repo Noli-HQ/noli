@@ -112,6 +112,14 @@ export function appUpdateStatus({
   };
 }
 
+/** The answer to a check this app could not start: the last one's result is no answer to it. */
+export const refusedCheckStatus = (state: Pick<UpdateState, "view" | "lastCheck">) => {
+  const status = appUpdateStatus(state);
+  return status.checkError === CHECKS_OFF
+    ? status
+    : { ...status, checkError: { code: "not_run", retryAt: null } };
+};
+
 /** The managed policy decides, so no check runs even when asked for. */
 const CHECKS_OFF = { code: "off", retryAt: null };
 

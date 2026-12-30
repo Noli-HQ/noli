@@ -120,7 +120,9 @@ export function MeshServerUpdateText({
   if (asked !== undefined && meshUpdateChecking(result, asked)) return gt`Checking for updates…`;
   if (AsyncResult.isFailure(result)) {
     const error = Cause.squash(result.cause);
-    if (!isMeshError(error)) return null;
+    if (!isMeshError(error)) {
+      return own && asked ? gt`Noli did not answer. Try again.` : null;
+    }
     if (error.reason === "denied") {
       return gt`That server no longer lets this device in. Pair with it again.`;
     }
@@ -130,16 +132,18 @@ export function MeshServerUpdateText({
   if (!AsyncResult.isSuccess(result)) return null;
   const status = result.value;
   const { attempt, offer } = status;
-  if (attempt !== undefined) {
-    return meshUpdateRunning(status)
-      ? gt`Updating to Noli ${{ version: attempt.to }}…`
-      : own
-        ? gt`The update to Noli ${{ version: attempt.to }} did not finish.`
-        : status.desktop === true
-          ? gt`The update to Noli ${{ version: attempt.to }} did not finish. Open Noli on that machine to see why.`
-          : gt`The update to Noli ${{ version: attempt.to }} did not finish. Run ${{ command: "noli update" }} on that machine to see why.`;
+  if (attempt !== undefined && meshUpdateRunning(status)) {
+    return gt`Updating to Noli ${{ version: attempt.to }}…`;
   }
   const check = asked === undefined ? null : checkText(asked);
+  if (attempt !== undefined) {
+    const unfinished = own
+      ? gt`The update to Noli ${{ version: attempt.to }} did not finish.`
+      : status.desktop === true
+        ? gt`The update to Noli ${{ version: attempt.to }} did not finish. Open Noli on that machine to see why.`
+        : gt`The update to Noli ${{ version: attempt.to }} did not finish. Run ${{ command: "noli update" }} on that machine to see why.`;
+    return [unfinished, check].filter(Boolean).join(" ");
+  }
   // Without a newer version there is nothing to update, so why it can't is beside the point.
   if (offer === undefined) {
     if (check !== null || asked === undefined || status.checkedAt === undefined) return check;

@@ -79,6 +79,7 @@ import {
   type ActiveInstall,
   appUpdateStatus,
   type BackendHealth,
+  refusedCheckStatus,
   DesktopUpdatesError,
   isDesktopUpdatesError,
   HEALTH_TIMEOUT,
@@ -603,7 +604,7 @@ export const layer = Layer.effect(
     yield* publisher.appUpdateCheckRequests.pipe(
       Stream.runForEach(() =>
         check.pipe(
-          Effect.catch(() => publisher.publishAppUpdate(appUpdateStatus(state))),
+          Effect.catch(() => publisher.publishAppUpdate(refusedCheckStatus(state))),
           Effect.asVoid,
         ),
       ),

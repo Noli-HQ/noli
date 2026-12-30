@@ -648,6 +648,17 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
           lastError: Option.some(error.message),
         })),
       ),
+      // Nothing more is heard from the app, so a check it had begun never ends.
+      Effect.andThen(
+        Ref.update(
+          appUpdate,
+          Option.map((said) =>
+            said.checking
+              ? { ...said, checking: false, checkError: { code: "not_run", retryAt: null } }
+              : said,
+          ),
+        ),
+      ),
       Effect.forkScoped,
     );
 

@@ -77,6 +77,12 @@ describe("followUpdate", () => {
       const silent = yield* followCheck(script("away"));
       yield* TestClock.adjust("1 minute");
       expect(yield* Fiber.join(silent)).toMatchObject({ _tag: "Failure" });
+      // Every answer takes a while, and counts: a stuck check ends on time all the same.
+      const slow = Effect.succeed(checking).pipe(Effect.delay("9 seconds"));
+      const stuck = yield* followCheck({ ...script(checking), ask: slow });
+      yield* TestClock.adjust("100 seconds");
+      const { success } = (yield* Fiber.join(stuck)) as { success: ReadonlyArray<unknown> };
+      expect(success.at(-1)).toMatchObject({ checking: false, checkError: { code: "not_run" } });
     }),
   );
 

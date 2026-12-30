@@ -19,6 +19,7 @@ import {
   isDesktopUpdatesError,
   reconcile,
   type ReconcileInput,
+  refusedCheckStatus,
   resolveRecovery,
   UpdateState,
 } from "./UpdateState.ts";
@@ -97,8 +98,13 @@ describe("appUpdateStatus of a check", () => {
     });
     state.finishCheck(3, { ok: true, offer: null });
     expect(appUpdateStatus(state)).toMatchObject({ offer: null, checkedAt: 3, checkError: null });
+    // Asked while this app closes: the last success is no answer.
+    expect(refusedCheckStatus(state)).toMatchObject({
+      checkedAt: 3,
+      checkError: { code: "not_run" },
+    });
     state.update({ automaticChecks: { enabled: false, lockedReason: "Acme manages updates." } });
-    expect(appUpdateStatus(state).checkError).toMatchObject({ code: "off" });
+    expect(refusedCheckStatus(state).checkError).toMatchObject({ code: "off" });
   });
 });
 
