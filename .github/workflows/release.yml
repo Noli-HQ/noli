@@ -583,6 +583,8 @@ jobs:
               --build-version "$old_version" --output-dir "$work" --verbose "${signed[@]}"
           else
             old_version=${baseline#v}
+            # The owner's Mac keeps its checkout between runs, but not this folder.
+            git worktree prune
             git worktree add --detach "$RUNNER_TEMP/baseline-tree" "refs/tags/$baseline"
             (
               cd "$RUNNER_TEMP/baseline-tree"
