@@ -34,7 +34,7 @@ export const meshUpdateOffered = (result: MeshServerUpdateResult) =>
   !meshUpdateRunning(result.value);
 
 export const meshUpdateChecking = (result: MeshServerUpdateResult, asked: AskedCheck | null) =>
-  isChecking(AsyncResult.isSuccess(result) ? result.value : null, asked);
+  isChecking(AsyncResult.isSuccess(result) ? result.value : null, asked, result.waiting);
 
 /** The key of a server's failure below; `null` is this machine. */
 export const updateFailureKey = (instanceId: string | null) => instanceId ?? "";

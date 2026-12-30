@@ -91,11 +91,18 @@ export interface AskedCheck {
   readonly answered: boolean;
 }
 
-/** A check is on its way to the server or running there. An install that runs is never a check. */
-export const isChecking = (status: MeshUpdateStatus | null, asked: AskedCheck | null) =>
+/**
+ * A check is on its way to the server or running there. An install that runs is never a check, and
+ * an unanswered click counts only while something still waits for it: a dropped connection ends that.
+ */
+export const isChecking = (
+  status: MeshUpdateStatus | null,
+  asked: AskedCheck | null,
+  waiting: boolean,
+) =>
   status !== null && meshUpdateRunning(status)
     ? false
-    : status?.checking === true || asked?.answered === false;
+    : status?.checking === true || (waiting && asked?.answered === false);
 
 // Enough for a fleet of one's own, few enough not to flood this machine's Mesh helper.
 const UPDATES_AT_ONCE = 8;

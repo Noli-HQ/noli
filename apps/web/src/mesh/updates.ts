@@ -116,9 +116,9 @@ export function followServerUpdate(
 ): void {
   const key = updateKey(environmentId, instanceId);
   registry.set(acceptedFamily(key), accepted);
-  // Following the update cuts off a check that had no answer yet, and nothing asks it again.
-  const asked = registry.get(askedCheckFamily(key));
-  if (asked !== null) registry.set(askedCheckFamily(key), { ...asked, answered: true });
+  // An earlier click's check is over: following the update cuts it off, and it says nothing about
+  // the version that comes up.
+  registry.set(askedCheckFamily(key), null);
   registry.refresh(serverUpdateFamily(key));
 }
 

@@ -105,10 +105,13 @@ describe("followUpdate", () => {
 
 it("shows an install that follows a check as an install", () => {
   const asked = { id: 1, answered: true };
-  expect(isChecking(status(null), { ...asked, answered: false })).toBe(true);
-  expect(isChecking({ ...status(null), checking: true }, asked)).toBe(true);
-  expect(isChecking(status("downloading"), asked)).toBe(false);
-  expect(isChecking(status(null), asked)).toBe(false);
+  const unanswered = { ...asked, answered: false };
+  expect(isChecking(status(null), unanswered, true)).toBe(true);
+  // The connection dropped before the answer.
+  expect(isChecking(status(null), unanswered, false)).toBe(false);
+  expect(isChecking({ ...status(null), checking: true }, asked, true)).toBe(true);
+  expect(isChecking(status("downloading"), unanswered, true)).toBe(false);
+  expect(isChecking(status(null), asked, true)).toBe(false);
 });
 
 describe("updateInOrder", () => {
