@@ -10,6 +10,8 @@ import type { MeshStatus } from "@noli/contracts/mesh";
 import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import type { ServerProvider } from "@noli/contracts/server";
 
+import { isMeshIpc9 } from "../components/settings/EnvironmentsModel.logic";
+
 /** The harnesses the first run adds an account for, in the Welcome page's order. */
 export const FIRST_RUN_HARNESSES = [
   { driver: "claudeAgent", kind: "claude", tool: "claude-code", name: "Claude Code" },
@@ -85,6 +87,19 @@ export function meshStep(
                 : "error";
   const skipped = choices.meshSkipped && phase === "off";
   return { phase, skipped, done: phase === "online" || skipped };
+}
+
+export type OnlineMeshTransportSummary = "lan_and_remote" | "lan" | "remote" | "connected";
+
+/** Active transport summary for the Install review step when Noli Mesh is online. */
+export function onlineMeshTransportSummary(status: MeshStatus): OnlineMeshTransportSummary {
+  if (!isMeshIpc9(status)) return "connected";
+  const lanOnline = status.lan?.state === "online";
+  const remoteOnline = status.tailscale?.state === "online";
+  if (lanOnline && remoteOnline) return "lan_and_remote";
+  if (lanOnline) return "lan";
+  if (remoteOnline) return "remote";
+  return "connected";
 }
 
 export interface FirstRunClientRow {

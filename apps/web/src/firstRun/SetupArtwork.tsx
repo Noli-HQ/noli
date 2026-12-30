@@ -1,4 +1,3 @@
-import { TailscaleIcon } from "../components/Icons";
 import { NoliDotMark } from "../components/brand/NoliDotMark";
 
 export function MeshMark() {
@@ -32,7 +31,4 @@ export function MeshMark() {
       <NoliDotMark x={41} y={39} width={34} height={22} />
     </svg>
   );
-}
-export function TailscaleMark() {
-  return <TailscaleIcon className="size-5" />;
 }

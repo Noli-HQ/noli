@@ -59,12 +59,14 @@ function NodeChip({
   remoteLabel,
   self = false,
   dimmed = false,
+  interactive = true,
   onSelect,
 }: {
   readonly machine: UnifiedMachineItem;
   readonly remoteLabel: string;
   readonly self?: boolean;
   readonly dimmed?: boolean;
+  readonly interactive?: boolean;
   readonly onSelect: (machineId: string) => void;
 }) {
   const gt = useGT();
@@ -73,18 +75,8 @@ function NodeChip({
       ? gt`Local network preferred, ${{ remote: remoteLabel }} available`
       : gt`Connected here over Local network and ${{ remote: remoteLabel }}`
     : null;
-  const button = (
-    <button
-      type="button"
-      onClick={() => onSelect(machine.id)}
-      className={cn(
-        "flex w-full items-center gap-2 rounded-xl border bg-background px-2.5 text-left text-xs text-foreground transition-colors hover:border-muted-foreground/60 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-dotted focus-visible:-outline-offset-2 focus-visible:outline-(--instrument-focus)",
-        self
-          ? "min-h-12 border-success/70 border-s-2 border-s-success py-1.5"
-          : "h-9 border-border",
-        dimmed && "border-dashed bg-transparent opacity-64",
-      )}
-    >
+  const content = (
+    <>
       <MeshDeviceIcon
         kind={machine.deviceKind}
         aria-hidden
@@ -111,13 +103,23 @@ function NodeChip({
           {DIRECTION_GLYPH[machine.controlDirection]}
         </span>
       ) : null}
+    </>
+  );
+  const chipClass = cn(
+    "flex w-full items-center gap-2 rounded-xl border bg-background px-2.5 text-left text-xs text-foreground",
+    interactive &&
+      "transition-colors hover:border-muted-foreground/60 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-dotted focus-visible:-outline-offset-2 focus-visible:outline-(--instrument-focus)",
+    self ? "min-h-12 border-success/70 border-s-2 border-s-success py-1.5" : "h-9 border-border",
+    dimmed && "border-dashed bg-transparent opacity-64",
+  );
+  const node = interactive ? (
+    <button type="button" onClick={() => onSelect(machine.id)} className={chipClass}>
+      {content}
     </button>
-  );
-  return dualTooltip !== null ? (
-    <SharedTooltipTrigger label={dualTooltip} render={button} />
   ) : (
-    button
+    <div className={chipClass}>{content}</div>
   );
+  return dualTooltip !== null ? <SharedTooltipTrigger label={dualTooltip} render={node} /> : node;
 }
 
 /**
@@ -129,6 +131,9 @@ export function MeshMap({
   status,
   machines,
   fleetView,
+  showLayerToggle = true,
+  selfInteractive = true,
+  showLegacyConnect = false,
   commandDisabled,
   onRunCommand,
   onSelectMachine,
@@ -137,15 +142,18 @@ export function MeshMap({
   readonly status: MeshStatus;
   readonly machines: ReadonlyArray<UnifiedMachineItem>;
   readonly fleetView: FleetView | null;
+  readonly showLayerToggle?: boolean;
+  readonly selfInteractive?: boolean;
+  readonly showLegacyConnect?: boolean;
   readonly commandDisabled: boolean;
   readonly onRunCommand: (command: MeshCommand) => Promise<void>;
   readonly onSelectMachine: (machineId: string) => void;
-  readonly onOpenRemote: () => void;
+  readonly onOpenRemote?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const isNarrow = useMediaQuery("(width < 40rem)");
   const [layer, setLayer] = useState<MeshMapLayer>("connections");
-  const fleetActive = hasActiveFleetPeers(fleetView);
+  const fleetActive = showLayerToggle && hasActiveFleetPeers(fleetView);
   const activeLayer: MeshMapLayer = fleetActive ? layer : "connections";
 
   const ipc9 = isMeshIpc9(status);
@@ -298,6 +306,7 @@ export function MeshMap({
                       machine={spatial.self}
                       remoteLabel={remoteLabel}
                       self
+                      interactive={selfInteractive}
                       onSelect={onSelectMachine}
                     />
                     <svg
@@ -345,6 +354,7 @@ export function MeshMap({
                         machine={spatial.self}
                         remoteLabel={remoteLabel}
                         self
+                        interactive={selfInteractive}
                         onSelect={onSelectMachine}
                       />
                     ) : null}
@@ -512,11 +522,16 @@ export function MeshMap({
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {remoteNeedsLogin && safeAuthUrl !== null ? (
+                  {remoteNeedsLogin ? (
                     <Button
                       size="xs"
                       variant="outline"
-                      onClick={() => void ensureLocalApi().shell.openExternal(safeAuthUrl)}
+                      disabled={commandDisabled || safeAuthUrl === null}
+                      onClick={() => {
+                        if (safeAuthUrl !== null) {
+                          void ensureLocalApi().shell.openExternal(safeAuthUrl);
+                        }
+                      }}
                     >
                       {gt`Sign in`}
                     </Button>
@@ -529,8 +544,17 @@ export function MeshMap({
                     >
                       {gt`Sign in`}
                     </Button>
+                  ) : showLegacyConnect && !ipc9 && !status.enabled ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={commandDisabled}
+                      onClick={() => void onRunCommand({ _tag: "connect" })}
+                    >
+                      {gt`Turn on Noli Mesh`}
+                    </Button>
                   ) : null}
-                  {ipc9 ? (
+                  {ipc9 && tailscale !== undefined && onOpenRemote !== undefined ? (
                     <Button size="xs" variant="outline" onClick={onOpenRemote}>
                       {gt`Configure`}
                     </Button>
@@ -554,10 +578,12 @@ export function MeshMap({
                         ? gt`All active peers reached locally.`
                         : gt`Connected through ${{ remote: remoteLabel }}.`
                       : remoteNeedsLogin
-                        ? gt`Sign in required.`
+                        ? safeAuthUrl === null
+                          ? gt`Waiting for the ${{ remote: remoteLabel }} sign-in link…`
+                          : gt`Sign in required.`
                         : remoteNeedsApproval
                           ? gt`Waiting for network administrator approval.`
-                          : tailscale?.state === "starting"
+                          : (ipc9 ? tailscale?.state === "starting" : status.state === "starting")
                             ? gt`Starting…`
                             : gt`Not connected.`}
                   </p>

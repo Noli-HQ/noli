@@ -23,9 +23,10 @@ import {
   SourceControlProviderKind,
   type SourceControlDiscoveryResult,
 } from "@noli/contracts/sourceControl";
-import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { expect, it, vi } from "vite-plus/test";
@@ -42,8 +43,12 @@ const state = vi.hoisted(() => ({
   accounts: null as unknown,
   mesh: null as unknown,
   presence: null as MeshPresence | null,
+  presenceAtom: null as unknown,
+  emptyPresenceAtom: null as unknown,
   fleet: null as unknown,
+  emptyFleetAtom: null as unknown,
   meshCommands: [] as Array<unknown>,
+  meshRunOverride: null as ((command: MeshCommand) => Effect.Effect<MeshStatus, Error>) | null,
   installManagedTool:
     vi.fn<
       (request: {
@@ -161,7 +166,14 @@ vi.mock(import("../state/environments"), async (original) => ({
       {
         environmentId: "primary",
         label: "studio",
-        serverConfig: { environment: { capabilities: { managedTools: true } } },
+        entry: { target: { _tag: "PrimaryConnectionTarget" } },
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          environment: {
+            capabilities: { managedTools: true },
+            platform: { os: "darwin", arch: "arm64", machine: "laptop" },
+          },
+        },
       },
     ],
   })) as never,
@@ -212,15 +224,34 @@ vi.mock(import("../mesh/state"), async (original) => ({
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- what this machine's server saw of its paired devices; no route is registered.
 vi.mock(import("../mesh/presence"), async (original) => ({
   ...(await original()),
+  meshPresenceAtomFor: ((environmentId: string | null) =>
+    environmentId === null ? state.emptyPresenceAtom : state.presenceAtom) as never,
   useMeshPresence: (() => state.presence) as never,
-  useMeshServerEnvironments: (() => new Map()) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- records the Mesh commands the step sends.
 vi.mock(import("../mesh/api"), async (original) => ({
   ...(await original()),
   run: ((command: MeshCommand) => {
     state.meshCommands.push(command);
-    return Effect.succeed(AsyncResult.getOrThrow(appAtomRegistry.get(meshAtom())));
+    if (state.meshRunOverride !== null) return state.meshRunOverride(command);
+    const current = AsyncResult.getOrThrow(appAtomRegistry.get(meshAtom()));
+    if (command._tag === "openPairingWindow" && current.lan !== undefined) {
+      const next: MeshStatus = {
+        ...current,
+        lan: { ...current.lan, pairingWindowUntilMs: Date.now() + 180_000 },
+      };
+      appAtomRegistry.set(meshAtom(), AsyncResult.success(next));
+      return Effect.succeed(next);
+    }
+    if (command._tag === "closePairingWindow" && current.lan !== undefined) {
+      const next: MeshStatus = {
+        ...current,
+        lan: { ...current.lan, pairingWindowUntilMs: null },
+      };
+      appAtomRegistry.set(meshAtom(), AsyncResult.success(next));
+      return Effect.succeed(next);
+    }
+    return Effect.succeed(current);
   }) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- whether this machine belongs to a fleet.
@@ -228,6 +259,8 @@ vi.mock(import("../mesh/fleet"), async (original) => {
   const actual = await original();
   return {
     ...actual,
+    fleetViewAtomFor: ((environmentId: string | null) =>
+      environmentId === null ? state.emptyFleetAtom : state.fleet) as never,
     fleet: { ...actual.fleet, view: (() => state.fleet) as never },
   };
 });
@@ -244,6 +277,7 @@ vi.mock(import("../state/use-atom-command"), async (original) => ({
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { SourceControlProfiles } from "../components/settings/SourceControlSettings";
+import { meshPairingWindowOwnerAtom, resetPairingWindowStateForTests } from "../mesh/state";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { FirstRunSteps } from "./FirstRunSteps";
 
@@ -352,23 +386,29 @@ function setup({
   accountList = [],
   mesh = meshStatus({ enabled: false, state: "disabled", authUrl: null }),
   fleetGroup = null,
+  fleetPeers = [],
   presence = null,
+  scopes = [
+    AuthOrchestrationReadScope,
+    AuthProvidersManageScope,
+    AuthAccessWriteScope,
+    AuthEnvironmentMaintainScope,
+  ],
 }: {
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly accountList?: ReadonlyArray<AccountRecord>;
   readonly mesh?: MeshStatus;
   readonly fleetGroup?: string | null;
+  readonly fleetPeers?: FleetView["status"]["peers"];
   readonly presence?: MeshPresence | null;
+  readonly scopes?: AuthSessionState["scopes"];
 } = {}) {
   localStorage.clear();
+  resetPairingWindowStateForTests();
+  appAtomRegistry.set(meshPairingWindowOwnerAtom, null);
   const session: AuthSessionState = {
     authenticated: true,
-    scopes: [
-      AuthOrchestrationReadScope,
-      AuthProvidersManageScope,
-      AuthAccessWriteScope,
-      AuthEnvironmentMaintainScope,
-    ],
+    scopes,
     auth: {
       policy: "remote-reachable",
       bootstrapMethods: ["one-time-token"],
@@ -393,14 +433,20 @@ function setup({
   state.accounts = Atom.make(AsyncResult.success({ accounts: accountList })).pipe(Atom.keepAlive);
   state.mesh = Atom.make(AsyncResult.success(mesh)).pipe(Atom.keepAlive);
   state.presence = presence;
+  state.emptyPresenceAtom = Atom.make(AsyncResult.initial()).pipe(Atom.keepAlive);
+  state.presenceAtom = Atom.make(
+    presence === null ? AsyncResult.initial() : AsyncResult.success(presence),
+  ).pipe(Atom.keepAlive);
   const view: FleetView = {
-    status: { group: fleetGroup, recovering: false, peers: [] },
+    status: { group: fleetGroup, recovering: false, peers: fleetPeers },
     grants: [],
     conflicts: [],
     machineSettings: [],
   };
+  state.emptyFleetAtom = Atom.make(AsyncResult.initial()).pipe(Atom.keepAlive);
   state.fleet = Atom.make(AsyncResult.success(view)).pipe(Atom.keepAlive);
   state.meshCommands.length = 0;
+  state.meshRunOverride = null;
   state.profileQueries.clear();
   state.saveProfile.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.refreshProviders.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -535,9 +581,9 @@ it("keeps a pending Tailscale sign-in reachable after continuing and going Back"
   await using _screen = await mount();
   await choose();
   await expect.element(page.getByText("Waiting for the Tailscale sign-in link…")).toBeVisible();
-  await expect.element(page.getByRole("button", { name: "Sign in with Tailscale" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "Sign in", exact: true })).toBeDisabled();
   appAtomRegistry.set(meshAtom(), AsyncResult.success(meshStatus()));
-  await press("Sign in with Tailscale");
+  await press("Sign in");
   expect(state.openExternal).toHaveBeenCalledWith("https://login.tailscale.com/a/abc");
   await press("Continue");
   // Continuing past a pending sign-in stores no choice at all, so nothing marks Mesh skipped.
@@ -545,7 +591,7 @@ it("keeps a pending Tailscale sign-in reachable after continuing and going Back"
     '"meshSkipped":true',
   );
   await press("Back");
-  await expect.element(page.getByRole("button", { name: "Sign in with Tailscale" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
 });
 
 it("can stop a pending sign-in and resume setup after Mesh turns off", async () => {
@@ -607,7 +653,7 @@ it("finds machines once online, and leaves each incoming request to its prompt",
     .not.toBeInTheDocument();
 });
 
-it("shows each paired machine's presence: a server's reason, a phone as controller only", async () => {
+it("shows each paired machine's presence in unified rows and machine detail", async () => {
   setup({
     mesh: meshStatus({
       state: "online",
@@ -646,14 +692,402 @@ it("shows each paired machine's presence: a server's reason, a phone as controll
   });
   await using _screen = await mount();
   await choose();
-  await expect
-    .element(page.getByText("Offline. It is not answering on the tailnet."))
-    .toBeVisible();
+  // Paired servers and controllers appear under Machines and drill into their full presence details.
+  await userEvent.click(page.getByRole("button", { name: /build box/ }).first());
+  await expect.element(page.getByText("Offline. It is not answering on Noli Mesh.")).toBeVisible();
+  await press("Noli Mesh");
+
+  await userEvent.click(page.getByRole("button", { name: /new box/ }).first());
   await expect.element(page.getByText("Not in the latest discovery.")).toBeVisible();
+  await press("Noli Mesh");
+
+  await userEvent.click(page.getByRole("button", { name: /pixel/ }).first());
   await expect.element(page.getByText("Controller only")).toBeVisible();
   await expect.element(page.getByText(/Last seen/)).toBeVisible();
+  await press("Noli Mesh");
+
+  await userEvent.click(page.getByRole("button", { name: /laptop/ }).first());
   await expect.element(page.getByText("Connected now")).toBeVisible();
   await expect.element(page.getByText("Server", { exact: true })).toBeVisible();
+});
+
+it("configures Headscale in Remote access and returns to Mesh overview on footer Back", async () => {
+  const ipc9Mesh = meshStatus({
+    state: "online",
+    authUrl: null,
+    lan: {
+      enabled: true,
+      state: "online",
+      error: null,
+      trustedNetworks: [{ id: "net-1", label: "Home", subnet: "10.0.0.0/24", addedMs: 1 }],
+      currentNetworks: [
+        {
+          id: "net-1",
+          subnet: "10.0.0.0/24",
+          ifaceName: "en0",
+          gatewayIp: "10.0.0.1",
+          trusted: true,
+          eligible: true,
+        },
+      ],
+      pairingWindowUntilMs: null,
+    },
+    tailscale: {
+      enabled: false,
+      state: "disabled",
+      authUrl: null,
+      error: null,
+      controlUrl: "",
+    },
+  });
+  setup({ mesh: ipc9Mesh });
+  await using _screen = await mount();
+  await choose();
+
+  await press("Configure");
+  await expect.element(page.getByRole("heading", { name: "Remote access" })).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Tailscale or Headscale" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: /^Headscale/ }));
+  await userEvent.fill(page.getByLabelText("Headscale server URL"), "https://hs.example.com");
+  await press("Save server");
+  expect(state.meshCommands).toContainEqual({
+    _tag: "setControlServer",
+    controlUrl: "https://hs.example.com",
+  });
+
+  appAtomRegistry.set(
+    meshAtom(),
+    AsyncResult.success({
+      ...ipc9Mesh,
+      tailscale: {
+        enabled: true,
+        state: "needs_login",
+        authUrl: null,
+        error: null,
+        controlUrl: "https://hs.example.com",
+      },
+    }),
+  );
+  await expect
+    .element(page.getByText("Waiting for the hs.example.com sign-in link…"))
+    .toBeVisible();
+  await userEvent.fill(page.getByLabelText("Pre-auth key"), "tskey-auth-123");
+  await press("Connect with key");
+  const authKeyCommand = state.meshCommands.find(
+    (command): command is Extract<MeshCommand, { readonly _tag: "enableWithAuthKey" }> =>
+      (command as MeshCommand)._tag === "enableWithAuthKey",
+  );
+  expect(authKeyCommand).toBeDefined();
+  expect(Redacted.value(authKeyCommand!.authKey)).toBe("tskey-auth-123");
+
+  // Footer Back inside a Mesh sub-view returns to Mesh overview instead of Source control.
+  await press("Back");
+  await expect.element(page.getByRole("region", { name: "Noli Mesh network map" })).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Connect with Noli Mesh" })).toBeVisible();
+});
+
+it("manages LAN pairing window ownership across Pair, overview, helper outage, and fallback", async () => {
+  const hexInstanceId = "a".repeat(64);
+  const ipc9Online = meshStatus({
+    instanceId: hexInstanceId,
+    state: "online",
+    authUrl: null,
+    lan: {
+      enabled: true,
+      state: "online",
+      error: null,
+      trustedNetworks: [{ id: "net-1", label: "Home", subnet: "10.0.0.0/24", addedMs: 1 }],
+      currentNetworks: [
+        {
+          id: "net-1",
+          subnet: "10.0.0.0/24",
+          ifaceName: "en0",
+          gatewayIp: "10.0.0.1",
+          trusted: true,
+          eligible: true,
+        },
+      ],
+      pairingWindowUntilMs: null,
+    },
+    tailscale: {
+      enabled: false,
+      state: "disabled",
+      authUrl: null,
+      error: null,
+      controlUrl: "",
+    },
+  });
+  setup({ mesh: ipc9Online });
+  await using _screen = await mount();
+  await choose();
+
+  await press("Pair a device");
+  await expect.element(page.getByRole("heading", { name: "Pair a device" })).toBeVisible();
+  await expect
+    .element(page.getByRole("img", { name: "Pairing code for Noli Mobile" }))
+    .toBeVisible();
+  expect(
+    state.meshCommands.filter((command) => (command as MeshCommand)._tag === "openPairingWindow"),
+  ).toHaveLength(1);
+  await press("Let another machine pair");
+  // Returning to overview preserves the explicit manual window and renders one Close button in the banner.
+  await press("Noli Mesh");
+  await expect.element(page.getByText(/Local pairing window open until/)).toBeVisible();
+  expect(
+    page.getByRole("button", { name: "Close pairing window", exact: true }).elements(),
+  ).toHaveLength(1);
+
+  // Re-entering Pair while a manual window is active borrows that window without reopening it.
+  const opensBeforeBorrow = state.meshCommands.filter(
+    (command) => (command as MeshCommand)._tag === "openPairingWindow",
+  ).length;
+  await press("Pair a device");
+  await expect
+    .element(page.getByRole("img", { name: "Pairing code for Noli Mobile" }))
+    .toBeVisible();
+  expect(
+    state.meshCommands.filter((command) => (command as MeshCommand)._tag === "openPairingWindow"),
+  ).toHaveLength(opensBeforeBorrow);
+  await press("Noli Mesh");
+  await press("Close pairing window");
+  await expect.element(page.getByText(/Local pairing window open until/)).not.toBeInTheDocument();
+  expect(state.meshCommands).toContainEqual({ _tag: "closePairingWindow" });
+
+  // Helper outage while inside Pair closes the QR-owned window and resets meshView so recovery does not reopen Pair.
+  await press("Pair a device");
+  await expect.element(page.getByRole("heading", { name: "Pair a device" })).toBeVisible();
+  await expect
+    .element(page.getByRole("img", { name: "Pairing code for Noli Mobile" }))
+    .toBeVisible();
+  const opensBeforeOutage = state.meshCommands.filter(
+    (command) => (command as MeshCommand)._tag === "openPairingWindow",
+  ).length;
+  const closesBeforeOutage = state.meshCommands.filter(
+    (command) => (command as MeshCommand)._tag === "closePairingWindow",
+  ).length;
+  appAtomRegistry.set(meshAtom(), AsyncResult.success({ ...ipc9Online, available: false }));
+  await expect.element(page.getByRole("heading", { name: "Review your setup" })).toBeVisible();
+  await vi.waitFor(() =>
+    expect(
+      state.meshCommands.filter(
+        (command) => (command as MeshCommand)._tag === "closePairingWindow",
+      ),
+    ).toHaveLength(closesBeforeOutage + 1),
+  );
+  // Because step stayed "mesh", helper recovery returns to Mesh directly without reopening Pair.
+  appAtomRegistry.set(meshAtom(), AsyncResult.success(ipc9Online));
+  await expect.element(page.getByRole("region", { name: "Noli Mesh network map" })).toBeVisible();
+  await expect
+    .element(page.getByRole("heading", { name: "Pair a device" }))
+    .not.toBeInTheDocument();
+  expect(
+    state.meshCommands.filter((command) => (command as MeshCommand)._tag === "openPairingWindow"),
+  ).toHaveLength(opensBeforeOutage);
+
+  // Non-hex instanceId falls back to manual-only LAN pairing without duplicate close buttons.
+  appAtomRegistry.set(meshAtom(), AsyncResult.success({ ...ipc9Online, instanceId: "studio-id" }));
+  await expect.element(page.getByRole("button", { name: "Pair a device" })).not.toBeInTheDocument();
+  await press("Let another machine pair");
+  await expect
+    .element(page.getByRole("button", { name: "Let another machine pair" }))
+    .not.toBeInTheDocument();
+  expect(
+    page.getByRole("button", { name: "Close pairing window", exact: true }).elements(),
+  ).toHaveLength(1);
+});
+
+it("persists skipping Mesh even if the user navigates to Remote access while disconnect is pending", async () => {
+  const pendingDisconnect = meshStatus({
+    state: "needs_login",
+    authUrl: "https://login.tailscale.com/a/abc",
+    lan: {
+      enabled: false,
+      state: "disabled",
+      error: null,
+      trustedNetworks: [],
+      currentNetworks: [],
+      pairingWindowUntilMs: null,
+    },
+    tailscale: {
+      enabled: true,
+      state: "needs_login",
+      authUrl: "https://login.tailscale.com/a/abc",
+      error: null,
+      controlUrl: "",
+    },
+  });
+  let resolveDisconnect: ((status: MeshStatus) => void) | null = null;
+  setup({ mesh: pendingDisconnect });
+  state.meshRunOverride = (command) => {
+    if (command._tag === "disconnect") {
+      return Effect.promise(
+        () =>
+          new Promise<MeshStatus>((resolve) => {
+            resolveDisconnect = resolve;
+          }),
+      );
+    }
+    return Effect.succeed(AsyncResult.getOrThrow(appAtomRegistry.get(meshAtom())));
+  };
+  await using _screen = await mount();
+  await choose();
+
+  await press("Only this machine for now");
+  await press("Configure");
+  await expect.element(page.getByRole("heading", { name: "Remote access" })).toBeVisible();
+
+  const offStatus = {
+    ...pendingDisconnect,
+    enabled: false,
+    state: "disabled",
+    authUrl: null,
+    tailscale: {
+      ...pendingDisconnect.tailscale!,
+      enabled: false,
+      state: "disabled" as const,
+      authUrl: null,
+    },
+  };
+  await act(() => {
+    resolveDisconnect?.(offStatus);
+    appAtomRegistry.set(meshAtom(), AsyncResult.success(offStatus));
+  });
+  await vi.waitFor(() =>
+    expect(localStorage.getItem("noli:first-run-choices:primary")).toContain('"meshSkipped":true'),
+  );
+  await expect.element(page.getByRole("button", { name: "Set up Noli Mesh" })).toBeVisible();
+});
+
+it("gates Sign in and edits when the session cannot manage Noli Mesh", async () => {
+  setup({
+    scopes: [AuthOrchestrationReadScope, AuthProvidersManageScope, AuthEnvironmentMaintainScope],
+    mesh: meshStatus({
+      state: "needs_login",
+      authUrl: "https://login.tailscale.com/a/abc",
+      lan: {
+        enabled: false,
+        state: "disabled",
+        error: null,
+        trustedNetworks: [],
+        currentNetworks: [],
+        pairingWindowUntilMs: null,
+      },
+      tailscale: {
+        enabled: true,
+        state: "needs_login",
+        authUrl: "https://login.tailscale.com/a/abc",
+        error: null,
+        controlUrl: "",
+      },
+    }),
+  });
+  await using _screen = await mount();
+  await choose();
+
+  await expect.element(page.getByRole("button", { name: "Sign in", exact: true })).toBeDisabled();
+  await expect.element(page.getByRole("switch", { name: "Local network" })).toBeDisabled();
+  await expect.element(page.getByText("This connection cannot change Noli Mesh.")).toBeVisible();
+
+  await press("Configure");
+  await expect.element(page.getByRole("button", { name: "Sign in", exact: true })).toBeDisabled();
+  await expect.element(page.getByText("This connection cannot change Noli Mesh.")).toBeVisible();
+  expect(state.openExternal).not.toHaveBeenCalled();
+});
+
+it("surfaces fleet key-change alerts on overview rows and keeps sync switches inside Machine detail", async () => {
+  setup({
+    mesh: meshStatus({
+      state: "online",
+      authUrl: null,
+      lan: {
+        enabled: true,
+        state: "online",
+        error: null,
+        trustedNetworks: [{ id: "net-1", label: "Home", subnet: "10.0.0.0/24", addedMs: 1 }],
+        currentNetworks: [
+          {
+            id: "net-1",
+            subnet: "10.0.0.0/24",
+            ifaceName: "en0",
+            gatewayIp: "10.0.0.1",
+            trusted: true,
+            eligible: true,
+          },
+        ],
+        pairingWindowUntilMs: null,
+      },
+      tailscale: {
+        enabled: false,
+        state: "disabled",
+        authUrl: null,
+        error: null,
+        controlUrl: "",
+      },
+      peers: [
+        {
+          peerId: "peer-box",
+          instanceId: "box",
+          name: "build box",
+          online: true,
+          paired: true,
+          transports: ["lan"],
+        },
+        {
+          peerId: "peer-sync",
+          instanceId: "sync",
+          name: "sync box",
+          online: true,
+          paired: true,
+          transports: ["lan"],
+        },
+      ],
+      servers: [
+        { instanceId: "box", peerId: "peer-box", name: "build box" },
+        { instanceId: "sync", peerId: "peer-sync", name: "sync box" },
+      ],
+    }),
+    fleetGroup: "fleet-1",
+    fleetPeers: [
+      {
+        transport: "server.box",
+        direction: "server",
+        name: "build box",
+        author: "author-old",
+        pendingAuthor: "author-new",
+        problem: "key_changed",
+        lastExchangeMs: null,
+      },
+      {
+        transport: "server.sync",
+        direction: "server",
+        name: "sync box",
+        author: "author-sync",
+        problem: null,
+        lastExchangeMs: 1_700_000_000_000,
+      },
+    ],
+  });
+  await using _screen = await mount();
+  await choose();
+
+  await expect.element(page.getByText("Its fleet key changed.")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Approve new key" })).toBeVisible();
+  await expect.element(page.getByText("Share accounts and settings")).not.toBeInTheDocument();
+
+  // Clicking the healthy server row in the Machines list opens detail with fleet sync switches.
+  await userEvent.click(page.getByRole("button", { name: /sync box/ }).last());
+  await expect.element(page.getByRole("heading", { name: "sync box" })).toBeVisible();
+  await expect.element(page.getByText("Share accounts and settings")).toBeVisible();
+  await expect.element(page.getByRole("switch", { name: "Settings" })).toBeVisible();
+
+  await press("Noli Mesh");
+  await expect.element(page.getByText("Share accounts and settings")).not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("button", { name: /build box/ }).last());
+  await expect.element(page.getByRole("heading", { name: "build box" })).toBeVisible();
+  await expect
+    .element(page.getByText("Its fleet key changed. Approve the new key to keep syncing."))
+    .toBeVisible();
 });
 
 it("only installs the selected source control clients after explicit review", async () => {

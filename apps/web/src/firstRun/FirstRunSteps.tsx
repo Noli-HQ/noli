@@ -17,6 +17,7 @@ import { MeshMark } from "./SetupArtwork";
 import { cn } from "../lib/utils";
 import { useAtomValue } from "@effect/atom-react";
 import type { AccountRecord } from "@noli/contracts/accounts";
+import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { isManagedDriverAllowed } from "@noli/contracts/managedPolicy";
 import {
@@ -24,18 +25,27 @@ import {
   sourceControlTool,
   type ManagedToolKey,
 } from "@noli/contracts/managedTools";
+import { isMeshPairingHintInstanceId } from "@noli/contracts/mesh";
 import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { SourceControlProviderDiscoveryItem } from "@noli/contracts/sourceControl";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { part, plural, useGT, useMessages } from "gt-react";
 
+import {
+  buildUnifiedMachines,
+  isMeshIpc9,
+  remoteProviderLabel,
+} from "../components/settings/EnvironmentsModel.logic";
+import { useFleetView } from "../components/settings/FleetScopeMarker";
 import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocalStorage";
+import { meshPresenceAtomFor } from "../mesh/presence";
 import { meshStatusAtomFor } from "../mesh/state";
 import { welcomeAgentState } from "../onboarding/welcomePage.logic";
 import { accounts } from "../state/accounts";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { useEnvironments } from "../state/environments";
+import { useEnvironmentScope } from "../state/session";
 import { managedToolsStateAtom } from "../updates/useManagedTool";
 import { AccountsStep } from "./AccountsStep";
 import { ClientsStep, useClientInstalls } from "./ClientsStep";
@@ -47,10 +57,11 @@ import {
   harnessesToAdd,
   meshStep,
   NO_FIRST_RUN_CHOICES,
+  onlineMeshTransportSummary,
 } from "./firstRunSteps.logic";
 import { firstRunChoicesKey, StoredFirstRunChoices } from "./firstRunState";
 import { useDescribeMeshState } from "../mesh/MeshPairingRows";
-import { MeshStep } from "./MeshStep";
+import { MeshStep, type MeshStepView } from "./MeshStep";
 import { useWaitingFleetAccounts } from "./useWaitingFleetAccounts";
 
 const NO_ACCOUNTS: ReadonlyArray<AccountRecord> = [];
@@ -178,8 +189,57 @@ export function FirstRunSteps({
   const [step, setStep] = useState<Step>(() =>
     setupInstanceId || reviewProjects || stored?.resumeAccounts ? "accounts" : "agents",
   );
+  const [meshView, setMeshView] = useState<MeshStepView>({ kind: "overview" });
   const stage =
     directSetup || reviewProjects ? "accounts" : step === "mesh" && !mesh ? "install" : step;
+  const meshStageActive = stage === "mesh" && isPrimary && mesh !== null && meshStatus !== null;
+  const meshCanManage = useEnvironmentScope(isPrimary ? environmentId : null, AuthAccessWriteScope);
+  const meshPresence = AsyncResult.getOrElse(
+    useAtomValue(meshPresenceAtomFor(meshStageActive ? environmentId : null)),
+    () => null,
+  );
+  const meshFleetView = useFleetView(meshStageActive ? environmentId : null);
+  const meshIsIpc9 = isMeshIpc9(meshStatus);
+  const meshMachines = meshStageActive
+    ? buildUnifiedMachines({
+        environments,
+        primaryEnvironmentId: environmentId,
+        status: meshStatus,
+        presence: meshPresence,
+        fleetView: meshFleetView,
+      }).filter(
+        (machine) =>
+          machine.kind === "this_machine" ||
+          machine.kind === "paired_server" ||
+          machine.kind === "controller_only",
+      )
+    : [];
+  const pairedMeshMachines = meshMachines.filter(
+    (machine) => machine.kind === "paired_server" || machine.kind === "controller_only",
+  );
+  const canShowMeshRemote =
+    meshStageActive && meshStatus.available && meshIsIpc9 && meshStatus.tailscale !== undefined;
+  const canShowMeshPair =
+    meshStageActive &&
+    meshStatus.available &&
+    meshStatus.state === "online" &&
+    isMeshPairingHintInstanceId(meshStatus.instanceId) &&
+    meshCanManage;
+  const selectedMeshMachine =
+    meshView.kind === "machine"
+      ? (pairedMeshMachines.find((machine) => machine.id === meshView.id) ?? null)
+      : null;
+  const meshViewInvalid =
+    !meshStageActive ||
+    mesh.skipped ||
+    (meshView.kind === "remote" && !canShowMeshRemote) ||
+    (meshView.kind === "pair" && !canShowMeshPair) ||
+    (meshView.kind === "machine" && selectedMeshMachine === null);
+  const effectiveMeshView: MeshStepView = meshViewInvalid ? { kind: "overview" } : meshView;
+  if (meshViewInvalid && meshView.kind !== "overview") {
+    setMeshView({ kind: "overview" });
+  }
+  const inMeshSubView = meshStageActive && effectiveMeshView.kind !== "overview";
   const discovery = useEnvironmentQuery(
     stage === "agents" || reviewProjects || (stage === "accounts" && !stored?.providers?.length)
       ? null
@@ -289,6 +349,7 @@ export function FirstRunSteps({
       !managedTools,
   );
   function advance() {
+    setMeshView({ kind: "overview" });
     if (stage === "install") {
       if (noSelection && onStart) return onStart();
       pickers.enableNew(selectedProviders);
@@ -335,6 +396,7 @@ export function FirstRunSteps({
               disabled={i >= index || directSetup}
               onClick={() => {
                 if (stage === "accounts") store({ ...choices, resumeAccounts: false });
+                setMeshView({ kind: "overview" });
                 setStep(key);
               }}
               className="flex items-center gap-1.5"
@@ -358,26 +420,30 @@ export function FirstRunSteps({
         ))}
       </ol>
       {stage !== "accounts" ? (
-        <div className="mb-7 flex flex-col items-center gap-3 text-center">
-          {stage === "mesh" ? <MeshMark /> : <NoliDotMark className="h-12 w-24" />}
-          <h1
-            key={stage}
-            tabIndex={-1}
-            ref={focusHeading}
-            className="text-3xl font-semibold tracking-tight outline-none"
-          >
-            {heading[stage]}
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            {stage === "agents"
-              ? gt`Select the coding agents you want to install.`
-              : stage === "providers"
-                ? gt`Choose the providers you use. You can connect accounts after installation.`
-                : stage === "mesh"
-                  ? gt`Use Noli across your machines on Tailscale.`
-                  : label}
-          </p>
-        </div>
+        inMeshSubView ? null : (
+          <div className="mb-7 flex flex-col items-center gap-3 text-center">
+            {stage === "mesh" ? <MeshMark /> : <NoliDotMark className="h-12 w-24" />}
+            <h1
+              key={stage}
+              tabIndex={-1}
+              ref={focusHeading}
+              className="text-3xl font-semibold tracking-tight outline-none"
+            >
+              {heading[stage]}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              {stage === "agents"
+                ? gt`Select the coding agents you want to install.`
+                : stage === "providers"
+                  ? gt`Choose the providers you use. You can connect accounts after installation.`
+                  : stage === "mesh"
+                    ? meshIsIpc9
+                      ? gt`Connect your machines over your local network, Tailscale, or Headscale.`
+                      : gt`Use Noli across your machines on Tailscale.`
+                    : label}
+            </p>
+          </div>
+        )
       ) : (
         <h1 tabIndex={-1} ref={focusHeading} className="mb-5 text-2xl font-semibold outline-none">
           {heading.accounts}
@@ -532,11 +598,22 @@ export function FirstRunSteps({
           {discovery.isPending ? gt`Checking providers…` : gt`No providers available.`}
         </p>
       ) : null}
-      {stage === "mesh" && mesh && meshStatus ? (
+      {meshStageActive ? (
         <MeshStep
+          environmentId={environmentId}
           status={meshStatus}
           phase={mesh.phase}
           skipped={mesh.skipped}
+          view={effectiveMeshView}
+          canManage={meshCanManage}
+          canShowRemote={canShowMeshRemote}
+          canShowPair={canShowMeshPair}
+          meshMachines={meshMachines}
+          pairedMachines={pairedMeshMachines}
+          selectedMachine={selectedMeshMachine}
+          presence={meshPresence}
+          fleetView={meshFleetView}
+          onViewChange={setMeshView}
           onSkippedChange={(meshSkipped) => store({ ...latestChoices.current, meshSkipped })}
         />
       ) : null}
@@ -562,8 +639,17 @@ export function FirstRunSteps({
             <div className="flex justify-between py-3 text-sm">
               {gt`Noli Mesh`}
               <span>
-                {mesh.phase === "online"
-                  ? gt`Connected`
+                {mesh.phase === "online" && meshStatus
+                  ? (() => {
+                      const summary = onlineMeshTransportSummary(meshStatus);
+                      const remote = remoteProviderLabel(meshStatus);
+                      if (summary === "lan_and_remote") {
+                        return gt`Local network and ${{ remote }}`;
+                      }
+                      if (summary === "lan") return gt`Local network`;
+                      if (summary === "remote") return remote;
+                      return gt`Connected`;
+                    })()
                   : mesh.phase === "off" || !meshStatus
                     ? gt`Skipped`
                     : describeMesh(meshStatus)}
@@ -627,7 +713,13 @@ export function FirstRunSteps({
           {index > 0 ? (
             <Button
               variant="ghost"
-              onClick={() => setStep(stages[index - 1] ?? "agents")}
+              onClick={() => {
+                if (inMeshSubView) {
+                  setMeshView({ kind: "overview" });
+                } else {
+                  setStep(stages[index - 1] ?? "agents");
+                }
+              }}
             >{gt`Back`}</Button>
           ) : (
             <span className="font-chrome text-xs">{label}</span>

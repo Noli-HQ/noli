@@ -7,21 +7,16 @@ import type {
   MeshPresence,
 } from "@noli/contracts/meshPresence";
 import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
-import { msg, useGT, useMessages } from "gt-react";
+import { useGT } from "gt-react";
 import { SmartphoneIcon, type LucideProps } from "lucide-react";
 
-import {
-  ENVIRONMENT_MACHINE_KIND_LABELS,
-  EnvironmentMachineIcon,
-} from "../components/EnvironmentMachineIcon";
+import { EnvironmentMachineIcon } from "../components/EnvironmentMachineIcon";
 import { RelativeTime } from "../components/RelativeTime";
 import { Badge } from "../components/ui/badge";
 import { meshLastSeen, type MeshServerState, meshServerState } from "./presence.logic";
 
 /** A paired device: a machine by the hardware its server reports, or a phone. */
 export type MeshDeviceKind = EnvironmentMachineKind | "phone";
-
-const PHONE_LABEL = msg({ context: "kind of paired device" })`Phone`;
 
 /**
  * The icon every surface shows for a paired device, always the one it shows for itself: a server
@@ -47,10 +42,6 @@ function meshControllerDeviceKind(
   return controller?.machine ?? "desktop";
 }
 
-export function meshDeviceKindLabel(kind: MeshDeviceKind) {
-  return kind === "phone" ? PHONE_LABEL : ENVIRONMENT_MACHINE_KIND_LABELS[kind];
-}
-
 export function MeshDeviceIcon({
   kind,
   ...props
@@ -60,36 +51,6 @@ export function MeshDeviceIcon({
   ) : (
     <EnvironmentMachineIcon kind={kind} {...props} />
   );
-}
-
-function LabeledMeshDeviceIcon({ kind }: { readonly kind: MeshDeviceKind }) {
-  const resolve = useMessages();
-  return (
-    <MeshDeviceIcon
-      kind={kind}
-      role="img"
-      aria-label={resolve(meshDeviceKindLabel(kind))}
-      className="size-3.5 shrink-0 text-muted-foreground"
-    />
-  );
-}
-
-/** A paired server's hardware kind, from the descriptor it served this machine. */
-export function MeshServerMachineIcon({
-  environment,
-}: {
-  readonly environment: EnvironmentPresentation | undefined;
-}) {
-  return (
-    <LabeledMeshDeviceIcon
-      kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
-    />
-  );
-}
-
-/** A controller that is not also a paired server: the icon it named, or a phone. */
-export function MeshControllerDeviceIcon({ device }: { readonly device: MeshControllerPresence }) {
-  return <LabeledMeshDeviceIcon kind={meshControllerDeviceKind(device)} />;
 }
 
 function MeshServerStateText({ state }: { readonly state: MeshServerState }) {

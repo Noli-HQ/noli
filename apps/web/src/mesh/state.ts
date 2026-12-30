@@ -3,6 +3,7 @@ import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { MeshPairing, MeshStatus } from "@noli/contracts/mesh";
 import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -250,7 +251,15 @@ export function closeMeshPairingWindow(closedUntilMs?: number | null) {
     Effect.runPromiseExit(MeshApi.run({ _tag: "closePairingWindow" })),
   );
   const tracked = runPromise
-    .then(() => undefined)
+    .then((exit) => {
+      if (
+        Exit.isFailure(exit) &&
+        closedUntilMs != null &&
+        lastClosedPairingWindowUntilMs === closedUntilMs
+      ) {
+        lastClosedPairingWindowUntilMs = null;
+      }
+    })
     .finally(() => {
       if (inFlightPairingWindowClose === tracked) inFlightPairingWindowClose = null;
     });
