@@ -43,8 +43,8 @@ export function DesktopOwnUpdate() {
     view.checkError?.message,
     // One without an offer has no other place to show.
     progress === null && offer === null ? currentFailure(view)?.message : undefined,
-    // A refused choice shows beside its switch.
-    local.error === null || local.error.kind === "settings"
+    // These two show in the row they are about.
+    local.error === null || local.error.kind === "settings" || local.error.kind === "resolve"
       ? undefined
       : desktopUpdatesErrorMessage(local.error, m),
   ].filter((error) => error !== undefined);
@@ -113,6 +113,11 @@ function DesktopUpdateSettingsRowsContent() {
                       <Var>{recovery.backupPath}</Var>
                     </code>
                   </T>
+                </span>
+              ) : null}
+              {local.error?.kind === "resolve" ? (
+                <span className="text-destructive-foreground" role="alert">
+                  {desktopUpdatesErrorMessage(local.error, m)}
                 </span>
               ) : null}
               <span>

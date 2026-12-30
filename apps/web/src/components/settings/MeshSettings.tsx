@@ -41,7 +41,11 @@ import {
   getDesktopUpdatesBridge,
   installDesktopUpdate,
 } from "~/updates/desktopUpdates";
-import { canCheckForDesktopUpdate, canInstallDesktopUpdate } from "~/updates/desktopUpdates.logic";
+import {
+  canCheckForDesktopUpdate,
+  canInstallDesktopUpdate,
+  describeOffer,
+} from "~/updates/desktopUpdates.logic";
 import { DesktopUpdateSettingsRows } from "~/updates/DesktopUpdateSettings";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -226,9 +230,11 @@ function UpdatablePairedServers({
     app.view?.checking === true ||
     updates.some(({ result, asked }) => meshUpdateChecking(result, asked));
   const offered = updates.filter(({ result }) => meshUpdateOffered(result));
-  const appOffer = app.view?.offer?.id;
+  const card = app.view === null ? null : describeOffer(app.view);
   const ownOffer =
-    appOffer !== undefined && canInstallDesktopUpdate(app, appOffer) ? appOffer : null;
+    card !== null && card.action !== null && canInstallDesktopUpdate(app, card.offer.id)
+      ? card.offer.id
+      : null;
   const updateAll = async () => {
     await start(offered.map(({ instanceId }) => instanceId));
     // Last, since it closes this window.
