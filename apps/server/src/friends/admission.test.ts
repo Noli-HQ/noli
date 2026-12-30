@@ -9,8 +9,14 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { GuestShareId } from "@noli/contracts/baseSchemas";
-import type { FriendEntrance } from "@noli/contracts/friends";
+import * as Schema from "effect/Schema";
+import { GuestShareId, ThreadId } from "@noli/contracts/baseSchemas";
+import {
+  FriendAddress,
+  isLegacyTailscaleFriendAddress,
+  type FriendEntrance,
+  type FriendsState,
+} from "@noli/contracts/friends";
 import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import type * as Mesh from "../mesh/Mesh.ts";
@@ -25,7 +31,15 @@ import {
   transferUploads,
 } from "./admission.ts";
 import { canManage, canOperate, failure, initialAndChanges } from "./FriendStore.ts";
-import { followFriendsEntrance, stopEntrance } from "./Friends.ts";
+import {
+  followFriendsEntrance,
+  makeFriendsGenerations,
+  makeFunnelIpcCoordinator,
+  mergeNotedAddress,
+  projectLegacyFriendsState,
+  stopEntrance,
+  watchUndesiredFunnel,
+} from "./Friends.ts";
 import {
   acquireResponse,
   friendSecretKey,
@@ -715,7 +729,7 @@ it.effect(
         publicName: "demo",
         initialLoginRequested: true,
         isEnabled: () => true,
-        entrance,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
         show: (slice) =>
           SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
       }).pipe(Effect.forkChild);
@@ -797,7 +811,7 @@ it.effect(
         publicName: "demo",
         initialLoginRequested: false,
         isEnabled: () => true,
-        entrance,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
         show: (slice) =>
           SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
       }).pipe(Effect.forkChild);
@@ -843,7 +857,7 @@ it.effect(
         publicName: "demo",
         initialLoginRequested: true,
         isEnabled: () => true,
-        entrance,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
         show: (slice) =>
           SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
       }).pipe(Effect.forkChild);
@@ -896,7 +910,7 @@ it.effect(
         publicName: "demo",
         initialLoginRequested: true,
         isEnabled: () => true,
-        entrance,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
         show: (slice) =>
           SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
       }).pipe(Effect.forkChild);
@@ -994,4 +1008,380 @@ it("validates Cloudflare loopback ingress Host, cf-connecting-ip, token bucket, 
   assert.isTrue(globalLimit(2));
   assert.isFalse(globalLimit(3));
   assert.isTrue(globalLimit(60_000));
+});
+
+it("validates public FQDNs for FriendAddress while rejecting private/reserved suffixes and distinguishes *.ts.net", () => {
+  const isAddr = Schema.is(FriendAddress);
+  assert.isTrue(isAddr("demo.tailnet.ts.net"));
+  assert.isTrue(isLegacyTailscaleFriendAddress("demo.tailnet.ts.net"));
+  assert.isTrue(isAddr("friends.example.com"));
+  assert.isFalse(isLegacyTailscaleFriendAddress("friends.example.com"));
+  assert.isTrue(isAddr("friends.xn--bcher-kva.de"));
+  assert.isTrue(isAddr("share.xn--p1ai"));
+
+  for (const rejected of [
+    "localhost",
+    "app.localhost",
+    "box.local",
+    "host.internal",
+    "router.lan",
+    "printer.home.arpa",
+    "box.localdomain",
+    "intranet.corp",
+    "my.home",
+    "app.intranet",
+    "demo.invalid",
+    "demo.test",
+    "demo.example",
+    "127.0.0.1",
+    "203.0.113.10",
+    "Friends.Example.com",
+    "friends.example.com.",
+    "-bad.example.com",
+    "singlelabel",
+    `${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.example.com`,
+  ]) {
+    assert.isFalse(isAddr(rejected), `expected FriendAddress to reject ${rejected}`);
+  }
+});
+
+// Frozen copy of the pre-public-ingress FriendsState schema to prove older clients decode cleanly.
+const FrozenLegacyAddress = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]{1,63}\.ts\.net$/),
+);
+const FrozenLegacyEntrance = Schema.Struct({
+  state: Schema.Literals([
+    "off",
+    "stopping",
+    "cleanup_failed",
+    "needs_login",
+    "needs_approval",
+    "not_allowed",
+    "starting",
+    "on",
+    "certificate_error",
+    "unavailable",
+  ]),
+  public_name: Schema.optionalKey(Schema.String),
+  address: Schema.optionalKey(FrozenLegacyAddress),
+  approval_url: Schema.optionalKey(Schema.String),
+  previousAddress: Schema.optionalKey(FrozenLegacyAddress),
+  check: Schema.optionalKey(Schema.Literals(["pending", "reachable", "unverified"])),
+});
+const FrozenLegacyFriendsState = Schema.Struct({
+  mesh: Schema.optionalKey(
+    Schema.Struct({
+      key: Schema.String,
+      tailnet: Schema.String,
+      online: Schema.Boolean,
+      hosted: Schema.Number,
+      disabled: Schema.Array(Schema.Unknown),
+      remote: Schema.Array(Schema.Unknown),
+    }),
+  ),
+  allowed: Schema.Boolean,
+  manage: Schema.Boolean,
+  join: Schema.Boolean,
+  enabled: Schema.Boolean,
+  entrance: FrozenLegacyEntrance,
+  name: Schema.String,
+  connected: Schema.Number,
+  friends: Schema.Array(Schema.Unknown),
+  shares: Schema.Array(Schema.Unknown),
+  connections: Schema.Array(
+    Schema.Struct({
+      address: FrozenLegacyAddress,
+      name: Schema.String,
+      status: Schema.Literals(["joining", "online", "offline", "removed", "used", "known"]),
+      threads: Schema.Array(Schema.Unknown),
+      opened: Schema.Array(GuestShareId),
+    }),
+  ),
+});
+
+it("projectLegacyFriendsState strips custom domains, new states, and new fields for older clients", () => {
+  const decodeLegacy = Schema.decodeUnknownSync(FrozenLegacyFriendsState);
+  const baseState: FriendsState = {
+    mesh: {
+      key: "a".repeat(64),
+      tailnet: "example.ts.net",
+      online: true,
+      tailscaleOnline: true,
+      hosted: 0,
+      disabled: [],
+      remote: [],
+    },
+    allowed: true,
+    manage: true,
+    canConfigureLocalIngress: true,
+    join: true,
+    enabled: true,
+    entrance: {
+      state: "on",
+      provider: "cloudflared",
+      hostname: "friends.example.com",
+      loopbackPort: 7444,
+      hasToken: true,
+      protocol: "quic",
+      address: "friends.example.com",
+      previousAddress: "old.example.com",
+      check: "unverified",
+      probeIssue: "edge_blocked",
+    },
+    name: "Alex",
+    connected: 1,
+    friends: [],
+    shares: [],
+    connections: [
+      {
+        address: "peer.example.ts.net",
+        name: "Sam",
+        status: "online",
+        threads: [],
+        opened: [],
+      },
+      {
+        address: "friends.other.org",
+        name: "Pat",
+        status: "online",
+        threads: [],
+        opened: [],
+      },
+    ],
+  };
+
+  // 1. Active cloudflared gateway + custom domain connection: projects to unavailable, omits custom addresses & connections.
+  const projectedActive = projectLegacyFriendsState(baseState);
+  const decodedActive = decodeLegacy(projectedActive);
+  assert.equal(decodedActive.entrance.state, "unavailable");
+  assert.isUndefined(decodedActive.entrance.address);
+  assert.isUndefined(decodedActive.entrance.previousAddress);
+  assert.isUndefined((projectedActive as Record<string, unknown>).canConfigureLocalIngress);
+  assert.isUndefined((projectedActive.mesh as Record<string, unknown>)?.tailscaleOnline);
+  assert.deepEqual(
+    decodedActive.connections.map((c) => c.address),
+    ["peer.example.ts.net"],
+  );
+
+  // 2. Disabled or stopping cloudflared gateway preserves "off" and "stopping".
+  const {
+    address: _addr,
+    previousAddress: _prev,
+    ...entranceWithoutAddresses
+  } = baseState.entrance;
+  for (const state of ["off", "stopping"] as const) {
+    const projected = projectLegacyFriendsState({
+      ...baseState,
+      enabled: false,
+      entrance: { ...entranceWithoutAddresses, state },
+    });
+    const decoded = decodeLegacy(projected);
+    assert.equal(decoded.entrance.state, state);
+  }
+
+  // 3. Switching back to Funnel with a custom-domain previousAddress keeps *.ts.net address and omits custom previousAddress.
+  const switchedBack = projectLegacyFriendsState({
+    ...baseState,
+    entrance: {
+      state: "on",
+      provider: "tailscale_funnel",
+      public_name: "demo",
+      address: "demo.example.ts.net",
+      previousAddress: "friends.example.com",
+      check: "reachable",
+    },
+  });
+  const decodedBack = decodeLegacy(switchedBack);
+  assert.equal(decodedBack.entrance.state, "on");
+  assert.equal(decodedBack.entrance.address, "demo.example.ts.net");
+  assert.isUndefined(decodedBack.entrance.previousAddress);
+
+  // 4. All new entrance error states project cleanly to unavailable.
+  for (const state of [
+    "unsupported",
+    "tool_missing",
+    "tool_damaged",
+    "auth_error",
+    "bind_error",
+  ] as const) {
+    const decoded = decodeLegacy(
+      projectLegacyFriendsState({
+        ...baseState,
+        entrance: { state, provider: "cloudflared" },
+      }),
+    );
+    assert.equal(decoded.entrance.state, "unavailable");
+  }
+});
+
+it.effect(
+  "Funnel IPC coordinator serializes delayed mutations and watchUndesiredFunnel stops late friends_on after cleanup and handles Headscale unsupported",
+  () =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+      const releaseFirst = yield* Deferred.make<void>();
+      const firstStarted = yield* Deferred.make<void>();
+      const helperUpdates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const removals = yield* Queue.unbounded<void>();
+
+      let pending: { readonly forget: boolean; readonly revision: number } | undefined;
+      let confirmedRevisions: Array<number> = [];
+      let helperFriendsState: "off" | "on" | "unsupported" = "off";
+      let offDispatches = 0;
+
+      const coordinator = yield* makeFunnelIpcCoordinator({
+        status: Effect.sync(() =>
+          friendsHelperBase({
+            enabled: true,
+            state: "online",
+            friends: { state: helperFriendsState },
+          }),
+        ),
+        statusWait: () =>
+          Effect.succeed({
+            seq: 1,
+            status: friendsHelperBase({
+              enabled: true,
+              state: "online",
+              friends: { state: helperFriendsState },
+            }),
+          }),
+        statusAfter: (request) =>
+          Effect.gen(function* () {
+            order.push(`start:${request.op}`);
+            if (request.op === "friends_off" && offDispatches === 0) {
+              offDispatches += 1;
+              yield* Deferred.succeed(firstStarted, undefined);
+              yield* Deferred.await(releaseFirst);
+              helperFriendsState = "off";
+            } else if (request.op === "friends_off") {
+              offDispatches += 1;
+              if (helperFriendsState !== "unsupported") helperFriendsState = "off";
+            }
+            order.push(`end:${request.op}`);
+            return friendsHelperBase({
+              enabled: true,
+              state: "online",
+              friends: { state: helperFriendsState },
+            });
+          }),
+        request: () => Effect.succeed(null),
+      });
+
+      // 1. Delayed friends_off serializes before a subsequent friends_on (never interleaved).
+      const offFiber = yield* Effect.forkChild(
+        coordinator.control.statusAfter({ op: "friends_off" }),
+      );
+      yield* Deferred.await(firstStarted);
+      const onFiber = yield* Effect.forkChild(
+        coordinator.control.statusAfter({ op: "friends_on", public_name: "demo" }),
+      );
+      yield* TestClock.adjust("50 millis");
+      assert.deepEqual(order, ["start:friends_off"]);
+      yield* Deferred.succeed(releaseFirst, undefined);
+      yield* Fiber.join(offFiber);
+      yield* Fiber.join(onFiber);
+      assert.deepEqual(order, [
+        "start:friends_off",
+        "end:friends_off",
+        "start:friends_on",
+        "end:friends_on",
+      ]);
+
+      // 2. Continuous undesired-Funnel watch: zero IPC at rest, then stops a late friends_on arriving AFTER cleanup!
+      const cleanupStates: Array<string> = [];
+      const watcher = yield* Effect.forkChild(
+        watchUndesiredFunnel({
+          coordinator,
+          removals: Stream.fromQueue(removals),
+          friendsHelperChanges: Stream.fromQueue(helperUpdates),
+          isFunnelUndesired: () => true,
+          pendingCleanup: Effect.sync(() => pending),
+          confirmCleanup: (_forgot, revision) =>
+            Effect.sync(() => {
+              confirmedRevisions.push(revision);
+              pending = undefined;
+              return true;
+            }),
+          fallbackForgetName: Effect.succeed(true),
+          onCleanupState: (state) =>
+            Effect.sync(() => {
+              cleanupStates.push(state);
+            }),
+        }),
+      );
+
+      const dispatchesBeforeIdle = offDispatches;
+      yield* Queue.offer(helperUpdates, {
+        helper: friendsHelperBase({ enabled: true, state: "online", friends: { state: "off" } }),
+        friendsSeq: 1,
+      });
+      yield* TestClock.adjust("50 millis");
+      assert.equal(offDispatches, dispatchesBeforeIdle);
+
+      // Late timed-out friends_on arrives when cleanup_pending is already 0 -> must dispatch friends_off!
+      helperFriendsState = "on";
+      yield* Queue.offer(helperUpdates, {
+        helper: friendsHelperBase({ enabled: true, state: "online", friends: { state: "on" } }),
+        friendsSeq: 2,
+      });
+      yield* TestClock.adjust("50 millis");
+      assert.equal(offDispatches, dispatchesBeforeIdle + 1);
+      assert.equal(helperFriendsState, "off");
+
+      // 3. Headscale unsupported -> cloudflared -> disable: stopEntrance accepts "unsupported" & clears cleanup_pending!
+      helperFriendsState = "unsupported";
+      pending = { forget: true, revision: 7 };
+      yield* Queue.offer(removals, undefined);
+      yield* TestClock.adjust("50 millis");
+      assert.deepEqual(confirmedRevisions, [7]);
+      assert.isUndefined(pending);
+      assert.equal(cleanupStates.at(-1), "idle");
+
+      yield* Fiber.interrupt(watcher);
+      assert.isDefined(ThreadId.make("t"));
+    }),
+);
+
+it("keeps Funnel generation intact across cloudflared token updates and guards address merges on empty RETURNING", () => {
+  const gens = makeFriendsGenerations();
+  const activeFunnel = gens.bumpFunnel();
+  const activeCloudflared = gens.cloudflared();
+
+  // Replacing or clearing a cloudflared token bumps ONLY cloudflaredGen, never invalidating active Funnel.
+  gens.onTokenChanged();
+  assert.isTrue(gens.isFunnelCurrent(activeFunnel));
+  assert.isFalse(gens.isCloudflaredCurrent(activeCloudflared));
+
+  // Switching provider / hostname bumps cloudflaredGen so delayed /ready callbacks are dropped.
+  const nextCloudflared = gens.bumpCloudflared();
+  assert.isTrue(gens.isCloudflaredCurrent(nextCloudflared));
+  gens.bumpCloudflared();
+  assert.isFalse(gens.isCloudflaredCurrent(nextCloudflared));
+
+  // mergeNotedAddress preserves concurrent display-name renames and is a clean no-op on undefined RETURNING.
+  const current = {
+    name: "Renamed Alex",
+    enabled: 1,
+    cleanup_pending: 0,
+    cleanup_revision: 0,
+    provider: "tailscale_funnel" as const,
+    public_name: "demo",
+    custom_hostname: null,
+    loopback_port: 7444,
+    issued_address: "demo.example.ts.net",
+    prior_address: null,
+  };
+  assert.strictEqual(mergeNotedAddress(current, undefined), current);
+  assert.deepEqual(
+    mergeNotedAddress(current, {
+      issued_address: "demo-2.example.ts.net",
+      prior_address: "demo.example.ts.net",
+    }),
+    {
+      ...current,
+      issued_address: "demo-2.example.ts.net",
+      prior_address: "demo.example.ts.net",
+    },
+  );
 });

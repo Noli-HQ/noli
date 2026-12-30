@@ -270,11 +270,11 @@ export function MeshStep({
       {lanOnline && canManage ? (
         <FirstRunRow
           icon={<NetworkIcon className="size-4" />}
-          title={gt`Pair from another machine on LAN`}
+          title={gt`Pair over local network`}
           detail={
             pairingOpenUntil !== null
               ? gt`Pairing window open until ${{ time: pairingOpenUntil }}.`
-              : gt`Open a short pairing window so another machine on this network can find this one.`
+              : gt`Opens for 5 minutes so another machine on this network can find this one.`
           }
           trailing={
             pairingOpenUntil !== null ? (

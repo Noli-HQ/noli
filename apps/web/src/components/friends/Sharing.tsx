@@ -1,23 +1,34 @@
 import { useAssetUrlState } from "../../assets/assetUrls";
+import { useAtomValue } from "@effect/atom-react";
+import { AuthEnvironmentMaintainScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ChatAttachment } from "@noli/contracts/chatAttachment";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import {
+  FriendAddress,
   FriendName,
   FriendPublicName,
   friendInviteUrl,
   waitingSuggestions,
+  type FriendEntranceProvider,
+  type FriendProbeIssue,
+  type FriendsAction,
   type FriendsState,
 } from "@noli/contracts/friends";
 import type { ThreadGuestShare } from "@noli/contracts/guestShare";
+import { thrownErrorMessage } from "@noli/client-runtime/errors";
+import { squashAtomCommandFailure } from "@noli/client-runtime/state/runtime";
 import { randomUUID } from "../../lib/utils";
 import { Link } from "@tanstack/react-router";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { UsersIcon, LinkIcon, ChevronDownIcon } from "lucide-react";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../ui/menu";
 import { requestConfirmDialog } from "../../confirmDialog";
+import { releaseCheckAnswered } from "../../firstRun/firstRunSteps.logic";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { offerShare } from "../../state/friendOffers";
 import {
   openFriends,
@@ -26,7 +37,14 @@ import {
   useFriendHosts,
   useFriendsDialog,
 } from "../../state/friends";
+import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { waitForQuerySettled } from "../../state/waitForQuerySettled";
+import { managedToolProgressLabel } from "../../updates/managedTools.logic";
+import { managedToolsStateAtom, useManagedTool } from "../../updates/useManagedTool";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { DialogTitle } from "../ui/dialog";
@@ -36,6 +54,9 @@ import { useSettingsScope } from "../settings/SettingsScopeContext";
 
 const validName = Schema.is(FriendName);
 const validPublicName = Schema.is(FriendPublicName);
+const validHostname = Schema.is(FriendAddress);
+const CLOUDFLARED_CHECK_TIMEOUT_MS = 45_000;
+const QUIET_TOOL_COMMAND = { reportFailure: false, reportDefect: false } as const;
 type Machine = { environmentId: EnvironmentId; state: FriendsState };
 function newSecret() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) =>
@@ -71,12 +92,30 @@ function useCopyInvite(state: FriendsState) {
     ) : null,
   };
 }
-function AddressCheck({ check }: { check: FriendsState["entrance"]["check"] }) {
+function AddressCheck({
+  check,
+  probeIssue,
+}: {
+  check: FriendsState["entrance"]["check"];
+  probeIssue?: FriendProbeIssue | undefined;
+}) {
   const gt = useGT();
   if (check === "reachable") return gt`Reachable`;
-  return check === "pending"
-    ? gt`Checking the public address. Friends may not be able to connect yet.`
-    : gt`Noli couldn’t verify that friends can reach this address.`;
+  if (check === "pending") {
+    return gt`Checking public address. Friends may not be able to connect yet.`;
+  }
+  if (probeIssue === "dns") return gt`DNS did not resolve to a public address.`;
+  if (probeIssue === "origin_mismatch") {
+    return gt`Cloudflare could not reach Noli on the configured local port.`;
+  }
+  if (probeIssue === "edge_blocked") {
+    return gt`Cloudflare blocked or redirected the check. Review Access and WAF rules for /join.`;
+  }
+  if (probeIssue === "tls") return gt`TLS verification failed for this hostname.`;
+  if (probeIssue === "wrong_target") {
+    return gt`This hostname answered from a different service than Noli.`;
+  }
+  return gt`Noli couldn’t verify that friends can reach this address.`;
 }
 
 export function ShareThread({
@@ -158,14 +197,20 @@ export function ShareThread({
     }
     setBusy(false);
   };
+  const missingMagicDns =
+    remote &&
+    ((sourceState.mesh?.tailscaleOnline && !sourceState.mesh.tailnet) ||
+      (state.mesh?.tailscaleOnline && !state.mesh.tailnet));
   const problem =
     !sourceState.manage || !state.manage
       ? gt`You need full control of both machines.`
-      : remote && (!sourceState.mesh?.online || !state.mesh?.online)
-        ? gt`Turn on Mesh on both machines to share.`
-        : remote && sourceState.mesh?.tailnet !== state.mesh?.tailnet
-          ? gt`Both machines must be on the same tailnet.`
-          : null;
+      : missingMagicDns
+        ? gt`Enable MagicDNS on your Headscale or Tailscale server to share from another machine.`
+        : remote && (!sourceState.mesh?.online || !state.mesh?.online)
+          ? gt`Turn on Mesh on both machines to share.`
+          : remote && sourceState.mesh?.tailnet !== state.mesh?.tailnet
+            ? gt`Both machines must be on the same tailnet.`
+            : null;
   const disabled =
     !operate ||
     !!problem ||
@@ -214,7 +259,7 @@ export function ShareThread({
         </Link>
       ) : state.entrance.check !== "reachable" ? (
         <p role="status" className="text-sm">
-          <AddressCheck check={state.entrance.check} />
+          <AddressCheck check={state.entrance.check} probeIssue={state.entrance.probeIssue} />
         </p>
       ) : null}
       <div className="grid gap-1 empty:hidden">
@@ -457,11 +502,50 @@ function Entrance({
   other,
 }: { label: string; other?: string | undefined } & Machine) {
   const gt = useGT();
+  const messages = useMessages();
   const { act, operate } = useFriendAction(environmentId);
+  const capabilities = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
+    ?.capabilities;
+  const supportsPublicIngress = capabilities?.friendsPublicIngress === true;
+  const canConfigureLocalIngress = state.canConfigureLocalIngress === true;
+  const canMaintain = useEnvironmentScope(environmentId, AuthEnvironmentMaintainScope);
+  const installTool = useAtomCommand(serverEnvironment.installManagedTool, QUIET_TOOL_COMMAND);
+  const checkTools = useAtomCommand(serverEnvironment.checkManagedTools, QUIET_TOOL_COMMAND);
+
+  const { entrance } = state;
+  const savedProvider: FriendEntranceProvider = entrance.provider ?? "tailscale_funnel";
   const [settingUp, setSettingUp] = useState(false);
+  const [providerDraft, setProviderDraft] = useState<FriendEntranceProvider>();
   const [name, setName] = useState(state.name);
   const [publicNameDraft, setPublicNameDraft] = useState<string>();
-  const { entrance } = state;
+  const [hostnameDraft, setHostnameDraft] = useState<string>();
+  const [portDraft, setPortDraft] = useState<string>();
+  const [tokenDraft, setTokenDraft] = useState("");
+  const [savingToken, setSavingToken] = useState(false);
+  const [trustAccepted, setTrustAccepted] = useState(false);
+  const [toolPending, setToolPending] = useState<"checking" | "installing" | null>(null);
+  const [toolError, setToolError] = useState<string | null>(null);
+
+  const selectedProvider: FriendEntranceProvider = supportsPublicIngress
+    ? (providerDraft ?? savedProvider)
+    : "tailscale_funnel";
+  const activeProvider: FriendEntranceProvider = state.enabled ? savedProvider : selectedProvider;
+  const showCloudflared =
+    supportsPublicIngress &&
+    (selectedProvider === "cloudflared" ||
+      savedProvider === "cloudflared" ||
+      entrance.state === "tool_missing" ||
+      entrance.state === "tool_damaged");
+  const cloudflaredTool = useManagedTool(environmentId, showCloudflared ? "cloudflared" : null);
+  const toolStatus = cloudflaredTool.status;
+  const toolRunning = toolStatus?.operation?.state === "running" ? toolStatus.operation : null;
+  const toolInstalled = toolStatus?.active !== null && toolStatus?.active !== undefined;
+  const toolUnsupported =
+    showCloudflared &&
+    cloudflaredTool.error === null &&
+    toolStatus === null &&
+    toolPending === null;
+
   const publicName =
     (!state.enabled && !state.friends.length ? publicNameDraft : undefined) ??
     entrance.public_name ??
@@ -470,6 +554,12 @@ function Entrance({
       .replace(/[^a-z0-9]+/g, "-")
       .slice(0, 63)
       .replace(/^-|-$/g, "");
+  const hostname = (hostnameDraft ?? entrance.hostname ?? "").trim().toLowerCase();
+  const portRaw = portDraft ?? String(entrance.loopbackPort ?? 7444);
+  const parsedPort = /^\d+$/.test(portRaw.trim()) ? Number(portRaw.trim()) : Number.NaN;
+  const validPort = Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535;
+  const hasToken = entrance.hasToken === true;
+
   const status = {
     off: gt`Off`,
     stopping: gt`Closing the public address…`,
@@ -478,18 +568,172 @@ function Entrance({
     needs_approval: gt`Tailscale needs to allow Funnel once for your network.`,
     not_allowed: gt`Ask your network admin to allow HTTPS and Funnel on port 443.`,
     unsupported: gt`Tailscale Funnel is not supported on this control server.`,
-    starting: gt`Getting a certificate and public address. This can take ten minutes.`,
+    starting:
+      activeProvider === "cloudflared"
+        ? gt`Starting Cloudflare Tunnel…`
+        : gt`Getting a certificate and public address. This can take ten minutes.`,
     certificate_error: gt`Tailscale could not issue or renew the certificate.`,
+    tool_missing: gt`Install cloudflared to start Cloudflare Tunnel.`,
+    tool_damaged: gt`The installed cloudflared binary is damaged. Repair it to continue.`,
+    auth_error: gt`Cloudflare rejected the tunnel token. Save a valid token to reconnect.`,
+    bind_error: gt`Could not open the local Friends port or verify an earlier cloudflared process.`,
     unavailable: gt`Check that this machine has a version of Noli Mesh that supports Friends.`,
     on: gt`${{ connected: state.connected }} connected`,
   }[entrance.state];
+
+  const enableInputFor = (
+    targetProvider: FriendEntranceProvider,
+    displayName: string,
+  ): Extract<FriendsAction, { type: "enable" }> =>
+    targetProvider === "cloudflared"
+      ? {
+          type: "enable",
+          name: displayName,
+          provider: "cloudflared",
+          customHostname: hostname,
+          loopbackPort: parsedPort,
+        }
+      : {
+          type: "enable",
+          name: displayName,
+          ...(supportsPublicIngress ? { provider: "tailscale_funnel" as const } : {}),
+          publicName,
+        };
+
   const enable = async () => {
-    if (await act({ type: "enable", name: name.trim(), publicName })) {
+    if (await act(enableInputFor(selectedProvider, name.trim()))) {
       setPublicNameDraft(undefined);
+      setHostnameDraft(undefined);
+      setPortDraft(undefined);
+      setProviderDraft(undefined);
       setSettingUp(false);
     }
   };
+
+  const saveDisplayName = async () => {
+    if (await act(enableInputFor(savedProvider, name.trim()))) {
+      setPublicNameDraft(undefined);
+    }
+  };
+
+  const retryEntrance = async () => {
+    const retryInput: Extract<FriendsAction, { type: "enable" }> =
+      savedProvider === "cloudflared"
+        ? {
+            type: "enable",
+            name: state.name,
+            provider: "cloudflared",
+            ...(entrance.hostname ? { customHostname: entrance.hostname } : {}),
+            ...(entrance.loopbackPort !== undefined ? { loopbackPort: entrance.loopbackPort } : {}),
+          }
+        : {
+            type: "enable",
+            name: state.name,
+            ...(supportsPublicIngress ? { provider: "tailscale_funnel" as const } : {}),
+            publicName,
+          };
+    await act(retryInput);
+  };
+
+  const saveToken = async () => {
+    const trimmed = tokenDraft.trim();
+    if (!trimmed) return;
+    setSavingToken(true);
+    const ok = await act({ type: "setCloudflaredToken", token: Redacted.make(trimmed) });
+    setSavingToken(false);
+    if (ok) setTokenDraft("");
+  };
+
+  const clearToken = async () => {
+    setSavingToken(true);
+    await act({ type: "clearCloudflaredToken" });
+    setSavingToken(false);
+  };
+
+  const installCloudflared = async () => {
+    setToolError(null);
+    let offerId = toolStatus?.offer?.id ?? null;
+    if (offerId === null) {
+      const prevCheckedAt = toolStatus?.checkedAt ?? null;
+      setToolPending("checking");
+      if (!toolStatus?.checking) {
+        const checked = await checkTools({
+          environmentId,
+          input: { tool: "cloudflared", includePublicIngress: true },
+        });
+        if (checked._tag !== "Success") {
+          setToolPending(null);
+          const cause = squashAtomCommandFailure(checked);
+          setToolError(
+            cause instanceof Error
+              ? (thrownErrorMessage(cause, messages) ?? cause.message)
+              : gt`Could not check for cloudflared.`,
+          );
+          return;
+        }
+      }
+      const settled = await waitForQuerySettled({
+        registry: appAtomRegistry,
+        atom: managedToolsStateAtom(environmentId, { includePublicIngress: true }),
+        settle: (managedState) => {
+          if (managedState === null) return undefined;
+          const current = managedState.tools.find((entry) => entry.tool === "cloudflared");
+          return releaseCheckAnswered(current, prevCheckedAt) ? (current ?? null) : undefined;
+        },
+        signal: AbortSignal.timeout(CLOUDFLARED_CHECK_TIMEOUT_MS),
+      });
+      offerId = settled?.offer?.id ?? null;
+      if (offerId === null) {
+        setToolPending(null);
+        setToolError(
+          settled?.checkError ?? gt`No cloudflared release is available for this machine.`,
+        );
+        return;
+      }
+    }
+    setToolPending("installing");
+    const installed = await installTool({
+      environmentId,
+      input: { tool: "cloudflared", offerId, operationId: randomUUID() },
+    });
+    setToolPending(null);
+    if (installed._tag !== "Success") {
+      const cause = squashAtomCommandFailure(installed);
+      setToolError(
+        cause instanceof Error
+          ? (thrownErrorMessage(cause, messages) ?? cause.message)
+          : gt`Could not install cloudflared.`,
+      );
+    }
+  };
+
   const url = entrance.approval_url;
+  const canEnableSelected =
+    selectedProvider === "cloudflared"
+      ? canConfigureLocalIngress &&
+        validName(name.trim()) &&
+        validHostname(hostname) &&
+        validPort &&
+        hasToken &&
+        trustAccepted
+      : validName(name.trim()) && validPublicName(publicName);
+
+  const showAddressRow =
+    state.enabled &&
+    (entrance.address ||
+      url ||
+      [
+        "certificate_error",
+        "unavailable",
+        "not_allowed",
+        "needs_login",
+        "unsupported",
+        "tool_missing",
+        "tool_damaged",
+        "auth_error",
+        "bind_error",
+      ].includes(entrance.state));
+
   return (
     <>
       <SettingsRow
@@ -512,38 +756,226 @@ function Entrance({
         }
       />
       {settingUp && !state.enabled ? (
-        <div className="space-y-3 px-3 py-3 text-sm sm:px-4">
-          <p>
-            <T>
-              The public name stays in public certificate records forever. Funnel approval can let
-              other devices on this Tailscale network publish services. Friends can connect only
-              while this machine is on.
-            </T>
-          </p>
-          <label className="grid gap-1">
-            <T>Your display name</T>
-            <Input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <label className="grid gap-1">
-            <T>Public name</T>
-            <Input
-              disabled={state.friends.length > 0}
-              maxLength={63}
-              value={publicName}
-              onChange={(e) => setPublicNameDraft(e.target.value)}
-            />
-          </label>
-          {state.friends.length ? (
-            <p>
-              <T>Remove all friends before changing the public name.</T>
-            </p>
+        <div className="space-y-4 px-3 py-3 text-sm sm:px-4">
+          {supportsPublicIngress ? (
+            <div className="space-y-1.5">
+              <p className="text-xs text-secondary-label">
+                <T>Sharing method</T>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={selectedProvider === "tailscale_funnel" ? "secondary" : "outline"}
+                  disabled={state.friends.length > 0 && savedProvider !== "tailscale_funnel"}
+                  onClick={() => setProviderDraft("tailscale_funnel")}
+                >
+                  <T>Tailscale Funnel</T>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={selectedProvider === "cloudflared" ? "secondary" : "outline"}
+                  disabled={state.friends.length > 0 && savedProvider !== "cloudflared"}
+                  onClick={() => setProviderDraft("cloudflared")}
+                >
+                  <T>Cloudflare Tunnel</T>
+                </Button>
+              </div>
+              {state.friends.length > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  <T>Remove all friends before changing the sharing method.</T>
+                </p>
+              ) : null}
+            </div>
           ) : null}
-          <Button
-            disabled={!validName(name.trim()) || !validPublicName(publicName)}
-            onClick={enable}
-          >
-            <T>Turn on sharing</T>
-          </Button>
+
+          {selectedProvider === "tailscale_funnel" ? (
+            <div className="space-y-3">
+              <p className="text-muted-foreground">
+                <T>
+                  The public name stays in public certificate records permanently. Funnel approval
+                  can let other devices on this Tailscale network publish services. Friends can
+                  connect only while this machine is on.
+                </T>
+              </p>
+              <label className="grid gap-1">
+                <T>Your display name</T>
+                <Input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} />
+              </label>
+              <label className="grid gap-1">
+                <T>Public name</T>
+                <Input
+                  dir="ltr"
+                  disabled={state.friends.length > 0}
+                  maxLength={63}
+                  value={publicName}
+                  onChange={(e) => setPublicNameDraft(e.target.value)}
+                />
+              </label>
+              {state.friends.length > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  <T>Remove all friends before changing the public name.</T>
+                </p>
+              ) : null}
+              <Button disabled={!canEnableSelected} onClick={enable}>
+                <T>Turn on sharing</T>
+              </Button>
+            </div>
+          ) : !canConfigureLocalIngress ? (
+            <p className="text-muted-foreground">
+              {gt`Configure Cloudflare Tunnel directly on ${{ label }}, not over Noli Mesh.`}
+            </p>
+          ) : (
+            <div className="space-y-3">
+              <div role="note" className="space-y-1.5 border-t border-border/60 pt-3 text-xs">
+                <p className="font-medium text-foreground">
+                  <T>Before connecting a Cloudflare Tunnel</T>
+                </p>
+                <ul className="list-disc space-y-1 ps-4 text-muted-foreground">
+                  <li>
+                    <T>
+                      Cloudflare terminates TLS and can read shared thread history and friend
+                      credentials.
+                    </T>
+                  </li>
+                  <li>
+                    <T>
+                      Cloudflare Zero Trust Dashboard administrators control which local ports
+                      cloudflared can reach.
+                    </T>
+                  </li>
+                  <li>
+                    <T>
+                      Create a dedicated tunnel for this machine and do not reuse tunnel tokens
+                      across machines.
+                    </T>
+                  </li>
+                </ul>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-medium">
+                    <T>Managed cloudflared</T>
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {toolError ? (
+                      <span className="text-destructive">{toolError}</span>
+                    ) : toolRunning ? (
+                      managedToolProgressLabel(toolRunning, messages)
+                    ) : toolPending === "checking" ? (
+                      <T>Checking for cloudflared…</T>
+                    ) : toolPending === "installing" ? (
+                      <T>Installing cloudflared…</T>
+                    ) : toolUnsupported ? (
+                      <T>Managed cloudflared is not supported on this architecture.</T>
+                    ) : toolInstalled && toolStatus?.active ? (
+                      <span dir="ltr" className="font-chrome">
+                        {toolStatus.active.version}
+                      </span>
+                    ) : (
+                      <T>Not installed</T>
+                    )}
+                  </p>
+                </div>
+                {!toolInstalled && !toolUnsupported ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!canMaintain || toolPending !== null || toolRunning !== null}
+                    onClick={installCloudflared}
+                  >
+                    <T>Install cloudflared</T>
+                  </Button>
+                ) : null}
+              </div>
+
+              <label className="grid gap-1">
+                <T>Your display name</T>
+                <Input maxLength={40} value={name} onChange={(e) => setName(e.target.value)} />
+              </label>
+
+              <label className="grid gap-1">
+                <T>Public hostname</T>
+                <Input
+                  dir="ltr"
+                  disabled={state.friends.length > 0}
+                  maxLength={253}
+                  placeholder="friends.example.com"
+                  value={hostnameDraft ?? entrance.hostname ?? ""}
+                  onChange={(e) => setHostnameDraft(e.target.value)}
+                />
+              </label>
+
+              <label className="grid gap-1">
+                <T>Local port</T>
+                <Input
+                  dir="ltr"
+                  inputMode="numeric"
+                  maxLength={5}
+                  value={portRaw}
+                  onChange={(e) => setPortDraft(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  <T>Point your Cloudflare hostname to</T>{" "}
+                  <span dir="ltr" className="font-chrome">
+                    {`http://127.0.0.1:${validPort ? parsedPort : 7444}`}
+                  </span>
+                </span>
+              </label>
+
+              <div className="space-y-1.5">
+                <label className="grid gap-1">
+                  <T>Tunnel token</T>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Input
+                      className="min-w-0 flex-1"
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={hasToken ? gt`Saved on this machine` : undefined}
+                      value={tokenDraft}
+                      onChange={(e) => setTokenDraft(e.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={savingToken || !tokenDraft.trim()}
+                      onClick={saveToken}
+                    >
+                      <T>Save token</T>
+                    </Button>
+                    {hasToken ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        disabled={savingToken}
+                        onClick={clearToken}
+                      >
+                        <T>Clear token</T>
+                      </Button>
+                    ) : null}
+                  </div>
+                </label>
+              </div>
+
+              <label className="flex items-start gap-2 text-xs text-foreground">
+                <Checkbox
+                  checked={trustAccepted}
+                  onCheckedChange={(checked) => setTrustAccepted(checked === true)}
+                />
+                <span>
+                  <T>I understand Cloudflare’s access and routing authority.</T>
+                </span>
+              </label>
+
+              <Button disabled={!canEnableSelected} onClick={enable}>
+                <T>Turn on sharing</T>
+              </Button>
+            </div>
+          )}
         </div>
       ) : null}
       {state.enabled ? (
@@ -558,8 +990,9 @@ function Entrance({
                 onChange={(e) => setName(e.target.value)}
               />
               <Button
+                variant="outline"
                 disabled={!operate || !validName(name.trim()) || name.trim() === state.name}
-                onClick={enable}
+                onClick={saveDisplayName}
               >
                 <T>Save</T>
               </Button>
@@ -570,42 +1003,127 @@ function Entrance({
       {state.enabled && entrance.previousAddress && entrance.address ? (
         <p
           role="alert"
-          className="py-2 text-sm"
+          className="px-3 py-2 text-sm text-(--instrument-warn) sm:px-4"
         >{gt`Your address changed from ${{ old: entrance.previousAddress }}. Send your friends new invites.`}</p>
       ) : null}
-      {state.enabled &&
-      (entrance.address ||
-        url ||
-        ["certificate_error", "unavailable", "not_allowed", "needs_login"].includes(
-          entrance.state,
-        )) ? (
+      {showAddressRow ? (
         <SettingsRow
-          title={gt`Public name`}
+          title={savedProvider === "cloudflared" ? gt`Public hostname` : gt`Public name`}
           description={
             entrance.address ? (
-              <span className="break-all">
-                {entrance.address} · <AddressCheck check={entrance.check} />
+              <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span dir="ltr" className="font-chrome break-all">
+                  {entrance.address}
+                </span>
+                <span>
+                  <AddressCheck check={entrance.check} probeIssue={entrance.probeIssue} />
+                </span>
+                {entrance.protocol ? (
+                  <span dir="ltr" className="font-chrome text-xs text-muted-foreground">
+                    {entrance.protocol === "http2" ? gt`HTTP/2` : gt`QUIC`}
+                  </span>
+                ) : null}
+              </span>
+            ) : savedProvider === "cloudflared" ? (
+              <span dir="ltr" className="font-chrome">
+                {entrance.hostname ?? ""}
               </span>
             ) : (
-              publicName
+              <span dir="ltr" className="font-chrome">
+                {publicName}
+              </span>
             )
           }
           control={
-            url?.startsWith("https://login.tailscale.com/") ? (
-              <Button render={<a href={url} target="_blank" rel="noreferrer" />}>
-                <T>Continue in Tailscale</T>
-              </Button>
-            ) : ["certificate_error", "unavailable", "not_allowed", "needs_login"].includes(
-                entrance.state,
-              ) || entrance.check === "unverified" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {url?.startsWith("https://login.tailscale.com/") ? (
+                <Button render={<a href={url} target="_blank" rel="noreferrer" />}>
+                  <T>Continue in Tailscale</T>
+                </Button>
+              ) : null}
+              {entrance.state === "unsupported" &&
+              supportsPublicIngress &&
+              canConfigureLocalIngress &&
+              state.friends.length === 0 ? (
+                <Button
+                  variant="outline"
+                  disabled={!operate}
+                  onClick={async () => {
+                    await act({ type: "disable" });
+                    setProviderDraft("cloudflared");
+                    setSettingUp(true);
+                  }}
+                >
+                  <T>Use Cloudflare Tunnel</T>
+                </Button>
+              ) : null}
+              {(entrance.state === "tool_missing" || entrance.state === "tool_damaged") &&
+              canConfigureLocalIngress &&
+              !toolUnsupported ? (
+                <Button
+                  variant="outline"
+                  disabled={!canMaintain || toolPending !== null || toolRunning !== null}
+                  onClick={installCloudflared}
+                >
+                  {entrance.state === "tool_damaged" ? (
+                    <T>Repair cloudflared</T>
+                  ) : (
+                    <T>Install cloudflared</T>
+                  )}
+                </Button>
+              ) : null}
+              {entrance.state === "bind_error" && canConfigureLocalIngress ? (
+                <Button
+                  variant="outline"
+                  disabled={!operate}
+                  onClick={() => act({ type: "clearCloudflaredOrphanRecord" })}
+                >
+                  <T>Clear old process lock</T>
+                </Button>
+              ) : null}
+              {[
+                "certificate_error",
+                "unavailable",
+                "not_allowed",
+                "needs_login",
+                "auth_error",
+                "bind_error",
+              ].includes(entrance.state) || entrance.check === "unverified" ? (
+                <Button variant="outline" disabled={!operate} onClick={retryEntrance}>
+                  <T>Try again</T>
+                </Button>
+              ) : null}
+            </div>
+          }
+        />
+      ) : null}
+      {state.enabled && savedProvider === "cloudflared" && canConfigureLocalIngress ? (
+        <SettingsRow
+          title={gt`Tunnel token`}
+          description={hasToken ? gt`Saved on this machine` : gt`No token saved`}
+          control={
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                aria-label={gt`Replace tunnel token`}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+              />
               <Button
                 variant="outline"
-                disabled={!operate}
-                onClick={() => act({ type: "enable", name: state.name, publicName })}
+                disabled={savingToken || !tokenDraft.trim()}
+                onClick={saveToken}
               >
-                <T>Try again</T>
+                <T>Save token</T>
               </Button>
-            ) : null
+              {hasToken ? (
+                <Button variant="ghost" disabled={savingToken} onClick={clearToken}>
+                  <T>Clear token</T>
+                </Button>
+              ) : null}
+            </div>
           }
         />
       ) : null}

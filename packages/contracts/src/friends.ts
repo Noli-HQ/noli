@@ -12,9 +12,61 @@ export const FriendName = Schema.String.check(
   Schema.isPattern(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,40}$/u),
   Schema.makeFilter((value) => value.trim() === value && value.length > 0),
 );
+const RESERVED_FRIEND_DOMAINS = new Set([
+  "localhost",
+  "local",
+  "internal",
+  "lan",
+  "localdomain",
+  "corp",
+  "home",
+  "intranet",
+  "invalid",
+  "test",
+  "example",
+]);
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const PUBLIC_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$/;
+const LEGACY_TAILSCALE_FRIEND_ADDRESS_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]{1,63}\.ts\.net$/;
+
+export function isLegacyTailscaleFriendAddress(address: string): boolean {
+  return LEGACY_TAILSCALE_FRIEND_ADDRESS_RE.test(address);
+}
+
+export function isValidFriendAddress(value: string): boolean {
+  if (value.length === 0 || value.length > 253 || value.endsWith(".")) return false;
+  const labels = value.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!DNS_LABEL_RE.test(label)) return false;
+  }
+  const tld = labels[labels.length - 1]!;
+  if (!PUBLIC_TLD_RE.test(tld) || RESERVED_FRIEND_DOMAINS.has(tld)) return false;
+  if (value === "home.arpa" || value.endsWith(".home.arpa")) return false;
+  return true;
+}
+
 export const FriendAddress = Schema.String.check(
-  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]{1,63}\.ts\.net$/),
+  Schema.isMaxLength(253),
+  Schema.makeFilter(isValidFriendAddress),
 );
+export const FriendEntranceProvider = Schema.Literals(["tailscale_funnel", "cloudflared"]);
+export type FriendEntranceProvider = typeof FriendEntranceProvider.Type;
+export const FriendLoopbackPort = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(1024),
+  Schema.isLessThanOrEqualTo(65535),
+);
+export const FriendEntranceProtocol = Schema.Literals(["quic", "http2"]);
+export type FriendEntranceProtocol = typeof FriendEntranceProtocol.Type;
+export const FriendProbeIssue = Schema.Literals([
+  "dns",
+  "origin_mismatch",
+  "edge_blocked",
+  "tls",
+  "wrong_target",
+]);
+export type FriendProbeIssue = typeof FriendProbeIssue.Type;
 export const FriendPublicName = Schema.String.check(
   Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/),
 );
@@ -74,13 +126,23 @@ export const FriendEntrance = Schema.Struct({
     "starting",
     "on",
     "certificate_error",
+    "tool_missing",
+    "tool_damaged",
+    "auth_error",
+    "bind_error",
     "unavailable",
   ]),
+  provider: Schema.optionalKey(FriendEntranceProvider),
   public_name: Schema.optionalKey(Schema.String),
+  hostname: Schema.optionalKey(FriendAddress),
+  loopbackPort: Schema.optionalKey(FriendLoopbackPort),
+  hasToken: Schema.optionalKey(Schema.Boolean),
+  protocol: Schema.optionalKey(FriendEntranceProtocol),
   address: Schema.optionalKey(FriendAddress),
   approval_url: Schema.optionalKey(Schema.String),
   previousAddress: Schema.optionalKey(FriendAddress),
   check: Schema.optionalKey(Schema.Literals(["pending", "reachable", "unverified"])),
+  probeIssue: Schema.optionalKey(FriendProbeIssue),
 });
 export type FriendEntrance = typeof FriendEntrance.Type;
 const share = { shareId: GuestShareId };
@@ -173,6 +235,7 @@ export const FriendsState = Schema.Struct({
   ),
   allowed: Schema.Boolean,
   manage: Schema.Boolean,
+  canConfigureLocalIngress: Schema.optionalKey(Schema.Boolean),
   join: Schema.Boolean,
   enabled: Schema.Boolean,
   entrance: FriendEntrance,
@@ -240,8 +303,21 @@ export const FriendSuggestion = Schema.Struct({
 });
 export type FriendSuggestion = typeof FriendSuggestion.Type;
 export const FriendsAction = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("enable"), publicName: FriendPublicName, name: FriendName }),
+  Schema.Struct({
+    type: Schema.Literal("enable"),
+    name: FriendName,
+    provider: Schema.optionalKey(FriendEntranceProvider),
+    publicName: Schema.optionalKey(FriendPublicName),
+    customHostname: Schema.optionalKey(FriendAddress),
+    loopbackPort: Schema.optionalKey(FriendLoopbackPort),
+  }),
   Schema.Struct({ type: Schema.Literal("disable") }),
+  Schema.Struct({
+    type: Schema.Literal("setCloudflaredToken"),
+    token: Schema.RedactedFromValue(Schema.String.check(Schema.isMaxLength(4096))),
+  }),
+  Schema.Struct({ type: Schema.Literal("clearCloudflaredToken") }),
+  Schema.Struct({ type: Schema.Literal("clearCloudflaredOrphanRecord") }),
   Schema.Struct({
     type: Schema.Literal("reserve"),
     ...offer,

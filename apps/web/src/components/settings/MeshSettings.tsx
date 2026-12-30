@@ -493,7 +493,7 @@ function MeshLanSettingsRow({
       ? gt`Online on your trusted local network.`
       : lan.state === "suspended_unrecognized"
         ? gt`Paused on this network until you trust it.`
-        : (lan.error ?? gt`Starting local network transport…`);
+        : (lan.error ?? gt`Starting local network…`);
 
   return (
     <SettingsRow
@@ -708,7 +708,11 @@ function MeshTailscaleSettingsRow({
       control={
         <div className="flex flex-wrap justify-end gap-2">
           {tailscale.state === "needs_login" && safeAuthUrl !== null ? (
-            <Button size="sm" onClick={() => void ensureLocalApi().shell.openExternal(safeAuthUrl)}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void ensureLocalApi().shell.openExternal(safeAuthUrl)}
+            >
               {gt`Sign in`}
             </Button>
           ) : null}

@@ -451,8 +451,10 @@ it.effect("a disconnected caller cannot interrupt Off after the settings write",
     assert.equal((yield* store.settings)?.enabled, 0);
     assert.equal((yield* store.settings)?.cleanup_pending, 1);
     assert.isTrue(published);
-    assert.isTrue(yield* store.pendingCleanup);
-    assert.isTrue(yield* store.confirmCleanup(true));
+    const pending = yield* store.pendingCleanup;
+    assert.isDefined(pending);
+    assert.isTrue(pending!.forget);
+    assert.isTrue(yield* store.confirmCleanup(true, pending!.revision));
     assert.isUndefined(yield* store.pendingCleanup);
   }).pipe(Effect.provide(friendsFor())),
 );
@@ -495,14 +497,23 @@ it.effect("only a deliberate public name change clears the previous address warn
     const configure = (publicName: string, name: string) =>
       store.setSharing({ type: "enable", publicName, name }, undefined, () => Effect.void);
     yield* configure("demo", "Alex");
-    yield* store.noteAddress("demo.example.ts.net");
-    yield* store.noteAddress("demo-2.example.ts.net");
+    yield* store.noteAddress("demo.example.ts.net", {
+      provider: "tailscale_funnel",
+      publicName: "demo",
+    });
+    yield* store.noteAddress("demo-2.example.ts.net", {
+      provider: "tailscale_funnel",
+      publicName: "demo",
+    });
     yield* configure("demo", "Sam");
     assert.equal((yield* store.settings)?.prior_address, "demo.example.ts.net");
     yield* configure("other", "Sam");
-    const prefs = yield* store.noteAddress("other.example.ts.net");
-    assert.isNull(prefs?.prior_address);
-    assert.equal(prefs?.issued_address, "other.example.ts.net");
+    const updated = yield* store.noteAddress("other.example.ts.net", {
+      provider: "tailscale_funnel",
+      publicName: "other",
+    });
+    assert.isNull(updated?.prior_address);
+    assert.equal(updated?.issued_address, "other.example.ts.net");
   }).pipe(Effect.provide(friendsFor())),
 );
 
@@ -1196,23 +1207,25 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
       assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });
       if (phase === "expired" || phase === "stopped") {
         yield* store.setSharing({ type: "disable" }, undefined, () => Effect.void);
-        assert.isFalse(yield* store.pendingCleanup);
+        assert.isFalse((yield* store.pendingCleanup)?.forget);
       }
       if (phase === "expired") {
-        assert.isTrue(yield* store.confirmCleanup(false));
+        const p1 = (yield* store.pendingCleanup)!;
+        assert.isTrue(yield* store.confirmCleanup(false, p1.revision));
         assert.isUndefined(yield* store.pendingCleanup);
         yield* sql`DELETE FROM friend_remote WHERE id=${id}`;
         assert.isEmpty(yield* store.readFriends);
-        assert.isTrue(yield* store.pendingCleanup);
+        assert.isTrue((yield* store.pendingCleanup)?.forget);
         return;
       }
       yield* remote.manage({ ...target, type: "confirm", id });
       if (phase === "stopped") {
         yield* remote.manage({ type: "cancel", id, gateway: target.gateway });
         assert.isEmpty(yield* store.readFriends);
-        assert.isFalse(yield* store.confirmCleanup(false));
-        assert.isTrue(yield* store.pendingCleanup);
-        assert.isTrue(yield* store.confirmCleanup(true));
+        const p2 = (yield* store.pendingCleanup)!;
+        assert.isFalse(yield* store.confirmCleanup(false, p2.revision));
+        assert.isTrue((yield* store.pendingCleanup)?.forget);
+        assert.isTrue(yield* store.confirmCleanup(true, p2.revision));
         assert.isUndefined(yield* store.pendingCleanup);
         return;
       }
@@ -1748,4 +1761,154 @@ it.effect(
         })(),
       ),
     ),
+);
+
+it.effect(
+  "FriendStore migration 028 preserves Funnel cleanup across Funnel -> cloudflared -> disable, guards remote provider edits, validates atomically, and ignores stale noteAddress",
+  () => {
+    const peer = { controllerId: "a".repeat(64), generation: "one", role: "control" };
+    const status = Effect.succeed({
+      enabled: true,
+      state: "online" as const,
+      instance_id: "demo",
+      name: "Demo",
+      auth_url: null,
+      error: null,
+      peers: [],
+      servers: [],
+      pairings: [],
+      controllers: [
+        {
+          controller_id: peer.controllerId,
+          generation: peer.generation,
+          role: peer.role,
+          name: "Remote Mac",
+          created_ms: 0,
+          request_id: "req-1",
+        },
+      ],
+    });
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const { sql } = yield* FleetDatabase.FleetDatabase;
+
+      // 1. Remote full-control peer can enable default Funnel initially, and identical resubmit returns saved === undefined.
+      let lastSaved: FriendStore.Preferences | undefined;
+      yield* store.setSharing({ type: "enable", name: "Alex", publicName: "demo" }, peer, (saved) =>
+        Effect.sync(() => {
+          lastSaved = saved;
+        }),
+      );
+      assert.equal(lastSaved?.provider, "tailscale_funnel");
+
+      // Identical Try-again resubmit matches 0 rows so saved === undefined (never falsely treated as renameOnly).
+      yield* store.setSharing(
+        { type: "enable", name: "Alex", publicName: "demo" },
+        undefined,
+        (saved) =>
+          Effect.sync(() => {
+            lastSaved = saved;
+          }),
+      );
+      assert.isUndefined(lastSaved);
+
+      // 2. Remote peer is denied switching to cloudflared or changing customHostname/loopbackPort.
+      const remoteSwitch = yield* Effect.flip(
+        store.setSharing(
+          {
+            type: "enable",
+            name: "Alex",
+            provider: "cloudflared",
+            customHostname: "friends.example.com",
+            loopbackPort: 7444,
+          },
+          peer,
+          () => Effect.void,
+        ),
+      );
+      assert.deepInclude(remoteSwitch, { reason: "denied" });
+
+      // 3. Failed validate (missing token) rolls back cleanly and NEVER invokes publish.
+      let publishedOnFailure = false;
+      const missingToken = yield* Effect.flip(
+        store.setSharing(
+          {
+            type: "enable",
+            name: "Alex",
+            provider: "cloudflared",
+            customHostname: "friends.example.com",
+            loopbackPort: 7444,
+          },
+          undefined,
+          () =>
+            Effect.sync(() => {
+              publishedOnFailure = true;
+            }),
+          { validate: () => FriendStore.failure("invalid") },
+        ),
+      );
+      assert.deepInclude(missingToken, { reason: "invalid" });
+      assert.isFalse(publishedOnFailure);
+      assert.equal((yield* store.settings)?.provider, "tailscale_funnel");
+
+      // 4. Switch Funnel (enabled) -> cloudflared -> disable: Funnel cleanup_pending & revision stay intact!
+      yield* store.noteAddress("demo.example.ts.net", {
+        provider: "tailscale_funnel",
+        publicName: "demo",
+      });
+      yield* store.setSharing(
+        {
+          type: "enable",
+          name: "Alex",
+          provider: "cloudflared",
+          customHostname: "friends.example.com",
+          loopbackPort: 7555,
+        },
+        undefined,
+        () => Effect.void,
+      );
+      const afterSwitch = yield* store.settings;
+      assert.equal(afterSwitch?.provider, "cloudflared");
+      assert.equal(afterSwitch?.cleanup_pending, 1);
+      assert.isNull(afterSwitch?.issued_address);
+      assert.isNull(afterSwitch?.prior_address);
+      const pendingOnSwitch = (yield* store.pendingCleanup)!;
+      assert.isTrue(pendingOnSwitch.forget);
+
+      // Late Funnel noteAddress after switching to cloudflared returns undefined and does not pollute DB!
+      const staleFunnel = yield* store.noteAddress("demo.example.ts.net", {
+        provider: "tailscale_funnel",
+        publicName: "demo",
+      });
+      assert.isUndefined(staleFunnel);
+      assert.isNull((yield* store.settings)?.issued_address);
+
+      // Valid cloudflared noteAddress succeeds; stale hostname noteAddress is ignored.
+      const cfAddr = yield* store.noteAddress("friends.example.com", {
+        provider: "cloudflared",
+        customHostname: "friends.example.com",
+      });
+      assert.equal(cfAddr?.issued_address, "friends.example.com");
+      assert.isUndefined(
+        yield* store.noteAddress("other.example.com", {
+          provider: "cloudflared",
+          customHostname: "other.example.com",
+        }),
+      );
+
+      // Disabling cloudflared does NOT overwrite or lose the pending Funnel cleanup revision!
+      yield* store.setSharing({ type: "disable" }, undefined, () => Effect.void);
+      const pendingAfterDisable = (yield* store.pendingCleanup)!;
+      assert.equal(pendingAfterDisable.revision, pendingOnSwitch.revision);
+      assert.isFalse(yield* store.confirmCleanup(true, pendingOnSwitch.revision + 99));
+      assert.isTrue(yield* store.confirmCleanup(true, pendingOnSwitch.revision));
+      assert.isUndefined(yield* store.pendingCleanup);
+
+      // 5. friend_last_removed trigger does NOT mark cleanup_pending=1 when provider is cloudflared.
+      yield* sql`INSERT INTO friends(id,expires,joined) VALUES('0ee5647a-8085-4eff-b30c-9a0815ab7c97',0,1)`;
+      yield* sql`DELETE FROM friends WHERE id='0ee5647a-8085-4eff-b30c-9a0815ab7c97'`;
+      assert.isUndefined(yield* store.pendingCleanup);
+      assert.equal((yield* store.settings)?.cleanup_pending, 0);
+    }).pipe(Effect.provide(friendsFor(status)));
+  },
 );

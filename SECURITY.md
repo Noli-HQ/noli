@@ -38,9 +38,21 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
 
 ## Friends
 
-Turning on Friends exposes a dedicated HTTP parser through Tailscale Funnel. TLS
-terminates at the Mesh helper. The public certificate can disclose the chosen name
-permanently. Anyone can reach the invitation page and submit a join request. The name
+Turning on Friends exposes a dedicated Friends-only HTTP parser through either
+Tailscale Funnel (hosted Tailscale) or an optional user-owned Cloudflare Tunnel
+managed via an on-demand `cloudflared` process.
+
+- **Tailscale Funnel:** TLS terminates at the Mesh helper. The public `*.ts.net`
+  name can appear in public certificate transparency records permanently.
+- **Cloudflare Tunnel (BYO token):** TLS terminates at Cloudflare's edge, which
+  can read shared thread history and friend credentials in transit. Cloudflare
+  Zero Trust Dashboard administrators control which local ports `cloudflared`
+  can reach on that machine. Only a local administrator (never a remote Mesh
+  controller) can configure the tunnel provider, hostname, loopback port, or
+  tunnel token; the listener binds strictly to `127.0.0.1` and serves only the
+  Friends protocol.
+
+Anyone can reach the invitation page and submit a join request. The name
 and title in the fragment are unverified display text. The first receiving server to
 redeem an invitation binds its own credential to that friend. Forwarding the link
 can give someone else access. Revoking an ordinary owner session leaves grants it
