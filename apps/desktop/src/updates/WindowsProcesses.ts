@@ -15,6 +15,7 @@ const SYNCHRONIZE = 0x00100000;
 const MAX_PATH_CHARS = 32_768;
 const WAIT_OBJECT_0 = 0;
 const END_TIMEOUT_MS = 10_000;
+const END_PASSES = 10;
 const POLL_MS = 100;
 const JOB_BASIC_ACCOUNTING = 1;
 const CREATE_SUSPENDED = 0x4;
@@ -150,10 +151,22 @@ export async function runContained(
 
 /**
  * Ends the processes whose program is below `folder`, except this one, and says whether all ended.
+ * Looks again until it finds none: one of them may have started another after it was listed.
+ */
+export function endProcessesIn(ffi: Ffi, folder: string): boolean {
+  for (let pass = 0; pass < END_PASSES; pass++) {
+    const found = endListedProcesses(ffi, folder);
+    if (found === "none") return true;
+    if (found === "stays") return false;
+  }
+  return false;
+}
+
+/**
  * Found by full path: a name would also match a separate `noli.exe`. Each handle stays open until
  * its process has ended, so a reused id is never touched.
  */
-export function endProcessesIn(ffi: Ffi, folder: string): boolean {
+function endListedProcesses(ffi: Ffi, folder: string): "none" | "ended" | "stays" {
   const { DataType } = ffi;
   const call = kernel32(ffi);
   const close = (handle: bigint) => call("CloseHandle", DataType.I32, [handle]);
@@ -162,7 +175,7 @@ export function endProcessesIn(ffi: Ffi, folder: string): boolean {
     TH32CS_SNAPPROCESS,
     0,
   ]) as bigint;
-  if (snapshot === 0n || snapshot === -1n) return false;
+  if (snapshot === 0n || snapshot === -1n) return "stays";
   const pids: Array<number> = [];
   try {
     const entry = Buffer.alloc(PROCESS_ENTRY_SIZE);
@@ -179,7 +192,7 @@ export function endProcessesIn(ffi: Ffi, folder: string): boolean {
   }
 
   const prefix = `${windowsPathKey(folder)}\\`;
-  let ended = true;
+  let found: "none" | "ended" | "stays" = "none";
   for (const pid of pids) {
     if (pid === 0 || pid === process.pid) continue;
     const access = SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
@@ -197,12 +210,13 @@ export function endProcessesIn(ffi: Ffi, folder: string): boolean {
       if (!windowsPathKey(program).startsWith(prefix)) continue;
       call("TerminateProcess", DataType.I32, [handle, 1]);
       const waited = call("WaitForSingleObject", DataType.U32, [handle, END_TIMEOUT_MS]);
-      if (waited !== WAIT_OBJECT_0) ended = false;
+      if (waited !== WAIT_OBJECT_0) found = "stays";
+      else if (found === "none") found = "ended";
     } finally {
       close(handle);
     }
   }
-  return ended;
+  return found;
 }
 
 const MB_ICONWARNING = 0x30;
