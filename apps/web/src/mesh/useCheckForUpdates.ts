@@ -23,7 +23,7 @@ export function useCheckForUpdates(): (() => void) | null {
     void checkForDesktopUpdate();
     const paired = environments.flatMap(({ entry }) => meshInstanceId(entry.target) ?? []);
     checkForServerUpdates(registry, environmentId, [
-      ...(mayUpdateThis ? [null] : []),
+      ...(mayUpdateThis && !getDesktopUpdatesBridge() ? [null] : []),
       ...(mayUpdatePaired ? paired : []),
     ]);
   };

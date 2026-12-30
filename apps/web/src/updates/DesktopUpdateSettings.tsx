@@ -19,6 +19,7 @@ import {
 } from "./desktopUpdates";
 import {
   automaticChecksSwitch,
+  currentFailure,
   describeOffer,
   desktopUpdateProgress,
   desktopUpdatesErrorMessage,
@@ -38,10 +39,19 @@ export function DesktopOwnUpdate() {
   if (view === null) return null;
   const progress = desktopUpdateProgress(view, local);
   const offer = progress === null ? describeOffer(view) : null;
-  const error =
-    local.error === null
-      ? (view.checkError?.message ?? null)
-      : desktopUpdatesErrorMessage(local.error, m);
+  const errors = [
+    view.checkError?.message,
+    // One without an offer has no other place to show.
+    progress === null && offer === null ? currentFailure(view)?.message : undefined,
+    // A refused choice shows beside its switch.
+    local.error === null || local.error.kind === "settings"
+      ? undefined
+      : desktopUpdatesErrorMessage(local.error, m),
+  ].filter((error) => error !== undefined);
+  const checked =
+    view.checkedMs === null
+      ? null
+      : formatRelativeTimeLabel(new Date(view.checkedMs).toISOString(), m, now);
   return (
     <div className="flex flex-col gap-1.5 text-xs">
       <span className="text-muted-foreground">
@@ -51,19 +61,17 @@ export function DesktopOwnUpdate() {
             ? gt`Updating to Noli ${{ version: progress.version }}…`
             : offer !== null
               ? gt`Noli ${{ version: offer.offer.version }} is available.`
-              : view.checkedMs === null
+              : checked === null
                 ? gt`Not checked yet.`
-                : error === null
-                  ? gt`Up to date. Last checked ${{
-                      time: formatRelativeTimeLabel(new Date(view.checkedMs).toISOString(), m, now),
-                    }}.`
-                  : null}
+                : view.checkError === null
+                  ? gt`Up to date. Last checked ${{ time: checked }}.`
+                  : gt`Last checked ${{ time: checked }}.`}
       </span>
-      {error === null ? null : (
-        <span className="text-destructive-foreground" role="alert">
+      {[...new Set(errors)].map((error) => (
+        <span key={error} className="text-destructive-foreground" role="alert">
           {error}
         </span>
-      )}
+      ))}
       {progress === null ? null : <DesktopUpdateProgressView progress={progress} />}
       {offer === null ? null : (
         <>
@@ -133,6 +141,13 @@ function DesktopUpdateSettingsRowsContent() {
         title={gt`Check automatically`}
         description={gt`This app looks for a new version at startup and every six hours. When off, it checks only when you ask.`}
         devicePreference
+        status={
+          local.error?.kind === "settings" ? (
+            <span className="text-destructive-foreground" role="alert">
+              {desktopUpdatesErrorMessage(local.error, m)}
+            </span>
+          ) : null
+        }
         managed={automaticChecks.lockedReason ?? undefined}
         control={
           <Switch

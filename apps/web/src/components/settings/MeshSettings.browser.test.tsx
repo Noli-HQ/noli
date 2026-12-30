@@ -1,4 +1,5 @@
 import { type EnvironmentPresentation } from "@noli/client-runtime/connection";
+import type { DesktopUpdatesBridge, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -193,5 +194,55 @@ describe("MeshSettings presence", () => {
     const laptop = page.getByRole("group", { name: "Desktop Laptop" });
     await expect.element(laptop.getByText("Connected now")).toBeVisible();
     await expect.element(laptop.getByText("Client", { exact: true })).toBeVisible();
+  });
+});
+
+describe("the desktop app's own update", () => {
+  // Its server may be down or refuse this session, and the app can still update itself.
+  it("is offered and checked without this machine's server", async () => {
+    const view: DesktopUpdateView = {
+      currentVersion: "1.0.0",
+      install: { kind: "self", requiresAdmin: false },
+      checking: false,
+      checkedMs: SEEN_MS,
+      checkError: null,
+      offer: {
+        id: "offer",
+        version: "1.1.0",
+        tag: "v1.1.0",
+        releaseUrl: "https://example.com/v1.1.0",
+        publishedMs: null,
+        selfInstall: true,
+      },
+      operation: null,
+      failure: null,
+      recovery: null,
+      completed: null,
+      automaticChecks: { enabled: true, lockedReason: null },
+    };
+    const check = vi.fn(async () => view);
+    const updates: DesktopUpdatesBridge = {
+      getState: async () => view,
+      check,
+      install: async () => ({ ok: true }),
+      resolveRecovery: async () => view,
+      setAutomaticChecks: async () => view,
+      onState: () => () => undefined,
+      onSaveDrafts: () => () => undefined,
+    };
+    vi.stubGlobal("desktopBridge", { updates });
+    try {
+      setup(meshStatus());
+      await using _screen = await render(<MeshSettings />);
+      const machine = page.getByRole("group", { name: "This machine" });
+      await expect.element(machine.getByText("Noli 1.1.0 is available.")).toBeVisible();
+      await expect
+        .element(machine.getByRole("button", { name: "Update and relaunch" }))
+        .toBeEnabled();
+      await page.getByRole("button", { name: "Check for updates" }).click();
+      expect(check).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -39,8 +39,9 @@ import {
   checkForDesktopUpdate,
   desktopUpdatesAtom,
   getDesktopUpdatesBridge,
+  installDesktopUpdate,
 } from "~/updates/desktopUpdates";
-import { canCheckForDesktopUpdate } from "~/updates/desktopUpdates.logic";
+import { canCheckForDesktopUpdate, canInstallDesktopUpdate } from "~/updates/desktopUpdates.logic";
 import { DesktopUpdateSettingsRows } from "~/updates/DesktopUpdateSettings";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -128,8 +129,10 @@ function PairedServers({
   const environmentId = usePrimaryEnvironmentId();
   const mayUpdatePaired = useAtomValue(meshRequestUpdate.permissionAtom(environmentId));
   const mayUpdateThis = useAtomValue(meshRequestUpdate.permissionAtom(environmentId, {}));
+  // The desktop app looks after its own update; its server would only pass the request on.
+  const desktop = getDesktopUpdatesBridge() !== undefined;
   const machines = [
-    ...(mayUpdateThis ? [null] : []),
+    ...(mayUpdateThis && !desktop ? [null] : []),
     ...(mayUpdatePaired ? (status?.servers.map((server) => server.instanceId) ?? []) : []),
   ];
   if (environmentId === null || machines.length === 0) {
@@ -168,11 +171,14 @@ function PairedServers({
 }
 
 /** The desktop app updates itself whatever its server is up to, or lets this session do. */
-function DesktopAloneUpdates({ shownAbove }: { readonly shownAbove: boolean }) {
+function DesktopAloneUpdates(props: { readonly shownAbove: boolean }) {
+  return getDesktopUpdatesBridge() ? <DesktopAloneUpdatesContent {...props} /> : null;
+}
+
+function DesktopAloneUpdatesContent({ shownAbove }: { readonly shownAbove: boolean }) {
   const gt = useGT();
   const setting = useSearchableSetting();
   const state = useAtomValue(desktopUpdatesAtom);
-  if (!getDesktopUpdatesBridge()) return null;
   return (
     <>
       <SettingsRow
@@ -214,15 +220,27 @@ function UpdatablePairedServers({
   const registry = useContext(RegistryContext);
   const updates = useAtomValue(meshServerUpdatesAtom(environmentId, machines));
   const { start, pending, failures } = useMeshServerUpdate(environmentId);
-  const checking = updates.some(({ result, asked }) => meshUpdateChecking(result, asked));
+  const app = useAtomValue(desktopUpdatesAtom);
+  const checking =
+    app.local.checking ||
+    app.view?.checking === true ||
+    updates.some(({ result, asked }) => meshUpdateChecking(result, asked));
   const offered = updates.filter(({ result }) => meshUpdateOffered(result));
+  const appOffer = app.view?.offer?.id;
+  const ownOffer =
+    appOffer !== undefined && canInstallDesktopUpdate(app, appOffer) ? appOffer : null;
+  const updateAll = async () => {
+    await start(offered.map(({ instanceId }) => instanceId));
+    // Last, since it closes this window.
+    if (ownOffer !== null) await installDesktopUpdate(ownOffer);
+  };
   const ownFailure = failures[updateFailureKey(null)];
   return (
     <>
       <SettingsRow
         {...setting("noli-updates")}
         description={
-          machines.length > 1
+          machines.some((machine) => machine !== null)
             ? gt`Look for a newer Noli on this machine and every paired one. Nothing installs until you choose it.`
             : gt`Look for a newer Noli. Nothing installs until you choose it.`
         }
@@ -250,12 +268,8 @@ function UpdatablePairedServers({
               {gt`Check for updates`}
             </Button>
             {/* Without a status this machine's own Update stands in this row. */}
-            {offered.length > (status === null ? 1 : 0) ? (
-              <Button
-                size="sm"
-                disabled={pending}
-                onClick={() => void start(offered.map(({ instanceId }) => instanceId))}
-              >
+            {offered.length + (ownOffer === null ? 0 : 1) > (status === null ? 1 : 0) ? (
+              <Button size="sm" disabled={pending} onClick={() => void updateAll()}>
                 {gt`Update all`}
               </Button>
             ) : null}
