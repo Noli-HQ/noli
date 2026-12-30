@@ -179,7 +179,10 @@ export const MeshCommand = Schema.Union([
   Schema.TaggedStruct("setControlServer", { controlUrl: Schema.String }),
   Schema.TaggedStruct("tailscaleSignOut", {}),
   Schema.TaggedStruct("enableWithAuthKey", { authKey: Schema.RedactedFromValue(Schema.String) }),
-  Schema.TaggedStruct("setLanEnabled", { enabled: Schema.Boolean }),
+  Schema.TaggedStruct("setLanEnabled", {
+    enabled: Schema.Boolean,
+    trustCurrentNetwork: Schema.optionalKey(Schema.Boolean),
+  }),
   Schema.TaggedStruct("trustNetwork", {
     networkId: Schema.String,
     label: Schema.optionalKey(Schema.String),

@@ -959,7 +959,7 @@ describe("Mesh status push", () => {
             publicName: "demo",
             initialLoginRequested: false,
             isEnabled: () => true,
-            entrance,
+            setEntrance: (next) => SubscriptionRef.set(entrance, next),
             show: (slice) =>
               SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
           }).pipe(Effect.forkChild);
@@ -1190,4 +1190,116 @@ describe("Mesh IPC 9 commands and Friends projection", () => {
       friends: { state: "unsupported" },
     });
   });
+
+  it.effect(
+    "auto-trusts safe private current networks on 1-tap setLanEnabled while skipping public and virtual-router networks",
+    () =>
+      Effect.gen(function* () {
+        const sent = yield* Ref.make<Array<MeshControl.HelperRequest>>([]);
+        const baseIpc9: MeshControl.HelperStatus = {
+          ...helperStatus,
+          ipc_version: 9,
+          enabled: false,
+          state: "disabled",
+          tailscale: {
+            enabled: false,
+            state: "disabled",
+            control_url: "",
+            auth_url: null,
+            error: null,
+          },
+          lan: { enabled: false, state: "disabled", error: null },
+        };
+        const detectedStatus: MeshControl.HelperStatus = {
+          ...baseIpc9,
+          enabled: true,
+          state: "suspended_unrecognized",
+          lan: {
+            enabled: true,
+            state: "suspended_unrecognized",
+            current_networks: [
+              {
+                id: "a".repeat(64),
+                iface_name: "en0",
+                subnet: "192.168.10.0/24",
+                gateway_ip: "192.168.10.1",
+                trusted: false,
+                eligible: false,
+              },
+              {
+                id: "b".repeat(64),
+                iface_name: "Wi-Fi",
+                subnet: "10.0.0.0/24",
+                gateway_ip: "10.0.0.1",
+                win_category: "public",
+                trusted: false,
+                eligible: false,
+              },
+              {
+                id: "c".repeat(64),
+                iface_name: "eth1",
+                subnet: "172.16.0.0/24",
+                gateway_ip: "172.16.0.1",
+                virtual_router: true,
+                trusted: false,
+                eligible: false,
+              },
+            ],
+            error: null,
+          },
+        };
+        const onlineStatus: MeshControl.HelperStatus = {
+          ...detectedStatus,
+          state: "online",
+          lan: {
+            ...detectedStatus.lan!,
+            state: "online",
+            port: 7443,
+            trusted_networks: [
+              {
+                id: "a".repeat(64),
+                label: "192.168.10.0/24",
+                subnet: "192.168.10.0/24",
+                added_ms: 1,
+              },
+            ],
+          },
+        };
+        let current = baseIpc9;
+        const mesh = yield* Mesh.Mesh.pipe(
+          Effect.provide(
+            Mesh.layer.pipe(
+              Layer.provide(
+                MeshControlTestkit.layer(
+                  Effect.sync(() => current),
+                  {
+                    statusAfter: (req) =>
+                      Ref.update(sent, (list) => [...list, req]).pipe(
+                        Effect.map(() => {
+                          if (req.op === "lan_set_enabled") current = detectedStatus;
+                          if (req.op === "lan_trust_network") current = onlineStatus;
+                          return current;
+                        }),
+                      ),
+                    statusWait: () => Effect.succeed({ seq: 0, status: null }),
+                  },
+                ),
+              ),
+              Layer.provide(layerUnreached),
+            ),
+          ),
+        );
+
+        const after = yield* mesh.run({
+          _tag: "setLanEnabled",
+          enabled: true,
+          trustCurrentNetwork: true,
+        });
+        expect(after.lan?.state).toBe("online");
+        expect(yield* Ref.get(sent)).toEqual([
+          { op: "lan_set_enabled", enabled: true },
+          { op: "lan_trust_network", network_id: "a".repeat(64), label: "192.168.10.0/24" },
+        ]);
+      }),
+  );
 });

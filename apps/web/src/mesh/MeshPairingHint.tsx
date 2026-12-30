@@ -33,11 +33,13 @@ export function MeshPairingHintRow({
   instanceId,
   ipc9 = false,
   lanOnline = false,
+  pairingWindowUntilMs = null,
   row: Row,
 }: {
   readonly instanceId: string;
   readonly ipc9?: boolean;
   readonly lanOnline?: boolean;
+  readonly pairingWindowUntilMs?: number | null;
   readonly row: ComponentType<MeshRowProps>;
 }) {
   const gt = useGT();
@@ -47,6 +49,7 @@ export function MeshPairingHintRow({
   const [opening, setOpening] = useState(false);
   const [expired, setExpired] = useState(false);
   const activeTokenRef = useRef<number | null>(null);
+  const manualTokenRef = useRef<number | null>(null);
 
   // oxlint-disable-next-line noli/no-unreasoned-state-sync -- one timer to the code's expiry while the page is visible, plus pagehide/unmount cleanup for the helper's timed LAN pairing window
   useEffect(() => {
@@ -71,6 +74,9 @@ export function MeshPairingHintRow({
       const token = activeTokenRef.current;
       activeTokenRef.current = null;
       releaseMeshPairingWindow(registry, "qr", token, true);
+      const manualToken = manualTokenRef.current;
+      manualTokenRef.current = null;
+      releaseMeshPairingWindow(registry, "manual", manualToken, true);
     };
     follow();
     document.addEventListener("visibilitychange", follow);
@@ -82,15 +88,24 @@ export function MeshPairingHintRow({
     };
   }, [shown, expired, registry]);
 
-  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- close the helper's LAN pairing window if this row unmounts while holding ownership
-  useEffect(
-    () => () => {
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- close a manual LAN pairing window on pagehide or unmount while holding ownership
+  useEffect(() => {
+    const onPageHide = () => {
+      const manualToken = manualTokenRef.current;
+      manualTokenRef.current = null;
+      releaseMeshPairingWindow(registry, "manual", manualToken, true);
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
       const token = activeTokenRef.current;
       activeTokenRef.current = null;
       releaseMeshPairingWindow(registry, "qr", token);
-    },
-    [registry],
-  );
+      const manualToken = manualTokenRef.current;
+      manualTokenRef.current = null;
+      releaseMeshPairingWindow(registry, "manual", manualToken);
+    };
+  }, [registry]);
 
   const show = async () => {
     setExpired(false);
@@ -140,11 +155,32 @@ export function MeshPairingHintRow({
     setShown(null);
     setExpired(false);
   };
+  const openManualPairingWindow = async () => {
+    const token = nextPairingWindowToken();
+    manualTokenRef.current = token;
+    registry.set(meshPairingWindowOwnerAtom, { owner: "manual", token });
+    setOpening(true);
+    await Effect.runPromiseExit(MeshApi.run({ _tag: "openPairingWindow" }));
+    setOpening(false);
+  };
+
+  const closeManualPairingWindow = async () => {
+    manualTokenRef.current = null;
+    registry.set(meshPairingWindowOwnerAtom, null);
+    setOpening(true);
+    await Effect.runPromiseExit(MeshApi.run({ _tag: "closePairingWindow" }));
+    setOpening(false);
+  };
+
   const visible = shown !== null && !expired;
   const time =
     shown === null
       ? ""
       : formatShortTimestamp(new Date(shown.expiresMs).toISOString(), timestampFormat);
+  const manualWindowUntil =
+    !visible && ipc9 && lanOnline && pairingWindowUntilMs !== null
+      ? formatShortTimestamp(new Date(pairingWindowUntilMs).toISOString(), timestampFormat)
+      : null;
 
   return (
     <Row
@@ -152,18 +188,43 @@ export function MeshPairingHintRow({
       description={
         expired
           ? gt`That code expired. Show a new one to pair a phone.`
-          : gt`Show a code for Noli Mobile to scan when it pairs a machine. It only names this machine: compare the emoji on both screens before you approve the phone here.`
+          : manualWindowUntil !== null
+            ? gt`Pairing window open until ${{ time: manualWindowUntil }}.`
+            : gt`Show a code for Noli Mobile to scan when it pairs a machine. It only names this machine: compare the emoji on both screens before you approve the phone here.`
       }
       control={
-        visible ? (
-          <Button size="sm" variant="outline" onClick={hide}>
-            <T>Hide code</T>
-          </Button>
-        ) : (
-          <Button size="sm" variant="outline" disabled={opening} onClick={() => void show()}>
-            {expired ? <T>Show a new code</T> : <T>Show code</T>}
-          </Button>
-        )
+        <div className="flex flex-wrap justify-end gap-2">
+          {ipc9 && lanOnline && !visible ? (
+            manualWindowUntil !== null ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={opening}
+                onClick={() => void closeManualPairingWindow()}
+              >
+                {gt`Close pairing window`}
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={opening}
+                onClick={() => void openManualPairingWindow()}
+              >
+                {gt`Let another machine pair`}
+              </Button>
+            )
+          ) : null}
+          {visible ? (
+            <Button size="sm" variant="outline" onClick={hide}>
+              <T>Hide code</T>
+            </Button>
+          ) : (
+            <Button size="sm" variant="outline" disabled={opening} onClick={() => void show()}>
+              {expired ? <T>Show a new code</T> : <T>Show code</T>}
+            </Button>
+          )}
+        </div>
       }
     >
       {visible ? (

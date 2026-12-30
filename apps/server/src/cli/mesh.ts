@@ -99,7 +99,7 @@ const formatStatus = (status: MeshControl.HelperStatus) =>
     ...(status.lan === undefined
       ? []
       : [
-          `Local network (LAN): ${status.lan.state}${status.lan.pairing_window_until ? ` (pairing open until ${DateTime.formatIso(DateTime.makeUnsafe(status.lan.pairing_window_until))})` : ""}`,
+          `Local network: ${status.lan.state}${status.lan.pairing_window_until ? ` (pairing open until ${DateTime.formatIso(DateTime.makeUnsafe(status.lan.pairing_window_until))})` : ""}`,
         ]),
     ...(status.auth_url === null ? [] : [`Sign in to Tailscale: ${status.auth_url}`]),
     ...(status.error === null ? [] : [status.error]),

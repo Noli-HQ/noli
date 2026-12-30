@@ -15,9 +15,17 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
-import { type ReactNode, useContext, useEffect, useId, useRef, useState } from "react";
+import {
+  BanIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  GlobeIcon,
+  LogOutIcon,
+  ServerIcon,
+  WifiIcon,
+} from "lucide-react";
+import { type ReactNode, useContext, useId, useState } from "react";
 
-import { useClientSettings } from "~/hooks/useSettings";
 import { ensureLocalApi } from "~/localApi";
 import {
   MeshControllerDeviceIcon,
@@ -28,12 +36,7 @@ import {
 import { useMeshPresence, useMeshServerEnvironments } from "~/mesh/presence";
 import { meshControllerPresence } from "~/mesh/presence.logic";
 import { MeshPairingHintRow } from "~/mesh/MeshPairingHint";
-import {
-  meshPairingWindowOwnerAtom,
-  meshStatusAtomFor,
-  nextPairingWindowToken,
-  releaseMeshPairingWindow,
-} from "~/mesh/state";
+import { meshStatusAtomFor } from "~/mesh/state";
 import {
   MeshPairingRequests,
   MeshPeerRows,
@@ -43,7 +46,6 @@ import {
 import { checkForServerUpdates, meshRequestUpdate, meshServerUpdatesAtom } from "~/mesh/updates";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useEnvironmentScope } from "~/state/session";
-import { formatShortTimestamp } from "~/timestampFormat";
 import {
   checkForDesktopUpdate,
   desktopUpdatesAtom,
@@ -432,83 +434,89 @@ function MeshControllerAccess({
   );
 }
 
+function controlServerHost(controlUrl: string): string | null {
+  if (!controlUrl) return null;
+  try {
+    return new URL(controlUrl).host || null;
+  } catch {
+    return null;
+  }
+}
+
+function MeshRowIconTitle({
+  icon,
+  label,
+}: {
+  readonly icon: ReactNode;
+  readonly label: ReactNode;
+}) {
+  return (
+    <span className="inline-flex min-w-0 items-center gap-2">
+      <span className="inline-flex shrink-0 text-muted-foreground" aria-hidden>
+        {icon}
+      </span>
+      <span className="truncate">{label}</span>
+    </span>
+  );
+}
+
 function MeshLanSettingsRow({
   status,
   disabled,
-  canManage,
   run,
 }: {
   readonly status: MeshStatus;
   readonly disabled: boolean;
-  readonly canManage: boolean;
   readonly run: (command: MeshCommand, onSuccess?: () => void) => Promise<void>;
 }) {
   const gt = useGT();
-  const registry = useContext(RegistryContext);
-  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const lan = status.lan;
-  const activeTokenRef = useRef<number | null>(null);
+  const [showTrusted, setShowTrusted] = useState(false);
   const desktopPlatform =
     typeof window === "undefined" ? undefined : window.desktopBridge?.getClientPlatform();
 
-  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- close a manual LAN pairing window on pagehide/unmount only while this control still owns it
-  useEffect(() => {
-    const onPageHide = () => {
-      const token = activeTokenRef.current;
-      activeTokenRef.current = null;
-      releaseMeshPairingWindow(registry, "manual", token, true);
-    };
-    window.addEventListener("pagehide", onPageHide);
-    return () => {
-      window.removeEventListener("pagehide", onPageHide);
-      const token = activeTokenRef.current;
-      activeTokenRef.current = null;
-      releaseMeshPairingWindow(registry, "manual", token, false);
-    };
-  }, [registry]);
-
   if (lan === undefined) return null;
 
-  const pairingOpenUntil =
-    lan.pairingWindowUntilMs !== null
-      ? formatShortTimestamp(new Date(lan.pairingWindowUntilMs).toISOString(), timestampFormat)
-      : null;
-  const untrustedNetworks = lan.currentNetworks.filter((network) => !network.trusted);
-
-  const openPairingWindow = () => {
-    const token = nextPairingWindowToken();
-    activeTokenRef.current = token;
-    registry.set(meshPairingWindowOwnerAtom, { owner: "manual", token });
-    void run({ _tag: "openPairingWindow" });
-  };
-  const closePairingWindow = () => {
-    activeTokenRef.current = null;
-    registry.set(meshPairingWindowOwnerAtom, null);
-    void run({ _tag: "closePairingWindow" });
-  };
+  const untrustedNetworks = lan.enabled
+    ? lan.currentNetworks.filter((network) => !network.trusted)
+    : [];
 
   const lanDescription = !lan.enabled
-    ? gt`Off. Connect paired machines directly on trusted local networks without Tailscale.`
+    ? gt`Off`
     : lan.state === "online"
-      ? gt`Online on your trusted local network.`
+      ? gt`Active on this network`
       : lan.state === "suspended_unrecognized"
-        ? gt`Paused on this network until you trust it.`
-        : (lan.error ?? gt`Starting local network…`);
+        ? gt`Paused on this network`
+        : lan.state === "starting"
+          ? gt`Starting`
+          : (lan.error ?? gt`Paused on this network`);
+
+  const hasBody =
+    untrustedNetworks.length > 0 ||
+    lan.trustedNetworks.length > 0 ||
+    (lan.enabled && desktopPlatform === "darwin") ||
+    (lan.state === "online" && desktopPlatform === "win32");
 
   return (
     <SettingsRow
-      title={gt`Local network (LAN)`}
+      title={<MeshRowIconTitle icon={<WifiIcon className="size-4" />} label={gt`Local network`} />}
       description={lanDescription}
       control={
         <Switch
-          aria-label={gt`Local network (LAN)`}
+          aria-label={gt`Local network`}
           checked={lan.enabled}
           disabled={disabled}
-          onCheckedChange={(checked) => void run({ _tag: "setLanEnabled", enabled: checked })}
+          onCheckedChange={(checked) =>
+            void run({
+              _tag: "setLanEnabled",
+              enabled: checked,
+              ...(checked ? { trustCurrentNetwork: true } : {}),
+            })
+          }
         />
       }
     >
-      {lan.enabled || lan.trustedNetworks.length > 0 ? (
+      {hasBody ? (
         <div className="mt-3 space-y-3 pb-2">
           {untrustedNetworks.map((network) => (
             <div
@@ -545,69 +553,57 @@ function MeshLanSettingsRow({
                     })
                   }
                 >
-                  {gt`Trust this network`}
+                  {gt`Allow on this network`}
                 </Button>
               )}
             </div>
           ))}
           {lan.trustedNetworks.length > 0 ? (
             <div className="space-y-2">
-              <p className="text-xs font-medium text-muted-foreground">{gt`Trusted networks`}</p>
-              {lan.trustedNetworks.map((network) => (
-                <div
-                  key={network.id}
-                  className="flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <span className="min-w-0 text-foreground">
-                    {network.label ? `${network.label} ` : null}
-                    <span dir="ltr" className="font-chrome text-muted-foreground">
-                      {network.subnet}
-                    </span>
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="destructive-outline"
-                    disabled={disabled}
-                    onClick={() => void run({ _tag: "forgetNetwork", networkId: network.id })}
-                  >
-                    {gt`Forget`}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          {lan.state === "online" && canManage ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {pairingOpenUntil !== null ? (
-                <>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={disabled}
-                    onClick={closePairingWindow}
-                  >
-                    {gt`Close pairing window`}
-                  </Button>
-                  <span className="text-xs text-muted-foreground">
-                    {gt`Open until ${{ time: pairingOpenUntil }}.`}
-                  </span>
-                </>
-              ) : (
-                <Button size="sm" variant="outline" disabled={disabled} onClick={openPairingWindow}>
-                  {gt`Let another machine pair`}
-                </Button>
-              )}
               <Button
-                size="sm"
-                variant="outline"
-                disabled={disabled}
-                onClick={() => void run({ _tag: "discoverLan" })}
+                size="xs"
+                variant="ghost-muted"
+                className="-ms-2"
+                aria-expanded={showTrusted}
+                onClick={() => setShowTrusted((open) => !open)}
               >
-                {gt`Scan local network`}
+                {showTrusted ? (
+                  <ChevronDownIcon className="size-3.5" aria-hidden />
+                ) : (
+                  <ChevronRightIcon className="size-3.5" aria-hidden />
+                )}
+                {gt`Trusted networks (${{ count: lan.trustedNetworks.length }})`}
               </Button>
+              {showTrusted ? (
+                <div className="space-y-2 ps-1">
+                  {lan.trustedNetworks.map((network) => (
+                    <div
+                      key={network.id}
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="min-w-0 text-foreground">
+                        {network.label && network.label !== network.subnet ? (
+                          <>{network.label} </>
+                        ) : null}
+                        <span dir="ltr" className="font-chrome text-muted-foreground">
+                          {network.subnet}
+                        </span>
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="destructive-outline"
+                        disabled={disabled}
+                        onClick={() => void run({ _tag: "forgetNetwork", networkId: network.id })}
+                      >
+                        {gt`Forget`}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : null}
-          {desktopPlatform === "darwin" ? (
+          {lan.enabled && desktopPlatform === "darwin" ? (
             <div>
               <Button
                 size="sm"
@@ -629,7 +625,7 @@ function MeshLanSettingsRow({
   );
 }
 
-function MeshTailscaleSettingsRow({
+function MeshRemoteAccessRows({
   status,
   disabled,
   run,
@@ -642,6 +638,7 @@ function MeshTailscaleSettingsRow({
   const tailscale = status.tailscale;
   const controlUrlId = useId();
   const authKeyId = useId();
+  const [serverEditorOpen, setServerEditorOpen] = useState(false);
   const [controlDraft, setControlDraft] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
   const [authKeyDraft, setAuthKeyDraft] = useState("");
@@ -649,6 +646,8 @@ function MeshTailscaleSettingsRow({
 
   if (tailscale === undefined) return null;
 
+  const host = controlServerHost(tailscale.controlUrl);
+  const providerName = host ?? "Tailscale";
   const shownControlUrl = controlDraft ?? tailscale.controlUrl;
   const safeAuthUrl =
     tailscale.authUrl && isSafeMeshAuthUrl(tailscale.authUrl, tailscale.controlUrl)
@@ -662,7 +661,10 @@ function MeshTailscaleSettingsRow({
       return;
     }
     setControlError(null);
-    void run({ _tag: "setControlServer", controlUrl: canonical }, () => setControlDraft(null));
+    void run({ _tag: "setControlServer", controlUrl: canonical }, () => {
+      setControlDraft(null);
+      setServerEditorOpen(false);
+    });
   };
 
   const connectWithAuthKey = () => {
@@ -677,37 +679,38 @@ function MeshTailscaleSettingsRow({
     }
     setAuthKeyError(null);
     setAuthKeyDraft("");
-    void run({ _tag: "enableWithAuthKey", authKey: Redacted.make(trimmed) });
+    void run({ _tag: "enableWithAuthKey", authKey: Redacted.make(trimmed) }, () => {
+      setServerEditorOpen(false);
+    });
   };
 
-  const description =
-    tailscale.controlUrl === ""
-      ? gt`Using official Tailscale.`
-      : gt`Using custom Headscale server.`;
+  const remoteDescription =
+    tailscale.state === "online"
+      ? providerName
+      : tailscale.state === "needs_login"
+        ? gt`Sign in required`
+        : tailscale.state === "needs_approval"
+          ? gt`Waiting for network administrator approval.`
+          : tailscale.state === "starting"
+            ? gt`Starting`
+            : gt`Not connected`;
 
   return (
-    <SettingsRow
-      title={gt`Tailscale / Headscale`}
-      description={
-        <span>
-          {description}{" "}
-          {tailscale.controlUrl ? (
-            <span dir="ltr" className="font-chrome text-foreground">
-              {tailscale.controlUrl}
+    <>
+      <SettingsRow
+        title={
+          <MeshRowIconTitle icon={<GlobeIcon className="size-4" />} label={gt`Remote access`} />
+        }
+        description={remoteDescription}
+        status={
+          tailscale.error ? (
+            <span role="alert" className="block text-destructive">
+              {tailscale.error}
             </span>
-          ) : null}
-        </span>
-      }
-      status={
-        tailscale.error ? (
-          <span role="alert" className="block text-destructive">
-            {tailscale.error}
-          </span>
-        ) : null
-      }
-      control={
-        <div className="flex flex-wrap justify-end gap-2">
-          {tailscale.state === "needs_login" && safeAuthUrl !== null ? (
+          ) : null
+        }
+        control={
+          tailscale.state === "needs_login" && safeAuthUrl !== null ? (
             <Button
               size="sm"
               variant="outline"
@@ -715,97 +718,132 @@ function MeshTailscaleSettingsRow({
             >
               {gt`Sign in`}
             </Button>
-          ) : null}
-          {tailscale.state === "disabled" || tailscale.state === "error" ? (
+          ) : tailscale.state === "disabled" || tailscale.state === "error" ? (
             <Button
               size="sm"
               variant="outline"
               disabled={disabled}
               onClick={() => void run({ _tag: "signInTailscale" })}
             >
-              {gt`Sign in with Tailscale`}
+              {gt`Sign in`}
             </Button>
-          ) : null}
-          {tailscale.enabled ? (
+          ) : null
+        }
+      />
+      <SettingsRow
+        title={
+          <MeshRowIconTitle
+            icon={<ServerIcon className="size-4" />}
+            label={gt`Change control server`}
+          />
+        }
+        description={providerName}
+        control={
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled}
+            aria-expanded={serverEditorOpen}
+            onClick={() => {
+              setServerEditorOpen((open) => !open);
+              setControlError(null);
+              setAuthKeyError(null);
+            }}
+          >
+            {serverEditorOpen ? gt`Cancel` : gt`Change`}
+          </Button>
+        }
+      >
+        {serverEditorOpen ? (
+          <div className="mt-3 space-y-3 pb-2">
+            <div className="space-y-1.5">
+              <label htmlFor={controlUrlId} className="block text-xs font-medium text-foreground">
+                {gt`Control server URL`}
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id={controlUrlId}
+                  dir="ltr"
+                  className="max-w-md"
+                  placeholder="https://headscale.example.com"
+                  value={shownControlUrl}
+                  disabled={disabled}
+                  onChange={(event) => {
+                    setControlDraft(event.target.value);
+                    setControlError(null);
+                  }}
+                />
+                <Button size="sm" variant="outline" disabled={disabled} onClick={saveControlServer}>
+                  {gt`Save server`}
+                </Button>
+              </div>
+              {controlError ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {controlError}
+                </p>
+              ) : null}
+            </div>
+
+            {tailscale.state !== "online" && tailscale.state !== "needs_approval" ? (
+              <div className="space-y-1.5">
+                <label htmlFor={authKeyId} className="block text-xs font-medium text-foreground">
+                  {gt`Pre-auth key`}
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    id={authKeyId}
+                    type="password"
+                    dir="ltr"
+                    autoComplete="off"
+                    className="max-w-md"
+                    placeholder="tskey-auth-…"
+                    value={authKeyDraft}
+                    disabled={disabled}
+                    onChange={(event) => {
+                      setAuthKeyDraft(event.target.value);
+                      setAuthKeyError(null);
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled || authKeyDraft.trim().length === 0}
+                    onClick={connectWithAuthKey}
+                  >
+                    {gt`Connect with key`}
+                  </Button>
+                </div>
+                {authKeyError ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    {authKeyError}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </SettingsRow>
+      {tailscale.enabled ? (
+        <SettingsRow
+          title={
+            <MeshRowIconTitle
+              icon={<LogOutIcon className="size-4" />}
+              label={host ? gt`Sign out of ${{ host }}` : gt`Sign out of Tailscale`}
+            />
+          }
+          control={
             <Button
               size="sm"
               variant="destructive-outline"
               disabled={disabled}
               onClick={() => void run({ _tag: "tailscaleSignOut" })}
             >
-              {gt`Sign out of Tailscale`}
+              {gt`Sign out`}
             </Button>
-          ) : null}
-        </div>
-      }
-    >
-      <div className="mt-3 space-y-3 pb-2">
-        <div className="space-y-1.5">
-          <label htmlFor={controlUrlId} className="block text-xs font-medium text-foreground">
-            {gt`Control server URL`}
-          </label>
-          <div className="flex flex-wrap items-center gap-2">
-            <Input
-              id={controlUrlId}
-              dir="ltr"
-              className="max-w-md"
-              placeholder="https://headscale.example.com"
-              value={shownControlUrl}
-              disabled={disabled}
-              onChange={(event) => {
-                setControlDraft(event.target.value);
-                setControlError(null);
-              }}
-            />
-            <Button size="sm" variant="outline" disabled={disabled} onClick={saveControlServer}>
-              {gt`Save server`}
-            </Button>
-          </div>
-          {controlError ? (
-            <p role="alert" className="text-xs text-destructive">
-              {controlError}
-            </p>
-          ) : null}
-        </div>
-
-        {tailscale.state !== "online" && tailscale.state !== "needs_approval" ? (
-          <div className="space-y-1.5">
-            <label htmlFor={authKeyId} className="block text-xs font-medium text-foreground">
-              {gt`Pre-auth key`}
-            </label>
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                id={authKeyId}
-                type="password"
-                dir="ltr"
-                autoComplete="off"
-                className="max-w-md"
-                placeholder="tskey-auth-…"
-                value={authKeyDraft}
-                disabled={disabled}
-                onChange={(event) => {
-                  setAuthKeyDraft(event.target.value);
-                  setAuthKeyError(null);
-                }}
-              />
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={disabled || authKeyDraft.trim().length === 0}
-                onClick={connectWithAuthKey}
-              >
-                {gt`Connect with key`}
-              </Button>
-            </div>
-            {authKeyError ? (
-              <p role="alert" className="text-xs text-destructive">
-                {authKeyError}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-    </SettingsRow>
+          }
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -856,16 +894,43 @@ export function MeshSettings() {
 
   const isIpc9 = (status.ipcVersion ?? 8) >= 9;
   const controlUrl = status.tailscale?.controlUrl ?? "";
+  const remoteHost = controlServerHost(controlUrl);
   const rawAuthUrl = isIpc9 ? (status.tailscale?.authUrl ?? status.authUrl) : status.authUrl;
   const safeAuthUrl =
     rawAuthUrl !== null && isSafeMeshAuthUrl(rawAuthUrl, controlUrl) ? rawAuthUrl : null;
   const needsLogin = isIpc9
     ? status.tailscale?.state === "needs_login"
     : status.state === "needs_login";
+  const lanOnline = isIpc9 && status.lan?.state === "online";
+  const tailscaleOnline = isIpc9 && status.tailscale?.state === "online";
   const discoverCommand: MeshCommand =
-    isIpc9 && status.tailscale?.state !== "online" && status.lan?.state === "online"
-      ? { _tag: "discoverLan" }
-      : { _tag: "discover" };
+    isIpc9 && !tailscaleOnline && lanOnline ? { _tag: "discoverLan" } : { _tag: "discover" };
+
+  const deviceStatusTitle =
+    status.state === "online"
+      ? gt`Online`
+      : status.state === "starting"
+        ? gt`Starting`
+        : needsLogin
+          ? gt`Sign in required`
+          : status.state === "disabled"
+            ? gt`Off`
+            : status.state === "suspended_unrecognized"
+              ? gt`Paused on this network`
+              : gt`Error`;
+
+  const transportSummary =
+    lanOnline && tailscaleOnline
+      ? remoteHost
+        ? gt`Connected on this network and through ${{ host: remoteHost }}.`
+        : gt`Connected on this network and through Tailscale.`
+      : lanOnline
+        ? gt`Connected on this network.`
+        : tailscaleOnline
+          ? remoteHost
+            ? gt`Connected through ${{ host: remoteHost }}.`
+            : gt`Connected through Tailscale.`
+          : null;
 
   return (
     <SettingsSection
@@ -873,8 +938,14 @@ export function MeshSettings() {
       description={gt`The only way this app reaches another machine. Nothing is reachable until you pair.`}
     >
       <SettingsRow
-        title={gt`This machine`}
-        description={describeState(status)}
+        title={isIpc9 ? deviceStatusTitle : gt`This machine`}
+        description={
+          isIpc9
+            ? status.error && status.state === "error"
+              ? status.error
+              : status.name
+            : describeState(status)
+        }
         status={
           <>
             {failure ? (
@@ -887,7 +958,7 @@ export function MeshSettings() {
         }
         control={
           <div className="flex flex-wrap justify-end gap-2">
-            {needsLogin && safeAuthUrl !== null ? (
+            {!isIpc9 && needsLogin && safeAuthUrl !== null ? (
               <Button
                 size="sm"
                 onClick={() => void ensureLocalApi().shell.openExternal(safeAuthUrl)}
@@ -896,16 +967,33 @@ export function MeshSettings() {
               </Button>
             ) : null}
             {status.state === "online" ? action(gt`Find machines`, discoverCommand) : null}
-            {status.enabled
+            {!isIpc9 && status.enabled
               ? action(gt`Turn off`, { _tag: "disconnect" })
-              : action(gt`Turn on`, { _tag: "connect" })}
+              : !status.enabled
+                ? action(gt`Turn on`, { _tag: "connect" })
+                : null}
           </div>
         }
       />
       {isIpc9 ? (
         <>
-          <MeshLanSettingsRow status={status} disabled={disabled} canManage={canManage} run={run} />
-          <MeshTailscaleSettingsRow status={status} disabled={disabled} run={run} />
+          <MeshLanSettingsRow status={status} disabled={disabled} run={run} />
+          <MeshRemoteAccessRows status={status} disabled={disabled} run={run} />
+          {status.enabled ? (
+            <SettingsRow
+              title={
+                <MeshRowIconTitle
+                  icon={<BanIcon className="size-4" />}
+                  label={gt`Turn off Noli Mesh`}
+                />
+              }
+              description={gt`Every machine disconnects until you turn it on again.`}
+              control={action(gt`Turn off`, { _tag: "disconnect" }, true)}
+            />
+          ) : null}
+          {transportSummary ? (
+            <p className="px-3 py-2.5 text-xs text-muted-foreground sm:px-4">{transportSummary}</p>
+          ) : null}
         </>
       ) : null}
       {status.state === "online" && isMeshPairingHintInstanceId(status.instanceId) && canManage ? (
@@ -913,7 +1001,8 @@ export function MeshSettings() {
           key={status.instanceId}
           instanceId={status.instanceId}
           ipc9={isIpc9}
-          lanOnline={status.lan?.state === "online"}
+          lanOnline={lanOnline}
+          pairingWindowUntilMs={status.lan?.pairingWindowUntilMs ?? null}
           row={SettingsRow}
         />
       ) : null}

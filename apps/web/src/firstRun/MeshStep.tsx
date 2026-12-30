@@ -3,7 +3,7 @@ import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import type { MeshCommand, MeshStatus } from "@noli/contracts/mesh";
 import { isSafeMeshAuthUrl } from "@noli/shared/meshControlUrl";
 import { T, useGT } from "gt-react";
-import { MonitorIcon, NetworkIcon } from "lucide-react";
+import { MonitorIcon, NetworkIcon, WifiIcon } from "lucide-react";
 import { useContext, useEffect, useRef } from "react";
 
 import { FleetPeerSync } from "../components/settings/FleetSync";
@@ -183,8 +183,11 @@ export function MeshStep({
             <Button
               variant="outline"
               disabled={!canManage || pending}
-              onClick={() => void run({ _tag: "setLanEnabled", enabled: true })}
+              onClick={() =>
+                void run({ _tag: "setLanEnabled", enabled: true, trustCurrentNetwork: true })
+              }
             >
+              <WifiIcon className="size-4" aria-hidden />
               {gt`Turn on local network`}
             </Button>
           ) : null}
@@ -237,7 +240,7 @@ export function MeshStep({
       {untrustedNetworks.map((network) => (
         <FirstRunRow
           key={network.id}
-          icon={<NetworkIcon className="size-4" />}
+          icon={<WifiIcon className="size-4" />}
           title={
             <span dir="ltr" className="font-chrome">
               {network.subnet}
@@ -253,13 +256,13 @@ export function MeshStep({
                 {gt`Shared router address detected. Trust only networks you control.`}
               </span>
             ) : (
-              gt`Trust this network to pair and connect over LAN.`
+              gt`Paused on this network`
             )
           }
           trailing={
             network.winCategory === "public"
               ? null
-              : action(gt`Trust this network`, {
+              : action(gt`Allow on this network`, {
                   _tag: "trustNetwork",
                   networkId: network.id,
                   label: network.subnet,
@@ -269,7 +272,7 @@ export function MeshStep({
       ))}
       {lanOnline && canManage ? (
         <FirstRunRow
-          icon={<NetworkIcon className="size-4" />}
+          icon={<WifiIcon className="size-4" />}
           title={gt`Pair over local network`}
           detail={
             pairingOpenUntil !== null

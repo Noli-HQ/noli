@@ -18,6 +18,7 @@ import {
   selectMeshProtocolVersion,
 } from "@noli/contracts/mesh";
 import { normalizeMeshControlUrl } from "@noli/shared/meshControlUrl";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -755,7 +756,72 @@ const make = Effect.gen(function* () {
         );
       case "setLanEnabled":
         return requireIpc9().pipe(
-          Effect.andThen(control.request({ op: "lan_set_enabled", enabled: command.enabled })),
+          Effect.andThen(
+            Effect.gen(function* () {
+              let helperStatus = yield* control.statusAfter({
+                op: "lan_set_enabled",
+                enabled: command.enabled,
+              });
+              if (!command.enabled || command.trustCurrentNetwork !== true) {
+                return helperStatus;
+              }
+              // Wait briefly for the helper's initial interface evaluation when turning LAN on
+              // from off so 1-tap toggle immediately trusts a safe private current network.
+              let seq = 0;
+              const evalDeadline = (yield* Clock.currentTimeMillis) + 2_500;
+              while (
+                helperStatus.lan?.state === "starting" &&
+                (helperStatus.lan.current_networks?.length ?? 0) === 0
+              ) {
+                const remaining = evalDeadline - (yield* Clock.currentTimeMillis);
+                if (remaining <= 0) break;
+                const waited = yield* control
+                  .statusWait(seq, remaining)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (waited === null || waited.status === null) break;
+                seq = waited.seq;
+                helperStatus = waited.status;
+              }
+              const candidates = (helperStatus.lan?.current_networks ?? []).filter(
+                (network) =>
+                  !network.trusted &&
+                  network.win_category !== "public" &&
+                  network.virtual_router !== true,
+              );
+              let trustedAny = false;
+              for (const network of candidates) {
+                const next = yield* control
+                  .statusAfter({
+                    op: "lan_trust_network",
+                    network_id: network.id,
+                    label: network.subnet,
+                  })
+                  .pipe(
+                    Effect.catchTags({
+                      MeshHelperRejectedError: () => Effect.succeed(null),
+                    }),
+                  );
+                if (next !== null) {
+                  helperStatus = next;
+                  trustedAny = true;
+                }
+              }
+              if (trustedAny && helperStatus.lan?.state === "starting") {
+                const onlineDeadline = (yield* Clock.currentTimeMillis) + 1_500;
+                while (helperStatus.lan?.state === "starting") {
+                  const remaining = onlineDeadline - (yield* Clock.currentTimeMillis);
+                  if (remaining <= 0) break;
+                  const waited = yield* control
+                    .statusWait(seq, remaining)
+                    .pipe(Effect.orElseSucceed(() => null));
+                  if (waited === null || waited.status === null) break;
+                  seq = waited.seq;
+                  helperStatus = waited.status;
+                }
+              }
+              return helperStatus;
+            }),
+          ),
         );
       case "trustNetwork":
         return requireIpc9().pipe(
