@@ -4,7 +4,7 @@ import { fleetMachineTransports, type FleetView } from "@noli/contracts/fleet";
 import type { MeshCommand, MeshStatus } from "@noli/contracts/mesh";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
 import { T, useGT } from "gt-react";
-import { ChevronLeftIcon, ChevronRightIcon, NetworkIcon, WifiIcon } from "lucide-react";
+import { ChevronLeftIcon, ChevronRightIcon, WifiIcon } from "lucide-react";
 import { type ReactNode, useEffect, useRef } from "react";
 
 import {
@@ -13,6 +13,7 @@ import {
   remoteProviderLabel,
   type UnifiedMachineItem,
 } from "../components/settings/EnvironmentsModel.logic";
+import { MeshIcon } from "../components/MeshIcon";
 import { FleetPeerSync } from "../components/settings/FleetSync";
 import { MeshMap } from "../components/settings/MeshMap";
 import { Button, InlineButton } from "../components/ui/button";
@@ -337,7 +338,7 @@ export function MeshStep({
     return (
       <FirstRunBand title={gt`Machines`}>
         <FirstRunRow
-          icon={<NetworkIcon className="size-4" />}
+          icon={<MeshIcon className="size-4" />}
           title={gt`Only this machine for now`}
           detail={gt`Pair your other machines any time in Settings → Noli Mesh.`}
           trailing={

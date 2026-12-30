@@ -24,7 +24,6 @@ import {
   PaletteIcon,
   ScrollTextIcon,
   SearchIcon,
-  ServerIcon,
   Settings2Icon,
   ShieldCheckIcon,
   SmartphoneIcon,
@@ -40,6 +39,7 @@ import { mcpFailuresByEnvironmentAtom } from "../../state/presentation";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
+import { MeshIcon } from "../MeshIcon";
 import { Button } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { PickerRowContent } from "../ui/picker-row-content";
@@ -106,7 +106,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/scheduled-tasks": CalendarClockIcon,
   "/settings/source-control": GitBranchIcon,
   "/settings/worktrees": FolderTreeIcon,
-  "/settings/connections": ServerIcon,
+  "/settings/connections": MeshIcon,
   "/settings/access": ShieldCheckIcon,
   "/settings/secrets": KeyRoundIcon,
   "/settings/maintenance": WrenchIcon,
