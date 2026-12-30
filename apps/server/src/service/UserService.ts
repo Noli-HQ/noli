@@ -13,7 +13,7 @@ import * as Schema from "effect/Schema";
 
 import { deriveServerPaths } from "../config.ts";
 import { resolveBaseDir } from "../os-jank.ts";
-import { windowsUserSid } from "../ownerOnlyDirectory.ts";
+import { windowsUserSid } from "@noli/shared/ownerOnlyDirectory";
 import * as ProcessRunner from "../processRunner.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
 import {

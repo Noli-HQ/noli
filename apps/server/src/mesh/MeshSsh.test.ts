@@ -15,7 +15,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
-import { WindowsTool } from "../ownerOnlyDirectory.ts";
+import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshControlTestkit from "./MeshControl.testkit.ts";
 import * as MeshPaths from "./MeshPaths.ts";

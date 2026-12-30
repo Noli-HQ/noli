@@ -11,6 +11,7 @@ import {
   fileIdentity,
   type InstallAccess,
   locateAppImage,
+  locateNsis,
   sameIdentity,
   type UpdateInstall,
 } from "./UpdateChannel.ts";
@@ -69,6 +70,33 @@ describe("classify", () => {
       reason: "Acme manages Noli updates.",
     });
   });
+
+  // The installer replaces what its registry key names, not the copy that runs.
+  it.each(["Noli.exe", "Noli (Nightly).exe"])(
+    "lets a Windows %s update itself only where its installer put it",
+    async (program) => {
+      const root = await NodeFSP.realpath(await tempDir());
+      const executable = NodePath.join(root, program);
+      await NodeFSP.writeFile(executable, "");
+      const located = (location: string | null) => locateNsis(executable, async () => location);
+      expect((await located(root))?.access).toBe("not-installed");
+      await NodeFSP.writeFile(NodePath.join(root, `Uninstall ${program}`), "");
+      expect((await located(null))?.access).toBe("not-installed");
+      expect((await located("/elsewhere"))?.access).toBe("not-installed");
+      const found = await located(`${root.toUpperCase()}/`);
+      expect(found).toEqual({
+        install: { package: "nsis", root, executable },
+        access: "writable",
+      });
+      const windows = {
+        ...base,
+        expected: "nsis" as const,
+        target: "windows-x86_64-nsis" as const,
+      };
+      expect(classify({ ...windows, located: found }).kind).toBe("self");
+      expect(classify({ ...windows, located: await located(null) }).kind).toBe("link");
+    },
+  );
 
   it("asks for an administrator only for a macOS bundle the user cannot write", () => {
     const mac = { ...base, expected: "mac-app" as const, target: "darwin-aarch64-app" as const };

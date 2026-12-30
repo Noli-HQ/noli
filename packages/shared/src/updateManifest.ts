@@ -34,6 +34,7 @@ export const UPDATE_TARGETS = [
   // LSMinimumSystemVersion guard) receive a link-only offer instead of replacing themselves.
   "darwin-x86_64-macos13-app",
   "windows-x86_64-nsis",
+  "windows-aarch64-nsis",
   // Headless installs: the server archives `scripts/build-cli-archive.ts` writes.
   "linux-x86_64-server",
   "linux-aarch64-server",
@@ -49,6 +50,7 @@ const ASSET_NAME: Record<UpdateTarget, readonly [prefix: string, suffix: string]
   "darwin-aarch64-app": ["Noli_", "_aarch64.app.tar.gz"],
   "darwin-x86_64-macos13-app": ["Noli_", "_x86_64.app.tar.gz"],
   "windows-x86_64-nsis": ["Noli_", "_x64-setup.exe"],
+  "windows-aarch64-nsis": ["Noli_", "_arm64-setup.exe"],
   "linux-x86_64-server": ["noli-", "-linux-x64.tar.gz"],
   "linux-aarch64-server": ["noli-", "-linux-arm64.tar.gz"],
   "darwin-aarch64-server": ["noli-", "-darwin-arm64.tar.gz"],
@@ -91,6 +93,8 @@ export function currentUpdateTarget(
       return "darwin-x86_64-macos13-app";
     case "win32/x64/nsis":
       return "windows-x86_64-nsis";
+    case "win32/arm64/nsis":
+      return "windows-aarch64-nsis";
     case "linux/x64/server":
       return "linux-x86_64-server";
     case "linux/arm64/server":
@@ -1176,7 +1180,9 @@ export function checkPackage(target: UpdateTarget, prefix: Uint8Array): void {
     case "darwin-x86_64-server":
       if (!startsWith(prefix, [0x1f, 0x8b])) fail("gzip");
       return;
+    // The installer itself is x86 for both CPUs; the signed file name binds the one inside.
     case "windows-x86_64-nsis":
+    case "windows-aarch64-nsis":
       if (!startsWith(prefix, [0x4d, 0x5a])) fail("windows_exe");
       return;
   }

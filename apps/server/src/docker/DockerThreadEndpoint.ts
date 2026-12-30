@@ -7,7 +7,7 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeTls from "node:tls";
 
-import { claimWindowsDirectory } from "../ownerOnlyDirectory.ts";
+import { claimWindowsDirectory } from "@noli/shared/ownerOnlyDirectory";
 import { mintDockerCertificates } from "./dockerCertificates.ts";
 
 /**

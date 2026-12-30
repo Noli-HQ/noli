@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { WindowsTool } from "../ownerOnlyDirectory.ts";
+import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "./UserService.ts";
 

@@ -45,10 +45,37 @@
   !endif
 
   # The template relaunches after a silent install only with --force-run, which WinGet does not pass.
+  # With --updated the app's own helper starts the new version, once it has checked the files.
   ${If} ${Silent}
   ${AndIfNot} ${isForceRun}
+  ${AndIfNot} ${isUpdated}
   ${AndIf} $noliAppWasRunning == 1
     HideWindow
     ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" ""
   ${EndIf}
+!macroend
+
+# The template's own handling, except that nothing waits for a click in a silent install, where
+# nobody may be at the machine, and that an update never continues over a version it could not remove.
+!macro noliCheckUninstall
+  ${If} ${Errors}
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+    ${If} ${isUpdated}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  ${ElseIf} $R0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK
+    DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+!macroend
+
+!macro customUnInstallCheck
+  !insertmacro noliCheckUninstall
+!macroend
+
+!macro customUnInstallCheckCurrentUser
+  !insertmacro noliCheckUninstall
 !macroend

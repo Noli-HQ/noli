@@ -44,6 +44,7 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
 import * as HostProcess from "@noli/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
+import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 
 const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
 const MAX_TCP_PORT = 65_535;
@@ -222,6 +223,14 @@ const startLocalBackend = Effect.gen(function* () {
 
   if (environment.isDevelopment && Option.isNone(environment.configuredBackendPort)) {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
+  }
+
+  // Quits without a word: a window would keep the program open and make the update fail. The helper
+  // opens Noli when it is done.
+  if (yield* (yield* DesktopUpdates.DesktopUpdates).beingReplaced) {
+    yield* logBootstrapInfo("bootstrap stopped: an update is replacing this install");
+    yield* (yield* ElectronApp.ElectronApp).quit;
+    return false;
   }
 
   if (environment.platform === "win32" && !environment.isDevelopment)

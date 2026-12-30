@@ -127,9 +127,8 @@ describe("update-manifest CLI", () => {
     const directory = tempDirectory();
     const keys = generateKeys();
     for (const target of SHIPPED_TARGETS) fixture(directory, keys, target, "2.0.0");
-    // Released beside them with no signature, since a Windows install doesn't update itself.
-    const installer = targetAssetName("windows-x86_64-nsis", "2.0.0");
-    NodeFS.writeFileSync(NodePath.join(directory, installer), payload("windows-x86_64-nsis"));
+    // Released beside them with no signature, since a Flatpak doesn't update itself.
+    NodeFS.writeFileSync(NodePath.join(directory, "Noli_2.0.0_x86_64.flatpak"), "flatpak");
     await build(directory, keys, "v2.0.0");
     const json = NodeFS.readFileSync(NodePath.join(directory, MANIFEST_ASSET), "utf8");
     const manifest = parseManifest(json);
@@ -149,15 +148,16 @@ describe("update-manifest CLI", () => {
     await expect(verify(directory, keys)).rejects.toThrow("checksum does not match");
   });
 
-  it("builds every target when asked", async () => {
+  it("builds only the targets it is asked for", async () => {
     const directory = tempDirectory();
     const keys = generateKeys();
-    const all: UpdateTarget[] = [...SHIPPED_TARGETS, "windows-x86_64-nsis"];
-    for (const target of all) fixture(directory, keys, target, "2.0.0");
-    await build(directory, keys, "v2.0.0", ["--targets", all.join(",")]);
+    // What a QA build signs.
+    const some: UpdateTarget[] = [LINUX, "windows-x86_64-nsis"];
+    for (const target of some) fixture(directory, keys, target, "2.0.0");
+    await build(directory, keys, "v2.0.0", ["--targets", some.join(",")]);
     const json = NodeFS.readFileSync(NodePath.join(directory, MANIFEST_ASSET), "utf8");
-    expect(Object.keys(parseManifest(json).platforms)).toEqual(all.toSorted());
-    await verify(directory, keys, ["--targets", all.join(",")]);
+    expect(Object.keys(parseManifest(json).platforms)).toEqual(some.toSorted());
+    await verify(directory, keys, ["--targets", some.join(",")]);
     await expect(build(directory, keys, "v2.0.0", ["--targets", "linux-x86_64"])).rejects.toThrow(
       "--targets must list distinct update targets",
     );

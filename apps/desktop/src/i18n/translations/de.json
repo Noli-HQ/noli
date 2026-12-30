@@ -166,6 +166,7 @@
   "50a687194f208658": ["Das Update-Archiv enthält einen nicht unterstützten Eintrag: ", ["path"]],
   "dff4d503a409d4d8": "Das Update-Archiv enthält kein App-Bundle.",
   "71e11157b50ae163": "Noli ermittelt, wie dieser Build installiert wurde.",
+  "45ed40120c647f7b": "Diese Kopie wurde nicht vom Noli-Installationsprogramm angelegt. Lade das Installationsprogramm von der Release-Seite herunter und führe es aus.",
   "9b0842c5e418f0dd": ["Diese Installation wird von Flatpak verwaltet. Installiere das Noli-Flatpak-Bundle mit ", ["command"], "."],
   "8056d3f249271f1f": "Dies ist ein Entwicklungs- oder Quellcode-Build. Öffne das Release, um Noli herunterzuladen.",
   "c575f1d3578e2dfc": "Dieses Installationsziel unterstützt keine In-App-Installation. Nutze seinen Paketmanager oder die Release-Seite.",
@@ -176,6 +177,7 @@
   "05c5204ef28f866f": "Der AppImage-Ordner ist schreibgeschützt. Lade das Release herunter und ersetze es manuell.",
   "88833a2e0e4373ef": "macOS führt Noli aus einer temporären Kopie aus. Verschiebe Noli in deinen Programme-Ordner, öffne es dort und aktualisiere dann.",
   "025b2f3f3051c5c6": "Noli läuft von einem schreibgeschützten Volume wie seinem Disk-Image. Kopiere Noli in deinen Programme-Ordner, öffne es dort und aktualisiere dann.",
+  "3f618ca873c6af2c": "Dein Benutzer kann den Ordner von Noli nicht ändern. Lade das Installationsprogramm von der Release-Seite herunter und führe es aus.",
   "11a5d305f8a54b58": "Der Update-Feed hat die erlaubte Downloadgröße überschritten.",
   "93508338192c0c9b": ["Das neueste Release hat die Prüfungen von Noli nicht bestanden (", ["code"], ")."],
   "45f8ba66a1ad6566": ["Der Qualifizierungs-Feed muss einen einzigen Ursprung ", ["origin"], " verwenden."],
@@ -222,5 +224,11 @@
   "835bcd5b51d9c724": "Der mitgelieferte Server hat die Verbindung nicht innerhalb von drei Minuten hergestellt.",
   "e79c7919adca8326": "Das Noli-Fenster war nicht innerhalb von drei Minuten bereit.",
   "4e6e44bae0a312b8": "Der Wiederherstellungsversuch hat sich geändert. Prüfe die aktuellen Wiederherstellungsdetails.",
-  "0c2702271118dd0b": ["Das unterbrochene Update konnte nicht ausgeblendet werden: ", ["detail"]]
+  "0c2702271118dd0b": ["Das unterbrochene Update konnte nicht ausgeblendet werden: ", ["detail"]],
+  "38a233541ace7fb1": ["Für dieses Update ist nicht genug Speicherplatz frei. Gib mindestens ", ["megabytes"], " MB mehr frei."],
+  "f9c60ef8db39ba35": ["Das Update auf Noli ", ["version"], " ist fehlgeschlagen, und Noli konnte die vorherige Version nicht wiederherstellen. Eine Kopie davon liegt in ", ["path"], ". Anleitung: ", ["guide"]],
+  "613671b0e1107dcb": ["Das Update auf Noli ", ["version"], " ist fehlgeschlagen. Deine vorherige Version ist noch installiert, aber nicht geöffnet. Öffne Noli erneut."],
+  "2c5f64cea5de9728": "Das Installationsprogramm wurde nicht fertig, und Noli konnte die vorherige Version nicht wiederherstellen.",
+  "9701ebb7963d763c": "Noli konnte ein Update nicht abschließen",
+  "c329a0b647fd4d9f": ["Das Update konnte nicht gestartet werden: ", ["detail"]]
 }

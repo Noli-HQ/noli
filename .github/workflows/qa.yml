@@ -319,7 +319,7 @@ jobs:
   # build may run on the owner's Mac, so the key stays in this job.
   sign:
     name: Sign the updater payloads (nightly key)
-    needs: [version, linux, macos]
+    needs: [version, linux, macos, windows]
     if: github.ref == 'refs/heads/qa'
     environment: nightly-signing
     runs-on: ubuntu-24.04
@@ -345,6 +345,10 @@ jobs:
         with:
           name: qa-macos-arm64
           path: ${{ runner.temp }}/qa
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-windows-x64
+          path: ${{ runner.temp }}/qa
       - name: Sign the updater payloads
         env:
           UPDATER_SIGNING_PRIVATE_KEY: ${{ secrets.NIGHTLY_SIGNING_PRIVATE_KEY }}
@@ -353,10 +357,11 @@ jobs:
           : "${UPDATER_SIGNING_PRIVATE_KEY:?Set NIGHTLY_SIGNING_PRIVATE_KEY in the nightly-signing environment}"
           cd "$RUNNER_TEMP/qa"
           node "$GITHUB_WORKSPACE/scripts/sign-update-payload.ts" sign --version "$VERSION" \
-            "Noli_${VERSION}_amd64.AppImage" "Noli_${VERSION}_aarch64.app.tar.gz" "noli-${VERSION}-linux-x64.tar.gz"
+            "Noli_${VERSION}_amd64.AppImage" "Noli_${VERSION}_aarch64.app.tar.gz" "Noli_${VERSION}_x64-setup.exe" \
+            "noli-${VERSION}-linux-x64.tar.gz"
       - name: Build and verify the manifest
         run: |
-          targets=linux-x86_64-appimage,darwin-aarch64-app,linux-x86_64-server
+          targets=linux-x86_64-appimage,darwin-aarch64-app,windows-x86_64-nsis,linux-x86_64-server
           node scripts/update-manifest.ts build --version "$VERSION" --tag "$TAG" --assets "$RUNNER_TEMP/qa" \
             --targets "$targets" --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --out "$RUNNER_TEMP/qa/noli-updater.json"
@@ -411,7 +416,7 @@ jobs:
             "Noli_${VERSION}_x64-setup.exe" "noli-${VERSION}-win32-x64.zip")
           if [[ "$SIGNED" == true ]]; then
             files+=("Noli_${VERSION}_amd64.AppImage.sig" "noli-${VERSION}-linux-x64.tar.gz.sig"
-              "Noli_${VERSION}_aarch64.app.tar.gz.sig" noli-updater.json)
+              "Noli_${VERSION}_aarch64.app.tar.gz.sig" "Noli_${VERSION}_x64-setup.exe.sig" noli-updater.json)
             updates="Nightly installs update to it: its updater payloads are signed with the nightly key."
           else
             updates="It carries no updater signature, so no install updates to it."
