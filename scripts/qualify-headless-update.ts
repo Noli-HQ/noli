@@ -498,25 +498,32 @@ async function qualify(target: UpdateTarget): Promise<void> {
   } finally {
     feed?.close();
     const failures: Array<unknown> = [];
-    const clean = (work: Promise<unknown>) => work.catch((error) => failures.push(error));
+    const clean = (work: Promise<unknown>) =>
+      work.then(
+        () => true,
+        (error) => {
+          failures.push(error);
+          return false;
+        },
+      );
     const installed = await current().then(programOf, () => null);
     const program = installed !== null && (await exists(installed)) ? installed : download;
     if (program !== undefined) await clean(noli(program, "service", "uninstall"));
-    // An enabled task must not outlive the files it starts, whatever the uninstall did.
+    // An enabled task must not outlive the program it starts, whatever the uninstall did.
     const ours = `Get-ScheduledTask | Where-Object TaskName -in 'Noli server ${sid}', 'Noli update ${sid}'`;
     await clean(
       powershell(
         `${ours} | Stop-ScheduledTask; ${ours} | Unregister-ScheduledTask -Confirm:$false`,
       ),
     );
-    await clean(
+    const tasksGone = await clean(
       powershell(`(${ours}).TaskName`).then((left) =>
         NodeAssert.equal(left, "", "Noli's tasks are still registered"),
       ),
     );
     // Deleting while iterating a set is well defined: each name comes up once.
     for (const name of set) await clean(unsetUser(name));
-    for (const path of [lib, command, root]) {
+    for (const path of tasksGone ? [lib, command, root] : []) {
       await clean(
         NodeFSP.rm(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }),
       );

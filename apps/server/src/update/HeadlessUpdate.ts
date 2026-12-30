@@ -132,7 +132,7 @@ const powerShellQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
  * Disabled first, since the task's trigger would start it again within a minute. One line, so that
  * nothing after a step that failed runs.
  */
-export const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
+const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
   [
     `$task = "Noli server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
     "Disable-ScheduledTask $task -ErrorAction Stop",
@@ -141,8 +141,22 @@ export const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
   ].join("; ");
 
 /** For PowerShell, as one line for the same reason. Usually neither of the two files is there. */
-export const windowsRestoreCommand = (copy: string, database: string) =>
+const windowsRestoreCommand = (copy: string, database: string) =>
   `Copy-Item -Force -LiteralPath ${powerShellQuote(copy)} -Destination ${powerShellQuote(database)} -ErrorAction Stop; foreach ($file in ${powerShellQuote(`${database}-wal`)}, ${powerShellQuote(`${database}-shm`)}) { if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file -ErrorAction Stop } }`;
+
+/** For a database a newer version may have migrated, when no record names the copy taken before. */
+export const windowsRestoreAdvice = (input: {
+  readonly older: string;
+  readonly database: string;
+  readonly executables: ReadonlyArray<string>;
+}) =>
+  [
+    `If a newer Noli than ${input.older} migrated your database, ${input.older} may not start on it. Then restore the copy from before first, in PowerShell. That loses anything done since the copy.`,
+    "  1. Stop the service and wait until the server has ended, and stop here if that fails:",
+    `       ${windowsStopCommand(...input.executables)}`,
+    "  2. Restore the copy, with its number:",
+    `       ${windowsRestoreCommand(`${input.database}.pre-migration-v<number>`, input.database)}`,
+  ].join("\n");
 
 /** The steps back on Windows, for PowerShell. */
 function windowsRecoverySteps(attempt: UpdateAttempt, recovery: UpdateRecovery) {
@@ -185,7 +199,12 @@ function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery, cause?: 
   if (goesBack(attempt)) {
     return [
       `Going back from Noli ${attempt.from} to ${attempt.to} was interrupted before it finished (attempt ${attempt.attemptId}).`,
-      `To finish it: & ${powerShellQuote(recovery.executable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
+      windowsRestoreAdvice({
+        older: attempt.to,
+        database: recovery.databasePath,
+        executables: [recovery.previousExecutable, recovery.executable],
+      }),
+      `To finish it, in PowerShell: & ${powerShellQuote(recovery.executable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
       "To stay on the version that is installed as the current one: noli update --resolve",
     ].join("\n");
   }

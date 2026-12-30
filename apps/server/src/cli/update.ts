@@ -90,14 +90,12 @@ const rollBack = Effect.fn("update.rollBack")(function* (yes: boolean) {
       const { dbPath } = yield* ServerConfig.ServerConfig;
       const windows = yield* HostProcess.isWindows;
       if (windows) {
-        const stop = HeadlessUpdate.windowsStopCommand(yield* HostProcess.ExecutablePath);
-        const restore = HeadlessUpdate.windowsRestoreCommand(
-          `${dbPath}.pre-migration-v<number>`,
-          dbPath,
-        );
-        yield* Console.log(
-          `If a newer Noli than ${status.previous} migrated your database, ${status.previous} may not start on it. Then restore the copy from before first, in PowerShell. That loses anything done since the copy.\n  1. Stop the service and wait until the server has ended, and stop here if that fails:\n       ${stop}\n  2. Restore the copy, with its number:\n       ${restore}\n`,
-        );
+        const advice = HeadlessUpdate.windowsRestoreAdvice({
+          older: status.previous,
+          database: dbPath,
+          executables: [yield* HostProcess.ExecutablePath],
+        });
+        yield* Console.log(`${advice}\n`);
       } else
         yield* Console.log(
           `If a newer Noli than ${status.previous} migrated your database, ${status.previous} may not start on it. Stop the service and copy ${dbPath}.pre-migration-v<number> over ${dbPath} first; once that worked, delete ${dbPath}-wal and ${dbPath}-shm. That loses anything done since the copy.\n`,
