@@ -12,6 +12,7 @@ import { mSource, msg, T, useGT, useMessages, Var } from "gt-react";
 import { ChevronRightIcon, PlusIcon, SlidersHorizontalIcon } from "lucide-react";
 import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 
+import { NoliLogo } from "../components/brand/NoliLogo";
 import { ProviderPackageIcon } from "../components/chat/ProviderPackageIcon";
 import {
   AntigravityIcon,
@@ -663,10 +664,15 @@ export function UpdatesAndToolsOverviewSection({
               <button
                 type="button"
                 onClick={onOpenNoliUpdates}
-                className="flex w-full min-w-0 items-center justify-between gap-3 py-3 text-left transition-colors hover:bg-muted/30 focus-visible:outline-2 focus-visible:outline-dotted focus-visible:-outline-offset-2 focus-visible:outline-(--instrument-focus)"
+                // The logo is 4px wider than the tool icons: start 8px early so the names line up
+                // and the logo stays clear of the focus ring.
+                className="-ml-2 flex w-[calc(100%+0.5rem)] min-w-0 items-center justify-between gap-3 py-3 pl-1 text-left transition-colors hover:bg-muted/30 focus-visible:outline-2 focus-visible:outline-dotted focus-visible:-outline-offset-2 focus-visible:outline-(--instrument-focus)"
               >
                 <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                  <span className="text-sm font-medium text-foreground">Noli</span>
+                  <span className="flex items-center gap-2">
+                    <NoliLogo variant="glyph" size={11.2} />
+                    <span className="text-sm font-medium text-foreground">Noli</span>
+                  </span>
                   {noliOfferTotal > 0 ? (
                     <span className="font-chrome text-xs text-success-foreground">
                       {gt`${{ count: noliOfferTotal }} available`}
@@ -1285,6 +1291,7 @@ export function NoliUpdatesDetailView({
   return (
     <SettingsSection
       title={gt`Noli updates`}
+      icon={<NoliLogo variant="glyph" size={11.2} />}
       headerAction={
         <div className="flex flex-wrap items-center gap-2">
           <Button

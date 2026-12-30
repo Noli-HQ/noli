@@ -1,5 +1,5 @@
 // Ported from Noli's packages/presentation/src/brand/logo.ts. Paths use the even-odd fill rule.
-export type NoliLogoVariant = "mark" | "wordmark";
+export type NoliLogoVariant = "mark" | "glyph" | "wordmark";
 
 /** The πn glyph. */
 export const LOGO_BODY_PATH =
@@ -15,6 +15,8 @@ export const LOGO_OLI_PATH =
 
 export const LOGO_VIEWBOX = {
   mark: { x: -11.75, y: 11.09, w: 101.83, h: 101.83 },
+  /** The mark without its square margin, for small sizes. */
+  glyph: { x: -7.68, y: 35.52, w: 93.68, h: 52.48 },
   wordmark: { x: -10, y: 13, w: 226, h: 78 },
 } as const satisfies Record<
   NoliLogoVariant,
