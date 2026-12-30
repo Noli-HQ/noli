@@ -144,6 +144,7 @@ import { useNewProject } from "../hooks/useNewProject";
 import { useSetEnvironmentPinned } from "../hooks/useEnvironmentPin";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
+import { getDesktopUpdatesBridge } from "../updates/desktopUpdates";
 import { useCheckForUpdates } from "../mesh/useCheckForUpdates";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useEnvironmentProviders } from "../state/environments";
@@ -2204,7 +2205,11 @@ function OpenCommandPaletteDialog(props: {
       icon: <RefreshCwIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         checkForUpdates();
-        await navigate({ to: "/settings/connections", hash: "noli-updates" });
+        // The desktop app's own update is in the section's first row.
+        await navigate({
+          to: "/settings/connections",
+          hash: getDesktopUpdatesBridge() ? "connections-mesh" : "noli-updates",
+        });
       },
     });
   }

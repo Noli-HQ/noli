@@ -18,6 +18,8 @@ import {
   meshServerUpdateAtom,
   serverCheckAskedAtom,
 } from "~/mesh/updates";
+import { getDesktopUpdatesBridge } from "~/updates/desktopUpdates";
+import { DesktopOwnUpdate } from "~/updates/DesktopUpdateSettings";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
@@ -208,8 +210,12 @@ export function MeshServerUpdateAction({ target }: { readonly target: Connection
   return <FollowedServerUpdate environmentId={environmentId} instanceId={instanceId} />;
 }
 
-/** This machine's own Noli update, when this session may maintain it. */
-export function OwnServerUpdate() {
+/** This machine's own Noli update: its desktop app's, or its server's when this session may maintain it. */
+export function OwnUpdate() {
+  return getDesktopUpdatesBridge() ? <DesktopOwnUpdate /> : <OwnServerUpdate />;
+}
+
+function OwnServerUpdate() {
   const environmentId = usePrimaryEnvironmentId();
   const allowed = useAtomValue(meshRequestUpdate.permissionAtom(environmentId, {}));
   if (environmentId === null || !allowed) return null;
