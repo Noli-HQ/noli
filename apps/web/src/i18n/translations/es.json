@@ -3629,6 +3629,7 @@
   "1ed74c01ee24f8c4": "Barra lateral oculta",
   "6df8a4887307f8cb": "Demasiado grande para copiarlo.",
   "749d60dc1975f103": [["count", "plural", { "one": ["No se pudo copiar ", ["count"], " archivo"], "other": ["No se pudieron copiar ", ["count"], " archivos"] }], " a ", ["target"]],
+  "446f45faaa110482": "Hay demasiadas cargas grandes en curso. Espera a que termine una e inténtalo de nuevo.",
   "59090cf40cf9148a": ["Subida rechazada (", ["status"], ")"],
   "490be4c634be6a14": "Falló la subida",
   "7fe7519ff2e6ca4a": "Se agotó el tiempo de la subida",

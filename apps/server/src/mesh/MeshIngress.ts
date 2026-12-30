@@ -19,6 +19,9 @@ import * as MeshPresence from "./MeshPresence.ts";
 const PREFACE_LIMIT_BYTES = 1024;
 const PREFACE_TIMEOUT_MS = 3_000;
 
+/** Transport the helper verified for this ingress socket. Absent from helpers before IPC 9. */
+export type MeshTransport = "lan" | "tailscale";
+
 /** A paired controller, named by the helper after it verified the controller's pinned key. */
 export interface MeshPeer {
   /** SHA-256 of the controller's public key: 64 lowercase hex characters. */
@@ -40,6 +43,11 @@ export interface MeshPeer {
    * socket. Absent from a controller older than Mesh Core 0.2.0-rc.8.
    */
   readonly forwarded?: true;
+  /**
+   * Transport the helper used to carry this connection. Fixed for the socket. Absent from a helper
+   * older than Mesh Core IPC 9.
+   */
+  readonly transport?: MeshTransport;
 }
 
 /** Whether a grant's role lets its controller link an environment here: full control only. */
@@ -95,6 +103,7 @@ const Preface = Schema.fromJsonString(
     generation: Schema.optionalKey(Schema.String),
     // Only `true`: the helper omits the key otherwise, so any other value is not the helper.
     forwarded: Schema.optionalKey(Schema.Literal(true)),
+    transport: Schema.optionalKey(Schema.Literals(["lan", "tailscale"])),
   }),
 );
 const decodePreface = Schema.decodeUnknownOption(Preface);
@@ -143,12 +152,13 @@ const make = Effect.gen(function* () {
         socket.destroy();
         return;
       }
-      const { controller_id: controllerId, role, generation, forwarded } = preface.value;
+      const { controller_id: controllerId, role, generation, forwarded, transport } = preface.value;
       const peer: MeshPeer = {
         controllerId,
         ...(role === undefined ? {} : { role }),
         ...(generation === undefined ? {} : { generation }),
         ...(forwarded === undefined ? {} : { forwarded }),
+        ...(transport === undefined ? {} : { transport }),
       };
       peers.set(socket, peer);
       const sockets = live.get(peer.controllerId) ?? new Set();

@@ -146,6 +146,33 @@ export const validateAttachmentUploadToken = Effect.fn("AttachmentUpload.validat
 });
 
 const LARGE_UPLOAD_FREE_SPACE_RESERVE_BYTES = 1024 * 1024 * 1024;
+// Matches `ATTACHMENT_UPLOADS_PER_ENVIRONMENT` so a single window attaching three large files
+// over Mesh does not self-429 while still bounding concurrent large uploads per controller.
+export const MAX_CONCURRENT_LARGE_UPLOADS_PER_CONTROLLER = 3;
+
+const activeLargeUploadsByController = new Map<string, number>();
+
+const reserveControllerLargeUploadSlot = (controllerId: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const active = activeLargeUploadsByController.get(controllerId) ?? 0;
+      if (active >= MAX_CONCURRENT_LARGE_UPLOADS_PER_CONTROLLER) {
+        return false;
+      }
+      activeLargeUploadsByController.set(controllerId, active + 1);
+      return true;
+    }),
+    (reserved) =>
+      Effect.sync(() => {
+        if (!reserved) return;
+        const next = (activeLargeUploadsByController.get(controllerId) ?? 1) - 1;
+        if (next <= 0) {
+          activeLargeUploadsByController.delete(controllerId);
+        } else {
+          activeLargeUploadsByController.set(controllerId, next);
+        }
+      }),
+  );
 
 export const FreeDiskBytes = Context.Reference<(directory: string) => Effect.Effect<number>>(
   "noli/assets/AttachmentUpload/FreeDiskBytes",
@@ -204,6 +231,7 @@ export type StoreAttachmentUploadResult =
 export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(function* (
   claims: AttachmentUploadClaims,
   body: Uint8Array | HttpServerRequest.HttpServerRequest["stream"],
+  options?: { readonly controllerId?: string },
 ) {
   if (body instanceof Uint8Array && body.byteLength !== claims.sizeBytes) {
     return {
@@ -238,13 +266,22 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
   let receivedBytes = 0;
   const bodyStream = body instanceof Uint8Array ? Stream.make(body) : body;
   return yield* Effect.gen(function* () {
+    const large = claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES;
+    if (
+      large &&
+      options?.controllerId !== undefined &&
+      !(yield* reserveControllerLargeUploadSlot(options.controllerId))
+    ) {
+      return {
+        ok: false,
+        status: 429,
+        detail: "Too many large uploads in progress.",
+      } satisfies StoreAttachmentUploadResult;
+    }
     const directory = path.dirname(finalPath);
     // Made first, so a new attachments directory still gets its free space checked.
     yield* fileSystem.makeDirectory(directory, { recursive: true });
-    if (
-      claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES &&
-      !(yield* reserveLargeUploadSpace(directory, claims.sizeBytes))
-    ) {
+    if (large && !(yield* reserveLargeUploadSpace(directory, claims.sizeBytes))) {
       return {
         ok: false,
         status: 507,

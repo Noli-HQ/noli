@@ -1,8 +1,11 @@
+import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
+import type { MeshPeer } from "../mesh/MeshIngress.ts";
 import {
   deriveAuthClientMetadata,
   isDirectRouteRequest,
+  isDirectUploadEligible,
   isTailscalePeerRequest,
   resolveSessionCookieName,
 } from "./utils.ts";
@@ -96,6 +99,74 @@ describe("isDirectRouteRequest", () => {
     expect(isDirectRouteRequest(request)).toBe(direct);
     // Only a peer the server sees on Tailscale itself vouches for a name the client dialed.
     expect(isTailscalePeerRequest(request)).toBe(tailscalePeer);
+  });
+});
+
+describe("isDirectUploadEligible", () => {
+  const controllerId = "a".repeat(64);
+  it.each<{
+    readonly label: string;
+    readonly peer: Option.Option<MeshPeer>;
+    readonly headers: Record<string, string>;
+    readonly remoteAddress?: string;
+    readonly eligible: boolean;
+  }>([
+    {
+      label: "paired MeshIngress direct peer without transport (IPC 8)",
+      peer: Option.some({ controllerId, role: "control" }),
+      headers: {},
+      eligible: true,
+    },
+    {
+      label: "paired MeshIngress forwarded upload lane with LAN transport",
+      peer: Option.some({ controllerId, role: "control", forwarded: true, transport: "lan" }),
+      headers: {},
+      eligible: true,
+    },
+    {
+      label: "paired MeshIngress forwarded upload lane with Tailscale transport",
+      peer: Option.some({
+        controllerId,
+        role: "control",
+        forwarded: true,
+        transport: "tailscale",
+      }),
+      headers: {},
+      eligible: true,
+    },
+    {
+      label: "Cloudflare tunnel header refuses even on paired MeshIngress",
+      peer: Option.some({ controllerId, role: "control", forwarded: true, transport: "lan" }),
+      headers: { "cf-ray": "8f1-SJC" },
+      eligible: false,
+    },
+    {
+      label: "non-ingress loopback falls back to direct route check",
+      peer: Option.none(),
+      headers: {},
+      remoteAddress: "127.0.0.1",
+      eligible: true,
+    },
+    {
+      label: "non-ingress Cloudflare loopback is refused",
+      peer: Option.none(),
+      headers: { "cf-ray": "8f1-SJC" },
+      remoteAddress: "127.0.0.1",
+      eligible: false,
+    },
+    {
+      label: "non-ingress public peer is refused",
+      peer: Option.none(),
+      headers: {},
+      remoteAddress: "203.0.113.7",
+      eligible: false,
+    },
+  ])("$label -> $eligible", ({ peer, headers, remoteAddress, eligible }) => {
+    const request = {
+      headers,
+      source: remoteAddress ? { remoteAddress } : {},
+    } as never;
+    expect(isDirectUploadEligible(request, peer)).toBe(eligible);
   });
 });
 

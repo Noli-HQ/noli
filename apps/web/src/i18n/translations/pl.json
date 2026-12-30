@@ -4125,6 +4125,7 @@
   "1ed74c01ee24f8c4": "Pasek boczny ukryty",
   "6df8a4887307f8cb": "Za duże do skopiowania.",
   "749d60dc1975f103": ["Nie udało się skopiować ", ["count", "plural", { "few": [["count"], " plików"], "many": [["count"], " plików"], "one": [["count"], " pliku"], "other": [["count"], " plików"] }], " do ", ["target"]],
+  "446f45faaa110482": "Zbyt wiele dużych przesyłań w toku. Poczekaj, aż jedno się zakończy, i spróbuj ponownie.",
   "59090cf40cf9148a": ["Przesyłanie odrzucone (", ["status"], ")"],
   "490be4c634be6a14": "Przesyłanie nie powiodło się",
   "7fe7519ff2e6ca4a": "Przesyłanie przekroczyło czas oczekiwania",

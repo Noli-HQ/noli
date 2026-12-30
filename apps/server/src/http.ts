@@ -3,7 +3,11 @@ import * as NodeZlib from "node:zlib";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as Mime from "effect/http/Mime";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@noli/contracts/auth";
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@noli/contracts/chatAttachment";
+import {
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+} from "@noli/contracts/chatAttachment";
 import { EnvironmentHttpApi } from "@noli/contracts/environmentHttp";
 import { isDevProxiedPath } from "@noli/shared/devProxy";
 import {
@@ -70,13 +74,14 @@ import {
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
-import { isDirectRouteRequest } from "./auth/utils.ts";
+import { isDirectUploadEligible } from "./auth/utils.ts";
 import {
   annotateEnvironmentRequest,
   failEnvironmentScopeRequired,
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
 } from "./auth/http.ts";
+import * as MeshIngress from "./mesh/MeshIngress.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import {
   browserApiCorsAllowedHeaders,
@@ -971,9 +976,20 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
       });
     }
 
+    const maxBytes =
+      claims.type === "image"
+        ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
+        : PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES;
+    if (claims.sizeBytes > maxBytes) {
+      return HttpServerResponse.text("Upload exceeds the maximum supported file size.", {
+        status: 413,
+      });
+    }
+
+    const meshPeer = (yield* MeshIngress.MeshIngress).peerOf(request);
     const large = claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES;
     // A relay or tunnel has its own body limit, and the bytes travel on this request.
-    if (large && !isDirectRouteRequest(request)) {
+    if (large && !isDirectUploadEligible(request, meshPeer)) {
       return HttpServerResponse.text("This connection accepts files up to 50 MB.", {
         status: 413,
       });
@@ -991,6 +1007,7 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
           return Stream.toPull(request.stream);
         }).pipe(Effect.provideService(Scope.Scope, scope)),
       ),
+      Option.isSome(meshPeer) ? { controllerId: meshPeer.value.controllerId } : undefined,
     );
     return stored.ok
       ? HttpServerResponse.empty({ status: 204 })

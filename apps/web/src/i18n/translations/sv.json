@@ -3382,6 +3382,7 @@
   "1ed74c01ee24f8c4": "Sidofältet är dolt",
   "6df8a4887307f8cb": "För stor för att kopiera.",
   "749d60dc1975f103": ["Kunde inte kopiera ", ["count", "plural", { "one": [["count"], " fil"], "other": [["count"], " filer"] }], " till ", ["target"]],
+  "446f45faaa110482": "För många stora uppladdningar pågår. Vänta tills en är klar och försök igen.",
   "59090cf40cf9148a": ["Uppladdningen avvisades (", ["status"], ")"],
   "490be4c634be6a14": "Uppladdningen misslyckades",
   "7fe7519ff2e6ca4a": "Uppladdningen fick timeout",

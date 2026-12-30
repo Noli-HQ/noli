@@ -3646,6 +3646,7 @@
   "1ed74c01ee24f8c4": "Barre latérale masquée",
   "6df8a4887307f8cb": "Trop volumineux pour être copié.",
   "749d60dc1975f103": ["Impossible de copier ", ["count", "plural", { "one": [["count"], " fichier"], "other": [["count"], " fichiers"] }], " vers ", ["target"]],
+  "446f45faaa110482": "Trop de téléversements volumineux en cours. Attendez que l’un se termine et réessayez.",
   "59090cf40cf9148a": ["Envoi refusé (", ["status"], ")"],
   "490be4c634be6a14": "Échec de l’envoi",
   "7fe7519ff2e6ca4a": "Délai d’envoi dépassé",

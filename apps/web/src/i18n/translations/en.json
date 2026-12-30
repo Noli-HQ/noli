@@ -3129,6 +3129,7 @@
   "1ed74c01ee24f8c4": "Sidebar hidden",
   "6df8a4887307f8cb": "Too large to copy.",
   "749d60dc1975f103": ["Could not copy ", ["count", "plural", { "one": [["count"], " file"], "other": [["count"], " files"] }], " to ", ["target"]],
+  "446f45faaa110482": "Too many large uploads in progress. Wait for one to finish and retry.",
   "59090cf40cf9148a": ["Upload rejected (", ["status"], ")"],
   "490be4c634be6a14": "Upload failed",
   "7fe7519ff2e6ca4a": "Upload timed out",
