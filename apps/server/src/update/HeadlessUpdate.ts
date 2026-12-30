@@ -51,7 +51,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
-import { isProcessAlive, readLiveServerRuntimeState } from "../serverRuntimeState.ts";
+import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import * as UserService from "../service/UserService.ts";
 import {
   checkVersion,
@@ -126,39 +126,68 @@ type UpdateRecovery = typeof UpdateRecovery.Type;
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const powerShellQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
 
+/**
+ * For PowerShell: stops the service and waits until no server runs from any of `executables`.
+ * Disabled first, since the task's trigger would start it again within a minute. One line, so that
+ * nothing after a step that failed runs.
+ */
+export const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
+  [
+    `$task = "Noli server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
+    "Disable-ScheduledTask $task -ErrorAction Stop",
+    "Stop-ScheduledTask $task -ErrorAction Stop",
+    `while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object Path -in ${executables.map(powerShellQuote).join(", ")}) { Start-Sleep 1 }`,
+  ].join("; ");
+
+/** For PowerShell, as one line for the same reason. */
+export const windowsRestoreCommand = (copy: string, database: string) =>
+  `Copy-Item -Force -LiteralPath ${powerShellQuote(copy)} ${powerShellQuote(database)} -ErrorAction Stop; Remove-Item -Force -LiteralPath ${powerShellQuote(`${database}-wal`)}, ${powerShellQuote(`${database}-shm`)} -ErrorAction SilentlyContinue`;
+
 /** The steps back on Windows, for PowerShell. */
 function windowsRecoverySteps(attempt: UpdateAttempt, recovery: UpdateRecovery) {
-  const database = powerShellQuote(recovery.databasePath);
-  const wal = [`${recovery.databasePath}-wal`, `${recovery.databasePath}-shm`].map(powerShellQuote);
-  // One line: pasted as two, the second would run after a failed copy as well.
-  const restore = (copy: string) =>
-    `       Copy-Item -Force ${copy} ${database}; if ($?) { Remove-Item -Force ${wal.join(", ")} -ErrorAction SilentlyContinue }`;
+  const restore = (copy: string) => `       ${windowsRestoreCommand(copy, recovery.databasePath)}`;
   return [
     [
-      // Disabled first: its trigger would start the server again within a minute.
-      "Stop the service and wait until the server has ended:",
-      `       $task = "Noli server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
-      "       Disable-ScheduledTask $task; Stop-ScheduledTask $task",
-      `       while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object Path -eq ${powerShellQuote(recovery.executable)}) { Start-Sleep 1 }`,
+      "Stop the service and wait until the server has ended, and stop here if that fails:",
+      // An update that ended early may have left either version running.
+      `       ${windowsStopCommand(recovery.executable, recovery.previousExecutable)}`,
     ].join("\n"),
     recovery.backupPath === null
       ? [
           `Look for a database copy that finished since, one dated after ${attempt.startedAt} whose name ends in a number:`,
-          `       Get-ChildItem ${powerShellQuote(`${recovery.databasePath}.pre-migration-v*`)} | Select-Object Name, LastWriteTimeUtc`,
+          `       Get-ChildItem ${powerShellQuote(`${recovery.databasePath}.pre-migration-v*`)} | Format-List FullName, LastWriteTimeUtc`,
           "     If there is none, go to the next step. If there is one, restore it, and stop here if that fails:",
-          restore("'<that copy>'"),
+          restore("<that copy>"),
         ].join("\n")
       : [
           `Restore the database copy taken before Noli ${attempt.to} migrated it, and stop here if that fails:`,
-          restore(powerShellQuote(recovery.backupPath)),
+          restore(recovery.backupPath),
         ].join("\n"),
     `Switch back and restart: & ${powerShellQuote(recovery.previousExecutable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
   ];
 }
 
+const semverOrder = (a: string, b: string) => {
+  try {
+    return compareVersions(a, b);
+  } catch {
+    return 0;
+  }
+};
+
+/** Windows records going back as well, since the task and `current` change one after the other. */
+const goesBack = (attempt: UpdateAttempt) => semverOrder(attempt.to, attempt.from) < 0;
+
 /** What went wrong with an unresolved attempt, and the steps out of it. */
-function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery): string {
+function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery, cause?: unknown): string {
   const windows = recovery.platform === "win32";
+  if (goesBack(attempt)) {
+    return [
+      `Going back from Noli ${attempt.from} to ${attempt.to} was interrupted before it finished (attempt ${attempt.attemptId}).`,
+      `To finish it: & ${powerShellQuote(recovery.executable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
+      "To stay on the version that is installed as the current one: noli update --resolve",
+    ].join("\n");
+  }
   const launchd = recovery.platform === "darwin";
   const database = recovery.databasePath;
   const dropWal = `       rm -f ${shellQuote(`${database}-wal`)} ${shellQuote(`${database}-shm`)}`;
@@ -187,7 +216,9 @@ function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery): string 
   return [
     attempt.phase === "interrupted"
       ? `The update from Noli ${attempt.from} to ${attempt.to} was interrupted before it finished (attempt ${attempt.attemptId}).`
-      : `Noli ${attempt.to} did not come up healthy after the update from ${attempt.from} (attempt ${attempt.attemptId}).`,
+      : cause instanceof Error
+        ? `The update from Noli ${attempt.from} to ${attempt.to} could not restart the service (attempt ${attempt.attemptId}). ${cause.message}`
+        : `Noli ${attempt.to} did not come up healthy after the update from ${attempt.from} (attempt ${attempt.attemptId}).`,
     `Noli did not roll back by itself, because ${attempt.to} may already have migrated your data.`,
     ...(recovery.backupPath === null
       ? [`No database copy from this update has finished yet.`]
@@ -357,7 +388,7 @@ class HeadlessUpdateHealthError extends Schema.TaggedError<HeadlessUpdateHealthE
   },
 ) {
   override get message(): string {
-    return recoveryText(this.attempt, this.recovery);
+    return recoveryText(this.attempt, this.recovery, this.cause);
   }
 }
 
@@ -395,7 +426,7 @@ class HeadlessUpdateTaskError extends Schema.TaggedError<HeadlessUpdateTaskError
 ) {
   override get message(): string {
     const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
-    return `Could not change the Noli service.${reason} Nothing was changed.`;
+    return `Could not change the Noli service.${reason} Nothing was changed. If you installed the service from a window with administrator rights, run noli service uninstall in one, then noli service install in a normal one.`;
   }
 }
 
@@ -541,7 +572,7 @@ interface UpdateOptions extends HealthOptions {
   /** Runs when a release check has ended and its answer can be read. */
   readonly onCheckEnded?: Effect.Effect<void>;
   /** For the Windows release qualification, which ends an update between its steps. */
-  readonly qualify?: (after: "switched" | "registered") => Effect.Effect<void>;
+  readonly qualify?: (after: "switched" | "registered" | "back") => Effect.Effect<void>;
 }
 
 interface HealthOptions {
@@ -625,6 +656,12 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     .remove(attemptPath, { force: true })
     .pipe(Effect.mapError(fileError("remove", attemptPath)));
 
+  const updaterRuns = ({ pid, updatedAt }: UpdateAttempt) =>
+    folders.stillRuns(
+      pid,
+      Option.match(DateTime.make(updatedAt), { onNone: () => 0, onSome: DateTime.toEpochMillis }),
+    );
+
   /** The attempt on disk; an unfinished one whose process is gone becomes `interrupted`. */
   const readAttempt = Effect.gen(function* () {
     const text = yield* fs.readFileString(attemptPath).pipe(
@@ -640,7 +677,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       Effect.mapError(fileError("read", attemptPath)),
     );
     if (attempt.phase === "health_failed" || attempt.phase === "interrupted") return attempt;
-    if (attempt.pid !== process.pid && isProcessAlive(attempt.pid)) {
+    if (attempt.pid !== process.pid && updaterRuns(attempt)) {
       return yield* new HeadlessUpdateBusyError({ pid: attempt.pid });
     }
     return yield* writeAttempt({ ...attempt, phase: "interrupted" });
@@ -678,20 +715,13 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       Effect.map((recovery) => new HeadlessUpdateUnresolvedError({ attempt, recovery })),
     );
 
-  const semverOrder = (a: string, b: string) => {
-    try {
-      return compareVersions(a, b);
-    } catch {
-      return 0;
-    }
-  };
-
   const previousVersion = Effect.fn("HeadlessUpdate.previousVersion")(function* (
     current: string | null,
     attempt: UpdateAttempt | null,
   ) {
     const installed = yield* folders.installed;
-    if (attempt !== null && installed.includes(attempt.from)) return attempt.from;
+    const before = attempt === null ? null : goesBack(attempt) ? attempt.to : attempt.from;
+    if (before !== null && installed.includes(before)) return before;
     return (
       installed
         .filter((name) => current === null || semverOrder(name, current) < 0)
@@ -700,18 +730,23 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     );
   });
 
-  const serviceInstalled = userService.status.pipe(
-    Effect.map((status) => status.unit === "managed"),
-    Effect.orElseSucceed(() => false),
-  );
+  // Windows must not take a failed look for "no service": the task would keep the old version's path.
+  const serviceManaged =
+    userService.task === undefined
+      ? userService.status.pipe(
+          Effect.map((status) => status.unit === "managed"),
+          Effect.orElseSucceed(() => false),
+        )
+      : userService.task.managed.pipe(
+          Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })),
+        );
+  const serviceInstalled = serviceManaged.pipe(Effect.orElseSucceed(() => false));
 
-  // Windows must not take a failed look for "no service": see `register` above.
-  const serviceManaged = windows
-    ? userService.status.pipe(
-        Effect.map((status) => status.unit === "managed"),
-        Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })),
-      )
-    : serviceInstalled;
+  /** Where the task and `current` can name two versions, one that runs is not enough to be done. */
+  const followsCurrent = (version: string) =>
+    windows
+      ? folders.readCurrent.pipe(Effect.map((current) => current === version))
+      : Effect.succeed(true);
 
   const reportsVersion = Effect.fn("HeadlessUpdate.reportsVersion")(
     function* (version: string) {
@@ -746,7 +781,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
    */
   const openAttempt = Effect.gen(function* () {
     const attempt = yield* readAttempt;
-    return attempt !== null && (yield* reportsVersion(attempt.to)) ? null : attempt;
+    const over =
+      attempt !== null &&
+      (yield* followsCurrent(attempt.to)) &&
+      (yield* reportsVersion(attempt.to));
+    return over ? null : attempt;
   });
 
   /** Records `health_failed` and fails with the steps out of it. */
@@ -799,6 +838,20 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
   );
 
   // Untraced: it runs inside `install`'s span, under the lock.
+  const newAttempt = Effect.fnUntraced(function* (from: string, to: string) {
+    const startedAt = DateTime.formatIso(yield* DateTime.now);
+    return yield* writeAttempt({
+      schema: 1,
+      attemptId: NodeCrypto.randomUUID(),
+      from,
+      to,
+      phase: "swapping",
+      pid: process.pid,
+      startedAt,
+      updatedAt: startedAt,
+    });
+  });
+
   const installLocked = Effect.fnUntraced(function* (
     from: string,
     offer: UpdateOffer,
@@ -868,19 +921,8 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       Effect.ensuring(fs.remove(partial, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
 
-    // Asked before anything switches: a task that keeps the old version's path would run it for good.
     const service = yield* serviceManaged;
-    const startedAt = DateTime.formatIso(yield* DateTime.now);
-    const swapping = yield* writeAttempt({
-      schema: 1,
-      attemptId: NodeCrypto.randomUUID(),
-      from,
-      to,
-      phase: "swapping",
-      pid: process.pid,
-      startedAt,
-      updatedAt: startedAt,
-    });
+    const swapping = yield* newAttempt(from, to);
     yield* onStep("switch");
     yield* folders.switchTo(to);
     yield* options.qualify?.("switched") ?? Effect.void;
@@ -936,17 +978,31 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       to,
       Effect.gen(function* () {
         const service = yield* serviceManaged;
+        const task = service ? userService.task : undefined;
         yield* onStep("switch");
+        if (task !== undefined) {
+          // Kept until the task and `current` name the same version and the old server has ended.
+          if (attempt === null) yield* newAttempt(from, to);
+          yield* task
+            .register(folders.executable(to))
+            .pipe(
+              Effect.catch((cause) =>
+                (attempt === null ? clearAttempt : Effect.void).pipe(
+                  Effect.andThen(new HeadlessUpdateTaskError({ cause })),
+                ),
+              ),
+            );
+          yield* options.qualify?.("back") ?? Effect.void;
+        }
         yield* folders.switchTo(to);
-        // On Windows the task still names the version it leaves, which the attempt must outlive.
-        if (!windows || !service) yield* clearAttempt;
+        if (task === undefined) yield* clearAttempt;
         if (!service) return { from, to, restarted: false };
         yield* onStep("restart");
         // Install, not restart: after `launchctl bootout` the agent must be bootstrapped again.
-        yield* (userService.task?.install(folders.executable(to)) ?? userService.install).pipe(
+        yield* (task === undefined ? userService.install : userService.restart).pipe(
           Effect.mapError((cause) => new HeadlessUpdateServiceError({ version: to, cause })),
         );
-        if (windows) yield* clearAttempt;
+        if (task !== undefined) yield* clearAttempt;
         yield* onStep("health");
         if (!(yield* waitForVersion(to))) {
           return yield* new HeadlessUpdateNotHealthyError({ version: to });
@@ -966,8 +1022,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       running,
       Effect.gen(function* () {
         const cleared = yield* attempt;
-        const current = yield* folders.readCurrent;
-        if (userService.task !== undefined && current !== null && (yield* serviceManaged)) {
+        if (userService.task !== undefined && (yield* serviceManaged)) {
+          const current = yield* folders.readCurrent;
+          if (current === null) {
+            return yield* new HeadlessUpdateNotCurrentError({ version: running, current, windows });
+          }
           yield* userService.task
             .register(folders.executable(current))
             .pipe(Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })));
@@ -1091,8 +1150,8 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
   const storedAttempt = fs
     .readFileString(attemptPath)
     .pipe(Effect.option, Effect.map(Option.flatMap(decodeAttemptOption)));
-  const hasEnded = ({ phase, pid }: UpdateAttempt) =>
-    phase === "health_failed" || phase === "interrupted" || !isProcessAlive(pid);
+  const hasEnded = (attempt: UpdateAttempt) =>
+    attempt.phase === "health_failed" || attempt.phase === "interrupted" || !updaterRuns(attempt);
 
   /**
    * Finishes an ended attempt for the version this server runs, as its own updater would have.
@@ -1104,7 +1163,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     const over = storedAttempt.pipe(
       Effect.map(Option.filter((attempt) => hasEnded(attempt) && attempt.to === running)),
     );
-    if (Option.isNone(yield* over)) return;
+    if (Option.isNone(yield* over) || !(yield* followsCurrent(running))) return;
     yield* folders.withLock(
       running,
       Effect.gen(function* () {
@@ -1127,7 +1186,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     if (Option.isSome(attempt)) {
       const { phase, to } = attempt.value;
       const ended = hasEnded(attempt.value);
-      if (!ended || to !== running) {
+      if (!ended || to !== running || !(yield* followsCurrent(running))) {
         requested = undefined;
         return { phase: ended && phase !== "health_failed" ? "interrupted" : phase, to };
       }

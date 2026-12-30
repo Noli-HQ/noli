@@ -4,10 +4,11 @@
 // machine's request updates it from a signed offer on a loopback feed, and it is rolled back. Then
 // the updater is killed between its steps, loses a race against the task's own trigger, and meets a
 // new version that does not start. Everything runs in the real scheduled tasks. It installs into
-// the user's own profile and sets user environment variables: run it on a disposable machine.
+// the user's own profile and sets user environment variables, and refuses to run where any of that
+// exists already. GitHub's machines run it with administrator rights, so it says nothing about
+// what a standard user may change.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -32,6 +33,18 @@ const USAGE = [
 const TRIGGER_MS = 120_000;
 const UPDATE_MS = 8 * 60_000;
 const USER_ENVIRONMENT = String.raw`HKCU\Environment`;
+const USER_VARIABLES = [
+  "NOLI_HOME",
+  "NOLI_PORT",
+  "NOLI_UPDATE_QUALIFICATION",
+  "NOLI_UPDATE_QUALIFICATION_API",
+  "NOLI_UPDATE_QUALIFICATION_WEB",
+  "NOLI_UPDATE_QUALIFICATION_PUBKEY",
+  "NOLI_UPDATE_QUALIFICATION_AFTER",
+  "NOLI_UPDATE_QUALIFICATION_RESULT",
+  "NOLI_UPDATE_QUALIFICATION_HEALTH_SECONDS",
+] as const;
+type UserVariable = (typeof USER_VARIABLES)[number];
 
 const { values } = NodeUtil.parseArgs({
   options: {
@@ -96,9 +109,21 @@ async function qualify(target: UpdateTarget): Promise<void> {
       ? null
       : (JSON.parse(out) as { arguments: string; enabled: boolean; state: number });
   };
-  // Cleanup removes only what this run made, never a user's own server.
-  NodeAssert.ok(!(await exists(lib)), `${lib} exists: Noli is installed on this machine`);
-  NodeAssert.equal(await readTask(), null, "A Noli service is installed on this machine");
+  // Cleanup removes everything below, so none of it may be there before.
+  for (const path of [lib, command]) {
+    NodeAssert.ok(!(await exists(path)), `${path} exists: Noli is installed on this machine`);
+  }
+  const tasks = await powershell(
+    "(Get-ScheduledTask | Where-Object TaskName -like 'Noli *').TaskName",
+  );
+  NodeAssert.equal(tasks, "", "Noli has scheduled tasks on this machine");
+  const { stdout: variables } = await execFile(system32("reg.exe"), ["query", USER_ENVIRONMENT]);
+  for (const name of USER_VARIABLES) {
+    NodeAssert.ok(
+      !new RegExp(`^\\s*${name}\\s`, "im").test(variables),
+      `${name} is set for this user`,
+    );
+  }
 
   const root = await NodeFSP.realpath(await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "nq-")));
   const home = NodePath.join(root, "noli");
@@ -107,13 +132,13 @@ async function qualify(target: UpdateTarget): Promise<void> {
   const attemptPath = NodePath.join(lib, "update-attempt.json");
 
   // Scheduled tasks do not get this process's environment, only the user's own.
-  const set = new Set<string>();
-  const setUser = async (name: string, value: string) => {
+  const set = new Set<UserVariable>();
+  const setUser = async (name: UserVariable, value: string) => {
     set.add(name);
     const entry = [USER_ENVIRONMENT, "/v", name, "/t", "REG_SZ", "/d", value, "/f"];
     await execFile(system32("reg.exe"), ["add", ...entry]);
   };
-  const unsetUser = async (name: string) => {
+  const unsetUser = async (name: UserVariable) => {
     if (!set.delete(name)) return;
     await execFile(system32("reg.exe"), ["delete", USER_ENVIRONMENT, "/v", name, "/f"]);
   };
@@ -161,8 +186,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     }
   };
 
-  /** The task runs `wanted`, is enabled, and `current` names the same version. */
-  const pointsAt = async (wanted: string) => {
+  const taskRuns = async (wanted: string) => {
     const task = await readTask();
     NodeAssert.ok(task, "The task is gone");
     NodeAssert.ok(task.enabled, "The task is disabled");
@@ -170,22 +194,28 @@ async function qualify(target: UpdateTarget): Promise<void> {
       task.arguments.includes(`"${programOf(wanted)}" serve`),
       `The task runs ${task.arguments}, not ${wanted}`,
     );
+  };
+  /** The task runs `wanted`, is enabled, and `current` names the same version. */
+  const pointsAt = async (wanted: string) => {
+    await taskRuns(wanted);
     NodeAssert.equal(await current(), wanted);
+  };
+  const database = NodePath.join(state, "statev2.sqlite");
+  const onDatabase = <A>(use: (db: NodeSqlite.DatabaseSync) => A, readOnly = true): A => {
+    const db = new NodeSqlite.DatabaseSync(database, { readOnly });
+    try {
+      return use(db);
+    } finally {
+      db.close();
+    }
   };
   /** The project added at the start is still there, and nothing of the update is left. */
   const settled = async (wanted: string) => {
     await answers(wanted, TRIGGER_MS);
     await until("the update to be over", async () => (await attempt()) === null || undefined);
     await pointsAt(wanted);
-    const database = new NodeSqlite.DatabaseSync(NodePath.join(state, "statev2.sqlite"), {
-      readOnly: true,
-    });
-    try {
-      const rows = database.prepare("SELECT * FROM projection_projects").all();
-      NodeAssert.ok(JSON.stringify(rows).includes("kept-project"), "The project is gone");
-    } finally {
-      database.close();
-    }
+    const rows = onDatabase((db) => db.prepare("SELECT * FROM projection_projects").all());
+    NodeAssert.ok(JSON.stringify(rows).includes("kept-project"), "The project is gone");
   };
   const ask = async (what: Parameters<typeof ownServerUpdate>[1]) => {
     const issued = await execFile(
@@ -221,53 +251,54 @@ async function qualify(target: UpdateTarget): Promise<void> {
     );
   };
 
-  /** The way back a failed update prints, done as it says. Returns whether there was a copy. */
-  const goBack = async (to: string) => {
+  /** The way back a failed update prints, done as it says. `ready` runs once the server is stopped. */
+  const goBack = async (to: string, ready: () => Promise<void>) => {
     const message = await installedNoli("update", "--check");
     const lines = message.split(/\r?\n/);
     const steps = lines.filter((line) => /^ {7}\S/.test(line)).map((line) => line.trim());
-    const rollback = lines.map((line) => /Switch back and restart: (.+)$/.exec(line)?.[1]);
-    const last = rollback.find((line) => line !== undefined);
-    NodeAssert.ok(steps[0]?.startsWith("$task ="), `No recovery steps in: ${message}`);
-    NodeAssert.ok(last, "The recovery steps have no last step");
-    const copied = !message.includes("<that copy>");
-    // Without a copy, the steps that would restore it do not apply.
-    const wanted = copied
-      ? steps
-      : steps.filter((line) => !/^(?:Copy-Item|Get-ChildItem) /.test(line));
-    const script = ["$ErrorActionPreference = 'Stop'", ...wanted, `${last} --yes`].join("\n");
-    console.log(script);
-    const file = NodePath.join(root, "recover.ps1");
-    await NodeFSP.writeFile(file, `\uFEFF${script}\nexit $LASTEXITCODE\n`);
-    const { stdout } = await execFile(
-      windowsPowerShellPath(process.env),
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file],
-      { env, timeout: 300_000 },
-    );
-    console.log(stdout.trim());
+    const [stop, restore] = steps;
+    const back = lines.flatMap((line) => /Switch back and restart: (.+)$/.exec(line)?.[1] ?? []);
+    if (!stop?.startsWith("$task =")) throw new Error(`No recovery steps in: ${message}`);
+    if (!restore?.startsWith("Copy-Item ")) throw new Error("The steps restore no copy");
+    NodeAssert.equal(back.length, 1, "The steps do not switch back");
+    const paste = async (line: string) => {
+      console.log(`PS> ${line}`);
+      const file = NodePath.join(root, "recover.ps1");
+      await NodeFSP.writeFile(file, `\uFEFF${line}\nif (-not $?) { exit 1 }\n`);
+      const { stdout } = await execFile(
+        windowsPowerShellPath(process.env),
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file],
+        { env, timeout: 300_000 },
+      );
+      console.log(stdout.trim());
+    };
+    await paste(stop);
+    await paste(restore);
+    await ready();
+    await paste(`${back[0]} --yes`);
     await settled(to);
   };
   /** From the new version back to `to`, whose database a newer one may have migrated. */
   const rollBack = async (to: string, since: number) => {
-    const copies = (await NodeFSP.readdir(state)).filter((name) =>
-      /^statev2\.sqlite\.pre-migration-v\d+$/.test(name),
-    );
-    const database = NodePath.join(state, "statev2.sqlite");
-    for (const name of copies) {
-      const copy = NodePath.join(state, name);
-      if ((await NodeFSP.stat(copy)).mtimeMs < since) continue;
+    const copies: Array<{ readonly path: string; readonly time: number }> = [];
+    for (const name of await NodeFSP.readdir(state)) {
+      if (!/^statev2\.sqlite\.pre-migration-v\d+$/.test(name)) continue;
+      const path = NodePath.join(state, name);
+      const time = (await NodeFSP.stat(path)).mtimeMs;
+      if (time >= since) copies.push({ path, time });
+    }
+    // The first one is from before anything was migrated.
+    const [copy] = copies.toSorted((a, b) => a.time - b.time);
+    if (copy !== undefined) {
       await powershell(
-        `Disable-ScheduledTask '${taskName}' | Out-Null; Stop-ScheduledTask '${taskName}'`,
+        `Disable-ScheduledTask '${taskName}' | Out-Null; Stop-ScheduledTask '${taskName}'; while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object Path -eq '${programOf(version)}') { Start-Sleep 1 }`,
+        180_000,
       );
-      await until("the server to stop", async () =>
-        running().then(
-          () => undefined,
-          () => true,
-        ),
-      );
-      await NodeFSP.copyFile(copy, database);
-      for (const suffix of ["-wal", "-shm"])
+      await NodeFSP.copyFile(copy.path, database);
+      for (const suffix of ["-wal", "-shm"]) {
         await NodeFSP.rm(`${database}${suffix}`, { force: true });
+      }
+      await NodeFSP.rm(copy.path);
     }
     await installedNoli("update", "--rollback", "--yes");
     await settled(to);
@@ -282,6 +313,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     console.log(`--- passed in ${Math.round((Date.now() - started) / 1000)} s`);
   };
 
+  let passedReport: Record<string, unknown> | undefined;
   try {
     feed = await serveRelease({
       target,
@@ -290,8 +322,10 @@ async function qualify(target: UpdateTarget): Promise<void> {
       assets: NodePath.join(root, "assets"),
     });
     env = { ...env, ...feed.env };
-    for (const [name, value] of Object.entries({ NOLI_HOME: home, ...feed.env })) {
-      await setUser(name, value);
+    await setUser("NOLI_HOME", home);
+    for (const name of USER_VARIABLES) {
+      const value = feed.env[name];
+      if (value !== undefined) await setUser(name, value);
     }
     await NodeFSP.mkdir(project, { recursive: true });
     const unpacked = NodePath.join(root, "Downloads");
@@ -302,17 +336,24 @@ async function qualify(target: UpdateTarget): Promise<void> {
     const from = (await noli(download, "--version")).trim().replace("noli v", "");
     NodeAssert.notEqual(from, version, "The older archive is the release");
 
-    await scenario("noli.exe install", async () => {
-      await noli(download, "install");
-      await answers(from, UPDATE_MS);
-      await installedNoli("project", "add", project);
-      await settled(from);
-      // The command on the PATH, and the same version again while it runs.
-      const { stdout } = await execFile(system32("cmd.exe"), ["/d", "/c", command, "--version"]);
-      NodeAssert.equal(stdout.trim(), `noli v${from}`);
-      await noli(download, "install");
-      await settled(from);
-    });
+    await scenario(
+      "noli.exe install, over a service that ran from the unpacked folder",
+      async () => {
+        // How Noli 0.2.1 and older run on Windows.
+        await noli(download, "service", "install");
+        await answers(from, UPDATE_MS);
+        NodeAssert.ok((await readTask())?.arguments.includes(download), "It runs from elsewhere");
+        await noli(download, "install");
+        await answers(from, UPDATE_MS);
+        await installedNoli("project", "add", project);
+        await settled(from);
+        // The command on the PATH, and the same version again while it runs.
+        const { stdout } = await execFile(system32("cmd.exe"), ["/d", "/c", command, "--version"]);
+        NodeAssert.equal(stdout.trim(), `noli v${from}`);
+        await noli(download, "install");
+        await settled(from);
+      },
+    );
 
     const updated = async () => {
       const since = Date.now();
@@ -342,10 +383,12 @@ async function qualify(target: UpdateTarget): Promise<void> {
           UPDATE_MS,
         );
         await unsetUser("NOLI_UPDATE_QUALIFICATION_AFTER");
-        console.log(`It left the attempt at ${left.phase}`);
+        // Killed where it was meant to be, or this proves something else.
+        NodeAssert.equal(left.phase, step === "ended" ? "restarting" : "swapping");
+        NodeAssert.equal(await current(), version);
+        await taskRuns(step === "switched" ? from : version);
         // Until the old server is ended it keeps running; after that the trigger starts the new one.
         await answers(step === "ended" ? version : from, TRIGGER_MS);
-        NodeAssert.ok((await readTask())?.enabled, "The task is disabled");
         if (step !== "ended") {
           await installedNoli("update", "--resolve");
           await pointsAt(version);
@@ -356,8 +399,21 @@ async function qualify(target: UpdateTarget): Promise<void> {
       });
     }
 
+    await scenario("a way back that is killed midway", async () => {
+      const since = await updated();
+      env = { ...env, NOLI_UPDATE_QUALIFICATION_AFTER: "exit:back" };
+      await NodeAssert.rejects(installedNoli("update", "--rollback", "--yes"));
+      env = { ...env, NOLI_UPDATE_QUALIFICATION_AFTER: undefined };
+      await taskRuns(from);
+      NodeAssert.equal(await current(), version);
+      NodeAssert.ok(await attempt(), "Nothing tells that it was interrupted");
+      await rollBack(from, since);
+    });
+
     await scenario("an updater slower than the task's trigger", async () => {
       const since = Date.now();
+      const result = NodePath.join(root, "result.txt");
+      await setUser("NOLI_UPDATE_QUALIFICATION_RESULT", result);
       await setUser("NOLI_UPDATE_QUALIFICATION_AFTER", "wait:ended");
       await requestUpdate();
       await answers(version, UPDATE_MS);
@@ -370,6 +426,9 @@ async function qualify(target: UpdateTarget): Promise<void> {
         1_000,
       );
       await unsetUser("NOLI_UPDATE_QUALIFICATION_AFTER");
+      await unsetUser("NOLI_UPDATE_QUALIFICATION_RESULT");
+      // The server that is up would hide that the updater itself failed.
+      NodeAssert.equal(await NodeFSP.readFile(result, "utf8"), `${from} ${version} true`);
       await settled(version);
       await rollBack(from, since);
     });
@@ -385,20 +444,36 @@ async function qualify(target: UpdateTarget): Promise<void> {
         UPDATE_MS,
         1_000,
       );
-      await unsetUser("NOLI_PORT");
       await unsetUser("NOLI_UPDATE_QUALIFICATION_HEALTH_SECONDS");
-      await goBack(from);
+      // It gave up before it could migrate anything, so this stands in for the copy it would have
+      // taken and for what it would have changed after that.
+      const copy = `${database}.pre-migration-v999999`;
+      onDatabase((db) => {
+        db.prepare("VACUUM INTO ?").run(copy);
+        db.exec("CREATE TABLE changed_by_the_new_version (id INTEGER)");
+      }, false);
+      await goBack(from, () => unsetUser("NOLI_PORT"));
+      const changed = onDatabase((db) =>
+        db
+          .prepare("SELECT name FROM sqlite_schema WHERE name = 'changed_by_the_new_version'")
+          .all(),
+      );
+      NodeAssert.deepEqual(changed, [], "The copy was not restored");
     });
 
     NodeAssert.deepEqual(feed.violations, [], "The updater sent an unexpected request");
     const sha = (await digest(NodePath.resolve(candidate))).toString("hex");
     NodeAssert.equal(sha, feed.sha, "The release file changed");
-    await NodeFSP.writeFile(
-      reportPath,
-      `${JSON.stringify({ target, asset, sha256: sha, fromVersion: from, version, passed, feed: feed.requests, result: "passed" })}\n`,
-      { flag: "wx" },
-    );
-    console.log(`\nQualified ${asset} (${sha}): ${from} -> ${version}`);
+    passedReport = {
+      target,
+      asset,
+      sha256: sha,
+      fromVersion: from,
+      version,
+      passed,
+      feed: feed.requests,
+      result: "passed",
+    };
   } catch (error) {
     const show = (name: string, value: unknown) =>
       console.error(`--- ${name}\n${typeof value === "string" ? value : JSON.stringify(value)}`);
@@ -415,18 +490,25 @@ async function qualify(target: UpdateTarget): Promise<void> {
     throw error;
   } finally {
     feed?.close();
+    const failures: Array<unknown> = [];
+    const clean = (work: Promise<unknown>) => work.catch((error) => failures.push(error));
     // Deleting while iterating a set is well defined: each name comes up once.
-    for (const name of set) await unsetUser(name).catch(console.error);
+    for (const name of set) await clean(unsetUser(name));
     const program = await current().then(programOf, () => null);
-    if (program !== null && NodeFS.existsSync(program)) {
-      await noli(program, "service", "uninstall").catch(console.error);
+    if (program !== null && (await exists(program))) {
+      await clean(noli(program, "service", "uninstall"));
     }
-    const remove = (path: string) =>
-      NodeFSP.rm(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }).catch(
-        console.error,
+    for (const path of [lib, command, root]) {
+      await clean(
+        NodeFSP.rm(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }),
       );
-    for (const path of [lib, command, root]) await remove(path);
+    }
+    for (const failure of failures) console.error("--- cleanup failed\n", failure);
+    if (failures.length > 0) passedReport = undefined;
   }
+  NodeAssert.ok(passedReport, "The cleanup failed, so this run does not count");
+  await NodeFSP.writeFile(reportPath, `${JSON.stringify(passedReport)}\n`, { flag: "wx" });
+  console.log(`\nQualified ${asset}: ${String(passedReport.fromVersion)} -> ${version}`);
 }
 
 const target = values.target ?? "";

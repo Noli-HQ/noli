@@ -169,8 +169,6 @@ interface FixtureOptions {
   readonly executable?: "installed" | "elsewhere" | "package";
   /** The system the server runs on; the release has a package for each. */
   readonly system?: "linux" | "darwin" | "win32";
-  /** Task Scheduler refuses to change the task. */
-  readonly taskRefused?: boolean;
   readonly policy?: ManagedPolicyDocument;
 }
 
@@ -318,6 +316,7 @@ async function fixture(options: FixtureOptions = {}) {
   const current = () => currentOf(lib);
   /** The version whose program the scheduled task runs. */
   const task = { version: "1.0.0" };
+  const scheduler = { refuses: false };
   const versionAt = (executablePath: string) => NodePath.basename(NodePath.dirname(executablePath));
   const userService: UserService.UserService["Service"] = {
     install: Effect.sync(() => {
@@ -345,20 +344,15 @@ async function fixture(options: FixtureOptions = {}) {
     ...(windows
       ? {
           task: {
+            managed: Effect.succeed(true),
             register: (executablePath) =>
               Effect.suspend(() => {
                 calls.push(`register ${versionAt(executablePath)}`);
-                if (options.taskRefused === true) return refused;
+                if (scheduler.refuses) return refused;
                 task.version = versionAt(executablePath);
                 return Effect.void;
               }),
-            install: (executablePath) =>
-              Effect.sync(() => {
-                calls.push(`install ${versionAt(executablePath)}`);
-                task.version = served.version = versionAt(executablePath);
-                return { manager: "schtasks", unitPath: "", replaced: true, lingerOff: false };
-              }),
-            stop: Effect.void,
+            install: () => Effect.die("only noli.exe install and the service command use it"),
             runOnce: (executablePath, args) =>
               Effect.sync(() => void detached.push([versionAt(executablePath), ...args])),
           } satisfies UserService.WindowsTaskControl,
@@ -447,7 +441,7 @@ async function fixture(options: FixtureOptions = {}) {
       yield* Effect.promise(() => ended.promise);
       return yield* updates.meshStatus;
     });
-  return { home, lib, baseDir, calls, detached, provide, comeUp, feed, checked, task };
+  return { home, lib, baseDir, calls, detached, provide, comeUp, feed, checked, task, scheduler };
 }
 
 const listing = (lib: string) => NodeFS.readdirSync(lib).toSorted();
@@ -925,9 +919,10 @@ describe("HeadlessUpdate on Windows", () => {
 
   it.live("changes nothing when the task cannot be changed", () =>
     Effect.gen(function* () {
-      const { lib, calls, provide } = yield* Effect.promise(() =>
-        fixture({ system: "win32", taskRefused: true }),
+      const { lib, calls, provide, scheduler } = yield* Effect.promise(() =>
+        fixture({ system: "win32" }),
       );
+      scheduler.refuses = true;
       const error = yield* provide((updates) => update(updates).pipe(Effect.flip));
       expect(error).toMatchObject({ _tag: "HeadlessUpdateTaskError" });
       expect(calls).toEqual(["register 2.0.0"]);
@@ -936,22 +931,22 @@ describe("HeadlessUpdate on Windows", () => {
     }),
   );
 
-  // Otherwise the task runs the old version for good, while every check finds nothing newer.
+  // Otherwise the task runs one version for good, while every check looks at the other.
   it.live("makes the task follow current when an update that ended early is settled", () =>
     Effect.gen(function* () {
       const { lib, calls, provide, task } = yield* Effect.promise(() =>
         fixture({ system: "win32" }),
       );
       installVersion(lib, "2.0.0", true);
-      const interrupt = () => {
-        NodeFS.writeFileSync(NodePath.join(lib, "current"), "2.0.0\n");
+      const interrupted = (from: string, to: string, current: string) => {
+        NodeFS.writeFileSync(NodePath.join(lib, "current"), `${current}\n`);
         NodeFS.writeFileSync(
           NodePath.join(lib, "update-attempt.json"),
           JSON.stringify({
             schema: 1,
             attemptId: "a",
-            from: "1.0.0",
-            to: "2.0.0",
+            from,
+            to,
             phase: "swapping",
             pid: DEAD_PID,
             startedAt: "2026-01-01T00:00:00.000Z",
@@ -959,7 +954,7 @@ describe("HeadlessUpdate on Windows", () => {
           }),
         );
       };
-      interrupt();
+      interrupted("1.0.0", "2.0.0", "2.0.0");
       const { unresolved } = yield* provide((updates) => updates.status);
       const steps = unresolved!.message.split("\n");
       // Its trigger would start the new version while someone restores the database.
@@ -970,12 +965,38 @@ describe("HeadlessUpdate on Windows", () => {
       expect(calls).toEqual(["register 2.0.0"]);
       expect(listing(lib)).not.toContain("update-attempt.json");
 
-      interrupt();
-      const back = yield* provide((updates) => updates.rollback(() => Effect.void));
+      // Going back stopped after the task was changed, and the older server runs already.
+      interrupted("2.0.0", "1.0.0", "2.0.0");
+      const running = yield* provide(
+        (updates) => updates.settleLateStart.pipe(Effect.andThen(updates.meshStatus)),
+        "1.0.0",
+      );
+      expect(running).toMatchObject({ canUpdate: false, attempt: { phase: "interrupted" } });
+      const back = yield* provide((updates) => updates.rollback(() => Effect.void), "2.0.0");
       expect(back).toEqual({ from: "2.0.0", to: "1.0.0", restarted: true });
       expect(task.version).toBe("1.0.0");
       expect(currentOf(lib)).toBe("1.0.0");
       expect(listing(lib)).not.toContain("update-attempt.json");
+    }),
+  );
+
+  it.live("goes back with the task first, and changes nothing when that fails", () =>
+    Effect.gen(function* () {
+      const { lib, calls, provide, scheduler } = yield* Effect.promise(() =>
+        fixture({ system: "win32" }),
+      );
+      const back = (updates: HeadlessUpdate.HeadlessUpdate["Service"]) =>
+        updates.rollback(() => Effect.void);
+      scheduler.refuses = true;
+      expect(yield* provide((updates) => Effect.flip(back(updates)))).toMatchObject({
+        _tag: "HeadlessUpdateTaskError",
+      });
+      expect(currentOf(lib)).toBe("1.0.0");
+      expect(listing(lib)).not.toContain("update-attempt.json");
+      scheduler.refuses = false;
+      expect(yield* provide(back)).toMatchObject({ from: "1.0.0", to: "0.9.0" });
+      expect(calls).toEqual(["register 0.9.0", "register 0.9.0", "restart"]);
+      expect(currentOf(lib)).toBe("0.9.0");
     }),
   );
 

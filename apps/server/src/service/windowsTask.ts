@@ -28,6 +28,16 @@ const serverTriggers = (userSid: string) => [
   `  </Triggers>`,
 ];
 
+const taskArguments = (executablePath: string, args: ReadonlyArray<string>) =>
+  `<Arguments>${escapeXmlText(["--headless", executablePath, ...args].map(quoteArgument).join(" "))}</Arguments>`;
+
+/** Whether a registered definition, as `schtasks /Query /XML` prints it, runs this program. */
+export const windowsTaskRuns = (
+  definition: string,
+  executablePath: string,
+  args: ReadonlyArray<string>,
+) => definition.includes(taskArguments(executablePath, args));
+
 // conhost hides the console window, but reports exit code 0, so restart-on-failure never fires: the
 // repeating trigger starts a stopped server within a minute instead. LeastPrivilege keeps an
 // administrator's server unelevated, as Noli Mesh requires. Priority 5 is normal; the default is lower.
@@ -64,7 +74,7 @@ export const renderWindowsTask = (input: {
     `  <Actions Context="Author">`,
     `    <Exec>`,
     `      <Command>${escapeXmlText(input.conhostPath)}</Command>`,
-    `      <Arguments>${escapeXmlText(["--headless", input.executablePath, ...input.args].map(quoteArgument).join(" "))}</Arguments>`,
+    `      ${taskArguments(input.executablePath, input.args)}`,
     `      <WorkingDirectory>${escapeXmlText(input.homeDir)}</WorkingDirectory>`,
     `    </Exec>`,
     `  </Actions>`,

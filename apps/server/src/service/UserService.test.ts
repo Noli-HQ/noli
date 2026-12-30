@@ -292,6 +292,8 @@ describe("UserService on Windows", () => {
     input: {
       registered: string | null;
       state?: string;
+      /** Task Scheduler takes the definition, and the command fails all the same. */
+      createTimesOut?: boolean;
       packaged?: boolean;
       /** Prepares the home before the service is used. */
       home?: (home: string) => void;
@@ -311,11 +313,14 @@ describe("UserService on Windows", () => {
         if (verb === "/Query") {
           return input.registered === null
             ? { ...output(), code: ChildProcessSpawner.ExitCode(0x80070002) }
-            : output(`<Task><Description>${input.registered}</Description></Task>`);
+            : output(definition || `<Task><Description>${input.registered}</Description></Task>`);
         }
         const file = rest[rest.indexOf("/XML") + 1];
         if (verb === "/Create") definition = NodeFS.readFileSync(file!, "utf16le");
         if (verb === "/End") input.ended?.(home);
+        if (verb === "/Create" && input.createTimesOut === true) {
+          return { ...output(), code: ChildProcessSpawner.ExitCode(1) };
+        }
         calls.push(request.args.filter((arg) => arg !== file || verb !== "/Create").join(" "));
         return output();
       });
@@ -439,6 +444,15 @@ describe("UserService on Windows", () => {
         (s) => s.install,
       );
       expect(definition).toContain(`${NodePath.join("noli", "2.0.0", "noli.exe")}" serve`);
+    }),
+  );
+
+  it.effect("reads the task before it calls a failed change a failure", () =>
+    Effect.gen(function* () {
+      const timedOut = yield* withTask({ registered: MARKER, createTimesOut: true }, (s) =>
+        s.task!.register(NOLI),
+      );
+      expect(timedOut.definition).toContain("noli.exe");
     }),
   );
 

@@ -3,8 +3,11 @@
  * names the one that runs. `current` is a link; on Windows it is a file holding the name, because a
  * link needs extra rights there and a junction cannot be replaced in one step.
  */
+import * as NodeOS from "node:os";
+
 import { isWindowsRenameLock, writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,8 +22,8 @@ import { isProcessAlive } from "../serverRuntimeState.ts";
 const LOCK_FILE = "update.lock";
 /** A folder name `install.sh` accepts as a version. */
 const VERSION_NAME = /^[0-9A-Za-z+-][0-9A-Za-z.+-]*$/;
-/** Folders on their way in or out, which a crash can leave behind. */
-const LEFTOVER = /^\.(?:install|replaced|removed)-/;
+/** A version folder on its way in or out, named after its version and the process that moved it. */
+const LEFTOVER = /^\.(?:install|replaced|removed)-\d+\.\d+\.\d+(?:[+-][0-9A-Za-z.+-]+)?\.\d+$/;
 
 /** `~/.local/lib/noli/update.lock`: the `noli update` that runs now, from download to health check. */
 const UpdateLock = Schema.Struct({ pid: Schema.Int, to: Schema.String });
@@ -108,6 +111,14 @@ export const makeVersionFolders = Effect.gen(function* () {
   const path = yield* Path.Path;
   const homeDir = yield* HostProcess.HomeDirectory;
   const windows = (yield* HostProcess.Platform) === "win32";
+  const bootedAt = (yield* Clock.currentTimeMillis) - NodeOS.uptime() * 1000;
+
+  /**
+   * Whether the process that wrote a record still runs. Windows gives ids away again quickly, so
+   * after a restart of the machine another program may have it.
+   */
+  const stillRuns = (pid: number, writtenAt: number) =>
+    (!windows || writtenAt >= bootedAt) && isProcessAlive(pid);
 
   const libDir = path.join(homeDir, ".local", "lib", "noli");
   const currentPath = path.join(libDir, "current");
@@ -131,7 +142,8 @@ export const makeVersionFolders = Effect.gen(function* () {
   const versionOf = Effect.fnUntraced(function* (file: string) {
     const realLib = yield* fs.realPath(libDir).pipe(Effect.option);
     if (Option.isNone(realLib)) return null;
-    const parts = path.relative(realLib.value, file).split(path.sep);
+    const real = yield* fs.realPath(file).pipe(Effect.orElseSucceed(() => file));
+    const parts = path.relative(realLib.value, real).split(path.sep);
     const [version, name] = parts;
     const named = windows ? name?.toLowerCase() : name;
     return parts.length === 2 &&
@@ -239,12 +251,15 @@ export const makeVersionFolders = Effect.gen(function* () {
   });
 
   /** The update lock, when the process holding it still runs. */
-  const lockHolder = fs.readFileString(lockPath).pipe(
-    Effect.option,
-    Effect.map((text) =>
-      Option.flatMap(text, decodeLock).pipe(Option.filter((lock) => isProcessAlive(lock.pid))),
-    ),
-  );
+  const lockHolder = Effect.gen(function* () {
+    const lock = Option.flatMap(yield* fs.readFileString(lockPath).pipe(Effect.option), decodeLock);
+    const written = (yield* fs.stat(lockPath).pipe(Effect.option)).pipe(
+      Option.flatMap((info) => info.mtime),
+    );
+    return Option.filter(lock, ({ pid }) =>
+      stillRuns(pid, Option.match(written, { onNone: () => bootedAt, onSome: Number })),
+    );
+  });
 
   const takeLock = Effect.fn("VersionFolders.takeLock")(function* (to: string) {
     const contents = `${encodeLock({ pid: process.pid, to })}\n`;
@@ -306,6 +321,7 @@ export const makeVersionFolders = Effect.gen(function* () {
     installed,
     place,
     prune,
+    stillRuns,
     lockHolder,
     withLock,
   };

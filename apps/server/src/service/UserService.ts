@@ -24,6 +24,7 @@ import {
   WINDOWS_TASK_DISABLED,
   WINDOWS_TASK_RUNNING,
   windowsTaskName,
+  windowsTaskRuns,
   windowsTaskStateScript,
   windowsUpdateTaskName,
 } from "./windowsTask.ts";
@@ -304,12 +305,12 @@ export class UserService extends Context.Service<
  * Windows cannot replace a program that runs.
  */
 export interface WindowsTaskControl {
+  /** Whether Noli's own task is registered, without asking whether it runs. */
+  readonly managed: Effect.Effect<boolean, UserServiceError>;
   /** Makes the task run this program from its next start on. A server that runs is not touched. */
   readonly register: (executablePath: string) => Effect.Effect<void, UserServiceError>;
   /** `register`, then a restart into that program. */
   readonly install: (executablePath: string) => Effect.Effect<InstalledService, UserServiceError>;
-  /** Ends the server and waits for it. The task starts it again within a minute. */
-  readonly stop: Effect.Effect<void, UserServiceError>;
   /** Runs a command once in a task of its own, which ending the server's task does not end. */
   readonly runOnce: (
     executablePath: string,
@@ -408,7 +409,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
     }
     const unit: UnitState =
       code !== 0 ? "absent" : stdout.includes(MANAGED_MARKER) ? "managed" : "unmanaged";
-    return { userSid, taskName, unit };
+    return { userSid, taskName, unit, definition: stdout };
   });
 
   const taskState = (taskName: string) =>
@@ -431,15 +432,19 @@ const makeWindowsService = Effect.fnUntraced(function* (
    * server before this looks, so a home held by a new owner is a stopped server too.
    */
   const stop = Effect.fnUntraced(function* (taskName: string) {
+    const recorded = yield* owner;
     // A server that still migrates has not written its own record; the one there may be a crash's.
-    const before = (yield* owner).pipe(Option.filter(({ pid }) => isProcessAlive(pid)));
+    const oldServer = Option.filter(recorded, ({ pid }) => isProcessAlive(pid));
+    const recordedOwner = Option.getOrUndefined(recorded)?.ownerId;
     yield* run(schtasks("stopping the service", "/End", taskName, [], true));
     yield* options.onEnded ?? Effect.void;
     const stopped = yield* Effect.gen(function* () {
       if (!isServerOwnershipHeld(serverRuntimeStatePath)) return true;
-      if (Option.isNone(before)) return false;
-      if (!isProcessAlive(before.value.pid)) return true;
-      return Option.exists(yield* owner, ({ ownerId }) => ownerId !== before.value.ownerId);
+      if (Option.exists(oldServer, ({ pid }) => !isProcessAlive(pid))) return true;
+      return Option.exists(
+        yield* owner,
+        ({ ownerId, pid }) => ownerId !== recordedOwner && isProcessAlive(pid),
+      );
     }).pipe(
       Effect.repeat({ until: (done) => done, schedule: Schedule.spaced("250 millis") }),
       Effect.timeoutOption(STOP_TIMEOUT),
@@ -462,7 +467,11 @@ const makeWindowsService = Effect.fnUntraced(function* (
 
   const create = Effect.fnUntraced(
     function* (taskName: string, definition: string) {
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "noli-service-" });
+      // A scanner may still read the file; that must not end an update between two steps.
+      const directory = yield* Effect.acquireRelease(
+        fs.makeTempDirectory({ prefix: "noli-service-" }),
+        (path) => fs.remove(path, { recursive: true }).pipe(Effect.ignore),
+      );
       const file = path.join(directory, "task.xml");
       yield* fs.writeFile(file, encodeWindowsTask(definition));
       yield* run(
@@ -492,7 +501,18 @@ const makeWindowsService = Effect.fnUntraced(function* (
       conhostPath: windowsSystem32Path(environment, "conhost.exe"),
       homeDir,
     });
-    yield* create(taskName, definition);
+    yield* create(taskName, definition).pipe(
+      Effect.catch((error) =>
+        // A command that ran out of time may have done it all the same.
+        inspectTask(nameOf).pipe(
+          Effect.flatMap((now) =>
+            windowsTaskRuns(now.definition, task.executablePath, task.args)
+              ? Effect.void
+              : Effect.fail(error),
+          ),
+        ),
+      ),
+    );
     return { taskName, replaced: unit === "managed" };
   });
   const registerServer = (executablePath: string) =>
@@ -564,6 +584,10 @@ const makeWindowsService = Effect.fnUntraced(function* (
       Effect.withSpan("UserService.restart"),
     ),
     task: {
+      managed: inspectTask(windowsTaskName).pipe(
+        Effect.map(({ unit }) => unit === "managed"),
+        Effect.withSpan("UserService.task.managed"),
+      ),
       register: (executablePath) =>
         registerServer(executablePath).pipe(
           Effect.asVoid,
@@ -571,7 +595,6 @@ const makeWindowsService = Effect.fnUntraced(function* (
         ),
       install: (executablePath) =>
         installProgram(executablePath).pipe(Effect.withSpan("UserService.task.install")),
-      stop: requireManaged.pipe(Effect.flatMap(stop), Effect.withSpan("UserService.task.stop")),
       runOnce: Effect.fn("UserService.task.runOnce")(function* (executablePath, args) {
         const { taskName } = yield* register(windowsUpdateTaskName, "Updates Noli.", {
           executablePath,

@@ -41,7 +41,7 @@ const installCommand = Command.make("install").pipe(
           LOG_HINTS[result.manager],
           ...(result.manager === "schtasks"
             ? [
-                "It runs while you are signed in to Windows, from the folder this noli.exe is in. If you move the folder, run this again.",
+                "It runs while you are signed in to Windows. A Noli that was unpacked but not installed runs from its own folder and cannot update itself: run its noli.exe install instead.",
               ]
             : []),
           ...(result.lingerOff

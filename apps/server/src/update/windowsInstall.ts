@@ -27,7 +27,7 @@ const COMMAND_MARKER = "rem Managed by Noli (noli.exe install). Do not edit.";
 const NOLI_COMMAND = [
   "@echo off",
   COMMAND_MARKER,
-  "setlocal",
+  "setlocal DisableDelayedExpansion",
   'set "NOLI_CURRENT="',
   String.raw`set /p NOLI_CURRENT=<"%~dp0..\lib\noli\current"`,
   String.raw`endlocal & "%~dp0..\lib\noli\%NOLI_CURRENT%\noli.exe" %*`,
@@ -100,11 +100,12 @@ export const installThisFolder = Effect.fn("windowsInstall.installThisFolder")(f
   ) {
     return yield* new HeadlessInstallRefusedError({ path: command });
   }
-  const isLink = yield* fs.readLink(folders.libDir).pipe(
-    Effect.as(true),
-    Effect.orElseSucceed(() => false),
-  );
-  if (isLink) return yield* new HeadlessInstallRefusedError({ path: folders.libDir });
+  // Writing through a link would change a file somewhere else.
+  for (const place of [folders.libDir, folders.currentPath, command]) {
+    if (Option.isSome(yield* fs.readLink(place).pipe(Effect.option))) {
+      return yield* new HeadlessInstallRefusedError({ path: place });
+    }
+  }
   const previous = yield* folders.readCurrent;
   if (previous === null && (yield* exists(folders.currentPath))) {
     return yield* new HeadlessInstallRefusedError({ path: folders.currentPath });
@@ -135,8 +136,15 @@ export const installThisFolder = Effect.fn("windowsInstall.installThisFolder")(f
         .copy(source, staging, { overwrite: true })
         .pipe(Effect.mapError(fileError("copy", source)));
       yield* checkVersion(path.join(staging, folders.program), version);
-      if (installed && (yield* userService.status).unit === "managed") yield* task.stop;
-      yield* folders.place(staging, version);
+      if (!installed || input.skipService || !(yield* task.managed)) {
+        return yield* folders.place(staging, version);
+      }
+      // The service runs from the unpacked folder meanwhile, so that it has a program to start
+      // whatever happens to this one.
+      yield* task.install(executablePath);
+      yield* folders
+        .place(staging, version)
+        .pipe(Effect.tapError(() => task.install(folders.executable(version)).pipe(Effect.ignore)));
     }).pipe(
       Effect.ensuring(fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore)),
     );

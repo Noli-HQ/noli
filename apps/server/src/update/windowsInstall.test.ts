@@ -110,19 +110,25 @@ describe("noli.exe install", () => {
       const { lib, command, task, install, read } = machine();
       for (const older of ["0.0.1", "0.0.2"]) writeBuild(NodePath.join(lib, older), older);
       NodeFS.writeFileSync(NodePath.join(lib, "current"), "0.0.2\n");
+      // One a crash left, and one Noli knows nothing about.
+      for (const name of [".removed-0.0.0.12", ".install-backup"]) {
+        NodeFS.mkdirSync(NodePath.join(lib, name));
+      }
       yield* install();
       expect(read(NodePath.join(lib, "current")).trim()).toBe(version);
       expect(read(NodePath.join(lib, version, "client", "index.html"))).toBe("client");
       expect(read(command)).toContain(String.raw`"%~dp0..\lib\noli\%NOLI_CURRENT%\noli.exe" %*`);
       expect(task.version).toBe(version);
-      expect(NodeFS.readdirSync(lib).toSorted()).toEqual([version, "0.0.2", "current"].toSorted());
+      expect(NodeFS.readdirSync(lib).toSorted()).toEqual(
+        [version, "0.0.2", "current", ".install-backup"].toSorted(),
+      );
     }),
   );
 
   // Windows cannot replace the folder of a program that runs.
   it.live("stops the server only to replace files of its version that differ", () =>
     Effect.gen(function* () {
-      const { lib, download, calls, install, read } = machine();
+      const { lib, download, calls, task, install, read } = machine();
       const restarted = ["/Create", "/End", "/Run"];
       yield* install();
       yield* install();
@@ -130,7 +136,9 @@ describe("noli.exe install", () => {
       expect(calls).toEqual(["/Create", "/Run", ...restarted, ...restarted]);
       writeBuild(download, version, "# rebuilt\n");
       yield* install();
-      expect(calls.slice(8)).toEqual(["/End", ...restarted]);
+      // The task runs the unpacked copy while the installed one is replaced.
+      expect(calls.slice(8)).toEqual([...restarted, ...restarted]);
+      expect(task.version).toBe(version);
       expect(read(NodePath.join(lib, version, "noli.exe"))).toContain("# rebuilt");
     }),
   );
