@@ -400,15 +400,16 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
       const helper = yield* control.status.pipe(Effect.orElseSucceed(() => null));
       if (!gateway.enabled()) return;
       if (
-        helper?.enabled &&
-        helper.state === "online" &&
-        helper.share_api === 1 &&
+        MeshControl.isTailscaleTransportOnline(helper) &&
+        helper?.share_api === 1 &&
         helper.tailnet
       ) {
         if (helper.instance_id !== row.gateway || helper.tailnet !== row.tailnet) break;
         const now = yield* Clock.currentTimeMillis;
         onlineSince ??= now;
-        const discovered = helper.peers.some((p) => p.instance_id === row.machine && p.online);
+        const discovered = helper.peers.some(
+          (p) => p.instance_id === row.machine && MeshControl.isPeerTailscaleOnline(helper, p),
+        );
         const code = yield* shareRequest(
           control,
           row.machine,
@@ -502,7 +503,11 @@ export const makeRemote = Effect.fn("RemoteShares.make")(function* (
               gateway.helperChanges.pipe(
                 Stream.runForEach((status) => {
                   const current = new Set(
-                    status?.peers.filter((p) => p.online).map((p) => p.instance_id),
+                    status
+                      ? status.peers
+                          .filter((p) => MeshControl.isPeerTailscaleOnline(status, p))
+                          .map((p) => p.instance_id)
+                      : [],
                   );
                   if (previous)
                     for (const key of current) if (!previous.has(key)) newlyOnline.add(key);

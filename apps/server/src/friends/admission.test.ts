@@ -123,7 +123,7 @@ it.effect("disabling waits for confirmed cleanup and reports a failed shutdown",
       controllers: [],
       pairings: [],
     };
-    const close = (state: "off" | "unavailable") =>
+    const close = (state: "off" | "unsupported" | "unavailable") =>
       stopEntrance(
         {
           status: Effect.succeed({ ...status, friends: { state: "on" as const } }),
@@ -136,6 +136,7 @@ it.effect("disabling waits for confirmed cleanup and reports a failed shutdown",
         true,
       );
     yield* close("off");
+    yield* close("unsupported");
     assert.equal((yield* Effect.flip(close("unavailable")))._tag, "FriendsError");
     yield* stopEntrance(
       {
@@ -855,6 +856,79 @@ it.effect(
       yield* TestClock.adjust("50 millis");
       assert.equal(friendsOnCalls, 2);
       assert.equal((yield* SubscriptionRef.get(entrance)).state, "needs_login");
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it.effect(
+  "handles IPC 9 unsupported Funnel distinctly for Headscale vs unenrolled LAN-only machines",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      let friendsOnCalls = 0;
+      let loginCalls = 0;
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.sync(() => {
+              friendsOnCalls += 1;
+              return friendsHelperBase();
+            }),
+          request: () =>
+            Effect.sync(() => {
+              loginCalls += 1;
+              return null;
+            }),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        entrance,
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      // 1. LAN-only with Tailscale unenrolled (`control_url === ""`) + explicit loginRequested
+      // triggers interactive `login` instead of getting stuck in `unsupported`.
+      const lanOnlyUnsupported: MeshControl.HelperStatus = {
+        ...friendsHelperBase({ enabled: true, state: "online", friends: { state: "unsupported" } }),
+        ipc_version: 9,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          control_url: "",
+          auth_url: null,
+          error: null,
+        },
+        lan: { enabled: true, state: "online", port: 7443, error: null },
+      };
+      yield* Queue.offer(updates, { helper: lanOnlyUnsupported, friendsSeq: 1 });
+      yield* TestClock.adjust("50 millis");
+      assert.equal(loginCalls, 1);
+      assert.equal(friendsOnCalls, 0);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "starting");
+
+      // 2. Headscale (`control_url !== ""`) publishes terminal `unsupported` without `friends_on` or `login`.
+      const headscaleUnsupported: MeshControl.HelperStatus = {
+        ...friendsHelperBase({ enabled: true, state: "online", friends: { state: "unsupported" } }),
+        ipc_version: 9,
+        tailscale: {
+          enabled: true,
+          state: "online",
+          control_url: "https://headscale.example.com",
+          auth_url: null,
+          error: null,
+        },
+        lan: { enabled: true, state: "online", port: 7443, error: null },
+      };
+      yield* Queue.offer(updates, { helper: headscaleUnsupported, friendsSeq: 2 });
+      yield* TestClock.adjust("50 millis");
+      assert.equal(loginCalls, 1);
+      assert.equal(friendsOnCalls, 0);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "unsupported");
       yield* Fiber.interrupt(fiber);
     }),
 );

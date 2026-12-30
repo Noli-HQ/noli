@@ -49,7 +49,9 @@ export const stopEntrance = Effect.fn("Friends.stopEntrance")(function* (
     status = reply.status.friends;
     seq = reply.seq;
   }
-  if (status?.state !== "off") return yield* failure("unavailable");
+  if (status?.state !== "off" && status?.state !== "unsupported") {
+    return yield* failure("unavailable");
+  }
 });
 export const followFriendsEntrance = Effect.fn("Friends.followEntrance")(function* <E>(input: {
   readonly control: Pick<MeshControl.MeshControl["Service"], "statusAfter" | "request">;
@@ -125,6 +127,27 @@ export const followFriendsEntrance = Effect.fn("Friends.followEntrance")(functio
           yield* SubscriptionRef.set(input.entrance, { state: "unavailable" });
           return;
         }
+        if (slice.friends.state === "unsupported") {
+          delay = 250;
+          if (slice.controlUrl !== "") {
+            loginRequested = false;
+            yield* input.show(slice);
+            return;
+          }
+          if (!slice.enabled) {
+            if (loginRequested) {
+              loginRequested = false;
+              announced = false;
+              yield* input.control.request({ op: "login" }).pipe(Effect.ignore);
+              yield* SubscriptionRef.set(input.entrance, { state: "starting" });
+              return;
+            }
+            yield* SubscriptionRef.set(input.entrance, { state: "needs_login" });
+            return;
+          }
+          yield* input.show(slice);
+          return;
+        }
         const needsFriendsOn =
           !announced ||
           (slice.friends.state === "off" && !offSent) ||
@@ -159,22 +182,44 @@ export const followFriendsEntrance = Effect.fn("Friends.followEntrance")(functio
             );
             continue;
           }
-          announced = true;
+          const startedSlice = projectFriendsSlice(started.value)!;
           delay = 250;
-          if (slice.friends.state === "off" && started.value.friends?.state === "off") {
+          if (startedSlice.friends?.state === "unsupported") {
+            if (startedSlice.controlUrl !== "") {
+              announced = true;
+              loginRequested = false;
+              yield* input.show(startedSlice);
+              break;
+            }
+            if (!startedSlice.enabled) {
+              if (loginRequested) {
+                loginRequested = false;
+                announced = false;
+                yield* input.control.request({ op: "login" }).pipe(Effect.ignore);
+                yield* SubscriptionRef.set(input.entrance, { state: "starting" });
+              } else {
+                yield* SubscriptionRef.set(input.entrance, { state: "needs_login" });
+              }
+              break;
+            }
+            announced = true;
+            yield* input.show(startedSlice);
+            break;
+          }
+          announced = true;
+          if (slice.friends.state === "off" && startedSlice.friends?.state === "off") {
             offSent = true;
             offSentFriendsSeq = attemptFriendsSeq;
           } else {
             offSent = false;
           }
-          if (loginRequested && (!started.value.enabled || started.value.state === "needs_login")) {
+          if (loginRequested && (!startedSlice.enabled || startedSlice.state === "needs_login")) {
             yield* input.control.request({ op: "login" }).pipe(Effect.ignore);
           }
           // Renaming restarts tsnet non-interactively. Wait for the new run to
           // report whether it needs login before consuming the user's request.
           loginRequested =
-            loginRequested && started.value.enabled && started.value.state === "starting";
-          const startedSlice = projectFriendsSlice(started.value)!;
+            loginRequested && startedSlice.enabled && startedSlice.state === "starting";
           if (!startedSlice.enabled && !loginRequested && startedSlice.friends?.state === "off") {
             yield* SubscriptionRef.set(input.entrance, { state: "needs_login" });
           } else {
@@ -365,7 +410,7 @@ const make = Effect.gen(function* () {
         );
     }
   }, Effect.mapError(unavailable));
-  const watch = (session: AuthenticatedSession, acceptMesh = false) => {
+  const watch = (session: AuthenticatedSession, acceptMesh = false, publicIngress = false) => {
     const manage = allowed && human(session) && canManage(session);
     const join = allowed && human(session) && session.scopes.includes("access:write");
     const details = acceptMesh && allowed && human(session);
@@ -377,7 +422,8 @@ const make = Effect.gen(function* () {
             ? {
                 key: helper.instance_id,
                 tailnet: helper.tailnet ?? "",
-                online: helper.enabled && helper.state === "online" && !!helper.tailnet,
+                online: MeshControl.isTailscaleTransportOnline(helper) && !!helper.tailnet,
+                tailscaleOnline: MeshControl.isTailscaleTransportOnline(helper),
               }
             : null,
         controllers: manage ? helper?.controllers : undefined,
@@ -414,32 +460,45 @@ const make = Effect.gen(function* () {
       SubscriptionRef.changes(entrance),
       operate ? relay.connections : Stream.succeed([]),
     ).pipe(
-      Stream.map(([{ info, hosted, machine, ...data }, status, connections]): FriendsState => ({
-        ...(details && operate && !machine ? { hosted } : {}),
-        ...(!machine && (info.remote.length || info.disabled.length)
-          ? { offlineAccess: info }
-          : {}),
-        ...(machine
-          ? {
-              mesh: {
-                ...machine,
-                hosted: operate ? hosted : 0,
-                ...info,
-              },
-            }
-          : {}),
-        allowed,
-        manage,
-        join,
-        enabled,
-        entrance: manage
+      Stream.map(([{ info, hosted, machine, ...data }, status, connections]): FriendsState => {
+        const rawEntrance: FriendEntrance = manage
           ? { ...status, ...(prefs?.public_name ? { public_name: prefs.public_name } : {}) }
-          : { state: "off" },
-        name: manage ? (prefs?.name ?? "") : "",
-        connected: manage ? (publicListener?.count() ?? 0) : 0,
-        ...data,
-        connections,
-      })),
+          : { state: "off" };
+        const projectedEntrance: FriendEntrance =
+          !publicIngress && rawEntrance.state === "unsupported"
+            ? { ...rawEntrance, state: "unavailable" }
+            : rawEntrance;
+        const projectedMachine =
+          machine === null
+            ? null
+            : publicIngress
+              ? machine
+              : { key: machine.key, tailnet: machine.tailnet, online: machine.online };
+        return {
+          ...(details && operate && !projectedMachine ? { hosted } : {}),
+          ...(!projectedMachine && (info.remote.length || info.disabled.length)
+            ? { offlineAccess: info }
+            : {}),
+          ...(projectedMachine
+            ? {
+                mesh: {
+                  ...projectedMachine,
+                  hosted: operate ? hosted : 0,
+                  ...info,
+                },
+              }
+            : {}),
+          allowed,
+          manage,
+          join,
+          enabled,
+          entrance: projectedEntrance,
+          name: manage ? (prefs?.name ?? "") : "",
+          connected: manage ? (publicListener?.count() ?? 0) : 0,
+          ...data,
+          connections,
+        };
+      }),
       Stream.mapError(unavailable),
     );
   };

@@ -5,15 +5,61 @@ import { ForwardCompatibleOptional } from "./baseSchemas.ts";
 import { EnvironmentMachineKind, ORCHESTRATION_PROTOCOL_VERSION } from "./environment.ts";
 import { MeshClientKind } from "./meshPresence.ts";
 
-/** A Noli application the Mesh helper found on the tailnet. */
+export const MeshTransport = Schema.Literals(["lan", "tailscale"]);
+export type MeshTransport = typeof MeshTransport.Type;
+
+/** A Noli application the Mesh helper discovered over Tailscale or LAN. */
 export const MeshPeer = Schema.Struct({
   peerId: Schema.String,
   instanceId: Schema.String,
   name: Schema.String,
   online: Schema.Boolean,
   paired: Schema.Boolean,
+  transports: Schema.optionalKey(Schema.Array(MeshTransport)),
 });
 export type MeshPeer = typeof MeshPeer.Type;
+
+export const MeshTailscaleStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  state: Schema.String,
+  controlUrl: Schema.String,
+  tailnet: Schema.optionalKey(Schema.String),
+  authUrl: Schema.NullOr(Schema.String),
+  error: Schema.NullOr(Schema.String),
+});
+export type MeshTailscaleStatus = typeof MeshTailscaleStatus.Type;
+
+export const MeshLanTrustedNetwork = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  subnet: Schema.String,
+  addedMs: Schema.Number,
+  virtualRouter: Schema.optionalKey(Schema.Boolean),
+});
+export type MeshLanTrustedNetwork = typeof MeshLanTrustedNetwork.Type;
+
+export const MeshLanNetworkCandidate = Schema.Struct({
+  id: Schema.String,
+  ifaceName: Schema.String,
+  subnet: Schema.String,
+  gatewayIp: Schema.String,
+  winCategory: Schema.optionalKey(Schema.String),
+  virtualRouter: Schema.optionalKey(Schema.Boolean),
+  trusted: Schema.Boolean,
+  eligible: Schema.Boolean,
+});
+export type MeshLanNetworkCandidate = typeof MeshLanNetworkCandidate.Type;
+
+export const MeshLanStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  state: Schema.String,
+  port: Schema.optionalKey(Schema.Number),
+  pairingWindowUntilMs: Schema.NullOr(Schema.Number),
+  currentNetworks: Schema.Array(MeshLanNetworkCandidate),
+  trustedNetworks: Schema.Array(MeshLanTrustedNetwork),
+  error: Schema.NullOr(Schema.String),
+});
+export type MeshLanStatus = typeof MeshLanStatus.Type;
 
 /** A server this device may control: an outgoing grant pinned to the server's key. */
 export const MeshPairedServer = Schema.Struct({
@@ -64,7 +110,7 @@ export const MeshStatus = Schema.Struct({
   /** False while the helper process is missing or not answering; every list is then empty. */
   available: Schema.Boolean,
   enabled: Schema.Boolean,
-  /** The helper's own state: disabled, starting, needs_login, online, error, policy_requires_logs. */
+  /** The helper's own state: disabled, starting, needs_login, needs_approval, suspended_unrecognized, online, error, policy_requires_logs. */
   state: Schema.String,
   authUrl: Schema.NullOr(Schema.String),
   error: Schema.NullOr(Schema.String),
@@ -74,6 +120,10 @@ export const MeshStatus = Schema.Struct({
   servers: Schema.Array(MeshPairedServer),
   controllers: Schema.Array(MeshController),
   pairings: Schema.Array(MeshPairing),
+  /** Negotiated helper desktop IPC version (8 for legacy helpers, 9 when LAN/Headscale sub-states are present). */
+  ipcVersion: Schema.optionalKey(Schema.Number),
+  tailscale: Schema.optionalKey(MeshTailscaleStatus),
+  lan: Schema.optionalKey(MeshLanStatus),
 });
 export type MeshStatus = typeof MeshStatus.Type;
 
@@ -105,9 +155,14 @@ export const meshControllerOffersFleetSync = (
 
 export const MeshCommand = Schema.Union([
   Schema.TaggedStruct("connect", {}),
+  Schema.TaggedStruct("signInTailscale", {}),
   Schema.TaggedStruct("disconnect", {}),
   Schema.TaggedStruct("discover", {}),
-  Schema.TaggedStruct("startPairing", { peerId: Schema.String }),
+  Schema.TaggedStruct("discoverLan", {}),
+  Schema.TaggedStruct("startPairing", {
+    peerId: Schema.optionalKey(Schema.String),
+    instanceId: Schema.optionalKey(Schema.String),
+  }),
   Schema.TaggedStruct("confirmPairing", { requestId: Schema.String }),
   Schema.TaggedStruct("approvePairing", {
     requestId: Schema.String,
@@ -121,6 +176,24 @@ export const MeshCommand = Schema.Union([
   }),
   Schema.TaggedStruct("revokeController", { controllerId: Schema.String }),
   Schema.TaggedStruct("forgetServer", { instanceId: Schema.String }),
+  Schema.TaggedStruct("setControlServer", { controlUrl: Schema.String }),
+  Schema.TaggedStruct("tailscaleSignOut", {}),
+  Schema.TaggedStruct("enableWithAuthKey", { authKey: Schema.RedactedFromValue(Schema.String) }),
+  Schema.TaggedStruct("setLanEnabled", { enabled: Schema.Boolean }),
+  Schema.TaggedStruct("trustNetwork", {
+    networkId: Schema.String,
+    label: Schema.optionalKey(Schema.String),
+  }),
+  Schema.TaggedStruct("forgetNetwork", { networkId: Schema.String }),
+  Schema.TaggedStruct("openPairingWindow", {
+    durationMs: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(1_000),
+        Schema.isLessThanOrEqualTo(15 * 60 * 1000),
+      ),
+    ),
+  }),
+  Schema.TaggedStruct("closePairingWindow", {}),
 ]);
 export type MeshCommand = typeof MeshCommand.Type;
 
@@ -393,9 +466,17 @@ export const isMeshPairingHintInstanceId = (instanceId: string) =>
 export function encodeMeshPairingHint(
   instanceId: string,
   nowMs: number,
+  lifetimeMs: number = MESH_PAIRING_HINT_LIFETIME_MS,
 ): { readonly text: string; readonly expiresMs: number } | null {
-  if (!isMeshPairingHintInstanceId(instanceId) || !Number.isSafeInteger(nowMs)) return null;
-  const expiresMs = nowMs + MESH_PAIRING_HINT_LIFETIME_MS;
+  if (
+    !isMeshPairingHintInstanceId(instanceId) ||
+    !Number.isSafeInteger(nowMs) ||
+    !Number.isSafeInteger(lifetimeMs) ||
+    lifetimeMs <= 0
+  ) {
+    return null;
+  }
+  const expiresMs = nowMs + Math.min(lifetimeMs, MESH_PAIRING_HINT_LIFETIME_MS);
   const text = JSON.stringify({
     noli_pairing_hint: MESH_PAIRING_HINT_VERSION,
     instance_id: instanceId,

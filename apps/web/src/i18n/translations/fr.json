@@ -11106,6 +11106,7 @@
   "31c42f864c259c85": "Connectez-vous à Tailscale pour continuer.",
   "6415aed5a3156850": "Tailscale doit autoriser Funnel une fois pour votre réseau.",
   "6a62bc0ceda73bf1": "Demandez à l’administrateur réseau d’autoriser HTTPS et Funnel sur le port 443.",
+  "c96a1e678520effb": "Tailscale Funnel n’est pas pris en charge sur ce serveur de contrôle.",
   "4ff3e905f6bc00ce": "Obtention du certificat et de l’adresse publique. Cela peut prendre dix minutes.",
   "575d66c8611605b2": "Tailscale n’a pas pu émettre ou renouveler le certificat.",
   "8a4c27cd88a0d406": "Vérifiez que la version de Noli Mesh sur cette machine prend en charge Amis.",

@@ -10083,6 +10083,7 @@
   "31c42f864c259c85": "请登录 Tailscale 以继续。",
   "6415aed5a3156850": "需要在 Tailscale 中为此网络授权一次 Funnel。",
   "6a62bc0ceda73bf1": "请让网络管理员允许在 443 端口使用 HTTPS 和 Funnel。",
+  "c96a1e678520effb": "此控制服务器不支持 Tailscale Funnel。",
   "4ff3e905f6bc00ce": "正在获取证书和公网地址，可能需要十分钟。",
   "575d66c8611605b2": "Tailscale 无法签发或续订证书。",
   "8a4c27cd88a0d406": "请检查此设备上的 Noli Mesh 版本是否支持好友功能。",

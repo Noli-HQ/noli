@@ -361,40 +361,46 @@ it.live(
         ],
       };
 
-      const reconstructed = MeshControl.applyHelperStatusDelta(initial, {
-        friends: null,
-        share_api: 0,
-        tailnet: "",
-        auth_url: null,
-        error: null,
-        context_api: 0,
-        state_reset: "",
-        peers: {
-          remove: ["p2"],
-          upsert: [{ peer_id: "p0", instance_id: "i0", name: "zero", online: true, paired: false }],
+      const reconstructed = MeshControl.applyHelperStatusDelta(
+        initial,
+        {
+          friends: null,
+          share_api: 0,
+          tailnet: "",
+          auth_url: null,
+          error: null,
+          context_api: 0,
+          state_reset: "",
+          peers: {
+            remove: ["p2"],
+            upsert: [
+              { peer_id: "p0", instance_id: "i0", name: "zero", online: true, paired: false },
+            ],
+          },
+          servers: {
+            upsert: [{ instance_id: "s1", peer_id: "p1", name: "one" }],
+          },
+          controllers: {
+            remove: ["c2"],
+          },
+          pairings: {
+            upsert: [
+              {
+                request_id: "req1",
+                peer_id: "p1",
+                instance_id: "i1",
+                name: "one",
+                direction: "outgoing",
+                code: "2222",
+                state: "complete",
+                expires_ms: 200,
+                error: null,
+              },
+            ],
+          },
         },
-        servers: {
-          upsert: [{ instance_id: "s1", peer_id: "p1", name: "one" }],
-        },
-        controllers: {
-          remove: ["c2"],
-        },
-        pairings: {
-          upsert: [
-            {
-              request_id: "req1",
-              peer_id: "p1",
-              instance_id: "i1",
-              name: "one",
-              direction: "outgoing",
-              code: "2222",
-              state: "complete",
-              expires_ms: 200,
-              error: null,
-            },
-          ],
-        },
-      });
+        8,
+      );
       const fullExpected: MeshControl.HelperStatus = {
         enabled: true,
         state: "online",
@@ -437,6 +443,8 @@ it.live(
         ],
         context_api: 0,
       };
+      expect(reconstructed).not.toBeNull();
+      if (!reconstructed) throw new Error("Expected folded delta");
       expect(Equal.equals(reconstructed, fullExpected)).toBe(true);
       expect("friends" in reconstructed).toBe(false);
       expect("share_api" in reconstructed).toBe(false);
@@ -605,3 +613,113 @@ it.live(
       );
     }),
 );
+
+it("IPC 9 delta folding keys peers by instance_id, preserves tailscale/lan, and fails closed on transport guards", () => {
+  const ipc9Base: MeshControl.HelperStatus = {
+    ...STATUS,
+    ipc_version: 9,
+    state: "online",
+    tailscale: {
+      enabled: false,
+      state: "disabled",
+      control_url: "https://headscale.example.com",
+      auth_url: null,
+      error: null,
+    },
+    lan: {
+      enabled: true,
+      state: "online",
+      port: 7443,
+      error: null,
+    },
+    peers: [
+      {
+        peer_id: "",
+        instance_id: "i-lan-b",
+        name: "lan-b",
+        online: true,
+        paired: true,
+        transports: ["lan"],
+      },
+      {
+        peer_id: "p-ts",
+        instance_id: "i-ts",
+        name: "ts-box",
+        online: true,
+        paired: true,
+        transports: ["tailscale"],
+      },
+    ],
+  };
+
+  // Unrelated delta preserves tailscale and lan verbatim, and keys peers by instance_id even when peer_id is empty.
+  const folded = MeshControl.applyHelperStatusDelta(
+    ipc9Base,
+    {
+      name: "renamed",
+      peers: {
+        remove: ["i-lan-b"],
+        upsert: [
+          {
+            peer_id: "",
+            instance_id: "i-lan-a",
+            name: "lan-a",
+            online: true,
+            paired: false,
+            transports: ["lan"],
+          },
+        ],
+      },
+    },
+    9,
+  );
+  expect(folded).not.toBeNull();
+  expect(folded?.tailscale).toEqual(ipc9Base.tailscale);
+  expect(folded?.lan).toEqual(ipc9Base.lan);
+  expect(folded?.peers.map((peer) => peer.instance_id)).toEqual(["i-lan-a", "i-ts"]);
+
+  // Conflicting ipc_version or empty peer keys force protocol resync (`null`).
+  expect(MeshControl.applyHelperStatusDelta(ipc9Base, { ipc_version: 8 }, 9)).toBeNull();
+  expect(MeshControl.applyHelperStatusDelta(ipc9Base, { peers: { remove: [""] } }, 9)).toBeNull();
+
+  // Tailscale transport guards fail closed on IPC 9 when only LAN is online or transports are missing.
+  expect(MeshControl.isTailscaleTransportOnline(ipc9Base)).toBe(false);
+  expect(
+    MeshControl.isTailscaleTransportOnline({
+      ...ipc9Base,
+      tailscale: { ...ipc9Base.tailscale!, enabled: true, state: "online" },
+    }),
+  ).toBe(true);
+  expect(MeshControl.isTailscaleTransportOnline(STATUS)).toBe(true);
+  expect(MeshControl.isPeerTailscaleOnline(ipc9Base, ipc9Base.peers[0]!)).toBe(false);
+  expect(MeshControl.isPeerTailscaleOnline(ipc9Base, ipc9Base.peers[1]!)).toBe(true);
+  expect(
+    MeshControl.isPeerTailscaleOnline(ipc9Base, {
+      peer_id: "p-missing",
+      instance_id: "i-missing",
+      name: "missing-transports",
+      online: true,
+      paired: false,
+    }),
+  ).toBe(false);
+  expect(
+    MeshControl.isPeerTailscaleOnline(STATUS, {
+      peer_id: "p-legacy",
+      instance_id: "i-legacy",
+      name: "legacy",
+      online: true,
+      paired: false,
+    }),
+  ).toBe(true);
+
+  // Secret redaction & unsupported-control matching.
+  expect(MeshControl.helperRefusal("bad key tskey-auth-secret123 failed").message).not.toContain(
+    "tskey-auth-secret123",
+  );
+  expect(
+    MeshControl.isUnsupportedControlError(MeshControl.helperRefusal("unknown control operation")),
+  ).toBe(true);
+  expect(
+    MeshControl.isUnsupportedControlError(MeshControl.helperRefusal("invalid control request")),
+  ).toBe(true);
+});

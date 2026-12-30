@@ -11057,6 +11057,7 @@
   "31c42f864c259c85": "Inicia sesión en Tailscale para continuar.",
   "6415aed5a3156850": "Tailscale debe permitir Funnel una vez para tu red.",
   "6a62bc0ceda73bf1": "Pide al administrador de red que permita HTTPS y Funnel en el puerto 443.",
+  "c96a1e678520effb": "Tailscale Funnel no es compatible con este servidor de control.",
   "4ff3e905f6bc00ce": "Obteniendo un certificado y una dirección pública. Puede tardar diez minutos.",
   "575d66c8611605b2": "Tailscale no pudo emitir o renovar el certificado.",
   "8a4c27cd88a0d406": "Comprueba que la versión de Noli Mesh de este equipo admita Amigos.",

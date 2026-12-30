@@ -263,6 +263,10 @@
       "types": "./src/meshComparison.ts",
       "import": "./src/meshComparison.ts"
     },
+    "./meshControlUrl": {
+      "types": "./src/meshControlUrl.ts",
+      "import": "./src/meshControlUrl.ts"
+    },
     "./legacyNoliHome": {
       "types": "./src/legacyNoliHome.ts",
       "import": "./src/legacyNoliHome.ts"

@@ -477,6 +477,7 @@ function Entrance({
     needs_login: gt`Sign in to Tailscale to continue.`,
     needs_approval: gt`Tailscale needs to allow Funnel once for your network.`,
     not_allowed: gt`Ask your network admin to allow HTTPS and Funnel on port 443.`,
+    unsupported: gt`Tailscale Funnel is not supported on this control server.`,
     starting: gt`Getting a certificate and public address. This can take ten minutes.`,
     certificate_error: gt`Tailscale could not issue or renew the certificate.`,
     unavailable: gt`Check that this machine has a version of Noli Mesh that supports Friends.`,

@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -1024,5 +1025,169 @@ describe("Mesh chat-only grants", () => {
     expect(chatOnly).toContain(AuthOrchestrationOperateScope);
     // A role this build does not know is never granted more than chat.
     expect(MeshSessions.meshControllerScopes("control_future")).toEqual(chatOnly);
+  });
+});
+
+describe("Mesh IPC 9 commands and Friends projection", () => {
+  it.effect(
+    "reconnects LAN-only without Tailscale login, gates IPC 9 ops on IPC 8, and validates auth keys/control URLs",
+    () =>
+      Effect.gen(function* () {
+        const lanOnlyStatus: MeshControl.HelperStatus = {
+          ...helperStatus,
+          ipc_version: 9,
+          enabled: false,
+          state: "disabled",
+          tailscale: {
+            enabled: false,
+            state: "disabled",
+            auth_url: null,
+            error: null,
+          },
+          lan: {
+            enabled: true,
+            state: "disabled",
+            error: null,
+          },
+          peers: [
+            {
+              peer_id: "",
+              instance_id: SERVER,
+              name: "lan-server",
+              online: true,
+              paired: false,
+              transports: ["lan"],
+            },
+          ],
+        };
+
+        const sent = yield* Ref.make<ReadonlyArray<MeshControl.HelperRequest>>([]);
+        const pairTargets = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        const meshIpc9 = yield* Mesh.Mesh.pipe(
+          Effect.provide(
+            Mesh.layer.pipe(
+              Layer.provide(
+                MeshControlTestkit.layer(Effect.succeed(lanOnlyStatus), {
+                  request: (req) =>
+                    Ref.update(sent, (items) => [...items, req]).pipe(
+                      Effect.andThen(
+                        req.op === "enable"
+                          ? Effect.fail(MeshControl.helperRefusal("unknown control operation"))
+                          : Effect.succeed(null),
+                      ),
+                    ),
+                  startPairing: (target) =>
+                    Ref.update(pairTargets, (items) => [...items, target]).pipe(
+                      Effect.as(pairing("lan-pair", SERVER)),
+                    ),
+                }),
+              ),
+              Layer.provide(layerUnreached),
+            ),
+          ),
+        );
+
+        // LAN-only reconnect tries `enable` and falls back to `lan_set_enabled: true` — never `login`.
+        yield* meshIpc9.run({ _tag: "connect" });
+        yield* meshIpc9.run({ _tag: "signInTailscale" });
+        yield* meshIpc9.run({ _tag: "startPairing", instanceId: SERVER });
+        yield* meshIpc9.run({
+          _tag: "setControlServer",
+          controlUrl: "https://headscale.example.com:443/",
+        });
+        yield* meshIpc9.run({
+          _tag: "enableWithAuthKey",
+          authKey: Redacted.make("tskey-auth-valid123"),
+        });
+
+        const ops = yield* Ref.get(sent);
+        expect(ops).toEqual([
+          { op: "enable" },
+          { op: "lan_set_enabled", enabled: true },
+          { op: "login" },
+          { op: "set_control_server", control_url: "https://headscale.example.com" },
+          { op: "enable_with_auth_key", auth_key: "tskey-auth-valid123" },
+        ]);
+        expect(yield* Ref.get(pairTargets)).toEqual([{ instanceId: SERVER }]);
+
+        // Rejects OAuth client secrets and loopback control URLs.
+        const badKey = yield* meshIpc9
+          .run({
+            _tag: "enableWithAuthKey",
+            authKey: Redacted.make("tskey-client-not-allowed"),
+          })
+          .pipe(Effect.flip);
+        expect(badKey.reason).toBe("rejected");
+        const badUrl = yield* meshIpc9
+          .run({ _tag: "setControlServer", controlUrl: "https://127.0.0.1:8443" })
+          .pipe(Effect.flip);
+        expect(badUrl.reason).toBe("rejected");
+
+        // On IPC 8, IPC 9-only commands fail cleanly with an update refusal.
+        const meshIpc8 = yield* Mesh.Mesh.pipe(
+          Effect.provide(
+            Mesh.layer.pipe(
+              Layer.provide(MeshControlTestkit.layer(Effect.succeed(helperStatus))),
+              Layer.provide(layerUnreached),
+            ),
+          ),
+        );
+        const refusedOnV8 = yield* meshIpc8
+          .run({ _tag: "setLanEnabled", enabled: true })
+          .pipe(Effect.flip);
+        expect(refusedOnV8.reason).toBe("rejected");
+        expect(refusedOnV8.detail).toContain("Update Noli Mesh");
+      }),
+  );
+
+  it("projects Tailscale-specific Friends slice on IPC 9 even while LAN is online", () => {
+    const lanOnlineTsOff: MeshControl.HelperStatus = {
+      ...helperStatus,
+      ipc_version: 9,
+      enabled: true,
+      state: "online",
+      auth_url: null,
+      tailscale: {
+        enabled: false,
+        state: "disabled",
+        control_url: "",
+        auth_url: null,
+        error: null,
+      },
+      lan: {
+        enabled: true,
+        state: "online",
+        port: 7443,
+        error: null,
+      },
+      friends: { state: "unsupported" },
+    };
+    expect(Mesh.projectFriendsSlice(lanOnlineTsOff)).toEqual({
+      ipc9: true,
+      enabled: false,
+      state: "disabled",
+      controlUrl: "",
+      auth_url: null,
+      friends: { state: "unsupported" },
+    });
+
+    const lanOnlineTsNeedsLogin: MeshControl.HelperStatus = {
+      ...lanOnlineTsOff,
+      tailscale: {
+        enabled: true,
+        state: "needs_login",
+        control_url: "https://headscale.example.com",
+        auth_url: "https://headscale.example.com/register/abc",
+        error: null,
+      },
+    };
+    expect(Mesh.projectFriendsSlice(lanOnlineTsNeedsLogin)).toEqual({
+      ipc9: true,
+      enabled: true,
+      state: "needs_login",
+      controlUrl: "https://headscale.example.com",
+      auth_url: "https://headscale.example.com/register/abc",
+      friends: { state: "unsupported" },
+    });
   });
 });

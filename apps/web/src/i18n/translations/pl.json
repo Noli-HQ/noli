@@ -11735,6 +11735,7 @@
   "31c42f864c259c85": "Zaloguj się do Tailscale, aby kontynuować.",
   "6415aed5a3156850": "Tailscale wymaga jednorazowej zgody na Funnel w tej sieci.",
   "6a62bc0ceda73bf1": "Poproś administratora sieci o zezwolenie na HTTPS i Funnel na porcie 443.",
+  "c96a1e678520effb": "Tailscale Funnel nie jest obsługiwany na tym serwerze sterującym.",
   "4ff3e905f6bc00ce": "Pobieranie certyfikatu i adresu publicznego. Może to potrwać dziesięć minut.",
   "575d66c8611605b2": "Tailscale nie mógł wystawić ani odnowić certyfikatu.",
   "8a4c27cd88a0d406": "Sprawdź, czy wersja Noli Mesh na tym komputerze obsługuje funkcję Znajomi.",

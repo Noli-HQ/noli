@@ -238,8 +238,7 @@ const make = Effect.gen(function* () {
     if (
       !tailnet ||
       !status.tailnet ||
-      !status.enabled ||
-      status.state !== "online" ||
+      !MeshControl.isTailscaleTransportOnline(status) ||
       status.share_api !== 1
     )
       return yield* failure("unavailable");
@@ -662,9 +661,8 @@ const make = Effect.gen(function* () {
       if (gateway && gateway !== "*") {
         snapshot ??= yield* fetchStatus;
         if (
-          !snapshot?.enabled ||
-          snapshot.state !== "online" ||
-          !snapshot.tailnet ||
+          !MeshControl.isTailscaleTransportOnline(snapshot) ||
+          !snapshot?.tailnet ||
           snapshot.tailnet !== row.tailnet
         )
           return yield* failure("unavailable");

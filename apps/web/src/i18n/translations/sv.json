@@ -10796,6 +10796,7 @@
   "31c42f864c259c85": "Logga in på Tailscale för att fortsätta.",
   "6415aed5a3156850": "Tailscale behöver tillåta Funnel en gång för ditt nätverk.",
   "6a62bc0ceda73bf1": "Be nätverksadministratören tillåta HTTPS och Funnel på port 443.",
+  "c96a1e678520effb": "Tailscale Funnel stöds inte på den här kontrollservern.",
   "4ff3e905f6bc00ce": "Hämtar certifikat och offentlig adress. Det kan ta tio minuter.",
   "575d66c8611605b2": "Tailscale kunde inte utfärda eller förnya certifikatet.",
   "8a4c27cd88a0d406": "Kontrollera att datorns version av Noli Mesh stöder Vänner.",

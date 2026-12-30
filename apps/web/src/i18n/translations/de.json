@@ -11311,6 +11311,7 @@
   "31c42f864c259c85": "Melde dich bei Tailscale an, um fortzufahren.",
   "6415aed5a3156850": "Tailscale muss Funnel einmal für dein Netzwerk zulassen.",
   "6a62bc0ceda73bf1": "Bitte die Netzwerkverwaltung, HTTPS und Funnel auf Port 443 zuzulassen.",
+  "c96a1e678520effb": "Tailscale Funnel wird auf diesem Kontrollserver nicht unterstützt.",
   "4ff3e905f6bc00ce": "Zertifikat und öffentliche Adresse werden angefordert. Das kann zehn Minuten dauern.",
   "575d66c8611605b2": "Tailscale konnte das Zertifikat nicht ausstellen oder erneuern.",
   "8a4c27cd88a0d406": "Prüfe, ob die Noli Mesh-Version auf diesem Rechner Freunde unterstützt.",
