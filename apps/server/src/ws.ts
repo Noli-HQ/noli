@@ -345,7 +345,8 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import { isDirectRouteRequest, isTailscalePeerRequest } from "./auth/utils.ts";
+import { isDirectUploadEligible, isTailscalePeerRequest } from "./auth/utils.ts";
+import * as MeshIngress from "./mesh/MeshIngress.ts";
 import * as SourceControlRateLimit from "@noli/source-control-core/server/SourceControlRateLimit";
 import { isNetworkPath } from "@noli/shared/path";
 import {
@@ -5170,13 +5171,17 @@ export const makeWsRoute = <E, R>(
           surface: isClientSurface(surface) ? surface : undefined,
         }),
       );
+      const meshPeer = (yield* MeshIngress.MeshIngress).peerOf(request);
       const connection: WsConnectionContext = {
         session,
         settingsClient: readSettingsClient(url.value),
-        directFileAttachments: isDirectRouteRequest(request)
+        directFileAttachments: isDirectUploadEligible(request, meshPeer)
           ? {
               maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-              ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
+              ...(isTailscalePeerRequest(request) ||
+              Option.exists(meshPeer, (peer) => peer.transport === "tailscale")
+                ? { tailscalePeer: true as const }
+                : {}),
             }
           : undefined,
         middleware,

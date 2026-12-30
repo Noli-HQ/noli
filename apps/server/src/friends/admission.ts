@@ -14,6 +14,34 @@ export function joinLimiter() {
     return ++a.count <= 5;
   };
 }
+export function globalJoinLimiter(limit = 30, windowMs = 60_000) {
+  let until = 0;
+  let count = 0;
+  return (now: number) => {
+    if (until <= now) {
+      until = now + windowMs;
+      count = 0;
+    }
+    if (count >= limit) return false;
+    count += 1;
+    return true;
+  };
+}
+export function acceptTokenBucket(ratePerSecond = 20, burst = 20) {
+  let tokens = burst;
+  let lastMs = -1;
+  return (nowMs: number) => {
+    if (lastMs < 0) {
+      lastMs = nowMs;
+    } else if (nowMs > lastMs) {
+      tokens = Math.min(burst, tokens + ((nowMs - lastMs) / 1000) * ratePerSecond);
+      lastMs = nowMs;
+    }
+    if (tokens < 1) return false;
+    tokens -= 1;
+    return true;
+  };
+}
 export function readerCredential(
   route: string | undefined,
   method: string | undefined,

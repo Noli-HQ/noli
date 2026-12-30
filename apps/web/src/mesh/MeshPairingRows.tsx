@@ -54,6 +54,10 @@ export function useDescribeMeshState() {
         return gt`Online. Other machines see this one as ${status.name}.`;
       case "needs_login":
         return gt`Sign in to Tailscale to join your tailnet.`;
+      case "needs_approval":
+        return gt`Waiting for network administrator approval.`;
+      case "suspended_unrecognized":
+        return gt`Paused on an unrecognized local network.`;
       case "starting":
         return gt`Starting…`;
       case "disabled":
@@ -150,9 +154,17 @@ export function MeshPairingRequests({
   const dismiss = useDismissPairing();
   return status.pairings.filter(isShown).map((pairing) => {
     if (pairing.state === "expired") {
-      const canPairAgain =
-        pairing.direction === "outgoing" &&
-        status.peers.some((peer) => peer.peerId === pairing.peerId && peer.online && !peer.paired);
+      const matchedPeer =
+        pairing.direction === "outgoing"
+          ? status.peers.find(
+              (peer) =>
+                (peer.instanceId && pairing.instanceId
+                  ? peer.instanceId === pairing.instanceId
+                  : peer.peerId === pairing.peerId) &&
+                peer.online &&
+                !peer.paired,
+            )
+          : undefined;
       return (
         <Row
           key={pairing.requestId}
@@ -174,8 +186,12 @@ export function MeshPairingRequests({
           }
           control={
             <div className="flex flex-wrap justify-end gap-2">
-              {canPairAgain
-                ? action(gt`Pair`, { _tag: "startPairing", peerId: pairing.peerId })
+              {matchedPeer
+                ? action(gt`Pair`, {
+                    _tag: "startPairing",
+                    ...(matchedPeer.instanceId ? { instanceId: matchedPeer.instanceId } : {}),
+                    ...(matchedPeer.peerId ? { peerId: matchedPeer.peerId } : {}),
+                  })
                 : null}
               <Button
                 size={buttonSize}
@@ -285,14 +301,34 @@ export function MeshPeerRows({
   return status.peers
     .filter(
       (peer) =>
-        peer.online && !peer.paired && !outgoing.some((pairing) => pairing.peerId === peer.peerId),
+        peer.online &&
+        !peer.paired &&
+        !outgoing.some((pairing) =>
+          peer.instanceId && pairing.instanceId
+            ? pairing.instanceId === peer.instanceId
+            : pairing.peerId === peer.peerId,
+        ),
     )
-    .map((peer) => (
-      <Row
-        key={peer.peerId}
-        title={peer.name}
-        description={gt`On your tailnet, not paired.`}
-        control={action(gt`Pair`, { _tag: "startPairing", peerId: peer.peerId })}
-      />
-    ));
+    .map((peer) => {
+      const hasLan = peer.transports?.includes("lan") === true;
+      const hasTailscale = peer.transports?.includes("tailscale") === true;
+      const description =
+        hasLan && hasTailscale
+          ? gt`On your local network and tailnet.`
+          : hasLan
+            ? gt`On your local network.`
+            : gt`On your tailnet, not paired.`;
+      return (
+        <Row
+          key={peer.instanceId || peer.peerId}
+          title={peer.name}
+          description={description}
+          control={action(gt`Pair`, {
+            _tag: "startPairing",
+            ...(peer.instanceId ? { instanceId: peer.instanceId } : {}),
+            ...(peer.peerId ? { peerId: peer.peerId } : {}),
+          })}
+        />
+      );
+    });
 }

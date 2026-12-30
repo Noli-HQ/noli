@@ -1,6 +1,6 @@
 import { markedTextEnglish, withI18nMessage } from "@noli/client-runtime/errors";
 import {
-  type MeshCommand,
+  MeshCommand,
   type MeshOpenInEditorInput,
   type MeshOpenTerminalInput,
   MeshError,
@@ -15,6 +15,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { msg } from "gt-react";
 
+import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary/target";
 
@@ -22,6 +23,34 @@ import { resolvePrimaryEnvironmentHttpUrl } from "../environments/primary/target
 const REQUEST_TIMEOUT = "30 seconds";
 
 const MeshFailure = Schema.Struct({ reason: MeshError.fields.reason, detail: Schema.String });
+const encodeMeshCommand = Schema.encodeSync(MeshCommand);
+
+let cachedDesktopBearerToken: string | null = null;
+
+/** Pre-caches the desktop bearer token so `pagehide` keepalive closes can authenticate on Electron. */
+export async function cacheDesktopBearerToken(): Promise<void> {
+  try {
+    cachedDesktopBearerToken = await readDesktopPrimaryBearerToken();
+  } catch {
+    cachedDesktopBearerToken = null;
+  }
+}
+
+/** Fire-and-forget `keepalive` close for `pagehide` when a pairing window was opened. */
+export function closePairingWindowKeepalive(): void {
+  if (typeof fetch !== "function") return;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (cachedDesktopBearerToken) {
+    headers.authorization = `Bearer ${cachedDesktopBearerToken}`;
+  }
+  void fetch(resolvePrimaryEnvironmentHttpUrl("/api/mesh/command"), {
+    method: "POST",
+    keepalive: true,
+    credentials: "include",
+    headers,
+    body: JSON.stringify(encodeMeshCommand({ _tag: "closePairingWindow" })),
+  }).catch(() => undefined);
+}
 
 const SERVER_UNAVAILABLE = msg("This machine's server did not answer.");
 
@@ -77,7 +106,12 @@ export const waitStatus = (afterSeq: number) =>
   );
 
 export const run = (command: MeshCommand) =>
-  Effect.suspend(() => call(MeshStatus, post("/api/mesh/command", command)));
+  Effect.suspend(() => {
+    const encoded = encodeMeshCommand(command);
+    const cacheToken =
+      command._tag === "openPairingWindow" ? Effect.promise(cacheDesktopBearerToken) : Effect.void;
+    return cacheToken.pipe(Effect.andThen(call(MeshStatus, post("/api/mesh/command", encoded))));
+  });
 
 export const openRoute = (instanceId: string) =>
   Effect.suspend(() => call(MeshRoute, post("/api/mesh/route", { instanceId })));

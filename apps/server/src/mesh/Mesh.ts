@@ -17,6 +17,8 @@ import {
   MeshUpdateStatus,
   selectMeshProtocolVersion,
 } from "@noli/contracts/mesh";
+import { normalizeMeshControlUrl } from "@noli/shared/meshControlUrl";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -24,6 +26,7 @@ import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -58,44 +61,89 @@ const UNAVAILABLE: MeshStatus = {
   pairings: [],
 };
 
-const toStatus = (status: MeshControl.HelperStatus): MeshStatus => ({
-  available: true,
-  enabled: status.enabled,
-  state: status.state,
-  authUrl: status.auth_url,
-  error: status.error,
-  instanceId: status.instance_id,
-  name: status.name,
-  peers: status.peers.map((peer) => ({
-    peerId: peer.peer_id,
-    instanceId: peer.instance_id,
-    name: peer.name,
-    online: peer.online,
-    paired: peer.paired,
-  })),
-  servers: status.servers.map((server) => ({
-    instanceId: server.instance_id,
-    peerId: server.peer_id,
-    name: server.name,
-  })),
-  controllers: status.controllers.map((controller) => ({
-    controllerId: controller.controller_id,
-    name: controller.name,
-    createdMs: controller.created_ms,
-    role: controller.role,
-  })),
-  pairings: status.pairings.map((pairing) => ({
-    requestId: pairing.request_id,
-    peerId: pairing.peer_id,
-    instanceId: pairing.instance_id,
-    name: pairing.name,
-    direction: pairing.direction,
-    code: pairing.code,
-    state: pairing.state,
-    expiresMs: pairing.expires_ms,
-    error: pairing.error,
-  })),
-});
+const toStatus = (status: MeshControl.HelperStatus): MeshStatus => {
+  const ipc9 = MeshControl.isHelperIpc9(status);
+  return {
+    available: true,
+    enabled: status.enabled,
+    state: status.state,
+    authUrl: status.auth_url,
+    error: status.error,
+    instanceId: status.instance_id,
+    name: status.name,
+    peers: status.peers.map((peer) => ({
+      peerId: peer.peer_id,
+      instanceId: peer.instance_id,
+      name: peer.name,
+      online: peer.online,
+      paired: peer.paired,
+      ...(peer.transports === undefined ? {} : { transports: peer.transports }),
+    })),
+    servers: status.servers.map((server) => ({
+      instanceId: server.instance_id,
+      peerId: server.peer_id,
+      name: server.name,
+    })),
+    controllers: status.controllers.map((controller) => ({
+      controllerId: controller.controller_id,
+      name: controller.name,
+      createdMs: controller.created_ms,
+      role: controller.role,
+    })),
+    pairings: status.pairings.map((pairing) => ({
+      requestId: pairing.request_id,
+      peerId: pairing.peer_id,
+      instanceId: pairing.instance_id,
+      name: pairing.name,
+      direction: pairing.direction,
+      code: pairing.code,
+      state: pairing.state,
+      expiresMs: pairing.expires_ms,
+      error: pairing.error,
+    })),
+    ipcVersion: ipc9 ? 9 : 8,
+    ...(status.tailscale === undefined
+      ? {}
+      : {
+          tailscale: {
+            enabled: status.tailscale.enabled,
+            state: status.tailscale.state,
+            controlUrl: status.tailscale.control_url ?? "",
+            ...(status.tailscale.tailnet ? { tailnet: status.tailscale.tailnet } : {}),
+            authUrl: status.tailscale.auth_url,
+            error: status.tailscale.error,
+          },
+        }),
+    ...(status.lan === undefined
+      ? {}
+      : {
+          lan: {
+            enabled: status.lan.enabled,
+            state: status.lan.state,
+            ...(status.lan.port ? { port: status.lan.port } : {}),
+            pairingWindowUntilMs: status.lan.pairing_window_until ?? null,
+            currentNetworks: (status.lan.current_networks ?? []).map((network) => ({
+              id: network.id,
+              ifaceName: network.iface_name,
+              subnet: network.subnet,
+              gatewayIp: network.gateway_ip,
+              ...(network.win_category ? { winCategory: network.win_category } : {}),
+              ...(network.virtual_router ? { virtualRouter: true } : {}),
+              trusted: network.trusted,
+              eligible: network.eligible,
+            })),
+            trustedNetworks: (status.lan.trusted_networks ?? []).map((network) => ({
+              id: network.id,
+              label: network.label,
+              subnet: network.subnet,
+              addedMs: network.added_ms,
+              ...(network.virtual_router ? { virtualRouter: true } : {}),
+            })),
+            error: status.lan.error,
+          },
+        }),
+  };
+};
 
 const decodeSessionGrant = Schema.decodeUnknownEffect(Schema.fromJsonString(MeshSessionGrant));
 const decodeSessionRefusal = Schema.decodeUnknownEffect(Schema.fromJsonString(MeshSessionRefusal));
@@ -173,25 +221,40 @@ export interface MeshRequestLimits {
   readonly timeout: Duration.Input;
 }
 
-/** Friends-relevant fields projected from `HelperStatus` for lossless transition tracking. */
+/** Friends-relevant Tailscale fields projected from `HelperStatus` for lossless transition tracking. */
 export interface FriendHelperSlice {
+  readonly ipc9: boolean;
   readonly enabled: boolean;
   readonly state: string;
+  readonly controlUrl: string;
   readonly auth_url: string | null;
   readonly friends: MeshControl.HelperStatus["friends"];
 }
 
 export const projectFriendsSlice = (
   helper: MeshControl.HelperStatus | null,
-): FriendHelperSlice | null =>
-  helper === null
-    ? null
-    : {
-        enabled: helper.enabled,
-        state: helper.state,
-        auth_url: helper.auth_url,
-        friends: helper.friends,
-      };
+): FriendHelperSlice | null => {
+  if (helper === null) return null;
+  if (MeshControl.isHelperIpc9(helper)) {
+    const ts = helper.tailscale;
+    return {
+      ipc9: true,
+      enabled: helper.enabled && (ts?.enabled ?? false),
+      state: ts?.state ?? "disabled",
+      controlUrl: ts?.control_url ?? "",
+      auth_url: ts?.auth_url ?? null,
+      friends: helper.friends,
+    };
+  }
+  return {
+    ipc9: false,
+    enabled: helper.enabled,
+    state: helper.state,
+    controlUrl: "",
+    auth_url: helper.auth_url,
+    friends: helper.friends,
+  };
+};
 
 export interface FriendsHelperUpdate {
   readonly helper: MeshControl.HelperStatus | null;
@@ -541,9 +604,36 @@ const make = Effect.gen(function* () {
     return current !== null ? toStatusUpdate(current) : { seq: afterSeq, status: UNAVAILABLE };
   }, Effect.scoped);
 
+  const requireIpc9 = Effect.fnUntraced(function* () {
+    const current = yield* control.status;
+    if (!MeshControl.isHelperIpc9(current)) {
+      return yield* new MeshControl.MeshHelperRejectedError({
+        detail: "Update Noli Mesh to use this feature.",
+      });
+    }
+    return current;
+  });
+
   const apply = (command: MeshCommand) => {
     switch (command._tag) {
       case "connect":
+        return Effect.gen(function* () {
+          const current = yield* control.status;
+          if (!MeshControl.isHelperIpc9(current)) {
+            return yield* control.request({ op: "login" });
+          }
+          // Non-interactive reconnect preserves LAN-only mode without starting Tailscale.
+          return yield* control
+            .request({ op: "enable" })
+            .pipe(
+              Effect.catchIf(MeshControl.isUnsupportedControlError, () =>
+                current.lan?.enabled === true && current.tailscale?.enabled === false
+                  ? control.request({ op: "lan_set_enabled", enabled: true })
+                  : control.request({ op: "login" }),
+              ),
+            );
+        });
+      case "signInTailscale":
         return control.request({ op: "login" });
       case "disconnect":
         return control.request({ op: "disconnect" });
@@ -551,8 +641,53 @@ const make = Effect.gen(function* () {
         return control
           .statusAfter({ op: "discover" })
           .pipe(Effect.tap((helper) => presence.discovered(toStatus(helper), true)));
+      case "discoverLan":
+        return requireIpc9().pipe(
+          Effect.andThen(control.statusAfter({ op: "lan_discover" })),
+          Effect.tap((helper) => presence.discovered(toStatus(helper), true)),
+        );
       case "startPairing":
-        return control.startPairing(command.peerId);
+        return Effect.gen(function* () {
+          const current = yield* control.status;
+          if (MeshControl.isHelperIpc9(current)) {
+            const explicitInstanceId = command.instanceId?.trim();
+            if (explicitInstanceId) {
+              return yield* control.startPairing({ instanceId: explicitInstanceId });
+            }
+            const peerId = command.peerId?.trim();
+            if (!peerId) {
+              return yield* new MeshControl.MeshHelperRejectedError({
+                detail: "Select a discovered machine before pairing.",
+              });
+            }
+            const matches = current.peers.filter((peer) => peer.peer_id === peerId);
+            if (matches.length !== 1 || !matches[0]!.instance_id) {
+              return yield* new MeshControl.MeshHelperRejectedError({
+                detail: "That machine is no longer available. Discover peers and try again.",
+              });
+            }
+            return yield* control.startPairing({ instanceId: matches[0]!.instance_id });
+          }
+          const explicitPeerId = command.peerId?.trim();
+          if (explicitPeerId) {
+            return yield* control.startPairing({ peerId: explicitPeerId });
+          }
+          const instanceId = command.instanceId?.trim();
+          if (!instanceId) {
+            return yield* new MeshControl.MeshHelperRejectedError({
+              detail: "Select a discovered machine before pairing.",
+            });
+          }
+          const matches = current.peers.filter(
+            (peer) => peer.instance_id === instanceId && peer.peer_id.length > 0,
+          );
+          if (matches.length !== 1) {
+            return yield* new MeshControl.MeshHelperRejectedError({
+              detail: "That machine is no longer available. Discover peers and try again.",
+            });
+          }
+          return yield* control.startPairing({ peerId: matches[0]!.peer_id });
+        });
       case "confirmPairing":
         return control.request({ op: "pair_confirm", request_id: command.requestId });
       case "approvePairing":
@@ -576,6 +711,167 @@ const make = Effect.gen(function* () {
         }).pipe(
           Effect.tap(() => forward.close(command.instanceId)),
           Effect.tap(() => ssh.prune),
+        );
+      case "setControlServer":
+        return requireIpc9().pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              const canonical = normalizeMeshControlUrl(command.controlUrl);
+              if (canonical === null) {
+                return Effect.fail(
+                  new MeshControl.MeshHelperRejectedError({
+                    detail:
+                      "Enter a valid HTTPS Headscale server URL, or leave it blank for Tailscale.",
+                  }),
+                );
+              }
+              return control.request({ op: "set_control_server", control_url: canonical });
+            }),
+          ),
+        );
+      case "tailscaleSignOut":
+        return requireIpc9().pipe(Effect.andThen(control.request({ op: "tailscale_sign_out" })));
+      case "enableWithAuthKey":
+        return requireIpc9().pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              const key = Redacted.value(command.authKey).trim();
+              if (!key) {
+                return Effect.fail(
+                  new MeshControl.MeshHelperRejectedError({
+                    detail: "Enter a pre-auth key.",
+                  }),
+                );
+              }
+              if (key.startsWith("tskey-client-")) {
+                return Effect.fail(
+                  new MeshControl.MeshHelperRejectedError({
+                    detail: "OAuth client secrets are not supported here. Use a pre-auth key.",
+                  }),
+                );
+              }
+              return control.request({ op: "enable_with_auth_key", auth_key: key });
+            }),
+          ),
+        );
+      case "setLanEnabled":
+        return requireIpc9().pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              let helperStatus = yield* control.statusAfter({
+                op: "lan_set_enabled",
+                enabled: command.enabled,
+              });
+              if (!command.enabled || command.trustCurrentNetwork !== true) {
+                return helperStatus;
+              }
+              // Wait briefly for the helper's initial interface evaluation when turning LAN on
+              // from off so 1-tap toggle immediately trusts a safe private current network.
+              let seq = 0;
+              const evalDeadline = (yield* Clock.currentTimeMillis) + 2_500;
+              while (
+                helperStatus.lan?.state === "starting" &&
+                (helperStatus.lan.current_networks?.length ?? 0) === 0
+              ) {
+                const remaining = evalDeadline - (yield* Clock.currentTimeMillis);
+                if (remaining <= 0) break;
+                const waited = yield* control
+                  .statusWait(seq, remaining)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (waited === null || waited.status === null) break;
+                seq = waited.seq;
+                helperStatus = waited.status;
+              }
+              const candidates = (helperStatus.lan?.current_networks ?? []).filter(
+                (network) =>
+                  !network.trusted &&
+                  network.win_category !== "public" &&
+                  network.virtual_router !== true,
+              );
+              let trustedAny = false;
+              for (const network of candidates) {
+                const next = yield* control
+                  .statusAfter({
+                    op: "lan_trust_network",
+                    network_id: network.id,
+                    label: network.subnet,
+                  })
+                  .pipe(
+                    Effect.catchTags({
+                      MeshHelperRejectedError: () => Effect.succeed(null),
+                    }),
+                  );
+                if (next !== null) {
+                  helperStatus = next;
+                  trustedAny = true;
+                }
+              }
+              if (trustedAny && helperStatus.lan?.state === "starting") {
+                const onlineDeadline = (yield* Clock.currentTimeMillis) + 1_500;
+                while (helperStatus.lan?.state === "starting") {
+                  const remaining = onlineDeadline - (yield* Clock.currentTimeMillis);
+                  if (remaining <= 0) break;
+                  const waited = yield* control
+                    .statusWait(seq, remaining)
+                    .pipe(Effect.orElseSucceed(() => null));
+                  if (waited === null || waited.status === null) break;
+                  seq = waited.seq;
+                  helperStatus = waited.status;
+                }
+              }
+              return helperStatus;
+            }),
+          ),
+        );
+      case "trustNetwork":
+        return requireIpc9().pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              const networkId = command.networkId.trim();
+              if (!networkId) {
+                return Effect.fail(
+                  new MeshControl.MeshHelperRejectedError({
+                    detail: "Select a detected local network to trust.",
+                  }),
+                );
+              }
+              const label = command.label?.trim();
+              return control.request({
+                op: "lan_trust_network",
+                network_id: networkId,
+                ...(label ? { label } : {}),
+              });
+            }),
+          ),
+        );
+      case "forgetNetwork":
+        return requireIpc9().pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              const networkId = command.networkId.trim();
+              if (!networkId) {
+                return Effect.fail(
+                  new MeshControl.MeshHelperRejectedError({
+                    detail: "Select a trusted network to forget.",
+                  }),
+                );
+              }
+              return control.request({ op: "lan_forget_network", network_id: networkId });
+            }),
+          ),
+        );
+      case "openPairingWindow":
+        return requireIpc9().pipe(
+          Effect.andThen(
+            control.request({
+              op: "lan_pairing_window_open",
+              ...(command.durationMs === undefined ? {} : { duration_ms: command.durationMs }),
+            }),
+          ),
+        );
+      case "closePairingWindow":
+        return requireIpc9().pipe(
+          Effect.andThen(control.request({ op: "lan_pairing_window_close" })),
         );
     }
   };

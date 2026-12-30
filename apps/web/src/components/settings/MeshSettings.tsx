@@ -10,10 +10,21 @@ import {
   isMeshPairingHintInstanceId,
   meshControllerOffersFleetSync,
 } from "@noli/contracts/mesh";
+import { isSafeMeshAuthUrl, normalizeMeshControlUrl } from "@noli/shared/meshControlUrl";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { T, useGT } from "gt-react";
-import { type ReactNode, useContext, useState } from "react";
+import {
+  BanIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  GlobeIcon,
+  LogOutIcon,
+  ServerIcon,
+  WifiIcon,
+} from "lucide-react";
+import { type ReactNode, useContext, useId, useState } from "react";
 
 import { ensureLocalApi } from "~/localApi";
 import {
@@ -48,7 +59,9 @@ import {
 } from "~/updates/desktopUpdates.logic";
 import { DesktopUpdateSettingsRows } from "~/updates/DesktopUpdateSettings";
 import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
 import {
   MeshServerUpdateText,
   meshUpdateChecking,
@@ -421,6 +434,419 @@ function MeshControllerAccess({
   );
 }
 
+function controlServerHost(controlUrl: string): string | null {
+  if (!controlUrl) return null;
+  try {
+    return new URL(controlUrl).host || null;
+  } catch {
+    return null;
+  }
+}
+
+function MeshRowIconTitle({
+  icon,
+  label,
+}: {
+  readonly icon: ReactNode;
+  readonly label: ReactNode;
+}) {
+  return (
+    <span className="inline-flex min-w-0 items-center gap-2">
+      <span className="inline-flex shrink-0 text-muted-foreground" aria-hidden>
+        {icon}
+      </span>
+      <span className="truncate">{label}</span>
+    </span>
+  );
+}
+
+function MeshLanSettingsRow({
+  status,
+  disabled,
+  run,
+}: {
+  readonly status: MeshStatus;
+  readonly disabled: boolean;
+  readonly run: (command: MeshCommand, onSuccess?: () => void) => Promise<void>;
+}) {
+  const gt = useGT();
+  const lan = status.lan;
+  const [showTrusted, setShowTrusted] = useState(false);
+  const desktopPlatform =
+    typeof window === "undefined" ? undefined : window.desktopBridge?.getClientPlatform();
+
+  if (lan === undefined) return null;
+
+  const untrustedNetworks = lan.enabled
+    ? lan.currentNetworks.filter((network) => !network.trusted)
+    : [];
+
+  const lanDescription = !lan.enabled
+    ? gt`Off`
+    : lan.state === "online"
+      ? gt`Active on this network`
+      : lan.state === "suspended_unrecognized"
+        ? gt`Paused on this network`
+        : lan.state === "starting"
+          ? gt`Starting`
+          : (lan.error ?? gt`Paused on this network`);
+
+  const hasBody =
+    untrustedNetworks.length > 0 ||
+    lan.trustedNetworks.length > 0 ||
+    (lan.enabled && desktopPlatform === "darwin") ||
+    (lan.state === "online" && desktopPlatform === "win32");
+
+  return (
+    <SettingsRow
+      title={<MeshRowIconTitle icon={<WifiIcon className="size-4" />} label={gt`Local network`} />}
+      description={lanDescription}
+      control={
+        <Switch
+          aria-label={gt`Local network`}
+          checked={lan.enabled}
+          disabled={disabled}
+          onCheckedChange={(checked) =>
+            void run({
+              _tag: "setLanEnabled",
+              enabled: checked,
+              ...(checked ? { trustCurrentNetwork: true } : {}),
+            })
+          }
+        />
+      }
+    >
+      {hasBody ? (
+        <div className="mt-3 space-y-3 pb-2">
+          {untrustedNetworks.map((network) => (
+            <div
+              key={network.id}
+              className="flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-foreground">
+                  <span dir="ltr" className="font-chrome">
+                    {network.subnet}
+                  </span>{" "}
+                  <span className="text-muted-foreground">({network.ifaceName})</span>
+                </p>
+                {network.winCategory === "public" ? (
+                  <p className="text-(--instrument-warn)">
+                    {gt`Windows marks this network Public. Switch it to Private in Windows Settings before trusting it.`}
+                  </p>
+                ) : network.virtualRouter ? (
+                  <p className="text-(--instrument-warn)">
+                    {gt`Shared router address detected. Trust only networks you control.`}
+                  </p>
+                ) : null}
+              </div>
+              {network.winCategory === "public" ? null : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={disabled}
+                  onClick={() =>
+                    void run({
+                      _tag: "trustNetwork",
+                      networkId: network.id,
+                      label: network.subnet,
+                    })
+                  }
+                >
+                  {gt`Allow on this network`}
+                </Button>
+              )}
+            </div>
+          ))}
+          {lan.trustedNetworks.length > 0 ? (
+            <div className="space-y-2">
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                className="-ms-2"
+                aria-expanded={showTrusted}
+                onClick={() => setShowTrusted((open) => !open)}
+              >
+                {showTrusted ? (
+                  <ChevronDownIcon className="size-3.5" aria-hidden />
+                ) : (
+                  <ChevronRightIcon className="size-3.5" aria-hidden />
+                )}
+                {gt`Trusted networks (${{ count: lan.trustedNetworks.length }})`}
+              </Button>
+              {showTrusted ? (
+                <div className="space-y-2 ps-1">
+                  {lan.trustedNetworks.map((network) => (
+                    <div
+                      key={network.id}
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="min-w-0 text-foreground">
+                        {network.label && network.label !== network.subnet ? (
+                          <>{network.label} </>
+                        ) : null}
+                        <span dir="ltr" className="font-chrome text-muted-foreground">
+                          {network.subnet}
+                        </span>
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="destructive-outline"
+                        disabled={disabled}
+                        onClick={() => void run({ _tag: "forgetNetwork", networkId: network.id })}
+                      >
+                        {gt`Forget`}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {lan.enabled && desktopPlatform === "darwin" ? (
+            <div>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void ensureLocalApi().shell.openSystemSettings("local-network")}
+              >
+                {gt`Open Local Network settings`}
+              </Button>
+            </div>
+          ) : null}
+          {desktopPlatform === "win32" && lan.state === "online" ? (
+            <p className="text-xs text-muted-foreground">
+              {gt`If another machine cannot reach this PC over LAN, allow Noli Mesh on Private networks in Windows Defender Firewall.`}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </SettingsRow>
+  );
+}
+
+function MeshRemoteAccessRows({
+  status,
+  disabled,
+  run,
+}: {
+  readonly status: MeshStatus;
+  readonly disabled: boolean;
+  readonly run: (command: MeshCommand, onSuccess?: () => void) => Promise<void>;
+}) {
+  const gt = useGT();
+  const tailscale = status.tailscale;
+  const controlUrlId = useId();
+  const authKeyId = useId();
+  const [serverEditorOpen, setServerEditorOpen] = useState(false);
+  const [controlDraft, setControlDraft] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<string | null>(null);
+  const [authKeyDraft, setAuthKeyDraft] = useState("");
+  const [authKeyError, setAuthKeyError] = useState<string | null>(null);
+
+  if (tailscale === undefined) return null;
+
+  const host = controlServerHost(tailscale.controlUrl);
+  const providerName = host ?? "Tailscale";
+  const shownControlUrl = controlDraft ?? tailscale.controlUrl;
+  const safeAuthUrl =
+    tailscale.authUrl && isSafeMeshAuthUrl(tailscale.authUrl, tailscale.controlUrl)
+      ? tailscale.authUrl
+      : null;
+
+  const saveControlServer = () => {
+    const canonical = normalizeMeshControlUrl(shownControlUrl);
+    if (canonical === null) {
+      setControlError(gt`Enter a valid HTTPS Headscale URL, or leave blank for Tailscale.`);
+      return;
+    }
+    setControlError(null);
+    void run({ _tag: "setControlServer", controlUrl: canonical }, () => {
+      setControlDraft(null);
+      setServerEditorOpen(false);
+    });
+  };
+
+  const connectWithAuthKey = () => {
+    const trimmed = authKeyDraft.trim();
+    if (!trimmed) {
+      setAuthKeyError(gt`Enter a pre-auth key.`);
+      return;
+    }
+    if (trimmed.startsWith("tskey-client-")) {
+      setAuthKeyError(gt`OAuth client secrets are not supported here. Use a pre-auth key.`);
+      return;
+    }
+    setAuthKeyError(null);
+    setAuthKeyDraft("");
+    void run({ _tag: "enableWithAuthKey", authKey: Redacted.make(trimmed) }, () => {
+      setServerEditorOpen(false);
+    });
+  };
+
+  const remoteDescription =
+    tailscale.state === "online"
+      ? providerName
+      : tailscale.state === "needs_login"
+        ? gt`Sign in required`
+        : tailscale.state === "needs_approval"
+          ? gt`Waiting for network administrator approval.`
+          : tailscale.state === "starting"
+            ? gt`Starting`
+            : gt`Not connected`;
+
+  return (
+    <>
+      <SettingsRow
+        title={
+          <MeshRowIconTitle icon={<GlobeIcon className="size-4" />} label={gt`Remote access`} />
+        }
+        description={remoteDescription}
+        status={
+          tailscale.error ? (
+            <span role="alert" className="block text-destructive">
+              {tailscale.error}
+            </span>
+          ) : null
+        }
+        control={
+          tailscale.state === "needs_login" && safeAuthUrl !== null ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void ensureLocalApi().shell.openExternal(safeAuthUrl)}
+            >
+              {gt`Sign in`}
+            </Button>
+          ) : tailscale.state === "disabled" || tailscale.state === "error" ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void run({ _tag: "signInTailscale" })}
+            >
+              {gt`Sign in`}
+            </Button>
+          ) : null
+        }
+      />
+      <SettingsRow
+        title={
+          <MeshRowIconTitle
+            icon={<ServerIcon className="size-4" />}
+            label={gt`Change control server`}
+          />
+        }
+        description={providerName}
+        control={
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled}
+            aria-expanded={serverEditorOpen}
+            onClick={() => {
+              setServerEditorOpen((open) => !open);
+              setControlError(null);
+              setAuthKeyError(null);
+            }}
+          >
+            {serverEditorOpen ? gt`Cancel` : gt`Change`}
+          </Button>
+        }
+      >
+        {serverEditorOpen ? (
+          <div className="mt-3 space-y-3 pb-2">
+            <div className="space-y-1.5">
+              <label htmlFor={controlUrlId} className="block text-xs font-medium text-foreground">
+                {gt`Control server URL`}
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id={controlUrlId}
+                  dir="ltr"
+                  className="max-w-md"
+                  placeholder="https://headscale.example.com"
+                  value={shownControlUrl}
+                  disabled={disabled}
+                  onChange={(event) => {
+                    setControlDraft(event.target.value);
+                    setControlError(null);
+                  }}
+                />
+                <Button size="sm" variant="outline" disabled={disabled} onClick={saveControlServer}>
+                  {gt`Save server`}
+                </Button>
+              </div>
+              {controlError ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {controlError}
+                </p>
+              ) : null}
+            </div>
+
+            {tailscale.state !== "online" && tailscale.state !== "needs_approval" ? (
+              <div className="space-y-1.5">
+                <label htmlFor={authKeyId} className="block text-xs font-medium text-foreground">
+                  {gt`Pre-auth key`}
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    id={authKeyId}
+                    type="password"
+                    dir="ltr"
+                    autoComplete="off"
+                    className="max-w-md"
+                    placeholder="tskey-auth-…"
+                    value={authKeyDraft}
+                    disabled={disabled}
+                    onChange={(event) => {
+                      setAuthKeyDraft(event.target.value);
+                      setAuthKeyError(null);
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled || authKeyDraft.trim().length === 0}
+                    onClick={connectWithAuthKey}
+                  >
+                    {gt`Connect with key`}
+                  </Button>
+                </div>
+                {authKeyError ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    {authKeyError}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </SettingsRow>
+      {tailscale.enabled ? (
+        <SettingsRow
+          title={
+            <MeshRowIconTitle
+              icon={<LogOutIcon className="size-4" />}
+              label={host ? gt`Sign out of ${{ host }}` : gt`Sign out of Tailscale`}
+            />
+          }
+          control={
+            <Button
+              size="sm"
+              variant="destructive-outline"
+              disabled={disabled}
+              onClick={() => void run({ _tag: "tailscaleSignOut" })}
+            >
+              {gt`Sign out`}
+            </Button>
+          }
+        />
+      ) : null}
+    </>
+  );
+}
+
 /**
  * Pairing is the whole of access: the two people compare the emoji, the server approves, and
  * the paired device needs no code or sign-in after that.
@@ -466,7 +892,45 @@ export function MeshSettings() {
     );
   }
 
-  const authUrl = status.authUrl;
+  const isIpc9 = (status.ipcVersion ?? 8) >= 9;
+  const controlUrl = status.tailscale?.controlUrl ?? "";
+  const remoteHost = controlServerHost(controlUrl);
+  const rawAuthUrl = isIpc9 ? (status.tailscale?.authUrl ?? status.authUrl) : status.authUrl;
+  const safeAuthUrl =
+    rawAuthUrl !== null && isSafeMeshAuthUrl(rawAuthUrl, controlUrl) ? rawAuthUrl : null;
+  const needsLogin = isIpc9
+    ? status.tailscale?.state === "needs_login"
+    : status.state === "needs_login";
+  const lanOnline = isIpc9 && status.lan?.state === "online";
+  const tailscaleOnline = isIpc9 && status.tailscale?.state === "online";
+  const discoverCommand: MeshCommand =
+    isIpc9 && !tailscaleOnline && lanOnline ? { _tag: "discoverLan" } : { _tag: "discover" };
+
+  const deviceStatusTitle =
+    status.state === "online"
+      ? gt`Online`
+      : status.state === "starting"
+        ? gt`Starting`
+        : needsLogin
+          ? gt`Sign in required`
+          : status.state === "disabled"
+            ? gt`Off`
+            : status.state === "suspended_unrecognized"
+              ? gt`Paused on this network`
+              : gt`Error`;
+
+  const transportSummary =
+    lanOnline && tailscaleOnline
+      ? remoteHost
+        ? gt`Connected on this network and through ${{ host: remoteHost }}.`
+        : gt`Connected on this network and through Tailscale.`
+      : lanOnline
+        ? gt`Connected on this network.`
+        : tailscaleOnline
+          ? remoteHost
+            ? gt`Connected through ${{ host: remoteHost }}.`
+            : gt`Connected through Tailscale.`
+          : null;
 
   return (
     <SettingsSection
@@ -474,8 +938,14 @@ export function MeshSettings() {
       description={gt`The only way this app reaches another machine. Nothing is reachable until you pair.`}
     >
       <SettingsRow
-        title={gt`This machine`}
-        description={describeState(status)}
+        title={isIpc9 ? deviceStatusTitle : gt`This machine`}
+        description={
+          isIpc9
+            ? status.error && status.state === "error"
+              ? status.error
+              : status.name
+            : describeState(status)
+        }
         status={
           <>
             {failure ? (
@@ -488,22 +958,51 @@ export function MeshSettings() {
         }
         control={
           <div className="flex flex-wrap justify-end gap-2">
-            {status.state === "needs_login" && authUrl !== null ? (
-              <Button size="sm" onClick={() => void ensureLocalApi().shell.openExternal(authUrl)}>
+            {!isIpc9 && needsLogin && safeAuthUrl !== null ? (
+              <Button
+                size="sm"
+                onClick={() => void ensureLocalApi().shell.openExternal(safeAuthUrl)}
+              >
                 <T>Sign in</T>
               </Button>
             ) : null}
-            {status.state === "online" ? action(gt`Find machines`, { _tag: "discover" }) : null}
-            {status.enabled
+            {status.state === "online" ? action(gt`Find machines`, discoverCommand) : null}
+            {!isIpc9 && status.enabled
               ? action(gt`Turn off`, { _tag: "disconnect" })
-              : action(gt`Turn on`, { _tag: "connect" })}
+              : !status.enabled
+                ? action(gt`Turn on`, { _tag: "connect" })
+                : null}
           </div>
         }
       />
+      {isIpc9 ? (
+        <>
+          <MeshLanSettingsRow status={status} disabled={disabled} run={run} />
+          <MeshRemoteAccessRows status={status} disabled={disabled} run={run} />
+          {status.enabled ? (
+            <SettingsRow
+              title={
+                <MeshRowIconTitle
+                  icon={<BanIcon className="size-4" />}
+                  label={gt`Turn off Noli Mesh`}
+                />
+              }
+              description={gt`Every machine disconnects until you turn it on again.`}
+              control={action(gt`Turn off`, { _tag: "disconnect" }, true)}
+            />
+          ) : null}
+          {transportSummary ? (
+            <p className="px-3 py-2.5 text-xs text-muted-foreground sm:px-4">{transportSummary}</p>
+          ) : null}
+        </>
+      ) : null}
       {status.state === "online" && isMeshPairingHintInstanceId(status.instanceId) && canManage ? (
         <MeshPairingHintRow
           key={status.instanceId}
           instanceId={status.instanceId}
+          ipc9={isIpc9}
+          lanOnline={lanOnline}
+          pairingWindowUntilMs={status.lan?.pairingWindowUntilMs ?? null}
           row={SettingsRow}
         />
       ) : null}

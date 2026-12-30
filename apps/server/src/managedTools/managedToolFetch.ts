@@ -11,6 +11,7 @@ import * as NodeFSP from "node:fs/promises";
 import {
   allowedRedirect,
   feedGet,
+  feedRedirectLocation,
   isUpdateFeedError,
   type UpdateFeed,
   UpdateFeedErrorCode,
@@ -136,6 +137,17 @@ const sourceUrl = (feed: UpdateFeed, raw: string, redirects: ManagedToolRedirect
     ? Effect.succeed(url)
     : Effect.fail(fetchError("source_refused", url?.host ?? "invalid"));
 };
+
+/** Resolves one allowed GitHub redirect target without following it (avoids API rate limits). */
+export const fetchGithubRedirectLocation = Effect.fn("ManagedToolFetch.githubRedirect")(
+  function* (input: { readonly feed: UpdateFeed; readonly url: string }) {
+    const url = yield* sourceUrl(input.feed, input.url, "github");
+    return yield* Effect.tryPromise({
+      try: (signal) => feedRedirectLocation(input.feed, url.href, signal),
+      catch: toFetchError(url.host),
+    });
+  },
+);
 
 /** A whole metadata body of at most `limit` bytes. */
 export const fetchManagedToolMetadata = Effect.fn("ManagedToolFetch.metadata")(function* (input: {

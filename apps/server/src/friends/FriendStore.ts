@@ -2,10 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 import { CommandId, GuestShareId, MessageId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
+  FriendAddress,
   FriendCredential,
   FriendName,
+  FriendPublicName,
   FriendSecret,
   FriendsError,
+  type FriendEntranceProvider,
   type FriendsAction,
   type FriendsState,
 } from "@noli/contracts/friends";
@@ -55,6 +58,8 @@ export const initialAndChanges = <A>(source: PubSub.PubSub<A>, initial: A) =>
 const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 export const failure = (reason: FriendsError["reason"]) => new FriendsError({ reason });
 const isFriendsError = Schema.is(FriendsError);
+const isValidPublicName = Schema.is(FriendPublicName);
+const isValidFriendAddress = Schema.is(FriendAddress);
 export const unavailable = (cause: unknown) =>
   isFriendsError(cause) ? cause : failure("unavailable");
 type Permissions = Pick<AuthenticatedSession, "subject" | "meshController" | "scopes">;
@@ -94,10 +99,25 @@ export type Preferences = {
   name: string;
   enabled: number;
   cleanup_pending: number;
+  cleanup_revision: number;
+  provider: FriendEntranceProvider;
   public_name: string;
+  custom_hostname: string | null;
+  loopback_port: number;
   issued_address: string | null;
   prior_address: string | null;
 };
+
+export type NoteAddressExpected =
+  | { readonly provider: "tailscale_funnel"; readonly publicName: string }
+  | { readonly provider: "cloudflared"; readonly customHostname: string };
+
+export interface EffectiveSharingConfig {
+  readonly provider: FriendEntranceProvider;
+  readonly publicName: string;
+  readonly customHostname: string | null;
+  readonly loopbackPort: number;
+}
 const make = Effect.gen(function* () {
   const { sql } = yield* FleetDatabase.FleetDatabase;
   const state = yield* SqlClient.SqlClient;
@@ -238,8 +258,7 @@ const make = Effect.gen(function* () {
     if (
       !tailnet ||
       !status.tailnet ||
-      !status.enabled ||
-      status.state !== "online" ||
+      !MeshControl.isTailscaleTransportOnline(status) ||
       status.share_api !== 1
     )
       return yield* failure("unavailable");
@@ -372,30 +391,158 @@ const make = Effect.gen(function* () {
     action: Extract<FriendsAction, { type: "enable" | "disable" }>,
     peer: MeshPeer | undefined,
     publish: (saved: Preferences | undefined) => Effect.Effect<void>,
+    options?: {
+      readonly validate?: (effective: EffectiveSharingConfig) => FriendsError | null;
+    },
   ) {
     yield* manager(peer);
-    if (action.type === "enable") {
-      const previous = yield* settings;
-      if (previous && previous.public_name !== action.publicName && (yield* readFriends).length)
-        return yield* failure("changed");
-    }
-    // Publish in commit order even if another client toggles sharing or the
-    // caller disconnects. Mesh checks and listener changes run outside the permit.
+    // Validate and commit atomically under `switches`, then publish after commit so
+    // a rolled-back transaction never desynchronizes in-memory state.
     yield* Effect.gen(function* () {
-      const [saved] =
-        action.type === "enable"
-          ? yield* sql<Preferences>`
-                INSERT INTO friend_settings(singleton,enabled,name,public_name)
-                VALUES(1,1,${action.name},${action.publicName})
-                ON CONFLICT(singleton) DO UPDATE SET
-                  enabled=1, cleanup_pending=0, name=excluded.name, public_name=excluded.public_name,
-                  issued_address=CASE WHEN public_name=excluded.public_name THEN issued_address END,
-                  prior_address=CASE WHEN public_name=excluded.public_name THEN prior_address END
-                WHERE enabled<>1 OR name<>excluded.name OR public_name<>excluded.public_name
-                RETURNING *`
-          : yield* sql<Preferences>`UPDATE friend_settings SET enabled=0, cleanup_pending=1 WHERE enabled=1 RETURNING *`;
+      const saved = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [previous] = yield* sql<Preferences>`SELECT * FROM friend_settings`;
+          if (action.type === "disable") {
+            const [updated] = yield* sql<Preferences>`
+              UPDATE friend_settings
+              SET enabled = 0,
+                  cleanup_pending = CASE WHEN provider = 'tailscale_funnel' THEN 1 ELSE cleanup_pending END,
+                  cleanup_revision = CASE WHEN provider = 'tailscale_funnel' THEN cleanup_revision + 1 ELSE cleanup_revision END
+              WHERE enabled = 1
+              RETURNING *`;
+            return updated;
+          }
+          const provider: FriendEntranceProvider =
+            action.provider ?? previous?.provider ?? "tailscale_funnel";
+          const publicName = action.publicName ?? previous?.public_name ?? "";
+          const customHostname = action.customHostname ?? previous?.custom_hostname ?? null;
+          const loopbackPort = action.loopbackPort ?? previous?.loopback_port ?? 7444;
+
+          if (provider === "tailscale_funnel") {
+            if (!isValidPublicName(publicName)) return yield* failure("invalid");
+          } else {
+            if (
+              customHostname === null ||
+              !isValidFriendAddress(customHostname) ||
+              !Number.isInteger(loopbackPort) ||
+              loopbackPort < 1024 ||
+              loopbackPort > 65535
+            ) {
+              return yield* failure("invalid");
+            }
+          }
+
+          const baselineProvider: FriendEntranceProvider = previous?.provider ?? "tailscale_funnel";
+          const baselineHostname = previous?.custom_hostname ?? null;
+          const baselinePort = previous?.loopback_port ?? 7444;
+          if (
+            peer !== undefined &&
+            (provider !== baselineProvider ||
+              customHostname !== baselineHostname ||
+              loopbackPort !== baselinePort)
+          ) {
+            return yield* failure("denied");
+          }
+
+          const hasFriends = (yield* sql`SELECT 1 FROM friends LIMIT 1`).length > 0;
+          if (previous && hasFriends) {
+            if (
+              previous.provider !== provider ||
+              (provider === "tailscale_funnel" && previous.public_name !== publicName) ||
+              (provider === "cloudflared" && previous.custom_hostname !== customHostname)
+            ) {
+              return yield* failure("changed");
+            }
+          }
+
+          const extraError = options?.validate?.({
+            provider,
+            publicName,
+            customHostname,
+            loopbackPort,
+          });
+          if (extraError) return yield* extraError;
+
+          const [updated] = yield* sql<Preferences>`
+            INSERT INTO friend_settings(
+              singleton, enabled, cleanup_pending, cleanup_revision,
+              name, provider, public_name, custom_hostname, loopback_port
+            )
+            VALUES(1, 1, 0, 0, ${action.name}, ${provider}, ${publicName}, ${customHostname}, ${loopbackPort})
+            ON CONFLICT(singleton) DO UPDATE SET
+              enabled = 1,
+              name = excluded.name,
+              provider = excluded.provider,
+              public_name = excluded.public_name,
+              custom_hostname = excluded.custom_hostname,
+              loopback_port = excluded.loopback_port,
+              cleanup_pending = CASE
+                WHEN excluded.provider = 'tailscale_funnel' THEN 0
+                WHEN friend_settings.provider = 'tailscale_funnel' AND friend_settings.enabled = 1 THEN 1
+                ELSE friend_settings.cleanup_pending
+              END,
+              cleanup_revision = CASE
+                WHEN excluded.provider <> 'tailscale_funnel' AND friend_settings.provider = 'tailscale_funnel' AND friend_settings.enabled = 1
+                  THEN friend_settings.cleanup_revision + 1
+                ELSE friend_settings.cleanup_revision
+              END,
+              issued_address = CASE
+                WHEN friend_settings.provider = excluded.provider
+                  AND friend_settings.public_name = excluded.public_name
+                  AND friend_settings.custom_hostname IS excluded.custom_hostname
+                  THEN friend_settings.issued_address
+                ELSE NULL
+              END,
+              prior_address = CASE
+                WHEN friend_settings.provider = excluded.provider
+                  AND friend_settings.public_name = excluded.public_name
+                  AND friend_settings.custom_hostname IS excluded.custom_hostname
+                  THEN friend_settings.prior_address
+                ELSE NULL
+              END
+            WHERE friend_settings.enabled <> 1
+               OR friend_settings.name <> excluded.name
+               OR friend_settings.provider <> excluded.provider
+               OR friend_settings.public_name <> excluded.public_name
+               OR friend_settings.custom_hostname IS NOT excluded.custom_hostname
+               OR friend_settings.loopback_port <> excluded.loopback_port
+            RETURNING *`;
+          return updated;
+        }),
+      );
       yield* publish(saved);
       yield* changed;
+    }).pipe(Effect.uninterruptible, switches.withPermits(1));
+  });
+  /**
+   * Atomically disables sharing only when currently enabled on `provider`, serialized under the
+   * same `switches` permit as `setSharing` so token removal cannot race a concurrent enable.
+   */
+  const disableIfProvider = Effect.fn("FriendStore.disableIfProvider")(function* (
+    provider: FriendEntranceProvider,
+    publish: (saved: Preferences | undefined) => Effect.Effect<void>,
+  ) {
+    yield* Effect.gen(function* () {
+      const saved = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [updated] = yield* sql<Preferences>`
+            UPDATE friend_settings
+            SET enabled = 0,
+                cleanup_pending = CASE
+                  WHEN provider = 'tailscale_funnel' THEN 1
+                  ELSE cleanup_pending
+                END,
+                cleanup_revision = CASE
+                  WHEN provider = 'tailscale_funnel' THEN cleanup_revision + 1
+                  ELSE cleanup_revision
+                END
+            WHERE singleton = 1 AND enabled = 1 AND provider = ${provider}
+            RETURNING *`;
+          return updated;
+        }),
+      );
+      yield* publish(saved);
+      if (saved !== undefined) yield* changed;
     }).pipe(Effect.uninterruptible, switches.withPermits(1));
   });
   // The two local databases and the live share indexes must agree even if the
@@ -662,9 +809,8 @@ const make = Effect.gen(function* () {
       if (gateway && gateway !== "*") {
         snapshot ??= yield* fetchStatus;
         if (
-          !snapshot?.enabled ||
-          snapshot.state !== "online" ||
-          !snapshot.tailnet ||
+          !MeshControl.isTailscaleTransportOnline(snapshot) ||
+          !snapshot?.tailnet ||
           snapshot.tailnet !== row.tailnet
         )
           return yield* failure("unavailable");
@@ -711,18 +857,47 @@ const make = Effect.gen(function* () {
     friendRemoved,
     removals,
     pendingCleanup: readOnly(
-      sql<{ forget: number }>`SELECT NOT EXISTS (SELECT 1 FROM friends) AS forget
-        FROM friend_settings WHERE enabled=0 AND cleanup_pending=1`,
-    ).pipe(Effect.map(([row]) => (row ? !!row.forget : undefined))),
-    // A stop that kept the name cannot acknowledge the last friend's concurrent removal.
-    confirmCleanup: (forgot: boolean) =>
-      sql`UPDATE friend_settings SET cleanup_pending=0 WHERE enabled=0 AND cleanup_pending=1
-        AND (${forgot ? 1 : 0} OR EXISTS (SELECT 1 FROM friends)) RETURNING singleton`.pipe(
-        Effect.map((rows) => rows.length > 0),
-      ),
-    noteAddress: Effect.fn("FriendStore.noteAddress")(function* (address: string) {
-      yield* sql`UPDATE friend_settings SET prior_address=issued_address, issued_address=${address} WHERE issued_address IS NOT ${address}`;
-      return yield* settings;
+      sql<{ forget: number; revision: number }>`
+        SELECT (provider <> 'tailscale_funnel' OR NOT EXISTS (SELECT 1 FROM friends)) AS forget,
+               cleanup_revision AS revision
+        FROM friend_settings
+        WHERE cleanup_pending = 1 AND (enabled = 0 OR provider <> 'tailscale_funnel')`,
+    ).pipe(
+      Effect.map(([row]) => (row ? { forget: !!row.forget, revision: row.revision } : undefined)),
+    ),
+    // A stop that kept the Funnel name cannot acknowledge the last friend's concurrent removal.
+    confirmCleanup: (forgot: boolean, revision: number) =>
+      sql`
+        UPDATE friend_settings
+        SET cleanup_pending = 0
+        WHERE cleanup_pending = 1
+          AND cleanup_revision = ${revision}
+          AND (enabled = 0 OR provider <> 'tailscale_funnel')
+          AND (${forgot ? 1 : 0} OR (provider = 'tailscale_funnel' AND EXISTS (SELECT 1 FROM friends)))
+        RETURNING singleton`.pipe(Effect.map((rows) => rows.length > 0)),
+    noteAddress: Effect.fn("FriendStore.noteAddress")(function* (
+      address: string,
+      expected: NoteAddressExpected,
+    ) {
+      const [updated] =
+        expected.provider === "tailscale_funnel"
+          ? yield* sql<{ issued_address: string | null; prior_address: string | null }>`
+              UPDATE friend_settings
+              SET prior_address = issued_address, issued_address = ${address}
+              WHERE enabled = 1
+                AND provider = 'tailscale_funnel'
+                AND public_name = ${expected.publicName}
+                AND issued_address IS NOT ${address}
+              RETURNING issued_address, prior_address`
+          : yield* sql<{ issued_address: string | null; prior_address: string | null }>`
+              UPDATE friend_settings
+              SET prior_address = issued_address, issued_address = ${address}
+              WHERE enabled = 1
+                AND provider = 'cloudflared'
+                AND custom_hostname IS ${expected.customHostname}
+                AND issued_address IS NOT ${address}
+              RETURNING issued_address, prior_address`;
+      return updated;
     }),
     readFriends,
     owner: Effect.fn("FriendStore.owner")(function* (includeHosted: boolean) {
@@ -763,6 +938,7 @@ const make = Effect.gen(function* () {
         if (!machine || row.gateway === machine || row.controller === machine) yield* close(row);
     }, Effect.uninterruptible),
     setSharing,
+    disableIfProvider,
     resolve,
     admit,
     list,

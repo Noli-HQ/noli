@@ -2,11 +2,14 @@ import { createEnvironmentRpcSubscriptionAtomFamily } from "@noli/client-runtime
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { MeshPairing, MeshStatus } from "@noli/contracts/mesh";
 import { WS_METHODS } from "@noli/contracts/rpc";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import * as MeshApi from "./api";
 
 /**
  * This machine's Mesh status, pushed by its own server as the helper reports changes; an
@@ -53,7 +56,10 @@ function keepExpiredPairings(
     seen.has(pairing.requestId) &&
     !dismissed.has(pairing.requestId) &&
     !next.pairings.some(
-      (other) => other.peerId === pairing.peerId && other.expiresMs > pairing.expiresMs,
+      (other) =>
+        (other.instanceId && pairing.instanceId
+          ? other.instanceId === pairing.instanceId
+          : other.peerId === pairing.peerId) && other.expiresMs > pairing.expiresMs,
     );
   // A helper outage keeps the notices; turning Mesh off drops them.
   const kept =
@@ -150,3 +156,39 @@ export const meshPairingsSetAsideAtom = Atom.make<ReadonlySet<string>>(new Set<s
   Atom.keepAlive,
   Atom.withLabel("mesh:pairings:set-aside"),
 );
+
+export interface MeshPairingWindowOwner {
+  readonly owner: "qr" | "manual";
+  readonly token: number;
+}
+
+let pairingWindowTokenSeq = 0;
+
+/** Allocates a monotonic token so stale close callbacks cannot close a newer pairing window. */
+export const nextPairingWindowToken = (): number => {
+  pairingWindowTokenSeq += 1;
+  return pairingWindowTokenSeq;
+};
+
+export const meshPairingWindowOwnerAtom = Atom.make<MeshPairingWindowOwner | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mesh:pairing-window:owner"),
+);
+
+/** Closes the helper's LAN pairing window only when `ownerKind` + `token` still own it. */
+export function releaseMeshPairingWindow(
+  registry: AtomRegistry.AtomRegistry,
+  ownerKind: MeshPairingWindowOwner["owner"],
+  token: number | null,
+  keepalive = false,
+): void {
+  if (token === null) return;
+  const owner = registry.get(meshPairingWindowOwnerAtom);
+  if (owner?.owner !== ownerKind || owner.token !== token) return;
+  registry.set(meshPairingWindowOwnerAtom, null);
+  if (keepalive) {
+    MeshApi.closePairingWindowKeepalive();
+  } else {
+    void Effect.runPromiseExit(MeshApi.run({ _tag: "closePairingWindow" }));
+  }
+}

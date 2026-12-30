@@ -11,6 +11,7 @@ a.hidden=false;
 const hash = NodeCrypto.createHash("sha256").update(script).digest("base64");
 export const inviteHeaders = {
   "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store, no-transform",
   "x-noli-friends": "1",
   "referrer-policy": "no-referrer",
   "content-security-policy":

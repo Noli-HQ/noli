@@ -167,6 +167,12 @@ function uploadBytes(input: {
     xhr.addEventListener("load", () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve();
+      } else if (xhr.status === 429) {
+        reject(
+          translatableError(
+            msg("Too many large uploads in progress. Wait for one to finish and retry."),
+          ),
+        );
       } else {
         reject(translatableError(msg`Upload rejected (${{ status: xhr.status }})`));
       }

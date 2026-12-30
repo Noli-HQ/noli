@@ -190,6 +190,7 @@ const OFFERS: Record<ManagedToolKey, string> = {
   origin: "2".repeat(32),
   cafe: "3".repeat(32),
   gt: "4".repeat(32),
+  cloudflared: "5".repeat(32),
 };
 
 function toolStatus(tool: ManagedToolKey): ManagedToolStatus {

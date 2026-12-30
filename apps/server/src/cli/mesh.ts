@@ -11,7 +11,9 @@ import {
 } from "@noli/contracts/fleet";
 import { type MeshControllerRole, type MeshError, meshOffersFleetSync } from "@noli/contracts/mesh";
 import { comparisonEmoji } from "@noli/shared/meshComparison";
+import { normalizeMeshControlUrl } from "@noli/shared/meshControlUrl";
 import * as Console from "effect/Console";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
@@ -78,6 +80,8 @@ const section = (title: string, lines: ReadonlyArray<string>) =>
 // A Map, not a record: the state is the helper's string, and `constructor` must not match.
 const STATE_SENTENCES = new Map([
   ["needs_login", "Noli Mesh needs a Tailscale sign-in."],
+  ["needs_approval", "Noli Mesh is waiting for network administrator approval."],
+  ["suspended_unrecognized", "Noli Mesh LAN is paused on an unrecognized local network."],
   ["starting", "Noli Mesh is starting."],
   ["disabled", "Noli Mesh is off."],
 ]);
@@ -87,6 +91,16 @@ const formatStatus = (status: MeshControl.HelperStatus) =>
     status.state === "online"
       ? `Noli Mesh is online. Other machines see this one as ${status.name}.`
       : (STATE_SENTENCES.get(status.state) ?? `Noli Mesh is ${status.state.replaceAll("_", " ")}.`),
+    ...(status.tailscale === undefined
+      ? []
+      : [
+          `Tailscale: ${status.tailscale.state}${status.tailscale.control_url ? ` (${status.tailscale.control_url})` : ""}`,
+        ]),
+    ...(status.lan === undefined
+      ? []
+      : [
+          `Local network: ${status.lan.state}${status.lan.pairing_window_until ? ` (pairing open until ${DateTime.formatIso(DateTime.makeUnsafe(status.lan.pairing_window_until))})` : ""}`,
+        ]),
     ...(status.auth_url === null ? [] : [`Sign in to Tailscale: ${status.auth_url}`]),
     ...(status.error === null ? [] : [status.error]),
     ...section(
@@ -99,7 +113,7 @@ const formatStatus = (status: MeshControl.HelperStatus) =>
           { peers: status.peers.map((peer) => ({ instanceId: peer.instance_id })) },
           { direction: pairing.direction, instanceId: pairing.instance_id },
         )
-          ? ["  A server on your tailnet: `mesh approve --fleet-sync` also lets it sync."]
+          ? ["  A discovered server: `mesh approve --fleet-sync` also lets it sync."]
           : []),
       ]),
     ),
@@ -124,12 +138,35 @@ const formatStatus = (status: MeshControl.HelperStatus) =>
             !status.pairings.some(
               (pairing) =>
                 pairing.direction === "outgoing" &&
-                pairing.peer_id === peer.peer_id &&
+                (pairing.instance_id && peer.instance_id
+                  ? pairing.instance_id === peer.instance_id
+                  : pairing.peer_id === peer.peer_id) &&
                 (pairing.state === "pending" || pairing.state === "approved"),
             ),
         )
-        .map((peer) => `${peer.name}  ${peer.peer_id}`),
+        .map((peer) => {
+          const transportSuffix =
+            peer.transports && peer.transports.length > 0 ? `  [${peer.transports.join(",")}]` : "";
+          return `${peer.name}  ${peer.instance_id || peer.peer_id}${transportSuffix}`;
+        }),
     ),
+    ...(status.lan?.current_networks && status.lan.current_networks.length > 0
+      ? section(
+          "Detected local networks",
+          status.lan.current_networks.map(
+            (net) =>
+              `${net.id}  ${net.subnet} (${net.iface_name})  ${net.trusted ? "trusted" : net.win_category === "public" ? "Windows Public (blocked)" : "untrusted"}`,
+          ),
+        )
+      : []),
+    ...(status.lan?.trusted_networks && status.lan.trusted_networks.length > 0
+      ? section(
+          "Trusted local networks",
+          status.lan.trusted_networks.map(
+            (net) => `${net.id}  ${net.label || net.subnet}  ${net.subnet}`,
+          ),
+        )
+      : []),
     "",
   ].join("\n");
 
@@ -220,7 +257,7 @@ const approveCommand = Command.make("approve", {
 const pairCommand = Command.make("pair", {
   ...authLocationFlags,
   peer: Argument.String("machine").pipe(
-    Argument.withDescription("The other machine's name or peer id, from `mesh discover`."),
+    Argument.withDescription("The other machine's name or instance id, from `mesh discover`."),
   ),
 }).pipe(
   Command.withDescription(
@@ -229,20 +266,25 @@ const pairCommand = Command.make("pair", {
   Command.withHandler((flags) =>
     runWithHelper(flags, (control) =>
       Effect.gen(function* () {
-        const { peers } = yield* control.status;
-        const matches = peers.filter(
-          (peer) => peer.peer_id === flags.peer || peer.name === flags.peer,
+        const status = yield* control.status;
+        const matches = status.peers.filter(
+          (peer) =>
+            peer.instance_id === flags.peer ||
+            (peer.peer_id.length > 0 && peer.peer_id === flags.peer) ||
+            peer.name === flags.peer,
         );
         const [peer] = matches;
         if (peer === undefined || matches.length > 1) {
           return yield* new MeshControl.MeshHelperRejectedError({
             detail:
               matches.length > 1
-                ? `More than one machine is named ${flags.peer}. Use its peer id.`
-                : `No machine ${flags.peer} on your tailnet. Run \`mesh discover\` first.`,
+                ? `More than one machine is named ${flags.peer}. Use its instance id.`
+                : `No discovered machine ${flags.peer}. Run \`mesh discover\` or \`mesh lan discover\` first.`,
           });
         }
-        return yield* control.startPairing(peer.peer_id);
+        return yield* MeshControl.isHelperIpc9(status)
+          ? control.startPairing({ instanceId: peer.instance_id })
+          : control.startPairing(peer.peer_id);
       }),
     ).pipe(
       Effect.flatMap((pairing) =>
@@ -612,6 +654,222 @@ const shareCommand = Command.make("share", {
   ),
 );
 
+const readLineFromStdin = () =>
+  Effect.callback<string, CliError.UserError>((resume) => {
+    let data = "";
+    const onData = (chunk: Buffer | string) => {
+      data += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (data.length > 4096) {
+        cleanup();
+        resume(
+          Effect.fail(
+            new CliError.UserError({
+              cause: new Error("stdin too large"),
+              userMessage: "Pre-auth key input exceeded 4096 bytes.",
+            }),
+          ),
+        );
+      }
+    };
+    const onEnd = () => {
+      cleanup();
+      resume(Effect.succeed(data.split(/\r?\n/, 1)[0]?.trim() ?? ""));
+    };
+    const onError = (cause: Error) => {
+      cleanup();
+      resume(Effect.fail(new CliError.UserError({ cause, userMessage: cause.message })));
+    };
+    const cleanup = () => {
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+    };
+    process.stdin.on("data", onData);
+    process.stdin.once("end", onEnd);
+    process.stdin.once("error", onError);
+    process.stdin.resume();
+    return Effect.sync(cleanup);
+  });
+
+const lanCommand = Command.make("lan").pipe(
+  Command.withDescription("Manage local network (LAN-direct) transport and trusted networks."),
+  Command.withSubcommands([
+    statusCommand("on", "Turn on local network (LAN) transport.", {
+      op: "lan_set_enabled",
+      enabled: true,
+    }),
+    statusCommand("off", "Turn off local network (LAN) transport.", {
+      op: "lan_set_enabled",
+      enabled: false,
+    }),
+    statusCommand("discover", "Discover local network machines with an open pairing window.", {
+      op: "lan_discover",
+    }),
+    Command.make("trust", {
+      ...authLocationFlags,
+      networkId: Argument.String("network-id").pipe(
+        Argument.withDescription("Detected local network id, from `mesh status`."),
+      ),
+      label: Flag.String("label").pipe(
+        Flag.withDescription("Optional name for this trusted network."),
+        Flag.optional,
+      ),
+      json: jsonFlag,
+    }).pipe(
+      Command.withDescription("Trust a detected local network for LAN-direct Mesh."),
+      Command.withHandler((flags) =>
+        runWithHelper(flags, (control) =>
+          control.statusAfter({
+            op: "lan_trust_network",
+            network_id: flags.networkId,
+            ...(Option.isSome(flags.label) && flags.label.value.trim()
+              ? { label: flags.label.value.trim() }
+              : {}),
+          }),
+        ).pipe(Effect.flatMap((status) => printStatus(status, flags.json))),
+      ),
+    ),
+    Command.make("forget", {
+      ...authLocationFlags,
+      networkId: Argument.String("network-id").pipe(
+        Argument.withDescription("Trusted local network id, from `mesh status`."),
+      ),
+      json: jsonFlag,
+    }).pipe(
+      Command.withDescription("Remove a trusted local network."),
+      Command.withHandler((flags) =>
+        runWithHelper(flags, (control) =>
+          control.statusAfter({ op: "lan_forget_network", network_id: flags.networkId }),
+        ).pipe(Effect.flatMap((status) => printStatus(status, flags.json))),
+      ),
+    ),
+  ]),
+);
+
+const pairWindowCommand = Command.make("pair-window").pipe(
+  Command.withDescription("Open or close the timed LAN pairing window."),
+  Command.withSubcommands([
+    Command.make("open", {
+      ...authLocationFlags,
+      seconds: Flag.Int("seconds").pipe(
+        Flag.withDescription("Window length in seconds (default 300, max 900)."),
+        Flag.optional,
+      ),
+      json: jsonFlag,
+    }).pipe(
+      Command.withDescription("Allow another machine on this trusted LAN to discover and pair."),
+      Command.withHandler((flags) => {
+        if (
+          Option.isSome(flags.seconds) &&
+          (flags.seconds.value < 1 || flags.seconds.value > 900)
+        ) {
+          return Effect.fail(
+            new CliError.UserError({
+              cause: flags.seconds.value,
+              userMessage: "--seconds must be between 1 and 900.",
+            }),
+          );
+        }
+        return runWithHelper(flags, (control) =>
+          control.statusAfter({
+            op: "lan_pairing_window_open",
+            ...(Option.isSome(flags.seconds) ? { duration_ms: flags.seconds.value * 1000 } : {}),
+          }),
+        ).pipe(Effect.flatMap((status) => printStatus(status, flags.json)));
+      }),
+    ),
+    statusCommand("close", "Close the LAN pairing window now.", {
+      op: "lan_pairing_window_close",
+    }),
+  ]),
+);
+
+const controlServerCommand = Command.make("control-server", {
+  ...authLocationFlags,
+  url: Argument.String("url").pipe(
+    Argument.withDescription("HTTPS Headscale server URL, or pass --default for Tailscale."),
+    Argument.optional,
+  ),
+  useDefault: Flag.Boolean("default").pipe(
+    Flag.withDescription("Switch back to the official Tailscale control server."),
+    Flag.withDefault(false),
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("Set a custom Headscale control server or restore Tailscale."),
+  Command.withHandler((flags) => {
+    const raw = flags.useDefault ? "" : Option.getOrElse(flags.url, () => "");
+    if (!flags.useDefault && Option.isNone(flags.url)) {
+      return Effect.fail(
+        new CliError.UserError({
+          cause: "missing url",
+          userMessage: "Provide an HTTPS Headscale URL or pass --default for Tailscale.",
+        }),
+      );
+    }
+    const canonical = normalizeMeshControlUrl(raw);
+    if (canonical === null) {
+      return Effect.fail(
+        new CliError.UserError({
+          cause: raw,
+          userMessage: "Enter a valid HTTPS Headscale server URL, or pass --default for Tailscale.",
+        }),
+      );
+    }
+    return runWithHelper(flags, (control) =>
+      control.statusAfter({ op: "set_control_server", control_url: canonical }),
+    ).pipe(Effect.flatMap((status) => printStatus(status, flags.json)));
+  }),
+);
+
+const authKeyCommand = Command.make("auth-key", {
+  ...authLocationFlags,
+  stdin: Flag.Boolean("stdin").pipe(
+    Flag.withDescription(
+      "Read the one-shot pre-auth key from stdin (keys are never accepted on argv).",
+    ),
+    Flag.withDefault(false),
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("Sign in to Tailscale or Headscale with a pre-auth key from stdin."),
+  Command.withHandler((flags) => {
+    if (!flags.stdin) {
+      return Effect.fail(
+        new CliError.UserError({
+          cause: "stdin required",
+          userMessage:
+            "Pass --stdin and pipe the pre-auth key on stdin (never as a command argument).",
+        }),
+      );
+    }
+    return readLineFromStdin().pipe(
+      Effect.flatMap((key) => {
+        if (!key) {
+          return Effect.fail(
+            new CliError.UserError({
+              cause: "empty key",
+              userMessage: "No pre-auth key was read from stdin.",
+            }),
+          );
+        }
+        if (key.startsWith("tskey-client-")) {
+          return Effect.fail(
+            new CliError.UserError({
+              cause: "oauth client key",
+              userMessage: "OAuth client secrets are not supported here. Use a pre-auth key.",
+            }),
+          );
+        }
+        return runWithHelper(flags, (control) =>
+          control.statusAfter({ op: "enable_with_auth_key", auth_key: key }),
+        );
+      }),
+      Effect.flatMap((status) => printStatus(status, flags.json)),
+    );
+  }),
+);
+
 export const meshCommand = Command.make("mesh").pipe(
   Command.withDescription(
     "Reach your other machines over Noli Mesh: sign in, pair by comparing emoji, change access, and revoke.",
@@ -626,7 +884,16 @@ export const meshCommand = Command.make("mesh").pipe(
       { op: "login" },
     ),
     statusCommand("disconnect", "Turn Noli Mesh off on this machine.", { op: "disconnect" }),
-    statusCommand("discover", "Look for your other machines on the tailnet.", { op: "discover" }),
+    statusCommand("discover", "Look for your other machines on Noli Mesh.", { op: "discover" }),
+    lanCommand,
+    pairWindowCommand,
+    controlServerCommand,
+    statusCommand(
+      "sign-out",
+      "Sign out of Tailscale or Headscale while preserving pairings and local network (LAN).",
+      { op: "tailscale_sign_out" },
+    ),
+    authKeyCommand,
     pairCommand,
     approveCommand,
     decisionCommand("confirm", "Finish a pairing this machine started.", "pair_confirm"),

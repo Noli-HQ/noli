@@ -28,6 +28,7 @@ export const friends = createFriendsAtoms(
   connectionAtomRuntime,
   base64Bytes,
   (id) => !!readEnvironment(id)?.serverConfig?.environment.capabilities.friendsMesh,
+  (id) => readEnvironment(id)?.serverConfig?.environment.capabilities.friendsPublicIngress === true,
 );
 const states = environmentAtomList("friends", friends.watch);
 export function useFriendHosts() {

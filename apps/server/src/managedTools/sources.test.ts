@@ -21,6 +21,11 @@ import { MANAGED_PROVIDER_EXECUTABLES } from "./managedExecutable.ts";
 import * as ManagedToolStore from "./ManagedToolStore.ts";
 import { antigravitySource } from "./sources/antigravity.ts";
 import { claudeCodeSource } from "./sources/claudeCode.ts";
+import {
+  clearCloudflaredSourceCache,
+  cloudflaredSource,
+  extractAnchoredBodySha256,
+} from "./sources/cloudflared.ts";
 import { codexSource } from "./sources/codex.ts";
 import {
   type ManagedToolEndpoints,
@@ -131,7 +136,9 @@ interface Publisher {
   readonly origin: string;
   readonly endpoints: ManagedToolEndpoints;
   readonly serve: (path: string, body: string | Buffer) => void;
+  readonly redirect: (path: string, location: string) => void;
   readonly requested: Set<string>;
+  readonly requestCounts: Map<string, number>;
   readonly context: (
     host: ManagedToolHost,
     compatibility?: ManagedToolSourceContext["compatibility"],
@@ -140,10 +147,18 @@ interface Publisher {
 
 async function publisher(): Promise<Publisher> {
   const bodies = new Map<string, Buffer>();
+  const redirects = new Map<string, string>();
   const requested = new Set<string>();
+  const requestCounts = new Map<string, number>();
   const server = NodeHttp.createServer((request, response) => {
     const path = request.url ?? "";
     requested.add(path);
+    requestCounts.set(path, (requestCounts.get(path) ?? 0) + 1);
+    const location = redirects.get(path);
+    if (location !== undefined) {
+      response.writeHead(302, { location }).end();
+      return;
+    }
     const body = bodies.get(path);
     if (body === undefined) response.writeHead(404).end();
     else response.writeHead(200).end(body);
@@ -177,7 +192,9 @@ async function publisher(): Promise<Publisher> {
     origin,
     endpoints,
     requested,
+    requestCounts,
     serve: (path, body) => bodies.set(path, Buffer.from(body)),
+    redirect: (path, location) => redirects.set(path, location),
     context: (host, compatibility = BUNDLED_TOOL_COMPATIBILITY) => ({
       feed,
       host,
@@ -485,7 +502,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("managed tool s
       publishAntigravity(p, "1.6.1");
       publishOpenCode(p, ["2.5.1", "2.6.6"]);
       publishProfileClis(p);
-      const expected = {
+      const expected: Partial<Record<string, string>> = {
         origin: "2026.12.10",
         cafe: "0.14.0",
         gt: "2.1.0",
@@ -495,7 +512,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("managed tool s
         glab: "1.140.0",
         antigravity: "1.6.1",
         opencode: "2.6.6",
-      } as const;
+      };
       for (const source of [
         claudeCodeSource,
         codexSource,
@@ -686,5 +703,110 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("managed tool s
       });
       expect((yield* store.inspect("codex"))._tag).toBe("Missing");
     }),
+  );
+
+  it.live(
+    "cloudflared resolves via latest redirect, caches tag JSON, cross-checks digest vs body, and rejects win32-arm64",
+    () =>
+      Effect.gen(function* () {
+        clearCloudflaredSourceCache();
+        expect(cloudflaredSource.onDemand).toBe(true);
+        expect(cloudflaredSource.supports({ platform: "win32", arch: "arm64" })).toBe(false);
+        expect(cloudflaredSource.supports({ platform: "win32", arch: "x64" })).toBe(true);
+        expect(cloudflaredSource.supports(LINUX)).toBe(true);
+        expect(cloudflaredSource.supports(MAC)).toBe(true);
+
+        const linuxHash = "a".repeat(64);
+        const debHash = "b".repeat(64);
+        const macHash = "c".repeat(64);
+        expect(
+          extractAnchoredBodySha256(
+            [
+              `cloudflared-linux-amd64.deb: ${debHash}`,
+              `cloudflared-linux-amd64: ${linuxHash}`,
+            ].join("\n"),
+            "cloudflared-linux-amd64",
+          ),
+        ).toBe(linuxHash);
+
+        const p = yield* Effect.promise(publisher);
+        const version = "2026.2.0";
+        p.redirect(
+          "/github/cloudflare/cloudflared/releases/latest",
+          `${p.endpoints.githubWeb}/cloudflare/cloudflared/releases/tag/${version}`,
+        );
+        const tagApiPath = `/github-api/repos/cloudflare/cloudflared/releases/tags/${version}`;
+        p.serve(
+          tagApiPath,
+          json({
+            tag_name: version,
+            draft: false,
+            prerelease: false,
+            body: [
+              "## Checksums",
+              `cloudflared-linux-amd64.deb: ${debHash}`,
+              `cloudflared-linux-amd64: ${linuxHash}`,
+              `| \`cloudflared-darwin-arm64.tgz\` | \`${macHash}\` |`,
+            ].join("\n"),
+            assets: [
+              {
+                name: "cloudflared-linux-amd64",
+                browser_download_url: `${p.endpoints.githubWeb}/cloudflare/cloudflared/releases/download/${version}/cloudflared-linux-amd64`,
+                digest: `sha256:${linuxHash}`,
+              },
+              {
+                name: "cloudflared-darwin-arm64.tgz",
+                browser_download_url: `${p.endpoints.githubWeb}/cloudflare/cloudflared/releases/download/${version}/cloudflared-darwin-arm64.tgz`,
+                digest: null,
+              },
+            ],
+          }),
+        );
+
+        const linuxRelease = (yield* cloudflaredSource.check(p.context(LINUX)))!;
+        expect(linuxRelease.plan.version).toBe(version);
+        expect(linuxRelease.plan.payload).toEqual({ _tag: "Executable" });
+        expect(linuxRelease.plan.executable).toBe("cloudflared");
+        expect(p.requestCounts.get(tagApiPath)).toBe(1);
+
+        // Second check for the same host+tag hits the bounded cache without a second API call.
+        const linuxCached = (yield* cloudflaredSource.check(p.context(LINUX)))!;
+        expect(linuxCached.offer.id).toBe(linuxRelease.offer.id);
+        expect(p.requestCounts.get(tagApiPath)).toBe(1);
+
+        // macOS falls back to anchored body SHA-256 when `asset.digest` is null.
+        const macRelease = (yield* cloudflaredSource.check(p.context(MAC)))!;
+        expect(macRelease.plan.payload).toEqual({ _tag: "Archive", format: "tar.gz", top: null });
+        expect(Buffer.from(macRelease.plan.digest.value).toString("hex")).toBe(macHash);
+
+        // Conflicting `asset.digest` vs release body fails closed with `checksum` (never cached).
+        clearCloudflaredSourceCache();
+        p.serve(
+          tagApiPath,
+          json({
+            tag_name: version,
+            draft: false,
+            prerelease: false,
+            body: `cloudflared-linux-amd64: ${debHash}`,
+            assets: [
+              {
+                name: "cloudflared-linux-amd64",
+                browser_download_url: `${p.endpoints.githubWeb}/cloudflare/cloudflared/releases/download/${version}/cloudflared-linux-amd64`,
+                digest: `sha256:${linuxHash}`,
+              },
+            ],
+          }),
+        );
+        expect(yield* Effect.flip(cloudflaredSource.check(p.context(LINUX)))).toMatchObject({
+          reason: "checksum",
+        });
+
+        // `win32-arm64` fails with `unsupported_platform`.
+        expect(
+          yield* Effect.flip(
+            cloudflaredSource.check(p.context({ platform: "win32", arch: "arm64" })),
+          ),
+        ).toMatchObject({ reason: "unsupported_platform" });
+      }),
   );
 });

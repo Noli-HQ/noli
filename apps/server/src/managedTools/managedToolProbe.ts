@@ -56,6 +56,7 @@ export const probeVersion = Effect.fn("ManagedToolProbe.version")(function* (inp
     CODEX_HOME: home,
     CLAUDE_CONFIG_DIR: home,
     DISABLE_AUTOUPDATER: "1",
+    NO_AUTOUPDATE: "true",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     CI: "1",
   };

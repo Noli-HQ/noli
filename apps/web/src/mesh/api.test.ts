@@ -1,7 +1,12 @@
+import { MeshCommand } from "@noli/contracts/mesh";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
 import * as MeshApi from "./api";
+
+const decodeMeshCommand = Schema.decodeUnknownEffect(MeshCommand);
 
 describe("Mesh API", { concurrent: false }, () => {
   afterEach(() => {
@@ -27,4 +32,68 @@ describe("Mesh API", { concurrent: false }, () => {
       expect(url.search).toBe("?after=41");
     });
   });
+
+  it.effect(
+    "encodes Redacted auth keys through MeshCommand schema without serializing a placeholder",
+    () => {
+      const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 503 }));
+      vi.stubGlobal("fetch", fetchMock);
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          location: { href: "http://127.0.0.1:3773/", origin: "http://127.0.0.1:3773" },
+        },
+      });
+
+      return Effect.gen(function* () {
+        const syntheticKey = "tskey-auth-synthetic-roundtrip";
+        const command: MeshCommand = {
+          _tag: "enableWithAuthKey",
+          authKey: Redacted.make(syntheticKey),
+        };
+        expect(String(command.authKey)).toBe("<redacted>");
+
+        yield* Effect.exit(MeshApi.run(command));
+        const request = fetchMock.mock.calls[0]?.[0] as Request | undefined;
+        const bodyText = request ? yield* Effect.promise(() => request.text()) : "";
+        expect(bodyText).toContain(syntheticKey);
+        expect(bodyText).not.toContain("<redacted>");
+
+        const decoded = yield* decodeMeshCommand(JSON.parse(bodyText));
+        expect(decoded._tag).toBe("enableWithAuthKey");
+        if (decoded._tag === "enableWithAuthKey") {
+          expect(Redacted.value(decoded.authKey)).toBe(syntheticKey);
+        }
+      });
+    },
+  );
+
+  it.effect(
+    "caches the desktop bearer token on openPairingWindow so pagehide keepalive close authenticates",
+    () => {
+      const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 503 }));
+      vi.stubGlobal("fetch", fetchMock);
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          location: { href: "http://127.0.0.1:3773/", origin: "http://127.0.0.1:3773" },
+          desktopBridge: {
+            getLocalEnvironmentBearerToken: vi.fn().mockResolvedValue("desktop-token-123"),
+          },
+        },
+      });
+
+      return Effect.gen(function* () {
+        yield* Effect.exit(MeshApi.run({ _tag: "openPairingWindow" }));
+        MeshApi.closePairingWindowKeepalive();
+        const closeCall = fetchMock.mock.calls.at(-1);
+        const init = closeCall?.[1] as RequestInit | undefined;
+        expect(init?.keepalive).toBe(true);
+        expect((init?.headers as Record<string, string> | undefined)?.authorization).toBe(
+          "Bearer desktop-token-123",
+        );
+        expect(init?.body).toBe(JSON.stringify({ _tag: "closePairingWindow" }));
+      });
+    },
+  );
 });

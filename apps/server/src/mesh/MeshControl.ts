@@ -116,6 +116,14 @@ export const isUnknownControlOperation = (error: MeshControlError): boolean =>
   error._tag === "MeshHelperRejectedError" &&
   error.detail === HELPER_UNKNOWN_CONTROL_OPERATION_TEXT;
 
+export const isUnsupportedControlError = (error: MeshControlError): boolean =>
+  error._tag === "MeshHelperRejectedError" &&
+  (error.detail === HELPER_UNKNOWN_CONTROL_OPERATION_TEXT ||
+    error.detail === HELPER_INVALID_CONTROL_REQUEST_TEXT);
+
+const redactMeshSecrets = (text: string): string =>
+  text.replace(/tskey-[A-Za-z0-9_-]+/g, "[redacted]");
+
 /** The error for a refusal the helper reported as `text`. */
 export const helperRefusal = (text: string) =>
   text === HELPER_DENIED_TEXT
@@ -124,7 +132,7 @@ export const helperRefusal = (text: string) =>
       ? new MeshHelperChatOnlyError({})
       : text === HELPER_SSH_UNSUPPORTED_TEXT
         ? new MeshHelperSshUnsupportedError({})
-        : new MeshHelperRejectedError({ detail: text.slice(0, 1024) });
+        : new MeshHelperRejectedError({ detail: redactMeshSecrets(text).slice(0, 1024) });
 
 const MESH_ERROR_REASONS = {
   MeshHelperRejectedError: "rejected",
@@ -156,7 +164,49 @@ const HelperPeer = Schema.Struct({
   name: Schema.String,
   online: Schema.Boolean,
   paired: Schema.Boolean,
+  transports: Schema.optionalKey(Schema.Array(Schema.Literals(["lan", "tailscale"]))),
 });
+export type HelperPeer = typeof HelperPeer.Type;
+
+const HelperTailscaleStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  state: Schema.String,
+  control_url: Schema.optionalKey(Schema.String),
+  tailnet: Schema.optionalKey(Schema.String),
+  auth_url: Schema.NullOr(Schema.String),
+  error: Schema.NullOr(Schema.String),
+});
+export type HelperTailscaleStatus = typeof HelperTailscaleStatus.Type;
+
+const HelperLanTrustedNetwork = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  subnet: Schema.String,
+  added_ms: Schema.Number,
+  virtual_router: Schema.optionalKey(Schema.Boolean),
+});
+
+const HelperLanNetworkCandidate = Schema.Struct({
+  id: Schema.String,
+  iface_name: Schema.String,
+  subnet: Schema.String,
+  gateway_ip: Schema.String,
+  win_category: Schema.optionalKey(Schema.String),
+  virtual_router: Schema.optionalKey(Schema.Boolean),
+  trusted: Schema.Boolean,
+  eligible: Schema.Boolean,
+});
+
+const HelperLanStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  state: Schema.String,
+  port: Schema.optionalKey(Schema.Number),
+  pairing_window_until: Schema.optionalKey(Schema.Number),
+  current_networks: Schema.optionalKey(Schema.Array(HelperLanNetworkCandidate)),
+  trusted_networks: Schema.optionalKey(Schema.Array(HelperLanTrustedNetwork)),
+  error: Schema.NullOr(Schema.String),
+});
+export type HelperLanStatus = typeof HelperLanStatus.Type;
 
 const HelperPairedServer = Schema.Struct({
   instance_id: Schema.String,
@@ -174,7 +224,7 @@ const HelperController = Schema.Struct({
   role: Schema.String,
 });
 
-/** The helper's control JSON (desktop_ipc 4–8). Unknown fields are ignored. */
+/** The helper's control JSON (desktop_ipc 4–9). Unknown fields are ignored. */
 export const HelperStatus = Schema.Struct({
   friends: Schema.optionalKey(FriendEntrance),
   share_api: Schema.optionalKey(Schema.Number),
@@ -193,8 +243,39 @@ export const HelperStatus = Schema.Struct({
   context_api: Schema.optionalKey(Schema.Number),
   /** Present when the helper reset corrupt state on startup. */
   state_reset: Schema.optionalKey(Schema.String),
+  ipc_version: Schema.optionalKey(Schema.Number),
+  tailscale: Schema.optionalKey(HelperTailscaleStatus),
+  lan: Schema.optionalKey(HelperLanStatus),
 });
 export type HelperStatus = typeof HelperStatus.Type;
+
+export const isHelperIpc9 = (
+  status: Pick<HelperStatus, "ipc_version" | "tailscale" | "lan">,
+): boolean =>
+  (status.ipc_version ?? 8) >= 9 || status.tailscale !== undefined || status.lan !== undefined;
+
+/**
+ * Authoritative Tailscale transport check: on IPC 9 only `tailscale.state === "online"` counts
+ * (LAN-only online fails closed); legacy IPC 8 falls back to aggregate `state === "online"`.
+ */
+export const isTailscaleTransportOnline = (status: HelperStatus | null | undefined): boolean => {
+  if (!status?.enabled) return false;
+  if (isHelperIpc9(status)) return status.tailscale?.state === "online";
+  return status.state === "online";
+};
+
+/**
+ * Authoritative Tailscale reachability for one peer: on IPC 9 requires `"tailscale"` in
+ * `peer.transports` (absent/LAN-only fails closed); legacy IPC 8 falls back to `peer.online`.
+ */
+export const isPeerTailscaleOnline = (
+  status: Pick<HelperStatus, "ipc_version" | "tailscale" | "lan">,
+  peer: HelperPeer,
+): boolean => {
+  if (!peer.online) return false;
+  if (isHelperIpc9(status)) return peer.transports?.includes("tailscale") === true;
+  return true;
+};
 
 /** `status_wait`'s answer: `status` is null when the wait timed out unchanged. */
 const HelperStatusWait = Schema.Struct({ seq: Schema.Number, status: Schema.NullOr(HelperStatus) });
@@ -212,7 +293,7 @@ const listPatchSchema = <S extends Schema.Top>(item: S) =>
     remove: Schema.optionalKey(Schema.Array(Schema.String)),
   });
 
-/** Incremental delta payload emitted by `status_stream` (`desktop_ipc: 8`). */
+/** Incremental delta payload emitted by `status_stream` (`desktop_ipc: 8–9`). */
 export const HelperStatusChanges = Schema.Struct({
   friends: Schema.optionalKey(Schema.NullOr(FriendEntrance)),
   share_api: Schema.optionalKey(Schema.Number),
@@ -229,6 +310,9 @@ export const HelperStatusChanges = Schema.Struct({
   pairings: Schema.optionalKey(listPatchSchema(HelperPairing)),
   context_api: Schema.optionalKey(Schema.Number),
   state_reset: Schema.optionalKey(Schema.String),
+  ipc_version: Schema.optionalKey(Schema.Number),
+  tailscale: Schema.optionalKey(HelperTailscaleStatus),
+  lan: Schema.optionalKey(HelperLanStatus),
 });
 export type HelperStatusChanges = typeof HelperStatusChanges.Type;
 
@@ -273,14 +357,48 @@ const applyKeyedListPatch = <T>(
   return [...byKey.entries()].sort(([a], [b]) => compareCodeUnits(a, b)).map(([, item]) => item);
 };
 
+const normalizeTailscaleStatus = (ts: HelperTailscaleStatus): HelperTailscaleStatus => ({
+  enabled: ts.enabled,
+  state: ts.state,
+  ...(ts.control_url ? { control_url: ts.control_url } : {}),
+  ...(ts.tailnet ? { tailnet: ts.tailnet } : {}),
+  auth_url: ts.auth_url,
+  error: ts.error,
+});
+
+const normalizeLanStatus = (lan: HelperLanStatus): HelperLanStatus => ({
+  enabled: lan.enabled,
+  state: lan.state,
+  ...(lan.port ? { port: lan.port } : {}),
+  ...(lan.pairing_window_until ? { pairing_window_until: lan.pairing_window_until } : {}),
+  ...(lan.current_networks && lan.current_networks.length > 0
+    ? { current_networks: lan.current_networks }
+    : {}),
+  ...(lan.trusted_networks && lan.trusted_networks.length > 0
+    ? { trusted_networks: lan.trusted_networks }
+    : {}),
+  error: lan.error,
+});
+
 /**
  * Applies a `status_stream` delta onto `prev`, matching Go's `omitempty` representation and sorted
  * list ordering so reconstructed snapshots compare structurally equal to full snapshots.
+ * Returns `null` when the delta violates the negotiated protocol version or key invariants so the
+ * caller forces a clean snapshot resync.
  */
 export const applyHelperStatusDelta = (
   prev: HelperStatus,
   changes: HelperStatusChanges,
-): HelperStatus => {
+  negotiatedIpc: 8 | 9 = isHelperIpc9(prev) ? 9 : 8,
+): HelperStatus | null => {
+  if (Object.hasOwn(changes, "ipc_version") && changes.ipc_version !== prev.ipc_version) {
+    return null;
+  }
+  const peerKeyOf = (item: HelperPeer) => (negotiatedIpc >= 9 ? item.instance_id : item.peer_id);
+  if (changes.peers !== undefined) {
+    if (changes.peers.remove?.some((key) => key.length === 0)) return null;
+    if (changes.peers.upsert?.some((item) => peerKeyOf(item).length === 0)) return null;
+  }
   const friends = Object.hasOwn(changes, "friends") ? (changes.friends ?? undefined) : prev.friends;
   const rawShareApi = Object.hasOwn(changes, "share_api") ? changes.share_api : prev.share_api;
   const shareApi = rawShareApi === undefined || rawShareApi === 0 ? undefined : rawShareApi;
@@ -292,6 +410,16 @@ export const applyHelperStatusDelta = (
     : prev.state_reset;
   const stateReset =
     rawStateReset === undefined || rawStateReset === "" ? undefined : rawStateReset;
+  const tailscale = Object.hasOwn(changes, "tailscale")
+    ? changes.tailscale !== undefined
+      ? normalizeTailscaleStatus(changes.tailscale)
+      : undefined
+    : prev.tailscale;
+  const lan = Object.hasOwn(changes, "lan")
+    ? changes.lan !== undefined
+      ? normalizeLanStatus(changes.lan)
+      : undefined
+    : prev.lan;
 
   return {
     ...(friends === undefined ? {} : { friends }),
@@ -303,7 +431,7 @@ export const applyHelperStatusDelta = (
     error: Object.hasOwn(changes, "error") ? (changes.error ?? null) : prev.error,
     instance_id: changes.instance_id ?? prev.instance_id,
     name: changes.name ?? prev.name,
-    peers: applyKeyedListPatch(prev.peers, changes.peers, (item) => item.peer_id),
+    peers: applyKeyedListPatch(prev.peers, changes.peers, peerKeyOf),
     servers: applyKeyedListPatch(prev.servers, changes.servers, (item) => item.instance_id),
     controllers: applyKeyedListPatch(
       prev.controllers,
@@ -313,14 +441,35 @@ export const applyHelperStatusDelta = (
     pairings: applyKeyedListPatch(prev.pairings, changes.pairings, (item) => item.request_id),
     ...(contextApi === undefined ? {} : { context_api: contextApi }),
     ...(stateReset === undefined ? {} : { state_reset: stateReset }),
+    ...(prev.ipc_version === undefined ? {} : { ipc_version: prev.ipc_version }),
+    ...(tailscale === undefined ? {} : { tailscale }),
+    ...(lan === undefined ? {} : { lan }),
   };
 };
 
 export type HelperRequest =
   | { readonly op: "friends_on"; readonly public_name: string }
   | { readonly op: "friends_off"; readonly public_name?: string }
-  | { readonly op: "status" | "login" | "disconnect" | "logout" | "discover" }
+  | {
+      readonly op:
+        | "status"
+        | "enable"
+        | "login"
+        | "disconnect"
+        | "logout"
+        | "discover"
+        | "lan_discover"
+        | "tailscale_sign_out"
+        | "lan_pairing_window_close";
+    }
+  | { readonly op: "set_control_server"; readonly control_url: string }
+  | { readonly op: "enable_with_auth_key"; readonly auth_key: string }
+  | { readonly op: "lan_set_enabled"; readonly enabled: boolean }
+  | { readonly op: "lan_trust_network"; readonly network_id: string; readonly label?: string }
+  | { readonly op: "lan_forget_network"; readonly network_id: string }
+  | { readonly op: "lan_pairing_window_open"; readonly duration_ms?: number }
   | { readonly op: "pair_start"; readonly peer_id: string }
+  | { readonly op: "pair_start"; readonly instance_id: string }
   | {
       readonly op: "pair_confirm" | "pair_reject";
       readonly request_id: string;
@@ -381,7 +530,7 @@ export class MeshControl extends Context.Service<
     /** Like `status`, after the helper applied `request` (login, discover). */
     readonly statusAfter: (request: HelperRequest) => Effect.Effect<HelperStatus, MeshControlError>;
     readonly startPairing: (
-      peerId: string,
+      target: string | { readonly peerId?: string; readonly instanceId?: string },
     ) => Effect.Effect<typeof HelperPairing.Type, MeshControlError>;
     /**
      * One authenticated stream to a paired server. The helper pins the server's key and enforces
@@ -511,8 +660,14 @@ const make = Effect.gen(function* () {
     request,
     status: statusAfter({ op: "status" }),
     statusAfter,
-    startPairing: Effect.fn("MeshControl.startPairing")(function* (peerId) {
-      return yield* request({ op: "pair_start", peer_id: peerId }).pipe(
+    startPairing: Effect.fn("MeshControl.startPairing")(function* (target) {
+      const payload: HelperRequest =
+        typeof target === "string"
+          ? { op: "pair_start", peer_id: target }
+          : target.instanceId !== undefined && target.instanceId.length > 0
+            ? { op: "pair_start", instance_id: target.instanceId }
+            : { op: "pair_start", peer_id: target.peerId ?? "" };
+      return yield* request(payload).pipe(
         Effect.flatMap(decodePairing),
         Effect.catchTags({
           SchemaError: (cause) => Effect.fail(new MeshHelperProtocolError({ cause })),
@@ -584,6 +739,7 @@ const make = Effect.gen(function* () {
                 let received: Buffer = Buffer.alloc(0);
                 let currentSeq = 0;
                 let currentStatus: HelperStatus | null = null;
+                let negotiatedIpc: 8 | 9 = 8;
                 let settled = false;
 
                 const finishWithError = (error: MeshControlError) => {
@@ -623,6 +779,7 @@ const make = Effect.gen(function* () {
                       return;
                     }
                     nextStatus = payload.status;
+                    negotiatedIpc = isHelperIpc9(payload.status) ? 9 : 8;
                   } else {
                     if (
                       currentStatus === null ||
@@ -632,7 +789,16 @@ const make = Effect.gen(function* () {
                       finishWithError(new MeshHelperProtocolError({}));
                       return;
                     }
-                    nextStatus = applyHelperStatusDelta(currentStatus, payload.changes);
+                    const folded = applyHelperStatusDelta(
+                      currentStatus,
+                      payload.changes,
+                      negotiatedIpc,
+                    );
+                    if (folded === null) {
+                      finishWithError(new MeshHelperProtocolError({}));
+                      return;
+                    }
+                    nextStatus = folded;
                   }
                   currentSeq = payload.seq;
                   currentStatus = nextStatus;
@@ -770,7 +936,7 @@ export const approvePairing = Effect.fn("MeshControl.approvePairing")(function* 
     ) {
       return yield* new MeshHelperRejectedError({
         detail:
-          "Fleet sync is only for a server this machine found on the tailnet. Approve without fleet sync.",
+          "Fleet sync is only for a server this machine discovered. On LAN, open its pairing window or pair both directions first, or approve without fleet sync.",
       });
     }
   }
@@ -808,7 +974,7 @@ export const setControllerRole = Effect.fn("MeshControl.setControllerRole")(func
     )
   ) {
     return yield* new MeshHelperRejectedError({
-      detail: "Sharing is only for a server this machine found on the tailnet.",
+      detail: "Sharing is only for a server this machine discovered.",
     });
   }
   yield* control.request({ op: "set_role", controller_id: controllerId, role });

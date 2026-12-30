@@ -563,7 +563,7 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "friends",
     title: msg("Friends"),
     to: "/settings/friends",
-    searchTerms: [msg("share thread invite join Tailscale Funnel")],
+    searchTerms: [msg("share thread invite join Tailscale Funnel Cloudflare Tunnel custom domain")],
   },
   {
     id: "radio",
@@ -1755,7 +1755,9 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/connections",
     targetId: "connections-mesh",
     searchTerms: [
-      msg("mesh remote machine pair pairing emoji tailnet tailscale revoke forget phone qr code"),
+      msg(
+        "mesh remote machine pair pairing emoji tailnet tailscale headscale control server lan local network trusted networks revoke forget phone qr code",
+      ),
     ],
   },
   {

@@ -103,6 +103,8 @@ export class ManagedToolSourceError extends Schema.TaggedError<ManagedToolSource
 export interface ManagedToolSource {
   readonly tool: ManagedToolKey;
   readonly label: string;
+  /** Skipped by periodic `checkAll` unless already installed or explicitly checked. */
+  readonly onDemand?: boolean;
   readonly supports: (host: ManagedToolHost) => boolean;
   /** Read-only: never downloads a payload. Null when nothing is offerable. */
   readonly check: (

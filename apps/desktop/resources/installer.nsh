@@ -44,6 +44,20 @@
     ${EndIf}
   !endif
 
+  # Allow inbound LAN Mesh (TCP + mDNS) on Private/Domain profiles only when elevated.
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN TCP)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=TCP profile=private,domain enable=yes`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN mDNS)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=UDP localport=5353 profile=private,domain enable=yes`
+    Pop $0
+  ${EndIf}
+
   # The template relaunches after a silent install only with --force-run, which WinGet does not pass.
   # With --updated the app's own helper starts the new version, once it has checked the files.
   ${If} ${Silent}
@@ -69,6 +83,17 @@
     DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
     SetErrorLevel 2
     Quit
+  ${EndIf}
+!macroend
+
+!macro customUnInstall
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    Pop $0
   ${EndIf}
 !macroend
 

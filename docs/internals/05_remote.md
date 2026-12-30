@@ -21,12 +21,20 @@ Mesh change how the client reaches the server; they do not introduce a different
 ## Friends
 
 [Friends](../friends.md) is the only cross-user route. A friend joins one receiving server
-to a dedicated public entrance on the owner’s gateway through Tailscale Funnel.
+to a dedicated Friends-only public entrance on the owner’s gateway, served through either
+Tailscale Funnel (via the Mesh helper) or an optional user-owned Cloudflare Tunnel
+([`CloudflaredTunnel`](../../apps/server/src/publicIngress/CloudflaredTunnel.ts)) bound to
+an isolated `127.0.0.1` loopback listener (`bindLoopback` in
+[`ingress.ts`](../../apps/server/src/friends/ingress.ts)).
 The friend never joins the fleet. Each side’s own clients still use ordinary sessions.
 Hosting and joining are local to a machine. Replicating either grant in fleet state would
-silently delegate it to every machine.
+silently delegate it to every machine. Configuring a local tunnel provider, hostname,
+loopback port, or tunnel token is restricted to local administrators (never remote Mesh
+controllers).
 
-A person with full control of both machines can share a thread through the gateway.
+A person with full control of both machines can share a thread through the gateway when
+both machines share the same Tailscale/Headscale tailnet (with MagicDNS enabled). The
+private `/v1/share` route is strictly tailnet-only (never exposed over LAN).
 The gateway authorizes one friend and dials the source over Mesh. The source checks the
 gateway key from the private ingress against the share on its thread. The two grants
 are independent so either machine can end access while the other is offline. The private
@@ -34,10 +42,13 @@ listener has no session or general RPC route, and the machines need no pairing w
 other. A failed List is never evidence that a share ended.
 
 Keep the [listener](../../apps/server/src/friends/ingress.ts) separate from Mesh ingress,
-the application router and peer links. The public routes resolve an active share to its
-thread on the server. A fork can display inherited entries, so an entry lookup must stay
-inside the shared timeline even when the source thread differs. Closing or replacing a
-share invalidates the old stream and every outstanding action naming it.
+the application router and peer links. For `cloudflared`, enforce bind-before-spawn and
+child-exit-before-unbind before releasing the managed-tool lease, so upgrades and
+restarts never collide on the loopback port or leak orphans. The public routes resolve an
+active share to its thread on the server. A fork can display inherited entries, so an
+entry lookup must stay inside the shared timeline even when the source thread differs.
+Closing or replacing a share invalidates the old stream and every outstanding action
+naming it.
 
 ## Peer links
 
