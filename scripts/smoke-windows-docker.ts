@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -239,7 +240,18 @@ const smoke = Effect.fn("smokeWindowsDocker")(function* () {
   const asked: Array<string> = [];
   const services = yield* Layer.build(guard(project, asked));
   const engine = Context.get(services, DockerEngine.DockerEngine);
-  const { selected, candidates } = yield* engine.discover("");
+  let { selected, candidates } = yield* engine.discover("");
+  if (selected === null && windowsHost) {
+    // Now and then a hosted machine comes up without its engine running.
+    yield* execute("net.exe", ["start", "docker"]);
+    ({ selected, candidates } = yield* engine.discover("").pipe(
+      Effect.repeat({
+        until: (found) => found.selected !== null,
+        schedule: Schedule.spaced("5 seconds"),
+        times: 24,
+      }),
+    ));
+  }
   if (selected === null) return yield* new DockerSmokeError({ detail: "No Docker engine found." });
   const docker = yield* engine.connect(selected);
   const { windowsContainers } = docker;
