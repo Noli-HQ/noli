@@ -1,6 +1,19 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Live loopback ingress tests connect directly via node:http to 127.0.0.1.
+import * as NodeHttp from "node:http";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as TestClock from "effect/testing/TestClock";
 import { makeRemote } from "../friends/RemoteShares.ts";
+import { bindLoopback } from "../friends/ingress.ts";
+import * as CommandOutputHub from "./CommandOutputHub.ts";
+import { layerProjectService } from "./runtimeLayer.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as NoliProjectFileLoader from "../project/NoliProjectFileLoader.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import * as ServerConfig from "../config.ts";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -1441,3 +1454,298 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     );
   }).pipe(Effect.provide(friendsFor(status)));
 });
+
+const rawLoopbackRequest = (input: {
+  readonly port: number;
+  readonly method: "GET" | "POST";
+  readonly path: string;
+  readonly headers: NodeHttp.OutgoingHttpHeaders;
+  readonly body?: string;
+}) =>
+  Effect.tryPromise({
+    try: () =>
+      new Promise<{
+        readonly statusCode: number | undefined;
+        readonly headers: NodeHttp.IncomingHttpHeaders;
+        readonly body: string;
+      }>((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            hostname: "127.0.0.1",
+            port: input.port,
+            method: input.method,
+            path: input.path,
+            agent: false,
+            headers: input.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.once("end", () =>
+              resolve({
+                statusCode: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+            res.once("error", reject);
+          },
+        );
+        req.once("error", reject);
+        req.end(input.body);
+      }),
+    catch: () => FriendStore.failure("offline"),
+  });
+
+it.effect(
+  "bindLoopback enforces Cloudflare admission, per-IP-first global join caps, probe echo, >20s quiet NDJSON streams, revocation disconnect, and clean port rebind",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const remote = yield* makeRemote(null);
+      yield* setup;
+      yield* store.setSharing(
+        { type: "enable", publicName: "demo", name: "Alex" },
+        undefined,
+        () => Effect.void,
+      );
+      yield* store.manage(invitation);
+      const token = "a".repeat(64);
+      yield* store.join({ name: "Sam", credential: token, secret: invitation.secret });
+
+      // Non-loopback host is unconditionally rejected.
+      const nonLoopback = yield* Effect.flip(
+        Effect.scoped(
+          bindLoopback({
+            enabled: () => true,
+            remote,
+            port: 0,
+            host: "0.0.0.0",
+            expectedHostname: "friends.example.com",
+          }),
+        ),
+      );
+      assert.equal(nonLoopback.reason, "invalid");
+
+      let activeNonce: string | null = "probe-nonce-42";
+      let reusedPort = 0;
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const listener = yield* bindLoopback({
+            enabled: () => true,
+            remote,
+            port: 0,
+            expectedHostname: "friends.example.com",
+            getProbeNonce: () => activeNonce,
+            globalJoinLimit: 6,
+            acceptRatePerSecond: 1000,
+            acceptBurst: 100,
+          });
+          reusedPort = listener.port;
+          assert.isAbove(reusedPort, 0);
+
+          // Wrong Host, missing cf-ray, and multi-value cf-connecting-ip are rejected cleanly.
+          const wrongHost = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join",
+            headers: {
+              host: "other.example.com",
+              "cf-ray": "ray-1",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(wrongHost.statusCode, 404);
+          assert.equal(listener.activeIpCount("203.0.113.5"), 0);
+
+          const missingRay = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(missingRay.statusCode, 404);
+
+          const multiIp = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-2",
+              "cf-connecting-ip": "203.0.113.5, 198.51.100.1",
+            },
+          });
+          assert.equal(multiIp.statusCode, 404);
+
+          // Valid GET /join?probe echoes x-noli-friends-probe ONLY on exact match and sets no-transform.
+          const matchedProbe = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join?probe=probe-nonce-42",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-3",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(matchedProbe.statusCode, 200);
+          assert.equal(matchedProbe.headers["x-noli-friends-probe"], "probe-nonce-42");
+          assert.equal(matchedProbe.headers["cache-control"], "no-store, no-transform");
+
+          activeNonce = null;
+          const unmatchedProbe = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join?probe=probe-nonce-42",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-4",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(unmatchedProbe.statusCode, 200);
+          assert.isUndefined(unmatchedProbe.headers["x-noli-friends-probe"]);
+
+          // Per-IP POST /join runs before the global limit (6): 8 attempts from IP A consume only 5 global slots,
+          // so IP B still passes global limit on its first POST /join.
+          for (let i = 0; i < 8; i++) {
+            const res = yield* rawLoopbackRequest({
+              port: reusedPort,
+              method: "POST",
+              path: "/join",
+              headers: {
+                host: "friends.example.com",
+                "cf-ray": `ray-join-a-${i}`,
+                "cf-connecting-ip": "203.0.113.10",
+                "content-type": "application/json",
+              },
+              body: "{}",
+            });
+            assert.equal(res.statusCode, i < 5 ? 400 : 429);
+          }
+          const ipBFirst = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "POST",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-join-b-0",
+              "cf-connecting-ip": "203.0.113.11",
+              "content-type": "application/json",
+            },
+            body: "{}",
+          });
+          assert.equal(ipBFirst.statusCode, 400);
+          const ipBSecond = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "POST",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-join-b-1",
+              "cf-connecting-ip": "203.0.113.11",
+              "content-type": "application/json",
+            },
+            body: "{}",
+          });
+          assert.equal(ipBSecond.statusCode, 429);
+
+          // Open a live /list NDJSON stream, advance TestClock past 10s deadline AND 20s keepalive,
+          // verify stream stays alive and emits keepalive, then verify friend removal immediately drops it.
+          const streamOpened = yield* Deferred.make<{
+            readonly res: NodeHttp.IncomingMessage;
+            readonly req: NodeHttp.ClientRequest;
+          }>();
+          const streamClosed = yield* Deferred.make<void>();
+          let receivedData = "";
+          const streamReq = NodeHttp.request(
+            {
+              hostname: "127.0.0.1",
+              port: reusedPort,
+              method: "GET",
+              path: "/list",
+              agent: false,
+              headers: {
+                host: "friends.example.com",
+                "cf-ray": "ray-list-1",
+                "cf-connecting-ip": "203.0.113.20",
+                authorization: `Bearer ${token}`,
+                "noli-friend-mesh": "1",
+              },
+            },
+            (res) => {
+              res.setEncoding("utf8");
+              res.on("data", (chunk: string) => {
+                receivedData += chunk;
+              });
+              res.once("close", () => {
+                Deferred.doneUnsafe(streamClosed, Effect.void);
+              });
+              Deferred.doneUnsafe(streamOpened, Effect.succeed({ res, req: streamReq }));
+            },
+          );
+          streamReq.end();
+
+          const opened = yield* Deferred.await(streamOpened);
+          assert.equal(opened.res.statusCode, 200);
+          assert.equal(opened.res.headers["cache-control"], "no-store, no-transform");
+          assert.equal(listener.count(), 1);
+          assert.equal(listener.activeIpCount("203.0.113.20"), 1);
+
+          // Advance TestClock > 20s: 10s pre-request deadline was cancelled and keepalive runs without cutting the stream.
+          yield* TestClock.adjust("22 seconds");
+          assert.isFalse(yield* Deferred.isDone(streamClosed));
+          assert.equal(listener.count(), 1);
+          assert.include(receivedData, "\n");
+
+          // Removing the friend immediately drops the live loopback reader via store.subscribers.
+          yield* store.manage({ type: "remove", friendId: invitation.friendId });
+          yield* Deferred.await(streamClosed);
+          assert.equal(listener.count(), 0);
+        }),
+      );
+
+      // Immediate rebind on the exact same port succeeds (awaited netServer.close prevents EADDRINUSE).
+      yield* Effect.scoped(
+        bindLoopback({
+          enabled: () => true,
+          remote,
+          port: reusedPort,
+          expectedHostname: "friends.example.com",
+        }),
+      );
+    }).pipe(
+      Effect.provide(
+        (() => {
+          const base = friendsFor();
+          const projectMetadata = ProjectEnrichmentService.layer.pipe(
+            Layer.provide(RepositoryIdentityResolver.layer),
+            Layer.provide(
+              ProjectFaviconResolver.layer.pipe(Layer.provide(NoliProjectFileLoader.layer)),
+            ),
+            Layer.provideMerge(WorkspacePaths.layer),
+          );
+          return Layer.mergeAll(
+            CommandOutputHub.layer,
+            OrchestrationEventStore.layer,
+            layerProjectService.pipe(
+              Layer.provide(projectMetadata),
+              Layer.provide(ServerSettings.layerTest()),
+            ),
+          ).pipe(
+            Layer.provideMerge(base),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "noli-friends-loopback-" }),
+            ),
+            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(NodeCrypto.layer),
+          );
+        })(),
+      ),
+    ),
+);

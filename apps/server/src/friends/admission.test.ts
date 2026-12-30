@@ -16,16 +16,26 @@ import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import type * as Mesh from "../mesh/Mesh.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
 import { assert, it } from "@effect/vitest";
-import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
+import {
+  acceptTokenBucket,
+  globalJoinLimiter,
+  joinLimiter,
+  readerCredential,
+  roomForRequest,
+  transferUploads,
+} from "./admission.ts";
 import { canManage, canOperate, failure, initialAndChanges } from "./FriendStore.ts";
 import { followFriendsEntrance, stopEntrance } from "./Friends.ts";
 import {
   acquireResponse,
+  friendSecretKey,
   publicAnswers,
   terminalStatus,
   readerEntries,
   readMarkers,
 } from "./FriendRelay.ts";
+import { matchesExpectedHost, parseCfConnectingIp } from "./ingress.ts";
+import { inviteHeaders } from "./invitation.ts";
 import { ownsAttachment } from "./assets.ts";
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 
@@ -932,3 +942,56 @@ it.effect(
       yield* Fiber.interrupt(fiber);
     }),
 );
+
+it("preserves short friend secret keys and hashes FQDNs longer than 150 characters", () => {
+  assert.equal(friendSecretKey("friend", "demo.example.ts.net"), "friend-demo.example.ts.net");
+  assert.equal(friendSecretKey("joining", "demo.example.ts.net"), "joining-demo.example.ts.net");
+
+  const boundary = `${"a".repeat(138)}.example.com`;
+  assert.equal(boundary.length, 150);
+  assert.equal(friendSecretKey("friend", boundary), `friend-${boundary}`);
+
+  const longA = `${"a".repeat(50)}.${"b".repeat(50)}.${"c".repeat(50)}.example.com`;
+  const longB = `${"a".repeat(50)}.${"b".repeat(50)}.${"d".repeat(50)}.example.com`;
+  assert.isAbove(longA.length, 150);
+  const keyA = friendSecretKey("friend", longA);
+  const keyB = friendSecretKey("friend", longB);
+  const joinA = friendSecretKey("joining", longA);
+  assert.match(keyA, /^friend-h-[0-9a-f]{64}$/);
+  assert.match(joinA, /^joining-h-[0-9a-f]{64}$/);
+  assert.notEqual(keyA, keyB);
+  assert.isBelow(keyA.length, 100);
+});
+
+it("validates Cloudflare loopback ingress Host, cf-connecting-ip, token bucket, global join cap, and no-transform headers", () => {
+  assert.equal(inviteHeaders["cache-control"], "no-store, no-transform");
+
+  assert.isTrue(matchesExpectedHost("Friends.Example.com", "friends.example.com"));
+  assert.isTrue(matchesExpectedHost("friends.example.com:443", "friends.example.com"));
+  assert.isTrue(matchesExpectedHost("friends.example.com:80", "friends.example.com"));
+  assert.isFalse(matchesExpectedHost("friends.example.com:8443", "friends.example.com"));
+  assert.isFalse(matchesExpectedHost("evil.example.com", "friends.example.com"));
+  assert.isFalse(matchesExpectedHost(["friends.example.com"], "friends.example.com"));
+  assert.isFalse(matchesExpectedHost(undefined, "friends.example.com"));
+
+  assert.equal(parseCfConnectingIp("203.0.113.10"), "203.0.113.10");
+  assert.equal(parseCfConnectingIp("::ffff:203.0.113.10"), "203.0.113.10");
+  assert.equal(parseCfConnectingIp("2001:db8::1"), "2001:db8::1");
+  assert.isNull(parseCfConnectingIp("203.0.113.10, 198.51.100.1"));
+  assert.isNull(parseCfConnectingIp(" 203.0.113.10"));
+  assert.isNull(parseCfConnectingIp(["203.0.113.10"]));
+  assert.isNull(parseCfConnectingIp("not-an-ip"));
+
+  const bucket = acceptTokenBucket(20, 2);
+  assert.isTrue(bucket(0));
+  assert.isTrue(bucket(0));
+  assert.isFalse(bucket(0));
+  assert.isTrue(bucket(50));
+
+  const globalLimit = globalJoinLimiter(3, 60_000);
+  assert.isTrue(globalLimit(0));
+  assert.isTrue(globalLimit(1));
+  assert.isTrue(globalLimit(2));
+  assert.isFalse(globalLimit(3));
+  assert.isTrue(globalLimit(60_000));
+});

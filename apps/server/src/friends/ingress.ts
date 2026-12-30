@@ -1,8 +1,16 @@
 import packageJson from "../../package.json" with { type: "json" };
-import { transferUploads, readerCredential, roomForRequest, joinLimiter } from "./admission.ts";
-// oxlint-disable effecttsgo/node-builtin-import -- Mesh Core passes one prefaced HTTP connection over a private socket.
+import {
+  acceptTokenBucket,
+  globalJoinLimiter,
+  joinLimiter,
+  readerCredential,
+  roomForRequest,
+  transferUploads,
+} from "./admission.ts";
+// oxlint-disable effecttsgo/node-builtin-import -- Mesh Core and local Cloudflare tunnel pass HTTP connections over private local sockets.
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
 import { readAsset } from "./assets.ts";
+import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as Clock from "effect/Clock";
@@ -73,6 +81,34 @@ const encodeHistory = Schema.encodeEffect(
 const encodeItem = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2GetTurnItemResult)),
 );
+
+const normalizeIp = (address: string | undefined): string =>
+  address === undefined ? "" : address.startsWith("::ffff:") ? address.slice(7) : address;
+
+export const matchesExpectedHost = (
+  hostHeader: string | string[] | undefined,
+  expectedHostname: string,
+): boolean => {
+  if (typeof hostHeader !== "string") return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return false;
+  const stripped = trimmed.replace(/:(?:443|80)$/, "");
+  return stripped === expectedHostname.trim().toLowerCase();
+};
+
+export const parseCfConnectingIp = (header: string | string[] | undefined): string | null => {
+  if (typeof header !== "string") return null;
+  if (!header || header.includes(",") || header.trim() !== header) return null;
+  const normalized = normalizeIp(header);
+  return NodeNet.isIP(normalized) !== 0 ? normalized : null;
+};
+
+const timingSafeEqualUtf8 = (left: string, right: string): boolean => {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  return a.length === b.length && NodeCrypto.timingSafeEqual(a, b);
+};
+
 const body = (req: NodeHttp.IncomingMessage, limit: number) =>
   Effect.tryPromise({
     try: async () => {
@@ -161,12 +197,20 @@ const suggest = Effect.fn("Friends.suggest")(function* (
   ).pipe(Effect.mapError(() => failure("busy")));
 });
 
-export const bind = Effect.fn("Friends.bind")(function* (
-  enabled: () => boolean,
-  remote: RemoteShares,
-  privateRoute = false,
-) {
-  const path = (yield* MeshPaths.MeshPaths).ingressPath + (privateRoute ? ".share" : ".friends");
+interface LoopbackConfig {
+  readonly expectedHostname: string;
+  readonly getProbeNonce?: (() => string | null) | undefined;
+  readonly maxActivePerIp?: number | undefined;
+  readonly globalJoinLimit?: number | undefined;
+}
+
+const makeIngressRuntime = Effect.fn("Friends.makeIngressRuntime")(function* (input: {
+  readonly enabled: () => boolean;
+  readonly remote: RemoteShares;
+  readonly privateRoute: boolean;
+  readonly loopback?: LoopbackConfig | undefined;
+}) {
+  const { enabled, remote, privateRoute, loopback } = input;
   const store = yield* FriendStore;
   const commands = yield* CommandOutputHub.CommandOutputHub;
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -179,7 +223,10 @@ export const bind = Effect.fn("Friends.bind")(function* (
   const run = yield* FiberSet.runtime(jobs)<never>();
   const pending = new Set<NodeNet.Socket>();
   const active = new Map<NodeNet.Socket, { friend: string; share: string; route: string }>();
+  const activePerIp = new Map<string, number>();
   const admitJoin = joinLimiter();
+  const admitGlobalJoin = globalJoinLimiter(loopback?.globalJoinLimit ?? 30, 60_000);
+  const maxActivePerIp = loopback?.maxActivePerIp ?? 48;
   const grants = yield* Stream.tick("30 seconds").pipe(
     Stream.drop(1),
     Stream.mapEffect(() => {
@@ -207,19 +254,60 @@ export const bind = Effect.fn("Friends.bind")(function* (
     res: NodeHttp.ServerResponse,
   ) {
     const socket = req.socket;
-    deadlines.get(socket)?.();
-    res.setHeader("cache-control", "no-store");
+    res.setHeader("cache-control", "no-store, no-transform");
     res.setHeader("connection", "close");
     res.setHeader("x-content-type-options", "nosniff");
     const answer = (status: number, data = "") => {
       if (!res.headersSent) res.writeHead(status, { "content-type": "application/json" });
       res.end(data);
     };
-    const ip = caller.get(socket);
-    if (!ip || !enabled() || !pending.has(socket)) return answer(privateRoute ? 503 : 404);
+    let ip: string | undefined;
+    if (loopback) {
+      if (!enabled() || !pending.has(socket)) return answer(404);
+      if (!matchesExpectedHost(req.headers.host, loopback.expectedHostname)) return answer(404);
+      const cfRay = req.headers["cf-ray"];
+      if (typeof cfRay !== "string" || cfRay.trim().length === 0) return answer(404);
+      const cfIp = parseCfConnectingIp(req.headers["cf-connecting-ip"]);
+      if (cfIp === null) return answer(404);
+      if ((activePerIp.get(cfIp) ?? 0) >= maxActivePerIp) return answer(429);
+      if (socket.destroyed) return;
+      deadlines.get(socket)?.();
+      socket.setTimeout(75_000);
+      activePerIp.set(cfIp, (activePerIp.get(cfIp) ?? 0) + 1);
+      let released = false;
+      const releaseIp = () => {
+        if (released) return;
+        released = true;
+        const left = (activePerIp.get(cfIp) ?? 1) - 1;
+        if (left <= 0) activePerIp.delete(cfIp);
+        else activePerIp.set(cfIp, left);
+      };
+      socket.once("close", releaseIp);
+      if (socket.destroyed) {
+        releaseIp();
+        return;
+      }
+      ip = cfIp;
+    } else {
+      deadlines.get(socket)?.();
+      ip = caller.get(socket);
+      if (!ip || !enabled() || !pending.has(socket)) return answer(privateRoute ? 503 : 404);
+    }
     const [route, query] = req.url?.split("?", 2) ?? [];
     if (!privateRoute && route === "/join" && req.method === "GET") {
-      res.writeHead(200, inviteHeaders);
+      const expectedNonce = loopback?.getProbeNonce?.() ?? null;
+      const candidateNonce =
+        expectedNonce && query ? new URLSearchParams(query).get("probe") : null;
+      const probeMatched =
+        expectedNonce !== null &&
+        expectedNonce.length > 0 &&
+        candidateNonce !== null &&
+        candidateNonce.length > 0 &&
+        timingSafeEqualUtf8(expectedNonce, candidateNonce);
+      res.writeHead(
+        200,
+        probeMatched ? { ...inviteHeaders, "x-noli-friends-probe": expectedNonce } : inviteHeaders,
+      );
       res.end(invitation);
       return;
     }
@@ -227,6 +315,7 @@ export const bind = Effect.fn("Friends.bind")(function* (
     if (!privateRoute && route === "/join" && req.method === "POST") {
       const now = yield* Clock.currentTimeMillis;
       if (!admitJoin(ip, now)) return answer(429);
+      if (loopback && !admitGlobalJoin(now)) return answer(429);
       const input = yield* body(req, 4096).pipe(
         Effect.timeout("10 seconds"),
         Effect.flatMap(decodeJoin),
@@ -504,6 +593,17 @@ export const bind = Effect.fn("Friends.bind")(function* (
   );
   http.maxRequestsPerSocket = 1;
   http.on("checkContinue", (req) => req.destroy());
+  return { store, run, pending, active, activePerIp, caller, deadlines, disconnect, http };
+});
+
+export const bind = Effect.fn("Friends.bind")(function* (
+  enabled: () => boolean,
+  remote: RemoteShares,
+  privateRoute = false,
+) {
+  const path = (yield* MeshPaths.MeshPaths).ingressPath + (privateRoute ? ".share" : ".friends");
+  const { store, run, pending, active, caller, deadlines, disconnect, http } =
+    yield* makeIngressRuntime({ enabled, remote, privateRoute });
   const accept = (socket: NodeNet.Socket) => {
     if (!enabled() || pending.size >= 32) {
       socket.destroy();
@@ -526,7 +626,8 @@ export const bind = Effect.fn("Friends.bind")(function* (
       active.delete(socket);
       if (listing && !privateRoute) run(store.ownerChanged);
     });
-    socket.setTimeout(10000, () => socket.destroy());
+    socket.on("timeout", () => socket.destroy());
+    socket.setTimeout(10000);
     let data = Buffer.alloc(0);
     const read = (part: Buffer) => {
       data = Buffer.concat([data, part]);
@@ -561,6 +662,122 @@ export const bind = Effect.fn("Friends.bind")(function* (
   store.subscribers.add(disconnect);
   return {
     count: () => new Set([...active.values()].map((v) => v.friend)).size,
+    disconnect: () => disconnect(),
+  };
+});
+
+export interface BindLoopbackInput {
+  readonly enabled: () => boolean;
+  readonly remote: RemoteShares;
+  readonly port: number;
+  readonly expectedHostname: string;
+  readonly host?: string | undefined;
+  readonly getProbeNonce?: (() => string | null) | undefined;
+  readonly onListenerError?: ((error: Error) => void) | undefined;
+  readonly maxActivePerIp?: number | undefined;
+  readonly globalJoinLimit?: number | undefined;
+  readonly acceptRatePerSecond?: number | undefined;
+  readonly acceptBurst?: number | undefined;
+  readonly nowMonotonicMs?: (() => number) | undefined;
+}
+
+export const bindLoopback = Effect.fn("Friends.bindLoopback")(function* (input: BindLoopbackInput) {
+  const host = input.host ?? "127.0.0.1";
+  if (host !== "127.0.0.1") return yield* failure("invalid");
+  if (
+    !Number.isInteger(input.port) ||
+    (input.port !== 0 && (input.port < 1024 || input.port > 65535))
+  )
+    return yield* failure("invalid");
+  const { store, run, pending, active, activePerIp, deadlines, disconnect, http } =
+    yield* makeIngressRuntime({
+      enabled: input.enabled,
+      remote: input.remote,
+      privateRoute: false,
+      loopback: {
+        expectedHostname: input.expectedHostname,
+        getProbeNonce: input.getProbeNonce,
+        maxActivePerIp: input.maxActivePerIp,
+        globalJoinLimit: input.globalJoinLimit,
+      },
+    });
+  const admitAccept = acceptTokenBucket(input.acceptRatePerSecond ?? 20, input.acceptBurst ?? 20);
+  const nowMonotonicMs = input.nowMonotonicMs ?? (() => performance.now());
+  const acceptLoopback = (socket: NodeNet.Socket) => {
+    if (
+      !input.enabled() ||
+      normalizeIp(socket.remoteAddress) !== "127.0.0.1" ||
+      pending.size >= 32 ||
+      pending.size + active.size >= 256 ||
+      !admitAccept(nowMonotonicMs())
+    ) {
+      socket.destroy();
+      return;
+    }
+    pending.add(socket);
+    const deadline = run(
+      Effect.sleep("10 seconds").pipe(
+        Effect.map(() => {
+          socket.destroy();
+        }),
+      ),
+    );
+    deadlines.set(socket, () => deadline.interruptUnsafe());
+    socket.once("error", () => socket.destroy());
+    socket.once("close", () => {
+      deadline.interruptUnsafe();
+      pending.delete(socket);
+      const listing = active.get(socket)?.route === "/list";
+      active.delete(socket);
+      if (listing) run(store.ownerChanged);
+    });
+    socket.on("timeout", () => socket.destroy());
+    socket.setTimeout(10_000);
+    http.emit("connection", socket);
+  };
+
+  const netServer = yield* Effect.acquireRelease(
+    Effect.callback<NodeNet.Server, ReturnType<typeof failure>>((resume) => {
+      let settled = false;
+      const server = NodeNet.createServer(acceptLoopback);
+      const onStartupError = () => {
+        if (settled) return;
+        settled = true;
+        resume(Effect.fail(failure("unavailable")));
+      };
+      server.once("error", onStartupError);
+      server.listen(input.port, "127.0.0.1", () => {
+        if (settled) return;
+        settled = true;
+        server.off("error", onStartupError);
+        server.on("error", (err) => {
+          input.onListenerError?.(err);
+        });
+        resume(Effect.succeed(server));
+      });
+    }),
+    (server) =>
+      Effect.gen(function* () {
+        store.subscribers.delete(disconnect);
+        disconnect();
+        http.close();
+        yield* Effect.callback<void>((resume) => {
+          if (!server.listening) {
+            resume(Effect.void);
+            return;
+          }
+          server.close(() => resume(Effect.void));
+        });
+      }),
+  );
+
+  store.subscribers.add(disconnect);
+  const address = netServer.address();
+  const boundPort = typeof address === "object" && address !== null ? address.port : input.port;
+  return {
+    port: boundPort,
+    count: () => new Set([...active.values()].map((v) => v.friend)).size,
+    activeIpCount: (ip: string) => activePerIp.get(ip) ?? 0,
     disconnect: () => disconnect(),
   };
 });
