@@ -114,7 +114,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     NodeAssert.ok(!(await exists(path)), `${path} exists: Noli is installed on this machine`);
   }
   const tasks = await powershell(
-    "(Get-ScheduledTask | Where-Object TaskName -like 'Noli *').TaskName",
+    "(Get-ScheduledTask -ErrorAction Stop | Where-Object TaskName -like 'Noli *').TaskName",
   );
   NodeAssert.equal(tasks, "", "Noli has scheduled tasks on this machine");
   const { stdout: variables } = await execFile(system32("reg.exe"), ["query", USER_ENVIRONMENT]);
@@ -510,7 +510,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     const program = installed !== null && (await exists(installed)) ? installed : download;
     if (program !== undefined) await clean(noli(program, "service", "uninstall"));
     // An enabled task must not outlive the program it starts, whatever the uninstall did.
-    const ours = `Get-ScheduledTask | Where-Object TaskName -in 'Noli server ${sid}', 'Noli update ${sid}'`;
+    const ours = `Get-ScheduledTask -ErrorAction Stop | Where-Object TaskName -in 'Noli server ${sid}', 'Noli update ${sid}'`;
     await clean(
       powershell(
         `${ours} | Stop-ScheduledTask; ${ours} | Unregister-ScheduledTask -Confirm:$false`,
