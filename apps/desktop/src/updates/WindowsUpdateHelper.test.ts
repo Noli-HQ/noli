@@ -177,6 +177,7 @@ describe("runHelper", () => {
     ["programs in the folder cannot be ended", { code: 2, ended: true }, false],
     // Its uninstaller could delete what is put back.
     ["the installer cannot be ended", { code: null, ended: false }, true],
+    ["something the installer started still runs", { code: 0, ended: false }, true],
   ])("keeps the backup and starts nothing when %s", async (_, end, endsPrograms) => {
     const { journal, log, host, input } = await handedOff(async () => end);
     await runHelper(input, { ...host, endProcessesIn: () => endsPrograms });

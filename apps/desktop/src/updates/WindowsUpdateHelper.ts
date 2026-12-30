@@ -166,7 +166,7 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
       if (!ended) return reopen();
     }
     const { code, ended } = await host.runInstaller(input.installer, INSTALL_MS);
-    const program = code === 0 ? await installedProgram(input, host) : null;
+    const program = code === 0 && ended ? await installedProgram(input, host) : null;
     if (program !== null) {
       await retryBusy(() => NodeFSP.rm(input.installer, { force: true })).catch(() => undefined);
     }
@@ -222,8 +222,9 @@ const isRunning = (pid: number) => {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Any other error is a process this one may not ask about.
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
   }
 };
 

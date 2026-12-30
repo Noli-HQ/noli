@@ -98,10 +98,11 @@ export async function runContained(
   if (started === 0) return { code: 1, ended: true };
   const child = created.readBigInt64LE(0);
   const thread = created.readBigInt64LE(8);
-  const job = call("CreateJobObjectW", DataType.BigInt, [0n, 0n]) as bigint;
+  let job = 0n;
   const hasEnded = (waitMs: number) =>
     call("WaitForSingleObject", DataType.U32, [child, waitMs]) === WAIT_OBJECT_0;
   try {
+    job = call("CreateJobObjectW", DataType.BigInt, [0n, 0n]) as bigint;
     const watched =
       job !== 0n &&
       call("AssignProcessToJobObject", DataType.I32, [job, child]) !== 0 &&

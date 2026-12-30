@@ -138,12 +138,11 @@ const isInstallBeingReplaced = Effect.gen(function* () {
   const env = yield* HostProcess.Environment;
   const userData = resolveUserDataPath(path, environment);
   const executablePath = yield* HostProcess.ExecutablePath;
+  const startedFor = env[ATTEMPT_ENV];
+  // For this start only, not for the servers and terminals this app opens.
+  delete env[ATTEMPT_ENV];
   return yield* Effect.promise(() =>
-    isBeingReplaced(
-      executablePath,
-      journalData(environment.platform, env, userData),
-      env[ATTEMPT_ENV],
-    ),
+    isBeingReplaced(executablePath, journalData(environment.platform, env, userData), startedFor),
   );
 }).pipe(Effect.withSpan("DesktopUpdates.isInstallBeingReplaced"));
 
