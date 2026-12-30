@@ -35,13 +35,20 @@ import {
 import { checkForServerUpdates, meshRequestUpdate, meshServerUpdatesAtom } from "~/mesh/updates";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import { useEnvironmentScope } from "~/state/session";
+import {
+  checkForDesktopUpdate,
+  desktopUpdatesAtom,
+  getDesktopUpdatesBridge,
+} from "~/updates/desktopUpdates";
+import { canCheckForDesktopUpdate } from "~/updates/desktopUpdates.logic";
+import { DesktopUpdateSettingsRows } from "~/updates/DesktopUpdateSettings";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import {
   MeshServerUpdateText,
   meshUpdateChecking,
   meshUpdateOffered,
-  OwnServerUpdate,
+  OwnUpdate,
   updateFailureKey,
   useMeshServerUpdate,
 } from "./MeshServerUpdate";
@@ -126,23 +133,28 @@ function PairedServers({
     ...(mayUpdatePaired ? (status?.servers.map((server) => server.instanceId) ?? []) : []),
   ];
   if (environmentId === null || machines.length === 0) {
-    return status?.servers.map((server) => {
-      const reverse = reverseOf(server);
-      return (
-        <PairedServerRow
-          key={server.instanceId}
-          status={status}
-          server={server}
-          controller={reverse?.description}
-          control={
-            <div className="flex flex-wrap items-start justify-end gap-2">
-              {reverse?.controls}
-              {forget(server)}
-            </div>
-          }
-        />
-      );
-    });
+    return (
+      <>
+        <DesktopAloneUpdates shownAbove={status !== null} />
+        {status?.servers.map((server) => {
+          const reverse = reverseOf(server);
+          return (
+            <PairedServerRow
+              key={server.instanceId}
+              status={status}
+              server={server}
+              controller={reverse?.description}
+              control={
+                <div className="flex flex-wrap items-start justify-end gap-2">
+                  {reverse?.controls}
+                  {forget(server)}
+                </div>
+              }
+            />
+          );
+        })}
+      </>
+    );
   }
   return (
     <UpdatablePairedServers
@@ -152,6 +164,34 @@ function PairedServers({
       forget={forget}
       reverseOf={reverseOf}
     />
+  );
+}
+
+/** The desktop app updates itself whatever its server is up to, or lets this session do. */
+function DesktopAloneUpdates({ shownAbove }: { readonly shownAbove: boolean }) {
+  const gt = useGT();
+  const setting = useSearchableSetting();
+  const state = useAtomValue(desktopUpdatesAtom);
+  if (!getDesktopUpdatesBridge()) return null;
+  return (
+    <>
+      <SettingsRow
+        {...setting("noli-updates")}
+        description={gt`Look for a newer Noli. Nothing installs until you choose it.`}
+        status={shownAbove ? null : <OwnUpdate />}
+        control={
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canCheckForDesktopUpdate(state)}
+            onClick={() => void checkForDesktopUpdate()}
+          >
+            {gt`Check for updates`}
+          </Button>
+        }
+      />
+      <DesktopUpdateSettingsRows />
+    </>
   );
 }
 
@@ -188,7 +228,7 @@ function UpdatablePairedServers({
         }
         status={
           <>
-            {status === null ? <OwnServerUpdate /> : null}
+            {status === null ? <OwnUpdate /> : null}
             {ownFailure === undefined ? null : (
               <span role="alert" className="block text-destructive">
                 {ownFailure}
@@ -202,7 +242,10 @@ function UpdatablePairedServers({
               size="sm"
               variant="outline"
               disabled={checking}
-              onClick={() => checkForServerUpdates(registry, environmentId, machines)}
+              onClick={() => {
+                void checkForDesktopUpdate();
+                checkForServerUpdates(registry, environmentId, machines);
+              }}
             >
               {gt`Check for updates`}
             </Button>
@@ -219,6 +262,7 @@ function UpdatablePairedServers({
           </div>
         }
       />
+      <DesktopUpdateSettingsRows />
       {status?.servers.map((server) => {
         const update = updates.find((entry) => entry.instanceId === server.instanceId);
         const failure = failures[server.instanceId];
@@ -410,7 +454,7 @@ export function MeshSettings() {
                 {failure}
               </span>
             ) : null}
-            <OwnServerUpdate />
+            <OwnUpdate />
           </>
         }
         control={
