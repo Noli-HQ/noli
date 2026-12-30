@@ -2,6 +2,7 @@ import * as Hash from "effect/Hash";
 import { base64Bytes } from "../lib/base64";
 import { useAtomValue } from "@effect/atom-react";
 import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
+import { sessionDeniesScope } from "@noli/client-runtime/state/session";
 import { AuthOrchestrationReadScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
@@ -22,7 +23,7 @@ import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { environmentPresentations } from "./presentation";
 import { meshInstanceId } from "@noli/client-runtime/connection";
 import { readEnvironment, useEnvironments } from "./environments";
-import { useEnvironmentsWithScope } from "./session";
+import { environmentSessionStatesAtom, sessionHasScope, useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const friends = createFriendsAtoms(
@@ -32,6 +33,14 @@ export const friends = createFriendsAtoms(
   (id) => readEnvironment(id)?.serverConfig?.environment.capabilities.friendsPublicIngress === true,
 );
 const states = environmentAtomList("friends", friends.watch);
+export type FriendHostStatus = "loading" | "ready" | "error";
+
+function friendHostStatus(result: AsyncResult.AsyncResult<unknown, unknown>): FriendHostStatus {
+  if (AsyncResult.isFailure(result)) return "error";
+  if (AsyncResult.isSuccess(result)) return "ready";
+  return "loading";
+}
+
 export function useFriendHosts() {
   const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const { environments } = useEnvironments();
@@ -45,10 +54,51 @@ export function useFriendHosts() {
   const hosts = supported.filter((e) => readable.has(e.environmentId));
   const results = useAtomValue(states(environmentIdsKey(hosts.map((e) => e.environmentId))));
   return hosts.map(({ environmentId, label, entry }, i) => {
-    const state = AsyncResult.getOrElse(results[i]!, () => null);
+    const result = results[i]!;
+    const state = AsyncResult.getOrElse(result, () => null);
+    const status = friendHostStatus(result);
     const key = meshInstanceId(entry.target) ?? state?.mesh?.key;
-    return { environmentId, label, key, state };
+    return { environmentId, label, key, state, status };
   });
+}
+
+export function useFriendsShutdownState() {
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
+  const { environments } = useEnvironments();
+  const supported = friendsEnabled
+    ? environments.filter(
+        (e) =>
+          e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
+      )
+    : [];
+  const sessionStates = useAtomValue(
+    environmentSessionStatesAtom(environmentIdsKey(supported.map((e) => e.environmentId))),
+  );
+  const readable: typeof supported = [];
+  const loadingLabels: string[] = [];
+  const failedLabels: string[] = [];
+  for (let i = 0; i < supported.length; i++) {
+    const env = supported[i]!;
+    const session = sessionStates[i]!;
+    if (AsyncResult.isFailure(session)) {
+      failedLabels.push(env.label);
+    } else if (sessionHasScope(session, AuthOrchestrationReadScope)) {
+      readable.push(env);
+    } else if (!sessionDeniesScope(session, AuthOrchestrationReadScope)) {
+      loadingLabels.push(env.label);
+    }
+  }
+  const results = useAtomValue(states(environmentIdsKey(readable.map((e) => e.environmentId))));
+  const hosts = readable.map(({ environmentId, label, entry }, i) => {
+    const result = results[i]!;
+    const state = AsyncResult.getOrElse(result, () => null);
+    const status = friendHostStatus(result);
+    if (status === "loading") loadingLabels.push(label);
+    else if (status === "error") failedLabels.push(label);
+    const key = meshInstanceId(entry.target) ?? state?.mesh?.key;
+    return { environmentId, label, key, state, status };
+  });
+  return { hosts, loadingLabels, failedLabels };
 }
 export function friendThreadListed(target: FriendTarget) {
   const state = AsyncResult.getOrElse(

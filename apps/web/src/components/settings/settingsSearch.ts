@@ -252,7 +252,11 @@ const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right
     title: commandLabel(command, untranslated),
     to: "/settings/keybindings" as const,
     keybindingCommand: command,
-    searchTerms: [command, ...defaultKeys],
+    searchTerms: [
+      command,
+      ...(command === "thread.shareFriend" ? ["friends"] : []),
+      ...defaultKeys,
+    ],
     secondary: true,
     ...(command.startsWith("docker.") ? { dockerOnly: true } : {}),
     ...(command === "thread.shareFriend" ? { friendsOnly: true } : {}),

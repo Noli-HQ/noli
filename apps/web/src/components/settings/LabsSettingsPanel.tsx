@@ -2,8 +2,9 @@ import { toastManager } from "../ui/toast";
 import { backgroundCompactionDescription } from "@noli/client-runtime/contract-labels";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { FlaskConicalIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
+import type { FriendsState } from "@noli/contracts/friends";
 import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
@@ -18,7 +19,7 @@ import {
   useClientSettingsHydrationStatus,
 } from "~/hooks/useSettings";
 import { isMacPlatform } from "~/lib/utils";
-import { friends, openFriends, useFriendHosts } from "~/state/friends";
+import { friends, openFriends, useFriendsShutdownState } from "~/state/friends";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
 import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-field";
@@ -139,45 +140,64 @@ function LabsSettings() {
   );
 }
 
-function FriendsRow() {
+function hostHasActiveShares(state: FriendsState) {
+  return (
+    state.shares.length > 0 ||
+    (state.hosted ?? 0) > 0 ||
+    (state.mesh?.hosted ?? 0) > 0 ||
+    (state.mesh?.remote.length ?? 0) > 0 ||
+    (state.offlineAccess?.remote.length ?? 0) > 0
+  );
+}
+
+export function FriendsRow() {
   const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const hosts = useFriendHosts();
+  const { hosts, loadingLabels, failedLabels } = useFriendsShutdownState();
   const sendAction = useAtomCommand(friends.action, { label: "friends", reportFailure: false });
+  const disablingRef = useRef(false);
   const [disabling, setDisabling] = useState(false);
   const gt = useGT();
 
   const onCheckedChange = async (checked: boolean) => {
+    if (disablingRef.current) return;
     if (checked) {
       updateSettings({ friendsEnabled: true });
       return;
     }
+    if (loadingLabels.length > 0) {
+      toastManager.add({
+        type: "error",
+        title: gt`Still checking Friends status on ${{ machines: loadingLabels.join(", ") }}. Try again in a moment.`,
+      });
+      return;
+    }
+    if (failedLabels.length > 0) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not check Friends status on ${{ machines: failedLabels.join(", ") }}. Try again before turning off Friends.`,
+      });
+      return;
+    }
     const activeHosts = hosts.filter(
       (h) =>
-        h.state !== null &&
-        ((h.state.enabled && h.state.manage) ||
-          (h.state.hosted ?? 0) > 0 ||
-          (h.state.mesh?.hosted ?? 0) > 0 ||
-          (h.state.mesh?.remote.length ?? 0) > 0),
+        h.state !== null && ((h.state.enabled && h.state.manage) || hostHasActiveShares(h.state)),
     );
-    if (activeHosts.length > 0) {
-      const machines = activeHosts.map((h) => h.label).join(", ");
-      const confirmed = await requestConfirmDialog(
-        gt`Turn off Friends and stop sharing on ${{ machines }}? Active public entrances and shared threads will stop.`,
-        { confirmLabel: gt`Turn off Friends` },
-      );
-      if (!confirmed) return;
-      setDisabling(true);
-      try {
+    disablingRef.current = true;
+    setDisabling(true);
+    try {
+      if (activeHosts.length > 0) {
+        const machines = activeHosts.map((h) => h.label).join(", ");
+        const confirmed = await requestConfirmDialog(
+          gt`Turn off Friends and stop sharing on ${{ machines }}? Active public entrances and shared threads on connected machines will stop.`,
+          { confirmLabel: gt`Turn off Friends` },
+        );
+        if (!confirmed) return;
         for (const host of activeHosts) {
           const state = host.state;
           if (!state) continue;
-          const hasShares =
-            (state.hosted ?? 0) > 0 ||
-            (state.mesh?.hosted ?? 0) > 0 ||
-            (state.mesh?.remote.length ?? 0) > 0;
-          if (hasShares) {
+          if (hostHasActiveShares(state)) {
             const stopped = await sendAction({
               environmentId: host.environmentId,
               input: { type: "stopAll" },
@@ -204,12 +224,13 @@ function FriendsRow() {
             }
           }
         }
-      } finally {
-        setDisabling(false);
       }
+      openFriends(null);
+      updateSettings({ friendsEnabled: false });
+    } finally {
+      disablingRef.current = false;
+      setDisabling(false);
     }
-    openFriends(null);
-    updateSettings({ friendsEnabled: false });
   };
 
   return (

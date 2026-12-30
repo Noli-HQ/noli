@@ -5,6 +5,7 @@ import type { MeshStatus } from "@noli/contracts/mesh";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import * as Effect from "effect/Effect";
 import { useId, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -17,6 +18,7 @@ const state = vi.hoisted(() => ({
   status: null as unknown,
   presence: null as MeshPresence | null,
   environments: [] as EnvironmentPresentation[],
+  meshCommands: [] as unknown[],
 }));
 
 const idle = () => Atom.make(AsyncResult.initial());
@@ -35,6 +37,14 @@ vi.mock(import("@tanstack/react-router"), async (original) => ({
 vi.mock(import("~/mesh/state"), async (original) => ({
   ...(await original()),
   meshStatusAtomFor: (() => state.status) as never,
+}));
+// oxlint-disable-next-line noli/no-mock-soup-in-tests -- records Mesh commands without calling a live helper HTTP endpoint.
+vi.mock(import("~/mesh/api"), async (original) => ({
+  ...(await original()),
+  run: ((command: unknown) => {
+    state.meshCommands.push(command);
+    return Effect.void;
+  }) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- what this machine's server saw of its paired devices.
 vi.mock(import("~/mesh/presence"), async (original) => ({
@@ -319,6 +329,114 @@ describe("MeshSettings presence", () => {
       .toHaveAttribute("aria-pressed", "true");
     await userEvent.click(page.getByRole("button", { name: /^Tailscale/ }));
     await expect.element(page.getByRole("button", { name: "Use Tailscale" })).toBeVisible();
+  });
+
+  it("clears pre-auth keys on control-server switches and holds selection until status updates", async () => {
+    state.meshCommands.length = 0;
+    const baseLan = {
+      enabled: true,
+      state: "online" as const,
+      error: null,
+      trustedNetworks: [],
+      currentNetworks: [],
+      pairingWindowUntilMs: null,
+    };
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await using screen = await render(<MeshSettings />);
+    await userEvent.click(page.getByRole("button", { name: "Configure" }));
+
+    // Enter a Tailscale pre-auth key, then switch to Headscale and save before status updates.
+    const authKeyInput = page.getByLabelText("Pre-auth key");
+    await userEvent.fill(authKeyInput, "tskey-auth-tailscale-secret");
+    await userEvent.click(page.getByRole("button", { name: /^Headscale/ }));
+    const urlInput = page.getByLabelText("Headscale server URL");
+    await userEvent.fill(urlInput, "https://hs1.example.com");
+    await userEvent.click(page.getByRole("button", { name: "Save server" }));
+
+    // Before the WebSocket status push arrives, Headscale stays selected and keeps the saved URL.
+    await expect
+      .element(page.getByRole("button", { name: /^Headscale/ }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(urlInput).toHaveValue("https://hs1.example.com");
+
+    // Once status reflects hs1, the old Tailscale pre-auth key is gone.
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "https://hs1.example.com",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+
+    // Enter a pre-auth key for hs1, then change to hs2: key is cleared and hs2 stays shown until push.
+    await userEvent.fill(page.getByLabelText("Pre-auth key"), "tskey-auth-hs1-secret");
+    await userEvent.clear(urlInput);
+    await userEvent.fill(urlInput, "https://hs2.example.com");
+    await expect.element(page.getByRole("button", { name: "Connect with key" })).toBeDisabled();
+    await userEvent.click(page.getByRole("button", { name: "Save server" }));
+    await expect.element(urlInput).toHaveValue("https://hs2.example.com");
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "https://hs2.example.com",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+
+    // Enter a pre-auth key for hs2, then switch back to Tailscale: Tailscale stays selected and key clears.
+    await userEvent.fill(page.getByLabelText("Pre-auth key"), "tskey-auth-hs2-secret");
+    await userEvent.click(page.getByRole("button", { name: /^Tailscale/ }));
+    await userEvent.click(page.getByRole("button", { name: "Use Tailscale" }));
+    await expect
+      .element(page.getByRole("button", { name: /^Tailscale/ }))
+      .toHaveAttribute("aria-pressed", "true");
+
+    setup(
+      meshStatus({
+        lan: baseLan,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          controlUrl: "",
+          authUrl: null,
+          error: null,
+        },
+      }),
+    );
+    await screen.rerender(<MeshSettings />);
+    await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
+    expect(state.meshCommands).toEqual([
+      { _tag: "setControlServer", controlUrl: "https://hs1.example.com" },
+      { _tag: "setControlServer", controlUrl: "https://hs2.example.com" },
+      { _tag: "setControlServer", controlUrl: "" },
+    ]);
   });
 });
 

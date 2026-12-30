@@ -143,7 +143,7 @@ describe("searchSettings", () => {
       const searchPaths = searchItems.map((item) => item.to);
       expect(navPaths.includes("/settings/friends")).toBe(enabled);
       expect(searchPaths.includes("/settings/friends")).toBe(enabled);
-      expect(searchPaths.includes("/settings/keybindings")).toBe(enabled);
+      expect(searchItems.some((item) => item.id === "keybinding-thread.shareFriend")).toBe(enabled);
       // The Labs toggle itself stays searchable so the user can turn Friends on.
       expect(
         searchItems.some((item) => item.id === "friends-beta" && item.to === "/settings/labs"),

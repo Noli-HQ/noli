@@ -823,12 +823,19 @@ function RemoteAccessView({
   const lan = status.lan;
   const controlUrlId = useId();
   const authKeyId = useId();
-  const [controlDraft, setControlDraft] = useState<string | null>(null);
+  const [controlDraft, setControlDraft] = useState<{
+    readonly value: string;
+    readonly forControlUrl: string;
+  } | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
-  const [authKeyDraft, setAuthKeyDraft] = useState("");
+  const [authKeyDraft, setAuthKeyDraft] = useState<{
+    readonly value: string;
+    readonly forControlUrl: string;
+  } | null>(null);
   const [authKeyError, setAuthKeyError] = useState<string | null>(null);
 
-  const host = controlServerHost(tailscale?.controlUrl ?? "");
+  const savedControlUrl = tailscale?.controlUrl ?? "";
+  const host = controlServerHost(savedControlUrl);
   const savedProvider: "tailscale" | "headscale" = host !== null ? "headscale" : "tailscale";
   const [pickedProvider, setPickedProvider] = useState<{
     readonly provider: "tailscale" | "headscale";
@@ -839,11 +846,21 @@ function RemoteAccessView({
       ? pickedProvider.provider
       : savedProvider;
 
-  const shownControlUrl = controlDraft ?? tailscale?.controlUrl ?? "";
+  const activeControlDraft =
+    controlDraft !== null && controlDraft.forControlUrl === savedControlUrl
+      ? controlDraft.value
+      : null;
+  const shownControlUrl = activeControlDraft ?? savedControlUrl;
+  const canonicalControlDraft =
+    activeControlDraft === null ? null : normalizeMeshControlUrl(activeControlDraft.trim());
   const hasUnsavedHeadscaleUrl =
     savedProvider === "headscale" &&
-    controlDraft !== null &&
-    controlDraft.trim() !== (tailscale?.controlUrl ?? "");
+    activeControlDraft !== null &&
+    (canonicalControlDraft === null || canonicalControlDraft !== savedControlUrl);
+  const activeAuthKeyDraft =
+    authKeyDraft !== null && authKeyDraft.forControlUrl === savedControlUrl
+      ? authKeyDraft.value
+      : "";
   const safeAuthUrl =
     tailscale?.authUrl && isSafeMeshAuthUrl(tailscale.authUrl, tailscale.controlUrl)
       ? tailscale.authUrl
@@ -853,6 +870,9 @@ function RemoteAccessView({
 
   const selectProvider = (provider: "tailscale" | "headscale") => {
     setPickedProvider({ provider, forSaved: savedProvider });
+    if (controlDraft !== null && controlDraft.forControlUrl !== savedControlUrl) {
+      setControlDraft(null);
+    }
     setControlError(null);
     setAuthKeyError(null);
   };
@@ -862,7 +882,7 @@ function RemoteAccessView({
     setAuthKeyError(null);
     void onRunCommand({ _tag: "setControlServer", controlUrl: "" }, () => {
       setControlDraft(null);
-      setPickedProvider(null);
+      setAuthKeyDraft(null);
     });
   };
 
@@ -878,14 +898,16 @@ function RemoteAccessView({
       return;
     }
     setControlError(null);
+    setAuthKeyError(null);
     void onRunCommand({ _tag: "setControlServer", controlUrl: canonical }, () => {
-      setControlDraft(null);
-      setPickedProvider(null);
+      setAuthKeyDraft(null);
+      if (canonical === savedControlUrl) setControlDraft(null);
     });
   };
 
   const connectWithAuthKey = () => {
-    const trimmed = authKeyDraft.trim();
+    if (hasUnsavedHeadscaleUrl) return;
+    const trimmed = activeAuthKeyDraft.trim();
     if (!trimmed) {
       setAuthKeyError(gt`Enter a pre-auth key.`);
       return;
@@ -896,7 +918,7 @@ function RemoteAccessView({
     }
     setAuthKeyError(null);
     void onRunCommand({ _tag: "enableWithAuthKey", authKey: Redacted.make(trimmed) }, () => {
-      setAuthKeyDraft("");
+      setAuthKeyDraft(null);
     });
   };
 
@@ -981,17 +1003,17 @@ function RemoteAccessView({
             autoComplete="off"
             className="max-w-md"
             placeholder="tskey-auth-…"
-            value={authKeyDraft}
+            value={activeAuthKeyDraft}
             disabled={disabled || formDisabled}
             onChange={(event) => {
-              setAuthKeyDraft(event.target.value);
+              setAuthKeyDraft({ value: event.target.value, forControlUrl: savedControlUrl });
               setAuthKeyError(null);
             }}
           />
           <Button
             size="sm"
             variant="outline"
-            disabled={disabled || formDisabled || authKeyDraft.trim().length === 0}
+            disabled={disabled || formDisabled || activeAuthKeyDraft.trim().length === 0}
             onClick={connectWithAuthKey}
           >
             {gt`Connect with key`}
@@ -1117,7 +1139,9 @@ function RemoteAccessView({
                 </label>
                 {savedProvider === "tailscale" ? (
                   <p className="text-xs text-muted-foreground">
-                    {gt`Save your Headscale server URL to sign in or connect with a pre-auth key.`}
+                    {tailscale.state === "online"
+                      ? gt`Saving disconnects Tailscale so you can sign in or connect with a pre-auth key on Headscale.`
+                      : gt`Save your Headscale server URL to sign in or connect with a pre-auth key.`}
                   </p>
                 ) : null}
                 <div className="flex flex-wrap items-center gap-2">
@@ -1129,7 +1153,10 @@ function RemoteAccessView({
                     value={shownControlUrl}
                     disabled={disabled}
                     onChange={(event) => {
-                      setControlDraft(event.target.value);
+                      setControlDraft({
+                        value: event.target.value,
+                        forControlUrl: savedControlUrl,
+                      });
                       setControlError(null);
                     }}
                   />

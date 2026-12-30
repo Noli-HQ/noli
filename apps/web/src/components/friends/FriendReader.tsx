@@ -3,7 +3,7 @@ import { htmlRenderFromToolItem } from "@noli/shared/toolOutput";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { UsersIcon } from "lucide-react";
 import { isElectron } from "../../env";
-import { useClientSettings } from "../../hooks/useSettings";
+import { useClientSettings, useClientSettingsHydrationStatus } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   WorkspaceBreadcrumb,
@@ -437,6 +437,7 @@ export function FriendThreadPage({
   sharedId: string;
 }) {
   const gt = useGT();
+  const hydrationStatus = useClientSettingsHydrationStatus();
   const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const host = useFriendHosts().find((h) => h.environmentId === viaEnvironmentId);
   const state = host?.state;
@@ -458,7 +459,11 @@ export function FriendThreadPage({
     );
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
-      {!friendsEnabled ? (
+      {hydrationStatus === "pending" ? (
+        <WorkspacePageHeader electron={isElectron}>
+          <UsersIcon className="size-4" />
+        </WorkspacePageHeader>
+      ) : !friendsEnabled ? (
         <>
           <WorkspacePageHeader electron={isElectron}>
             <UsersIcon className="size-4" />
@@ -505,12 +510,13 @@ export function FriendThreadPage({
 }
 
 export function FriendsDialogs() {
+  const hydrationStatus = useClientSettingsHydrationStatus();
   const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const surface = useFriendsDialog((s) => s.surface);
   const hosts = useFriendHosts();
   useShareOffers(hosts);
   const local = useAtomValue(localEnvironmentIdAtom);
-  if (!surface) return null;
+  if (!surface || hydrationStatus === "pending") return null;
   if (!friendsEnabled) {
     if (surface.type !== "join" || !surface.invite) return null;
     return (
@@ -526,7 +532,7 @@ export function FriendsDialogs() {
               <T>Friends is turned off</T>
             </DialogTitle>
             <p className="text-sm text-muted-foreground">
-              <T>Turn on Friends in Settings → Labs to open invite links.</T>
+              <T>Turn on Friends in Settings → Labs, then open the invite link again.</T>
             </p>
             <div className="flex justify-end gap-2">
               <Button variant="outline" size="sm" onClick={() => openFriends(null)}>
