@@ -151,13 +151,16 @@ export async function runContained(
 
 /**
  * Ends the processes whose program is below `folder`, except this one, and says whether all ended.
- * Looks again until it finds none: one of them may have started another after it was listed.
+ * Looks again until it finds none twice in a row: one of them may have started another after it was
+ * listed, and ended by itself before this got to it.
  */
 export function endProcessesIn(ffi: Ffi, folder: string): boolean {
+  let empty = 0;
   for (let pass = 0; pass < END_PASSES; pass++) {
     const found = endListedProcesses(ffi, folder);
-    if (found === "none") return true;
     if (found === "stays") return false;
+    empty = found === "none" ? empty + 1 : 0;
+    if (empty === 2) return true;
   }
   return false;
 }
