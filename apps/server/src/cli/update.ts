@@ -1,6 +1,7 @@
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Command from "effect/cli/Command";
@@ -9,6 +10,8 @@ import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as Prompt from "effect/cli/Prompt";
 import * as CliError from "effect/cli/CliError";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+
+import * as HostProcess from "@noli/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -49,7 +52,7 @@ const flags = {
 const stepText = (version: string): Record<HeadlessUpdate.UpdateStep, string> => ({
   download: `Downloading and verifying Noli ${version}...`,
   unpack: "Unpacking and checking it...",
-  switch: `Switching ~/.local/lib/noli/current to ${version}...`,
+  switch: `Switching to Noli ${version}...`,
   restart: "Restarting the Noli service...",
   health: `Waiting for the server to report ${version} (allow ${Duration.toMinutes(HeadlessUpdate.HEALTH_TIMEOUT)} minutes, plus up to ${Duration.toHours(HeadlessUpdate.STARTUP_LIMIT)} hours for database migration)...`,
 });
@@ -74,7 +77,7 @@ const resolveAttempt = Effect.gen(function* () {
   yield* Console.log(
     attempt === null
       ? "There is no update attempt to clear."
-      : `Cleared the update from ${attempt.from} to ${attempt.to}. Updates can run again.`,
+      : `Cleared the update from ${attempt.from} to ${attempt.to}. Updates can run again. If the server still runs the other version, run: noli service restart`,
   );
 });
 
@@ -85,12 +88,25 @@ const rollBack = Effect.fn("update.rollBack")(function* (yes: boolean) {
   if (status.previous !== null) {
     if (status.unresolved === null) {
       const { dbPath } = yield* ServerConfig.ServerConfig;
-      yield* Console.log(
-        `If a newer Noli than ${status.previous} migrated your database, ${status.previous} may not start on it. Stop the service and copy ${dbPath}.pre-migration-v<number> over ${dbPath} first; once that worked, delete ${dbPath}-wal and ${dbPath}-shm. That loses anything done since the copy.\n`,
-      );
+      const windows = yield* HostProcess.isWindows;
+      if (windows) {
+        const advice = HeadlessUpdate.windowsRestoreAdvice({
+          older: status.previous,
+          database: dbPath,
+          executables: [yield* HostProcess.ExecutablePath],
+        });
+        yield* Console.log(`${advice}\n`);
+      } else
+        yield* Console.log(
+          `If a newer Noli than ${status.previous} migrated your database, ${status.previous} may not start on it. Stop the service and copy ${dbPath}.pre-migration-v<number> over ${dbPath} first; once that worked, delete ${dbPath}-wal and ${dbPath}-shm. That loses anything done since the copy.\n`,
+        );
     }
     const ok = yield* confirmed(yes, `Switch Noli back to ${status.previous} and restart it?`);
-    if (!ok) return yield* Console.log("Nothing changed.");
+    if (!ok) {
+      return yield* Console.log(
+        "Nothing changed. If you stopped the service, run: noli service restart",
+      );
+    }
   }
   const result = yield* updates.rollback((step) =>
     Console.log(stepText(status.previous ?? "")[step]),
@@ -106,6 +122,8 @@ const update = Effect.fn("update.update")(function* (input: {
   readonly check: boolean;
   readonly yes: boolean;
   readonly release: Option.Option<string>;
+  /** Where the release qualification wants to read how it ended. */
+  readonly result: string | undefined;
 }) {
   const updates = yield* HeadlessUpdate.HeadlessUpdate;
   const status = yield* updates.status;
@@ -135,6 +153,13 @@ const update = Effect.fn("update.update")(function* (input: {
   const result = yield* updates.install(offer, (step) =>
     Console.log(stepText(offer.version)[step]),
   );
+  if (input.result !== undefined) {
+    const { from, to, restarted } = result;
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs
+      .writeFileString(input.result, `${from} ${to} ${String(restarted)}`)
+      .pipe(Effect.ignore);
+  }
   yield* Console.log(
     result.restarted
       ? `Noli ${result.to} is running. ${result.from} stays installed for noli update --rollback.`
@@ -145,6 +170,37 @@ const update = Effect.fn("update.update")(function* (input: {
   }
 });
 
+/**
+ * What the Windows release qualification changes, only together with its loopback feed: how long
+ * the new version may take, and a step after which the updater is killed or held up.
+ */
+const qualification = (environment: NodeJS.ProcessEnv) => {
+  const defaults = {
+    healthTimeout: HeadlessUpdate.HEALTH_TIMEOUT,
+    healthInterval: Duration.seconds(1),
+  };
+  if (environment.NOLI_UPDATE_QUALIFICATION !== "1")
+    return { update: defaults, service: {}, result: undefined };
+  const [action, step] = (environment.NOLI_UPDATE_QUALIFICATION_AFTER ?? "").split(":");
+  const after = (done: string) =>
+    done !== step
+      ? Effect.void
+      : action === "wait"
+        ? // Longer than the task's trigger takes, twice, and a slow start after it.
+          Effect.sleep("150 seconds")
+        : Effect.sync(() => process.kill(process.pid, "SIGKILL"));
+  const seconds = Number(environment.NOLI_UPDATE_QUALIFICATION_HEALTH_SECONDS);
+  return {
+    result: environment.NOLI_UPDATE_QUALIFICATION_RESULT,
+    update: {
+      ...defaults,
+      ...(seconds > 0 ? { healthTimeout: Duration.seconds(seconds) } : {}),
+      qualify: after,
+    },
+    service: { onEnded: after("ended") },
+  };
+};
+
 // The way out of a failed update must not depend on a policy file this build may refuse.
 const layerNoPolicy = Layer.effect(
   ManagedPolicy.ManagedPolicy,
@@ -153,7 +209,7 @@ const layerNoPolicy = Layer.effect(
 
 export const updateCommand = Command.make("update", flags).pipe(
   Command.withDescription(
-    "Update Noli installed by install.sh to the latest release, verified with Noli's signing key, and restart its service.",
+    "Update an installed Noli to the latest release, verified with Noli's signing key, and restart its service.",
   ),
   Command.withHandler((input) =>
     Effect.gen(function* () {
@@ -167,11 +223,12 @@ export const updateCommand = Command.make("update", flags).pipe(
         quietLogs: true,
         prepareDirectories: false,
       });
+      const updating = qualification(yield* HostProcess.Environment);
       const program = input.resolve
         ? resolveAttempt
         : input.rollback
           ? rollBack(input.yes)
-          : update(input);
+          : update({ ...input, result: updating.result });
       return yield* program.pipe(
         Effect.mapError((error) =>
           CliError.isCliError(error)
@@ -179,9 +236,14 @@ export const updateCommand = Command.make("update", flags).pipe(
             : new CliError.UserError({ cause: error, userMessage: error.message }),
         ),
         Effect.provide(
-          HeadlessUpdate.layer().pipe(
+          HeadlessUpdate.layer(updating.update).pipe(
             Layer.provide(input.resolve || input.rollback ? layerNoPolicy : ManagedPolicy.layer),
-            Layer.provide(UserService.layer),
+            Layer.provide(
+              UserService.layerWith({
+                ...updating.service,
+                serverRuntimeStatePath: config.serverRuntimeStatePath,
+              }),
+            ),
             Layer.provide(ProcessRunner.layer),
             Layer.provide(FetchHttpClient.layer),
             Layer.provideMerge(ServerConfig.layer(config)),

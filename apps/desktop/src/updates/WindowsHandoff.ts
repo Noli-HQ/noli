@@ -7,6 +7,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { listFiles } from "@noli/shared/folderContents";
 import { msg } from "gt-i18n";
 
 import { m } from "../i18n/messages.ts";
@@ -24,7 +25,6 @@ import {
   electronEnv,
   HELPER_PROGRAM,
   HELPER_SCRIPT,
-  listFiles,
   missingSpace,
   retryBusy,
 } from "./WindowsInstall.ts";

@@ -214,6 +214,8 @@ export interface StrictArchiveLimits {
   readonly expansionRatio?: number;
   /** Opt-in: refuse `\`, `:` and control characters in paths; skip Finder metadata. */
   readonly portablePaths?: boolean;
+  /** Opt-in: refuse names that differ only in case, which are one file on Windows. */
+  readonly caseInsensitive?: boolean;
   /** Opt-in: the tar is not gzipped. */
   readonly plainTar?: boolean;
   /** Ignore a redundant zero-byte hard link without ever materializing it. */
@@ -224,6 +226,14 @@ export const STRICT_ARCHIVE_LIMITS: StrictArchiveLimits = {
   entries: 4096,
   fileBytes: 1024 ** 3,
   totalBytes: 2 * 1024 ** 3,
+};
+
+/** For Noli's own Windows zip, which lists its folders too and so holds more entries. */
+export const WINDOWS_ARCHIVE_LIMITS: StrictArchiveLimits = {
+  ...STRICT_ARCHIVE_LIMITS,
+  entries: 16_384,
+  portablePaths: true,
+  caseInsensitive: true,
 };
 
 // Extended headers are read into memory; a real path or link name fits well below this.
@@ -551,8 +561,9 @@ async function writeZipEntry(
 }
 
 /**
- * Strict mode for a `.zip`, which some publishers ship for macOS: the same path, top-folder,
- * link, duplicate and size rules as `extractUpdateArchive`, stored or deflated entries only.
+ * Strict mode for a `.zip`, which Noli ships for Windows and some publishers for macOS: the same
+ * path, top-folder, link, duplicate and size rules as `extractUpdateArchive`, stored or deflated
+ * entries only.
  */
 export async function extractUpdateZip(
   archivePath: string,
@@ -579,8 +590,9 @@ export async function extractUpdateZip(
       }
       root = top;
       const relative = segments.join("/");
-      if (seen.has(relative)) throw refuse("duplicate_entry", relative);
-      seen.add(relative);
+      const key = limits.caseInsensitive === true ? relative.toLowerCase() : relative;
+      if (seen.has(key)) throw refuse("duplicate_entry", relative);
+      seen.add(key);
       if (entry.size > limits.fileBytes) throw refuse("file_limit", relative);
       total += entry.size;
       if (total > limits.totalBytes) throw refuse("total_limit");

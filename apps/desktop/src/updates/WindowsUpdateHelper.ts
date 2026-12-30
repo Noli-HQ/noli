@@ -15,7 +15,7 @@ import { withoutAsar } from "./UpdateAsar.ts";
 import type { UpdateInstall } from "./UpdateChannel.ts";
 import { ATTEMPT_ENV, isJournalError, Journal, type LockedJournal } from "./UpdateJournal.ts";
 import {
-  compareFolders,
+  compareInstalls,
   electronEnv,
   exportInstallerKeys,
   importInstallerKeys,
@@ -129,7 +129,7 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
   const keys = NodePath.dirname(backup);
 
   await host.exportKeys(keys);
-  const { changed, extra } = await compareFolders(install.root, backup);
+  const { changed, extra } = await compareInstalls(install.root, backup);
   if (changed.length + extra.length > 0) throw new Error("the backup is not complete");
   host.send({ type: "ready" });
 

@@ -556,6 +556,7 @@ describe("package checks", () => {
     expectCode(() => checkPackage("darwin-aarch64-app", prefix), "gzip");
     expectCode(() => checkPackage("windows-x86_64-nsis", prefix), "windows_exe");
     expectCode(() => checkPackage("linux-x86_64-server", prefix), "gzip");
+    expectCode(() => checkPackage("windows-aarch64-server", prefix), "zip");
     const gzip = new Uint8Array(64);
     gzip.set([0x1f, 0x8b]);
     checkPackage("darwin-aarch64-server", gzip);
@@ -580,7 +581,9 @@ describe("package checks", () => {
     expect(payload("linux", "arm64")).toBe("noli-2.0.0-linux-arm64.tar.gz");
     expect(payload("darwin", "x64")).toBe("noli-2.0.0-darwin-x64.tar.gz");
     expect(payload("darwin", "arm64")).toBe("noli-2.0.0-darwin-arm64.tar.gz");
-    expect(payload("win32", "x64")).toBeNull();
+    expect(payload("win32", "x64")).toBe("noli-2.0.0-win32-x64.zip");
+    expect(payload("win32", "arm64")).toBe("noli-2.0.0-win32-arm64.zip");
+    expect(payload("freebsd", "x64")).toBeNull();
   });
 
   it("pins the production key Noli's desktop app ships", () => {

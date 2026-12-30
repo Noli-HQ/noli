@@ -13103,7 +13103,7 @@
   "1d24841728311c01": ["Aktualne. Ostatnie sprawdzenie: ", ["time"], "."],
   "6e0045ae531eeccb": ["Noli ", ["version"], " jest dostępne, ale tej instalacji nie można zaktualizować stąd."],
   "17d67a565555735a": "Zaktualizuj aplikację desktopową na tamtym komputerze.",
-  "15dfd692bf565604": "Nie został zainstalowany za pomocą install.sh. Zaktualizuj go na tamtym komputerze.",
+  "91fac95f8b825446": "Noli zostało tam rozpakowane, ale nie zainstalowane, więc nie może samo się zaktualizować. Zaktualizuj je na tamtym komputerze.",
   "3fa1e61a957c69e0": "Zainstalowano go z pakietu .deb. Zainstaluj nowszy .deb na tym komputerze, a potem uruchom ponownie jego usługę.",
   "dae231aeb752924e": ["Noli ", ["version"], " nie ma pakietu dla tamtego komputera."],
   "9a53adb0de2f1d75": "Nie działa jako usługa, więc nie może sam się uruchomić ponownie. Zaktualizuj go na tamtym komputerze.",

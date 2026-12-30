@@ -12091,7 +12091,7 @@
   "1d24841728311c01": ["Uppdaterad. Senast kontrollerat ", ["time"], "."],
   "6e0045ae531eeccb": ["Noli ", ["version"], " finns tillgängligt, men den här installationen kan inte uppdateras härifrån."],
   "17d67a565555735a": "Uppdatera skrivbordsappen på den datorn.",
-  "15dfd692bf565604": "Den installerades inte med install.sh. Uppdatera den på den datorn.",
+  "91fac95f8b825446": "Noli packades upp där men installerades inte, så det kan inte uppdatera sig självt. Uppdatera det på den datorn.",
   "3fa1e61a957c69e0": "Den installerades från .deb-paketet. Installera den nyare .deb-filen på den datorn och starta sedan om dess tjänst.",
   "dae231aeb752924e": ["Noli ", ["version"], " har inget paket för den datorn."],
   "9a53adb0de2f1d75": "Den körs inte som en tjänst och kan därför inte starta om sig själv. Uppdatera den på den datorn.",

@@ -11816,7 +11816,7 @@
   "1d24841728311c01": ["Up to date. Last checked ", ["time"], "."],
   "6e0045ae531eeccb": ["Noli ", ["version"], " is available, but this installation cannot update itself from here."],
   "17d67a565555735a": "Update the desktop app on that machine.",
-  "15dfd692bf565604": "It was not installed with install.sh. Update it on that machine.",
+  "91fac95f8b825446": "Noli was unpacked there but not installed, so it cannot update itself. Update it on that machine.",
   "3fa1e61a957c69e0": "It was installed from the .deb package. Install the newer .deb on that machine, then restart its service.",
   "dae231aeb752924e": ["Noli ", ["version"], " has no package for that machine."],
   "9a53adb0de2f1d75": "It does not run as a service, so it cannot restart itself. Update it on that machine.",

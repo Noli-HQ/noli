@@ -12407,7 +12407,7 @@
   "1d24841728311c01": ["À jour. Dernière vérification : ", ["time"], "."],
   "6e0045ae531eeccb": ["Noli ", ["version"], " est disponible, mais cette installation ne peut pas se mettre à jour d’ici."],
   "17d67a565555735a": "Mettez à jour l’application de bureau sur cette machine.",
-  "15dfd692bf565604": "Il n’a pas été installé avec install.sh. Mettez-le à jour sur cette machine.",
+  "91fac95f8b825446": "Noli y a été décompressé mais pas installé, il ne peut donc pas se mettre à jour. Mettez-le à jour sur cette machine.",
   "3fa1e61a957c69e0": "Elle a été installée depuis le paquet .deb. Installez le .deb plus récent sur cette machine, puis redémarrez son service.",
   "dae231aeb752924e": ["Noli ", ["version"], " n’a pas de paquet pour cette machine."],
   "9a53adb0de2f1d75": "Il ne s’exécute pas en tant que service et ne peut donc pas redémarrer seul. Mettez-le à jour sur cette machine.",

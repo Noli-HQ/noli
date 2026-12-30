@@ -165,7 +165,7 @@ export function MeshServerUpdateText({
       case "desktop":
         return gt`Update the desktop app on that machine.`;
       case "not_installed":
-        return gt`It was not installed with install.sh. Update it on that machine.`;
+        return gt`Noli was unpacked there but not installed, so it cannot update itself. Update it on that machine.`;
       case "package_manager":
         return gt`It was installed from the .deb package. Install the newer .deb on that machine, then restart its service.`;
       case "no_package":

@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -288,10 +289,22 @@ describe("UserService on Windows", () => {
 
   /** `registered` is the description of the task Task Scheduler holds, or null for none. */
   const withTask = <A, E>(
-    input: { registered: string | null; state?: string; packaged?: boolean },
+    input: {
+      registered: string | null;
+      state?: string;
+      /** Task Scheduler takes the definition, and the command fails all the same. */
+      createTimesOut?: boolean;
+      createRefused?: boolean;
+      packaged?: boolean;
+      /** Prepares the home before the service is used. */
+      home?: (home: string) => void;
+      ended?: (home: string) => void;
+      executable?: (home: string) => string;
+    },
     use: (service: UserService.UserService["Service"]) => Effect.Effect<A, E>,
   ) => {
     const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-windows-service-"));
+    input.home?.(home);
     const calls: Array<string> = [];
     let definition = "";
     const run: ProcessRunner.ProcessRunner["Service"]["run"] = (request) =>
@@ -301,10 +314,22 @@ describe("UserService on Windows", () => {
         if (verb === "/Query") {
           return input.registered === null
             ? { ...output(), code: ChildProcessSpawner.ExitCode(0x80070002) }
-            : output(`<Task><Description>${input.registered}</Description></Task>`);
+            : output(
+                definition ||
+                  (input.registered.includes("<Task")
+                    ? input.registered
+                    : `<Task><Description>${input.registered}</Description></Task>`),
+              );
         }
         const file = rest[rest.indexOf("/XML") + 1];
+        if (verb === "/Create" && input.createRefused === true) {
+          return { ...output(), code: ChildProcessSpawner.ExitCode(1) };
+        }
         if (verb === "/Create") definition = NodeFS.readFileSync(file!, "utf16le");
+        if (verb === "/End") input.ended?.(home);
+        if (verb === "/Create" && input.createTimesOut === true) {
+          return { ...output(), code: ChildProcessSpawner.ExitCode(1) };
+        }
         calls.push(request.args.filter((arg) => arg !== file || verb !== "/Create").join(" "));
         return output();
       });
@@ -319,7 +344,7 @@ describe("UserService on Windows", () => {
       Effect.provideService(WindowsTool, () => Effect.succeed(`"machine\\someone","${SID}"\r\n`)),
       Effect.provideService(HostProcess.Platform, "win32"),
       Effect.provideService(HostProcess.HomeDirectory, home),
-      Effect.provideService(HostProcess.ExecutablePath, NOLI),
+      Effect.provideService(HostProcess.ExecutablePath, input.executable?.(home) ?? NOLI),
       Effect.provideService(HostProcess.IsExecutable, input.packaged ?? true),
       Effect.provideService(HostProcess.Environment, { SystemRoot: String.raw`C:\Windows` }),
       Effect.map((value) => ({ value, calls, definition })),
@@ -348,11 +373,16 @@ describe("UserService on Windows", () => {
     }),
   );
 
-  it.effect("stops the running server before it replaces or removes the task", () =>
+  it.effect("replaces the task before it ends the old server, and ends it before removing", () =>
     Effect.gen(function* () {
       const replaced = yield* withTask({ registered: MARKER }, (s) => s.install);
       expect(replaced.value.replaced).toBe(true);
-      expect(replaced.calls[0]).toBe(`/End /TN ${TASK}`);
+      // Its trigger starts the new program from then on, whatever happens to this one.
+      expect(replaced.calls).toEqual([
+        `/Create /TN ${TASK} /XML /F`,
+        `/End /TN ${TASK}`,
+        `/Run /TN ${TASK}`,
+      ]);
 
       const removed = yield* withTask({ registered: MARKER }, (s) => s.uninstall);
       // Disabled first, or the repeating trigger starts it again.
@@ -360,7 +390,101 @@ describe("UserService on Windows", () => {
         `/Change /TN ${TASK} /DISABLE`,
         `/End /TN ${TASK}`,
         `/Delete /TN ${TASK} /F`,
+        `/Delete /TN ${TASK.replace("server", "update")} /F`,
       ]);
+    }),
+  );
+
+  it.live("waits for the old server's end, which a new server may have followed already", () =>
+    Effect.gen(function* () {
+      const record = (home: string, ownerId: string) => {
+        const dir = NodePath.join(home, ".noli", "userdata");
+        NodeFS.mkdirSync(dir, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "server-runtime.json"),
+          JSON.stringify({
+            version: 1,
+            pid: process.pid,
+            ownerId,
+            port: 1,
+            origin: "http://127.0.0.1:1",
+            startedAt: "2026-01-01T00:00:00.000Z",
+          }),
+        );
+        return NodePath.join(dir, "server-owner.sqlite");
+      };
+      let lock: NodeSqlite.DatabaseSync | undefined;
+      const { calls } = yield* withTask(
+        {
+          registered: MARKER,
+          home: (home) => {
+            lock = new NodeSqlite.DatabaseSync(record(home, "old"));
+            lock.exec("BEGIN EXCLUSIVE");
+          },
+          // The trigger was faster than this look, so the home stays held.
+          ended: (home) => void record(home, "new"),
+        },
+        (s) => s.restart,
+      ).pipe(Effect.ensuring(Effect.sync(() => lock?.close())));
+      expect(calls.at(-1)).toBe(`/Run /TN ${TASK}`);
+    }),
+  );
+
+  it.effect("runs the current version, whichever installed one asks", () =>
+    Effect.gen(function* () {
+      const program = (home: string, version: string) =>
+        NodePath.join(home, ".local", "lib", "noli", version, "noli.exe");
+      const { definition } = yield* withTask(
+        {
+          registered: null,
+          home: (home) => {
+            for (const version of ["1.0.0", "2.0.0"]) {
+              NodeFS.mkdirSync(NodePath.dirname(program(home, version)), { recursive: true });
+              NodeFS.writeFileSync(program(home, version), "");
+              NodeFS.writeFileSync(
+                NodePath.join(NodePath.dirname(program(home, version)), "noli-mesh.exe"),
+                "",
+              );
+            }
+            NodeFS.writeFileSync(NodePath.join(home, ".local/lib/noli/current"), "2.0.0\r\n");
+          },
+          executable: (home) => program(home, "1.0.0"),
+        },
+        (s) => s.install,
+      );
+      expect(definition).toContain(`${NodePath.join("noli", "2.0.0", "noli.exe")}" serve`);
+    }),
+  );
+
+  it.effect("reads the task before it calls a failed change a failure", () =>
+    Effect.gen(function* () {
+      const timedOut = yield* withTask({ registered: MARKER, createTimesOut: true }, (s) =>
+        s.task!.register(NOLI),
+      );
+      expect(timedOut.definition).toContain("noli.exe");
+      // The same program, but switched off by hand: the change that would enable it did fail.
+      const disabled = timedOut.definition.replace(
+        "<Settings>",
+        "<Settings><Enabled>false</Enabled>",
+      );
+      const refused = yield* withTask({ registered: disabled, createRefused: true }, (s) =>
+        Effect.flip(s.task!.register(NOLI)),
+      );
+      expect(refused.value._tag).toBe("UserServiceCommandError");
+    }),
+  );
+
+  it.effect("runs an update in a second task that nothing starts by itself", () =>
+    Effect.gen(function* () {
+      const { calls, definition } = yield* withTask({ registered: null }, (s) =>
+        s.task!.runOnce(NOLI, ["update", "--release", "2.0.0", "--base-dir", "D:\\"]),
+      );
+      const name = TASK.replace("server", "update");
+      expect(calls).toEqual([`/Create /TN ${name} /XML /F`, `/Run /TN ${name}`]);
+      expect(definition).not.toContain("<Triggers>");
+      expect(definition).toContain(
+        String.raw`&amp;D\noli-1.2.3-win32-x64\noli.exe" update --release 2.0.0 --base-dir "D:\\"</Arguments>`,
+      );
     }),
   );
 
