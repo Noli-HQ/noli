@@ -55,7 +55,7 @@ export const managedToolsMaintainAtom = environmentAtomList(
   serverEnvironment.installManagedTool.permissionAtom,
 );
 /**
- * One machine's row for one managed tool, as Settings → About → Tools shows it: its release, the
+ * One machine's row for one managed tool, as Settings → Noli Mesh → Tools shows it: its release, the
  * offer this machine published, and a running or failed install. `row` is null while the state
  * loads and where the tool is not supported.
  */

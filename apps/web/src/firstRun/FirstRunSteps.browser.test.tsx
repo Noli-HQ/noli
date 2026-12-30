@@ -591,7 +591,7 @@ it("finds machines once online, and leaves each incoming request to its prompt",
   await choose();
   await userEvent.click(page.getByRole("button", { name: "Find machines" }));
   expect(state.meshCommands).toContainEqual({ _tag: "discover" });
-  await expect.element(page.getByText("On your tailnet, not paired.")).toBeVisible();
+  await expect.element(page.getByText("On Tailscale, not paired.")).toBeVisible();
   // A machine seen once but never paired is not listed while it is away.
   await expect.element(page.getByText("old laptop")).not.toBeInTheDocument();
 
@@ -918,7 +918,7 @@ it("waits for a release check before reporting no release and checks again on re
   await install("Codex");
   await act(() => setTool("codex", { checkedAt: 10 }));
   const noRelease =
-    "No release of Codex is available. Check for updates in Settings → About → Tools.";
+    "No release of Codex is available. Check for updates in Settings → Noli Mesh → Tools.";
   await expect.element(page.getByText(noRelease)).toBeVisible();
 
   await press("Retry");
@@ -950,7 +950,7 @@ it("shows why a release check failed, whether the server's check or the request"
   await expect
     .element(
       page.getByText(
-        "No release of Codex is available. Check for updates in Settings → About → Tools.",
+        "No release of Codex is available. Check for updates in Settings → Noli Mesh → Tools.",
       ),
     )
     .toBeVisible();

@@ -2480,7 +2480,7 @@ it.layer(
         });
 
         expect(environment.env[name]).toBe(expectedHome);
-        // A sign-in terminal runs the CLI from Settings → About → Tools, not another copy on PATH.
+        // A sign-in terminal runs the CLI from Settings → Noli Mesh → Tools, not another copy on PATH.
         expect(environment.env.PATH?.startsWith(`${managedBin}:`)).toBe(true);
       }).pipe(Effect.provide(ServerSettings.layerTest())),
   );

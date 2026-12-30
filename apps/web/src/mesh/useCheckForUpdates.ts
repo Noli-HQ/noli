@@ -8,7 +8,7 @@ import { checkForServerUpdates, meshRequestUpdate } from "./updates";
 
 /**
  * Has this desktop app and every machine this session may update look for a newer Noli, or null
- * when there is none. Settings > Environments shows what they find.
+ * when there is none. Settings → Noli Mesh shows what they find.
  */
 export function useCheckForUpdates(): (() => void) | null {
   const registry = useContext(RegistryContext);

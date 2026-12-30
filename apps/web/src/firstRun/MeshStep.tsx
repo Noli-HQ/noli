@@ -109,7 +109,7 @@ export function MeshStep({
         <FirstRunRow
           icon={<NetworkIcon className="size-4" />}
           title={gt`Only this machine for now`}
-          detail={gt`Pair your other machines any time in Settings → Environments.`}
+          detail={gt`Pair your other machines any time in Settings → Noli Mesh.`}
           trailing={
             <InlineButton tone="muted" onClick={() => onSkippedChange(false)}>
               <T>Set up Noli Mesh</T>

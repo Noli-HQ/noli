@@ -49,7 +49,7 @@ export function presentConnectionDiagnosis(
       ? resolve(msg("This device is offline."))
       : sessionRejected
         ? resolve(
-            msg`${{ host: input.hostLabel }} no longer accepts this device. Pair it again in Settings › Environments.`,
+            msg`${{ host: input.hostLabel }} no longer accepts this device. Pair it again in Settings › Noli Mesh.`,
           )
         : text === undefined || text === null
           ? failure!.detail

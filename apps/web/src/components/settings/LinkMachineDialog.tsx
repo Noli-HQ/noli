@@ -116,8 +116,8 @@ export function LinkMachineDialog(props: {
                   <T>Loading machines…</T>
                 ) : (
                   <T>
-                    No paired machine to link. Pair one with full control in Settings › Connections
-                    › Noli Mesh, then link it here.
+                    No paired machine to link. Pair one with full control in Settings › Noli Mesh,
+                    then link it here.
                   </T>
                 )}
               </p>

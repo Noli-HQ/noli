@@ -83,6 +83,63 @@ export function DesktopOwnUpdate() {
   );
 }
 
+/** Interrupted desktop update recovery row, shown prominently wherever Noli updates appear. */
+export function DesktopUpdateRecoveryRow() {
+  return getDesktopUpdatesBridge() ? <DesktopUpdateRecoveryRowContent /> : null;
+}
+
+function DesktopUpdateRecoveryRowContent() {
+  const gt = useGT();
+  const m = useMessages();
+  const state = useAtomValue(desktopUpdatesAtom);
+  const { view, local } = state;
+  if (view === null || !view.recovery) return null;
+  const { recovery } = view;
+  return (
+    <SettingsRow
+      title={gt`Update interrupted`}
+      description={recovery.message}
+      status={
+        <span className="flex flex-col gap-1">
+          {recovery.backupPath ? (
+            <span>
+              <T>
+                Backup:{" "}
+                <code className="break-all">
+                  <Var>{recovery.backupPath}</Var>
+                </code>
+              </T>
+            </span>
+          ) : null}
+          {local.error?.kind === "resolve" ? (
+            <span className="text-destructive-foreground" role="alert">
+              {desktopUpdatesErrorMessage(local.error, m)}
+            </span>
+          ) : null}
+          <span>
+            <InlineButton
+              tone="muted"
+              render={<a href={recovery.docsUrl} target="_blank" rel="noreferrer noopener" />}
+            >
+              <T>Recovery instructions</T>
+            </InlineButton>
+          </span>
+        </span>
+      }
+      control={
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={local.resolving}
+          onClick={() => void resolveDesktopUpdateRecovery(recovery.attemptId)}
+        >
+          <T>Dismiss</T>
+        </Button>
+      }
+    />
+  );
+}
+
 /** How this app looks for and installs its updates, and one that was cut off. */
 export function DesktopUpdateSettingsRows() {
   return getDesktopUpdatesBridge() ? <DesktopUpdateSettingsRowsContent /> : null;
@@ -96,54 +153,11 @@ function DesktopUpdateSettingsRowsContent() {
   if (view === null) return null;
   const channel = installChannelSummary(view.install, m);
   const automaticChecks = automaticChecksSwitch(state);
-  const { recovery } = view;
   return (
     <>
-      {recovery ? (
-        <SettingsRow
-          title={gt`Update interrupted`}
-          description={recovery.message}
-          status={
-            <span className="flex flex-col gap-1">
-              {recovery.backupPath ? (
-                <span>
-                  <T>
-                    Backup:{" "}
-                    <code className="break-all">
-                      <Var>{recovery.backupPath}</Var>
-                    </code>
-                  </T>
-                </span>
-              ) : null}
-              {local.error?.kind === "resolve" ? (
-                <span className="text-destructive-foreground" role="alert">
-                  {desktopUpdatesErrorMessage(local.error, m)}
-                </span>
-              ) : null}
-              <span>
-                <InlineButton
-                  tone="muted"
-                  render={<a href={recovery.docsUrl} target="_blank" rel="noreferrer noopener" />}
-                >
-                  <T>Recovery instructions</T>
-                </InlineButton>
-              </span>
-            </span>
-          }
-          control={
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={local.resolving}
-              onClick={() => void resolveDesktopUpdateRecovery(recovery.attemptId)}
-            >
-              <T>Dismiss</T>
-            </Button>
-          }
-        />
-      ) : null}
+      <DesktopUpdateRecoveryRowContent />
       <SettingsRow
-        title={gt`Check automatically`}
+        title={gt`Check for Noli updates automatically`}
         description={gt`This app looks for a new version at startup and every six hours. When off, it checks only when you ask.`}
         devicePreference
         status={
@@ -159,7 +173,7 @@ function DesktopUpdateSettingsRowsContent() {
             checked={automaticChecks.checked}
             disabled={automaticChecks.disabled}
             onCheckedChange={(checked) => void setDesktopUpdateAutomaticChecks(Boolean(checked))}
-            aria-label={gt`Check for updates automatically`}
+            aria-label={gt`Check for Noli updates automatically`}
           />
         }
       />

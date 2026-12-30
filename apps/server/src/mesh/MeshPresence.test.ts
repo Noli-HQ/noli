@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import {
+  MeshPresence as MeshPresenceSchema,
   type MeshPresence as MeshPresenceSnapshot,
   meshControllerRole,
 } from "@noli/contracts/meshPresence";
@@ -9,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -95,9 +97,10 @@ const visit = (
   info?: MeshPresence.MeshClientInfo,
 ) =>
   Effect.gen(function* () {
-    yield* presence.connected(controllerId);
+    const token = Symbol("visit");
+    yield* presence.connected(controllerId, token);
     if (info !== undefined) yield* presence.observe(controllerId, info);
-    yield* presence.disconnected(controllerId);
+    yield* presence.disconnected(controllerId, token);
   });
 
 const controllerIn = (snapshot: MeshPresenceSnapshot, controllerId: string) =>
@@ -153,7 +156,8 @@ describe("MeshPresence", () => {
               "server_capable",
             ]);
 
-            yield* presence.connected(PHONE);
+            const phoneToken = Symbol("phone");
+            yield* presence.connected(PHONE, phoneToken);
             yield* presence.observe(PHONE, PIXEL);
             expect(controllerIn(yield* presence.snapshot(status()), PHONE)).toMatchObject({
               role: "client_only",
@@ -161,7 +165,7 @@ describe("MeshPresence", () => {
               app: "Noli 1",
               connected: true,
             });
-            yield* presence.disconnected(PHONE);
+            yield* presence.disconnected(PHONE, phoneToken);
             yield* presence.flush;
             const closed = controllerIn(yield* presence.snapshot(status()), PHONE);
             expect(closed?.connected).toBe(false);
@@ -227,7 +231,8 @@ describe("MeshPresence", () => {
         yield* presence.flush;
         yield* fs.remove(file);
 
-        yield* presence.connected(PHONE);
+        const phoneToken = Symbol("phone");
+        yield* presence.connected(PHONE, phoneToken);
         yield* presence.observe(PHONE, PIXEL);
         yield* presence.flush;
         expect(yield* fs.exists(file)).toBe(false);
@@ -236,7 +241,7 @@ describe("MeshPresence", () => {
         yield* presence.flush;
         expect(yield* fs.exists(file)).toBe(false);
 
-        yield* presence.disconnected(PHONE);
+        yield* presence.disconnected(PHONE, phoneToken);
         yield* presence.flush;
         expect(yield* fs.exists(file)).toBe(true);
         expect(((yield* fs.stat(file)).mode & 0o777).toString(8)).toBe("600");
@@ -288,10 +293,11 @@ describe("MeshPresence", () => {
     withRecord(({ open, saved }) =>
       Effect.gen(function* () {
         const presence = yield* open;
-        yield* presence.connected(PHONE);
+        const phoneToken = Symbol("phone");
+        yield* presence.connected(PHONE, phoneToken);
         yield* presence.observe(PHONE, PIXEL);
         yield* presence.reconcile(revoked(), yield* presence.revision);
-        yield* presence.disconnected(PHONE);
+        yield* presence.disconnected(PHONE, phoneToken);
         yield* presence.flush;
         expect(controllerIn(yield* presence.snapshot(status()), PHONE)).toMatchObject({
           kind: null,
@@ -327,7 +333,8 @@ describe("MeshPresence", () => {
         const since = yield* presence.revision;
         // Read before the phone was paired.
         const beforePairing = revoked();
-        yield* presence.connected(PHONE);
+        const phoneToken = Symbol("phone");
+        yield* presence.connected(PHONE, phoneToken);
         yield* presence.observe(PHONE, PIXEL);
         yield* presence.reconcile(beforePairing, since);
         expect(controllerIn(yield* presence.snapshot(status()), PHONE)).toMatchObject({
@@ -350,10 +357,11 @@ describe("MeshPresence", () => {
     withRecord(({ open, saved, dir, file }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const desktopToken = Symbol("desktop");
         const presence = yield* Effect.scoped(
           Effect.gen(function* () {
             const presence = yield* open;
-            yield* presence.connected(DESKTOP);
+            yield* presence.connected(DESKTOP, desktopToken);
             yield* presence.observe(DESKTOP, { kind: "desktop", app: "Noli 1" });
             yield* presence.flush;
             expect((yield* saved)?.controllers[DESKTOP]?.lastSeenMs).toBeNull();
@@ -369,7 +377,7 @@ describe("MeshPresence", () => {
         // Connected at shutdown: last seen then.
         expect(record.controllers[DESKTOP]?.lastSeenMs).not.toBeNull();
 
-        yield* presence.disconnected(DESKTOP);
+        yield* presence.disconnected(DESKTOP, desktopToken);
         yield* visit(presence, SERVER, { kind: undefined, app: "Noli 1" });
         yield* presence.reconcile(reset(), yield* presence.revision);
         yield* presence.flush;
@@ -507,9 +515,10 @@ describe("MeshPresence", () => {
         expect((yield* Queue.take(published)).controllers).toHaveLength(3);
 
         // A fleet POST: a connection opens and closes within the window, and publishes once.
-        yield* onTick(presence.connected(PHONE));
+        const burstToken = Symbol("burst");
+        yield* onTick(presence.connected(PHONE, burstToken));
         yield* TestClock.adjust("100 millis");
-        yield* onTick(presence.disconnected(PHONE));
+        yield* onTick(presence.disconnected(PHONE, burstToken));
         expect(yield* Queue.size(published)).toBe(0);
         yield* TestClock.adjust("250 millis");
         const settled = yield* Queue.take(published);
@@ -524,4 +533,88 @@ describe("MeshPresence", () => {
       }),
     ),
   );
+
+  it.effect(
+    "tracks live controller transports without extra disk writes and ignores stale closes",
+    () =>
+      withRecord(({ open, file }) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const presence = yield* open;
+          const tsToken = Symbol("ts");
+          const lanToken = Symbol("lan");
+
+          yield* presence.connected(PHONE, tsToken, "tailscale");
+          expect(controllerIn(yield* presence.snapshot(status()), PHONE)).toMatchObject({
+            connected: true,
+            transports: ["tailscale"],
+          });
+
+          // Opening a second socket on LAN updates live transports without persisting to disk.
+          yield* presence.connected(PHONE, lanToken, "lan");
+          yield* presence.flush;
+          expect(yield* fs.exists(file)).toBe(false);
+          expect(controllerIn(yield* presence.snapshot(status()), PHONE)).toMatchObject({
+            connected: true,
+            transports: ["lan", "tailscale"],
+          });
+
+          // Revoking, pruning, and re-pairing prevents a stale close from corrupting the new socket.
+          yield* presence.reconcile(revoked(), yield* presence.revision);
+          const replacementToken = Symbol("replacement");
+          yield* presence.connected(PHONE, replacementToken, "lan");
+          yield* presence.disconnected(PHONE, tsToken);
+          yield* presence.disconnected(PHONE, lanToken);
+          const afterStale = controllerIn(yield* presence.snapshot(status()), PHONE);
+          expect(afterStale).toMatchObject({ connected: true, transports: ["lan"] });
+          expect(afterStale?.lastSeenMs).toBeNull();
+
+          // Unknown transport (IPC 8) still counts as connected and omits `transports`.
+          const legacyToken = Symbol("legacy");
+          yield* presence.connected(DESKTOP, legacyToken);
+          const legacy = controllerIn(yield* presence.snapshot(status()), DESKTOP);
+          expect(legacy?.connected).toBe(true);
+          expect(legacy).not.toHaveProperty("transports");
+
+          yield* presence.disconnected(PHONE, replacementToken);
+          const closed = controllerIn(yield* presence.snapshot(status()), PHONE);
+          expect(closed?.connected).toBe(false);
+          expect(closed).not.toHaveProperty("transports");
+          expect(closed?.lastSeenMs).not.toBeNull();
+        }),
+      ),
+  );
+
+  it("decodes controller transports forward-compatibly and omits empty arrays on encode", () => {
+    const decode = Schema.decodeUnknownSync(MeshPresenceSchema);
+    const encode = Schema.encodeSync(MeshPresenceSchema);
+    const parsed = decode({
+      controllers: [
+        {
+          controllerId: PHONE,
+          role: "client_only",
+          kind: "mobile",
+          app: "Noli 1",
+          connected: true,
+          transports: ["lan", "future_transport", "lan"],
+          lastSeenMs: null,
+        },
+        {
+          controllerId: DESKTOP,
+          role: "unknown",
+          kind: null,
+          app: null,
+          connected: false,
+          transports: ["future_only"],
+          lastSeenMs: null,
+        },
+      ],
+      servers: [],
+    });
+    expect(parsed.controllers[0]?.transports).toEqual(["lan"]);
+    expect(parsed.controllers[1]).not.toHaveProperty("transports");
+    const wire = encode(parsed);
+    expect(wire.controllers[0]).toHaveProperty("transports", ["lan"]);
+    expect(wire.controllers[1]).not.toHaveProperty("transports");
+  });
 });

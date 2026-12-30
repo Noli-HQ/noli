@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { ManagedToolStatus } from "@noli/contracts/managedTools";
+import type { ManagedToolKey, ManagedToolStatus } from "@noli/contracts/managedTools";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -7,7 +7,13 @@ import "~/index.css";
 import { render } from "../../test/render";
 import type { EnvironmentPresentation } from "../state/environments";
 import type { ManagedToolsMachine, ManagedToolUpdateTarget } from "./managedTools.logic";
-import { ManagedToolsSettingsView } from "./ManagedToolsSettingsSection";
+import {
+  InstallToolView,
+  type ManagedToolsFleetController,
+  resolveSettledToolOffer,
+  ToolDetailView,
+  UpdateSettingsView,
+} from "./ManagedToolsSettingsSection";
 
 const LAPTOP = "laptop" as EnvironmentId;
 const BOX = "box" as EnvironmentId;
@@ -19,11 +25,11 @@ const environment = (environmentId: EnvironmentId, label: string) =>
     label,
     displayUrl: null,
     pinned: false,
-    serverConfig: null,
+    serverConfig: { environment: { capabilities: { managedTools: true } } },
     connection: { phase: "connected", error: null, traceId: null },
   }) as unknown as EnvironmentPresentation;
 
-const gh: ManagedToolStatus = {
+const ghReady: ManagedToolStatus = {
   tool: "gh",
   label: "GitHub CLI",
   supported: true,
@@ -37,56 +43,99 @@ const gh: ManagedToolStatus = {
   operation: null,
 };
 
+const claudeMissing: ManagedToolStatus = {
+  tool: "claude-code",
+  label: "Claude Code",
+  supported: true,
+  installation: "missing",
+  active: null,
+  previous: null,
+  offer: null,
+  checking: false,
+  checkedAt: null,
+  checkError: null,
+  operation: null,
+};
+
+const ghMissing: ManagedToolStatus = {
+  ...ghReady,
+  installation: "missing",
+  active: null,
+  offer: null,
+};
+
+const cloudflaredMissing: ManagedToolStatus = {
+  tool: "cloudflared",
+  label: "Cloudflare Tunnel (cloudflared)",
+  supported: true,
+  installation: "missing",
+  active: null,
+  previous: null,
+  offer: null,
+  checking: false,
+  checkedAt: null,
+  checkError: null,
+  operation: null,
+};
+
 const machine = (
   environmentId: EnvironmentId,
   label: string,
   canMaintain: boolean,
+  tools: ReadonlyArray<ManagedToolStatus> | null,
 ): ManagedToolsMachine => ({
   environmentId,
   label,
   canMaintain,
-  state: { automaticChecks: false, tools: [gh] },
+  state: tools === null ? null : { automaticChecks: false, tools },
 });
 
-describe("ManagedToolsSettingsView", () => {
-  it("picks a paired machine and installs on that machine", async () => {
-    const onSelectMachine = vi.fn();
-    const onInstall = vi.fn((_target: ManagedToolUpdateTarget) => Promise.resolve());
-    const view = (selectedMachine: string | undefined, canMaintain: boolean) => (
-      <ManagedToolsSettingsView
-        machines={
-          selectedMachine === undefined
-            ? [machine(LAPTOP, "Laptop (this machine)", true), machine(BOX, "Box", canMaintain)]
-            : [machine(BOX, "Box", canMaintain)]
-        }
-        environments={[environment(LAPTOP, "Laptop"), environment(BOX, "Box")]}
-        selectedMachine={selectedMachine}
-        onSelectMachine={onSelectMachine}
-        writableIds={canMaintain ? [BOX] : []}
-        onCheck={() => Promise.resolve()}
-        onSetAutomatic={() => Promise.resolve()}
-        onInstall={onInstall}
-        onRollback={() => Promise.resolve()}
-        onCancel={() => Promise.resolve()}
-      />
-    );
-    await using screen = await render(view(undefined, true));
+const fleetController = (
+  overrides: Partial<ManagedToolsFleetController> = {},
+): ManagedToolsFleetController => ({
+  machines: [],
+  allToolEnvironments: [environment(LAPTOP, "Laptop"), environment(BOX, "Box")],
+  writableIds: [BOX],
+  pending: new Set(),
+  checking: false,
+  checkAllTools: vi.fn(async () => undefined),
+  setAutomatic: vi.fn(async () => undefined),
+  installOffer: vi.fn(async (_target: ManagedToolUpdateTarget) => undefined),
+  rollback: vi.fn(async () => undefined),
+  cancel: vi.fn(async () => undefined),
+  checkAndInstallTool: vi.fn(
+    async (_tool: ManagedToolKey, _ids: ReadonlyArray<EnvironmentId>) => null,
+  ),
+  ...overrides,
+});
 
-    await userEvent.click(
-      screen.getByRole("button", { name: "Environment scope: All my machines" }),
-    );
-    await userEvent.click(page.getByRole("menuitemradio", { name: /^Box/ }));
-    expect(onSelectMachine).toHaveBeenCalledWith({ machine: BOX });
+describe("Managed tools drill-in views", () => {
+  it("updates a tool on a paired machine and shows read-only permission notices", async () => {
+    const installOffer = vi.fn(async (_target: ManagedToolUpdateTarget) => undefined);
+    const makeFleet = (canMaintain: boolean) =>
+      fleetController({
+        machines: [machine(BOX, "Box", canMaintain, [ghReady])],
+        writableIds: canMaintain ? [BOX] : [],
+        installOffer,
+      });
 
-    await screen.rerender(view(BOX, true));
-    await expect
-      .element(screen.getByRole("button", { name: "Environment scope: Box" }))
-      .toBeVisible();
+    await using screen = await render(
+      <>
+        <ToolDetailView tool="gh" fleet={makeFleet(true)} />
+        <UpdateSettingsView fleet={makeFleet(true)} />
+      </>,
+    );
+
     await userEvent.click(screen.getByRole("button", { name: "Update", exact: true }));
-    expect(onInstall).toHaveBeenCalledWith({ environmentId: BOX, tool: "gh", offerId: OFFER });
+    expect(installOffer).toHaveBeenCalledWith({ environmentId: BOX, tool: "gh", offerId: OFFER });
 
-    // A chat-only session sees why it cannot, not only a disabled button.
-    await screen.rerender(view(BOX, false));
+    // A chat-only session sees why it cannot install tools or toggle automatic checks.
+    await screen.rerender(
+      <>
+        <ToolDetailView tool="gh" fleet={makeFleet(false)} />
+        <UpdateSettingsView fleet={makeFleet(false)} />
+      </>,
+    );
     await expect
       .element(screen.getByRole("button", { name: "Update", exact: true }))
       .toBeDisabled();
@@ -96,5 +145,69 @@ describe("ManagedToolsSettingsView", () => {
     await expect
       .element(screen.getByText("This connection cannot change this setting."))
       .toBeVisible();
+  });
+
+  it("shows loading on cold arrival and preserves preselectedTool and preselectedMachine once loaded", async () => {
+    const checkAndInstallTool = vi.fn(async () => null);
+    const onDone = vi.fn();
+
+    await using screen = await render(
+      <InstallToolView
+        fleet={fleetController({
+          machines: [machine(BOX, "Box", true, null)],
+          checkAndInstallTool,
+        })}
+        preselectedMachine={BOX}
+        preselectedTool="gh"
+        onDone={onDone}
+      />,
+    );
+
+    await expect.element(page.getByText("Loading tools…")).toBeVisible();
+
+    await screen.rerender(
+      <InstallToolView
+        fleet={fleetController({
+          machines: [
+            machine(LAPTOP, "Laptop", true, [claudeMissing, ghReady, cloudflaredMissing]),
+            machine(BOX, "Box", true, [claudeMissing, ghMissing, cloudflaredMissing]),
+          ],
+          checkAndInstallTool,
+        })}
+        preselectedMachine={BOX}
+        preselectedTool="gh"
+        onDone={onDone}
+      />,
+    );
+
+    await expect.element(page.getByText("Harnesses", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Git providers", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Tunnels", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Optional", { exact: true })).not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: /GitHub CLI/ }))
+      .toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(page.getByRole("button", { name: "Check & install" }));
+    expect(checkAndInstallTool).toHaveBeenCalledWith("gh", [BOX]);
+    expect(onDone).toHaveBeenCalledWith("gh");
+  });
+
+  it("distinguishes timeout/disconnect (undefined) from a completed check with no release", () => {
+    expect(resolveSettledToolOffer(undefined, "GitHub CLI", "Box")).toEqual({
+      ok: false,
+      error: "Could not finish the release check on Box. Try again.",
+    });
+    expect(resolveSettledToolOffer(null, "GitHub CLI", "Box")).toEqual({
+      ok: false,
+      error: "No release of GitHub CLI is available for Box.",
+    });
+    expect(resolveSettledToolOffer(ghMissing, "GitHub CLI", "Box")).toEqual({
+      ok: false,
+      error: "No release of GitHub CLI is available for Box.",
+    });
+    expect(resolveSettledToolOffer(ghReady, "GitHub CLI", "Box")).toEqual({
+      ok: true,
+      offerId: OFFER,
+    });
   });
 });

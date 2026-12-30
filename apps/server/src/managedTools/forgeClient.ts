@@ -20,7 +20,7 @@ const LABELS: Record<ManagedCliTool, string> = {
 };
 
 export const forgeClientNotInstalled = (tool: ManagedCliTool) =>
-  `${tool}: the managed ${LABELS[tool]} is not installed. Install it in Settings → About → Tools.`;
+  `${tool}: the managed ${LABELS[tool]} is not installed. Install it in Settings → Noli Mesh → Tools.`;
 
 const VARIABLES: Record<
   ManagedCliTool,

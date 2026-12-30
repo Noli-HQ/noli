@@ -1,5 +1,9 @@
 import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
-import { sourceControlTool, isProfileCliTool } from "@noli/contracts/managedTools";
+import {
+  isProfileCliTool,
+  sourceControlTool,
+  type ManagedToolKey,
+} from "@noli/contracts/managedTools";
 import { FORGEJO_MACHINE_LOGIN } from "@noli/contracts/settings";
 import type {
   SourceControlDiscoveryResult,
@@ -275,6 +279,7 @@ function DiscoveryItemRow({
   overrideLabel,
   hideDiscoveryAuth = false,
   installMachine,
+  installTool,
   offered,
   children,
 }: {
@@ -282,6 +287,7 @@ function DiscoveryItemRow({
   readonly overrideLabel?: string | undefined;
   readonly hideDiscoveryAuth?: boolean;
   readonly installMachine?: EnvironmentId | undefined;
+  readonly installTool?: ManagedToolKey | undefined;
   /** A provider's switch chooses whether the project pickers offer it; a VCS switch only reports. */
   readonly offered?: {
     readonly checked: boolean;
@@ -345,9 +351,14 @@ function DiscoveryItemRow({
                 variant="outline"
                 render={
                   <Link
-                    to="/settings/about"
+                    to="/settings/connections"
                     hash="managed-tools"
-                    search={{ machine: installMachine }}
+                    state={{
+                      installManagedTool: {
+                        machine: installMachine,
+                        ...(installTool ? { tool: installTool } : {}),
+                      },
+                    }}
                   />
                 }
               >
@@ -939,6 +950,7 @@ export function SourceControlProfiles({
         <DiscoveryItemRow
           item={item}
           installMachine={canOfferTool ? environmentId : undefined}
+          installTool={canOfferTool ? tool : undefined}
           hideDiscoveryAuth={
             (!!profileId && !profile) ||
             forgejoDefaults.length > 0 ||

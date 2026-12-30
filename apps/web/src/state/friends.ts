@@ -16,6 +16,7 @@ import { useGT } from "gt-react";
 import { create } from "zustand";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { toastManager } from "../components/ui/toast";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { environmentPresentations } from "./presentation";
@@ -32,10 +33,14 @@ export const friends = createFriendsAtoms(
 );
 const states = environmentAtomList("friends", friends.watch);
 export function useFriendHosts() {
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const { environments } = useEnvironments();
-  const supported = environments.filter(
-    (e) => e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
-  );
+  const supported = friendsEnabled
+    ? environments.filter(
+        (e) =>
+          e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
+      )
+    : [];
   const readable = useEnvironmentsWithScope(supported, AuthOrchestrationReadScope);
   const hosts = supported.filter((e) => readable.has(e.environmentId));
   const results = useAtomValue(states(environmentIdsKey(hosts.map((e) => e.environmentId))));
@@ -59,6 +64,7 @@ export function friendThreadListed(target: FriendTarget) {
   );
 }
 export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2AppThreadLineage) {
+  if (!getClientSettings().friendsEnabled) return false;
   if (!canShareThreadLineage(lineage)) return false;
   const state = AsyncResult.getOrElse(
     appAtomRegistry.get(friends.watch(environmentId)),

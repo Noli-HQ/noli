@@ -128,7 +128,7 @@ export function linkedThreadFailure(
       return {
         title: resolve(msg`${{ via }} is no longer linked to ${{ label }}`),
         detail: resolve(
-          msg`Link it again in ${{ via }}'s Settings → Connections to read its threads from here.`,
+          msg`Link it again in ${{ via }}'s Settings → Noli Mesh to read its threads from here.`,
         ),
         retryable,
       };
@@ -136,7 +136,7 @@ export function linkedThreadFailure(
       return {
         title: resolve(msg`The link from ${{ via }} to ${{ label }} expired`),
         detail: resolve(
-          msg`Link it again in ${{ via }}'s Settings → Connections with a new pairing code.`,
+          msg`Link it again in ${{ via }}'s Settings → Noli Mesh with a new pairing code.`,
         ),
         retryable,
       };

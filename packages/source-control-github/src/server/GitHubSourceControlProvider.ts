@@ -431,7 +431,7 @@ function fromGitHubApiError(
   switch (error._tag) {
     case "GitHubCliMissingError":
       return failure(
-        "No GitHub credential on the server. Set GH_TOKEN, or install `gh` in Settings → About → Tools and run `gh auth login`.",
+        "No GitHub credential on the server. Set GH_TOKEN, or install `gh` in Settings → Noli Mesh → Tools and run `gh auth login`.",
         error,
         "missing-tool",
       );

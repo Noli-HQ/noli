@@ -11,12 +11,15 @@ import {
 import { T, useGT, useMessages } from "gt-react";
 
 import { isElectron } from "~/env";
+import { requestConfirmDialog } from "~/confirmDialog";
 import {
   persistClientSettingsUpdate,
   useClientSettings,
   useClientSettingsHydrationStatus,
 } from "~/hooks/useSettings";
 import { isMacPlatform } from "~/lib/utils";
+import { friends, openFriends, useFriendHosts } from "~/state/friends";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
 import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-field";
 import { Switch } from "../ui/switch";
@@ -116,15 +119,7 @@ function LabsSettings() {
   return (
     <SettingsPageContainer>
       <SettingsSection id="beta" title={gt`Beta`}>
-        <SettingsRow
-          title={gt`Friends`}
-          description={gt`Share a live thread and receive suggestions.`}
-          control={
-            <Button variant="outline" size="sm" render={<Link to="/settings/friends" />}>
-              <T>Set up</T>
-            </Button>
-          }
-        />
+        <FriendsRow />
         <BoringSidebarRow />
         <ThreadGroupsRow />
         <ThreadGroupTintRow />
@@ -141,6 +136,103 @@ function LabsSettings() {
         <DeleteOldToolCallsRow />
       </SettingsSection>
     </SettingsPageContainer>
+  );
+}
+
+function FriendsRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const hosts = useFriendHosts();
+  const sendAction = useAtomCommand(friends.action, { label: "friends", reportFailure: false });
+  const [disabling, setDisabling] = useState(false);
+  const gt = useGT();
+
+  const onCheckedChange = async (checked: boolean) => {
+    if (checked) {
+      updateSettings({ friendsEnabled: true });
+      return;
+    }
+    const activeHosts = hosts.filter(
+      (h) =>
+        h.state !== null &&
+        ((h.state.enabled && h.state.manage) ||
+          (h.state.hosted ?? 0) > 0 ||
+          (h.state.mesh?.hosted ?? 0) > 0 ||
+          (h.state.mesh?.remote.length ?? 0) > 0),
+    );
+    if (activeHosts.length > 0) {
+      const machines = activeHosts.map((h) => h.label).join(", ");
+      const confirmed = await requestConfirmDialog(
+        gt`Turn off Friends and stop sharing on ${{ machines }}? Active public entrances and shared threads will stop.`,
+        { confirmLabel: gt`Turn off Friends` },
+      );
+      if (!confirmed) return;
+      setDisabling(true);
+      try {
+        for (const host of activeHosts) {
+          const state = host.state;
+          if (!state) continue;
+          const hasShares =
+            (state.hosted ?? 0) > 0 ||
+            (state.mesh?.hosted ?? 0) > 0 ||
+            (state.mesh?.remote.length ?? 0) > 0;
+          if (hasShares) {
+            const stopped = await sendAction({
+              environmentId: host.environmentId,
+              input: { type: "stopAll" },
+            });
+            if (stopped._tag !== "Success") {
+              toastManager.add({
+                type: "error",
+                title: gt`Could not stop Friends sharing on ${{ machine: host.label }}.`,
+              });
+              return;
+            }
+          }
+          if (state.enabled && state.manage) {
+            const disabled = await sendAction({
+              environmentId: host.environmentId,
+              input: { type: "disable" },
+            });
+            if (disabled._tag !== "Success") {
+              toastManager.add({
+                type: "error",
+                title: gt`Could not turn off Friends on ${{ machine: host.label }}.`,
+              });
+              return;
+            }
+          }
+        }
+      } finally {
+        setDisabling(false);
+      }
+    }
+    openFriends(null);
+    updateSettings({ friendsEnabled: false });
+  };
+
+  return (
+    <SettingsRow
+      {...searchableSetting("friends-beta")}
+      devicePreference
+      description={gt`Share a live thread and receive suggestions.`}
+      control={
+        <>
+          {settings.friendsEnabled ? (
+            <Button variant="outline" size="xs" render={<Link to="/settings/friends" />}>
+              <T>Open</T>
+            </Button>
+          ) : null}
+          <Switch
+            checked={settings.friendsEnabled}
+            disabled={disabling}
+            onCheckedChange={(checked) => void onCheckedChange(Boolean(checked))}
+            aria-label={gt`Friends`}
+          />
+        </>
+      }
+    />
   );
 }
 
