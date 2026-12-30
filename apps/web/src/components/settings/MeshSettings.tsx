@@ -280,7 +280,11 @@ function UpdatablePairedServers({
             </Button>
             {/* Without a status this machine's own Update stands in this row. */}
             {offered.length + (ownOffer === null ? 0 : 1) > (status === null ? 1 : 0) ? (
-              <Button size="sm" disabled={pending} onClick={() => void updateAll()}>
+              <Button
+                size="sm"
+                disabled={pending || app.local.pending !== null}
+                onClick={() => void updateAll()}
+              >
                 {gt`Update all`}
               </Button>
             ) : null}

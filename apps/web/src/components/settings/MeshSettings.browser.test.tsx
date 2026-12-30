@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
+import { appAtomRegistry, AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({
@@ -248,6 +248,8 @@ describe("the desktop app's own update", () => {
       expect(check).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllGlobals();
+      // The app's store keeps the update view for the window's life.
+      appAtomRegistry.reset();
     }
   });
 });
