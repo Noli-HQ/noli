@@ -317,6 +317,7 @@ async function fixture(options: FixtureOptions = {}) {
       });
     }),
   ).pipe(Layer.provide(ProcessRunner.layer));
+  const checksEnded: Array<() => void> = [];
   const darwin = options.system === "darwin";
   const provide = <A, E>(
     use: (updates: HeadlessUpdate.HeadlessUpdate["Service"]) => Effect.Effect<A, E>,
@@ -325,7 +326,11 @@ async function fixture(options: FixtureOptions = {}) {
     HeadlessUpdate.HeadlessUpdate.pipe(
       Effect.flatMap(use),
       Effect.provide(
-        HeadlessUpdate.layer({ healthTimeout: "400 millis", healthInterval: "20 millis" }).pipe(
+        HeadlessUpdate.layer({
+          healthTimeout: "400 millis",
+          healthInterval: "20 millis",
+          onCheckEnded: Effect.sync(() => checksEnded.shift()?.()),
+        }).pipe(
           Layer.provide(Layer.succeed(UserService.UserService, userService)),
           Layer.provide(layerRunner),
           Layer.provide(FetchHttpClient.layer),
@@ -354,7 +359,16 @@ async function fixture(options: FixtureOptions = {}) {
   const comeUp = () => {
     served.version = current();
   };
-  return { home, lib, baseDir, calls, detached, provide, comeUp, feed };
+  /** Asks for a check and answers with the status once that check has ended. */
+  const checked = (updates: HeadlessUpdate.HeadlessUpdate["Service"]) =>
+    Effect.gen(function* () {
+      const ended = Promise.withResolvers<void>();
+      checksEnded.push(ended.resolve);
+      yield* updates.meshCheck;
+      yield* Effect.promise(() => ended.promise);
+      return yield* updates.meshStatus;
+    });
+  return { home, lib, baseDir, calls, detached, provide, comeUp, feed, checked };
 }
 
 const listing = (lib: string) => NodeFS.readdirSync(lib).toSorted();
@@ -381,17 +395,10 @@ const update = (updates: HeadlessUpdate.HeadlessUpdate["Service"], steps: Array<
     ),
   );
 
-/** The status once the check it reports has ended. Each yield lets the feed's sockets run. */
-const checked = (updates: HeadlessUpdate.HeadlessUpdate["Service"]) =>
-  updates.meshStatus.pipe(
-    Effect.tap(Effect.yieldNow),
-    Effect.repeat({ while: (status) => status.checking === true }),
-  );
-
 describe("a release check a paired machine asks for", () => {
   it.effect("is answered before the feed is, shared, and not repeated within a minute", () =>
     Effect.gen(function* () {
-      const { provide, feed } = yield* Effect.promise(() => fixture());
+      const { provide, feed, checked } = yield* Effect.promise(() => fixture());
       const open = Promise.withResolvers<void>();
       feed.opens = open.promise;
       yield* provide((updates) =>
@@ -399,11 +406,12 @@ describe("a release check a paired machine asks for", () => {
           const first = yield* updates.meshCheck;
           expect(first).toMatchObject({ canUpdate: true, checking: true });
           expect(first).not.toHaveProperty("offer");
-          expect(yield* updates.meshCheck).toMatchObject({ checking: true });
           expect(yield* updates.meshStatus).toMatchObject({ checking: true });
 
+          // The second caller joins the check that runs.
+          const joined = yield* checked(updates).pipe(Effect.forkChild);
           open.resolve();
-          const answer = yield* checked(updates);
+          const answer = yield* Fiber.join(joined);
           expect(answer).toMatchObject({ offer: { version: "2.0.0" }, checkedAt: 0 });
           expect(answer).not.toHaveProperty("checkError");
           expect(feed.asked).toBe(1);
@@ -411,7 +419,6 @@ describe("a release check a paired machine asks for", () => {
           yield* TestClock.adjust("59 seconds");
           expect(yield* updates.meshCheck).toEqual(answer);
           yield* TestClock.adjust("1 second");
-          yield* updates.meshCheck;
           yield* checked(updates);
           expect(feed.asked).toBe(2);
         }),
@@ -421,15 +428,13 @@ describe("a release check a paired machine asks for", () => {
 
   it.effect("says why it failed, keeps the last offer and waits as long as GitHub asks", () =>
     Effect.gen(function* () {
-      const { provide, feed } = yield* Effect.promise(() => fixture());
+      const { provide, feed, checked } = yield* Effect.promise(() => fixture());
       yield* provide((updates) =>
         Effect.gen(function* () {
-          yield* updates.meshCheck;
           yield* checked(updates);
 
           feed.refusal = { status: 503 };
           yield* TestClock.adjust("1 minute");
-          yield* updates.meshCheck;
           const failed = yield* checked(updates);
           expect(failed).toMatchObject({
             offer: { version: "2.0.0" },
@@ -442,7 +447,6 @@ describe("a release check a paired machine asks for", () => {
 
           feed.refusal = { status: 429, headers: { "retry-after": "600" } };
           yield* TestClock.adjust("1 minute");
-          yield* updates.meshCheck;
           expect(yield* checked(updates)).toMatchObject({
             checkError: { code: "rate_limited", retryAt: 720_000 },
           });
@@ -452,7 +456,6 @@ describe("a release check a paired machine asks for", () => {
           expect(feed.asked).toBe(3);
           feed.refusal = undefined;
           yield* TestClock.adjust("1 minute");
-          yield* updates.meshCheck;
           expect(yield* checked(updates)).not.toHaveProperty("checkError");
         }),
       );

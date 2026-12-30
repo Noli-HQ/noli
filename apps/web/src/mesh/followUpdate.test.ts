@@ -6,7 +6,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 
-import { followUpdate, updateInOrder } from "./followUpdate";
+import { followUpdate, isChecking, updateInOrder } from "./followUpdate";
 
 const status = (phase: string | null, version = "1.0.0"): MeshUpdateStatus => ({
   v: 1,
@@ -101,6 +101,14 @@ describe("followUpdate", () => {
       expect(yield* Fiber.join(fiber)).toMatchObject({ _tag: "Failure", failure: "away" });
     }),
   );
+});
+
+it("shows an install that follows a check as an install", () => {
+  const asked = { id: 1, answered: true };
+  expect(isChecking(status(null), { ...asked, answered: false })).toBe(true);
+  expect(isChecking({ ...status(null), checking: true }, asked)).toBe(true);
+  expect(isChecking(status("downloading"), asked)).toBe(false);
+  expect(isChecking(status(null), asked)).toBe(false);
 });
 
 describe("updateInOrder", () => {

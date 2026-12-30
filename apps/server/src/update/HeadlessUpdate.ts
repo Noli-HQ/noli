@@ -520,6 +520,11 @@ async function downloadPayload(input: {
 
 const EnvironmentVersion = Schema.Struct({ serverVersion: Schema.String });
 
+interface UpdateOptions extends HealthOptions {
+  /** Runs when a release check has ended and its answer can be read. */
+  readonly onCheckEnded?: Effect.Effect<void>;
+}
+
 interface HealthOptions {
   readonly healthTimeout: Duration.Input;
   readonly healthInterval: Duration.Input;
@@ -542,7 +547,7 @@ export const waitForServerVersion = Effect.fn("HeadlessUpdate.waitForServerVersi
   }).pipe(Effect.timeoutOrElse({ duration: STARTUP_LIMIT, orElse: () => Effect.succeed(false) }));
 });
 
-const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions) {
+const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -1108,43 +1113,50 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       endedAt: now,
       until: now + Math.max(OFFER_RETRY_MS, wait),
       error: {
-        code: feed === null ? "refused" : UpdateFeed.checkFailureCode(feed.cause),
+        code: feed === null ? "refused" : UpdateFeed.checkFailureCode(feed.code),
         ...(wait > 0 ? { retryAt: now + wait } : {}),
       },
     };
   });
 
   /** Runs in the server's scope: a caller that goes away does not end it for the others. */
-  const startCheck = Effect.fnUntraced(function* (asked: boolean) {
-    const done = yield* Deferred.make<void>();
-    checking = { done, asked };
-    yield* releaseCheck.pipe(
-      Effect.ensuring(
-        Effect.suspend(() => {
-          checking = undefined;
-          return Deferred.succeed(done, undefined);
-        }),
-      ),
-      Effect.forkIn(scope),
-    );
-    return done;
-  });
+  const startCheck = (asked: boolean) =>
+    Effect.suspend(() => {
+      // Two callers can get here at once; nothing yields between this look and the claim below.
+      if (checking !== undefined) {
+        checking.asked ||= asked;
+        return Effect.void;
+      }
+      const done = Deferred.makeUnsafe<void>();
+      checking = { done, asked };
+      return releaseCheck.pipe(
+        Effect.interruptible,
+        Effect.ensuring(
+          Effect.suspend(() => {
+            checking = undefined;
+            return Deferred.succeed(done, undefined);
+          }),
+        ),
+        Effect.andThen(options.onCheckEnded ?? Effect.void),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+    }).pipe(Effect.uninterruptible);
 
   const checkedRecently = (
     now: number,
     endedAt: number | null | undefined,
     retryAt: number | null | undefined,
   ) =>
-    (typeof endedAt === "number" && now >= endedAt && now - endedAt < CHECK_GAP_MS) ||
-    (typeof retryAt === "number" && now < retryAt);
+    // A clock set back since then says nothing about how long ago it was.
+    typeof endedAt === "number" &&
+    now >= endedAt &&
+    (now - endedAt < CHECK_GAP_MS || (typeof retryAt === "number" && now < retryAt));
 
   const requestCheck = Effect.gen(function* () {
-    if (checking !== undefined) {
-      checking.asked = true;
-      return;
-    }
     const now = yield* Clock.currentTimeMillis;
-    if (!checkedRecently(now, known?.endedAt, known?.error?.retryAt)) yield* startCheck(true);
+    const recent = checkedRecently(now, known?.endedAt, known?.error?.retryAt);
+    if (checking !== undefined || !recent) yield* startCheck(true);
   });
 
   /**
@@ -1154,14 +1166,14 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
    */
   const release = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
-    if (checking === undefined && (known === undefined || now >= known.until)) {
-      yield* startCheck(false);
-    }
+    // Also when the clock was set back since: `until` then says nothing.
+    const stale = known === undefined || now >= known.until || now < known.endedAt;
+    if (checking === undefined && stale) yield* startCheck(false);
     if (checking !== undefined && !checking.asked) yield* Deferred.await(checking.done);
     return {
       offer: known?.offer ?? null,
       fields: {
-        ...(checking === undefined ? {} : { checking: true }),
+        checking: checking !== undefined,
         ...(known?.checkedAt === undefined ? {} : { checkedAt: known.checkedAt }),
         ...(known?.error === undefined ? {} : { checkError: known.error }),
       },
@@ -1228,7 +1240,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
 
   /** The desktop app was asked for a check and has said nothing since. */
   const awaitsDesktopCheck = (app: DesktopAppUpdateStatus, now: number) =>
-    desktopCheck?.before === app && now - desktopCheck.at < DESKTOP_CHECK_GRACE_MS;
+    desktopCheck?.before === app &&
+    now >= desktopCheck.at &&
+    now - desktopCheck.at < DESKTOP_CHECK_GRACE_MS;
 
   /** What the desktop app said last, or what it was asked for and has not reported yet. */
   const desktopAppUpdate = Effect.gen(function* () {
@@ -1276,11 +1290,12 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     if (app.checking || awaitsDesktopCheck(app, now)) return;
     if (checkedRecently(now, app.checkEndedAt, app.checkError?.retryAt)) return;
     const sent = yield* Effect.result(desktopApp.value.checkAppUpdate);
+    // Not sent: the status then has no answer to this check, which is what the asker is told.
     if (Result.isSuccess(sent)) desktopCheck = { at: now, before: app };
   });
 
   const meshStatus: HeadlessUpdate["Service"]["meshStatus"] = Effect.gen(function* () {
-    const base = { v: 1, version: packageJson.version };
+    const base = { v: 1, version: packageJson.version, checking: false };
     if (updatesOff) {
       return { ...base, canUpdate: false, reason: "managed", checkError: { code: "off" } };
     }
@@ -1304,7 +1319,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
         desktop: true,
         ...(app.offer === null ? {} : { offer: { version: app.offer } }),
         ...(app.attempt === null ? {} : { attempt: app.attempt }),
-        ...(app.checking ? { checking: true } : {}),
+        checking: app.checking,
         ...(app.checkedAt === null ? {} : { checkedAt: app.checkedAt }),
         ...(app.checkError === null
           ? {}
@@ -1343,10 +1358,10 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     }
     if (!(yield* serviceInstalled)) return yield* cannot("no_service");
     const { offer, fields } = yield* release;
-    if (offer !== null && offer.payload === null) return yield* cannot("no_package");
+    const packaged = offer === null || offer.payload !== null;
     return {
       ...base,
-      canUpdate: true,
+      ...(packaged ? { canUpdate: true } : { canUpdate: false, reason: "no_package" }),
       ...(attempt === null ? {} : { attempt }),
       ...(offer === null ? {} : { offer: { version: offer.version } }),
       ...fields,
@@ -1476,5 +1491,5 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
 });
 
 export const layer = (
-  options: HealthOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
+  options: UpdateOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
 ) => Layer.effect(HeadlessUpdate, make(options));

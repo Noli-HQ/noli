@@ -5,6 +5,7 @@ import { MeshError, meshUpdateRunning, type MeshUpdateStatus } from "@noli/contr
 import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -12,7 +13,7 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { getDocumentActivity, subscribeDocumentReturn } from "../lib/documentActivity";
-import { followUpdate } from "./followUpdate";
+import { type AskedCheck, followUpdate } from "./followUpdate";
 
 // A headless server keeps a release check for 30 minutes; asking a little later never hits that one.
 const RECHECK_MS = 35 * 60 * 1000;
@@ -60,15 +61,12 @@ const acceptedFamily = Atom.family((key: string) =>
   Atom.make<MeshUpdateStatus | null>(null).pipe(Atom.withLabel(`mesh:update-accepted:${key}`)),
 );
 
-/** A click asked this server to look for a release, and no ask has carried that yet. */
-const checkDueFamily = Atom.family((key: string) =>
-  Atom.make(false).pipe(Atom.keepAlive, Atom.withLabel(`mesh:update-check-due:${key}`)),
-);
-
-/** The servers a click in this window had look for a release. */
-const checksAskedAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("mesh:update-checks-asked"),
+let askedChecks = 0;
+const askedCheckFamily = Atom.family((key: string) =>
+  Atom.make<AskedCheck | null>(null).pipe(
+    Atom.keepAlive,
+    Atom.withLabel(`mesh:update-check-asked:${key}`),
+  ),
 );
 
 /** A server's update status, followed while its update or check runs; see `followUpdate`. */
@@ -77,16 +75,27 @@ const serverUpdateFamily = Atom.family((key: string) => {
   return Atom.make((get) => {
     const known = get.registry.get(acceptedFamily(key));
     if (known !== null) get.registry.set(acceptedFamily(key), null);
-    const checkDue = get.registry.get(checkDueFamily(key));
-    if (checkDue) get.registry.set(checkDueFamily(key), false);
+    const { registry } = get;
+    const asked = registry.get(askedCheckFamily(key));
     const ask = (check: boolean) =>
-      meshUpdateStatus.run(get.registry, {
+      meshUpdateStatus.run(registry, {
         environmentId: environmentId as EnvironmentId,
         input: { ...(instanceId === "" ? {} : { instanceId }), ...(check ? { check } : {}) },
       });
+    // An ask that another refresh cut off has no answer, so the next one carries the check.
+    const settle = (check: AskedCheck, interrupted: boolean) =>
+      Effect.sync(() => {
+        const current = registry.get(askedCheckFamily(key));
+        if (interrupted || current?.id !== check.id) return;
+        registry.set(askedCheckFamily(key), { ...check, answered: true });
+      });
     return followUpdate({
       ask: ask(false),
-      ...(checkDue ? { first: ask(true) } : {}),
+      ...(asked === null || asked.answered
+        ? {}
+        : {
+            first: ask(true).pipe(Effect.onExit((exit) => settle(asked, Exit.hasInterrupts(exit)))),
+          }),
       known,
       whenVisible,
       refused: isUpdateRefusal,
@@ -111,28 +120,26 @@ export function followServerUpdate(
 }
 
 /**
- * Has each server look for a release now; `null` is `environmentId` itself. A status nothing shows
- * yet carries the request when it is first shown.
+ * Has each server look for a release now; `null` is `environmentId` itself. One whose update runs
+ * is left alone: asking anew could meet its restart and lose sight of it.
  */
 export function checkForServerUpdates(
   registry: AtomRegistry.AtomRegistry,
   environmentId: EnvironmentId,
   instanceIds: ReadonlyArray<string | null>,
 ): void {
-  const keys = instanceIds.map((instanceId) => updateKey(environmentId, instanceId));
-  registry.set(checksAskedAtom, new Set([...registry.get(checksAskedAtom), ...keys]));
-  for (const key of keys) {
-    registry.set(checkDueFamily(key), true);
-    registry.refresh(serverUpdateFamily(key));
+  for (const instanceId of instanceIds) {
+    const key = updateKey(environmentId, instanceId);
+    const update = serverUpdateFamily(key);
+    const current = registry.get(update);
+    if (AsyncResult.isSuccess(current) && meshUpdateRunning(current.value)) continue;
+    registry.set(askedCheckFamily(key), { id: ++askedChecks, answered: false });
+    registry.refresh(update);
   }
 }
 
-const checkAskedFamily = Atom.family((key: string) =>
-  Atom.make((get) => get(checksAskedAtom).has(key)).pipe(Atom.withLabel("mesh:update-check-asked")),
-);
-/** Whether a click in this window had the server look for a release. */
 export const serverCheckAskedAtom = (environmentId: EnvironmentId, instanceId: string | null) =>
-  checkAskedFamily(updateKey(environmentId, instanceId));
+  askedCheckFamily(updateKey(environmentId, instanceId));
 
 /**
  * While something shows it, asks for the status again every 35 minutes that the window is visible,
@@ -198,13 +205,8 @@ const serverUpdatesFamily = Atom.family((key: string) => {
   ).pipe(Atom.withLabel("mesh:updates"));
 });
 
-/** `null` among the ids is `environmentId` itself. Without an environment there is nothing to ask. */
+/** `null` among the ids is `environmentId` itself. */
 export const meshServerUpdatesAtom = (
-  environmentId: EnvironmentId | null,
+  environmentId: EnvironmentId,
   instanceIds: ReadonlyArray<string | null>,
-) =>
-  serverUpdatesFamily(
-    environmentId === null
-      ? ""
-      : [environmentId, ...instanceIds.map((id) => id ?? "")].join(KEY_DELIMITER),
-  );
+) => serverUpdatesFamily([environmentId, ...instanceIds.map((id) => id ?? "")].join(KEY_DELIMITER));

@@ -321,8 +321,8 @@ export const MeshUpdateStatus = Schema.Struct({
   /** The desktop app runs this server and updates it, so `noli update` does not apply there. */
   desktop: Schema.optionalKey(Schema.Boolean),
   /**
-   * A release check runs now; ask again for its answer. A server that has none of `checking`,
-   * `checkedAt` and `checkError`, and no `attempt`, is too old to check when asked.
+   * A release check runs now; ask again for its answer. Absent from a server that is too old to
+   * check when asked.
    */
   checking: Schema.optionalKey(Schema.Boolean),
   /** When the last successful check ended, epoch ms. */
@@ -346,13 +346,6 @@ const FINAL_UPDATE_PHASES: Record<string, true> = {
 /** An update is running on that server: worth asking again until it ends. */
 export const meshUpdateRunning = (status: MeshUpdateStatus) =>
   status.attempt !== undefined && !Object.hasOwn(FINAL_UPDATE_PHASES, status.attempt.phase);
-
-/** The server says how its release checks stand; one too old to check when asked does not. */
-export const meshUpdateNamesCheck = (status: MeshUpdateStatus) =>
-  status.checking !== undefined ||
-  status.checkedAt !== undefined ||
-  status.checkError !== undefined ||
-  status.attempt !== undefined;
 
 /**
  * The QR pairing hint names this machine for a phone's discovery; it never pairs, and the emoji

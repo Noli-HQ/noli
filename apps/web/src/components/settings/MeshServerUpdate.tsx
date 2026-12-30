@@ -3,12 +3,7 @@ import { type ConnectionTarget, meshInstanceId } from "@noli/client-runtime/conn
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import { formatRelativeTimeLabel } from "@noli/client-runtime/relative-time";
-import {
-  MeshError,
-  meshUpdateNamesCheck,
-  meshUpdateRunning,
-  type MeshUpdateStatus,
-} from "@noli/contracts/mesh";
+import { MeshError, meshUpdateRunning, type MeshUpdateStatus } from "@noli/contracts/mesh";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -16,7 +11,7 @@ import { useGT, useMessages } from "gt-react";
 import { useContext, useState } from "react";
 
 import { useNowMinute } from "~/hooks/useNowMinute";
-import { updateInOrder } from "~/mesh/followUpdate";
+import { type AskedCheck, isChecking, updateInOrder } from "~/mesh/followUpdate";
 import {
   followServerUpdate,
   meshRequestUpdate,
@@ -38,9 +33,8 @@ export const meshUpdateOffered = (result: MeshServerUpdateResult) =>
   result.value.offer !== undefined &&
   !meshUpdateRunning(result.value);
 
-/** A click's check is on its way or running there. */
-export const meshUpdateChecking = (result: MeshServerUpdateResult, asked: boolean) =>
-  (AsyncResult.isSuccess(result) && result.value.checking === true) || (asked && result.waiting);
+export const meshUpdateChecking = (result: MeshServerUpdateResult, asked: AskedCheck | null) =>
+  isChecking(AsyncResult.isSuccess(result) ? result.value : null, asked);
 
 /** The key of a server's failure below; `null` is this machine. */
 export const updateFailureKey = (instanceId: string | null) => instanceId ?? "";
@@ -57,17 +51,24 @@ export function useMeshServerUpdate(environmentId: EnvironmentId) {
   const [pending, setPending] = useState(false);
   const [failures, setFailures] = useState<Readonly<Record<string, string>>>({});
   const start = async (instanceIds: ReadonlyArray<string | null>) => {
+    // The versions on screen at the click: a later answer must not change what it installs, and a
+    // request that names none installs whatever is offered by then.
+    const releases = new Map(
+      instanceIds.flatMap((instanceId) => {
+        const shown = registry.get(meshServerUpdateAtom(environmentId, instanceId));
+        const release = AsyncResult.isSuccess(shown) ? shown.value.offer?.version : undefined;
+        return release === undefined ? [] : [[instanceId, release] as const];
+      }),
+    );
     setPending(true);
-    const answers = await updateInOrder(instanceIds, async (instanceId) => {
+    const answers = await updateInOrder([...releases.keys()], async (instanceId) => {
       const key = updateFailureKey(instanceId);
       const update = meshServerUpdateAtom(environmentId, instanceId);
-      const shown = registry.get(update);
-      const release = AsyncResult.isSuccess(shown) ? shown.value.offer?.version : undefined;
       const result = await request({
         environmentId,
         input: {
           ...(instanceId === null ? {} : { instanceId }),
-          ...(release === undefined ? {} : { release }),
+          release: releases.get(instanceId)!,
         },
       });
       if (result._tag === "Success") {
@@ -78,7 +79,11 @@ export function useMeshServerUpdate(environmentId: EnvironmentId) {
       const error = Cause.squash(result.cause);
       return [
         key,
-        isMeshError(error) ? thrownErrorMessage(error, m) : gt`Noli Mesh did not answer.`,
+        isMeshError(error)
+          ? thrownErrorMessage(error, m)
+          : instanceId === null
+            ? gt`Noli did not answer. Try again.`
+            : gt`Noli Mesh did not answer.`,
       ] as const;
     });
     setFailures((current) => {
@@ -95,23 +100,24 @@ export function useMeshServerUpdate(environmentId: EnvironmentId) {
 }
 
 /**
- * What a server's update looks like from here, or null when there is nothing to say. `asked`: a
- * click here had it look for a release. `own`: it is this machine's server.
+ * What a server's update looks like from here, or null when there is nothing to say. `asked`: the
+ * check a click here started, or null; left out where checks are beside the point. `own`: it is
+ * this machine's server.
  */
 export function MeshServerUpdateText({
   result,
-  asked = false,
+  asked,
   own = false,
 }: {
   readonly result: MeshServerUpdateResult;
-  readonly asked?: boolean;
+  readonly asked?: AskedCheck | null;
   readonly own?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
   // The minute tick keeps "Last checked" current while this is shown.
   const now = Date.parse(`${useNowMinute()}:00Z`);
-  if (meshUpdateChecking(result, asked)) return gt`Checking for updates…`;
+  if (asked !== undefined && meshUpdateChecking(result, asked)) return gt`Checking for updates…`;
   if (AsyncResult.isFailure(result)) {
     const error = Cause.squash(result.cause);
     if (!isMeshError(error)) return null;
@@ -133,33 +139,21 @@ export function MeshServerUpdateText({
           ? gt`The update to Noli ${{ version: attempt.to }} did not finish. Open Noli on that machine to see why.`
           : gt`The update to Noli ${{ version: attempt.to }} did not finish. Run ${{ command: "noli update" }} on that machine to see why.`;
   }
+  const check = asked === undefined ? null : checkText(asked);
   // Without a newer version there is nothing to update, so why it can't is beside the point.
   if (offer === undefined) {
-    if (!meshUpdateNamesCheck(status)) {
-      return asked
-        ? gt`It runs an older Noli that cannot check when asked. It knew of nothing newer.`
-        : null;
-    }
-    switch (status.checkError?.code) {
-      case undefined:
-        return status.checkedAt === undefined
-          ? null
-          : gt`Up to date. Last checked ${{
-              time: formatRelativeTimeLabel(new Date(status.checkedAt).toISOString(), m, now),
-            }}.`;
-      case "off":
-        return gt`An administrator manages its Noli updates.`;
-      case "rate_limited":
-        return gt`GitHub has rate-limited its update checks. Try again later.`;
-      case "refused":
-        return gt`The latest release did not pass its checks.`;
-      default:
-        return gt`It could not reach GitHub to check for updates.`;
-    }
+    if (check !== null || asked === undefined || status.checkedAt === undefined) return check;
+    return gt`Up to date. Last checked ${{
+      time: formatRelativeTimeLabel(new Date(status.checkedAt).toISOString(), m, now),
+    }}.`;
   }
-  if (!status.canUpdate) {
+  // An offer outlives a check that failed, so both are said.
+  return [offerText(offer.version), check].filter(Boolean).join(" ");
+
+  function offerText(version: string): string {
+    if (status.canUpdate) return gt`Noli ${{ version }} is available.`;
     if (own) {
-      return gt`Noli ${{ version: offer.version }} is available, but this installation cannot update itself from here.`;
+      return gt`Noli ${{ version }} is available, but this installation cannot update itself from here.`;
     }
     switch (status.reason) {
       case "desktop":
@@ -169,14 +163,34 @@ export function MeshServerUpdateText({
       case "package_manager":
         return gt`It was installed from the .deb package. Install the newer .deb on that machine, then restart its service.`;
       case "no_package":
-        return gt`Noli ${{ version: offer.version }} has no package for that machine.`;
+        return gt`Noli ${{ version }} has no package for that machine.`;
       case "no_service":
         return gt`It does not run as a service, so it cannot restart itself. Update it on that machine.`;
       default:
         return gt`It cannot update itself from here.`;
     }
   }
-  return gt`Noli ${{ version: offer.version }} is available.`;
+
+  /** Why the last check did not say whether there is a newer version, or null when it did. */
+  function checkText(click: AskedCheck | null): string | null {
+    if (status.checking === undefined) {
+      return click === null ? null : gt`It runs an older Noli that cannot check when asked.`;
+    }
+    switch (status.checkError?.code) {
+      case undefined:
+        return click !== null && status.checkedAt === undefined
+          ? gt`The check did not run. Try again.`
+          : null;
+      case "off":
+        return gt`An administrator manages Noli updates.`;
+      case "rate_limited":
+        return gt`GitHub has rate-limited update checks. Try again later.`;
+      case "refused":
+        return gt`The latest release did not pass Noli's checks.`;
+      default:
+        return gt`Could not reach GitHub to check for updates.`;
+    }
+  }
 }
 
 /** Version-skew notices: updates the Mesh server that is behind, when this session may. */
@@ -212,7 +226,11 @@ function FollowedServerUpdate({
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">
       <span className="text-muted-foreground">
-        <MeshServerUpdateText result={result} asked={asked} own={instanceId === null} />
+        {instanceId === null ? (
+          <MeshServerUpdateText result={result} asked={asked} own />
+        ) : (
+          <MeshServerUpdateText result={result} />
+        )}
       </span>
       {meshUpdateOffered(result) ? (
         <Button

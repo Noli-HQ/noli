@@ -14,21 +14,31 @@ const SILENCE_LIMIT_MS = 20 * 60 * 1000;
 // A release check answers within seconds, and no restart explains a silence.
 const CHECK_POLL_MS = 1_000;
 const CHECK_SILENCE_LIMIT_MS = 30 * 1000;
+// Longer than the feed's own time limits; past it the server's check is stuck.
+const CHECK_LIMIT_MS = 90 * 1000;
 
 interface Following {
   readonly last: MeshUpdateStatus;
   readonly misses: number;
   readonly refusals: number;
   readonly silentMs: number;
+  /** How long a release check has been followed. */
+  readonly checkMs: number;
 }
 type Page = readonly [ReadonlyArray<MeshUpdateStatus>, Option.Option<Following | null>];
 
-const heard = (status: MeshUpdateStatus): Page => [
-  [status],
-  meshUpdateRunning(status) || status.checking === true
-    ? Option.some({ last: status, misses: 0, refusals: 0, silentMs: 0 })
-    : Option.none(),
-];
+const heard = (status: MeshUpdateStatus, checkMs = 0): Page => {
+  const updating = meshUpdateRunning(status);
+  if (!updating && status.checking === true && checkMs >= CHECK_LIMIT_MS) {
+    return [[{ ...status, checking: false }], Option.none()];
+  }
+  return [
+    [status],
+    updating || status.checking === true
+      ? Option.some({ last: status, misses: 0, refusals: 0, silentMs: 0, checkMs })
+      : Option.none(),
+  ];
+};
 
 /**
  * A server's update status: asked once, then followed until its update or release check ends. A
@@ -48,7 +58,7 @@ export const followUpdate = <E>(options: {
   Stream.paginate<Following | null, MeshUpdateStatus, E>(null, (following) => {
     if (following === null) {
       return options.known === null
-        ? (options.first ?? options.ask).pipe(Effect.map(heard))
+        ? (options.first ?? options.ask).pipe(Effect.map((status) => heard(status)))
         : Effect.succeed(heard(options.known));
     }
     const updating = meshUpdateRunning(following.last);
@@ -57,10 +67,11 @@ export const followUpdate = <E>(options: {
       MAX_POLL_MS,
     );
     const silenceLimit = updating ? SILENCE_LIMIT_MS : CHECK_SILENCE_LIMIT_MS;
+    const checkMs = updating ? 0 : following.checkMs + wait;
     return Effect.sleep(Duration.millis(wait)).pipe(
       Effect.andThen(options.whenVisible),
       Effect.andThen(options.ask),
-      Effect.map(heard),
+      Effect.map((status) => heard(status, checkMs)),
       Effect.catch((error) => {
         const refusals = options.refused(error) ? following.refusals + 1 : 0;
         const silentMs = following.silentMs + wait;
@@ -68,11 +79,23 @@ export const followUpdate = <E>(options: {
           return Effect.fail(error);
         }
         const { last, misses } = following;
-        const next: Following = { last, misses: misses + 1, refusals, silentMs };
+        const next: Following = { last, misses: misses + 1, refusals, silentMs, checkMs };
         return Effect.succeed<Page>([[], Option.some(next)]);
       }),
     );
   });
+
+/** A click had a server look for a release; `answered` once it replied to that, or failed. */
+export interface AskedCheck {
+  readonly id: number;
+  readonly answered: boolean;
+}
+
+/** A check is on its way to the server or running there. An install that runs is never a check. */
+export const isChecking = (status: MeshUpdateStatus | null, asked: AskedCheck | null) =>
+  status !== null && meshUpdateRunning(status)
+    ? false
+    : status?.checking === true || asked?.answered === false;
 
 // Enough for a fleet of one's own, few enough not to flood this machine's Mesh helper.
 const UPDATES_AT_ONCE = 8;

@@ -106,14 +106,15 @@ interface ReverseControl {
 
 /**
  * Paired servers, below a row that looks for a newer Noli on every machine this session may
- * update, with Update for each that has one.
+ * update, with Update for each that has one. That row needs no Mesh: without a status it is about
+ * this machine alone.
  */
 function PairedServers({
   status,
   forget,
   reverseOf,
 }: {
-  readonly status: MeshStatus;
+  readonly status: MeshStatus | null;
   readonly forget: (server: MeshPairedServer) => ReactNode;
   readonly reverseOf: (server: MeshPairedServer) => ReverseControl | null;
 }) {
@@ -122,10 +123,10 @@ function PairedServers({
   const mayUpdateThis = useAtomValue(meshRequestUpdate.permissionAtom(environmentId, {}));
   const machines = [
     ...(mayUpdateThis ? [null] : []),
-    ...(mayUpdatePaired ? status.servers.map((server) => server.instanceId) : []),
+    ...(mayUpdatePaired ? (status?.servers.map((server) => server.instanceId) ?? []) : []),
   ];
   if (environmentId === null || machines.length === 0) {
-    return status.servers.map((server) => {
+    return status?.servers.map((server) => {
       const reverse = reverseOf(server);
       return (
         <PairedServerRow
@@ -164,7 +165,7 @@ function UpdatablePairedServers({
   readonly environmentId: EnvironmentId;
   /** The servers this session may update; `null` is this machine. */
   readonly machines: ReadonlyArray<string | null>;
-  readonly status: MeshStatus;
+  readonly status: MeshStatus | null;
   readonly forget: (server: MeshPairedServer) => ReactNode;
   readonly reverseOf: (server: MeshPairedServer) => ReverseControl | null;
 }) {
@@ -180,13 +181,20 @@ function UpdatablePairedServers({
     <>
       <SettingsRow
         {...setting("noli-updates")}
-        description={gt`Look for a newer Noli on this machine and every paired one. Nothing installs until you choose it.`}
+        description={
+          machines.length > 1
+            ? gt`Look for a newer Noli on this machine and every paired one. Nothing installs until you choose it.`
+            : gt`Look for a newer Noli. Nothing installs until you choose it.`
+        }
         status={
-          ownFailure === undefined ? null : (
-            <span role="alert" className="block text-destructive">
-              {ownFailure}
-            </span>
-          )
+          <>
+            {status === null ? <OwnServerUpdate /> : null}
+            {ownFailure === undefined ? null : (
+              <span role="alert" className="block text-destructive">
+                {ownFailure}
+              </span>
+            )}
+          </>
         }
         control={
           <div className="flex flex-wrap justify-end gap-2">
@@ -210,7 +218,7 @@ function UpdatablePairedServers({
           </div>
         }
       />
-      {status.servers.map((server) => {
+      {status?.servers.map((server) => {
         const update = updates.find((entry) => entry.instanceId === server.instanceId);
         const failure = failures[server.instanceId];
         const reverse = reverseOf(server);
@@ -379,6 +387,7 @@ export function MeshSettings() {
               : (status.error ?? gt`The Noli Mesh helper is not running on this machine.`)
           }
         />
+        <PairedServers status={null} forget={() => null} reverseOf={() => null} />
       </SettingsSection>
     );
   }

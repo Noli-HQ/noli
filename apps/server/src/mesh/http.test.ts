@@ -252,9 +252,9 @@ describe("/api/mesh/update", () => {
 
       // The app may answer with nothing new: that ends the wait too.
       appUpdate = Option.some(appSays());
-      expect(await (await handler(updateRequest("GET", GRANTED))).json()).not.toHaveProperty(
-        "checking",
-      );
+      expect(await (await handler(updateRequest("GET", GRANTED))).json()).toMatchObject({
+        checking: false,
+      });
       // GitHub named a time to come back that has not passed.
       const checkError = { code: "rate_limited", retryAt: Number.MAX_SAFE_INTEGER };
       appUpdate = Option.some(
