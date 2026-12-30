@@ -227,7 +227,7 @@ const startLocalBackend = Effect.gen(function* () {
 
   // Quits without a word: a window would keep the program open and make the update fail. The helper
   // opens Noli when it is done.
-  if (yield* DesktopUpdates.isInstallBeingReplaced) {
+  if (yield* (yield* DesktopUpdates.DesktopUpdates).beingReplaced) {
     yield* logBootstrapInfo("bootstrap stopped: an update is replacing this install");
     yield* (yield* ElectronApp.ElectronApp).quit;
     return false;

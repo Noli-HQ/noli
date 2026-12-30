@@ -8,8 +8,13 @@ import { WINDOWS_FILE_LIST } from "@noli/shared/windowsInstaller";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import type { UpdateInstall } from "./UpdateChannel.ts";
-import { Journal } from "./UpdateJournal.ts";
-import { type HelperHost, type HelperInput, runHelper } from "./WindowsUpdateHelper.ts";
+import { isBeingReplaced, Journal } from "./UpdateJournal.ts";
+import {
+  type HelperHost,
+  type HelperInput,
+  type InstallerEnd,
+  runHelper,
+} from "./WindowsUpdateHelper.ts";
 
 const temps: Array<string> = [];
 afterEach(async () => {
@@ -33,7 +38,7 @@ async function writeBuild(root: string, version: string, program = "Noli.exe") {
 }
 
 /** An app at 1.0.0 whose update to 2.0.0 has been handed off, and a helper about to run it. */
-async function handedOff(install2: (root: string) => Promise<number | null>, program?: string) {
+async function handedOff(install2: (root: string) => Promise<InstallerEnd>, program?: string) {
   const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "noli-helper-"));
   temps.push(dir);
   const root = NodePath.join(dir, "Programs", "noli");
@@ -57,13 +62,14 @@ async function handedOff(install2: (root: string) => Promise<number | null>, pro
     released: Promise.resolve(),
     exportKeys: async () => void log.push("export keys"),
     importKeys: async () => void log.push("import keys"),
-    appExited: async () => undefined,
+    appExited: async () => true,
+    restoreMs: 0,
     runInstaller: () => install2(root),
     probeVersion: async (at, name) =>
       `noli v${(await read(NodePath.join(at, name)))?.replace("app ", "")}`,
     endProcessesIn: () => true,
     start: async (path) => void log.push(`start ${NodePath.basename(path)} ${await read(path)}`),
-    tell: (title) => void log.push(title),
+    tell: (_, text) => void log.push(text),
   };
   const input: HelperInput = {
     install,
@@ -74,7 +80,12 @@ async function handedOff(install2: (root: string) => Promise<number | null>, pro
     installer,
     switches: [],
     pid: 0,
-    texts: { interrupted: "not restored", notRestoredTitle: "Not finished", notRestored: "" },
+    texts: {
+      interrupted: "not restored",
+      title: "Not finished",
+      notRestored: "Restore it",
+      notReopened: "Open it",
+    },
   };
   return { root, journal, installer, log, host, input };
 }
@@ -82,7 +93,7 @@ async function handedOff(install2: (root: string) => Promise<number | null>, pro
 const replaceWith = (program?: string) => async (root: string) => {
   await NodeFSP.rm(root, { recursive: true });
   await writeBuild(root, "2.0.0", program);
-  return 0;
+  return { code: 0, ended: true };
 };
 
 describe("runHelper", () => {
@@ -102,17 +113,26 @@ describe("runHelper", () => {
       async (root: string) => {
         await replaceWith()(root);
         await NodeFSP.writeFile(NodePath.join(root, "resources/server.asar"), "half");
-        return 0;
+        return { code: 0, ended: true };
       },
     ],
     [
       "is stopped with the old version removed",
       async (root: string) => {
         await NodeFSP.rm(root, { recursive: true });
-        return null;
+        return { code: null, ended: true };
       },
     ],
-    ["leaves the old version in place", async () => 2],
+    ["leaves the old version in place", async () => ({ code: 2, ended: true })],
+    [
+      "puts folders where files were",
+      async (root: string) => {
+        await NodeFSP.rm(NodePath.join(root, "old-only.dll"));
+        await NodeFSP.mkdir(NodePath.join(root, "old-only.dll"));
+        await NodeFSP.writeFile(NodePath.join(root, "old-only.dll", "new"), "new");
+        return { code: 2, ended: true };
+      },
+    ],
   ])("puts the old version back when the installer %s", async (_, install) => {
     const { root, journal, log, host, input } = await handedOff(install);
     await runHelper(input, host);
@@ -123,10 +143,40 @@ describe("runHelper", () => {
     expect((await journal.read())?.phase).toBe("handoff");
   });
 
-  it("starts nothing half-restored, and keeps the backup", async () => {
-    const { journal, log, host, input } = await handedOff(async () => 2);
-    await runHelper(input, { ...host, endProcessesIn: () => false });
-    expect(log.at(-1)).toBe("Not finished");
+  it("puts the old version back when the new one does not start, before anyone can open it", async () => {
+    const { root, journal, log, host, input } = await handedOff(replaceWith());
+    const start: HelperHost["start"] = async (path, switches) => {
+      if ((await read(path)) !== "app 2.0.0") return host.start(path, switches);
+      await expect(journal.lockExisting()).rejects.toMatchObject({ code: "EWOULDBLOCK" });
+      throw new Error("no such program");
+    };
+    await runHelper(input, { ...host, start });
+    expect(log.slice(3)).toEqual(["import keys", "start Noli.exe app 1.0.0"]);
+    expect(await read(NodePath.join(root, "old-only.dll"))).toBe("old");
+  });
+
+  it("says so when the restored version does not open", async () => {
+    const { log, host, input } = await handedOff(async () => ({ code: 2, ended: true }));
+    await runHelper(input, { ...host, start: () => Promise.reject(new Error("blocked")) });
+    expect(log.at(-1)).toBe("Open it");
+  });
+
+  it("replaces nothing while the old app still runs", async () => {
+    const { root, log, host, input } = await handedOff(replaceWith());
+    const stuck = { appExited: async () => false, endProcessesIn: () => false };
+    await runHelper(input, { ...host, ...stuck });
+    expect(log).toEqual(["export keys", "ready", "locked"]);
+    expect(await read(NodePath.join(root, "Noli.exe"))).toBe("app 1.0.0");
+  });
+
+  it.each([
+    ["programs in the folder cannot be ended", { code: 2, ended: true }, false],
+    // Its uninstaller could delete what is put back.
+    ["the installer cannot be ended", { code: null, ended: false }, true],
+  ])("keeps the backup and starts nothing when %s", async (_, end, endsPrograms) => {
+    const { journal, log, host, input } = await handedOff(async () => end);
+    await runHelper(input, { ...host, endProcessesIn: () => endsPrograms });
+    expect(log.at(-1)).toBe("Restore it");
     expect(log.filter((entry) => entry.startsWith("start"))).toEqual([]);
     const attempt = await journal.read();
     expect(attempt).toMatchObject({ phase: "interrupted", message: "not restored" });
@@ -144,5 +194,23 @@ describe("runHelper", () => {
     await expect(runHelper(input, { ...host, released: settled })).rejects.toThrow("changed");
     expect(log).toEqual(["export keys", "ready"]);
     expect(await read(NodePath.join(root, "Noli.exe"))).toBe("app 1.0.0");
+  });
+});
+
+describe("isBeingReplaced", () => {
+  it("holds a second Noli off while the helper works, and lets the started build in", async () => {
+    const { input, journal } = await handedOff(replaceWith());
+    const asked = (version: string, startedMs: number) =>
+      isBeingReplaced(input.install.executable, input.data, version, {
+        platform: "linux",
+        startedMs,
+      });
+    // Nobody works on it: the attempt was left behind, for this Noli to settle.
+    expect(await asked("1.0.0", 0)).toBe(false);
+    const lock = await journal.lockExisting();
+    expect(await asked("1.0.0", 60_000)).toBe(true);
+    const started = asked("2.0.0", 60_000);
+    await lock.release();
+    expect(await started).toBe(false);
   });
 });

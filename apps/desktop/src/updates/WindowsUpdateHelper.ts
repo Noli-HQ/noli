@@ -11,13 +11,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 
-import { windowsSystem32Path } from "@noli/shared/windowsSystem";
-
 import { withoutAsar } from "./UpdateAsar.ts";
 import type { UpdateInstall } from "./UpdateChannel.ts";
 import { isJournalError, Journal, type LockedJournal } from "./UpdateJournal.ts";
 import {
   compareFolders,
+  electronEnv,
   exportInstallerKeys,
   importInstallerKeys,
   probeVersion,
@@ -25,7 +24,12 @@ import {
   retryBusy,
   verifyInstalledFiles,
 } from "./WindowsInstall.ts";
-import { endProcessesIn, loadKernel32, showWindowsMessage } from "./WindowsProcesses.ts";
+import {
+  endProcessesIn,
+  holdProcessTree,
+  loadKernel32,
+  showWindowsMessage,
+} from "./WindowsProcesses.ts";
 
 export interface HelperInput {
   readonly install: UpdateInstall;
@@ -44,8 +48,9 @@ export interface HelperInput {
   /** Worded by the app, in its language. */
   readonly texts: {
     readonly interrupted: string;
-    readonly notRestoredTitle: string;
+    readonly title: string;
     readonly notRestored: string;
+    readonly notReopened: string;
   };
 }
 
@@ -60,6 +65,10 @@ export type HelperMessage =
 const TAKE_LOCK_MS = 15_000;
 const APP_EXIT_MS = 60_000;
 const INSTALL_MS = 10 * 60_000;
+const END_MS = 30_000;
+/** Scanners and backup programs can hold a file that was just written for a while. */
+const RESTORE_MS = 2 * 60_000;
+const RESTORE_AGAIN_MS = 1_000;
 const POLL_MS = 100;
 
 /** What touches Windows itself, so the decisions below run against real folders in tests. */
@@ -70,13 +79,21 @@ export interface HelperHost {
   readonly released: Promise<void>;
   readonly exportKeys: (folder: string) => Promise<void>;
   readonly importKeys: (folder: string) => Promise<void>;
-  readonly appExited: (pid: number, withinMs: number) => Promise<void>;
-  /** The installer's exit code, or null when it ran out of time and was ended with its children. */
-  readonly runInstaller: (installer: string, withinMs: number) => Promise<number | null>;
+  readonly appExited: (pid: number, withinMs: number) => Promise<boolean>;
+  readonly runInstaller: (installer: string, withinMs: number) => Promise<InstallerEnd>;
+  /** How long putting the old version back is tried. */
+  readonly restoreMs: number;
   readonly probeVersion: (root: string, program: string) => Promise<string>;
   readonly endProcessesIn: (folder: string) => boolean;
   readonly start: (program: string, switches: ReadonlyArray<string>) => Promise<void>;
   readonly tell: (title: string, text: string) => void;
+}
+
+export interface InstallerEnd {
+  /** Null when it ran out of time. */
+  readonly code: number | null;
+  /** Nothing it started runs any more: the old version's uninstaller must not still be deleting. */
+  readonly ended: boolean;
 }
 
 async function takeLock(journal: Journal): Promise<LockedJournal> {
@@ -92,22 +109,15 @@ async function takeLock(journal: Journal): Promise<LockedJournal> {
   }
 }
 
-/** Null when the new version is in place and whole; otherwise what is wrong with it. */
-async function installed(
-  input: HelperInput,
-  host: HelperHost,
-): Promise<{ readonly program: string } | { readonly problem: string }> {
-  const code = await host.runInstaller(input.installer, INSTALL_MS);
-  if (code !== 0) return { problem: `the installer ended with ${code ?? "a timeout"}` };
+/** The new version's program when it is in place and whole, otherwise null. */
+async function installedProgram(input: HelperInput, host: HelperHost): Promise<string | null> {
   try {
     const { root } = input.install;
     const program = await verifyInstalledFiles(root, input.toVersion, input.arch);
     const reported = await host.probeVersion(root, program);
-    return reported === `noli v${input.toVersion}`
-      ? { program: NodePath.join(root, program) }
-      : { problem: `the new build reports "${reported}"` };
-  } catch (error) {
-    return { problem: error instanceof Error ? error.message : String(error) };
+    return reported === `noli v${input.toVersion}` ? NodePath.join(root, program) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -133,37 +143,66 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
   }
   host.send({ type: "locked" });
 
-  await host.appExited(input.pid, APP_EXIT_MS);
-  const result = await installed(input, host);
-  if ("program" in result) {
-    await retryBusy(() => NodeFSP.rm(input.installer, { force: true })).catch(() => undefined);
-    // From here the new build may change its data, so only a start that never happened is undone.
+  // The app is gone from here on, so nothing may end without an open Noli or a message.
+  try {
+    await replace();
+  } catch {
+    // The message waits for the user, who must be able to open Noli meanwhile.
     await lock.release();
-    const started = await host.start(result.program, input.switches).then(
+    host.tell(input.texts.title, input.texts.notRestored);
+  } finally {
+    await lock.release();
+    await NodeFSP.rm(input.installer, { force: true }).catch(() => undefined);
+  }
+
+  async function replace(): Promise<void> {
+    // An app that hangs while it quits has saved its drafts. One that cannot be ended is still
+    // open, with nothing replaced; its next start says that the update was interrupted.
+    if (!(await host.appExited(input.pid, APP_EXIT_MS)) && !host.endProcessesIn(install.root)) {
+      return;
+    }
+    const { code, ended } = await host.runInstaller(input.installer, INSTALL_MS);
+    const program = code === 0 ? await installedProgram(input, host) : null;
+    if (program !== null) {
+      await retryBusy(() => NodeFSP.rm(input.installer, { force: true })).catch(() => undefined);
+    }
+    // Started under the lock: nobody else can open the new build before this knows whether it ran,
+    // and only one that never ran is undone. The new build waits for the lock (`isBeingReplaced`).
+    if (program !== null && (await started(program))) return;
+    if (ended && (await restored())) {
+      await lock.release();
+      // It finds the attempt at `handoff` with its own version, and says what happened.
+      if (!(await started(install.executable))) {
+        host.tell(input.texts.title, input.texts.notReopened);
+      }
+      return;
+    }
+    await lock
+      .write({
+        ...attempt!,
+        phase: "interrupted",
+        updated_ms: Date.now(),
+        message: input.texts.interrupted,
+      })
+      .catch(() => undefined);
+    await lock.release();
+    host.tell(input.texts.title, input.texts.notRestored);
+  }
+
+  function started(program: string): Promise<boolean> {
+    return host.start(program, input.switches).then(
       () => true,
       () => false,
     );
-    if (started) return;
-    return restore(await takeLock(journal));
   }
-  return restore(lock);
 
-  async function restore(held: LockedJournal): Promise<void> {
-    const whole = await undo().catch(() => false);
-    await NodeFSP.rm(input.installer, { force: true }).catch(() => undefined);
-    if (whole) {
-      await held.release();
-      // It finds the attempt at `handoff` with its own version, and says what happened.
-      return host.start(install.executable, input.switches);
+  async function restored(): Promise<boolean> {
+    const deadline = Date.now() + host.restoreMs;
+    for (;;) {
+      if (await undo().catch(() => false)) return true;
+      if (Date.now() >= deadline) return false;
+      await NodeTimersPromises.setTimeout(RESTORE_AGAIN_MS);
     }
-    await held.write({
-      ...attempt!,
-      phase: "interrupted",
-      updated_ms: Date.now(),
-      message: input.texts.interrupted,
-    });
-    await held.release();
-    host.tell(input.texts.notRestoredTitle, input.texts.notRestored);
   }
 
   async function undo(): Promise<boolean> {
@@ -174,12 +213,6 @@ export async function runHelper(input: HelperInput, host: HelperHost): Promise<v
   }
 }
 
-const withoutNodeMode = () => {
-  const env = { ...process.env };
-  delete env.ELECTRON_RUN_AS_NODE;
-  return env;
-};
-
 const isRunning = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -188,6 +221,14 @@ const isRunning = (pid: number) => {
     return false;
   }
 };
+
+async function gone(child: NodeChildProcess.ChildProcess, withinMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  child.once("exit", () => resolve(true));
+  const timer = setTimeout(() => resolve(false), withinMs);
+  return promise.finally(() => clearTimeout(timer));
+}
 
 function windowsHost(send: (message: HelperMessage) => void, released: Promise<void>): HelperHost {
   const ffi = loadKernel32();
@@ -199,32 +240,38 @@ function windowsHost(send: (message: HelperMessage) => void, released: Promise<v
     importKeys: importInstallerKeys,
     appExited: async (pid, withinMs) => {
       const deadline = Date.now() + withinMs;
-      // Past the deadline the installer closes it.
-      while (isRunning(pid) && Date.now() < deadline) {
+      while (isRunning(pid)) {
+        if (Date.now() >= deadline) return false;
         await NodeTimersPromises.setTimeout(POLL_MS);
       }
+      return true;
     },
+    restoreMs: RESTORE_MS,
     runInstaller: async (installer, withinMs) => {
-      const { promise, resolve, reject } = Promise.withResolvers<number | null>();
+      const { promise, resolve } = Promise.withResolvers<number | null>();
       const child = NodeChildProcess.spawn(installer, ["/S", "--updated"], {
         cwd: NodeOS.homedir(),
-        env: withoutNodeMode(),
+        env: electronEnv(process.env, false),
         detached: true,
         stdio: "ignore",
       });
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        // With its children: the old version's uninstaller must not still be deleting.
-        NodeChildProcess.spawn(
-          windowsSystem32Path(process.env, "taskkill.exe"),
-          ["/T", "/F", "/PID", String(child.pid)],
-          { stdio: "ignore", windowsHide: true },
-        ).once("error", () => child.kill());
-      }, withinMs);
-      child.once("error", reject);
-      child.once("exit", (code) => resolve(timedOut ? null : (code ?? 1)));
-      return promise.finally(() => clearTimeout(timer)).catch(() => 1);
+      child.once("error", () => resolve(1));
+      child.once("exit", (code) => resolve(code ?? 1));
+      if (child.pid === undefined) return { code: await promise, ended: true };
+      const tree = holdProcessTree(ffi, child.pid);
+      // One that cannot be watched must not start replacing anything.
+      const timer = setTimeout(() => resolve(null), tree === null ? 0 : withinMs);
+      const code = await promise;
+      clearTimeout(timer);
+      if (tree === null) {
+        child.kill();
+        return { code: null, ended: await gone(child, END_MS) };
+      }
+      try {
+        return { code, ended: code === 0 || (await tree.end(END_MS)) };
+      } finally {
+        tree.close();
+      }
     },
     probeVersion,
     endProcessesIn: (folder) => endProcessesIn(ffi, folder),
@@ -232,7 +279,7 @@ function windowsHost(send: (message: HelperMessage) => void, released: Promise<v
       const { promise, resolve, reject } = Promise.withResolvers<void>();
       const child = NodeChildProcess.spawn(program, [...switches], {
         cwd: NodeOS.homedir(),
-        env: withoutNodeMode(),
+        env: electronEnv(process.env, false),
         detached: true,
         stdio: "ignore",
       });

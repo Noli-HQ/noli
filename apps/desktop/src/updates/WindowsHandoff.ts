@@ -12,7 +12,7 @@ import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
 import { withoutAsar } from "./UpdateAsar.ts";
 import type { UpdateInstall } from "./UpdateChannel.ts";
-import { installError, type Replacement } from "./UpdateInstall.ts";
+import { failHandoff, installError, type Replacement } from "./UpdateInstall.ts";
 import {
   type Attempt,
   DOCS_URL,
@@ -20,7 +20,14 @@ import {
   type Journal,
   type LockedJournal,
 } from "./UpdateJournal.ts";
-import { HELPER_PROGRAM, listFiles, missingSpace } from "./WindowsInstall.ts";
+import {
+  electronEnv,
+  HELPER_PROGRAM,
+  HELPER_SCRIPT,
+  listFiles,
+  missingSpace,
+  retryBusy,
+} from "./WindowsInstall.ts";
 import type { AppMessage, HelperMessage } from "./WindowsUpdateHelper.ts";
 
 const PREPARE_MS = 60_000;
@@ -58,7 +65,7 @@ export async function placeInstaller(
     journal.path,
     `${INSTALLER_PREFIX}${NodeCrypto.randomBytes(6).toString("hex")}.exe`,
   );
-  await NodeFSP.rename(staged, path);
+  await retryBusy(() => NodeFSP.rename(staged, path));
   return { path, discard: () => NodeFSP.rm(path, { force: true }) };
 }
 
@@ -76,16 +83,9 @@ export interface HelperHandover {
   readonly arch: string;
 }
 
-/** The helper's script inside the backup: this bundle's own folder, seen from there. */
-const helperScript = (install: UpdateInstall, backup: string) =>
-  NodePath.join(
-    backup,
-    NodePath.relative(install.root, NodePath.join(__dirname, "updates", "WindowsUpdateHelper.cjs")),
-  );
-
 /**
  * Starts the helper and returns once it holds the journal's lock: the app may quit then. On any
- * failure nothing was replaced; the helper is gone, the attempt cleared, and the app stays open.
+ * failure nothing was replaced, the app stays open, and the attempt is cleared or left for review.
  */
 export async function handOver(input: HelperHandover): Promise<void> {
   const { attempt, install, journal } = input;
@@ -93,12 +93,14 @@ export async function handOver(input: HelperHandover): Promise<void> {
   const program = NodePath.join(backup, HELPER_PROGRAM);
   const original = NodePath.join(backup, NodePath.basename(install.executable));
   let child: NodeChildProcess.ChildProcess | undefined;
+  /** This app's lock, until the helper is told to take it. */
+  let held: LockedJournal | null = input.lock;
   try {
     await NodeFSP.link(original, program).catch(() => NodeFSP.copyFile(original, program));
-    const helper = NodeChildProcess.spawn(program, [helperScript(install, backup)], {
+    const helper = NodeChildProcess.spawn(program, [NodePath.join(backup, HELPER_SCRIPT)], {
       // Not the install folder: a process that sits in it keeps Windows from removing it.
       cwd: journal.path,
-      env: { ...input.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: electronEnv(input.env, true),
       detached: true,
       windowsHide: true,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -107,6 +109,7 @@ export async function handOver(input: HelperHandover): Promise<void> {
     const next = answers(helper);
     const send = (message: AppMessage) => helper.send(message);
     const notRestored = msg`The update to Noli ${{ version: attempt.to_version }} failed, and Noli could not put the previous version back. A copy of it is in ${{ path: backup }}. Steps: ${{ guide: DOCS_URL }}`;
+    const notReopened = msg`The update to Noli ${{ version: attempt.to_version }} failed. Your previous version is back, but it did not open. Open Noli again.`;
     send({
       type: "start",
       input: {
@@ -122,30 +125,37 @@ export async function handOver(input: HelperHandover): Promise<void> {
           interrupted: m(
             msg("The installer did not finish, and Noli could not put the previous version back."),
           ),
-          notRestoredTitle: m(msg("Noli could not finish an update")),
+          title: m(msg("Noli could not finish an update")),
           notRestored: m(notRestored),
+          notReopened: m(notReopened),
         },
       },
     });
     await next("ready", PREPARE_MS);
-    await input.lock.release();
+    await held.release();
+    held = null;
     send({ type: "take" });
     await next("locked", TAKE_OVER_MS);
     helper.disconnect();
     helper.unref();
   } catch (error) {
     if (child !== undefined) await end(child);
-    const lock = await journal.lockExisting().catch(() => null);
-    if (lock !== null) {
-      // A Noli that started in between may have taken the attempt for its own review.
-      const current = await lock.read().catch(() => null);
-      if (current?.id === attempt.id && current.phase === "handoff") {
-        await lock.complete(current, true).catch(() => undefined);
-      }
-      await lock.release();
-    }
     const detail = error instanceof Error ? error.message : String(error);
-    throw installError("install", m(msg`Could not start the update: ${{ detail }}`));
+    const failed = installError("install", m(msg`Could not start the update: ${{ detail }}`));
+    held ??= await journal.lockExisting().catch(() => null);
+    // Without the lock the attempt stays, and so do new installs' refusal.
+    if (held === null) throw installError(failed.stage, failed.message, true, attempt);
+    try {
+      // A Noli that started in between may have taken the attempt for its own review.
+      const current = await held.read();
+      if (current?.id !== attempt.id) throw failed;
+      if (current.phase !== "handoff") {
+        throw installError(failed.stage, failed.message, true, current);
+      }
+      throw await failHandoff(held, attempt, failed, true);
+    } finally {
+      await held.release();
+    }
   }
 }
 

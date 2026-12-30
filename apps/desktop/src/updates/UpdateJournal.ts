@@ -11,6 +11,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
 import { syncDir, syncFile } from "@noli/shared/fsync";
@@ -272,7 +273,8 @@ export class Journal {
         0o600,
       );
     } catch (error) {
-      if (windows && isErrno(error, "EBUSY", "EPERM", "EACCES")) {
+      // A sharing violation. Anything else is a folder that cannot be used, not a second Noli.
+      if (windows && isErrno(error, "EBUSY")) {
         throw new JournalError({
           code: "EWOULDBLOCK",
           message: m(msg("Another Noli process owns this installation's update.")),
@@ -489,9 +491,7 @@ export class LockedJournal {
           await syncFile(prepared);
         }
       } else {
-        await this.journal.bundleWork(() =>
-          cloneBundle(attempt.install_path, prepared, this.journal.platform),
-        );
+        await cloneBundle(attempt.install_path, prepared, this.journal.platform);
       }
       await syncDir(preparing);
       await retryBusy(() => NodeFSP.rename(preparing, dir));
@@ -554,7 +554,7 @@ export class LockedJournal {
         );
       }
     }
-    await NodeFSP.unlink(NodePath.join(this.journal.path, "attempt.json"));
+    await retryBusy(() => NodeFSP.unlink(NodePath.join(this.journal.path, "attempt.json")));
     await syncDir(this.journal.path);
     await this.pruneEmpty();
   }
@@ -590,32 +590,49 @@ export const journalData = (
 ): string =>
   platform === "win32" && env.LOCALAPPDATA ? NodePath.join(env.LOCALAPPDATA, "noli") : userData;
 
+/** The helper lets go of the lock right after it started the new build. */
+const STARTED_MS = 10_000;
+
 /**
  * True while a helper replaces the Windows install this program belongs to. Its files are changing
  * then, and a backend started now could migrate data that a failed install still has to leave alone.
  */
-export async function isBeingReplaced(executablePath: string, data: string): Promise<boolean> {
-  const executable = await NodeFSP.realpath(executablePath);
+export async function isBeingReplaced(
+  executablePath: string,
+  data: string,
+  version: string,
+  { platform = "win32" as NodeJS.Platform, startedMs = STARTED_MS } = {},
+): Promise<boolean> {
+  const executable = await NodeFSP.realpath(executablePath).catch(() =>
+    NodePath.resolve(executablePath),
+  );
   const install: UpdateInstall = {
     package: "nsis",
     root: NodePath.dirname(executable),
     executable,
   };
-  const journal = Journal.for(install, data, "win32");
+  const journal = Journal.for(install, data, platform);
   const attempt = await journal?.read().catch(() => null);
   if (journal === null || attempt?.phase !== "handoff") return false;
-  try {
-    await (await journal.lockExisting()).release();
-    return false;
-  } catch (error) {
-    return isJournalError(error) && error.code === "EWOULDBLOCK";
+  const deadline = Date.now() + (attempt.to_version === version ? startedMs : 0);
+  for (;;) {
+    try {
+      await (await journal.lockExisting()).release();
+      return false;
+    } catch (error) {
+      if (!isJournalError(error) || error.code !== "EWOULDBLOCK") return false;
+      if (Date.now() >= deadline) return true;
+      await NodeTimersPromises.setTimeout(100);
+    }
   }
 }
 
 /** `ditto` keeps the bundle's signature, extended attributes and links. */
 async function cloneBundle(from: string, to: string, platform: NodeJS.Platform): Promise<void> {
   if (platform !== "darwin") {
-    await NodeFSP.cp(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true });
+    await withoutAsar(() =>
+      NodeFSP.cp(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true }),
+    );
     return;
   }
   await execFile("/usr/bin/ditto", [from, to]).catch((error: Error) => {

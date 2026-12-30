@@ -298,7 +298,14 @@ export async function locateNsis(
     installLocation(),
     accessible(uninstaller, NodeFS.constants.F_OK),
   ]);
-  if (missing !== null || location === null || windowsPathKey(location) !== windowsPathKey(root)) {
+  // The profile may sit behind a junction, which `root` above no longer shows.
+  const registered =
+    location === null ? null : await NodeFSP.realpath(location).catch(() => location);
+  if (
+    missing !== null ||
+    registered === null ||
+    windowsPathKey(registered) !== windowsPathKey(root)
+  ) {
     return { install, access: "not-installed" };
   }
   // Windows' access(2) reads only a file attribute; creating a file asks the folder's own rules.

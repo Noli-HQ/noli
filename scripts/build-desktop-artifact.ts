@@ -2909,6 +2909,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       guid: WINDOWS_INSTALLER_GUID,
       differentialPackage: true,
       include: "apps/desktop/resources/installer.nsh",
+      // For electron-updater. Added after signing, it would miss from the list the update checks.
+      packElevateHelper: false,
     };
     const winConfig: Record<string, unknown> = {
       target: [target],

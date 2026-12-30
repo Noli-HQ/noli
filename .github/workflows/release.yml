@@ -726,6 +726,12 @@ jobs:
             --wsl-runtime "$RUNNER_TEMP/linux/noli-$VERSION-linux-$ARCH.tar.gz"
           mkdir -p "$RUNNER_TEMP/out"
           mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_${ARCH}-setup.exe" "$RUNNER_TEMP/out/"
+      # Before the older installer, whose build replaces the web client this packs.
+      - name: Build the headless archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --target "win-$ARCH"
+          node scripts/build-cli-archive.ts --platform win --arch "$ARCH" --version "$VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/out"
       - name: Build the older installer that windows-check updates from
         run: |
           # Noli's rule, as on Linux: the highest lower stable tag if its app updates itself on Windows, else this source at 0.0.0.
@@ -771,11 +777,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-      - name: Build the headless archive
-        run: |
-          node apps/server/scripts/cli.ts build-exe --target "win-$ARCH"
-          node scripts/build-cli-archive.ts --platform win --arch "$ARCH" --version "$VERSION" \
-            --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         with:
           name: payloads-windows-${{ matrix.arch }}
@@ -856,6 +857,12 @@ jobs:
           name: update-qualification-${{ matrix.target }}
           path: qualification/update-qualification.json
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: update-qualification-failure-${{ matrix.target }}
+          path: qualification
+          if-no-files-found: ignore
       - name: Install the app
         run: |
           MSYS_NO_PATHCONV=1 "./payloads/Noli_${VERSION}_${ARCH}-setup.exe" /S

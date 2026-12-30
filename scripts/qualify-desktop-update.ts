@@ -32,7 +32,7 @@ import {
   type WindowsFileList,
   windowsUninstallerName,
 } from "@noli/shared/windowsInstaller";
-import { windowsPowerShellPath } from "@noli/shared/windowsSystem";
+import { windowsPowerShellPath, windowsSystem32Path } from "@noli/shared/windowsSystem";
 
 import { run as updateManifest } from "./update-manifest.ts";
 
@@ -625,6 +625,8 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
   const folder = NodePath.join(process.env.LOCALAPPDATA!, "Programs", "noli");
   const program = NodePath.join(folder, "Noli.exe");
   const local = NodePath.join(root, "local");
+  // Cleanup removes only an install this run made, never one the user has.
+  let ours = false;
   // The app keys its journal by the install folder in one letter case.
   const key = () =>
     NodeCrypto.createHash("sha256")
@@ -632,14 +634,24 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
       .digest()
       .subarray(0, 8)
       .toString("hex");
-  const powershell = async (command: string) =>
+  const powershell = async (command: string, timeout = 60_000) =>
     (
       await execFile(
         windowsPowerShellPath(process.env),
         ["-NoProfile", "-NonInteractive", "-Command", command],
-        { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+        { timeout, maxBuffer: 16 * 1024 * 1024 },
       )
     ).stdout.trim();
+  /** The installer the helper runs. Not through PowerShell, which takes seconds to start. */
+  const installerPid = async () => {
+    const { stdout } = await execFile(windowsSystem32Path(process.env, "tasklist.exe"), [
+      "/FO",
+      "CSV",
+      "/NH",
+    ]);
+    const pid = /^"installer-[0-9a-f]+\.exe","(\d+)"/im.exec(stdout)?.[1];
+    return pid === undefined ? undefined : Number(pid);
+  };
   const json = async <T>(command: string): Promise<ReadonlyArray<T>> => {
     const out = await powershell(`ConvertTo-Json -Compress -InputObject @(${command})`);
     return out === "" ? [] : (JSON.parse(out) as ReadonlyArray<T>);
@@ -687,11 +699,12 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
     },
     async install() {
       NodeAssert.ok(await gone(folder), `${folder} exists: Noli is installed on this machine`);
+      ours = true;
       await run(old, ["/S"]);
       await NodeFSP.access(program);
     },
     launch: (log, env) => spawnLogged(program, DEVTOOLS_SWITCHES, root, env, log),
-    owned: async () => [...(await processes()).pids],
+    owned: async () => (ours ? [...(await processes()).pids] : []),
     async main(excluded) {
       const { owned, pids } = await processes();
       return owned.find(
@@ -739,6 +752,7 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
       return found;
     },
     async sabotage(how) {
+      const installer = await until("the installer to start", installerPid, 300_000, 50);
       // The old version is gone and the new one is not there yet.
       await until(
         "the old version to be removed",
@@ -747,12 +761,7 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
         5,
       );
       if (how === "interrupted") {
-        const { all } = await processes();
-        const installer = all.find((entry) =>
-          /\\installer-[0-9a-f]+\.exe$/i.test(entry.ExecutablePath ?? ""),
-        );
-        NodeAssert.ok(installer, "No installer runs");
-        process.kill(installer.ProcessId);
+        process.kill(installer);
         return;
       }
       // One file the installer cannot write: it retries, gives up on it, and reports success.
@@ -763,23 +772,23 @@ function windowsHost({ root, home, noliHome, old }: Scratch): Host {
         O_CREAT | O_RDWR | EXCLUSIVE_OPEN,
       );
       await held.write("damaged");
-      await until(
-        "the installer to end",
-        async () =>
-          (await processes()).all.some((entry) =>
-            /\\installer-[0-9a-f]+\.exe$/i.test(entry.ExecutablePath ?? ""),
-          )
-            ? undefined
-            : true,
-        300_000,
-      ).finally(() => held.close());
+      try {
+        const code = await powershell(
+          `$p = Get-Process -Id ${installer}; $null = $p.Handle; $p.WaitForExit(); $p.ExitCode`,
+          600_000,
+        );
+        NodeAssert.equal(code, "0", "The installer noticed the damage, so this proves nothing");
+      } finally {
+        await held.close();
+      }
     },
     async remove() {
+      if (!ours) return;
       const uninstaller = NodePath.join(folder, windowsUninstallerName("Noli.exe"));
       if (await gone(uninstaller)) return;
       await run(uninstaller, ["/S"]);
       // It copies itself elsewhere and returns at once.
-      await until("Noli to be uninstalled", async () => (await gone(program)) || undefined);
+      await until("Noli to be uninstalled", async () => (await gone(folder)) || undefined);
     },
     async extra() {
       return {
@@ -832,6 +841,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
     { code: "ENOENT" },
     "The report already exists",
   );
+  await NodeFSP.mkdir(NodePath.dirname(reportPath), { recursive: true });
 
   // A short root keeps the server's Unix socket paths under the length limit. macOS reports
   // resolved paths, and its /tmp is a link.
@@ -1040,6 +1050,13 @@ async function qualify(target: UpdateTarget): Promise<void> {
       NOLI_UPDATE_QUALIFICATION_PUBKEY: key.wrapped,
     };
 
+    const journalEntries = async () =>
+      (await NodeFSP.readdir(host.journal).catch(() => [])).filter(
+        (name) => name !== "install.lock",
+      );
+    /** Backups of updates that failed on purpose and were dismissed. */
+    let kept: ReadonlyArray<string> = [];
+
     /** Waits for the baseline to offer the release, from the qualification feed. */
     const awaitOffer = (session: DevTools) =>
       until(
@@ -1072,6 +1089,11 @@ async function qualify(target: UpdateTarget): Promise<void> {
       await session.evaluate(`window.desktopBridge.updates.install(${JSON.stringify(offer.id)})`);
       await sabotaged;
       const reopened = await until("the old app to reopen", () => host.main(oldPid), 300_000);
+      // The app the helper opened must notice by itself what happened.
+      await until("the reopened app to record the failed update", async () => {
+        const text = await NodeFSP.readFile(NodePath.join(host.journal, "attempt.json"), "utf8");
+        return (JSON.parse(text) as { phase: string }).phase === "interrupted" || undefined;
+      });
       await stopOwned(reopened);
       NodeAssert.deepEqual(await host.snapshot(), before, "The old version is not back as it was");
       const log = NodePath.join(root, "recovered.log");
@@ -1089,8 +1111,9 @@ async function qualify(target: UpdateTarget): Promise<void> {
         `window.desktopBridge.updates.resolveRecovery(${JSON.stringify(view.recovery?.attemptId)})`,
       );
       await stopOwned(await host.main());
-      // Dismissing keeps the backup, which the checks below would take for a journal of theirs.
-      await NodeFSP.rm(host.journal, { recursive: true, force: true });
+      // Dismissing keeps the backup, and the next update must work beside it.
+      kept = await journalEntries();
+      NodeAssert.equal(kept.length, 1, `The dismissed update left ${kept.join(", ")}`);
       [apiRequests, manifestRequests, payloadRequests] = [0, 0, 0];
       console.log(`A failed install (${how}) was undone, and the app can update again`);
     };
@@ -1119,11 +1142,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
       "Discovery did not use the qualification feed",
     );
     NodeAssert.equal(payloadRequests, 0, "Discovery must not fetch the payload");
-    await NodeAssert.rejects(
-      NodeFSP.stat(host.journal),
-      { code: "ENOENT" },
-      "Discovery wrote a journal",
-    );
+    NodeAssert.deepEqual(await journalEntries(), kept, "Discovery wrote a journal");
 
     const input = await host.input(session);
     const baselinePid = await until("baseline main process", () => host.main(), 60_000);
@@ -1222,11 +1241,10 @@ async function qualify(target: UpdateTarget): Promise<void> {
         if (attempt !== null && RECOVERY_PHASES.includes(attempt.phase)) {
           throw new Fatal(`The update needs recovery (${attempt.phase}): ${attempt.message}`);
         }
-        const present = await NodeFSP.stat(host.journal).then(
-          () => true,
-          () => false,
-        );
-        if (present) throw new Error(`journal phase ${attempt?.phase ?? "(none)"}`);
+        const left = (await journalEntries()).filter((name) => !kept.includes(name));
+        if (left.length > 0) {
+          throw new Error(`journal phase ${attempt?.phase ?? "(none)"}: ${left.join(", ")}`);
+        }
         return true;
       },
       240_000,

@@ -111,6 +111,11 @@ export class DesktopUpdates extends Context.Service<
     readonly check: Effect.Effect<DesktopUpdateView, DesktopUpdatesError>;
     /** Accepts once the install is admitted; progress is published as state. */
     readonly install: (offerId: string) => Effect.Effect<DesktopUpdateInstallResult>;
+    /**
+     * An update is replacing this install right now, so the app must quit before a backend starts.
+     * Looked up once: the updater takes the same lock afterwards, and would read as a second Noli.
+     */
+    readonly beingReplaced: Effect.Effect<boolean>;
     readonly resolveRecovery: (
       attemptId: string,
     ) => Effect.Effect<DesktopUpdateView, DesktopUpdatesError>;
@@ -124,8 +129,8 @@ export class DesktopUpdates extends Context.Service<
   }
 >()("@noli/desktop/updates/DesktopUpdates") {}
 
-/** Checked before a backend starts; only a Windows install is replaced while the app is closed. */
-export const isInstallBeingReplaced = Effect.gen(function* () {
+/** Only a Windows install is replaced while the app is closed. */
+const isInstallBeingReplaced = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   if (environment.platform !== "win32" || !environment.isPackaged) return false;
   const path = yield* Path.Path;
@@ -133,7 +138,11 @@ export const isInstallBeingReplaced = Effect.gen(function* () {
   const userData = resolveUserDataPath(path, environment);
   const executablePath = yield* HostProcess.ExecutablePath;
   return yield* Effect.promise(() =>
-    isBeingReplaced(executablePath, journalData(environment.platform, env, userData)),
+    isBeingReplaced(
+      executablePath,
+      journalData(environment.platform, env, userData),
+      environment.appVersion,
+    ),
   );
 }).pipe(Effect.withSpan("DesktopUpdates.isInstallBeingReplaced"));
 
@@ -172,6 +181,12 @@ export const layer = Layer.effect(
     const argv = yield* HostProcess.Arguments;
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     const version = environment.appVersion;
+    const beingReplaced = yield* Effect.cached(
+      isInstallBeingReplaced.pipe(
+        Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+        Effect.provideService(Path.Path, path),
+      ),
+    );
     const journalFolder = journalData(
       environment.platform,
       env,
@@ -529,6 +544,7 @@ export const layer = Layer.effect(
     });
 
     const start = Effect.gen(function* () {
+      if (yield* beingReplaced) return;
       const policy = yield* managedPolicy.read.pipe(Effect.result);
       const offReason =
         policy._tag === "Failure"
@@ -683,6 +699,7 @@ export const layer = Layer.effect(
       getState: Effect.sync(() => state.view),
       check,
       install,
+      beingReplaced,
       resolveRecovery: Effect.fn("DesktopUpdates.resolveRecovery")(function* (attemptId) {
         return yield* resolveRecovery(state, config?.journal ?? null, attemptId);
       }),

@@ -28,6 +28,9 @@ const REG_TIMEOUT_MS = 15_000;
 const BUSY_RETRIES = 20;
 const BUSY_WAIT_MS = 250;
 const SERVER_ENTRY = "resources/server.asar/apps/server/dist/bin.mjs";
+/** The helper's script in an install, and so in its backup. */
+export const HELPER_SCRIPT =
+  "resources/app.asar/apps/desktop/dist-electron/updates/WindowsUpdateHelper.cjs";
 export const PROBE_TIMEOUT_MS = 60_000;
 
 const isBusy = (error: unknown) =>
@@ -96,6 +99,14 @@ export async function readInstallLocation(): Promise<string | null> {
   }
 }
 
+/** The environment for an Electron program, started as Node or as the app. */
+export function electronEnv(env: NodeJS.ProcessEnv, asNode: boolean): NodeJS.ProcessEnv {
+  // Windows ignores the case of these names; a copy of `process.env` does not.
+  const dropped = ["ELECTRON_RUN_AS_NODE", ...(asNode ? ["ELECTRON_NO_ASAR", "NODE_OPTIONS"] : [])];
+  const kept = Object.entries(env).filter(([name]) => !dropped.includes(name.toUpperCase()));
+  return { ...Object.fromEntries(kept), ...(asNode ? { ELECTRON_RUN_AS_NODE: "1" } : {}) };
+}
+
 async function sha256(path: string): Promise<string> {
   const hash = NodeCrypto.createHash("sha256");
   for await (const chunk of NodeFS.createReadStream(path)) hash.update(chunk as Buffer);
@@ -151,6 +162,8 @@ export async function restoreFolder(backup: string, root: string): Promise<boole
   for (const path of changed) {
     const target = NodePath.join(root, path);
     await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
+    // The newer version may have a folder where this one has a file.
+    await retryBusy(() => NodeFSP.rm(target, { recursive: true, force: true }));
     await retryBusy(() => NodeFSP.copyFile(NodePath.join(backup, path), target));
   }
   const left = await compareFolders(backup, root);
@@ -196,7 +209,7 @@ export async function probeVersion(root: string, program: string): Promise<strin
     [NodePath.join(root, SERVER_ENTRY), "--version"],
     {
       cwd: NodeOS.homedir(),
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", NO_COLOR: "1" },
+      env: { ...electronEnv(process.env, true), NO_COLOR: "1" },
       timeout: PROBE_TIMEOUT_MS,
       windowsHide: true,
     },

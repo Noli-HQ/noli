@@ -227,6 +227,7 @@
   "0c2702271118dd0b": ["Could not dismiss the interrupted update: ", ["detail"]],
   "38a233541ace7fb1": ["Not enough free disk space for this update. Free at least ", ["megabytes"], " MB more."],
   "f9c60ef8db39ba35": ["The update to Noli ", ["version"], " failed, and Noli could not put the previous version back. A copy of it is in ", ["path"], ". Steps: ", ["guide"]],
+  "8676888b9209e154": ["The update to Noli ", ["version"], " failed. Your previous version is back, but it did not open. Open Noli again."],
   "2c5f64cea5de9728": "The installer did not finish, and Noli could not put the previous version back.",
   "9701ebb7963d763c": "Noli could not finish an update",
   "c329a0b647fd4d9f": ["Could not start the update: ", ["detail"]]
