@@ -1762,7 +1762,11 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "noli-updates",
     title: msg("Noli updates"),
     to: "/settings/connections",
-    searchTerms: [msg("check for updates update all machines version upgrade release")],
+    searchTerms: [
+      msg(
+        "check for software updates automatically update all machines version upgrade release install method",
+      ),
+    ],
   },
   {
     id: "linked-environments",
