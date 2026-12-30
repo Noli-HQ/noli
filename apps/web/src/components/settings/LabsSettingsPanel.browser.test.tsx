@@ -1,5 +1,7 @@
+import { AuthOrchestrationReadScope, type AuthSessionState } from "@noli/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { FriendsAction, FriendsState } from "@noli/contracts/friends";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Exit from "effect/Exit";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -80,6 +82,10 @@ vi.mock(import("~/confirmDialog"), () => ({
   },
 }));
 
+import {
+  classifyFriendsShutdownEnvironments,
+  classifyFriendsShutdownSessions,
+} from "~/state/friends";
 import { FriendsRow } from "./LabsSettingsPanel";
 
 const ENV_A = "env-a" as EnvironmentId;
@@ -220,5 +226,47 @@ describe("LabsSettingsPanel FriendsRow shutdown safety", () => {
       { environmentId: ENV_A, input: { type: "disable" } },
     ]);
     expect(mocks.updateCalls).toEqual([{ friendsEnabled: false }]);
+  });
+
+  it("treats connected machines with unresolved serverConfig or pending sessions as loading", () => {
+    const envs = [
+      { label: "Unloaded", connection: { phase: "connected" }, serverConfig: null },
+      {
+        label: "FriendsHost",
+        connection: { phase: "connected" },
+        serverConfig: { environment: { capabilities: { friends: true } } },
+      },
+      {
+        label: "NoFriends",
+        connection: { phase: "connected" },
+        serverConfig: { environment: { capabilities: { friends: false } } },
+      },
+      { label: "Offline", connection: { phase: "offline" }, serverConfig: null },
+    ];
+    const envResult = classifyFriendsShutdownEnvironments(true, envs);
+    expect(envResult.unresolvedConfigLabels).toEqual(["Unloaded"]);
+    expect(envResult.supported.map((e) => e.label)).toEqual(["FriendsHost"]);
+    expect(classifyFriendsShutdownEnvironments(false, envs)).toEqual({
+      supported: [],
+      unresolvedConfigLabels: [],
+    });
+
+    const session = (scopes: ReadonlyArray<string>): AuthSessionState =>
+      ({
+        authenticated: true,
+        scopes,
+      }) as unknown as AuthSessionState;
+    const sessionResult = classifyFriendsShutdownSessions([
+      { env: { label: "Loading" }, session: AsyncResult.initial() },
+      { env: { label: "Denied" }, session: AsyncResult.success(session([])) },
+      { env: { label: "Failed" }, session: AsyncResult.fail("network") },
+      {
+        env: { label: "Readable" },
+        session: AsyncResult.success(session([AuthOrchestrationReadScope])),
+      },
+    ]);
+    expect(sessionResult.loadingLabels).toEqual(["Loading"]);
+    expect(sessionResult.failedLabels).toEqual(["Failed"]);
+    expect(sessionResult.readable.map((e) => e.label)).toEqual(["Readable"]);
   });
 });

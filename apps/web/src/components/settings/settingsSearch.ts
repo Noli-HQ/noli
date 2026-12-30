@@ -254,7 +254,7 @@ const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right
     keybindingCommand: command,
     searchTerms: [
       command,
-      ...(command === "thread.shareFriend" ? ["friends"] : []),
+      ...(command === "thread.shareFriend" ? [SETTINGS_SECTION_LABELS["/settings/friends"]] : []),
       ...defaultKeys,
     ],
     secondary: true,

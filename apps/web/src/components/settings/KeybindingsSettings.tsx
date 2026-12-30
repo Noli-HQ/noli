@@ -1523,7 +1523,9 @@ function useKeybindingCatalog() {
     commandOptions: friendsEnabled
       ? commandOptions
       : commandOptions.filter((command) => command !== "thread.shareFriend"),
-    allRows,
+    allRows: friendsEnabled
+      ? allRows
+      : allRows.filter((row) => row.command !== "thread.shareFriend"),
   };
 }
 
