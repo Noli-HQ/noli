@@ -231,6 +231,46 @@
       "types": "./src/brand/glyphs.ts",
       "import": "./src/brand/glyphs.ts"
     },
+    "./brand/machineGlyphs/glyph": {
+      "types": "./src/brand/machineGlyphs/glyph.ts",
+      "import": "./src/brand/machineGlyphs/glyph.ts"
+    },
+    "./brand/machineGlyphs/hardware": {
+      "types": "./src/brand/machineGlyphs/hardware.ts",
+      "import": "./src/brand/machineGlyphs/hardware.ts"
+    },
+    "./brand/machineGlyphs/systems": {
+      "types": "./src/brand/machineGlyphs/systems.ts",
+      "import": "./src/brand/machineGlyphs/systems.ts"
+    },
+    "./brand/machineGlyphs/linux": {
+      "types": "./src/brand/machineGlyphs/linux.ts",
+      "import": "./src/brand/machineGlyphs/linux.ts"
+    },
+    "./brand/machineGlyphs/virtual": {
+      "types": "./src/brand/machineGlyphs/virtual.ts",
+      "import": "./src/brand/machineGlyphs/virtual.ts"
+    },
+    "./brand/machineGlyphs/clouds": {
+      "types": "./src/brand/machineGlyphs/clouds.ts",
+      "import": "./src/brand/machineGlyphs/clouds.ts"
+    },
+    "./brand/machineGlyphs/makers": {
+      "types": "./src/brand/machineGlyphs/makers.ts",
+      "import": "./src/brand/machineGlyphs/makers.ts"
+    },
+    "./brand/machineGlyphs/roles": {
+      "types": "./src/brand/machineGlyphs/roles.ts",
+      "import": "./src/brand/machineGlyphs/roles.ts"
+    },
+    "./brand/machineGlyphs/fun": {
+      "types": "./src/brand/machineGlyphs/fun.ts",
+      "import": "./src/brand/machineGlyphs/fun.ts"
+    },
+    "./brand/machineGlyphs/mobile": {
+      "types": "./src/brand/machineGlyphs/mobile.ts",
+      "import": "./src/brand/machineGlyphs/mobile.ts"
+    },
     "./brand/meter": {
       "types": "./src/brand/meter.ts",
       "import": "./src/brand/meter.ts"

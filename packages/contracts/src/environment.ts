@@ -190,6 +190,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Opens Windows drive paths (`C:/x`): on Windows, and on Linux under WSL. Older servers omit it. */
   windowsDrivePaths: Schema.optionalKey(Schema.Boolean),
   environmentIcon: Schema.optionalKey(Schema.Boolean),
+  /** Settings accept any `MachineIconId` and `environmentBadge`; older servers take the seven kinds. */
+  machineIcons: Schema.optionalKey(Schema.Boolean),
   /** Settings accept `environmentName`, and the descriptor's label follows it live. */
   environmentName: Schema.optionalKey(Schema.Boolean),
   /** Subscribe to command output only when advertised; older servers never send it. */

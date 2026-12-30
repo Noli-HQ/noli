@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineBadge, resolveMachineIcon } from "@noli/contracts/server";
 import {
   pullRequestRoutingConnectionKey,
   pullRequestRoutingPermissionFor,
@@ -92,7 +92,8 @@ export function PullRequestRoutingSettings({
       {environments.map((environment) => (
         <EnvironmentRow
           key={environment.environmentId}
-          kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+          kind={resolveMachineIcon(environment.serverConfig)}
+          badge={resolveMachineBadge(environment.serverConfig)}
           label={environment.label}
           subtitle={<EnvironmentTransportLabel environment={environment} />}
         >

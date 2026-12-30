@@ -27,6 +27,9 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const PreferenceFields = {
   environmentName: ServerSettings.fields.environmentName,
+  /** Absent from older servers, like the badge. */
+  environmentIcon: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  environmentBadge: Schema.optionalKey(Schema.NullOr(Schema.String)),
   defaultThreadEnvMode: ServerSettings.fields.defaultThreadEnvMode,
   newWorktreesStartFromOrigin: ServerSettings.fields.newWorktreesStartFromOrigin,
   backgroundActivity: Schema.Struct({ profile: BackgroundActivityProfileSelection }),
@@ -90,6 +93,16 @@ const EnvironmentPreferencesTool = Tool.make("noli_environment_preferences_updat
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     environmentName: ServerSettingsPatch.fields.environmentName,
+    environmentIcon: Schema.optionalKey(
+      Schema.NullOr(Schema.String).annotate({
+        description: "Machine icon id, e.g. `rack`, `thinkpad`, `cat`. null detects it.",
+      }),
+    ),
+    environmentBadge: Schema.optionalKey(
+      Schema.NullOr(Schema.String).annotate({
+        description: "OS badge id, e.g. `ubuntu`, or `none`. null detects it.",
+      }),
+    ),
     defaultThreadEnvMode: ServerSettingsPatch.fields.defaultThreadEnvMode,
     newWorktreesStartFromOrigin: ServerSettingsPatch.fields.newWorktreesStartFromOrigin,
     backgroundActivity: Schema.optionalKey(Schema.Struct({ profile: BackgroundActivityProfile })),

@@ -5,12 +5,14 @@ import {
   type AuthEnvironmentScope,
 } from "@noli/contracts/auth";
 import { FLEET_REPLICA_PATH } from "@noli/contracts/fleet";
+import { MachineLook } from "@noli/contracts/machineIcons";
 import {
   MeshCommand,
   MeshOpenInEditorInput,
   MeshOpenTerminalInput,
   MeshOpenRouteInput,
   MeshSessionRequest,
+  MESH_LOOK_PATH,
   MeshUpdateRequest,
   meshServedProtocolVersions,
   meshUpdateRunning,
@@ -71,12 +73,13 @@ const LINK_SIGN_IN_PATHS: Record<string, true> = {
 };
 
 /**
- * What this server grants on a controller's Mesh identity alone: a session, an update, fleet
- * replication, and a peer link's approval and token. A forwarded connection never reaches them,
+ * What this server grants on a controller's Mesh identity alone: a session, its look, an update,
+ * fleet replication, and a peer link's approval and token. A forwarded connection never reaches them,
  * since anything that can open the controller's loopback port carries that identity.
  */
 const IDENTITY_ONLY_PATHS: ReadonlySet<string> = new Set([
   Mesh.MESH_SESSION_PATH,
+  MESH_LOOK_PATH,
   Mesh.MESH_UPDATE_PATH,
   FLEET_REPLICA_PATH,
   "/oauth/mcp/decision",
@@ -120,6 +123,7 @@ export const layerIngressGate = HttpRouter.middleware(
 
 const decodeUpdateRequest = Schema.decodeUnknownOption(Schema.fromJsonString(MeshUpdateRequest));
 const decodeSessionRequest = Schema.decodeUnknownEffect(MeshSessionRequest);
+const decodeLook = Schema.decodeUnknownEffect(MachineLook);
 
 /**
  * The paired controller's side of "no second code": its helper-authenticated stream asks for the
@@ -138,7 +142,9 @@ export const layerSessionRoute = HttpRouter.add(
     if (Option.isNone(peer) || peer.value.forwarded === true) return notFound;
     const protocolVersions = meshServedProtocolVersions();
     const asked = yield* request.json.pipe(Effect.flatMap(decodeSessionRequest), Effect.option);
-    if (Option.isSome(asked)) {
+    if (Option.isNone(asked)) {
+      yield* (yield* MeshPresence.MeshPresence).observe(peer.value.controllerId, undefined);
+    } else {
       // Presentation only: the kind never changes what the session may do.
       yield* (yield* MeshPresence.MeshPresence).observe(peer.value.controllerId, {
         kind: asked.value.clientKind,
@@ -169,6 +175,7 @@ export const layerSessionRoute = HttpRouter.add(
             protocolVersions,
             serverVersion: packageJson.version,
             ...(forwardedGuard ? { forwardedGuard: true } : {}),
+            machineLook: true,
           } satisfies MeshSessionGrant,
           { headers: NO_STORE },
         ),
@@ -179,6 +186,22 @@ export const layerSessionRoute = HttpRouter.add(
         ),
       ),
     );
+  }),
+);
+
+/** The icon and badge a controller shows for itself. It never touches the controller's session. */
+export const layerLookRoute = HttpRouter.add(
+  "POST",
+  MESH_LOOK_PATH,
+  Effect.gen(function* () {
+    const ingress = yield* MeshIngress.MeshIngress;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const peer = ingress.peerOf(request);
+    if (Option.isNone(peer) || peer.value.forwarded === true) return notFound;
+    const look = yield* request.json.pipe(Effect.flatMap(decodeLook), Effect.option);
+    if (Option.isNone(look)) return badRequest;
+    yield* (yield* MeshPresence.MeshPresence).observeLook(peer.value.controllerId, look.value);
+    return HttpServerResponse.empty({ status: 204 });
   }),
 );
 
@@ -324,8 +347,8 @@ const layerRouteRoute = HttpRouter.add(
     return yield* (yield* Mesh.Mesh)
       .openRoute(
         input.value.instanceId,
-        // The icon this machine shows for itself, so the server it uses shows the same.
-        Option.getOrUndefined(yield* Effect.option((yield* ServerMachine.ServerMachine).icon)),
+        // What this machine shows for itself, so the server it uses shows the same.
+        yield* Effect.orElseSucceed((yield* ServerMachine.ServerMachine).shown, () => null),
       )
       .pipe(
         Effect.map((route) => HttpServerResponse.jsonUnsafe(route, { headers: NO_STORE })),
@@ -402,6 +425,7 @@ export const layerOpenRoutes = Layer.mergeAll(
 
 export const layerRoutes = Layer.mergeAll(
   layerSessionRoute,
+  layerLookRoute,
   layerUpdateRoutes,
   layerStatusRoute,
   layerStatusWaitRoute,

@@ -30,7 +30,8 @@ import {
   type AddProjectRemoteSourceReadiness,
 } from "@noli/client-runtime/operations/projects";
 import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
-import type { ScopedThreadRef, EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { FilesystemBrowseEntry } from "@noli/contracts/filesystem";
 import {
   type KeybindingCommand,
@@ -943,7 +944,7 @@ export function getEnvironmentBrowsePlatform(os: string | null | undefined): str
 export interface AddProjectEnvironmentOption {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly machine: EnvironmentMachineKind;
+  readonly machine: KnownMachineIconId;
   readonly isPrimary: boolean;
   readonly pinned?: boolean;
   readonly isConnected: boolean;

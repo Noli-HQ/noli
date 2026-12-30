@@ -132,6 +132,12 @@ describe("fleet member statements", () => {
     expect(fleetOperationCapabilities(statement(plain))).toEqual(["members"]);
     const named = { ...plain, machine: "a-kind-from-a-newer-version" };
     expect(fleetOperationCapabilities(statement(named))).toEqual(["members", "members.machine"]);
+    const look = { icon: "an-icon-from-a-newer-version", badge: null };
+    expect(fleetOperationCapabilities(statement({ ...named, look }))).toEqual([
+      "members",
+      "members.machine",
+      "members.look",
+    ]);
     // A newer machine's statement still relays it; only its icon falls back.
     expect(fleetMembersStatementOf(statement(named))?.machine).toBe("a-kind-from-a-newer-version");
   });

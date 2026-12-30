@@ -66,6 +66,9 @@ Code, Codex, Antigravity); an account, or the provider it is with, shows the com
 (Anthropic, OpenAI, Google). `ProviderInstanceIcon` draws both: pass `standsFor="account"` where the
 row names an account.
 
+A machine's icon is one color, brand logos included, and its operating system is a badge cut out of
+the lower right corner. The badge needs 20px or more, so a small icon leaves it out.
+
 ### 3. Hard edges
 
 - **Radius:** 2px for controls, 3px for cards, 4px for floating surfaces. The `@theme` radius

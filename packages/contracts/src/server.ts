@@ -2,9 +2,18 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
 import { type EnvironmentMachineKind, ExecutionEnvironmentDescriptor } from "./environment.ts";
+import {
+  type KnownMachineIconId,
+  machineBadgeOf,
+  machineFallbackKind,
+  machineIconOf,
+  MachineLook,
+  type MachineLookInput,
+} from "./machineIcons.ts";
 import { AuthClientPresentationMetadata, ServerAuthDescriptor } from "./auth.ts";
 import {
   ForwardCompatibleArray,
+  ForwardCompatibleOptional,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -1117,6 +1126,11 @@ export type ServerFeatureFlags = typeof ServerFeatureFlags.Type;
 
 export const ServerConfig = Schema.Struct({
   environment: ExecutionEnvironmentDescriptor,
+  /**
+   * What this machine detected itself to be. Here and not on the descriptor, which anyone can read
+   * before signing in. Absent from older servers, and until Windows has answered.
+   */
+  detectedMachine: ForwardCompatibleOptional(MachineLook),
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,
   /** The machine's own name, which file URIs from its shells may carry. Older servers omit it. */
@@ -1230,14 +1244,31 @@ export function expandCompactServerConfig(config: CompactServerConfig): ServerCo
   };
 }
 
-export function resolveEnvironmentMachineKind(
-  config: {
-    readonly environment: Pick<ExecutionEnvironmentDescriptor, "platform">;
-    readonly settings?: Pick<ServerSettings, "environmentIcon">;
-  } | null,
-): EnvironmentMachineKind {
-  return config?.settings?.environmentIcon ?? config?.environment.platform.machine ?? "server";
-}
+type MachineLookConfig = {
+  readonly environment: Pick<ExecutionEnvironmentDescriptor, "platform">;
+  readonly settings?: Pick<ServerSettings, "environmentIcon"> &
+    Partial<Pick<ServerSettings, "environmentBadge">>;
+  readonly detectedMachine?: MachineLook | undefined;
+} | null;
+
+const machineLookInput = (config: MachineLookConfig): MachineLookInput => ({
+  icon: config?.settings?.environmentIcon,
+  badge: config?.settings?.environmentBadge,
+  detected: config?.detectedMachine,
+  detectedKind: config?.environment.platform.machine,
+});
+
+/** The kind of machine, for a surface that can only draw those: a native menu's symbols. */
+export const resolveEnvironmentMachineKind = (config: MachineLookConfig): EnvironmentMachineKind =>
+  machineFallbackKind(machineLookInput(config));
+
+/** The icon an environment shows. */
+export const resolveMachineIcon = (config: MachineLookConfig): KnownMachineIconId =>
+  machineIconOf(machineLookInput(config));
+
+/** The operating system in the icon's corner, for a surface large enough to draw it. */
+export const resolveMachineBadge = (config: MachineLookConfig): KnownMachineIconId | null =>
+  machineBadgeOf(machineLookInput(config));
 
 const ServerUpsertKeybindingReplaceTarget = Schema.Struct({
   key: KeybindingValue,

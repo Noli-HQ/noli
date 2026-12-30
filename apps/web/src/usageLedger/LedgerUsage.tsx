@@ -14,7 +14,8 @@ import {
 import { formatConjunctionList } from "@noli/client-runtime/list-format";
 import { AccountId, accountInstanceId } from "@noli/contracts/accounts";
 import { type EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind, ScopedThreadRef } from "@noli/contracts/environment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type {
   FleetUsageBucket,
   FleetUsageCost,
@@ -492,7 +493,7 @@ function traceLabel(gt: ReturnType<typeof useGT>, bucket: FleetUsageBucket): str
 interface LedgerMachine {
   readonly environmentId: EnvironmentId;
   readonly name: string;
-  readonly kind: EnvironmentMachineKind;
+  readonly kind: KnownMachineIconId;
 }
 
 /** The machines the totals count: one by its name, several by their icons. */

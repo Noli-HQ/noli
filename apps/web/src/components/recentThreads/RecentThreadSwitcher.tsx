@@ -10,7 +10,8 @@ import { threadSearchRecency } from "@noli/client-runtime/state/thread-search";
 import { threadWokeAt } from "@noli/client-runtime/state/thread-settled";
 import { resolveThreadActivityTimestamp } from "@noli/client-runtime/state/thread-sort";
 import { movedThreadCopyKeys } from "@noli/client-runtime/state/threads";
-import type { EnvironmentMachineKind, ScopedThreadRef } from "@noli/contracts/environment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { isMacPlatform } from "@noli/shared/keybindings";
 import { threadRecentUse } from "@noli/shared/paletteSearch";
 import { useRouter, type AnyRouter } from "@tanstack/react-router";
@@ -348,7 +349,7 @@ function RecentThreadRow(props: {
   readonly view: SwitcherView;
   readonly projectLookups: ReturnType<typeof useProjectLookups>;
   readonly environmentLabelById: ReadonlyMap<string, string>;
-  readonly environmentMachineById: ReadonlyMap<string, EnvironmentMachineKind>;
+  readonly environmentMachineById: ReadonlyMap<string, KnownMachineIconId>;
   readonly providerEntriesByEnvironment: ReadonlyMap<
     string,
     ReadonlyMap<string, SidebarProviderEntry>

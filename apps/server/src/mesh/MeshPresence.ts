@@ -1,5 +1,6 @@
 import { ForwardCompatibleOptional } from "@noli/contracts/baseSchemas";
 import { EnvironmentMachineKind } from "@noli/contracts/environment";
+import { MachineLook, sameMachineLook } from "@noli/contracts/machineIcons";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import {
   MeshClientKind,
@@ -34,6 +35,7 @@ export const MAX_ENTRIES = 256;
 const ControllerRecord = Schema.Struct({
   kind: Schema.NullOr(MeshClientKind),
   machine: ForwardCompatibleOptional(EnvironmentMachineKind),
+  look: ForwardCompatibleOptional(MachineLook),
   app: Schema.NullOr(Schema.String),
   lastSeenMs: Schema.NullOr(Schema.Number),
 });
@@ -106,10 +108,16 @@ export class MeshPresence extends Context.Service<
     /** One of its connections closed: last seen now. */
     readonly disconnected: (controllerId: string, token: symbol) => Effect.Effect<void>;
     /**
-     * What its session request named. A request naming no kind or icon keeps the one named
-     * earlier.
+     * What its session request named; undefined for an older app that names nothing. A request
+     * naming no kind or icon keeps the one named earlier. Another app version drops the look, so
+     * a device that went back to an older one shows what that one says; a newer one repeats it.
      */
-    readonly observe: (controllerId: string, info: MeshClientInfo) => Effect.Effect<void>;
+    readonly observe: (
+      controllerId: string,
+      info: MeshClientInfo | undefined,
+    ) => Effect.Effect<void>;
+    /** The icon and badge a controller announced for itself. */
+    readonly observeLook: (controllerId: string, look: MachineLook) => Effect.Effect<void>;
     /** A request to this paired server got an answer; `announce` also tells `reached`. */
     readonly serverReached: (instanceId: string, announce?: boolean) => Effect.Effect<void>;
     /** Each paired server an announced request reached, as it is reached. */
@@ -271,9 +279,16 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
   const observe: MeshPresence["Service"]["observe"] = (controllerId, info) =>
     Effect.suspend(() => {
       const entry = admit(controllerId);
+      const { look, ...record } = entry.record;
+      if (info === undefined) {
+        if (look === undefined) return Effect.void;
+        entry.record = record;
+        save();
+        return changed;
+      }
       const machine = info.machine ?? entry.record.machine;
       const next = {
-        ...entry.record,
+        ...(info.app === entry.record.app ? entry.record : record),
         kind: info.kind ?? entry.record.kind,
         ...(machine === undefined ? {} : { machine }),
         app: info.app,
@@ -286,6 +301,15 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
         return Effect.void;
       }
       entry.record = next;
+      save();
+      return changed;
+    });
+
+  const observeLook: MeshPresence["Service"]["observeLook"] = (controllerId, look) =>
+    Effect.suspend(() => {
+      const entry = admit(controllerId);
+      if (sameMachineLook(entry.record.look, look)) return Effect.void;
+      entry.record = { ...entry.record, look };
       save();
       return changed;
     });
@@ -358,12 +382,14 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
         const entry = entries.get(controller.controllerId);
         const kind = entry?.record.kind ?? null;
         const machine = entry?.record.machine;
+        const look = entry?.record.look;
         const transports = liveTransportsOf(entry);
         return {
           controllerId: controller.controllerId,
           role: meshControllerRole(status, controller.controllerId, kind),
           kind,
           ...(machine === undefined ? {} : { machine }),
+          ...(look === undefined ? {} : { look }),
           app: entry?.record.app ?? null,
           connected: (entry?.sockets.size ?? 0) > 0,
           ...(transports === undefined ? {} : { transports }),
@@ -410,6 +436,7 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
     connected,
     disconnected,
     observe,
+    observeLook,
     serverReached,
     reached: Stream.fromPubSub(reachedHub),
     revision: Effect.sync(() => revision),

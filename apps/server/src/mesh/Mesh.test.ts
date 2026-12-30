@@ -136,6 +136,48 @@ const withMesh = <A, E>(
     return yield* use(mesh, sent);
   });
 
+const layerDialling = (
+  dial: (options: MeshControl.DialOptions) => Effect.Effect<NodeNet.Socket>,
+  portFor: MeshForward.MeshForward["Service"]["portFor"],
+) =>
+  Mesh.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        MeshControlTestkit.layer(Effect.succeed(helperStatus), {
+          dial: (_id, options) => dial(options),
+        }),
+        MeshPresenceTestkit.layerTemp,
+        MeshHelper.layerStopped,
+        MeshHelper.layerVersion,
+        Layer.succeed(
+          MeshForward.MeshForward,
+          MeshForward.MeshForward.of({
+            portFor,
+            close: () => Effect.void,
+          }),
+        ),
+        Layer.succeed(
+          MeshSessions.MeshSessions,
+          MeshSessions.MeshSessions.of({
+            beforeRemoval: new Set(),
+            tokenFor: unreached("tokenFor"),
+            end: () => Effect.void,
+          }),
+        ),
+        Layer.succeed(
+          MeshSsh.MeshSsh,
+          MeshSsh.MeshSsh.of({
+            status: unreached("status")(),
+            refresh: unreached("refresh")(),
+            aliasFor: unreached("aliasFor"),
+            prune: Effect.void,
+            rewrite: Effect.void,
+          }),
+        ),
+      ),
+    ),
+  );
+
 describe("Mesh roles", () => {
   it.effect("reports each controller's role from the helper", () =>
     withMesh((mesh) =>
@@ -767,6 +809,102 @@ describe("Mesh status push", () => {
   );
 
   it.live(
+    "announces each look once, one at a time and the newest last, to a server that takes one",
+    () =>
+      Effect.gen(function* () {
+        const looks: Array<string> = [];
+        const answers: Array<(status?: string) => void> = [];
+        const arrived = yield* Queue.unbounded<string>();
+        const opening = yield* Queue.unbounded<() => void>();
+        let takesLook = false;
+        let holdGrant = false;
+        const server = NodeNet.createServer((socket) => {
+          let request = "";
+          socket.on("data", (chunk) => {
+            request += chunk.toString("utf8");
+            // Headers and body may arrive apart.
+            const head = request.indexOf("\r\n\r\n");
+            const length = Number(/content-length: (\d+)/i.exec(request)?.[1] ?? "0");
+            if (head < 0 || request.length < head + 4 + length) return;
+            const reply = (status: string, body: string) =>
+              socket.end(
+                `HTTP/1.1 ${status}\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
+              );
+            if (request.startsWith("POST /api/mesh/session")) {
+              const grant = JSON.stringify({
+                bearerToken: "t",
+                ...(takesLook ? { machineLook: true } : {}),
+              });
+              if (holdGrant) Queue.offerUnsafe(opening, () => reply("200 OK", grant));
+              else reply("200 OK", grant);
+              return;
+            }
+            const body = request.slice(head + 4);
+            looks.push(body);
+            answers.push((status = "204 No Content") => reply(status, ""));
+            Queue.offerUnsafe(arrived, body);
+          });
+        });
+        yield* Effect.acquireRelease(
+          Effect.callback<void>((resume) => {
+            server.listen(0, "127.0.0.1", () => resume(Effect.void));
+          }),
+          () => Effect.sync(() => server.close()),
+        );
+        const { port } = server.address() as NodeNet.AddressInfo;
+        const dial = () =>
+          Effect.callback<NodeNet.Socket>((resume) => {
+            const socket = NodeNet.createConnection(port, "127.0.0.1");
+            socket.once("connect", () => {
+              socket.pause();
+              resume(Effect.succeed(socket));
+            });
+          });
+        const shown = (icon: string) => ({ kind: "laptop" as const, look: { icon, badge: null } });
+        yield* Effect.gen(function* () {
+          const mesh = yield* Mesh.Mesh;
+          yield* mesh.openRoute(SERVER, shown("thinkpad"));
+          yield* mesh.announceLook(shown("rack").look);
+          expect(looks).toEqual([]);
+
+          // The look changes while the route opens: the one read before it is never sent.
+          takesLook = true;
+          holdGrant = true;
+          const route = yield* mesh.openRoute(SERVER, shown("rack")).pipe(Effect.forkChild);
+          const grant = yield* Queue.take(opening);
+          yield* mesh.announceLook(shown("nas").look);
+          grant();
+          yield* Fiber.join(route);
+          expect(yield* Queue.take(arrived)).toContain("nas");
+
+          // Both land while the first is unanswered: only the newest follows it.
+          yield* mesh.announceLook(shown("tower").look);
+          yield* mesh.announceLook(shown("cat").look);
+          expect(looks).toHaveLength(1);
+          answers[0]!();
+          expect(yield* Queue.take(arrived)).toContain("cat");
+          answers[1]!();
+
+          // A route reopened with nothing new sends nothing: the next look to arrive is the change.
+          holdGrant = false;
+          yield* mesh.openRoute(SERVER, shown("cat"));
+          yield* mesh.announceLook(shown("dog").look);
+          expect(yield* Queue.take(arrived)).toContain("dog");
+          answers[2]!();
+
+          // A look whose answer failed may have landed, so going back to the one before is sent.
+          yield* mesh.announceLook(shown("fox").look);
+          expect(yield* Queue.take(arrived)).toContain("fox");
+          yield* mesh.announceLook(shown("dog").look);
+          answers[3]!("500 Internal Server Error");
+          expect(yield* Queue.take(arrived)).toContain("dog");
+          answers[4]!();
+          expect(looks).toHaveLength(5);
+        }).pipe(Effect.provide(layerDialling(dial, () => Effect.succeed(1))));
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
     "openRoute decodes session before opening a forward port, maps forward errors, and post forwards lane",
     () =>
       Effect.gen(function* () {
@@ -804,47 +942,10 @@ describe("Mesh status push", () => {
               }),
             ),
           );
-        const layer = Mesh.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              MeshControlTestkit.layer(Effect.succeed(helperStatus), {
-                dial: (_id, options) => dialSocket(options),
-              }),
-              MeshPresenceTestkit.layerTemp,
-              MeshHelper.layerStopped,
-              MeshHelper.layerVersion,
-              Layer.succeed(
-                MeshForward.MeshForward,
-                MeshForward.MeshForward.of({
-                  portFor: () =>
-                    Ref.update(forwardCalls, (n) => n + 1).pipe(
-                      Effect.andThen(
-                        Effect.fail(
-                          new MeshControl.MeshHelperRejectedError({ detail: "restart required" }),
-                        ),
-                      ),
-                    ),
-                  close: () => Effect.void,
-                }),
-              ),
-              Layer.succeed(
-                MeshSessions.MeshSessions,
-                MeshSessions.MeshSessions.of({
-                  beforeRemoval: new Set(),
-                  tokenFor: unreached("tokenFor"),
-                  end: () => Effect.void,
-                }),
-              ),
-              Layer.succeed(
-                MeshSsh.MeshSsh,
-                MeshSsh.MeshSsh.of({
-                  status: unreached("status")(),
-                  refresh: unreached("refresh")(),
-                  aliasFor: unreached("aliasFor"),
-                  prune: Effect.void,
-                  rewrite: Effect.void,
-                }),
-              ),
+        const layer = layerDialling(dialSocket, () =>
+          Ref.update(forwardCalls, (n) => n + 1).pipe(
+            Effect.andThen(
+              Effect.fail(new MeshControl.MeshHelperRejectedError({ detail: "restart required" })),
             ),
           ),
         );

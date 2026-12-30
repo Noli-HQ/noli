@@ -4,7 +4,7 @@ import {
   type EnvironmentPresentation as BaseEnvironmentPresentation,
 } from "@noli/client-runtime/connection";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 
@@ -145,7 +145,7 @@ export function useEnvironmentMachineKind(environmentId: EnvironmentId | null) {
     environmentId === null
       ? NO_ENVIRONMENT_PRESENTATION_ATOM
       : environmentPresentations.presentationAtom(environmentId),
-    (presentation) => resolveEnvironmentMachineKind(presentation?.serverConfig ?? null),
+    (presentation) => resolveMachineIcon(presentation?.serverConfig ?? null),
   );
 }
 
@@ -175,11 +175,11 @@ export function useIssuesSupported() {
 }
 
 export function useEnvironmentMachines() {
-  return useAtomValue(environmentSummaries.machineByIdAtom);
+  return useAtomValue(environmentSummaries.iconByIdAtom);
 }
 
 export function useEnvironmentMachine(environmentId: EnvironmentId | null) {
-  return useAtomValue(environmentSummaries.machineByIdAtom, (machines) =>
+  return useAtomValue(environmentSummaries.iconByIdAtom, (machines) =>
     environmentId === null ? "server" : (machines.get(environmentId) ?? "server"),
   );
 }

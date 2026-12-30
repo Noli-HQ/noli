@@ -31,7 +31,7 @@ import {
 } from "../mesh/MeshPairingRows";
 import {
   MeshControllerPresenceText,
-  MeshDeviceIcon,
+  MeshDeviceBadgedIcon,
   MeshServerPresenceText,
 } from "../mesh/MeshPresenceText";
 import { MeshRemoteAccessPanel } from "../mesh/MeshRemoteAccessPanel";
@@ -296,11 +296,7 @@ export function MeshStep({
         />
 
         <div className="flex items-start gap-3 rounded-xl border border-border bg-muted/20 p-3.5">
-          <MeshDeviceIcon
-            kind={selectedMachine.deviceKind}
-            aria-hidden
-            className="mt-0.5 size-5 shrink-0 text-muted-foreground"
-          />
+          <MeshDeviceBadgedIcon device={selectedMachine} className="text-muted-foreground" />
           <div className="min-w-0 flex-1 space-y-1 text-xs text-muted-foreground">
             {version ? <p className="font-chrome text-muted-foreground">v{version}</p> : null}
             {outboundLine ? <p className="text-foreground">{outboundLine}</p> : null}
@@ -507,11 +503,7 @@ export function MeshStep({
                   className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-dotted focus-visible:-outline-offset-2 focus-visible:outline-(--instrument-focus) sm:px-4"
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
-                    <MeshDeviceIcon
-                      kind={machine.deviceKind}
-                      aria-hidden
-                      className="size-4 shrink-0 text-muted-foreground"
-                    />
+                    <MeshDeviceBadgedIcon device={machine} className="text-muted-foreground" />
                     <span
                       className="truncate text-sm font-medium text-foreground"
                       dir={textDirection(machine.label)}

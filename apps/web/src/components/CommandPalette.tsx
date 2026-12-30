@@ -58,7 +58,7 @@ import type { ScopedProjectRef } from "@noli/contracts/environment";
 import type { FilesystemBrowseResult } from "@noli/contracts/filesystem";
 import { type DesktopWslState, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@noli/contracts/ipc";
 import type { Project } from "@noli/contracts/project";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import { forgejoDefaultKey } from "@noli/contracts/settings";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
@@ -858,7 +858,7 @@ function OpenCommandPaletteDialog(props: {
           ),
           isPrimary,
           pinned: environment.pinned,
-          machine: resolveEnvironmentMachineKind(environment.serverConfig),
+          machine: resolveMachineIcon(environment.serverConfig),
           isConnected: canCreateProjectInEnvironment(environment.connection.phase),
           status: connectionStatusText(environment.connection, messages),
         };

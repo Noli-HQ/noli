@@ -1,5 +1,6 @@
 import { accountIdOfFleetKey, decodeFleetAccountValue } from "@noli/contracts/accounts";
 import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { MachineLook } from "@noli/contracts/machineIcons";
 import {
   FLEET_ACTIVE_DOMAINS,
   FLEET_MAX_AUTHORS,
@@ -136,6 +137,7 @@ export interface FleetRelayedMember {
   readonly capabilities: ReadonlySet<string> | undefined;
   /** The icon its own statement named, if any. */
   readonly machine?: EnvironmentMachineKind;
+  readonly look?: MachineLook;
 }
 
 /** A point-in-time membership view; the caller holds it fixed for one journal call. */

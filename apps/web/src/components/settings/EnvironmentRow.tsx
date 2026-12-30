@@ -1,12 +1,12 @@
 import { isMeshConnectionTarget } from "@noli/client-runtime/connection";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { mSource, msg, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { MachineBadgedIcon } from "../EnvironmentMachineIcon";
 import type { MessageResolver } from "../../i18n/messages";
 import { textDirection } from "~/textDirection";
 
@@ -33,6 +33,7 @@ export function EnvironmentTransportLabel(props: {
 
 export function EnvironmentRow({
   kind,
+  badge = null,
   label,
   subtitle,
   below,
@@ -41,7 +42,8 @@ export function EnvironmentRow({
   className,
   children,
 }: {
-  readonly kind: EnvironmentMachineKind;
+  readonly kind: KnownMachineIconId;
+  readonly badge?: KnownMachineIconId | null;
   readonly label: string;
   readonly subtitle: ReactNode;
   readonly below?: ReactNode;
@@ -58,10 +60,10 @@ export function EnvironmentRow({
       )}
     >
       {/* Dim only identity so switched-off controls remain readable and distinct from disabled controls. */}
-      <EnvironmentMachineIcon
-        aria-hidden
+      <MachineBadgedIcon
         kind={kind}
-        className={cn("size-4 text-muted-foreground", dimmed && "opacity-60")}
+        badge={badge}
+        className={cn("text-muted-foreground", dimmed && "opacity-60")}
       />
       <div className={cn("min-w-0", dimmed && "opacity-60")}>
         <p

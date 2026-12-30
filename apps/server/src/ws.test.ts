@@ -126,6 +126,7 @@ import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as ServerMachine from "./environment/ServerEnvironmentMachine.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -493,8 +494,19 @@ const makeLayerConfigSources = () => {
 
 const layerConfigSources = makeLayerConfigSources();
 
+const DETECTED = { kind: "laptop", look: { icon: "thinkpad", badge: "windows" } } as const;
+
 const layerServerConfigRpcServices = (id: string) =>
   Layer.mergeAll(
+    Layer.succeed(
+      ServerMachine.ServerMachine,
+      ServerMachine.ServerMachine.of({
+        detected: Effect.succeed(DETECTED),
+        detectedNow: Effect.succeed(DETECTED),
+        shown: Effect.succeed(DETECTED),
+        shownChanges: Stream.empty,
+      }),
+    ),
     Layer.succeed(
       ServerEnvironment.ServerEnvironment,
       ServerEnvironment.ServerEnvironment.of({
@@ -1864,73 +1876,97 @@ it.effect.each(["pending", "cached", "omit-keybindings", "expired-editors"] as c
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );
 
-it.effect("subscribeServerConfig delivers late editors and late scratch-root recovery", () =>
-  Effect.gen(function* () {
-    const finishEditors = yield* Deferred.make<void>();
-    const finishScratch = yield* Deferred.make<void>();
-    const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
-    const configRpcServices = Layer.mergeAll(
-      layerServerConfigRpcServices("config-delta-test"),
-      overrideService(ExternalLauncher.ExternalLauncher, {
-        resolveAvailableEditors: () =>
-          Deferred.await(finishEditors).pipe(Effect.as(["file-manager"] as const)),
-        resolveSettledAvailableEditors: () =>
-          Deferred.await(finishEditors).pipe(Effect.as(["file-manager"] as const)),
-        resolveFileManagerRevealKind: () => Effect.succeed("file-explorer"),
-        resolveSettledFileManagerRevealKind: () => Effect.succeed("file-explorer"),
-      }),
-      overrideService(ManagedProjectFolders.ManagedProjectFolders, {
-        scratchRoot: Effect.succeedNone,
-        settledScratchRoot: Deferred.await(finishScratch).pipe(
-          Effect.as(Option.some("/noli/scratch")),
+it.effect(
+  "subscribeServerConfig delivers late editors, scratch-root recovery and machine detection",
+  () =>
+    Effect.gen(function* () {
+      const finishEditors = yield* Deferred.make<void>();
+      const finishScratch = yield* Deferred.make<void>();
+      const finishDetection = yield* Deferred.make<typeof DETECTED>();
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerServerConfigRpcServices("config-delta-test"),
+        Layer.succeed(
+          ServerMachine.ServerMachine,
+          ServerMachine.ServerMachine.of({
+            detected: Deferred.await(finishDetection),
+            detectedNow: Effect.succeed(null),
+            shown: Effect.succeed(null),
+            shownChanges: Stream.empty,
+          }),
         ),
-        namedProjectsRoot: process.cwd(),
-      }),
-    );
-    const server = yield* RpcServer.makeNoSerialization(RpcGroup.make(WsSubscribeServerConfigRpc), {
-      ...WS_RPC_SERVER_OPTIONS,
-      onFromServer: (response) =>
-        response._tag === "Chunk"
-          ? Effect.forEach(response.values, (event) => Queue.offer(responses, event), {
-              discard: true,
-            })
-          : Effect.void,
-    }).pipe(
-      Effect.provide(
-        makeServerConfigRpcLayer("config-delta-test").pipe(Layer.provide(configRpcServices)),
-      ),
-    );
-    const requestId = RpcMessage.RequestId("config-delta");
-    const acknowledge = server.write(0, { _tag: "Ack", requestId });
-    yield* server.write(0, {
-      _tag: "Request",
-      id: requestId,
-      tag: WS_METHODS.subscribeServerConfig,
-      payload: {},
-      headers: Headers.empty,
-    });
+        overrideService(ExternalLauncher.ExternalLauncher, {
+          resolveAvailableEditors: () =>
+            Deferred.await(finishEditors).pipe(Effect.as(["file-manager"] as const)),
+          resolveSettledAvailableEditors: () =>
+            Deferred.await(finishEditors).pipe(Effect.as(["file-manager"] as const)),
+          resolveFileManagerRevealKind: () => Effect.succeed("file-explorer"),
+          resolveSettledFileManagerRevealKind: () => Effect.succeed("file-explorer"),
+        }),
+        overrideService(ManagedProjectFolders.ManagedProjectFolders, {
+          scratchRoot: Effect.succeedNone,
+          settledScratchRoot: Deferred.await(finishScratch).pipe(
+            Effect.as(Option.some("/noli/scratch")),
+          ),
+          namedProjectsRoot: process.cwd(),
+        }),
+      );
+      const server = yield* RpcServer.makeNoSerialization(
+        RpcGroup.make(WsSubscribeServerConfigRpc),
+        {
+          ...WS_RPC_SERVER_OPTIONS,
+          onFromServer: (response) =>
+            response._tag === "Chunk"
+              ? Effect.forEach(response.values, (event) => Queue.offer(responses, event), {
+                  discard: true,
+                })
+              : Effect.void,
+        },
+      ).pipe(
+        Effect.provide(
+          makeServerConfigRpcLayer("config-delta-test").pipe(Layer.provide(configRpcServices)),
+        ),
+      );
+      const requestId = RpcMessage.RequestId("config-delta");
+      const acknowledge = server.write(0, { _tag: "Ack", requestId });
+      yield* server.write(0, {
+        _tag: "Request",
+        id: requestId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
 
-    const snapshot = yield* Queue.take(responses);
-    assert.equal(snapshot.type, "snapshot");
-    if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
-    assert.isUndefined(snapshot.config.scratchWorkspaceRoot);
-    yield* acknowledge;
+      const snapshot = yield* Queue.take(responses);
+      assert.equal(snapshot.type, "snapshot");
+      if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
+      assert.isUndefined(snapshot.config.scratchWorkspaceRoot);
+      yield* acknowledge;
 
-    yield* Deferred.succeed(finishEditors, undefined);
-    const editorsEvent = yield* Queue.take(responses);
-    if (editorsEvent.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
-    assert.deepEqual(editorsEvent.config.availableEditors, ["file-manager"]);
-    assert.equal(editorsEvent.config.shellRevealInFileManagerKind, "file-explorer");
-    yield* acknowledge;
+      yield* Deferred.succeed(finishEditors, undefined);
+      const editorsEvent = yield* Queue.take(responses);
+      if (editorsEvent.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
+      assert.deepEqual(editorsEvent.config.availableEditors, ["file-manager"]);
+      assert.equal(editorsEvent.config.shellRevealInFileManagerKind, "file-explorer");
+      yield* acknowledge;
 
-    yield* Deferred.succeed(finishScratch, undefined);
-    const recovered = yield* Queue.take(responses);
-    if (recovered.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
-    assert.equal(recovered.config.scratchWorkspaceRoot, "/noli/scratch");
-    yield* acknowledge;
+      yield* Deferred.succeed(finishScratch, undefined);
+      const recovered = yield* Queue.take(responses);
+      if (recovered.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
+      assert.equal(recovered.config.scratchWorkspaceRoot, "/noli/scratch");
+      yield* acknowledge;
 
-    yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
-  }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
+      // Windows still had not said what it is when the snapshot went out.
+      assert.isUndefined(snapshot.config.detectedMachine);
+      yield* Deferred.succeed(finishDetection, DETECTED);
+      const detected = yield* Queue.take(responses);
+      if (detected.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
+      assert.deepEqual(detected.config.detectedMachine, DETECTED.look);
+      assert.equal(detected.config.environment.platform.machine, "laptop");
+      yield* acknowledge;
+
+      yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
+    }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );
 
 it.effect("access changes made while the snapshot loads reach the client after it", () =>

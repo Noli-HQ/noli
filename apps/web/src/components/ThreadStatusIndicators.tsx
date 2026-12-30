@@ -21,7 +21,7 @@ import type { ScopedThreadRef } from "@noli/contracts/environment";
 import type { VcsStatusResult } from "@noli/contracts/git";
 import type { ThreadIssueLink } from "@noli/contracts/issue";
 import type { PullRequestSummary } from "@noli/contracts/pullRequest";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -1396,7 +1396,7 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
   const threadEnvironmentLabel = isRemoteThread
     ? (remoteEnvLabel ?? gt({ context: "machine location" })`Remote`)
     : null;
-  const remoteMachine = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
+  const remoteMachine = resolveMachineIcon(environment?.serverConfig ?? null);
   const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds, m);
 
   if (!terminalStatus && !isRemoteThread) {

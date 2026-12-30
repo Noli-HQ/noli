@@ -181,6 +181,7 @@ const relayedStatus = (authority: FleetJournal.FleetAuthority): Array<FleetRelay
       via: relayed.via,
       domains: FLEET_ACTIVE_DOMAINS.filter((domain) => FleetJournal.relayedIn(relayed, domain)),
       ...(relayed.machine === undefined ? {} : { machine: relayed.machine }),
+      ...(relayed.look === undefined ? {} : { look: relayed.look }),
     }))
     .filter((relayed) => relayed.domains.length > 0)
     .sort((a, b) => a.author.localeCompare(b.author));
@@ -276,6 +277,9 @@ const make = Effect.gen(function* () {
   const statementLock = yield* Semaphore.make(1);
   const publishStatement = Effect.gen(function* () {
     if (!statementDue) return;
+    // Callers hold the state lock, so one still being detected is not waited for: its change signs it.
+    const shown = yield* machine.shown;
+    if (shown === null) return;
     statementDue = false;
     const outcome = yield* members.publish({
       authority: yield* policy.authority,
@@ -287,7 +291,7 @@ const make = Effect.gen(function* () {
           .map((state) => state.transport),
       ),
       names: new Map([...states.values()].map((state) => [state.transport, state.name])),
-      machine: yield* machine.icon,
+      shown,
     });
     if (outcome === "deferred") statementDue = true;
     // Peers long-polling here and servers this machine dials learn of it, as of any other change.
@@ -875,8 +879,8 @@ const make = Effect.gen(function* () {
     Effect.forkIn(scope),
   );
   yield* transport.reached.pipe(Stream.runForEach(onReached), Effect.forkIn(scope));
-  // A new icon is signed into this machine's statement, so machines that reach it show it.
-  yield* machine.iconChanges.pipe(
+  // A new icon or badge is signed into this machine's statement, so machines that reach it show it.
+  yield* machine.shownChanges.pipe(
     Stream.runForEach(() =>
       stateLock.withPermits(1)(
         Effect.sync(() => (statementDue = true)).pipe(Effect.andThen(publishStatement)),

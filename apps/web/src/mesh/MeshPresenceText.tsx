@@ -1,45 +1,62 @@
+import { machineLookLabel } from "@noli/client-runtime/machine-icon-labels";
 import { type EnvironmentPresentation } from "@noli/client-runtime/connection";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import { type KnownMachineIconId, knownMachineLook } from "@noli/contracts/machineIcons";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import type {
   MeshControllerPresence,
   MeshDeviceRole,
   MeshPresence,
 } from "@noli/contracts/meshPresence";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
-import { useGT } from "gt-react";
+import { resolveMachineBadge, resolveMachineIcon } from "@noli/contracts/server";
+import { useGT, useMessages } from "gt-react";
 import { SmartphoneIcon, type LucideProps } from "lucide-react";
 
-import { EnvironmentMachineIcon } from "../components/EnvironmentMachineIcon";
+import { EnvironmentMachineIcon, MachineBadgedIcon } from "../components/EnvironmentMachineIcon";
 import { RelativeTime } from "../components/RelativeTime";
 import { Badge } from "../components/ui/badge";
+import { cn } from "../lib/utils";
 import { meshLastSeen, type MeshServerState, meshServerState } from "./presence.logic";
 
-/** A paired device: a machine by the hardware its server reports, or a phone. */
-export type MeshDeviceKind = EnvironmentMachineKind | "phone";
+/** A paired device's icon, or a phone that names none. */
+export type MeshDeviceKind = KnownMachineIconId | "phone";
+
+export interface MeshDeviceLook {
+  readonly deviceKind: MeshDeviceKind;
+  readonly deviceBadge: KnownMachineIconId | null;
+}
+
+/** How an environment's own server shows itself. */
+export const environmentDeviceLook = (
+  environment: Pick<EnvironmentPresentation, "serverConfig"> | null | undefined,
+): MeshDeviceLook => ({
+  deviceKind: resolveMachineIcon(environment?.serverConfig ?? null),
+  deviceBadge: resolveMachineBadge(environment?.serverConfig ?? null),
+});
 
 /**
  * The icon every surface shows for a paired device, always the one it shows for itself: a server
- * this machine uses by its descriptor, like its environment everywhere else; a device that only
- * uses this one by what its session request named, or a phone by the app's own word.
+ * this machine uses by its config, like its environment everywhere else; a device that only uses
+ * this one by the look it announced, else by what its session request named.
  */
-export function meshDeviceKind(
+export function meshDeviceLook(
   status: Pick<MeshStatus, "servers">,
   environment: EnvironmentPresentation | undefined,
   id: string,
-  controller: Pick<MeshControllerPresence, "kind" | "machine"> | undefined,
-): MeshDeviceKind {
-  return status.servers.some((server) => server.instanceId === id)
-    ? resolveEnvironmentMachineKind(environment?.serverConfig ?? null)
-    : meshControllerDeviceKind(controller);
-}
-
-function meshControllerDeviceKind(
-  controller: Pick<MeshControllerPresence, "kind" | "machine"> | undefined,
-): MeshDeviceKind {
-  if (controller?.kind === "mobile") return "phone";
+  controller: Pick<MeshControllerPresence, "kind" | "machine" | "look"> | undefined,
+): MeshDeviceLook {
+  // A server that is offline still shows the look it announced as a controller, if it did.
+  if (
+    status.servers.some((server) => server.instanceId === id) &&
+    (controller?.look === undefined || (environment?.serverConfig ?? null) !== null)
+  ) {
+    return environmentDeviceLook(environment);
+  }
+  const mobile = controller?.kind === "mobile";
+  const look = knownMachineLook(controller?.look, mobile ? null : controller?.machine);
   // An older controller names no icon; it runs the desktop app.
-  return controller?.machine ?? "desktop";
+  return look === null
+    ? { deviceKind: mobile ? "phone" : "desktop", deviceBadge: null }
+    : { deviceKind: look.icon, deviceBadge: look.badge };
 }
 
 export function MeshDeviceIcon({
@@ -50,6 +67,33 @@ export function MeshDeviceIcon({
     <SmartphoneIcon {...props} />
   ) : (
     <EnvironmentMachineIcon kind={kind} {...props} />
+  );
+}
+
+/** A device's icon with its badge, on the surfaces large enough for one. */
+export function MeshDeviceBadgedIcon({
+  device,
+  size = "md",
+  className,
+}: {
+  readonly device: MeshDeviceLook;
+  readonly size?: "sm" | "md";
+  readonly className?: string;
+}) {
+  const resolve = useMessages();
+  return device.deviceKind === "phone" ? (
+    <SmartphoneIcon
+      aria-hidden
+      className={cn("shrink-0", size === "sm" ? "size-5" : "size-6", className)}
+    />
+  ) : (
+    <MachineBadgedIcon
+      kind={device.deviceKind}
+      badge={device.deviceBadge}
+      size={size}
+      label={machineLookLabel({ icon: device.deviceKind, badge: device.deviceBadge }, resolve)}
+      className={className}
+    />
   );
 }
 

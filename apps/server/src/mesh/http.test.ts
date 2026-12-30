@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import { AuthSessionId } from "@noli/contracts/baseSchemas";
 import { FLEET_REPLICA_PATH } from "@noli/contracts/fleet";
+import type { MachineLook } from "@noli/contracts/machineIcons";
 import { MESH_PROTOCOL_RANGE, MeshError } from "@noli/contracts/mesh";
 import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import { describe, expect, it } from "@effect/vitest";
@@ -77,7 +78,9 @@ const layerDesktopConfig = Layer.effect(
 const unreached = (name: string) => Effect.die(`${name} is not reached by these tests`);
 
 // What the session route told presence, and the kind each session was issued for.
-const observed: Array<{ readonly controllerId: string } & MeshPresence.MeshClientInfo> = [];
+const observed: Array<{ readonly controllerId: string } & Partial<MeshPresence.MeshClientInfo>> =
+  [];
+const looks: Array<{ readonly controllerId: string; readonly look: MachineLook }> = [];
 const issuedKinds: Array<string | undefined> = [];
 // What the running helper's `--version` said about the forwarded mark.
 let helperHonoursForwardedMark = true;
@@ -113,6 +116,10 @@ const layerServices = Layer.mergeAll(
         observe: (controllerId, info) =>
           Effect.sync(() => observed.push({ controllerId, ...info })).pipe(
             Effect.andThen(presence.observe(controllerId, info)),
+          ),
+        observeLook: (controllerId, look) =>
+          Effect.sync(() => looks.push({ controllerId, look })).pipe(
+            Effect.andThen(presence.observeLook(controllerId, look)),
           ),
       }),
     ),
@@ -169,9 +176,11 @@ const withHandler = <A>(use: (handler: (request: Request) => Promise<Response>) 
   Effect.acquireUseRelease(
     Effect.sync(() =>
       HttpRouter.toWebHandler(
-        Layer.mergeAll(MeshHttp.layerUpdateRoutes, MeshHttp.layerSessionRoute).pipe(
-          Layer.provideMerge(layerServices),
-        ),
+        Layer.mergeAll(
+          MeshHttp.layerUpdateRoutes,
+          MeshHttp.layerSessionRoute,
+          MeshHttp.layerLookRoute,
+        ).pipe(Layer.provideMerge(layerServices)),
         { disableLogger: true },
       ),
     ),
@@ -352,8 +361,29 @@ describe("/api/mesh/session", () => {
       expect(observed).toEqual([
         { controllerId: GRANTED, kind: "mobile", app: "Noli 9.9.9" },
         { controllerId: GRANTED, kind: undefined, app: "Noli 9.9.9" },
+        { controllerId: GRANTED },
       ]);
       expect(issuedKinds).toEqual(["mobile", undefined, undefined]);
+    }),
+  );
+
+  it.live("takes a controller's look without touching its session", () =>
+    withHandler(async (handler) => {
+      looks.length = 0;
+      issuedKinds.length = 0;
+      const send = (body: unknown) =>
+        handler(
+          new Request("http://mesh.invalid/api/mesh/look", {
+            method: "POST",
+            headers: { [PEER_HEADER]: GRANTED, "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        );
+      const look = { icon: "iphone", badge: "apple" };
+      expect((await send(look)).status).toBe(204);
+      expect((await send({ icon: "../secrets", badge: null })).status).toBe(400);
+      expect(looks).toEqual([{ controllerId: GRANTED, look }]);
+      expect(issuedKinds).toEqual([]);
     }),
   );
 
@@ -397,6 +427,7 @@ describe("a connection through a controller's loopback forward port", () => {
           Layer.mergeAll(
             MeshHttp.layerUpdateRoutes,
             MeshHttp.layerSessionRoute,
+            MeshHttp.layerLookRoute,
             layerStubs,
             MeshHttp.layerIngressGate,
           ).pipe(Layer.provideMerge(layerServices)),
@@ -422,6 +453,8 @@ describe("a connection through a controller's loopback forward port", () => {
       // What a direct dial from the same controller gets on each path, then the same forwarded.
       const answered = [
         ["/api/mesh/session", GRANTED, 200],
+        // Reached: `{}` is no look.
+        ["/api/mesh/look", GRANTED, 400],
         // A desktop app's server answers an update request with why it will not update.
         ["/api/mesh/update", GRANTED, 409],
         [FLEET_REPLICA_PATH, FLEET, 204],

@@ -190,14 +190,9 @@ export const make = Effect.gen(function* () {
   const hostLibc = hostPlatform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
   const environmentId = yield* identity.getEnvironmentId;
   const cwdBaseName = path.basename(serverConfig.cwd).trim();
-  // Host label and machine probes spawn OS commands; run them concurrently with startup and join on descriptor reads.
-  const hostMetadataFiber = yield* Effect.all(
-    {
-      label: resolveServerEnvironmentLabel({ cwdBaseName }),
-      machine: (yield* ServerMachine.ServerMachine).detected,
-    },
-    { concurrency: "unbounded" },
-  ).pipe(Effect.forkScoped);
+  // The label probe spawns OS commands; run it concurrently with startup and join on descriptor reads.
+  const labelFiber = yield* Effect.forkScoped(resolveServerEnvironmentLabel({ cwdBaseName }));
+  const serverMachine = yield* ServerMachine.ServerMachine;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
   const windowsDrivePaths = yield* opensWindowsDrivePaths();
@@ -286,6 +281,7 @@ export const make = Effect.gen(function* () {
       ...(hostPlatform === "win32" ? {} : { localServerStop: true }),
       previewTunnelSetting: true,
       environmentIcon: true,
+      machineIcons: true,
       environmentName: true,
       projectCloneTracking: true,
       projectOrganization: true,
@@ -345,8 +341,8 @@ export const make = Effect.gen(function* () {
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     getDescriptor: Effect.gen(function* () {
-      const [{ label: machineLabel, machine }, name] = yield* Effect.all(
-        [Fiber.join(hostMetadataFiber), environmentName],
+      const [machineLabel, detected, name] = yield* Effect.all(
+        [Fiber.join(labelFiber), serverMachine.detectedNow, environmentName],
         { concurrency: "unbounded" },
       );
       return {
@@ -355,7 +351,7 @@ export const make = Effect.gen(function* () {
         platform: {
           os: platformOs(hostPlatform),
           arch: platformArch(hostArchitecture),
-          ...(machine === null ? {} : { machine }),
+          ...(detected === null || detected.kind === null ? {} : { machine: detected.kind }),
         },
       };
     }),

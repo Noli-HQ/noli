@@ -12,7 +12,7 @@ import { resolvePastedPath } from "@noli/shared/path";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@noli/contracts/environment";
 import type { ProjectIgnoredFile } from "@noli/contracts/project";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import {
   type CloneProtocol,
   cloneUrlForProtocol,
@@ -307,7 +307,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
               <div className="flex min-w-0 flex-col gap-1">
                 <span className="flex min-w-0 items-center gap-1.5 font-medium text-sm">
                   <EnvironmentMachineIcon
-                    kind={resolveEnvironmentMachineKind(source?.serverConfig ?? null)}
+                    kind={resolveMachineIcon(source?.serverConfig ?? null)}
                     className="size-3.5 shrink-0"
                   />
                   <span className="truncate" dir={source ? textDirection(source.label) : undefined}>

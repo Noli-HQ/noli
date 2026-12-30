@@ -305,9 +305,10 @@ const startWithTransport = (
           Layer.succeed(
             ServerMachine.ServerMachine,
             ServerMachine.ServerMachine.of({
-              detected: Effect.succeed(icon),
-              icon: Effect.succeed(icon),
-              iconChanges: Stream.empty,
+              detected: Effect.succeed({ kind: icon, look: { icon, badge: null } }),
+              detectedNow: Effect.succeed({ kind: icon, look: { icon, badge: null } }),
+              shown: Effect.succeed({ kind: icon, look: { icon, badge: null } }),
+              shownChanges: Stream.empty,
             }),
           ),
         ),
@@ -631,7 +632,10 @@ it.effect("an old peer blocks gated paths", () =>
   ),
 );
 
-it.effect("signs a machine's icon only once every machine holding statements can read it", () =>
+it.effect.each([
+  ["members.machine", "machine"],
+  ["members.look", "look"],
+] as const)("withholds what every holder cannot read yet: %s", ([capability, field]) =>
   Effect.scoped(
     Effect.gen(function* () {
       const { a, fromA, link } = yield* pair(false, "laptop");
@@ -639,7 +643,7 @@ it.effect("signs a machine's icon only once every machine holding statements can
       // still hears A's probe, so it offers statements and A sends its own.
       fromA.answered = (_frame, answer) =>
         "policy_capabilities" in answer
-          ? { ...answer, gated: answer.gated.filter((gated) => gated !== "members.machine") }
+          ? { ...answer, gated: answer.gated.filter((gated) => gated !== capability) }
           : answer;
       yield* link;
       yield* syncedWithB(a);
@@ -652,7 +656,7 @@ it.effect("signs a machine's icon only once every machine holding statements can
       });
       const signed = operations.filter((op) => op.domain === "fleet.members");
       assert.isNotEmpty(signed);
-      assert.isTrue(signed.every((op) => !Object.hasOwn(Object(op.payload), "machine")));
+      assert.isTrue(signed.every((op) => !Object.hasOwn(Object(op.payload), field)));
     }),
   ),
 );
@@ -727,6 +731,15 @@ it.effect("a setting edited on one machine reaches a machine it shares only thro
         Effect.map(iconOfA, (icon) => icon === "laptop"),
       );
       assert.strictEqual(yield* iconOfA, "laptop");
+      const lookOfA = Effect.map(
+        c.sync.status,
+        (status) => status.relayed?.find((peer) => peer.author === a.identity.author)?.look,
+      );
+      yield* until(
+        c,
+        Effect.map(lookOfA, (look) => look !== undefined),
+      );
+      assert.deepEqual(yield* lookOfA, { icon: "laptop", badge: null });
 
       // Statements are signed when membership changes, never per exchange.
       const statements = Effect.map(

@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId } from "@noli/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import { fileDisplayName, foldSearchText } from "@noli/shared/path";
 import { CheckIcon, ChevronDownIcon, FolderIcon, LayersIcon } from "lucide-react";
 import { Fragment, useState, type ReactNode } from "react";
@@ -542,7 +542,7 @@ export function EnvironmentScopeMenu({
         selected ? (
           <EnvironmentMachineIcon
             aria-hidden
-            kind={resolveEnvironmentMachineKind(selected.serverConfig)}
+            kind={resolveMachineIcon(selected.serverConfig)}
             className="size-3.5 shrink-0"
           />
         ) : null
@@ -582,7 +582,7 @@ export function EnvironmentScopeMenu({
             icon: (
               <EnvironmentMachineIcon
                 aria-hidden
-                kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+                kind={resolveMachineIcon(environment.serverConfig)}
                 className="size-3.5 shrink-0"
               />
             ),

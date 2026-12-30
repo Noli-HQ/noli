@@ -2358,6 +2358,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
   );
 
   it.effect.each([
+    ["returns an icon from before detection to automatic", { environmentIcon: "laptop" }, null],
+    [
+      "keeps an icon chosen since",
+      { environmentIcon: "laptop", environmentIconReset: true },
+      "laptop",
+    ],
+    ["keeps an icon no earlier version offered", { environmentIcon: "nas" }, "nas"],
+  ] as const)("%s", ([, saved, expected]) =>
+    Effect.gen(function* () {
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const fileSystem = yield* FileSystem.FileSystem;
+      yield* fileSystem.writeFileString(
+        serverConfig.settingsPath,
+        JSON.stringify({ environmentName: "Box", ...saved }),
+      );
+      const loaded = yield* serverSettings.getSettings;
+      assert.strictEqual(loaded.environmentIcon, expected);
+      assert.strictEqual(loaded.environmentName, "Box");
+
+      // The choice and the flag land in one write, so the next start keeps it.
+      yield* serverSettings.updateSettings({ environmentIcon: "rack" });
+      const persisted = yield* decodeServerSettings(
+        JSON.parse(yield* fileSystem.readFileString(serverConfig.settingsPath)),
+      );
+      assert.strictEqual(persisted.environmentIcon, "rack");
+      assert.isTrue(persisted.environmentIconReset);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each([
     { label: "malformed JSON", broken: '{"defaultAutoPull": tru' },
     { label: "invalid retention", broken: '{"usageHistoryRetentionDays": 0}' },
   ])("leaves settings.json with $label untouched and disables destructive defaults", ({ broken }) =>
@@ -2428,6 +2459,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           layerServerSettings({
             ...policy,
             settings: { ...policy.settings, useOwnForgeLogin: { value: true, locked: false } },
+          }),
+        ),
+      ),
+    );
+
+    it.effect("returns an older icon choice to the policy's default, not past it", () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(config.settingsPath, '{"environmentIcon":"desktop"}');
+        assert.strictEqual((yield* service.getSettings).environmentIcon, "laptop");
+
+        // Saving something else must not store a choice that outlives the policy.
+        yield* service.updateSettings({ environmentName: "Box" });
+        assert.strictEqual((yield* service.getSettings).environmentIcon, "laptop");
+        assert.notInclude(yield* fs.readFileString(config.settingsPath), '"environmentIcon":');
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            ...policy,
+            settings: { environmentIcon: { value: "laptop", locked: false } },
           }),
         ),
       ),

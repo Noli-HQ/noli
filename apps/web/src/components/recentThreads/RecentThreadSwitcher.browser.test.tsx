@@ -2,7 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@noli/client-runtime/environment";
 import { scopeProject, scopeThreadShell } from "@noli/client-runtime/state/models";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { compileResolvedKeybindingsConfig } from "@noli/shared/keybindings";
 import {
@@ -185,8 +185,8 @@ function createTestRegistry() {
         { environmentId: ENVIRONMENT_ID, label: "Render scenarios" },
       ]),
       seed(
-        environmentSummaries.machineByIdAtom,
-        new Map<EnvironmentId, EnvironmentMachineKind>([[ENVIRONMENT_ID, "server"]]),
+        environmentSummaries.iconByIdAtom,
+        new Map<EnvironmentId, KnownMachineIconId>([[ENVIRONMENT_ID, "server"]]),
       ),
     ],
   });

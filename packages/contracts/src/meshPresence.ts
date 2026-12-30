@@ -4,6 +4,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { ForwardCompatibleOptional } from "./baseSchemas.ts";
 import { EnvironmentMachineKind } from "./environment.ts";
+import { MachineLook } from "./machineIcons.ts";
 
 /** Transport carrying a Mesh connection or discovery path (`desktop_ipc: 9`). */
 export const MeshTransport = Schema.Literals(["lan", "tailscale"]);
@@ -47,6 +48,8 @@ export const MeshControllerPresence = Schema.Struct({
   kind: Schema.NullOr(MeshClientKind),
   /** The icon it shows for itself, from its latest session request that named one. */
   machine: ForwardCompatibleOptional(EnvironmentMachineKind),
+  /** The icon and badge it announced, which stand over `machine` where this version knows them. */
+  look: ForwardCompatibleOptional(MachineLook),
   /** The app and version its latest session request named, e.g. `Noli 0.2.0`. */
   app: Schema.NullOr(Schema.String),
   /** At least one connection from it is open now. */

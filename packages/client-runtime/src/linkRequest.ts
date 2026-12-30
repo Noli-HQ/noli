@@ -1,7 +1,7 @@
 import { errorDisplayMessage } from "./errors/translatable.ts";
 import type { AuthMcpClientAccess } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { OrchestrationV2TurnItem } from "@noli/contracts/orchestrationV2";
 import {
   meshPeerLinkInstanceId,
@@ -10,7 +10,7 @@ import {
   type PeerLinkName,
   type PeerLinkSummary,
 } from "@noli/contracts/peerLink";
-import { resolveEnvironmentMachineKind, type ServerConfig } from "@noli/contracts/server";
+import { resolveMachineIcon, type ServerConfig } from "@noli/contracts/server";
 
 import { meshInstanceId } from "./connection/mesh.ts";
 import type { EnvironmentPresentation } from "./connection/presentation.ts";
@@ -99,7 +99,7 @@ export const linkRequestTargetName = (
 export interface LinkableMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly machine: EnvironmentMachineKind;
+  readonly machine: KnownMachineIconId;
   readonly connected: boolean;
   /** Found on the user's Noli Connect account rather than saved in this client. */
   readonly connectOnly: boolean;
@@ -130,7 +130,7 @@ export function linkableMachines(input: {
     .map((environment) => ({
       environmentId: environment.environmentId,
       label: environment.entry.target.label,
-      machine: resolveEnvironmentMachineKind(environment.serverConfig),
+      machine: resolveMachineIcon(environment.serverConfig),
       connected: environment.connection.phase === "connected",
       connectOnly: false,
       linked: linkedIds.has(environment.environmentId),
@@ -169,7 +169,7 @@ export function controllerLinkMachine(input: {
   return {
     environmentId: local.environmentId,
     label: local.entry.target.label,
-    machine: resolveEnvironmentMachineKind(local.serverConfig),
+    machine: resolveMachineIcon(local.serverConfig),
     connected: local.connection.phase === "connected",
     connectOnly: false,
     // The server answers with a live link as it is; the client does not ask first.

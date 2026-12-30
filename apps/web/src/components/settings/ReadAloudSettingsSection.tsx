@@ -1,4 +1,4 @@
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { speechLanguageLabel } from "@noli/client-runtime/speech-model-search";
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
@@ -745,9 +745,7 @@ export function ReadAloudSettingsSection() {
                         {settings.provider === "local" ? (
                           <EnvironmentMachineIcon
                             aria-hidden
-                            kind={resolveEnvironmentMachineKind(
-                              selectedEnvironment?.serverConfig ?? null,
-                            )}
+                            kind={resolveMachineIcon(selectedEnvironment?.serverConfig ?? null)}
                             className="size-4"
                           />
                         ) : (
@@ -807,7 +805,7 @@ export function ReadAloudSettingsSection() {
                             <span className="flex items-center gap-2">
                               <EnvironmentMachineIcon
                                 aria-hidden
-                                kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+                                kind={resolveMachineIcon(environment.serverConfig)}
                                 className="size-4"
                               />
                               {environment.label}

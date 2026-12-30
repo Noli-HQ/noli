@@ -3,6 +3,7 @@ import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 
 import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import { MachineLook, sameMachineLook } from "@noli/contracts/machineIcons";
 import {
   type MeshCommand,
   type MeshRoute,
@@ -13,6 +14,7 @@ import {
   MeshSessionGrant,
   MeshSessionRefusal,
   MeshSessionRequest,
+  MESH_LOOK_PATH,
   MeshUpdateRequest,
   MeshUpdateStatus,
   selectMeshProtocolVersion,
@@ -34,6 +36,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import packageJson from "../../package.json" with { type: "json" };
+import * as ServerMachine from "../environment/ServerEnvironmentMachine.ts";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshForward from "./MeshForward.ts";
 import { MeshHelperStopped, MeshHelperVersion } from "./MeshHelper.ts";
@@ -154,6 +157,7 @@ const decodeSessionGrant = Schema.decodeUnknownEffect(Schema.fromJsonString(Mesh
 const decodeSessionRefusal = Schema.decodeUnknownEffect(Schema.fromJsonString(MeshSessionRefusal));
 const encodeUpdateRequest = Schema.encodeSync(Schema.fromJsonString(MeshUpdateRequest));
 const decodeUpdateStatus = Schema.decodeUnknownEffect(Schema.fromJsonString(MeshUpdateStatus));
+const encodeLook = Schema.encodeSync(Schema.fromJsonString(MachineLook));
 const encodeSessionRequest = Schema.encodeSync(Schema.fromJsonString(MeshSessionRequest));
 // What this build speaks, and the icon this machine shows, sent to every paired server it opens a session on.
 const sessionRequestBody = (machine: EnvironmentMachineKind | undefined) =>
@@ -275,13 +279,15 @@ export class Mesh extends Context.Service<
     readonly run: (command: MeshCommand) => Effect.Effect<MeshStatus, MeshError>;
     /**
      * A loopback route to a paired server and the session that server keeps for this device, or
-     * which side must update when the two share no protocol version. `machine` is the icon this
-     * machine shows for itself, so the server shows the same.
+     * which side must update when the two share no protocol version. `shown` is how this machine
+     * shows itself, so the server shows the same.
      */
     readonly openRoute: (
       instanceId: string,
-      machine?: EnvironmentMachineKind,
+      shown?: ServerMachine.ShownMachine | null,
     ) => Effect.Effect<MeshRoute, MeshError>;
+    /** Sends this machine's look, in the background, to each server whose route is open and takes one. */
+    readonly announceLook: (look: MachineLook) => Effect.Effect<void>;
     /** Whether a paired server can update itself, and how its update is going. */
     readonly updateStatus: (
       instanceId: string,
@@ -316,6 +322,7 @@ export class Mesh extends Context.Service<
 >()("noli/mesh/Mesh") {}
 
 const make = Effect.gen(function* () {
+  const scope = yield* Effect.scope;
   const control = yield* MeshControl.MeshControl;
   const forward = yield* MeshForward.MeshForward;
   const sessions = yield* MeshSessions.MeshSessions;
@@ -682,6 +689,7 @@ const make = Effect.gen(function* () {
       case "signInTailscale":
         return control.request({ op: "login" });
       case "disconnect":
+        looks.clear();
         return control.request({ op: "disconnect" });
       case "discover":
         return control
@@ -755,7 +763,10 @@ const make = Effect.gen(function* () {
           op: "forget",
           instance_id: command.instanceId,
         }).pipe(
-          Effect.tap(() => forward.close(command.instanceId)),
+          Effect.tap(() => {
+            looks.delete(command.instanceId);
+            return forward.close(command.instanceId);
+          }),
           Effect.tap(() => ssh.prune),
         );
       case "setControlServer":
@@ -931,7 +942,7 @@ const make = Effect.gen(function* () {
       responseBytes: MESH_RESPONSE_LIMIT_BYTES,
       timeout: MESH_REQUEST_TIMEOUT,
     },
-    announce = true,
+    announce: boolean | "unnoted" = true,
     lane: MeshControl.DialLane = "control",
   ) =>
     control.dial(instanceId, { forwarded: false, lane }).pipe(
@@ -948,19 +959,71 @@ const make = Effect.gen(function* () {
                 }),
               ),
           }),
-          Effect.tap(() => presence.serverReached(instanceId, announce)),
+          Effect.tap(() =>
+            // An unnoted request leaves no trace here: noting one writes and tells every client.
+            announce === "unnoted" ? Effect.void : presence.serverReached(instanceId, announce),
+          ),
           Effect.ensuring(Effect.sync(() => socket.destroy())),
         ),
       ),
     );
 
+  // What this machine shows now. A route reads it when it sends, so a change made while the route
+  // was opening is never followed by the look from before.
+  let latestLook: MachineLook | null = null;
+  // Servers whose latest grant takes a look, with the last one each answered for.
+  interface LookEntry {
+    sent: MachineLook | null;
+    sending: boolean;
+  }
+  const looks = new Map<string, LookEntry>();
+  // One request at a time per server until it has the newest look. A failure waits for the next
+  // route or change, and an entry replaced meanwhile is left to its replacement.
+  const sendLook = (instanceId: string, entry: LookEntry): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const look = latestLook;
+      if (looks.get(instanceId) !== entry || look === null || sameMachineLook(entry.sent, look)) {
+        entry.sending = false;
+        return Effect.void;
+      }
+      return exchange(
+        instanceId,
+        "POST",
+        MESH_LOOK_PATH,
+        encodeLook(look),
+        undefined,
+        "unnoted",
+      ).pipe(
+        Effect.map((response) => response.status === 204),
+        Effect.catchCause(() => Effect.succeed(false)),
+        Effect.flatMap((taken) => {
+          // Unanswered is unknown: the server may show this look now, so even the one before is sent.
+          entry.sent = taken ? look : null;
+          if (!taken && latestLook === look) {
+            entry.sending = false;
+            return Effect.void;
+          }
+          return sendLook(instanceId, entry);
+        }),
+      );
+    });
+  const queueLook = (instanceId: string) =>
+    Effect.suspend(() => {
+      const entry = looks.get(instanceId);
+      if (entry === undefined || entry.sending || sameMachineLook(entry.sent, latestLook)) {
+        return Effect.void;
+      }
+      entry.sending = true;
+      return sendLook(instanceId, entry).pipe(Effect.forkIn(scope), Effect.asVoid);
+    });
+
   const openRoute: Mesh["Service"]["openRoute"] = Effect.fn("Mesh.openRoute")(
-    function* (instanceId, machine) {
+    function* (instanceId, shown) {
       const response = yield* exchange(
         instanceId,
         "POST",
         MESH_SESSION_PATH,
-        sessionRequestBody(machine),
+        sessionRequestBody(shown?.kind),
       );
       const invalid = Effect.fail(
         new MeshError({
@@ -970,6 +1033,8 @@ const make = Effect.gen(function* () {
       );
       const openForwardPort = () =>
         forward.portFor(instanceId).pipe(Effect.mapError(MeshControl.toMeshError));
+      // Refused or not, a server that opened no session may have forgotten this machine's look.
+      if (response.status !== 200) looks.delete(instanceId);
       // The server shares no protocol version with this build. No session, but a route: its
       // unversioned update route still answers, so it can be told to update.
       if (response.status === 409) {
@@ -1004,6 +1069,7 @@ const make = Effect.gen(function* () {
           ? undefined
           : selectMeshProtocolVersion(grant.protocolVersions, MESH_PROTOCOL_RANGE);
       if (typeof selected === "string") {
+        looks.delete(instanceId);
         const port = yield* openForwardPort();
         return {
           instanceId,
@@ -1017,6 +1083,13 @@ const make = Effect.gen(function* () {
         } satisfies MeshRoute;
       }
       const port = yield* openForwardPort();
+      if (grant.machineLook !== true) {
+        looks.delete(instanceId);
+      } else {
+        if (!looks.has(instanceId)) looks.set(instanceId, { sent: null, sending: false });
+        latestLook ??= shown?.look ?? null;
+        yield* queueLook(instanceId);
+      }
       return {
         instanceId,
         httpBaseUrl: `http://127.0.0.1:${port}`,
@@ -1075,6 +1148,10 @@ const make = Effect.gen(function* () {
       return yield* status;
     }),
     openRoute,
+    announceLook: Effect.fn("Mesh.announceLook")(function* (look) {
+      latestLook = look;
+      for (const instanceId of looks.keys()) yield* queueLook(instanceId);
+    }),
     post: Effect.fn("Mesh.post")(function* (instanceId, path, body, limits, lane) {
       // Fleet sync is the only caller: its own requests must not wake it again.
       return yield* exchange(instanceId, "POST", path, body, limits, false, lane);
@@ -1091,3 +1168,15 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(Mesh, make);
+
+/** Repeats this machine's look to the servers it uses whenever its icon or badge changes. */
+export const layerLookAnnouncer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const mesh = yield* Mesh;
+    const machine = yield* ServerMachine.ServerMachine;
+    yield* machine.shownChanges.pipe(
+      Stream.runForEach((shown) => mesh.announceLook(shown.look)),
+      Effect.forkScoped,
+    );
+  }),
+);

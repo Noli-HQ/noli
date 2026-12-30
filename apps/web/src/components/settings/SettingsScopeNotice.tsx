@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { ChevronRightIcon, LayersIcon } from "lucide-react";
@@ -62,7 +62,7 @@ export function SettingsScopeNotice({
     environment ? (
       <EnvironmentMachineIcon
         aria-hidden
-        kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+        kind={resolveMachineIcon(environment.serverConfig)}
         className="size-4 shrink-0 text-muted-foreground"
       />
     ) : null;

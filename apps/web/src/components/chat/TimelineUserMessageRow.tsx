@@ -13,7 +13,7 @@ import {
   type ScheduledTaskId,
   ThreadId,
 } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { OrchestrationV2LinkedSender } from "@noli/contracts/orchestrationV2";
 import { isThreadMoveMessage } from "@noli/contracts/orchestratorMcp";
 import { messageSenderReference } from "@noli/client-runtime/thread-origin";
@@ -470,7 +470,7 @@ function ThreadMovedRow(props: {
   const toLabel = useEnvironmentLabel(props.toEnvironmentId);
   const fromMachine = useEnvironmentMachine(fromEnvironmentId);
   const toMachine = useEnvironmentMachine(props.toEnvironmentId);
-  const endpoint = (kind: EnvironmentMachineKind, label: string) => (
+  const endpoint = (kind: KnownMachineIconId, label: string) => (
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <EnvironmentMachineIcon kind={kind} className="size-3 shrink-0" />
       <span dir="auto" className="truncate font-medium">

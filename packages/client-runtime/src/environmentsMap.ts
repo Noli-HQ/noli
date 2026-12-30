@@ -3,7 +3,7 @@ import { linkBackOffer } from "./linkBatch.ts";
 import { peerLinkHealth, type PeerLinkHealth } from "./state/peerLinks.ts";
 import { AuthMcpClientAccess } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { PeerLinkSummary } from "@noli/contracts/peerLink";
 import { normalizeSearchText } from "@noli/shared/searchRanking";
 import type * as DateTime from "effect/DateTime";
@@ -30,7 +30,7 @@ export interface FleetRouteInput {
 export interface FleetEnvironmentInput {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly machine: EnvironmentMachineKind | null;
+  readonly machine: KnownMachineIconId | null;
   readonly phase: EnvironmentConnectionPhase;
   /** Switched on in this client. A switched-off environment is saved but never dialled. */
   readonly enabled: boolean;
@@ -72,7 +72,7 @@ export type FleetNode =
       readonly kind: "environment";
       readonly environmentId: EnvironmentId;
       readonly label: string;
-      readonly machine: EnvironmentMachineKind | null;
+      readonly machine: KnownMachineIconId | null;
       readonly phase: EnvironmentConnectionPhase;
       readonly enabled: boolean;
       readonly routeCount: number;

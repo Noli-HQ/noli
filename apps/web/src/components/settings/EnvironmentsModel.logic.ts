@@ -6,11 +6,13 @@ import {
 } from "@noli/contracts/fleet";
 import type { MeshController, MeshPairedServer, MeshPeer, MeshStatus } from "@noli/contracts/mesh";
 import type { MeshControllerPresence, MeshPresence } from "@noli/contracts/meshPresence";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
-import type { MeshDeviceKind } from "~/mesh/MeshPresenceText";
-import { meshDeviceKind } from "~/mesh/MeshPresenceText";
+import {
+  environmentDeviceLook,
+  meshDeviceLook,
+  type MeshDeviceLook,
+} from "~/mesh/MeshPresenceText";
 import {
   type MeshServerState,
   meshControllerPresence,
@@ -76,11 +78,10 @@ export type MachineControlDirection = "both" | "uses_it" | "uses_this";
 
 export type MachineMapZone = "self" | "lan" | "remote" | "live_unknown" | "inactive";
 
-export interface UnifiedMachineItem {
+export interface UnifiedMachineItem extends MeshDeviceLook {
   readonly id: string;
   readonly kind: UnifiedMachineKind;
   readonly label: string;
-  readonly deviceKind: MeshDeviceKind;
   readonly environment: EnvironmentPresentation | null;
   readonly meshInstanceId: string | null;
   readonly server: MeshPairedServer | null;
@@ -231,7 +232,7 @@ export function buildUnifiedMachines(input: {
       id: `env:${primary.environmentId}`,
       kind: "this_machine",
       label: settingsScopeEnvironmentLabel(primary, environments),
-      deviceKind: resolveEnvironmentMachineKind(primary.serverConfig),
+      ...environmentDeviceLook(primary),
       environment: primary,
       meshInstanceId: status?.instanceId || null,
       server: null,
@@ -257,7 +258,7 @@ export function buildUnifiedMachines(input: {
       id: `env:${environment.environmentId}`,
       kind: "wsl",
       label: settingsScopeEnvironmentLabel(environment, environments),
-      deviceKind: resolveEnvironmentMachineKind(environment.serverConfig),
+      ...environmentDeviceLook(environment),
       environment,
       meshInstanceId: null,
       server: null,
@@ -311,15 +312,15 @@ export function buildUnifiedMachines(input: {
     const label =
       server?.name ??
       (environment ? settingsScopeEnvironmentLabel(environment, environments) : instanceId);
-    const deviceKind =
+    const deviceLook =
       status !== null
-        ? meshDeviceKind(
+        ? meshDeviceLook(
             status,
             environment ?? undefined,
             instanceId,
             controllerPresence ?? undefined,
           )
-        : resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
+        : environmentDeviceLook(environment);
     const fleetTransport =
       server !== null
         ? `server.${instanceId}`
@@ -330,7 +331,7 @@ export function buildUnifiedMachines(input: {
       id: `mesh:${instanceId}`,
       kind: "paired_server",
       label,
-      deviceKind,
+      ...deviceLook,
       environment,
       meshInstanceId: instanceId,
       server,
@@ -364,7 +365,7 @@ export function buildUnifiedMachines(input: {
       id: `env:${environment.environmentId}`,
       kind: "other_environment",
       label: settingsScopeEnvironmentLabel(environment, environments),
-      deviceKind: resolveEnvironmentMachineKind(environment.serverConfig),
+      ...environmentDeviceLook(environment),
       environment,
       meshInstanceId: null,
       server: null,
@@ -401,7 +402,7 @@ export function buildUnifiedMachines(input: {
         id: `controller:${controller.controllerId}`,
         kind: "controller_only",
         label: controller.name,
-        deviceKind: meshDeviceKind(status, undefined, controller.controllerId, controllerPresence),
+        ...meshDeviceLook(status, undefined, controller.controllerId, controllerPresence),
         environment: null,
         meshInstanceId: controller.controllerId,
         server: null,

@@ -181,6 +181,31 @@ describe("MeshPresence", () => {
     ),
   );
 
+  it.effect("keeps a look while the app stays the same, and drops it with another version", () =>
+    withRecord(({ open }) =>
+      Effect.gen(function* () {
+        const presence = yield* open;
+        const look = { icon: "android-phone", badge: "android" };
+        const shown = Effect.map(
+          presence.snapshot(status()),
+          (snapshot) => controllerIn(snapshot, PHONE)?.look,
+        );
+        yield* visit(presence, PHONE, PIXEL);
+        yield* presence.observeLook(PHONE, look);
+        yield* visit(presence, PHONE, PIXEL);
+        expect(yield* shown).toEqual(look);
+
+        yield* visit(presence, PHONE, { ...PIXEL, app: "Noli 0.9" });
+        expect(yield* shown).toBeUndefined();
+
+        // An app from before versions names nothing at all.
+        yield* presence.observeLook(PHONE, look);
+        yield* presence.observe(PHONE, undefined);
+        expect(yield* shown).toBeUndefined();
+      }),
+    ),
+  );
+
   it.effect("keeps the kind and icon a controller named when later connections name none", () =>
     withRecord(({ open }) =>
       Effect.gen(function* () {

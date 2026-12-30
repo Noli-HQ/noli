@@ -254,6 +254,12 @@ export const MeshSessionRequest = Schema.Struct({
 export type MeshSessionRequest = typeof MeshSessionRequest.Type;
 
 /**
+ * Where a controller says which icon and badge it shows, once a grant named `machineLook`. It is
+ * apart from the session route because a phone treats any other answer there as a lost guard.
+ */
+export const MESH_LOOK_PATH = "/api/mesh/look";
+
+/**
  * What a server answers a paired controller on `POST /api/mesh/session`. The versions are
  * optional so a controller still reads an older server's grant.
  */
@@ -267,6 +273,8 @@ export const MeshSessionGrant = Schema.Struct({
    * on its device (the phone) forwards only when it is present.
    */
   forwardedGuard: Schema.optionalKey(Schema.Literal(true)),
+  /** This server takes the controller's `MachineLook` on `MESH_LOOK_PATH`. */
+  machineLook: Schema.optionalKey(Schema.Literal(true)),
 });
 export type MeshSessionGrant = typeof MeshSessionGrant.Type;
 

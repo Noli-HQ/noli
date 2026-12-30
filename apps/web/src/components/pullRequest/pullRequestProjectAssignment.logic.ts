@@ -4,7 +4,7 @@ import {
 } from "@noli/client-runtime/pull-request-list-merge";
 import { sourceControlClients } from "@noli/client-runtime/source-control-clients";
 import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { ServerSettings } from "@noli/contracts/settings";
 
 /** Only a known assignment can establish that two machines will read as the same viewer. */
@@ -28,7 +28,7 @@ export interface PickableEnvironment {
   readonly projectId: ProjectId;
   readonly workspaceRoot: string;
   readonly label: string;
-  readonly machine?: EnvironmentMachineKind;
+  readonly machine?: KnownMachineIconId;
 }
 
 export function resolvePickableEnvironments(
@@ -37,7 +37,7 @@ export function resolvePickableEnvironments(
   environments: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
-    readonly machine?: EnvironmentMachineKind;
+    readonly machine?: KnownMachineIconId;
   }>,
 ): ReadonlyArray<PickableEnvironment> {
   const own = projects.find(

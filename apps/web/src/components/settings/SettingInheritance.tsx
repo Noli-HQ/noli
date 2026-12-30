@@ -1,6 +1,6 @@
 import { idleCompactionModeLabel } from "@noli/client-runtime/contract-labels";
 import type { WorktreeSubmodules } from "@noli/contracts/environment";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
@@ -338,7 +338,7 @@ export function SettingInheritance({
         label: [labels.primary, secondary].filter(Boolean).join(" · "),
         machineLabel: [labels.primary, labels.secondary].filter(Boolean).join(" · "),
         overrides: environment.serverConfig.settings.projectSettingsOverrides,
-        machine: resolveEnvironmentMachineKind(environment.serverConfig),
+        machine: resolveMachineIcon(environment.serverConfig),
         layers,
         winningLayer,
         resolution: {

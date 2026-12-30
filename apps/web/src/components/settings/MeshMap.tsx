@@ -8,7 +8,8 @@ import { useState } from "react";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import { ensureLocalApi } from "~/localApi";
-import { MeshDeviceIcon } from "~/mesh/MeshPresenceText";
+import { MachineBadgedIcon } from "~/components/EnvironmentMachineIcon";
+import { MeshDeviceBadgedIcon, MeshDeviceIcon } from "~/mesh/MeshPresenceText";
 import { textDirection } from "~/textDirection";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -77,10 +78,10 @@ function NodeChip({
     : null;
   const content = (
     <>
-      <MeshDeviceIcon
-        kind={machine.deviceKind}
-        aria-hidden
-        className={cn("size-3.5 shrink-0", self ? "text-success" : "text-muted-foreground")}
+      <MeshDeviceBadgedIcon
+        device={machine}
+        size="sm"
+        className={self ? "text-success" : "text-muted-foreground"}
       />
       <span className="min-w-0 flex-1">
         <span
@@ -701,10 +702,10 @@ function MeshSharingLensView({
               className="flex min-w-44 flex-1 items-center justify-between gap-2 rounded-xl border border-border bg-background px-2.5 py-2 text-left text-xs hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-dotted focus-visible:-outline-offset-2 focus-visible:outline-(--instrument-focus)"
             >
               <span className="flex min-w-0 items-center gap-2">
-                <MeshDeviceIcon
-                  kind={row.machine.deviceKind}
-                  aria-hidden
-                  className="size-3.5 shrink-0 text-muted-foreground"
+                <MeshDeviceBadgedIcon
+                  device={row.machine}
+                  size="sm"
+                  className="text-muted-foreground"
                 />
                 <span className="truncate font-medium" dir={textDirection(row.machine.label)}>
                   {row.machine.label}
@@ -722,11 +723,7 @@ function MeshSharingLensView({
                 <span aria-hidden className="font-chrome text-2xs">
                   →
                 </span>
-                <MeshDeviceIcon
-                  kind={relayed.machine ?? "server"}
-                  aria-hidden
-                  className="size-3.5 shrink-0"
-                />
+                <MachineBadgedIcon kind={relayed.look.icon} badge={relayed.look.badge} size="sm" />
                 <span dir={textDirection(relayed.name)}>{relayed.name}</span>
                 <span className="font-chrome text-2xs">{gt`Relayed`}</span>
               </span>

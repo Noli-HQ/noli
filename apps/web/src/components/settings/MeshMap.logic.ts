@@ -1,4 +1,4 @@
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import { type KnownMachineIconId, knownMachineLook } from "@noli/contracts/machineIcons";
 import {
   FLEET_ACTIVE_DOMAINS,
   fleetPeerProblemExcludes,
@@ -31,7 +31,7 @@ export interface MeshSharingRelayedNode {
   readonly id: string;
   readonly name: string;
   readonly viaId: string;
-  readonly machine?: EnvironmentMachineKind;
+  readonly look: { readonly icon: KnownMachineIconId; readonly badge: KnownMachineIconId | null };
 }
 
 export interface MeshSharingRow {
@@ -129,7 +129,7 @@ export function buildMeshSharingTopology(
       id: `relayed:${relayed.author}`,
       name: relayed.name,
       viaId,
-      ...(relayed.machine === undefined ? {} : { machine: relayed.machine }),
+      look: knownMachineLook(relayed.look, relayed.machine) ?? { icon: "server", badge: null },
     });
     relayedByVia.set(viaId, list);
   }

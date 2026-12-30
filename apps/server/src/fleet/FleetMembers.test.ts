@@ -47,7 +47,8 @@ const closure = (input: {
     pinned: new Set([SELF, ...(input.pinned ?? [])].map((member) => member.author)),
     statements: new Map(input.statements.map(([author, list]) => [author.author, list])),
     capabilities: new Map(),
-    machines: new Map(),
+    machines: new Map([[C.author, "laptop"]]),
+    looks: new Map([[C.author, { icon: "thinkpad", badge: "fedora" }]]),
   });
 
 const domainsOf = (
@@ -66,6 +67,10 @@ it("relays machines down a chain of statements, through the paired machine it st
   });
   assert.deepStrictEqual([...relayed.keys()].sort(), [B.author, C.author].sort());
   assert.strictEqual(relayed.get(C.author)?.via, A.transport);
+  assert.deepInclude(relayed.get(C.author), {
+    machine: "laptop",
+    look: { icon: "thinkpad", badge: "fedora" },
+  });
   assert.deepStrictEqual(domainsOf(relayed, C), [...ALL].sort());
   // C's statement has not arrived, so what it reaches is not known yet.
   assert.isFalse(relayed.has(D.author));
@@ -120,7 +125,8 @@ it("never lets a chain give back a domain this machine withholds from a paired m
     pinned: new Set([SELF.author]),
     statements: new Map([[D.author, [vouch(A)]]]),
     capabilities: new Map(),
-    machines: new Map(),
+    machines: new Map([[C.author, "laptop"]]),
+    looks: new Map([[C.author, { icon: "thinkpad", badge: "fedora" }]]),
   });
   assert.strictEqual(relayed.size, 0);
 });

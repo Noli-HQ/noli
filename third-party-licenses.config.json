@@ -1,6 +1,30 @@
 {
   "customNotices": [
     {
+      "bundles": ["desktop", "mobile", "web"],
+      "license": "ISC",
+      "name": "Lucide (machine icon drawings)",
+      "sourceUrl": "https://github.com/lucide-icons/lucide",
+      "generatedNotices": [
+        {
+          "licenseId": "ISC",
+          "copyrights": ["Copyright (c) 2026 Lucide Icons and Contributors"]
+        }
+      ]
+    },
+    {
+      "bundles": ["desktop", "mobile", "web"],
+      "license": "MIT",
+      "name": "Tabler Icons (AWS and Azure machine icons)",
+      "sourceUrl": "https://github.com/tabler/tabler-icons",
+      "generatedNotices": [
+        {
+          "licenseId": "MIT",
+          "copyrights": ["Copyright (c) 2020-2026 Paweł Kuna"]
+        }
+      ]
+    },
+    {
       "bundles": ["desktop", "mobile"],
       "license": "MIT",
       "name": "Apple Speech engine (adapted from @react-native-ai/apple)",

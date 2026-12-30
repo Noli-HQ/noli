@@ -51,7 +51,7 @@ import {
 } from "~/mesh/MeshPairingRows";
 import {
   MeshControllerPresenceText,
-  MeshDeviceIcon,
+  MeshDeviceBadgedIcon,
   MeshServerPresenceText,
 } from "~/mesh/MeshPresenceText";
 import { useMeshPresence } from "~/mesh/presence";
@@ -79,7 +79,7 @@ import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { VersionSkewNotice } from "./ConnectionDiagnosisDetails";
-import { EnvironmentIconPickerBar } from "./EnvironmentIconPicker";
+import { EnvironmentIconPicker } from "./EnvironmentIconPicker";
 import {
   buildUnifiedMachines,
   controlServerHost,
@@ -429,11 +429,7 @@ function MachineDetailView({
       {/* Identity & Connection Hero */}
       <div className="mx-3 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-muted/20 p-3.5 sm:mx-4">
         <div className="flex min-w-0 items-start gap-3">
-          <MeshDeviceIcon
-            kind={machine.deviceKind}
-            aria-hidden
-            className="mt-0.5 size-5 shrink-0 text-muted-foreground"
-          />
+          <MeshDeviceBadgedIcon device={machine} className="text-muted-foreground" />
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h3
@@ -468,7 +464,7 @@ function MachineDetailView({
           </div>
         </div>
         {environment !== null ? (
-          <EnvironmentIconPickerBar
+          <EnvironmentIconPicker
             environmentId={environment.environmentId}
             serverConfig={environment.serverConfig}
           />
@@ -1179,11 +1175,7 @@ export function MeshSettings() {
                       dimmed && "opacity-64",
                     )}
                   >
-                    <MeshDeviceIcon
-                      kind={machine.deviceKind}
-                      aria-hidden
-                      className="size-4 shrink-0 text-muted-foreground"
-                    />
+                    <MeshDeviceBadgedIcon device={machine} className="text-muted-foreground" />
                     <span
                       className="truncate text-sm font-medium text-foreground"
                       dir={textDirection(machine.label)}

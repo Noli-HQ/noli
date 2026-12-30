@@ -1,4 +1,4 @@
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineBadge, resolveMachineIcon } from "@noli/contracts/server";
 import { msg, T, useGT, useMessages } from "gt-react";
 
 import {
@@ -94,7 +94,8 @@ export function LoadBalancingSettings({
       {environments.map((environment) => (
         <EnvironmentRow
           key={environment.environmentId}
-          kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+          kind={resolveMachineIcon(environment.serverConfig)}
+          badge={resolveMachineBadge(environment.serverConfig)}
           label={environment.label}
           subtitle={<EnvironmentTransportLabel environment={environment} />}
         >
