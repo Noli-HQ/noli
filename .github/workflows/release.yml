@@ -377,7 +377,7 @@ jobs:
             rust: x86_64-apple-darwin
             target: darwin-x86_64-macos13-app
     # MACOS_RUNNER (see checks.yml) moves the ARM build to the owner's Mac for a run the owner started.
-    runs-on: ${{ matrix.arch == 'arm64' && github.actor == github.repository_owner && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || matrix.runner }}
+    runs-on: ${{ matrix.arch == 'arm64' && github.actor == 'MelonSmasher' && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || matrix.runner }}
     timeout-minutes: 180
     env:
       VERSION: ${{ needs.version.outputs.version }}

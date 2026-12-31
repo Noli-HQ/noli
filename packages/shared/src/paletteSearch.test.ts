@@ -523,10 +523,7 @@ describe("scoreThreadSearch with heavy use and loose input", () => {
       pullRequests: [
         {
           number: 22889,
-          references: [
-            "noli-hq/noli#22889",
-            "https://github.com/noli-hq/noli/pull/22889",
-          ],
+          references: ["noli-hq/noli#22889", "https://github.com/noli-hq/noli/pull/22889"],
         },
       ],
     });

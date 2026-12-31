@@ -9,7 +9,7 @@ A desktop and web control surface for coding agents, run across your own machine
 
 Noli runs agent threads per project with live, structured activity: turns, tool calls, questions, subagents, terminals and diffs. It manages three agent harnesses, Claude Code, Codex and Antigravity: it installs each client, owns its home and settings, and supplies its sign-in. Noli Mesh connects your own machines privately, so the desktop app can drive agents on any of them.
 
-Download Noli from [Releases](https://github.com/Noli-HQ/noli/releases). The [0.2.2 release notes](./docs/releases/v0.2.2.md) cover what's new and which download to choose for your system.
+Download Noli from [Releases](https://github.com/Noli-HQ/noli/releases). The [0.2.3 release notes](./docs/releases/v0.2.3.md) cover which download to choose for your system.
 
 Noli is licensed under AGPL-3.0-only, with an additional permission. It is based on the MIT-licensed source of T3 Code (v0.1.18). It is unofficial and is not affiliated with, endorsed by or maintained by T3 Tools, Inc. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
 

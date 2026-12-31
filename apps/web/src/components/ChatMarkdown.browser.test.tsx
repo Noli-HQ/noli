@@ -259,7 +259,7 @@ import {
 
 it("paints the block and the repeated word being read aloud, and clears them on stop", async () => {
   const markdown =
-    "Status amber complete.\n\nStatus cedar complete.\n\n- The cat saw the **cat** nap.\n  - nested cat\n\nThen:\n\n1. The server starts.\n\n   The server stops.\n\n- Check the logs.\n  > Check the docs.\n\nSources:\n\n- See https://github.com/noli-hq/noli\n  - Nested child one\n  - More on GitHub\n- > Quoted alpha words.";
+    "Status amber complete.\n\nStatus cedar complete.\n\n- The cat saw the **cat** nap.\n  - nested cat\n\nThen:\n\n1. The server starts.\n\n   The server stops.\n\n- Check the logs.\n  > Check the docs.\n\nSources:\n\n- See https://github.com/example-person/noli\n  - Nested child one\n  - More on GitHub\n- > Quoted alpha words.";
   const reply = (isStreaming: boolean) => (
     <div ref={readAloudHighlightRoot("reply")}>
       <ChatMarkdown
@@ -317,12 +317,12 @@ it("paints the block and the repeated word being read aloud, and clears them on 
   expect(
     [...(CSS.highlights.get("noli-read-aloud-word") ?? [])][0]?.startContainer.textContent,
   ).toBe("Check the docs.");
-  // A link spoken by name shows no "on" or "GitHub", not even the "on" inside "noli-hq"; the
+  // A link spoken by name shows no "on" or "GitHub", not even the "on" inside "person"; the
   // sublist under it must not take them either.
   const on = spoken.indexOf("on GitHub");
   await act(() => readAloudWords.emit({ start: on, end: on + 2 }));
   expect(painted("noli-read-aloud-block").map((block) => block.trim())).toEqual([
-    "See https://github.com/noli-hq/noli",
+    "See https://github.com/example-person/noli",
   ]);
   expect(painted("noli-read-aloud-word")).toEqual([]);
   // An item that starts with a quote shows no words of its own; the quote's are found.
@@ -778,7 +778,7 @@ describe("ChatMarkdown favicon privacy", () => {
       "http://192.168.1.10:8080",
       "http://localhost:3000",
       "http://home.arpa",
-      "https://github.com/noli-hq/noli/pull/1",
+      "https://github.com/example-person/noli/pull/1",
     ]) {
       await rerender(markdown(url));
       expect(container.querySelectorAll("img")).toHaveLength(0);
