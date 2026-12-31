@@ -268,11 +268,7 @@ export function useManagedToolsFleet(): ManagedToolsFleetController {
     const key = pendingKey(target);
     if (inFlightRef.current.has(key)) return;
     markPending(key, true);
-    try {
-      await run();
-    } finally {
-      markPending(key, false);
-    }
+    await run().finally(() => markPending(key, false));
   };
 
   const installOffer = (target: ManagedToolUpdateTarget) =>
@@ -294,17 +290,79 @@ export function useManagedToolsFleet(): ManagedToolsFleetController {
   const checkAllTools = async () => {
     if (machines.length === 0) return;
     setChecking(true);
-    try {
-      await Promise.all(
-        machines.map((machine) => checkAllCmd({ environmentId: machine.environmentId, input: {} })),
-      );
-    } finally {
-      setChecking(false);
-    }
+    await Promise.all(
+      machines.map((machine) => checkAllCmd({ environmentId: machine.environmentId, input: {} })),
+    ).finally(() => setChecking(false));
   };
 
   const setAutomatic = (environmentId: EnvironmentId, enabled: boolean) =>
     updateSettings({ environmentId, input: { patch: { managedToolChecks: enabled } } });
+
+  /** Installs what `machine` is offered, checking first when it has no offer. Resolves to the error to show. */
+  const installLatest = async (
+    tool: ManagedToolKey,
+    env: (typeof allToolEnvironments)[number],
+    machine: ManagedToolsMachine,
+  ): Promise<string | null> => {
+    const { environmentId } = machine;
+    const status = machine.state?.tools.find((entry) => entry.tool === tool) ?? null;
+    const capabilities = env.serverConfig?.environment.capabilities;
+    const includeSourceControl = capabilities?.managedSourceControl === true;
+    const includePublicIngress = capabilities?.friendsPublicIngress === true;
+
+    let offerId = status?.offer?.id ?? null;
+    if (offerId === null) {
+      const prevCheckedAt = status?.checkedAt ?? null;
+      if (!status?.checking) {
+        const checked = await checkSilent({
+          environmentId,
+          input: {
+            tool,
+            ...(includeSourceControl ? { includeSourceControl: true } : {}),
+            ...(includePublicIngress ? { includePublicIngress: true } : {}),
+          },
+        });
+        if (checked._tag !== "Success") {
+          const cause = squashAtomCommandFailure(checked);
+          return cause instanceof Error
+            ? (thrownErrorMessage(cause, messages) ?? cause.message)
+            : gt`Could not check for updates.`;
+        }
+      }
+
+      const settled = await waitForQuerySettled({
+        registry,
+        atom: managedToolsStateAtom(environmentId, {
+          includeSourceControl,
+          includePublicIngress,
+        }),
+        settle: (managedState) => {
+          if (managedState === null) return undefined;
+          const current = managedState.tools.find((entry) => entry.tool === tool);
+          return releaseCheckAnswered(current, prevCheckedAt) ? (current ?? null) : undefined;
+        },
+        signal: AbortSignal.timeout(clientSettleBudgetMs(tool)),
+      });
+      const resolved = resolveSettledToolOffer(
+        settled,
+        status?.label ?? tool,
+        machine.label,
+        messages,
+      );
+      if (!resolved.ok) return resolved.error;
+      offerId = resolved.offerId;
+    }
+
+    const admitted = await installSilent({
+      environmentId,
+      input: { tool, offerId, operationId: randomUUID() },
+    });
+    if (admitted._tag === "Success") return null;
+    const cause = squashAtomCommandFailure(admitted);
+    return cause instanceof Error
+      ? (thrownErrorMessage(cause, messages) ?? cause.message)
+      : gt`Could not install tool.`;
+  };
 
   const checkAndInstallTool = async (
     tool: ManagedToolKey,
@@ -315,7 +373,6 @@ export function useManagedToolsFleet(): ManagedToolsFleetController {
       targetEnvironmentIds.map(async (environmentId) => {
         const env = allToolEnvironments.find((entry) => entry.environmentId === environmentId);
         const machine = machines.find((entry) => entry.environmentId === environmentId);
-        const status = machine?.state?.tools.find((entry) => entry.tool === tool) ?? null;
         if (env === undefined || machine === undefined || !machine.canMaintain) {
           firstError ??= gt`${{ machine: env?.label ?? environmentId }} is no longer available to install tools.`;
           return;
@@ -327,74 +384,10 @@ export function useManagedToolsFleet(): ManagedToolsFleetController {
           return;
         }
         markPending(key, true);
-
-        try {
-          const capabilities = env.serverConfig?.environment.capabilities;
-          const includeSourceControl = capabilities?.managedSourceControl === true;
-          const includePublicIngress = capabilities?.friendsPublicIngress === true;
-
-          let offerId = status?.offer?.id ?? null;
-          if (offerId === null) {
-            const prevCheckedAt = status?.checkedAt ?? null;
-            if (!status?.checking) {
-              const checked = await checkSilent({
-                environmentId,
-                input: {
-                  tool,
-                  ...(includeSourceControl ? { includeSourceControl: true } : {}),
-                  ...(includePublicIngress ? { includePublicIngress: true } : {}),
-                },
-              });
-              if (checked._tag !== "Success") {
-                const cause = squashAtomCommandFailure(checked);
-                firstError ??=
-                  cause instanceof Error
-                    ? (thrownErrorMessage(cause, messages) ?? cause.message)
-                    : gt`Could not check for updates.`;
-                return;
-              }
-            }
-
-            const settled = await waitForQuerySettled({
-              registry,
-              atom: managedToolsStateAtom(environmentId, {
-                includeSourceControl,
-                includePublicIngress,
-              }),
-              settle: (managedState) => {
-                if (managedState === null) return undefined;
-                const current = managedState.tools.find((entry) => entry.tool === tool);
-                return releaseCheckAnswered(current, prevCheckedAt) ? (current ?? null) : undefined;
-              },
-              signal: AbortSignal.timeout(clientSettleBudgetMs(tool)),
-            });
-            const resolved = resolveSettledToolOffer(
-              settled,
-              status?.label ?? tool,
-              machine.label,
-              messages,
-            );
-            if (!resolved.ok) {
-              firstError ??= resolved.error;
-              return;
-            }
-            offerId = resolved.offerId;
-          }
-
-          const admitted = await installSilent({
-            environmentId,
-            input: { tool, offerId, operationId: randomUUID() },
-          });
-          if (admitted._tag !== "Success") {
-            const cause = squashAtomCommandFailure(admitted);
-            firstError ??=
-              cause instanceof Error
-                ? (thrownErrorMessage(cause, messages) ?? cause.message)
-                : gt`Could not install tool.`;
-          }
-        } finally {
-          markPending(key, false);
-        }
+        const error = await installLatest(tool, env, machine).finally(() =>
+          markPending(key, false),
+        );
+        firstError ??= error;
       }),
     );
     return firstError;

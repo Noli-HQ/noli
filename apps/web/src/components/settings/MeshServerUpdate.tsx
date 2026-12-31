@@ -154,27 +154,6 @@ export function MeshServerUpdateText({
   if (!AsyncResult.isSuccess(result)) return null;
   const status = result.value;
   const { attempt, offer } = status;
-  if (attempt !== undefined && meshUpdateRunning(status)) {
-    return gt`Updating to Noli ${{ version: attempt.to }}…`;
-  }
-  const check = asked === undefined ? null : checkText(asked);
-  if (attempt !== undefined) {
-    const unfinished = own
-      ? gt`The update to Noli ${{ version: attempt.to }} did not finish.`
-      : status.desktop === true
-        ? gt`The update to Noli ${{ version: attempt.to }} did not finish. Open Noli on that machine to see why.`
-        : gt`The update to Noli ${{ version: attempt.to }} did not finish. Run ${{ command: "noli update" }} on that machine to see why.`;
-    return [unfinished, check].filter(Boolean).join(" ");
-  }
-  // Without a newer version there is nothing to update, so why it can't is beside the point.
-  if (offer === undefined) {
-    if (check !== null || asked === undefined || status.checkedAt === undefined) return check;
-    return gt`Up to date. Last checked ${{
-      time: formatRelativeTimeLabel(new Date(status.checkedAt).toISOString(), m, now),
-    }}.`;
-  }
-  // An offer outlives a check that failed, so both are said.
-  return [offerText(offer.version), check].filter(Boolean).join(" ");
 
   function offerText(version: string): string {
     if (status.canUpdate) return gt`Noli ${{ version }} is available.`;
@@ -219,6 +198,28 @@ export function MeshServerUpdateText({
         return gt`The check did not run. Try again.`;
     }
   }
+
+  if (attempt !== undefined && meshUpdateRunning(status)) {
+    return gt`Updating to Noli ${{ version: attempt.to }}…`;
+  }
+  const check = asked === undefined ? null : checkText(asked);
+  if (attempt !== undefined) {
+    const unfinished = own
+      ? gt`The update to Noli ${{ version: attempt.to }} did not finish.`
+      : status.desktop === true
+        ? gt`The update to Noli ${{ version: attempt.to }} did not finish. Open Noli on that machine to see why.`
+        : gt`The update to Noli ${{ version: attempt.to }} did not finish. Run ${{ command: "noli update" }} on that machine to see why.`;
+    return [unfinished, check].filter(Boolean).join(" ");
+  }
+  // Without a newer version there is nothing to update, so why it can't is beside the point.
+  if (offer === undefined) {
+    if (check !== null || asked === undefined || status.checkedAt === undefined) return check;
+    return gt`Up to date. Last checked ${{
+      time: formatRelativeTimeLabel(new Date(status.checkedAt).toISOString(), m, now),
+    }}.`;
+  }
+  // An offer outlives a check that failed, so both are said.
+  return [offerText(offer.version), check].filter(Boolean).join(" ");
 }
 
 /** Version-skew notices: updates the Mesh server that is behind, when this session may. */
