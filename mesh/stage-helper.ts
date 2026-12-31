@@ -39,9 +39,9 @@ interface MeshLock {
   readonly artifacts: ReadonlyArray<MeshArtifact>;
 }
 
-const version = "0.2.5";
+const version = "0.2.6";
 const registry = `https://github.com/Noli-HQ/noli-mesh-core/releases/download/v${version}`;
-const sourceCommit = "686aa66dd48e7f2e5f58dd7791d86e4c05803cad";
+const sourceCommit = "e9cb11c2264d7defdc2752504b6b007a5a7ca97e";
 const meshDirectory = import.meta.dirname;
 const stagedDirectory = NodePath.join(meshDirectory, "staged");
 
