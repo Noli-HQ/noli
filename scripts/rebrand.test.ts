@@ -10,10 +10,7 @@ describe("rebrandText", () => {
     ["T3CODE_HOME=~/.t3/userdata", "NOLI_HOME=~/.noli/userdata"],
     ["t3code://app/settings", "noli://app/settings"],
     ["https://app.t3.codes/threads/a", "https://app.noli.codes/threads/a"],
-    [
-      "https://github.com/pingdotgg/t3code/issues/1",
-      "https://github.com/noli-hq/noli/issues/1",
-    ],
+    ["https://github.com/pingdotgg/t3code/issues/1", "https://github.com/noli-hq/noli/issues/1"],
     ["com.t3tools.t3code", "codes.noli"],
     ["/.well-known/t3/environment", "/.well-known/noli/environment"],
     ["run `t3 serve` in a terminal", "run `noli serve` in a terminal"],

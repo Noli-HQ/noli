@@ -137,9 +137,7 @@ describe("release discovery", () => {
   it("keeps qualification base paths and requires the manifest asset URL", () => {
     const bases = { api: "http://127.0.0.1:1234/api/", web: "http://127.0.0.1:1234/web" };
     const urls = feedUrls(bases);
-    expect(urls.latestRelease).toBe(
-      "http://127.0.0.1:1234/api/repos/Noli-HQ/noli/releases/latest",
-    );
+    expect(urls.latestRelease).toBe("http://127.0.0.1:1234/api/repos/Noli-HQ/noli/releases/latest");
     const url = urls.asset("v2.0.0", MANIFEST_ASSET);
     const asset = { name: MANIFEST_ASSET, size: 42, state: "uploaded", browserDownloadUrl: url };
     const release = github({ htmlUrl: urls.releasePage("v2.0.0"), assets: [asset] });
