@@ -1,6 +1,7 @@
-# QA builds: a Linux x64 AppImage, the Linux x64 headless archive and a Developer ID signed macOS
-# arm64 dmg and updater archive of one commit, published as a GitHub prerelease for hand testing.
-# No test suite and no update qualification. See docs/operations/releasing.md#qa-builds.
+# QA builds: a Linux x64 AppImage and headless archive, a Developer ID signed macOS arm64 dmg and
+# updater archive, and a Windows x64 installer and headless archive of one commit, published as a
+# GitHub prerelease for hand testing. No test suite and no update qualification. See
+# docs/operations/releasing.md#qa-builds.
 #
 # A QA build is versioned X.Y.Z-nightly.YYYYMMDD.N, so it brands itself "Noli (Nightly)" and sorts
 # below X.Y.Z. Its tag starts with qa-, never v, so stable installs and the release resolvers never
@@ -210,11 +211,115 @@ jobs:
           if [[ -f "$RUNNER_TEMP/noli-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/noli-signing.keychain-db"; fi
           rm -f "$RUNNER_TEMP/noli.provisionprofile"
 
+  # Its own job: Linux would first download Microsoft's libraries, which took 12 minutes.
+  windows-monitor:
+    name: Build the resource monitor (Windows x64)
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+          mkdir -p monitor/x86_64-pc-windows-msvc
+          cp native/resource-monitor/target/x86_64-pc-windows-msvc/release/noli-resource-monitor.exe monitor/x86_64-pc-windows-msvc/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-resource-monitor-x64
+          path: monitor
+          if-no-files-found: error
+          retention-days: 7
+
+  # As in release.yml: Linux packages the Windows app faster than Windows does. The app carries
+  # the Linux x64 server for WSL, so this waits for the linux job. Nothing is code-signed: Noli
+  # has no Windows certificate.
+  windows:
+    name: Build (Windows x64)
+    needs: [version, linux, windows-monitor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP_VERSION: ${{ needs.version.outputs.version }}
+      RUST_TARGET: x86_64-pc-windows-msvc
+      # The windows-monitor job built it.
+      NOLI_DESKTOP_REUSE_RESOURCE_MONITOR: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsecret-1-dev pkg-config imagemagick zip
+      - run: pnpm install --frozen-lockfile
+      - run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Bundle the newest benchmark snapshot
+        run: node scripts/benchmarks-prepare.ts
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-resource-monitor-x64
+          path: ${{ runner.temp }}/monitor
+      - name: Put the resource monitor where the packagers look
+        run: |
+          for directory in "native/resource-monitor/target/$RUST_TARGET/release" "$RUNNER_TEMP/resource-monitor/win32-x64"; do
+            mkdir -p "$directory"
+            cp "$RUNNER_TEMP/monitor/$RUST_TARGET/noli-resource-monitor.exe" "$directory/"
+          done
+      # tsdown fetches the target's Node once, without a retry or a checksum; seed its cache instead.
+      - name: Download the target's Node.js
+        run: |
+          node_version=$(jq -r .engines.node package.json)
+          name="node-v$node_version-win-x64"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O "https://nodejs.org/dist/v$node_version/$name.zip" \
+            -O "https://nodejs.org/dist/v$node_version/SHASUMS256.txt"
+          grep " $name.zip\$" SHASUMS256.txt | sha256sum --check --strict -
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/tsdown/node/v$node_version/win-x64"
+          mkdir -p "$cache"
+          unzip -p "$name.zip" "$name/node.exe" > "$cache/node.exe"
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-linux-x64
+          path: ${{ runner.temp }}/linux
+      - name: Build the installer
+        run: |
+          node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64 \
+            --build-version "$VERSION" --output-dir "$RUNNER_TEMP/desktop" --verbose \
+            --wsl-runtime "$RUNNER_TEMP/linux/noli-$VERSION-linux-x64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/out"
+          mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_x64-setup.exe" "$RUNNER_TEMP/out/"
+      - name: Build the headless archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --target win-x64
+          node scripts/build-cli-archive.ts --platform win --arch x64 --version "$VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa-windows-x64
+          path: |
+            ${{ runner.temp }}/out/Noli_${{ needs.version.outputs.version }}_x64-setup.exe
+            ${{ runner.temp }}/out/noli-${{ needs.version.outputs.version }}-win32-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   # Only a build of the qa branch is signed; the environment admits no other branch. The macOS
   # build may run on the owner's Mac, so the key stays in this job.
   sign:
     name: Sign the updater payloads (nightly key)
-    needs: [version, linux, macos]
+    needs: [version, linux, macos, windows]
     if: github.ref == 'refs/heads/qa'
     environment: nightly-signing
     runs-on: ubuntu-24.04
@@ -234,9 +339,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
-          pattern: qa-*
+          name: qa-linux-x64
           path: ${{ runner.temp }}/qa
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-macos-arm64
+          path: ${{ runner.temp }}/qa
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-windows-x64
+          path: ${{ runner.temp }}/qa
       - name: Sign the updater payloads
         env:
           UPDATER_SIGNING_PRIVATE_KEY: ${{ secrets.NIGHTLY_SIGNING_PRIVATE_KEY }}
@@ -245,10 +357,11 @@ jobs:
           : "${UPDATER_SIGNING_PRIVATE_KEY:?Set NIGHTLY_SIGNING_PRIVATE_KEY in the nightly-signing environment}"
           cd "$RUNNER_TEMP/qa"
           node "$GITHUB_WORKSPACE/scripts/sign-update-payload.ts" sign --version "$VERSION" \
-            "Noli_${VERSION}_amd64.AppImage" "Noli_${VERSION}_aarch64.app.tar.gz" "noli-${VERSION}-linux-x64.tar.gz"
+            "Noli_${VERSION}_amd64.AppImage" "Noli_${VERSION}_aarch64.app.tar.gz" "Noli_${VERSION}_x64-setup.exe" \
+            "noli-${VERSION}-linux-x64.tar.gz" "noli-${VERSION}-win32-x64.zip"
       - name: Build and verify the manifest
         run: |
-          targets=linux-x86_64-appimage,darwin-aarch64-app,linux-x86_64-server
+          targets=linux-x86_64-appimage,darwin-aarch64-app,windows-x86_64-nsis,linux-x86_64-server,windows-x86_64-server
           node scripts/update-manifest.ts build --version "$VERSION" --tag "$TAG" --assets "$RUNNER_TEMP/qa" \
             --targets "$targets" --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --out "$RUNNER_TEMP/qa/noli-updater.json"
@@ -266,11 +379,11 @@ jobs:
 
   publish:
     name: Publish the QA prerelease
-    needs: [version, linux, macos, sign]
+    needs: [version, linux, macos, windows, sign]
     # A skipped sign (a manual run off qa) still publishes, unsigned; a failed one publishes nothing.
     if: >-
       ${{ !cancelled() && needs.version.result == 'success' && needs.linux.result == 'success'
-      && needs.macos.result == 'success'
+      && needs.macos.result == 'success' && needs.windows.result == 'success'
       && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -298,11 +411,13 @@ jobs:
           SIGNED: ${{ needs.sign.result == 'success' }}
         run: |
           cd "$RUNNER_TEMP/qa"
-          files=("Noli_${VERSION}_amd64.AppImage" "noli-${VERSION}-linux-x64.tar.gz" "Noli_${VERSION}_aarch64.dmg"
-            "Noli_${VERSION}_aarch64.app.tar.gz")
+          files=("Noli_${VERSION}_amd64.AppImage" "noli-${VERSION}-linux-x64.tar.gz"
+            "Noli_${VERSION}_aarch64.dmg" "Noli_${VERSION}_aarch64.app.tar.gz"
+            "Noli_${VERSION}_x64-setup.exe" "noli-${VERSION}-win32-x64.zip")
           if [[ "$SIGNED" == true ]]; then
             files+=("Noli_${VERSION}_amd64.AppImage.sig" "noli-${VERSION}-linux-x64.tar.gz.sig"
-              "Noli_${VERSION}_aarch64.app.tar.gz.sig" noli-updater.json)
+              "Noli_${VERSION}_aarch64.app.tar.gz.sig" "Noli_${VERSION}_x64-setup.exe.sig"
+              "noli-${VERSION}-win32-x64.zip.sig" noli-updater.json)
             updates="Nightly installs update to it: its updater payloads are signed with the nightly key."
           else
             updates="It carries no updater signature, so no install updates to it."

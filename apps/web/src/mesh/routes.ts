@@ -301,11 +301,22 @@ export const makeMeshRouteFollower = Effect.fn("web.meshRoutes.follow")(function
     }
   });
 
+  const expireRoutes = SubscriptionRef.update(
+    routes,
+    (current) =>
+      new Map([...current].map(([id, entry]) => [id, { ...entry, refreshAtEpochMs: 0 }])),
+  );
+
+  const invalidateRoutes = Effect.gen(function* () {
+    epoch += 1;
+    yield* stop(() => false);
+    yield* expireRoutes;
+  });
+
   const follow = Effect.fnUntraced(function* (status: MeshStatus) {
     // A helper that is restarting lists no servers; that is not the pairings being forgotten.
     if (!status.available) {
-      epoch += 1;
-      yield* stop(() => false);
+      yield* invalidateRoutes;
       previous = status;
       return;
     }
@@ -323,6 +334,7 @@ export const makeMeshRouteFollower = Effect.fn("web.meshRoutes.follow")(function
       keepLaunchServers(current, (instanceId) => canConnect && paired.has(instanceId)),
     );
     if (!helperOnline(status)) {
+      yield* expireRoutes;
       previous = status;
       return;
     }
@@ -358,19 +370,15 @@ export const makeMeshRouteFollower = Effect.fn("web.meshRoutes.follow")(function
 
   yield* Effect.gen(function* () {
     let afterSeq = -1;
+    let lastGeneration: number | undefined;
     let retryMs = MESH_STATUS_RETRY_MIN_MS;
     while (true) {
       const update = yield* Effect.exit(source.waitStatus(afterSeq));
       if (Exit.isFailure(update)) {
-        // An open in flight would write its old route back after this.
-        epoch += 1;
-        yield* stop(() => false);
-        // This machine's server may have restarted with new forward ports: reopen every route.
-        yield* SubscriptionRef.update(
-          routes,
-          (current) =>
-            new Map([...current].map(([id, entry]) => [id, { ...entry, refreshAtEpochMs: 0 }])),
-        );
+        // An open in flight would write its old route back after this, and helper-owned ports
+        // may have changed while disconnected.
+        yield* invalidateRoutes;
+        lastGeneration = undefined;
         afterSeq = -1;
         previous = null;
         const delayMs = retryMs;
@@ -379,7 +387,17 @@ export const makeMeshRouteFollower = Effect.fn("web.meshRoutes.follow")(function
         continue;
       }
       retryMs = MESH_STATUS_RETRY_MIN_MS;
+      const restarted =
+        afterSeq >= 0 &&
+        (update.value.generation !== lastGeneration ||
+          (update.value.seq > 0 && update.value.seq < afterSeq));
+      lastGeneration = update.value.generation;
       afterSeq = update.value.seq;
+      if (restarted) {
+        // Stop in-flight attempts before `follow` so stale-epoch openings cannot block replacements.
+        yield* invalidateRoutes;
+        previous = null;
+      }
       yield* follow(update.value.status);
     }
   }).pipe(Effect.forkIn(scope));

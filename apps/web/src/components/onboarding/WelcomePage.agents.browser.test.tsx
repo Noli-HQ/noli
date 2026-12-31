@@ -190,6 +190,7 @@ const OFFERS: Record<ManagedToolKey, string> = {
   origin: "2".repeat(32),
   cafe: "3".repeat(32),
   gt: "4".repeat(32),
+  cloudflared: "5".repeat(32),
 };
 
 function toolStatus(tool: ManagedToolKey): ManagedToolStatus {
@@ -527,7 +528,7 @@ it("installs nothing once a check finds no release, and says where to check", as
   await act(async () => {
     setTool("claude-code", { checkedAt: 10 });
   });
-  await vi.waitFor(() => expect(pageText()).toContain("Settings → About → Tools"));
+  await vi.waitFor(() => expect(pageText()).toContain("Settings → Noli Mesh → Tools"));
   expect(state.checkManagedTools).toHaveBeenCalledOnce();
   expect(state.installManagedTool).not.toHaveBeenCalled();
 });

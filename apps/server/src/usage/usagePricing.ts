@@ -502,7 +502,9 @@ export type PricedRecord = Pick<
   | "speed"
   | "modelCalls"
   | "reportedCostUsd"
->;
+> & {
+  readonly provider?: UsageRecord["provider"];
+};
 
 function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
   const rate = record.rateModel === undefined ? null : lookupRate(table, record.rateModel);
@@ -550,7 +552,11 @@ export function priceUsageWithCacheSavings(
   overrides?: RateTable,
 ): PricedUsageWithSavings {
   const { model, totals, reportedCostUsd } = record;
-  const override = overrides?.get(model.trim());
+  const override =
+    overrides?.get(model.trim()) ??
+    (record.provider === "antigravity" && record.rateModel !== undefined
+      ? overrides?.get(record.rateModel.trim())
+      : undefined);
   const reported =
     override === undefined &&
     reportedCostUsd !== null &&

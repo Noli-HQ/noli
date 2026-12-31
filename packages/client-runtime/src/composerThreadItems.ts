@@ -1,5 +1,6 @@
 import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { EnvironmentMachineKind, ScopedThreadRef } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { isListedThreadLineage } from "@noli/contracts/orchestrationV2";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@noli/shared/paletteSearch";
 import { fileBasename } from "@noli/shared/path";
@@ -130,6 +131,7 @@ export interface ComposerEnvironmentCandidate {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly machine: EnvironmentMachineKind;
+  readonly icon?: KnownMachineIconId;
 }
 
 export interface ComposerEnvironmentItem {
@@ -137,6 +139,7 @@ export interface ComposerEnvironmentItem {
   readonly type: "environment";
   readonly environmentId: EnvironmentId;
   readonly machine: EnvironmentMachineKind;
+  readonly icon: KnownMachineIconId;
   readonly label: string;
   readonly description: string;
 }
@@ -163,6 +166,7 @@ export function matchComposerEnvironmentItems(
     environmentId,
     label,
     machine: "server" as const,
+    icon: undefined,
   })).filter((environment) => !paired.has(environment.environmentId));
   return [...input.environments, ...linkedOnly]
     .filter(
@@ -175,6 +179,7 @@ export function matchComposerEnvironmentItems(
       type: "environment",
       environmentId: environment.environmentId,
       machine: environment.machine,
+      icon: environment.icon ?? environment.machine,
       label: environment.label,
       description: resolve(msg({ context: "noun, search result type" })`Machine`),
     }));

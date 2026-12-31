@@ -1,7 +1,11 @@
 import { T, useGT, useLocale, Var, plural, part } from "gt-react";
 import { formatModelSlugName } from "@noli/shared/model";
 import { formatPercent, formatTokens, formatUsd } from "@noli/shared/usageFormat";
-import { isModelCostUnknown, type ModelTotals } from "@noli/shared/usageMerge";
+import {
+  canonicalUsageBucketModel,
+  isModelCostUnknown,
+  type ModelTotals,
+} from "@noli/shared/usageMerge";
 
 import {
   mergeAnsweredUsage,
@@ -57,7 +61,9 @@ export function UsageModelDialog({
   const locale = useLocale();
   const usage = mergeAnsweredUsage(
     environments,
-    (bucket) => bucket.provider === model.provider && bucket.model === model.model,
+    (bucket, summary) =>
+      bucket.provider === model.provider &&
+      canonicalUsageBucketModel(bucket, summary) === model.model,
   );
   const providers = [model.provider];
   const presentation = PROVIDER_PRESENTATION[model.provider];

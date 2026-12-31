@@ -341,7 +341,7 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    // A missing release names the version Settings → About → Tools would install.
+    // A missing release names the version Settings → Noli Mesh → Tools would install.
     const installationSetupError = (cause: AntigravityInstallation.AntigravityInstallationError) =>
       (isManagedToolNotInstalledError(cause.cause)
         ? notInstalledMessage(cause.cause)
@@ -481,7 +481,7 @@ export const AntigravityDriver: ProviderDriver<
     ) {
       if (!version) return;
       const advisory = yield* installation.compatibility(version);
-      const action = "Update it in Settings → About → Tools";
+      const action = "Update it in Settings → Noli Mesh → Tools";
       const refused = brokenRuntimeError({
         instanceId,
         name: "Antigravity",

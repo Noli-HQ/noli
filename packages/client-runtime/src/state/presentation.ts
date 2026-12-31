@@ -1,8 +1,8 @@
 import type { MarkedText } from "../errors/translatable.ts";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
 import {
   resolveEnvironmentMachineKind,
+  resolveMachineIcon,
   type ServerConfig,
   type ServerProvider,
 } from "@noli/contracts/server";
@@ -394,23 +394,25 @@ export function createEnvironmentSummaryAtoms(input: {
       ? previous
       : next;
   });
-  const machineByIdAtom = Atom.make((get) => {
-    const next = new Map(
-      get(environmentIdsAtom).map(
-        (environmentId) =>
-          [
-            environmentId,
-            resolveEnvironmentMachineKind(
-              get(input.presentationAtom(environmentId))?.serverConfig ?? null,
-            ),
-          ] as const,
-      ),
-    );
-    const previous = Option.getOrNull(
-      get.self<ReadonlyMap<EnvironmentId, EnvironmentMachineKind>>(),
-    );
-    return previous !== null && mapsEqual(previous, next) ? previous : next;
-  });
+  const byEnvironment = <Value>(
+    select: (config: EnvironmentPresentation["serverConfig"]) => Value,
+  ) =>
+    Atom.make((get) => {
+      const next = new Map(
+        get(environmentIdsAtom).map(
+          (environmentId) =>
+            [
+              environmentId,
+              select(get(input.presentationAtom(environmentId))?.serverConfig ?? null),
+            ] as const,
+        ),
+      );
+      const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, Value>>());
+      return previous !== null && mapsEqual(previous, next) ? previous : next;
+    });
+  /** One of the seven kinds, for native symbols. */
+  const machineByIdAtom = byEnvironment(resolveEnvironmentMachineKind);
+  const iconByIdAtom = byEnvironment(resolveMachineIcon);
   const pullRequestsSupportedAtom = Atom.make((get) =>
     get(environmentIdsAtom).some(
       (environmentId) =>
@@ -430,6 +432,7 @@ export function createEnvironmentSummaryAtoms(input: {
     identitiesAtom,
     environmentsAtom,
     machineByIdAtom,
+    iconByIdAtom,
     pullRequestsSupportedAtom,
     issuesSupportedAtom,
   };

@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import type { McpServerConfig, McpServers, McpServerVariable } from "./agentTools.ts";
 import { ForwardCompatibleOptional } from "./baseSchemas.ts";
 import { EnvironmentMachineKind } from "./environment.ts";
+import { MachineLook } from "./machineIcons.ts";
 import { ServerProviderUsageLimits } from "./providerUsageLimits.ts";
 import type { ClientSettings, ServerSettings, TextGeneratorConfig } from "./settings.ts";
 
@@ -731,9 +732,8 @@ export type FleetMembersEntry = typeof FleetMembersEntry.Type;
 
 /**
  * A `fleet.members` payload: the machines the author pairs with and the gated capabilities it
- * understands, so machines that reach it only through others know what it can take. `machine` is
- * the icon the author shows for itself, written only once every machine holding statements
- * advertised `members.machine`. It is an open string, so a kind this version lacks is still read.
+ * understands. `machine` and `look` are what it shows for itself, each written only once every
+ * holder advertised its capability, and open strings so a name this version lacks is still read.
  */
 export const FleetMembersStatement = Schema.Struct({
   members: Schema.Array(FleetMembersEntry).check(Schema.isMaxLength(FLEET_MEMBERS_MAX)),
@@ -742,6 +742,12 @@ export const FleetMembersStatement = Schema.Struct({
     Schema.isUnique(),
   ),
   machine: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  look: Schema.optionalKey(
+    Schema.Struct({
+      icon: Schema.String.check(Schema.isMaxLength(64)),
+      badge: Schema.NullOr(Schema.String.check(Schema.isMaxLength(64))),
+    }),
+  ),
 });
 export type FleetMembersStatement = typeof FleetMembersStatement.Type;
 const decodeFleetMembersStatement = Schema.decodeUnknownExit(FleetMembersStatement, closed);
@@ -779,6 +785,7 @@ export const FLEET_GATED_CAPABILITIES = [
   "members",
   "usage.readings",
   "members.machine",
+  "members.look",
 ] as const;
 export const FleetGatedCapability = Schema.Literals(FLEET_GATED_CAPABILITIES);
 export type FleetGatedCapability = typeof FleetGatedCapability.Type;
@@ -795,10 +802,12 @@ export const fleetOperationCapabilities = (
   }
   if (op.domain === FLEET_USAGE_DOMAIN) return ["usage"];
   if (op.domain === FLEET_MEMBERS_DOMAIN) {
-    const payload = op.payload as { readonly machine?: unknown } | null;
-    return typeof payload === "object" && payload !== null && Object.hasOwn(payload, "machine")
-      ? ["members", "members.machine"]
-      : ["members"];
+    if (typeof op.payload !== "object" || op.payload === null) return ["members"];
+    return [
+      "members",
+      ...(Object.hasOwn(op.payload, "machine") ? (["members.machine"] as const) : []),
+      ...(Object.hasOwn(op.payload, "look") ? (["members.look"] as const) : []),
+    ];
   }
   if (op.domain !== FLEET_ACCOUNTS_DOMAIN) return [];
   // Journal operations were validated on the way in: an accounts payload is an upsert or a withdrawal.
@@ -980,6 +989,7 @@ export const FleetRelayedPeer = Schema.Struct({
   domains: Schema.Array(FleetDomain),
   /** The icon it shows for itself, once its statement named one. */
   machine: ForwardCompatibleOptional(EnvironmentMachineKind),
+  look: ForwardCompatibleOptional(MachineLook),
 });
 export type FleetRelayedPeer = typeof FleetRelayedPeer.Type;
 

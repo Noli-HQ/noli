@@ -1,3 +1,4 @@
+import { MACHINE_ICONS } from "@noli/contracts/machineIcons";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -19,6 +20,15 @@ import {
   effortRankForName,
 } from "./effort.ts";
 import { IDLE_PAIR, STATUS_GLYPHS, TOOL_GLYPHS } from "./glyphs.ts";
+import { cloudsGlyphs } from "./machineGlyphs/clouds.ts";
+import { funGlyphs } from "./machineGlyphs/fun.ts";
+import { hardwareGlyphs } from "./machineGlyphs/hardware.ts";
+import { linuxGlyphs } from "./machineGlyphs/linux.ts";
+import { makersGlyphs } from "./machineGlyphs/makers.ts";
+import { mobileGlyphs } from "./machineGlyphs/mobile.ts";
+import { rolesGlyphs } from "./machineGlyphs/roles.ts";
+import { systemsGlyphs } from "./machineGlyphs/systems.ts";
+import { virtualGlyphs } from "./machineGlyphs/virtual.ts";
 import {
   EFFORT_METER_PATTERNS,
   diffStatSplit,
@@ -263,5 +273,40 @@ describe("braille meter", () => {
     expect(sparklineBucket(1, 4, 8)).toEqual([2, 4]);
     expect(sparklineBucket(3, 6, 2)).toEqual([1, 2]);
     expect(sparklineColumnCount(0, 10, 4)).toBe(0);
+  });
+});
+
+describe("machine glyphs", () => {
+  const groups = {
+    clouds: cloudsGlyphs,
+    fun: funGlyphs,
+    hardware: hardwareGlyphs,
+    linux: linuxGlyphs,
+    makers: makersGlyphs,
+    mobile: mobileGlyphs,
+    roles: rolesGlyphs,
+    systems: systemsGlyphs,
+    virtual: virtualGlyphs,
+  };
+
+  it("draws every icon in the catalog, in its own group", () => {
+    const drawn = Object.entries(groups).flatMap(([group, glyphs]) =>
+      Object.keys(glyphs).map((id) => `${group}/${id}`),
+    );
+    const listed = Object.entries(MACHINE_ICONS).map(([id, icon]) => `${icon.group}/${id}`);
+    expect(drawn.toSorted()).toEqual(listed.toSorted());
+  });
+
+  it("holds plain geometry, which web and React Native both draw", () => {
+    const shapes = new Set(["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"]);
+    const refused = Object.values(groups)
+      .flatMap((glyphs) => Object.values(glyphs))
+      .flatMap((glyph) => glyph.nodes)
+      .filter(
+        ([tag, attributes]) =>
+          !shapes.has(tag) ||
+          ["id", "style", "className", "mask", "clipPath"].some((name) => name in attributes),
+      );
+    expect(refused).toEqual([]);
   });
 });

@@ -1,5 +1,6 @@
 import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind, WorktreeSubmodules } from "@noli/contracts/environment";
+import type { WorktreeSubmodules } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { VcsRef } from "@noli/contracts/git";
 import { gitCommandErrorDetail, thrownErrorMessage } from "@noli/client-runtime/errors";
 import type { ThreadStructureRuntime } from "@noli/client-runtime/state/shell";
@@ -24,7 +25,7 @@ export interface EnvironmentOption {
   label: string;
   isPrimary: boolean;
   pinned?: boolean;
-  machine: EnvironmentMachineKind;
+  machine: KnownMachineIconId;
 }
 
 /** "Add to another machine" stays muted until hovered: easy to find, quieter than the machines. */

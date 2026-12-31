@@ -196,8 +196,85 @@ function bucketsForSource(summary: UsageSummary, source: UsageSource): readonly 
   );
 }
 
-function bucketKey(bucket: UsageBucket): string {
-  return JSON.stringify([bucket.day, bucket.hourStart ?? null, bucket.provider, bucket.model]);
+const ANTIGRAVITY_VARIANT_SUFFIX =
+  /-(?:extra-low|extra-high|xhigh|minimal|low|medium|high|tiered|control|thinking|agent|orchestrator|trial)$/;
+const CANONICAL_ANTIGRAVITY_MODEL_CACHE_LIMIT = 512;
+const canonicalAntigravityModelCache = new Map<string, string>();
+
+/**
+ * Collapses Antigravity effort, thinking and routing variants onto their base model slug for both
+ * pricing and breakdown rows. Single-letter `-b`/`-h`/`-n`/`-r` suffixes are Gemini-only: other
+ * providers' ids (e.g. `glm-4.7-h`, `command-r`) are distinct models.
+ */
+export function canonicalAntigravityUsageModel(model: string): string {
+  const cached = canonicalAntigravityModelCache.get(model);
+  if (cached !== undefined) return cached;
+  let current = model
+    .replace(/\(([^)]*)\)/g, "-$1")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  let result = model;
+  if (current.length > 0) {
+    let aliased: string | undefined;
+    for (let step = 0; step < 8; step += 1) {
+      if (/^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(current)) {
+        aliased = "gemini-3.5-flash";
+        break;
+      }
+      if (current === "gemini-3.7-flash-safety-le") {
+        aliased = "gemini-3.7-flash";
+        break;
+      }
+      if (current === "gemini-pro-orchestrator-neon") {
+        aliased = "gemini-4-neon";
+        break;
+      }
+      if (
+        current === "gemini-pro-orchestrator-argon" ||
+        current === "gemini-pro-orchestrator-g1-pro"
+      ) {
+        aliased = "gemini-4-argon";
+        break;
+      }
+      if (current === "gemini-pro-orchestrator") {
+        aliased = "gemini-4-carbon";
+        break;
+      }
+      const next =
+        current.startsWith("gemini-") && /-[bhnr]$/.test(current)
+          ? current.slice(0, -2)
+          : current.replace(ANTIGRAVITY_VARIANT_SUFFIX, "");
+      if (next === current || next.length === 0) break;
+      current = next;
+    }
+    result = aliased ?? (current === "gemini-3-flash" ? "gemini-3-flash-preview" : current);
+  }
+  if (canonicalAntigravityModelCache.size >= CANONICAL_ANTIGRAVITY_MODEL_CACHE_LIMIT) {
+    canonicalAntigravityModelCache.clear();
+  }
+  canonicalAntigravityModelCache.set(model, result);
+  return result;
+}
+
+export function canonicalUsageBucketModel(
+  bucket: Pick<UsageBucket, "provider" | "model">,
+  summary?: Pick<UsageSummary, "antigravityModelsCanonical"> | null,
+): string {
+  return bucket.provider === "antigravity" && summary?.antigravityModelsCanonical !== true
+    ? canonicalAntigravityUsageModel(bucket.model)
+    : bucket.model;
+}
+
+function bucketKey(
+  bucket: UsageBucket,
+  summary: Pick<UsageSummary, "antigravityModelsCanonical">,
+): string {
+  return JSON.stringify([
+    bucket.day,
+    bucket.hourStart ?? null,
+    bucket.provider,
+    canonicalUsageBucketModel(bucket, summary),
+  ]);
 }
 
 function claimSources(
@@ -256,20 +333,28 @@ function claimSources(
       }
       let seen = seenBucketKeysByFingerprint.get(key);
       if (seen === undefined) {
-        seen = new Set(bucketsForSource(owner.environment.summary, owner.source).map(bucketKey));
+        seen = new Set(
+          bucketsForSource(owner.environment.summary, owner.source).map((bucket) =>
+            bucketKey(bucket, owner.environment.summary),
+          ),
+        );
         seenBucketKeysByFingerprint.set(key, seen);
       }
       const supplemental =
         supplementalBucketsByEnvironment.get(environment.environmentId) ?? new Set<UsageBucket>();
+      // Track cells claimed by this source separately so uncondensed variants from one older
+      // partial scan do not suppress each other on an unowned day.
+      const claimedBySource = new Set<string>();
       let added = false;
       for (const bucket of bucketsForSource(environment.summary, source)) {
-        const cell = bucketKey(bucket);
+        const cell = bucketKey(bucket, environment.summary);
         if (seen.has(cell)) continue;
-        seen.add(cell);
+        claimedBySource.add(cell);
         supplemental.add(bucket);
         added = true;
       }
       if (!added) continue;
+      for (const cell of claimedBySource) seen.add(cell);
       supplementalBucketsByEnvironment.set(environment.environmentId, supplemental);
       sessionsByFingerprint.set(
         key,
@@ -504,6 +589,7 @@ export function mergeUsage(
   const modelAccumulator = new Map<
     string,
     {
+      model: string;
       provider: UsageProviderKind;
       costUsd: number;
       totalTokens: number;
@@ -590,8 +676,10 @@ export function mergeUsage(
       provider.records += bucket.records;
       providerAccumulator.set(bucket.provider, provider);
 
-      const modelKey = `${bucket.provider} ${bucket.model}`;
+      const canonicalModel = canonicalUsageBucketModel(bucket, environment.summary);
+      const modelKey = `${bucket.provider} ${canonicalModel}`;
       const model = modelAccumulator.get(modelKey) ?? {
+        model: canonicalModel,
         provider: bucket.provider,
         costUsd: 0,
         totalTokens: 0,
@@ -673,9 +761,9 @@ export function mergeUsage(
     }))
     .sort((a, b) => b.costUsd - a.costUsd);
 
-  const models: ModelTotals[] = [...modelAccumulator.entries()]
-    .map(([key, totals]) => ({
-      model: key.slice(key.indexOf(" ") + 1),
+  const models: ModelTotals[] = [...modelAccumulator.values()]
+    .map((totals) => ({
+      model: totals.model,
       provider: totals.provider,
       costUsd: totals.costUsd,
       totalTokens: totals.totalTokens,

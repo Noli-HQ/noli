@@ -2,7 +2,11 @@ import { failure as friendsFailure } from "./friends/FriendStore.ts";
 import * as Friends from "./friends/Friends.ts";
 import { AccountsRpcError } from "@noli/contracts/accounts";
 import { FleetRpcError } from "@noli/contracts/fleet";
-import { isProfileCliTool, type ManagedToolsState } from "@noli/contracts/managedTools";
+import {
+  isOnDemandTool,
+  isProfileCliTool,
+  type ManagedToolsState,
+} from "@noli/contracts/managedTools";
 import { MeshError } from "@noli/contracts/mesh";
 import { WS_METHODS, type WsRpcGroup } from "@noli/contracts/rpc";
 import * as Effect from "effect/Effect";
@@ -29,9 +33,16 @@ import * as HostMetrics from "./resourceTelemetry/HostMetrics.ts";
 import * as HeadlessUpdate from "./update/HeadlessUpdate.ts";
 import * as LedgerUsage from "./usageLedger/LedgerUsage.ts";
 
-const legacyTools = (state: ManagedToolsState) => ({
+const filterManagedTools = (
+  state: ManagedToolsState,
+  options: { readonly includeSourceControl: boolean; readonly includePublicIngress: boolean },
+): ManagedToolsState => ({
   ...state,
-  tools: state.tools.filter(({ tool }) => !isProfileCliTool(tool)),
+  tools: state.tools.filter(
+    ({ tool }) =>
+      (options.includeSourceControl || !isProfileCliTool(tool)) &&
+      (options.includePublicIngress || !isOnDemandTool(tool)),
+  ),
 });
 
 // Noli's Mesh, Fleet, Accounts, ManagedTools, Skills, usage ledger, thread statistics, host metrics,
@@ -60,7 +71,7 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
   // A grant names the controller that asked for it, so re-pairing that controller revokes it.
   const controllerId = ThreadReferences.controllerIdOfSubject(session.subject);
   return {
-    [WS_METHODS.friendsWatch]: (input) => friends.watch(session, input.mesh),
+    [WS_METHODS.friendsWatch]: (input) => friends.watch(session, input.mesh, input.publicIngress),
     [WS_METHODS.friendsAction]: (input) => friends.action(session, input),
     [WS_METHODS.friendsAsset]: (input) =>
       friends.mayRead(session) ? friends.relay.asset(input) : Stream.fail(friendsFailure("denied")),
@@ -78,8 +89,12 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
         : Effect.fail(friendsFailure("denied")),
     [WS_METHODS.friendsItem]: (input) =>
       friends.mayRead(session) ? friends.relay.item(input) : Effect.fail(friendsFailure("denied")),
-    [WS_METHODS.meshUpdateStatus]: ({ instanceId }) =>
-      instanceId === undefined ? headlessUpdate.meshStatus : mesh.updateStatus(instanceId),
+    [WS_METHODS.meshUpdateStatus]: ({ instanceId, check }) =>
+      instanceId !== undefined
+        ? mesh.updateStatus(instanceId, check)
+        : check === true
+          ? headlessUpdate.meshCheck
+          : headlessUpdate.meshStatus,
     [WS_METHODS.meshRequestUpdate]: ({ instanceId, release }) =>
       instanceId === undefined
         ? headlessUpdate
@@ -142,12 +157,26 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
     [WS_METHODS.accountsSignInWithToken]: ({ id, token }) =>
       forgeAccounts.signInWithToken(id, token),
     [WS_METHODS.accountsForgeActing]: (input) => forgeAccounts.acting(input),
-    [WS_METHODS.managedToolsState]: ({ includeSourceControl }) =>
-      includeSourceControl ? managedTools.state : managedTools.state.pipe(Stream.map(legacyTools)),
-    [WS_METHODS.managedToolsCheck]: ({ tool }) =>
-      managedTools
-        .check(tool)
-        .pipe(Effect.map((state) => (tool && isProfileCliTool(tool) ? state : legacyTools(state)))),
+    [WS_METHODS.managedToolsState]: ({ includeSourceControl, includePublicIngress }) => {
+      const options = {
+        includeSourceControl: includeSourceControl === true,
+        includePublicIngress: includePublicIngress === true,
+      };
+      return options.includeSourceControl && options.includePublicIngress
+        ? managedTools.state
+        : managedTools.state.pipe(Stream.map((state) => filterManagedTools(state, options)));
+    },
+    [WS_METHODS.managedToolsCheck]: ({ tool, includeSourceControl, includePublicIngress }) =>
+      managedTools.check(tool).pipe(
+        Effect.map((state) =>
+          filterManagedTools(state, {
+            includeSourceControl:
+              includeSourceControl === true || (tool !== undefined && isProfileCliTool(tool)),
+            includePublicIngress:
+              includePublicIngress === true || (tool !== undefined && isOnDemandTool(tool)),
+          }),
+        ),
+      ),
     [WS_METHODS.managedToolsInstall]: (input) => managedTools.install(input),
     [WS_METHODS.managedToolsRollback]: ({ tool }) => managedTools.rollback(tool),
     [WS_METHODS.managedToolsCancel]: ({ tool }) => managedTools.cancel(tool).pipe(Effect.as({})),

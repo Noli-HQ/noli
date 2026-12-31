@@ -3,23 +3,54 @@ import * as TestClock from "effect/testing/TestClock";
 import { checkDecision, makeRemoteTitles, reconcileShare } from "./RemoteShares.ts";
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { GuestShareId } from "@noli/contracts/baseSchemas";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as Schema from "effect/Schema";
+import { GuestShareId, ThreadId } from "@noli/contracts/baseSchemas";
+import {
+  FriendAddress,
+  isLegacyTailscaleFriendAddress,
+  type FriendEntrance,
+  type FriendsState,
+} from "@noli/contracts/friends";
 import { makeDelivery } from "./FriendDelivery.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
+import type * as Mesh from "../mesh/Mesh.ts";
+import * as MeshControl from "../mesh/MeshControl.ts";
 import { assert, it } from "@effect/vitest";
-import { transferUploads, readerCredential, joinLimiter, roomForRequest } from "./admission.ts";
+import {
+  acceptTokenBucket,
+  globalJoinLimiter,
+  joinLimiter,
+  readerCredential,
+  roomForRequest,
+  transferUploads,
+} from "./admission.ts";
 import { canManage, canOperate, failure, initialAndChanges } from "./FriendStore.ts";
-import { stopEntrance } from "./Friends.ts";
+import {
+  followFriendsEntrance,
+  makeFriendsGenerations,
+  makeFunnelIpcCoordinator,
+  mergeNotedAddress,
+  projectLegacyFriendsState,
+  stopEntrance,
+  watchUndesiredFunnel,
+} from "./Friends.ts";
 import {
   acquireResponse,
+  friendSecretKey,
   publicAnswers,
   terminalStatus,
   readerEntries,
   readMarkers,
 } from "./FriendRelay.ts";
+import { matchesExpectedHost, parseCfConnectingIp } from "./ingress.ts";
+import { inviteHeaders } from "./invitation.ts";
 import { ownsAttachment } from "./assets.ts";
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 
@@ -117,7 +148,7 @@ it.effect("disabling waits for confirmed cleanup and reports a failed shutdown",
       controllers: [],
       pairings: [],
     };
-    const close = (state: "off" | "unavailable") =>
+    const close = (state: "off" | "unsupported" | "unavailable") =>
       stopEntrance(
         {
           status: Effect.succeed({ ...status, friends: { state: "on" as const } }),
@@ -130,6 +161,7 @@ it.effect("disabling waits for confirmed cleanup and reports a failed shutdown",
         true,
       );
     yield* close("off");
+    yield* close("unsupported");
     assert.equal((yield* Effect.flip(close("unavailable")))._tag, "FriendsError");
     yield* stopEntrance(
       {
@@ -632,3 +664,733 @@ it.effect(
       assert.equal(received, 1);
     }),
 );
+
+const friendsHelperBase = (
+  overrides: Partial<MeshControl.HelperStatus> = {},
+): MeshControl.HelperStatus => ({
+  enabled: false,
+  state: "disabled",
+  auth_url: null,
+  error: null,
+  instance_id: "this-machine",
+  name: "this-machine",
+  peers: [],
+  servers: [],
+  controllers: [],
+  pairings: [],
+  friends: { state: "off" },
+  ...overrides,
+});
+
+it.effect(
+  "friends entrance pre-arms friends_on without self-interrupting login and preserves retry backoff on unrelated updates",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const friendsOnCalls = yield* Ref.make(0);
+      const loginCalls = yield* Ref.make(0);
+      let failFriendsOn = false;
+      const afterFirstFriendsOn = yield* Deferred.make<void>();
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.gen(function* () {
+              const count = yield* Ref.updateAndGet(friendsOnCalls, (n) => n + 1);
+              if (failFriendsOn) {
+                return yield* new MeshControl.MeshHelperUnavailableError({});
+              }
+              const next = friendsHelperBase({
+                enabled: false,
+                state: "disabled",
+                friends: { state: "needs_login" },
+              });
+              // Helper publishes a status update mid-call while friends_on is still returning.
+              yield* Queue.offer(updates, { helper: next, friendsSeq: count * 10 });
+              if (count === 1) yield* Deferred.succeed(afterFirstFriendsOn, undefined);
+              return next;
+            }),
+          request: () =>
+            Effect.gen(function* () {
+              yield* Ref.update(loginCalls, (n) => n + 1);
+              // Helper publishes a status update while login is still returning.
+              yield* Queue.offer(updates, {
+                helper: friendsHelperBase({
+                  enabled: true,
+                  state: "starting",
+                  friends: { state: "needs_login" },
+                }),
+                friendsSeq: 15,
+              });
+              return null;
+            }),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      // 1. Initial disabled status with loginRequested triggers exactly 1 friends_on and 1 login,
+      // even though both calls publish status updates before returning.
+      yield* Queue.offer(updates, { helper: friendsHelperBase(), friendsSeq: 1 });
+      yield* Deferred.await(afterFirstFriendsOn);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 1);
+      assert.equal(yield* Ref.get(loginCalls), 1);
+
+      // 2. Helper restart (`null`) resets state; while `friends_on` fails, unrelated peer updates
+      // (same slice and same friendsSeq) must NOT wake or reset the 250ms -> 500ms backoff.
+      failFriendsOn = true;
+      yield* Queue.offer(updates, { helper: null, friendsSeq: 20 });
+      yield* TestClock.adjust("10 millis");
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "unavailable");
+      yield* Queue.offer(updates, { helper: friendsHelperBase(), friendsSeq: 21 });
+      yield* TestClock.adjust("100 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 2);
+      // Unrelated peer update leaves friendsSeq=21 unchanged: must not trigger an immediate retry.
+      yield* Queue.offer(updates, {
+        helper: friendsHelperBase({
+          peers: [{ peer_id: "p1", instance_id: "i1", name: "other", online: true, paired: false }],
+        }),
+        friendsSeq: 21,
+      });
+      yield* TestClock.adjust("100 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 2);
+      // Crossing the initial 250ms delay triggers retry #3; next backoff is 500ms.
+      yield* TestClock.adjust("100 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 3);
+
+      // 3. Genuine Friends-relevant change wakes backoff immediately, keeping backed-off delay on failure.
+      yield* Queue.offer(updates, {
+        helper: friendsHelperBase({ enabled: true, state: "online" }),
+        friendsSeq: 22,
+      });
+      yield* TestClock.adjust("10 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 4);
+      // Backoff stays elevated past 250ms rather than resetting on the failure.
+      yield* TestClock.adjust("300 millis");
+      assert.equal(yield* Ref.get(friendsOnCalls), 4);
+
+      // 4. Helper goes down (`null`) mid-backoff: stops dead-helper retries cleanly.
+      yield* Queue.offer(updates, { helper: null, friendsSeq: 23 });
+      yield* TestClock.adjust("1 minute");
+      assert.equal(yield* Ref.get(friendsOnCalls), 4);
+
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it.effect(
+  "pre-arms friends_on when Mesh is disabled and login was not requested, without sending login",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const friendsOn = yield* Deferred.make<void>();
+      const logins = yield* Ref.make(0);
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Deferred.succeed(friendsOn, undefined).pipe(
+              Effect.as(
+                friendsHelperBase({
+                  enabled: false,
+                  state: "disabled",
+                  friends: { state: "needs_login" },
+                }),
+              ),
+            ),
+          request: () => Ref.update(logins, (n) => n + 1).pipe(Effect.as(null)),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: false,
+        isEnabled: () => true,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      yield* Queue.offer(updates, { helper: friendsHelperBase(), friendsSeq: 1 });
+      yield* Deferred.await(friendsOn);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(yield* Ref.get(logins), 0);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "needs_login");
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it.effect(
+  "recovers a collapsed needs_login -> starting -> needs_login transition via friendsSeq and sends login",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const firstFriendsOn = yield* Deferred.make<void>();
+      const loginSent = yield* Deferred.make<void>();
+      let friendsOnCalls = 0;
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.sync(() => {
+              friendsOnCalls += 1;
+              Deferred.doneUnsafe(firstFriendsOn, Exit.void);
+              return friendsOnCalls === 1
+                ? friendsHelperBase({
+                    enabled: true,
+                    state: "starting",
+                    friends: { state: "starting" },
+                  })
+                : friendsHelperBase({
+                    enabled: true,
+                    state: "needs_login",
+                    friends: { state: "needs_login" },
+                  });
+            }),
+          request: () => Deferred.succeed(loginSent, undefined).pipe(Effect.as(null)),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      const needsLogin = friendsHelperBase({
+        enabled: true,
+        state: "needs_login",
+        friends: { state: "needs_login" },
+      });
+      yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 1 });
+      yield* Deferred.await(firstFriendsOn);
+      yield* TestClock.adjust("50 millis");
+      // First `friends_on` returned `starting`, so `loginRequested` stays pending.
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "starting");
+      assert.equal(friendsOnCalls, 1);
+
+      // Collapsed `starting -> needs_login` arrives with identical slice but higher `friendsSeq`:
+      // must not be suppressed by slice deduplication, must send `login` and show `needs_login`.
+      yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 3 });
+      yield* Deferred.await(loginSent);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(friendsOnCalls, 2);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "needs_login");
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it.effect(
+  "handles IPC 9 unsupported Funnel distinctly for Headscale vs unenrolled LAN-only machines",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const loginSent = yield* Deferred.make<void>();
+      let friendsOnCalls = 0;
+      let loginCalls = 0;
+
+      const fiber = yield* followFriendsEntrance({
+        control: {
+          statusAfter: () =>
+            Effect.sync(() => {
+              friendsOnCalls += 1;
+              return friendsHelperBase();
+            }),
+          request: () =>
+            Effect.sync(() => {
+              loginCalls += 1;
+              Deferred.doneUnsafe(loginSent, Exit.void);
+              return null;
+            }),
+        },
+        friendsHelperChanges: Stream.fromQueue(updates),
+        publicName: "demo",
+        initialLoginRequested: true,
+        isEnabled: () => true,
+        setEntrance: (next) => SubscriptionRef.set(entrance, next),
+        show: (slice) =>
+          SubscriptionRef.set(entrance, slice.friends ?? ({ state: "unavailable" } as const)),
+      }).pipe(Effect.forkChild);
+
+      // 1. LAN-only with Tailscale unenrolled (`control_url === ""`) + explicit loginRequested
+      // triggers interactive `login` instead of getting stuck in `unsupported`.
+      const lanOnlyUnsupported: MeshControl.HelperStatus = {
+        ...friendsHelperBase({ enabled: true, state: "online", friends: { state: "unsupported" } }),
+        ipc_version: 9,
+        tailscale: {
+          enabled: false,
+          state: "disabled",
+          control_url: "",
+          auth_url: null,
+          error: null,
+        },
+        lan: { enabled: true, state: "online", port: 7443, error: null },
+      };
+      yield* Queue.offer(updates, { helper: lanOnlyUnsupported, friendsSeq: 1 });
+      yield* Deferred.await(loginSent);
+      yield* TestClock.adjust("50 millis");
+      assert.equal(loginCalls, 1);
+      assert.equal(friendsOnCalls, 0);
+      assert.equal((yield* SubscriptionRef.get(entrance)).state, "starting");
+
+      // 2. Headscale (`control_url !== ""`) publishes terminal `unsupported` without `friends_on` or `login`.
+      const headscaleUnsupported: MeshControl.HelperStatus = {
+        ...friendsHelperBase({ enabled: true, state: "online", friends: { state: "unsupported" } }),
+        ipc_version: 9,
+        tailscale: {
+          enabled: true,
+          state: "online",
+          control_url: "https://headscale.example.com",
+          auth_url: null,
+          error: null,
+        },
+        lan: { enabled: true, state: "online", port: 7443, error: null },
+      };
+      yield* Queue.offer(updates, { helper: headscaleUnsupported, friendsSeq: 2 });
+      yield* SubscriptionRef.changes(entrance).pipe(
+        Stream.filter(({ state }) => state === "unsupported"),
+        Stream.runHead,
+      );
+      assert.equal(loginCalls, 1);
+      assert.equal(friendsOnCalls, 0);
+      yield* Fiber.interrupt(fiber);
+    }),
+);
+
+it("preserves short friend secret keys and hashes FQDNs longer than 150 characters", () => {
+  assert.equal(friendSecretKey("friend", "demo.example.ts.net"), "friend-demo.example.ts.net");
+  assert.equal(friendSecretKey("joining", "demo.example.ts.net"), "joining-demo.example.ts.net");
+
+  const boundary = `${"a".repeat(138)}.example.com`;
+  assert.equal(boundary.length, 150);
+  assert.equal(friendSecretKey("friend", boundary), `friend-${boundary}`);
+
+  const longA = `${"a".repeat(50)}.${"b".repeat(50)}.${"c".repeat(50)}.example.com`;
+  const longB = `${"a".repeat(50)}.${"b".repeat(50)}.${"d".repeat(50)}.example.com`;
+  assert.isAbove(longA.length, 150);
+  const keyA = friendSecretKey("friend", longA);
+  const keyB = friendSecretKey("friend", longB);
+  const joinA = friendSecretKey("joining", longA);
+  assert.match(keyA, /^friend-h-[0-9a-f]{64}$/);
+  assert.match(joinA, /^joining-h-[0-9a-f]{64}$/);
+  assert.notEqual(keyA, keyB);
+  assert.isBelow(keyA.length, 100);
+});
+
+it("validates Cloudflare loopback ingress Host, cf-connecting-ip, token bucket, global join cap, and no-transform headers", () => {
+  assert.equal(inviteHeaders["cache-control"], "no-store, no-transform");
+
+  assert.isTrue(matchesExpectedHost("Friends.Example.com", "friends.example.com"));
+  assert.isTrue(matchesExpectedHost("friends.example.com:443", "friends.example.com"));
+  assert.isTrue(matchesExpectedHost("friends.example.com:80", "friends.example.com"));
+  assert.isFalse(matchesExpectedHost("friends.example.com:8443", "friends.example.com"));
+  assert.isFalse(matchesExpectedHost("evil.example.com", "friends.example.com"));
+  assert.isFalse(matchesExpectedHost(["friends.example.com"], "friends.example.com"));
+  assert.isFalse(matchesExpectedHost(undefined, "friends.example.com"));
+
+  assert.equal(parseCfConnectingIp("203.0.113.10"), "203.0.113.10");
+  assert.equal(parseCfConnectingIp("::ffff:203.0.113.10"), "203.0.113.10");
+  assert.equal(parseCfConnectingIp("2001:db8::1"), "2001:db8::1");
+  assert.isNull(parseCfConnectingIp("203.0.113.10, 198.51.100.1"));
+  assert.isNull(parseCfConnectingIp(" 203.0.113.10"));
+  assert.isNull(parseCfConnectingIp(["203.0.113.10"]));
+  assert.isNull(parseCfConnectingIp("not-an-ip"));
+
+  const bucket = acceptTokenBucket(20, 2);
+  assert.isTrue(bucket(0));
+  assert.isTrue(bucket(0));
+  assert.isFalse(bucket(0));
+  assert.isTrue(bucket(50));
+
+  const globalLimit = globalJoinLimiter(3, 60_000);
+  assert.isTrue(globalLimit(0));
+  assert.isTrue(globalLimit(1));
+  assert.isTrue(globalLimit(2));
+  assert.isFalse(globalLimit(3));
+  assert.isTrue(globalLimit(60_000));
+});
+
+it("validates public FQDNs for FriendAddress while rejecting private/reserved suffixes and distinguishes *.ts.net", () => {
+  const isAddr = Schema.is(FriendAddress);
+  assert.isTrue(isAddr("demo.tailnet.ts.net"));
+  assert.isTrue(isLegacyTailscaleFriendAddress("demo.tailnet.ts.net"));
+  assert.isTrue(isAddr("friends.example.com"));
+  assert.isFalse(isLegacyTailscaleFriendAddress("friends.example.com"));
+  assert.isTrue(isAddr("friends.xn--bcher-kva.de"));
+  assert.isTrue(isAddr("share.xn--p1ai"));
+
+  for (const rejected of [
+    "localhost",
+    "app.localhost",
+    "box.local",
+    "host.internal",
+    "router.lan",
+    "printer.home.arpa",
+    "box.localdomain",
+    "intranet.corp",
+    "my.home",
+    "app.intranet",
+    "demo.invalid",
+    "demo.test",
+    "demo.example",
+    "127.0.0.1",
+    "203.0.113.10",
+    "Friends.Example.com",
+    "friends.example.com.",
+    "-bad.example.com",
+    "singlelabel",
+    `${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.example.com`,
+  ]) {
+    assert.isFalse(isAddr(rejected), `expected FriendAddress to reject ${rejected}`);
+  }
+});
+
+// Frozen copy of the pre-public-ingress FriendsState schema to prove older clients decode cleanly.
+const FrozenLegacyAddress = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]{1,63}\.ts\.net$/),
+);
+const FrozenLegacyEntrance = Schema.Struct({
+  state: Schema.Literals([
+    "off",
+    "stopping",
+    "cleanup_failed",
+    "needs_login",
+    "needs_approval",
+    "not_allowed",
+    "starting",
+    "on",
+    "certificate_error",
+    "unavailable",
+  ]),
+  public_name: Schema.optionalKey(Schema.String),
+  address: Schema.optionalKey(FrozenLegacyAddress),
+  approval_url: Schema.optionalKey(Schema.String),
+  previousAddress: Schema.optionalKey(FrozenLegacyAddress),
+  check: Schema.optionalKey(Schema.Literals(["pending", "reachable", "unverified"])),
+});
+const FrozenLegacyFriendsState = Schema.Struct({
+  mesh: Schema.optionalKey(
+    Schema.Struct({
+      key: Schema.String,
+      tailnet: Schema.String,
+      online: Schema.Boolean,
+      hosted: Schema.Number,
+      disabled: Schema.Array(Schema.Unknown),
+      remote: Schema.Array(Schema.Unknown),
+    }),
+  ),
+  allowed: Schema.Boolean,
+  manage: Schema.Boolean,
+  join: Schema.Boolean,
+  enabled: Schema.Boolean,
+  entrance: FrozenLegacyEntrance,
+  name: Schema.String,
+  connected: Schema.Number,
+  friends: Schema.Array(Schema.Unknown),
+  shares: Schema.Array(Schema.Unknown),
+  connections: Schema.Array(
+    Schema.Struct({
+      address: FrozenLegacyAddress,
+      name: Schema.String,
+      status: Schema.Literals(["joining", "online", "offline", "removed", "used", "known"]),
+      threads: Schema.Array(Schema.Unknown),
+      opened: Schema.Array(GuestShareId),
+    }),
+  ),
+});
+
+it("projectLegacyFriendsState strips custom domains, new states, and new fields for older clients", () => {
+  const decodeLegacy = Schema.decodeUnknownSync(FrozenLegacyFriendsState);
+  const baseState: FriendsState = {
+    mesh: {
+      key: "a".repeat(64),
+      tailnet: "example.ts.net",
+      online: true,
+      tailscaleOnline: true,
+      hosted: 0,
+      disabled: [],
+      remote: [],
+    },
+    allowed: true,
+    manage: true,
+    canConfigureLocalIngress: true,
+    join: true,
+    enabled: true,
+    entrance: {
+      state: "on",
+      provider: "cloudflared",
+      hostname: "friends.example.com",
+      loopbackPort: 7444,
+      hasToken: true,
+      protocol: "quic",
+      address: "friends.example.com",
+      previousAddress: "old.example.com",
+      check: "unverified",
+      probeIssue: "edge_blocked",
+    },
+    name: "Alex",
+    connected: 1,
+    friends: [],
+    shares: [],
+    connections: [
+      {
+        address: "peer.example.ts.net",
+        name: "Sam",
+        status: "online",
+        threads: [],
+        opened: [],
+      },
+      {
+        address: "friends.other.org",
+        name: "Pat",
+        status: "online",
+        threads: [],
+        opened: [],
+      },
+    ],
+  };
+
+  // 1. Active cloudflared gateway + custom domain connection: projects to unavailable, omits custom addresses & connections.
+  const projectedActive = projectLegacyFriendsState(baseState);
+  const decodedActive = decodeLegacy(projectedActive);
+  assert.equal(decodedActive.entrance.state, "unavailable");
+  assert.isUndefined(decodedActive.entrance.address);
+  assert.isUndefined(decodedActive.entrance.previousAddress);
+  assert.isUndefined((projectedActive as Record<string, unknown>).canConfigureLocalIngress);
+  assert.isUndefined((projectedActive.mesh as Record<string, unknown>)?.tailscaleOnline);
+  assert.deepEqual(
+    decodedActive.connections.map((c) => c.address),
+    ["peer.example.ts.net"],
+  );
+
+  // 2. Disabled or stopping cloudflared gateway preserves "off" and "stopping".
+  const {
+    address: _addr,
+    previousAddress: _prev,
+    ...entranceWithoutAddresses
+  } = baseState.entrance;
+  for (const state of ["off", "stopping"] as const) {
+    const projected = projectLegacyFriendsState({
+      ...baseState,
+      enabled: false,
+      entrance: { ...entranceWithoutAddresses, state },
+    });
+    const decoded = decodeLegacy(projected);
+    assert.equal(decoded.entrance.state, state);
+  }
+
+  // 3. Switching back to Funnel with a custom-domain previousAddress keeps *.ts.net address and omits custom previousAddress.
+  const switchedBack = projectLegacyFriendsState({
+    ...baseState,
+    entrance: {
+      state: "on",
+      provider: "tailscale_funnel",
+      public_name: "demo",
+      address: "demo.example.ts.net",
+      previousAddress: "friends.example.com",
+      check: "reachable",
+    },
+  });
+  const decodedBack = decodeLegacy(switchedBack);
+  assert.equal(decodedBack.entrance.state, "on");
+  assert.equal(decodedBack.entrance.address, "demo.example.ts.net");
+  assert.isUndefined(decodedBack.entrance.previousAddress);
+
+  // 4. All new entrance error states project cleanly to unavailable.
+  for (const state of [
+    "unsupported",
+    "tool_missing",
+    "tool_damaged",
+    "auth_error",
+    "bind_error",
+  ] as const) {
+    const decoded = decodeLegacy(
+      projectLegacyFriendsState({
+        ...baseState,
+        entrance: { state, provider: "cloudflared" },
+      }),
+    );
+    assert.equal(decoded.entrance.state, "unavailable");
+  }
+});
+
+it.effect(
+  "Funnel IPC coordinator serializes delayed mutations and watchUndesiredFunnel stops late friends_on after cleanup and handles Headscale unsupported",
+  () =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+      const releaseFirst = yield* Deferred.make<void>();
+      const firstStarted = yield* Deferred.make<void>();
+      const helperUpdates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
+      const removals = yield* Queue.unbounded<void>();
+
+      let pending: { readonly forget: boolean; readonly revision: number } | undefined;
+      let confirmedRevisions: Array<number> = [];
+      let helperFriendsState: "off" | "on" | "unsupported" = "off";
+      let offDispatches = 0;
+
+      const coordinator = yield* makeFunnelIpcCoordinator({
+        status: Effect.sync(() =>
+          friendsHelperBase({
+            enabled: true,
+            state: "online",
+            friends: { state: helperFriendsState },
+          }),
+        ),
+        statusWait: () =>
+          Effect.succeed({
+            seq: 1,
+            status: friendsHelperBase({
+              enabled: true,
+              state: "online",
+              friends: { state: helperFriendsState },
+            }),
+          }),
+        statusAfter: (request) =>
+          Effect.gen(function* () {
+            order.push(`start:${request.op}`);
+            if (request.op === "friends_off" && offDispatches === 0) {
+              offDispatches += 1;
+              yield* Deferred.succeed(firstStarted, undefined);
+              yield* Deferred.await(releaseFirst);
+              helperFriendsState = "off";
+            } else if (request.op === "friends_off") {
+              offDispatches += 1;
+              if (helperFriendsState !== "unsupported") helperFriendsState = "off";
+            }
+            order.push(`end:${request.op}`);
+            return friendsHelperBase({
+              enabled: true,
+              state: "online",
+              friends: { state: helperFriendsState },
+            });
+          }),
+        request: () => Effect.succeed(null),
+      });
+
+      // 1. Delayed friends_off serializes before a subsequent friends_on (never interleaved).
+      const offFiber = yield* Effect.forkChild(
+        coordinator.control.statusAfter({ op: "friends_off" }),
+      );
+      yield* Deferred.await(firstStarted);
+      const onFiber = yield* Effect.forkChild(
+        coordinator.control.statusAfter({ op: "friends_on", public_name: "demo" }),
+      );
+      yield* TestClock.adjust("50 millis");
+      assert.deepEqual(order, ["start:friends_off"]);
+      yield* Deferred.succeed(releaseFirst, undefined);
+      yield* Fiber.join(offFiber);
+      yield* Fiber.join(onFiber);
+      assert.deepEqual(order, [
+        "start:friends_off",
+        "end:friends_off",
+        "start:friends_on",
+        "end:friends_on",
+      ]);
+
+      // 2. Continuous undesired-Funnel watch: zero IPC at rest, then stops a late friends_on arriving AFTER cleanup!
+      const cleanupStates: Array<string> = [];
+      const watcher = yield* Effect.forkChild(
+        watchUndesiredFunnel({
+          coordinator,
+          removals: Stream.fromQueue(removals),
+          friendsHelperChanges: Stream.fromQueue(helperUpdates),
+          isFunnelUndesired: () => true,
+          pendingCleanup: Effect.sync(() => pending),
+          confirmCleanup: (_forgot, revision) =>
+            Effect.sync(() => {
+              confirmedRevisions.push(revision);
+              pending = undefined;
+              return true;
+            }),
+          fallbackForgetName: Effect.succeed(true),
+          onCleanupState: (state) =>
+            Effect.sync(() => {
+              cleanupStates.push(state);
+            }),
+        }),
+      );
+
+      const dispatchesBeforeIdle = offDispatches;
+      yield* Queue.offer(helperUpdates, {
+        helper: friendsHelperBase({ enabled: true, state: "online", friends: { state: "off" } }),
+        friendsSeq: 1,
+      });
+      yield* TestClock.adjust("50 millis");
+      assert.equal(offDispatches, dispatchesBeforeIdle);
+
+      // Late timed-out friends_on arrives when cleanup_pending is already 0 -> must dispatch friends_off!
+      helperFriendsState = "on";
+      yield* Queue.offer(helperUpdates, {
+        helper: friendsHelperBase({ enabled: true, state: "online", friends: { state: "on" } }),
+        friendsSeq: 2,
+      });
+      yield* TestClock.adjust("50 millis");
+      assert.equal(offDispatches, dispatchesBeforeIdle + 1);
+      assert.equal(helperFriendsState, "off");
+
+      // 3. Headscale unsupported -> cloudflared -> disable: stopEntrance accepts "unsupported" & clears cleanup_pending!
+      helperFriendsState = "unsupported";
+      pending = { forget: true, revision: 7 };
+      yield* Queue.offer(removals, undefined);
+      yield* TestClock.adjust("50 millis");
+      assert.deepEqual(confirmedRevisions, [7]);
+      assert.isUndefined(pending);
+      assert.equal(cleanupStates.at(-1), "idle");
+
+      yield* Fiber.interrupt(watcher);
+      assert.isDefined(ThreadId.make("t"));
+    }),
+);
+
+it("keeps Funnel generation intact across cloudflared token updates and guards address merges on empty RETURNING", () => {
+  const gens = makeFriendsGenerations();
+  const activeFunnel = gens.bumpFunnel();
+  const activeCloudflared = gens.cloudflared();
+
+  // Replacing or clearing a cloudflared token bumps ONLY cloudflaredGen, never invalidating active Funnel.
+  gens.onTokenChanged();
+  assert.isTrue(gens.isFunnelCurrent(activeFunnel));
+  assert.isFalse(gens.isCloudflaredCurrent(activeCloudflared));
+
+  // Switching provider / hostname bumps cloudflaredGen so delayed /ready callbacks are dropped.
+  const nextCloudflared = gens.bumpCloudflared();
+  assert.isTrue(gens.isCloudflaredCurrent(nextCloudflared));
+  gens.bumpCloudflared();
+  assert.isFalse(gens.isCloudflaredCurrent(nextCloudflared));
+
+  // mergeNotedAddress preserves concurrent display-name renames and is a clean no-op on undefined RETURNING.
+  const current = {
+    name: "Renamed Alex",
+    enabled: 1,
+    cleanup_pending: 0,
+    cleanup_revision: 0,
+    provider: "tailscale_funnel" as const,
+    public_name: "demo",
+    custom_hostname: null,
+    loopback_port: 7444,
+    issued_address: "demo.example.ts.net",
+    prior_address: null,
+  };
+  assert.strictEqual(mergeNotedAddress(current, undefined), current);
+  assert.deepEqual(
+    mergeNotedAddress(current, {
+      issued_address: "demo-2.example.ts.net",
+      prior_address: "demo.example.ts.net",
+    }),
+    {
+      ...current,
+      issued_address: "demo-2.example.ts.net",
+      prior_address: "demo.example.ts.net",
+    },
+  );
+});

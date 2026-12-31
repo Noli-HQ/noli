@@ -74,6 +74,22 @@ export class UpdateFeedError extends Schema.TaggedError<UpdateFeedError>()("Upda
 }
 
 export const isUpdateFeedError = Schema.is(UpdateFeedError);
+
+/** A failed check as a paired machine is told of it, in `MeshUpdateStatus.checkError`. */
+export function checkFailureCode(
+  code: UpdateFeedErrorCode,
+): "unreachable" | "rate_limited" | "refused" {
+  switch (code) {
+    case "rate_limited":
+      return "rate_limited";
+    case "unreachable":
+    case "http_status":
+    case "interrupted":
+      return "unreachable";
+    default:
+      return "refused";
+  }
+}
 const isUpdateManifestError = Schema.is(UpdateManifestError);
 
 const feedError = (
@@ -307,6 +323,43 @@ export async function feedGet(
     }
     return response;
   }
+}
+
+/**
+ * Resolves a single allowed redirect `Location` without following it, reusing `requestOnce`,
+ * host allowlisting, and 429/403 rate-limit handling.
+ */
+export async function feedRedirectLocation(
+  feed: UpdateFeed,
+  rawUrl: string,
+  signal: AbortSignal,
+): Promise<URL> {
+  const url = new URL(rawUrl);
+  let response: NodeHttp.IncomingMessage;
+  try {
+    response = await requestOnce(feed, url, signal, "*/*");
+  } catch {
+    throw feedError("unreachable");
+  }
+  const status = response.statusCode ?? 0;
+  if ([301, 302, 303, 307, 308].includes(status)) {
+    response.resume();
+    const location = response.headers.location;
+    const next = location === undefined ? null : URL.parse(location, url.href);
+    if (next === null || !allowedRedirect(next, feed.qualificationPort)) {
+      throw feedError("redirect");
+    }
+    return next;
+  }
+  if (status === 429 || status === 403) {
+    const retryAfterMs = rateLimitDelayMs(response.headers, Date.now());
+    if (status === 429 || retryAfterMs !== null) {
+      response.resume();
+      throw feedError("rate_limited", { retryAfterMs });
+    }
+  }
+  response.resume();
+  throw feedError("http_status", { status });
 }
 
 /** A whole response body of at most `limit` bytes. */

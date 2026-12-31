@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Pin a checked address in the TLS connection while retaining the original certificate name.
 import packageJson from "../../package.json" with { type: "json" };
 import { makeDelivery } from "./FriendDelivery.ts";
+import * as NodeCrypto from "node:crypto";
 import * as NodeDns from "node:dns";
 import * as NodeHttps from "node:https";
 import type * as NodeHttp from "node:http";
@@ -41,6 +42,11 @@ import { sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
 import { initialAndChanges, failure, unavailable, Join } from "./FriendStore.ts";
 
 const validAddress = Schema.is(FriendAddress);
+// Keep existing filenames for addresses <=150 chars; hash longer FQDNs to stay well under 255-byte fs limits.
+export const friendSecretKey = (prefix: "friend" | "joining", address: string): string =>
+  address.length <= 150
+    ? `${prefix}-${address}`
+    : `${prefix}-h-${NodeCrypto.createHash("sha256").update(address).digest("hex")}`;
 export const publicAnswers = (ips: readonly { address: string }[]) =>
   ips.length > 0 && ips.every((ip) => isGloballyRoutable(ip.address));
 const encodePending = Schema.encodeEffect(Schema.fromJsonString(Join));
@@ -105,6 +111,7 @@ const open = Effect.fn("FriendRelay.open")(function* (
           signal,
           method: body === undefined ? "GET" : "POST",
           headers: {
+            "accept-encoding": "identity",
             "noli-version": packageJson.version,
             "noli-friend-mesh": "1",
             ...(credential ? { authorization: "Bearer " + credential } : {}),
@@ -284,7 +291,7 @@ const make = Effect.gen(function* () {
     }>`SELECT * FROM friend_connections`,
   );
   const credential = Effect.fn("FriendRelay.credential")(function* (address: string) {
-    const value = yield* secrets.get("friend-" + address);
+    const value = yield* secrets.get(friendSecretKey("friend", address));
     if (Option.isNone(value)) return yield* failure("removed");
     return Buffer.from(value.value).toString("hex");
   });
@@ -308,7 +315,7 @@ const make = Effect.gen(function* () {
     const address = row.address;
     const token = yield* credential(address);
     if (row.status === "joining") {
-      const pending = yield* secrets.get("joining-" + address);
+      const pending = yield* secrets.get(friendSecretKey("joining", address));
       if (Option.isNone(pending)) return yield* failure("invalid");
       const data = yield* decodePending(Buffer.from(pending.value).toString());
       yield* open(address, "/join", undefined, yield* encodePending(data)).pipe(
@@ -320,7 +327,7 @@ const make = Effect.gen(function* () {
       );
       yield* sql`UPDATE friend_connections SET status='offline' WHERE address=${address} AND status='joining'`;
       if (views.get(address) === row) views.set(address, { ...row, status: "offline" });
-      yield* secrets.remove("joining-" + address);
+      yield* secrets.remove(friendSecretKey("joining", address));
     }
     const res = yield* open(address, "/list", token);
     yield* Stream.fromAsyncIterable(records(res), () => failure("offline")).pipe(
@@ -442,9 +449,12 @@ const make = Effect.gen(function* () {
       const { address, secret, name } = a.invite;
       const prior = (yield* load).find((row) => row.address === address);
       if (prior && (prior.status === "offline" || prior.status === "online")) return;
-      const bytes = yield* secrets.getOrCreateRandom("friend-" + address, 32);
+      const bytes = yield* secrets.getOrCreateRandom(friendSecretKey("friend", address), 32);
       const pending = { secret, credential: Buffer.from(bytes).toString("hex"), name: a.name };
-      yield* secrets.set("joining-" + address, Buffer.from(yield* encodePending(pending)));
+      yield* secrets.set(
+        friendSecretKey("joining", address),
+        Buffer.from(yield* encodePending(pending)),
+      );
       yield* sql`INSERT INTO friend_connections(address,name,status) VALUES(${address},${name},'joining') ON CONFLICT(address) DO UPDATE SET status='joining',name=excluded.name`;
       yield* PubSub.publish(refresh, undefined);
       return;
@@ -455,8 +465,8 @@ const make = Effect.gen(function* () {
       yield* sql`DELETE FROM friend_connections WHERE address=${address}`;
       yield* delivery.forget(address);
       yield* PubSub.publish(refresh, undefined);
-      yield* secrets.remove("friend-" + address);
-      yield* secrets.remove("joining-" + address);
+      yield* secrets.remove(friendSecretKey("friend", address));
+      yield* secrets.remove(friendSecretKey("joining", address));
       return;
     }
     if (a.type === "retry" || a.type === "discard") return yield* delivery.edit(a);

@@ -319,7 +319,7 @@ export function useWelcomeSetup({
     if (offer === null) {
       return fail(
         status?.checkError ??
-          gt`No release of ${{ agent: agentName(provider) }} is available. Check for updates in Settings → About → Tools.`,
+          gt`No release of ${{ agent: agentName(provider) }} is available. Check for updates in Settings → Noli Mesh → Tools.`,
       );
     }
     const request = installTool({

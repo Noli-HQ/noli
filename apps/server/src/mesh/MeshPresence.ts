@@ -1,8 +1,10 @@
 import { ForwardCompatibleOptional } from "@noli/contracts/baseSchemas";
 import { EnvironmentMachineKind } from "@noli/contracts/environment";
+import { MachineLook, sameMachineLook } from "@noli/contracts/machineIcons";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import {
   MeshClientKind,
+  type MeshTransport,
   meshControllerRole,
   meshServerReach,
   type MeshPresence as MeshPresenceSnapshot,
@@ -33,6 +35,7 @@ export const MAX_ENTRIES = 256;
 const ControllerRecord = Schema.Struct({
   kind: Schema.NullOr(MeshClientKind),
   machine: ForwardCompatibleOptional(EnvironmentMachineKind),
+  look: ForwardCompatibleOptional(MachineLook),
   app: Schema.NullOr(Schema.String),
   lastSeenMs: Schema.NullOr(Schema.Number),
 });
@@ -49,11 +52,35 @@ const encodeSaved = Schema.encodeSync(Saved);
 
 interface Entry {
   record: ControllerRecord;
-  /** Open ingress connections. */
-  live: number;
+  /** Open ingress sockets keyed by caller token so stale closes after revoke/re-pair never drift counts. */
+  sockets: Map<symbol, MeshTransport | undefined>;
   /** The admission revision at its latest connection; a status read taken before it can't prune it. */
   revision: number;
 }
+
+const liveTransportsOf = (entry: Entry | undefined): ReadonlyArray<MeshTransport> | undefined => {
+  if (entry === undefined || entry.sockets.size === 0) return undefined;
+  let lan = false;
+  let tailscale = false;
+  for (const transport of entry.sockets.values()) {
+    if (transport === "lan") lan = true;
+    else if (transport === "tailscale") tailscale = true;
+  }
+  if (!lan && !tailscale) return undefined;
+  const out: MeshTransport[] = [];
+  if (lan) out.push("lan");
+  if (tailscale) out.push("tailscale");
+  return out;
+};
+
+const sameTransports = (
+  a: ReadonlyArray<MeshTransport> | undefined,
+  b: ReadonlyArray<MeshTransport> | undefined,
+): boolean => {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a.length !== b.length) return false;
+  return a.every((value, index) => value === b[index]);
+};
 
 /** What a controller's session request named. */
 export interface MeshClientInfo {
@@ -73,14 +100,24 @@ export class MeshPresence extends Context.Service<
   MeshPresence,
   {
     /** The helper handed in a connection from this controller. Fleet and HTTP sockets count too. */
-    readonly connected: (controllerId: string) => Effect.Effect<void>;
+    readonly connected: (
+      controllerId: string,
+      token: symbol,
+      transport?: MeshTransport,
+    ) => Effect.Effect<void>;
     /** One of its connections closed: last seen now. */
-    readonly disconnected: (controllerId: string) => Effect.Effect<void>;
+    readonly disconnected: (controllerId: string, token: symbol) => Effect.Effect<void>;
     /**
-     * What its session request named. A request naming no kind or icon keeps the one named
-     * earlier.
+     * What its session request named; undefined for an older app that names nothing. A request
+     * naming no kind or icon keeps the one named earlier. Another app version drops the look, so
+     * a device that went back to an older one shows what that one says; a newer one repeats it.
      */
-    readonly observe: (controllerId: string, info: MeshClientInfo) => Effect.Effect<void>;
+    readonly observe: (
+      controllerId: string,
+      info: MeshClientInfo | undefined,
+    ) => Effect.Effect<void>;
+    /** The icon and badge a controller announced for itself. */
+    readonly observeLook: (controllerId: string, look: MachineLook) => Effect.Effect<void>;
     /** A request to this paired server got an answer; `announce` also tells `reached`. */
     readonly serverReached: (instanceId: string, announce?: boolean) => Effect.Effect<void>;
     /** Each paired server an announced request reached, as it is reached. */
@@ -128,7 +165,7 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
     }),
   );
   for (const [id, record] of Object.entries(saved?.controllers ?? {}).slice(0, MAX_ENTRIES)) {
-    entries.set(id, { record, live: 0, revision: 0 });
+    entries.set(id, { record, sockets: new Map(), revision: 0 });
   }
   for (const [id, reachedMs] of Object.entries(saved?.servers ?? {}).slice(0, MAX_ENTRIES)) {
     servers.set(id, reachedMs);
@@ -193,7 +230,7 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
     if (entries.size >= MAX_ENTRIES) {
       let oldest: [string, number] | undefined;
       for (const [candidate, entry] of entries) {
-        if (entry.live > 0) continue;
+        if (entry.sockets.size > 0) continue;
         const seen = entry.record.lastSeenMs ?? Number.NEGATIVE_INFINITY;
         if (oldest === undefined || seen < oldest[1]) oldest = [candidate, seen];
       }
@@ -201,7 +238,7 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
     }
     const entry: Entry = {
       record: { kind: null, app: null, lastSeenMs: null },
-      live: 0,
+      sockets: new Map(),
       revision,
     };
     entries.set(id, entry);
@@ -215,20 +252,24 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
     return entry;
   };
 
-  const connected: MeshPresence["Service"]["connected"] = (controllerId) =>
+  const connected: MeshPresence["Service"]["connected"] = (controllerId, token, transport) =>
     Effect.suspend(() => {
       const entry = admit(controllerId);
-      entry.live += 1;
-      return entry.live === 1 ? changed : Effect.void;
+      const wasConnected = entry.sockets.size > 0;
+      const prevTransports = liveTransportsOf(entry);
+      entry.sockets.set(token, transport);
+      const nextTransports = liveTransportsOf(entry);
+      return !wasConnected || !sameTransports(prevTransports, nextTransports)
+        ? changed
+        : Effect.void;
     });
 
-  const disconnected: MeshPresence["Service"]["disconnected"] = (controllerId) =>
+  const disconnected: MeshPresence["Service"]["disconnected"] = (controllerId, token) =>
     Effect.flatMap(Clock.currentTimeMillis, (now) =>
       Effect.suspend(() => {
-        // Forgotten meanwhile: the key was unpaired, and stays forgotten.
+        // Forgotten meanwhile, or stale socket from before a revoke/re-pair: leave any replacement untouched.
         const entry = entries.get(controllerId);
-        if (entry === undefined) return Effect.void;
-        entry.live = Math.max(0, entry.live - 1);
+        if (entry === undefined || !entry.sockets.delete(token)) return Effect.void;
         entry.record = { ...entry.record, lastSeenMs: now };
         save();
         return changed;
@@ -238,9 +279,16 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
   const observe: MeshPresence["Service"]["observe"] = (controllerId, info) =>
     Effect.suspend(() => {
       const entry = admit(controllerId);
+      const { look, ...record } = entry.record;
+      if (info === undefined) {
+        if (look === undefined) return Effect.void;
+        entry.record = record;
+        save();
+        return changed;
+      }
       const machine = info.machine ?? entry.record.machine;
       const next = {
-        ...entry.record,
+        ...(info.app === entry.record.app ? entry.record : record),
         kind: info.kind ?? entry.record.kind,
         ...(machine === undefined ? {} : { machine }),
         app: info.app,
@@ -253,6 +301,15 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
         return Effect.void;
       }
       entry.record = next;
+      save();
+      return changed;
+    });
+
+  const observeLook: MeshPresence["Service"]["observeLook"] = (controllerId, look) =>
+    Effect.suspend(() => {
+      const entry = admit(controllerId);
+      if (sameMachineLook(entry.record.look, look)) return Effect.void;
+      entry.record = { ...entry.record, look };
       save();
       return changed;
     });
@@ -325,13 +382,17 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
         const entry = entries.get(controller.controllerId);
         const kind = entry?.record.kind ?? null;
         const machine = entry?.record.machine;
+        const look = entry?.record.look;
+        const transports = liveTransportsOf(entry);
         return {
           controllerId: controller.controllerId,
           role: meshControllerRole(status, controller.controllerId, kind),
           kind,
           ...(machine === undefined ? {} : { machine }),
+          ...(look === undefined ? {} : { look }),
           app: entry?.record.app ?? null,
-          connected: (entry?.live ?? 0) > 0,
+          connected: (entry?.sockets.size ?? 0) > 0,
+          ...(transports === undefined ? {} : { transports }),
           lastSeenMs: entry?.record.lastSeenMs ?? null,
         };
       }),
@@ -361,7 +422,7 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
           closed = true;
           let stamped = false;
           for (const entry of entries.values()) {
-            if (entry.live === 0) continue;
+            if (entry.sockets.size === 0) continue;
             entry.record = { ...entry.record, lastSeenMs: now };
             stamped = true;
           }
@@ -375,6 +436,7 @@ export const make = Effect.fn("MeshPresence.make")(function* (file: string) {
     connected,
     disconnected,
     observe,
+    observeLook,
     serverReached,
     reached: Stream.fromPubSub(reachedHub),
     revision: Effect.sync(() => revision),

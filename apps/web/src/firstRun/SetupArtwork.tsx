@@ -32,18 +32,3 @@ export function MeshMark() {
     </svg>
   );
 }
-export function TailscaleMark() {
-  return (
-    <svg aria-hidden viewBox="0 0 24 24" className="size-5" fill="currentColor">
-      {Array.from({ length: 9 }, (_, i) => (
-        <circle
-          key={i}
-          cx={3 + 9 * (i % 3)}
-          cy={3 + 9 * Math.floor(i / 3)}
-          r={3}
-          fillOpacity={[3, 4, 5, 7].includes(i) ? 1 : 0.25}
-        />
-      ))}
-    </svg>
-  );
-}

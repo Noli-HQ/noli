@@ -490,8 +490,8 @@ import {
   MeshError,
   MeshStatus,
   MeshRequestUpdateInput,
-  MeshUpdateInput,
   MeshUpdateStatus,
+  MeshUpdateStatusInput,
 } from "./mesh.ts";
 import { MeshPresence } from "./meshPresence.ts";
 import {
@@ -1174,7 +1174,7 @@ const WsServerReclaimDatabaseSpaceRpc = Rpc.make(WS_METHODS.serverReclaimDatabas
 
 /** Asks this server, or a paired one over Mesh, whether it can update and how that is going. */
 const WsMeshUpdateStatusRpc = Rpc.make(WS_METHODS.meshUpdateStatus, {
-  payload: MeshUpdateInput,
+  payload: MeshUpdateStatusInput,
   success: MeshUpdateStatus,
   error: Schema.Union([MeshError, EnvironmentAuthorizationError]),
 });
@@ -1188,7 +1188,10 @@ const WsMeshRequestUpdateRpc = Rpc.make(WS_METHODS.meshRequestUpdate, {
 
 /** On the destination: the endpoint a source machine grants a reference to. */
 const WsFriendsWatchRpc = Rpc.make(WS_METHODS.friendsWatch, {
-  payload: Schema.Struct({ mesh: Schema.optionalKey(Schema.Boolean) }),
+  payload: Schema.Struct({
+    mesh: Schema.optionalKey(Schema.Boolean),
+    publicIngress: Schema.optionalKey(Schema.Boolean),
+  }),
   success: FriendsState,
   error: Schema.Union([FriendsError, EnvironmentAuthorizationError]),
   stream: true,
@@ -1363,7 +1366,10 @@ const WsAccountsForgeActingRpc = Rpc.make(WS_METHODS.accountsForgeActing, {
 
 /** Managed tools on this server: a snapshot, then every change, progress included. */
 const WsManagedToolsStateRpc = Rpc.make(WS_METHODS.managedToolsState, {
-  payload: Schema.Struct({ includeSourceControl: Schema.optionalKey(Schema.Boolean) }),
+  payload: Schema.Struct({
+    includeSourceControl: Schema.optionalKey(Schema.Boolean),
+    includePublicIngress: Schema.optionalKey(Schema.Boolean),
+  }),
   success: ManagedToolsState,
   error: EnvironmentAuthorizationError,
   stream: true,

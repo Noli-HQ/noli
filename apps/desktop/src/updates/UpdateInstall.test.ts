@@ -10,11 +10,14 @@ import { getDesktopScheme } from "../electron/ElectronProtocol.ts";
 import { withoutAsar } from "./UpdateAsar.ts";
 import { fileIdentity, type UpdateInstall } from "./UpdateChannel.ts";
 import {
+  extractMacOsMinimumFromPlistJson,
   failHandoff,
   filesMatch,
   handoff,
   installError,
+  macOsVersionSatisfies,
   placeAppImage,
+  readMacMinimumSystemVersion,
   relaunchCommand,
   sameTeam,
 } from "./UpdateInstall.ts";
@@ -236,6 +239,76 @@ describe("sameTeam", () => {
     [null, null, true, true],
   ] as const)("running %s, update %s, qualification %s: %s", (running, next, qualify, allowed) => {
     expect(sameTeam(running, next, qualify)).toBe(allowed);
+  });
+});
+
+describe("macOsVersionSatisfies", () => {
+  it.each([
+    ["12.7.6", "13.0", false],
+    ["12.7.6", "13.0.0", false],
+    ["13.0", "13.0", true],
+    ["13.0", "13.0.0", true],
+    ["13.0.0", "13.0", true],
+    ["13.5.1", "13.0", true],
+    ["13.5.1", "13.5.2", false],
+    ["26.0", "13.0", true],
+    ["13", "13.0.0", true],
+    ["", "13.0", false],
+    ["13.0", "", false],
+    ["13.0-beta", "13.0", false],
+    ["13.0", "13.0.0.1", false],
+  ] as const)("running %s against minimum %s: %s", (running, minimum, allowed) => {
+    expect(macOsVersionSatisfies(running, minimum)).toBe(allowed);
+  });
+});
+
+describe("readMacMinimumSystemVersion", () => {
+  it("returns null only when LSMinimumSystemVersion is absent and trims valid versions", async () => {
+    expect(extractMacOsMinimumFromPlistJson('{"CFBundleIdentifier":"codes.noli.app"}')).toBeNull();
+    expect(extractMacOsMinimumFromPlistJson('{"LSMinimumSystemVersion":"13.0"}')).toBe("13.0");
+    expect(extractMacOsMinimumFromPlistJson('{"LSMinimumSystemVersion":" 13.0.0 "}')).toBe(
+      "13.0.0",
+    );
+    await expect(
+      readMacMinimumSystemVersion("/Applications/Noli.app/Contents/Info.plist", async (args) => {
+        expect(args).toEqual([
+          "-convert",
+          "json",
+          "-o",
+          "-",
+          "/Applications/Noli.app/Contents/Info.plist",
+        ]);
+        return { stdout: '{"LSMinimumSystemVersion":"13.0"}' };
+      }),
+    ).resolves.toBe("13.0");
+  });
+
+  it.each([
+    ["non-string number", '{"LSMinimumSystemVersion":13}'],
+    ["null value", '{"LSMinimumSystemVersion":null}'],
+    ["empty string", '{"LSMinimumSystemVersion":""}'],
+    ["whitespace string", '{"LSMinimumSystemVersion":"   "}'],
+    ["malformed version", '{"LSMinimumSystemVersion":"13.0-beta"}'],
+    ["non-object array", "[]"],
+    ["non-object null", "null"],
+    ["corrupt JSON", "{"],
+  ] as const)("fails closed on %s", (_label, jsonText) => {
+    expect(() => extractMacOsMinimumFromPlistJson(jsonText)).toThrow(
+      /Could not read the update's macOS version requirement/,
+    );
+  });
+
+  it("fails closed when plutil exits non-zero or cannot execute", async () => {
+    for (const error of [
+      Object.assign(new Error("plutil exited with code 1"), { code: 1 }),
+      Object.assign(new Error("permission denied"), { code: "EACCES" }),
+    ]) {
+      await expect(
+        readMacMinimumSystemVersion("/Applications/Noli.app/Contents/Info.plist", async () => {
+          throw error;
+        }),
+      ).rejects.toThrow(/Could not read the update's macOS version requirement/);
+    }
   });
 });
 

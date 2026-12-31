@@ -49,6 +49,7 @@
     "./ipc": "./src/ipc.ts",
     "./issue": "./src/issue.ts",
     "./keybindings": "./src/keybindings.ts",
+    "./machineIcons": "./src/machineIcons.ts",
     "./managedPolicy": "./src/managedPolicy.ts",
     "./managedTools": "./src/managedTools.ts",
     "./mcpApps": "./src/mcpApps.ts",

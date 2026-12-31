@@ -219,6 +219,8 @@ export const UsageSummary = Schema.Struct({
   revision: Schema.optional(TrimmedNonEmptyString),
   /** True when `ifRevision` matched `revision`; `buckets` is empty and the caller reuses cached buckets. */
   notModified: Schema.optional(Schema.Literal(true)),
+  /** True when the server already condensed non-aliased Antigravity variant buckets onto base slugs. */
+  antigravityModelsCanonical: Schema.optionalKey(Schema.Literal(true)),
   /** Absent from servers that predate judge usage. */
   judge: Schema.optional(ForwardCompatibleArray(UsageJudgeSource)),
 });

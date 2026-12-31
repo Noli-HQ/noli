@@ -8,9 +8,14 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { WindowsTool } from "../ownerOnlyDirectory.ts";
+import * as ServerConfig from "../config.ts";
+import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshControlTestkit from "./MeshControl.testkit.ts";
 import * as MeshPaths from "./MeshPaths.ts";
@@ -78,13 +83,78 @@ const sshFor = (
     readonly windows?: Array<ReadonlyArray<string>>;
     /** The script `noli` runs from, when it is not one executable. */
     readonly entrypoint?: string;
+    /** Stubbed `noli-mesh --version` output; null simulates no 0.2.3+ helper (default). */
+    readonly helperVersion?: string | null;
+    /** Virtual files (path -> realpath) reported as existing outside `os.tmpdir()`. */
+    readonly virtualFiles?: Readonly<Record<string, string>>;
+    /** Privately provided `ServerConfig.meshHelperPath` (mirrors `cli/mesh.ts`). */
+    readonly meshHelperPath?: string;
   } = {},
-) =>
-  MeshSsh.MeshSsh.pipe(
+) => {
+  const spawner = ChildProcessSpawner.make(() =>
+    Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(options.helperVersion ? 0 : 1)),
+        exitStatus: Effect.succeed({
+          _tag: "Exited" as const,
+          code: ChildProcessSpawner.ExitCode(options.helperVersion ? 0 : 1),
+        }),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout: options.helperVersion
+          ? Stream.encodeText(Stream.make(options.helperVersion))
+          : Stream.empty,
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      }),
+    ),
+  );
+  const baseServices =
+    options.virtualFiles === undefined
+      ? NodeServices.layer
+      : Layer.mergeAll(
+          NodeServices.layer,
+          Layer.effect(
+            FileSystem.FileSystem,
+            Effect.map(FileSystem.FileSystem, (realFs) => ({
+              ...realFs,
+              exists: (filePath) =>
+                Object.hasOwn(options.virtualFiles!, filePath)
+                  ? Effect.succeed(true)
+                  : realFs.exists(filePath),
+              realPath: (filePath) =>
+                Object.hasOwn(options.virtualFiles!, filePath)
+                  ? Effect.succeed(options.virtualFiles![filePath]!)
+                  : realFs.realPath(filePath),
+            })),
+          ).pipe(Layer.provide(NodeServices.layer)),
+        );
+  const serverConfigLayer =
+    options.meshHelperPath === undefined
+      ? Layer.empty
+      : Layer.effect(
+          ServerConfig.ServerConfig,
+          Effect.map(ServerConfig.ServerConfig, (config) => ({
+            ...config,
+            meshHelperPath: options.meshHelperPath,
+          })),
+        ).pipe(
+          Layer.provide(ServerConfig.layerTest(home, home)),
+          Layer.provide(NodeServices.layer),
+          Layer.orDie,
+        );
+  return MeshSsh.MeshSsh.pipe(
     Effect.provide(
       MeshSsh.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
+            baseServices,
+            serverConfigLayer,
             MeshControlTestkit.layer(
               Effect.suspend(() =>
                 fixture.helperDown
@@ -122,12 +192,13 @@ const sshFor = (
             Layer.succeed(HostProcess.IsExecutable, options.entrypoint === undefined),
             Layer.succeed(HostProcess.Arguments, [EXECUTABLE, options.entrypoint ?? EXECUTABLE]),
             Layer.succeed(HostProcess.Environment, options.environment ?? {}),
-            NodeServices.layer,
+            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
           ),
         ),
       ),
     ),
   );
+};
 
 /** A temporary home, removed afterwards. */
 const withHome = <A, E>(use: (home: string) => Effect.Effect<A, E>) =>
@@ -805,5 +876,149 @@ describe("MeshSsh on Windows", () => {
         expect(parsed).toContain(`proxycommand "${EXECUTABLE}" "mesh" "ssh-proxy"`);
       }),
     ),
+  );
+});
+
+describe("direct noli-mesh ssh-stdio ProxyCommand", () => {
+  it.effect(
+    "uses noli-mesh ssh-stdio directly for a stable 0.2.3+ helper and preserves stable symlinks",
+    () =>
+      withHome((home) =>
+        Effect.gen(function* () {
+          writeUserConfig(home);
+          const stableLink = "/opt/Noli/current/noli-mesh";
+          const ssh = yield* sshFor(home, newFixture(), {
+            environment: { NOLI_MESH_BINARY: stableLink },
+            helperVersion: "noli-mesh 0.2.3\n",
+            virtualFiles: { [stableLink]: "/opt/Noli/0.2.3/noli-mesh" },
+          });
+          yield* ssh.refresh;
+          const line = /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!;
+          // Persists the stable symlink, never dereferencing to a versioned path or wrapping env.
+          expect(line).toContain(`'${stableLink}' 'ssh-stdio' '--control'`);
+          expect(line).not.toContain("ELECTRON_RUN_AS_NODE");
+          expect(line).not.toContain("/0.2.3/");
+        }),
+      ),
+  );
+
+  it.effect(
+    "refuses AppImage, temp mounts, relative paths, and pre-0.2.3 helpers, falling back cleanly",
+    () =>
+      withHome((home) =>
+        Effect.gen(function* () {
+          writeUserConfig(home);
+          const shim = NodePath.join(home, "noli-shim");
+          NodeFS.writeFileSync(shim, "");
+          const stable = "/opt/Noli/mesh/noli-mesh";
+          const tempHelper = NodePath.join(home, "noli-mesh");
+          NodeFS.writeFileSync(tempHelper, "");
+
+          const proxyFor = (
+            environment: NodeJS.ProcessEnv,
+            helperVersion = "noli-mesh 0.2.3\n",
+            virtualFiles: Readonly<Record<string, string>> = { [stable]: stable },
+          ) =>
+            sshFor(home, newFixture(), { environment, helperVersion, virtualFiles }).pipe(
+              Effect.flatMap((ssh) => ssh.refresh),
+              Effect.map(() => /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!),
+            );
+
+          // APPIMAGE and APPDIR must never persist a helper path.
+          expect(
+            yield* proxyFor({
+              APPIMAGE: "/opt/Noli.AppImage",
+              NOLI_CLI_PATH: shim,
+              NOLI_MESH_BINARY: stable,
+            }),
+          ).toContain("ssh-proxy");
+          expect(
+            yield* proxyFor({
+              APPDIR: "/tmp/.mount_Noli123",
+              NOLI_CLI_PATH: shim,
+              NOLI_MESH_BINARY: stable,
+            }),
+          ).toContain("ssh-proxy");
+          // Helper under os.tmpdir() or /.mount_ falls back.
+          expect(yield* proxyFor({ NOLI_CLI_PATH: shim, NOLI_MESH_BINARY: tempHelper })).toContain(
+            "ssh-proxy",
+          );
+          expect(
+            yield* proxyFor(
+              { NOLI_CLI_PATH: shim, NOLI_MESH_BINARY: stable },
+              "noli-mesh 0.2.3\n",
+              {
+                [stable]: "/var/tmp/.mount_Noli/noli-mesh",
+              },
+            ),
+          ).toContain("ssh-proxy");
+          // Relative NOLI_MESH_BINARY and older 0.2.2 helpers fall back.
+          expect(
+            yield* proxyFor(
+              { NOLI_CLI_PATH: shim, NOLI_MESH_BINARY: "./noli-mesh" },
+              "noli-mesh 0.2.3\n",
+              { "./noli-mesh": "/opt/Noli/noli-mesh" },
+            ),
+          ).toContain("ssh-proxy");
+          expect(
+            yield* proxyFor({ NOLI_CLI_PATH: shim, NOLI_MESH_BINARY: stable }, "noli-mesh 0.2.2\n"),
+          ).toContain("ssh-proxy");
+        }),
+      ),
+  );
+
+  it.effect(
+    "uses direct ssh-stdio on Windows without cmd.exe, and falls back when helper path has %",
+    () =>
+      withHome((home) =>
+        Effect.gen(function* () {
+          writeUserConfig(home);
+          const helper = "C:\\Program Files\\Noli\\mesh\\noli-mesh.exe";
+          const ssh = yield* sshFor(home, newFixture(), {
+            windows: [],
+            entrypoint: "/app/bin.mjs",
+            environment: { NOLI_MESH_BINARY: helper, SystemRoot: "C:\\Windows" },
+            helperVersion: "noli-mesh 0.2.3\n",
+            virtualFiles: { [helper]: helper },
+          });
+          yield* ssh.refresh;
+          const directLine = /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!;
+          expect(directLine).toBe(
+            `"${helper}" "ssh-stdio" "--control" "${WINDOWS_CONTROL}" "${BUILD_BOX}"`,
+          );
+          expect(directLine).not.toContain("cmd.exe");
+
+          // An unsafe `%` in the helper path falls back to the safe launcher instead of failing.
+          const unsafeHelper = "C:\\100%\\noli-mesh.exe";
+          const fallbackSsh = yield* sshFor(home, newFixture(), {
+            windows: [],
+            environment: { NOLI_MESH_BINARY: unsafeHelper },
+            helperVersion: "noli-mesh 0.2.3\n",
+            virtualFiles: { [unsafeHelper]: unsafeHelper },
+          });
+          yield* fallbackSsh.refresh;
+          const fallbackLine = /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!;
+          expect(fallbackLine).toContain('"mesh" "ssh-proxy"');
+        }),
+      ),
+  );
+
+  it.effect(
+    "preserves privately provided ServerConfig.meshHelperPath across lazy Effect.cached strategy lookup",
+    () =>
+      withHome((home) =>
+        Effect.gen(function* () {
+          writeUserConfig(home);
+          const bundledHelper = "/opt/Noli/resources/mesh/noli-mesh";
+          const ssh = yield* sshFor(home, newFixture(), {
+            meshHelperPath: bundledHelper,
+            helperVersion: "noli-mesh 0.2.3\n",
+            virtualFiles: { [bundledHelper]: bundledHelper },
+          });
+          yield* ssh.refresh;
+          const line = /ProxyCommand (.*)/.exec(managed(home, "hosts.conf"))![1]!;
+          expect(line).toContain(`'${bundledHelper}' 'ssh-stdio' '--control'`);
+        }),
+      ),
   );
 });

@@ -1,17 +1,30 @@
 # Share a thread with a friend
 
-Friends is an experimental feature. Hosting requires a build of Noli Mesh with Friends support.
-Choose **Settings → Friends** and select the machine your friend will connect to.
-This is your gateway. Choose a machine you trust with everything you share.
-Turn on sharing, choose a display name and check the public name carefully. The public
-name stays in certificate records. Follow the Tailscale prompts, then wait for an address.
-Keep the gateway online while your friend is reading.
+Friends is an experimental feature. Turn on **Friends** in **Settings → Labs** first, then
+open **Settings → Friends** and select the machine your friend will connect to. This is your
+gateway. Choose a machine you trust with everything you share, and keep it online while your
+friend is reading.
 
-You can also share a thread from another machine on the same Tailscale network.
-Connect your app to both machines with full control and turn on Mesh on both.
-Only the gateway needs public sharing enabled. The gateway must be able to reach
-the other machine over Mesh. They do not need to be paired with each other.
-Check the gateway shown in the Share dialog before continuing.
+Two public entrance options are supported:
+
+- **Tailscale Funnel (hosted Tailscale):** Requires a build of Noli Mesh with Friends
+  support on hosted Tailscale. Turn on sharing, choose a display name and public name
+  (the public name stays in certificate records permanently), follow the Tailscale
+  prompts, and wait for a `*.ts.net` address.
+- **Cloudflare Tunnel (custom domain or Headscale):** Works on Headscale or any machine
+  where you prefer your own domain. Configure this directly on the gateway machine (not
+  over Noli Mesh): install the managed `cloudflared` binary in **Settings → Friends**,
+  create a dedicated tunnel in Cloudflare Zero Trust pointing your public hostname to
+  `http://127.0.0.1:7444` (or your chosen local loopback port), save the tunnel token on
+  the gateway, review and accept Cloudflare's TLS and routing authority, and turn on
+  sharing.
+
+You can also share a thread from another machine on the same Tailscale or Headscale
+network (with MagicDNS enabled). Connect your app to both machines with full control
+and turn on Mesh on both. Only the gateway needs public sharing enabled. The gateway
+must be able to reach the other machine over Tailscale/Headscale Mesh; LAN-only peers
+cannot forward remote shares. They do not need to be paired with each other. Check the
+gateway shown in the Share dialog before continuing.
 
 Open the thread menu and choose **Share with a friend**. Select an existing friend or
 **Copy invite link**. Send the copied link privately. The link contains your display name and
@@ -40,6 +53,9 @@ and files into the agent conversation. Up to three suggestions can wait at once.
 - Owners can open the friend’s menu in the thread header and choose **Stop sharing**.
   Guests can choose **Leave**. The owner can invite that friend again.
 - Turning sharing off disconnects everyone. Turning it back on restores existing shares.
+- Turning **Friends** off in **Settings → Labs** stops active shares and managed public
+  entrances on connected machines and hides Friends settings. Machines that are not
+  connected keep their state until you reconnect or turn sharing off there.
 - In **Settings → Friends** on the gateway, switch off a machine under a friend to
   end its shares with them. Switching it back on allows new shares only.
 - **Stop all sharing** ends every share from or through the selected machine.

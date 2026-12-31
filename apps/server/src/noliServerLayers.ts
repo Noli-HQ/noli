@@ -22,6 +22,7 @@ import * as ForgeProfiles from "./forge/ForgeProfiles.ts";
 import * as ManagedTools from "./managedTools/ManagedTools.ts";
 import * as OrchestratorMcpService from "./mcp/OrchestratorMcpService.ts";
 import * as MeshHttp from "./mesh/http.ts";
+import * as ServerMachine from "./environment/ServerEnvironmentMachine.ts";
 import * as Mesh from "./mesh/Mesh.ts";
 import * as MeshControl from "./mesh/MeshControl.ts";
 import * as MeshForward from "./mesh/MeshForward.ts";
@@ -99,6 +100,7 @@ const layerMesh = Mesh.layer.pipe(
   Layer.provideMerge(MeshForward.layer),
   Layer.provideMerge(layerMeshTransport),
   Layer.provide(MeshHelper.layerStopped),
+  Layer.provide(MeshHelper.layerVersion),
 );
 
 // Text generation picks its account through the router.
@@ -141,6 +143,7 @@ export const provideFleetAndMesh = <A, E, R>(self: Layer.Layer<A, E, R>) =>
     // The replica route asks for the worker per request, and builds it over these accounts, so
     // both live in the server's context.
     Layer.provideMerge(FleetSync.layer.pipe(Layer.provideMerge(layerFleetAccounts))),
+    Layer.provideMerge(Mesh.layerLookAnnouncer.pipe(Layer.provide(ServerMachine.layer))),
     Layer.provideMerge(layerMesh),
   );
 
@@ -185,5 +188,6 @@ export const layerThreadReferences = ThreadReferences.layerWithIngress.pipe(
 
 export const layerMeshHelper = MeshHelper.layer.pipe(
   Layer.provide(MeshHelper.layerStopped),
+  Layer.provide(MeshHelper.layerVersion),
   Layer.provide(MeshPaths.layer),
 );

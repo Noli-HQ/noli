@@ -5,6 +5,7 @@ import {
   filterAvailableSettingsSearchItems,
   getSettingsSearchTargetScope,
   isSettingsSearchScopeAvailable,
+  movedSettingsPath,
   searchSettings,
   settingsNavGroups,
   SETTINGS_NAV_LABELS,
@@ -123,6 +124,33 @@ describe("searchSettings", () => {
     }
   });
 
+  it("shows Friends in nav, search, and keybindings only when toggled on in Labs", () => {
+    for (const enabled of [false, true]) {
+      const navPaths = settingsNavGroups(false, false, false, enabled).flatMap(
+        (group) => group.paths,
+      );
+      const searchItems = searchSettings(
+        "friends",
+        filterAvailableSettingsSearchItems({
+          hasEnvironment: true,
+          hasProviderSettingsEnvironment: true,
+          canManageLocalBackend: false,
+          isWslSettingsRowVisible: false,
+          hasThreadAutoSettlement: false,
+          friendsEnabled: enabled,
+        }),
+      );
+      const searchPaths = searchItems.map((item) => item.to);
+      expect(navPaths.includes("/settings/friends")).toBe(enabled);
+      expect(searchPaths.includes("/settings/friends")).toBe(enabled);
+      expect(searchItems.some((item) => item.id === "keybinding-thread.shareFriend")).toBe(enabled);
+      // The Labs toggle itself stays searchable so the user can turn Friends on.
+      expect(
+        searchItems.some((item) => item.id === "friends-beta" && item.to === "/settings/labs"),
+      ).toBe(true);
+    }
+  });
+
   it("finds settings by the section heading they sit under", () => {
     const ids = (query: string) => searchSettings(query).map((item) => item.id);
     expect(ids("creation")).toEqual(
@@ -165,8 +193,42 @@ describe("searchSettings", () => {
       "auto-settle-merged-threads",
       "days-before-auto-settle",
       "linked-environments",
+      "managed-tools",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
+  });
+
+  it("renames /settings/connections to Noli Mesh, redirects /settings/about#managed-tools, and gates managed-tools without requiredCapability", () => {
+    expect(SETTINGS_SECTION_LABELS["/settings/connections"]).toBe("Noli Mesh");
+    expect(movedSettingsPath("/settings/about", "managed-tools")).toBe("/settings/connections");
+    expect(movedSettingsPath("/settings/about", "app-version")).toBeNull();
+    expect(getSettingsSearchTargetScope("managed-tools")?.requiredCapability).toBeUndefined();
+    expect(getSettingsSearchTargetScope("managed-tools")?.scope).toBe("connections");
+    expect(searchSettings("environments").map((item) => item.to)).toContain(
+      "/settings/connections",
+    );
+    const withTools = filterAvailableSettingsSearchItems({
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      hasManagedToolsEnvironment: true,
+      hasPrimaryEnvironment: true,
+    });
+    expect(withTools.some((item) => item.id === "managed-tools")).toBe(true);
+    expect(withTools.some((item) => item.id === "mesh-core-version")).toBe(false);
+
+    const withMeshVersion = filterAvailableSettingsSearchItems({
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      hasPrimaryEnvironment: true,
+      isMeshCoreVersionVisible: true,
+    });
+    expect(withMeshVersion.some((item) => item.id === "mesh-core-version")).toBe(true);
   });
 
   it("finds keybinding commands by label, command id, and default key", () => {

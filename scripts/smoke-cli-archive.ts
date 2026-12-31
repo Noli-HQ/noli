@@ -18,8 +18,13 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as NetService from "@noli/shared/Net";
 import * as HostProcess from "@noli/shared/HostProcess";
-import { extractUpdateArchive, isUpdateArchiveError } from "@noli/shared/updateArchive";
-import { windowsSystemTar } from "./lib/windows-tar.ts";
+import {
+  extractUpdateArchive,
+  extractUpdateZip,
+  isUpdateArchiveError,
+  WINDOWS_ARCHIVE_LIMITS,
+} from "@noli/shared/updateArchive";
+import { windowsSystem32Path } from "@noli/shared/windowsSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -80,27 +85,17 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   );
 
   const root = path.basename(input.archive, platform === "win32" ? ".zip" : ".tar.gz");
-  if (platform === "win32") {
-    // Windows bsdtar reads zip; Git Bash's GNU tar does not.
-    const extract = yield* spawner
-      .spawn(ChildProcess.make(windowsSystemTar(), ["-xf", input.archive, "-C", scratch]))
-      .pipe(Effect.flatMap((child) => child.exitCode));
-    if (Number(extract) !== 0) {
-      return yield* new CliArchiveSmokeError({
-        step: "extracting the archive",
-        detail: `tar exited with ${String(extract)}`,
-      });
-    }
-  } else {
-    yield* Effect.tryPromise({
-      try: () => extractUpdateArchive(input.archive, scratch, (name) => name === root),
-      catch: (cause) =>
-        new CliArchiveSmokeError({
-          step: "unpacking with the headless updater",
-          detail: isUpdateArchiveError(cause) ? cause.message : "could not unpack the archive",
-        }),
-    });
-  }
+  yield* Effect.tryPromise({
+    try: () =>
+      platform === "win32"
+        ? extractUpdateZip(input.archive, scratch, (name) => name === root, WINDOWS_ARCHIVE_LIMITS)
+        : extractUpdateArchive(input.archive, scratch, (name) => name === root),
+    catch: (cause) =>
+      new CliArchiveSmokeError({
+        step: "unpacking with the headless updater",
+        detail: isUpdateArchiveError(cause) ? cause.message : "could not unpack the archive",
+      }),
+  });
   const contentDir = path.join(scratch, root);
   const executable = path.join(contentDir, platform === "win32" ? "noli.exe" : "noli");
   const meshHelper = path.join(contentDir, platform === "win32" ? "noli-mesh.exe" : "noli-mesh");
@@ -162,30 +157,42 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
 
   const home = path.join(scratch, "home");
   yield* fs.makeDirectory(home);
-  // install.sh lays out ~/.local in this temp HOME; the service step needs a user session.
-  const installedExecutable = path.join(home, ".local/bin/noli");
-  if (platform !== "win32") {
-    const install = yield* runExecutable("/bin/sh", [installer], contentDir, {
-      PATH: "/usr/bin:/bin",
-      HOME: home,
-      TMPDIR: scratch,
-      NOLI_INSTALL_SKIP_SERVICE: "1",
+  // Lays out ~/.local in this temp HOME; the service step needs a user session.
+  const windows = platform === "win32";
+  const [installProgram, installArgs] = windows
+    ? [executable, ["install"]]
+    : ["/bin/sh", [installer]];
+  const install = yield* runExecutable(installProgram, installArgs, contentDir, {
+    PATH: windows ? "" : "/usr/bin:/bin",
+    HOME: home,
+    USERPROFILE: home,
+    TMPDIR: scratch,
+    TEMP: scratch,
+    NOLI_INSTALL_SKIP_SERVICE: "1",
+  });
+  if (install.exitCode !== 0) {
+    return yield* new CliArchiveSmokeError({
+      step: `running ${windows ? "noli.exe install" : "install.sh"}`,
+      detail: `exit ${String(install.exitCode)}\n${install.stdout}${install.stderr}`,
     });
-    if (install.exitCode !== 0) {
-      return yield* new CliArchiveSmokeError({
-        step: "running install.sh",
-        detail: `exit ${String(install.exitCode)}\n${install.stdout}${install.stderr}`,
-      });
-    }
-    const installedVersion = yield* runExecutable(installedExecutable, ["--version"], home);
-    if (installedVersion.exitCode !== 0 || !installedVersion.stdout.includes(input.expectVersion)) {
-      return yield* new CliArchiveSmokeError({
-        step: "running --version through ~/.local/bin/noli",
-        detail: `exit ${String(installedVersion.exitCode)}\n${installedVersion.stdout}${installedVersion.stderr}`,
-      });
-    }
   }
-  const served = platform === "win32" ? executable : installedExecutable;
+  const command = path.join(home, ".local/bin", windows ? "noli.cmd" : "noli");
+  const installedVersion = yield* windows
+    ? runExecutable(
+        windowsSystem32Path(yield* HostProcess.Environment, "cmd.exe"),
+        ["/d", "/c", command, "--version"],
+        home,
+      )
+    : runExecutable(command, ["--version"], home);
+  if (installedVersion.exitCode !== 0 || !installedVersion.stdout.includes(input.expectVersion)) {
+    return yield* new CliArchiveSmokeError({
+      step: `running --version through ${command}`,
+      detail: `exit ${String(installedVersion.exitCode)}\n${installedVersion.stdout}${installedVersion.stderr}`,
+    });
+  }
+  const served = windows
+    ? path.join(home, ".local/lib/noli", input.expectVersion, "noli.exe")
+    : command;
 
   const net = yield* NetService.NetService;
   const port = yield* net.findAvailablePort(47700);

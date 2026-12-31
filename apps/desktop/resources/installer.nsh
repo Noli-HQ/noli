@@ -44,11 +44,63 @@
     ${EndIf}
   !endif
 
+  # Allow inbound LAN Mesh (TCP + mDNS) on Private/Domain profiles only when elevated.
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN TCP)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=TCP profile=private,domain enable=yes`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall add rule name="${PRODUCT_NAME} Mesh (LAN mDNS)" dir=in action=allow program="$INSTDIR\resources\mesh\noli-mesh.exe" protocol=UDP localport=5353 profile=private,domain enable=yes`
+    Pop $0
+  ${EndIf}
+
   # The template relaunches after a silent install only with --force-run, which WinGet does not pass.
+  # With --updated the app's own helper starts the new version, once it has checked the files.
   ${If} ${Silent}
   ${AndIfNot} ${isForceRun}
+  ${AndIfNot} ${isUpdated}
   ${AndIf} $noliAppWasRunning == 1
     HideWindow
     ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" ""
   ${EndIf}
+!macroend
+
+# The template's own handling, except that nothing waits for a click in a silent install, where
+# nobody may be at the machine, and that an update never continues over a version it could not remove.
+!macro noliCheckUninstall
+  ${If} ${Errors}
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+    ${If} ${isUpdated}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  ${ElseIf} $R0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0" /SD IDOK
+    DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+!macroend
+
+!macro customUnInstall
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 == "Admin"
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN TCP)"`
+    Pop $0
+    nsExec::ExecToLog `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${PRODUCT_NAME} Mesh (LAN mDNS)"`
+    Pop $0
+  ${EndIf}
+!macroend
+
+!macro customUnInstallCheck
+  !insertmacro noliCheckUninstall
+!macroend
+
+!macro customUnInstallCheckCurrentUser
+  !insertmacro noliCheckUninstall
 !macroend

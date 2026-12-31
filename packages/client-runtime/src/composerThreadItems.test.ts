@@ -187,7 +187,12 @@ it("offers threads on machines that serve live references, naming the machine", 
 describe("matchComposerEnvironmentItems", () => {
   const environments = [
     { environmentId: EnvironmentId.make("env-here"), label: "Laptop", machine: "laptop" },
-    { environmentId: EnvironmentId.make("env-vps"), label: "Hetzner VPS", machine: "cloud" },
+    {
+      environmentId: EnvironmentId.make("env-vps"),
+      label: "Hetzner VPS",
+      machine: "cloud",
+      icon: "hetzner",
+    },
     { environmentId: EnvironmentId.make("env-mini"), label: "Mac mini", machine: "mac-mini" },
   ] as const;
 
@@ -205,6 +210,7 @@ describe("matchComposerEnvironmentItems", () => {
         type: "environment",
         environmentId: "env-vps",
         machine: "cloud",
+        icon: "hetzner",
         label: "Hetzner VPS",
         description: "Machine",
       },

@@ -73,7 +73,7 @@ export function useClientInstalls({
       return next;
     });
   const noRelease = (row: FirstRunClientRow) =>
-    gt`No release of ${{ agent: row.label }} is available. Check for updates in Settings → About → Tools.`;
+    gt`No release of ${{ agent: row.label }} is available. Check for updates in Settings → Noli Mesh → Tools.`;
   // Null once the command went through or was interrupted.
   const failureMessage = (result: AtomCommandResult<unknown, unknown>) => {
     if (result._tag === "Success" || isAtomCommandInterrupted(result)) return null;

@@ -5,6 +5,7 @@
  * here alone: a statement never brings back what was unpaired or held back on this machine.
  */
 import { type EnvironmentMachineKind, isEnvironmentMachineKind } from "@noli/contracts/environment";
+import { MachineLook } from "@noli/contracts/machineIcons";
 import {
   FLEET_ACTIVE_DOMAINS,
   FLEET_GATED_CAPABILITIES,
@@ -25,14 +26,18 @@ import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as FleetDatabase from "./FleetDatabase.ts";
 import * as FleetIdentity from "./FleetIdentity.ts";
 import * as FleetJournal from "./FleetJournal.ts";
+import type { ShownMachine } from "../environment/ServerEnvironmentMachine.ts";
 import * as FleetPolicy from "./FleetPolicy.ts";
 import { type FleetPublicKey, fleetAuthorOf, fleetPublicKey } from "./fleetSignature.ts";
+
+const isMachineLook = Schema.is(MachineLook);
 
 /** A machine named in a statement, with its key already checked. */
 interface Vouched {
@@ -58,6 +63,7 @@ export const fleetRelayClosure = (input: {
   readonly capabilities: ReadonlyMap<string, ReadonlySet<string>>;
   /** The icon each author's own statement named. */
   readonly machines: ReadonlyMap<string, EnvironmentMachineKind>;
+  readonly looks: ReadonlyMap<string, MachineLook>;
 }): ReadonlyMap<string, FleetJournal.FleetRelayedMember> => {
   const found = new Map<
     string,
@@ -103,6 +109,7 @@ export const fleetRelayClosure = (input: {
   const result = new Map<string, FleetJournal.FleetRelayedMember>();
   for (const [author, entry] of found) {
     const machine = input.machines.get(author);
+    const look = input.looks.get(author);
     result.set(author, {
       author,
       publicKey: entry.publicKey,
@@ -111,6 +118,7 @@ export const fleetRelayClosure = (input: {
       name: entry.name,
       capabilities: input.capabilities.get(author),
       ...(machine === undefined ? {} : { machine }),
+      ...(look === undefined ? {} : { look }),
     });
   }
   return result;
@@ -135,8 +143,8 @@ export class FleetMembers extends Context.Service<
       readonly authority: FleetJournal.FleetAuthority;
       readonly paired: ReadonlyMap<string, FleetJournal.FleetMember>;
       readonly names: ReadonlyMap<string, string>;
-      /** The icon this machine shows for itself, signed once every holder can read it. */
-      readonly machine: EnvironmentMachineKind;
+      /** How this machine shows itself, each part signed once every holder can read it. */
+      readonly shown: ShownMachine;
     }) => Effect.Effect<"signed" | "unchanged" | "deferred", FleetJournal.JournalError>;
   }
 >()("noli/fleet/FleetMembers") {}
@@ -195,11 +203,13 @@ const make = Effect.gen(function* () {
     const statements = new Map<string, ReadonlyArray<Vouched>>();
     const capabilities = new Map<string, ReadonlySet<string>>();
     const machines = new Map<string, EnvironmentMachineKind>();
+    const looks = new Map<string, MachineLook>();
     for (const row of rows) {
       const statement = parseStored(row.statement_json);
       capabilities.set(row.author, new Set(statement.capabilities));
       // A newer machine may name a kind this version does not know; it shows the default.
       if (isEnvironmentMachineKind(statement.machine)) machines.set(row.author, statement.machine);
+      if (isMachineLook(statement.look)) looks.set(row.author, statement.look);
       statements.set(
         row.author,
         statement.members.flatMap((entry) => {
@@ -226,6 +236,7 @@ const make = Effect.gen(function* () {
       statements,
       capabilities,
       machines,
+      looks,
     });
   });
 
@@ -266,6 +277,7 @@ const make = Effect.gen(function* () {
     names: ReadonlyMap<string, string>,
     granted: (transport: string, domain: FleetDomain) => boolean,
     machine: EnvironmentMachineKind | undefined,
+    look: MachineLook | undefined,
   ): FleetMembersStatement => {
     // A machine reached both ways is one entry: its key, with what either transport grants.
     const byKey = new Map<string, FleetMembersEntry>();
@@ -289,6 +301,7 @@ const make = Effect.gen(function* () {
       members: members.slice(0, FLEET_MEMBERS_MAX),
       capabilities: [...FLEET_GATED_CAPABILITIES].sort(),
       ...(machine === undefined ? {} : { machine }),
+      ...(look === undefined ? {} : { look }),
     };
   };
 
@@ -296,7 +309,7 @@ const make = Effect.gen(function* () {
     authority,
     paired,
     names,
-    machine,
+    shown,
   }) {
     return yield* lock.withPermits(1)(
       Effect.gen(function* () {
@@ -316,13 +329,25 @@ const make = Effect.gen(function* () {
         // An older holder refuses a statement with a field it does not know, so the icon waits
         // until every holder advertised it. Once signed it stays: operations replicate in order,
         // so dropping it would not reach an older holder, and peers re-advertise after a restart.
-        const signedBefore =
-          last !== undefined && Object.hasOwn(parseStored(last.payload_json), "machine");
-        const signed =
-          signedBefore || (yield* policy.supports("members.machine", FLEET_MEMBERS_DOMAIN))
-            ? machine
+        const before = last === undefined ? {} : parseStored(last.payload_json);
+        const machine =
+          Object.hasOwn(before, "machine") ||
+          (yield* policy.supports("members.machine", FLEET_MEMBERS_DOMAIN))
+            ? shown.kind
             : undefined;
-        const statement = statementOf(paired, names, grantedBy(yield* journal.grants), signed);
+        const look =
+          machine !== undefined &&
+          (Object.hasOwn(before, "look") ||
+            (yield* policy.supports("members.look", FLEET_MEMBERS_DOMAIN)))
+            ? shown.look
+            : undefined;
+        const statement = statementOf(
+          paired,
+          names,
+          grantedBy(yield* journal.grants),
+          machine,
+          look,
+        );
         if (last?.payload_json === canonicalJson(statement)) return "unchanged" as const;
         yield* journal.append({
           authority,

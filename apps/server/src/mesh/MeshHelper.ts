@@ -8,8 +8,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -28,6 +30,7 @@ const VERSION_TIMEOUT = "5 seconds";
  * loopback port as the phone itself.
  */
 const FORWARDED_MARK_SINCE = "0.2.0-rc.8";
+const SSH_STDIO_SINCE = "0.2.3";
 
 const PRERELEASE_IDENTIFIER = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
 // SemVer 2.0.0 exactly: the shared parser would also accept `0.2` or `0.2.0-` as a release.
@@ -37,13 +40,23 @@ const HELPER_VERSION = new RegExp(
     String.raw`(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$`,
 );
 
+/** Parses SemVer from `<helper> --version` output (`noli-mesh <version>`), or null when unrecognized. */
+export const parseHelperVersion = (versionOutput: string): string | null =>
+  HELPER_VERSION.exec(versionOutput.trim())?.[1] ?? null;
+
 /**
  * Whether `<helper> --version` output (`noli-mesh <version>`) names a helper that honours the
  * forwarded mark. A source build reports `0.1.0` and does not.
  */
 export const reportsForwardedMark = (versionOutput: string): boolean => {
-  const version = HELPER_VERSION.exec(versionOutput.trim())?.[1];
-  return version !== undefined && compareSemverVersions(version, FORWARDED_MARK_SINCE) >= 0;
+  const version = parseHelperVersion(versionOutput);
+  return version !== null && compareSemverVersions(version, FORWARDED_MARK_SINCE) >= 0;
+};
+
+/** Whether `<helper> --version` names a helper that serves `ssh-stdio` directly. */
+export const reportsSshStdio = (versionOutput: string): boolean => {
+  const version = parseHelperVersion(versionOutput);
+  return version !== null && compareSemverVersions(version, SSH_STDIO_SINCE) >= 0;
 };
 
 // Mesh Core's `errElevated`, told apart by its opening words.
@@ -74,6 +87,20 @@ export class MeshHelperStopped extends Context.Service<MeshHelperStopped, Ref.Re
 
 export const layerStopped = Layer.effect(MeshHelperStopped, Ref.make<string | null>(null));
 
+/**
+ * SemVer reported by the running helper's `--version`, or null while none runs. Kept apart from
+ * `MeshHelper`, which starts after the services that read it.
+ */
+export class MeshHelperVersion extends Context.Service<
+  MeshHelperVersion,
+  SubscriptionRef.SubscriptionRef<string | null>
+>()("noli/mesh/MeshHelper/MeshHelperVersion") {}
+
+export const layerVersion = Layer.effect(
+  MeshHelperVersion,
+  SubscriptionRef.make<string | null>(null),
+);
+
 export class MeshHelper extends Context.Service<
   MeshHelper,
   {
@@ -99,20 +126,29 @@ const TAILSCALE_ENVIRONMENT = [
   "TS_EXTRA_ARGS",
 ];
 
+const asarBundledHelperPath = (dirname: string, name: string): string | undefined => {
+  const parts = dirname.split(NodePath.sep);
+  const asarIndex = parts.findIndex((part) => part === "app.asar" || part === "server.asar");
+  if (asarIndex <= 0) return undefined;
+  return NodePath.join(parts.slice(0, asarIndex).join(NodePath.sep) || NodePath.sep, "mesh", name);
+};
+
 /**
  * The pinned helper: the copy the desktop app ships, an explicit path, the copy beside the
  * packaged `noli` executable, or the copy `node mesh/stage-helper.ts` verified in a checkout.
  * Never a system `tailscale`.
  */
-const resolveHelperBinary = Effect.fn("MeshHelper.resolveHelperBinary")(function* () {
+export const resolveHelperBinary = Effect.fn("MeshHelper.resolveHelperBinary")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const name = (yield* HostProcess.Platform) === "win32" ? "noli-mesh.exe" : "noli-mesh";
   const candidates = [
-    (yield* ServerConfig.ServerConfig).meshHelperPath,
+    Option.isSome(serverConfig) ? serverConfig.value.meshHelperPath : undefined,
     (yield* HostProcess.Environment).NOLI_MESH_BINARY,
     (yield* HostProcess.IsExecutable)
       ? NodePath.join(NodePath.dirname(yield* HostProcess.ExecutablePath), name)
       : undefined,
+    asarBundledHelperPath(import.meta.dirname, name),
     NodePath.resolve(import.meta.dirname, "../../../mesh/staged", name),
     NodePath.resolve(import.meta.dirname, "../../../../mesh/staged", name),
   ];
@@ -127,6 +163,35 @@ const resolveHelperBinary = Effect.fn("MeshHelper.resolveHelperBinary")(function
   return undefined;
 });
 
+/** Runs `<binary> --version`, returning stdout on exit 0 or null on error/timeout. */
+export const probeHelperVersion = Effect.fn("MeshHelper.probeHelperVersion")(function* (
+  binary: string,
+  env?: Readonly<Record<string, string | undefined>>,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  return yield* Effect.gen(function* () {
+    const probe = yield* spawner.spawn(
+      ChildProcess.make(binary, ["--version"], {
+        detached: false,
+        shell: false,
+        ...(env === undefined ? {} : { env }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+      }),
+    );
+    const [output, exitCode] = yield* Effect.all(
+      [probe.stdout.pipe(Stream.decodeText(), Stream.mkString), probe.exitCode],
+      { concurrency: "unbounded" },
+    );
+    return Number(exitCode) === 0 ? output : null;
+  }).pipe(
+    Effect.scoped,
+    Effect.timeoutOrElse({ duration: VERSION_TIMEOUT, orElse: () => Effect.succeed(null) }),
+    Effect.orElseSucceed(() => null),
+  );
+});
+
 /**
  * Runs the unmodified helper as this server's own child with this home's private state, and
  * restarts it when it exits. It starts disabled unless the user enabled this identity before.
@@ -135,6 +200,7 @@ const resolveHelperBinary = Effect.fn("MeshHelper.resolveHelperBinary")(function
 const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) {
   const paths = yield* MeshPaths.MeshPaths;
   const stopped = yield* MeshHelperStopped;
+  const version = yield* MeshHelperVersion;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const binary = yield* resolveHelperBinary();
   if (binary === undefined) {
@@ -160,30 +226,17 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
 
   // The binary that is about to run, which `NOLI_MESH_BINARY` may have replaced. Anything but a
   // clean exit with a qualifying version gives no guard.
-  const honoursForwardedMark = Effect.gen(function* () {
-    const probe = yield* spawner.spawn(
-      ChildProcess.make(binary, ["--version"], {
-        detached: false,
-        shell: false,
-        env: environment,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "ignore",
-      }),
-    );
-    const [output, exitCode] = yield* Effect.all(
-      [probe.stdout.pipe(Stream.decodeText(), Stream.mkString), probe.exitCode],
-      { concurrency: "unbounded" },
-    );
-    return Number(exitCode) === 0 && reportsForwardedMark(output);
-  }).pipe(
-    Effect.scoped,
-    Effect.timeoutOrElse({ duration: VERSION_TIMEOUT, orElse: () => Effect.succeed(false) }),
-    Effect.orElseSucceed(() => false),
+  const probeHelperInfo = probeHelperVersion(binary, environment).pipe(
+    Effect.map((output) => ({
+      coreVersion: output === null ? null : parseHelperVersion(output),
+      honoursForwardedMark: output !== null && reportsForwardedMark(output),
+    })),
   );
 
   const runOnce = Effect.gen(function* () {
-    const marks = yield* honoursForwardedMark;
+    const info = yield* probeHelperInfo;
+    // Publish the probed version before spawning so the first helper status frame already sees it.
+    yield* SubscriptionRef.set(version, info.coreVersion);
     const child = yield* spawner.spawn(
       ChildProcess.make(
         binary,
@@ -209,10 +262,11 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
         },
       ),
     );
-    yield* Ref.set(forwardedMark, marks);
+    yield* Ref.set(forwardedMark, info.honoursForwardedMark);
     yield* Effect.logInfo("Noli Mesh helper started", {
       pid: Number(child.pid),
-      honoursForwardedMark: marks,
+      coreVersion: info.coreVersion,
+      honoursForwardedMark: info.honoursForwardedMark,
     });
     const stderr = yield* child.stderr.pipe(Stream.decodeText(), Stream.mkString);
     const exitCode = yield* child.exitCode;
@@ -225,7 +279,9 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     );
     return permanent;
   }).pipe(
-    Effect.ensuring(Ref.set(forwardedMark, false)),
+    Effect.ensuring(
+      Ref.set(forwardedMark, false).pipe(Effect.andThen(SubscriptionRef.set(version, null))),
+    ),
     Effect.scoped,
     Effect.catch((cause) =>
       Effect.logWarning("Could not start the Noli Mesh helper", { cause }).pipe(Effect.as(false)),

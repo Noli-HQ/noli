@@ -111,13 +111,17 @@ export function createFriendsAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   decodeBytes: (encoded: string) => Uint8Array<ArrayBuffer>,
   meshSupported: (environmentId: EnvironmentId) => boolean = () => false,
+  publicIngressSupported: (environmentId: EnvironmentId) => boolean = () => false,
 ) {
   const watch = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom(() =>
         followStreamInEnvironment(
           environmentId,
-          subscribe(WS_METHODS.friendsWatch, meshSupported(environmentId) ? { mesh: true } : {}),
+          subscribe(WS_METHODS.friendsWatch, {
+            ...(meshSupported(environmentId) ? { mesh: true } : {}),
+            ...(publicIngressSupported(environmentId) ? { publicIngress: true } : {}),
+          }),
         ),
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel("friends:watch")),

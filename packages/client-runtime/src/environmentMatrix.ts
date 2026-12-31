@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { isAtomCommandInterrupted, squashAtomCommandFailure } from "./state/runtime.ts";
 import type { AtomCommandResult } from "./state/runtime.ts";
 import type { EnvironmentPresentation } from "./connection/presentation.ts";
@@ -13,7 +13,7 @@ import { msg, part, plural, type M, type Msg } from "gt-i18n";
 export interface MatrixEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly machine: EnvironmentMachineKind;
+  readonly machine: KnownMachineIconId;
   readonly online: boolean;
 }
 

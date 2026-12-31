@@ -1,5 +1,4 @@
 import { useAtomValue } from "@effect/atom-react";
-import { type EnvironmentPresentation, meshInstanceId } from "@noli/client-runtime/connection";
 import { createEnvironmentRpcSubscriptionAtomFamily } from "@noli/client-runtime/state/runtime";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
@@ -8,7 +7,6 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { environmentPresentations } from "../state/presentation";
 import { usePrimaryEnvironmentId } from "../state/environments";
 
 /**
@@ -36,15 +34,4 @@ export const meshPresenceAtomFor = (
 export function useMeshPresence(): MeshPresence | null {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   return AsyncResult.getOrElse(useAtomValue(meshPresenceAtomFor(primaryEnvironmentId)), () => null);
-}
-
-/** The registered environment of each paired server, by its Mesh instance id. */
-export function useMeshServerEnvironments(): ReadonlyMap<string, EnvironmentPresentation> {
-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const byInstance = new Map<string, EnvironmentPresentation>();
-  for (const presentation of presentations.values()) {
-    const instanceId = meshInstanceId(presentation.entry.target);
-    if (instanceId !== null) byInstance.set(instanceId, presentation);
-  }
-  return byInstance;
 }

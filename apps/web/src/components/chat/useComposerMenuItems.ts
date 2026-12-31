@@ -295,7 +295,8 @@ export function useComposerMenuItems({
 
   const mentionableEnvironments = environmentIdentities.map((identity) => ({
     ...identity,
-    machine: environmentMachines.get(identity.environmentId) ?? ("server" as const),
+    machine: "server" as const,
+    icon: environmentMachines.get(identity.environmentId) ?? ("server" as const),
   }));
 
   const results = ((): ComposerCommandItem[] => {

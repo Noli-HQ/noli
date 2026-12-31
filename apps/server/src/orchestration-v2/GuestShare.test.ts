@@ -1,8 +1,22 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Live loopback ingress tests connect directly via node:http to 127.0.0.1.
+import * as NodeHttp from "node:http";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as TestClock from "effect/testing/TestClock";
 import { makeRemote } from "../friends/RemoteShares.ts";
+import { bindLoopback } from "../friends/ingress.ts";
+import * as CommandOutputHub from "./CommandOutputHub.ts";
+import { layerProjectService } from "./runtimeLayer.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as NoliProjectFileLoader from "../project/NoliProjectFileLoader.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import * as ServerConfig from "../config.ts";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { assert, it } from "@effect/vitest";
 import {
@@ -29,6 +43,7 @@ import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapte
 
 import * as Result from "effect/Result";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import { makeFunnelIpcCoordinator, watchUndesiredFunnel } from "../friends/Friends.ts";
 import * as FriendStore from "../friends/FriendStore.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
@@ -438,8 +453,10 @@ it.effect("a disconnected caller cannot interrupt Off after the settings write",
     assert.equal((yield* store.settings)?.enabled, 0);
     assert.equal((yield* store.settings)?.cleanup_pending, 1);
     assert.isTrue(published);
-    assert.isTrue(yield* store.pendingCleanup);
-    assert.isTrue(yield* store.confirmCleanup(true));
+    const pending = yield* store.pendingCleanup;
+    assert.isDefined(pending);
+    assert.isTrue(pending!.forget);
+    assert.isTrue(yield* store.confirmCleanup(true, pending!.revision));
     assert.isUndefined(yield* store.pendingCleanup);
   }).pipe(Effect.provide(friendsFor())),
 );
@@ -482,14 +499,23 @@ it.effect("only a deliberate public name change clears the previous address warn
     const configure = (publicName: string, name: string) =>
       store.setSharing({ type: "enable", publicName, name }, undefined, () => Effect.void);
     yield* configure("demo", "Alex");
-    yield* store.noteAddress("demo.example.ts.net");
-    yield* store.noteAddress("demo-2.example.ts.net");
+    yield* store.noteAddress("demo.example.ts.net", {
+      provider: "tailscale_funnel",
+      publicName: "demo",
+    });
+    yield* store.noteAddress("demo-2.example.ts.net", {
+      provider: "tailscale_funnel",
+      publicName: "demo",
+    });
     yield* configure("demo", "Sam");
     assert.equal((yield* store.settings)?.prior_address, "demo.example.ts.net");
     yield* configure("other", "Sam");
-    const prefs = yield* store.noteAddress("other.example.ts.net");
-    assert.isNull(prefs?.prior_address);
-    assert.equal(prefs?.issued_address, "other.example.ts.net");
+    const updated = yield* store.noteAddress("other.example.ts.net", {
+      provider: "tailscale_funnel",
+      publicName: "other",
+    });
+    assert.isNull(updated?.prior_address);
+    assert.equal(updated?.issued_address, "other.example.ts.net");
   }).pipe(Effect.provide(friendsFor())),
 );
 
@@ -1183,23 +1209,25 @@ it.effect.each(["expired", "stopped", "failed", "ready"] as const)(
       assert.deepInclude(yield* Effect.flip(renew), { reason: "changed" });
       if (phase === "expired" || phase === "stopped") {
         yield* store.setSharing({ type: "disable" }, undefined, () => Effect.void);
-        assert.isFalse(yield* store.pendingCleanup);
+        assert.isFalse((yield* store.pendingCleanup)?.forget);
       }
       if (phase === "expired") {
-        assert.isTrue(yield* store.confirmCleanup(false));
+        const p1 = (yield* store.pendingCleanup)!;
+        assert.isTrue(yield* store.confirmCleanup(false, p1.revision));
         assert.isUndefined(yield* store.pendingCleanup);
         yield* sql`DELETE FROM friend_remote WHERE id=${id}`;
         assert.isEmpty(yield* store.readFriends);
-        assert.isTrue(yield* store.pendingCleanup);
+        assert.isTrue((yield* store.pendingCleanup)?.forget);
         return;
       }
       yield* remote.manage({ ...target, type: "confirm", id });
       if (phase === "stopped") {
         yield* remote.manage({ type: "cancel", id, gateway: target.gateway });
         assert.isEmpty(yield* store.readFriends);
-        assert.isFalse(yield* store.confirmCleanup(false));
-        assert.isTrue(yield* store.pendingCleanup);
-        assert.isTrue(yield* store.confirmCleanup(true));
+        const p2 = (yield* store.pendingCleanup)!;
+        assert.isFalse(yield* store.confirmCleanup(false, p2.revision));
+        assert.isTrue((yield* store.pendingCleanup)?.forget);
+        assert.isTrue(yield* store.confirmCleanup(true, p2.revision));
         assert.isUndefined(yield* store.pendingCleanup);
         return;
       }
@@ -1441,3 +1469,579 @@ it.effect("a confirmed friend switch retires the old gateway grant without a liv
     );
   }).pipe(Effect.provide(friendsFor(status)));
 });
+
+const rawLoopbackRequest = (input: {
+  readonly port: number;
+  readonly method: "GET" | "POST";
+  readonly path: string;
+  readonly headers: NodeHttp.OutgoingHttpHeaders;
+  readonly body?: string;
+}) =>
+  Effect.tryPromise({
+    try: () =>
+      new Promise<{
+        readonly statusCode: number | undefined;
+        readonly headers: NodeHttp.IncomingHttpHeaders;
+        readonly body: string;
+      }>((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            hostname: "127.0.0.1",
+            port: input.port,
+            method: input.method,
+            path: input.path,
+            agent: false,
+            headers: input.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.once("end", () =>
+              resolve({
+                statusCode: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+            res.once("error", reject);
+          },
+        );
+        req.once("error", reject);
+        req.end(input.body);
+      }),
+    catch: () => FriendStore.failure("offline"),
+  });
+
+it.effect(
+  "bindLoopback enforces Cloudflare admission, per-IP-first global join caps, probe echo, >20s quiet NDJSON streams, revocation disconnect, and clean port rebind",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const remote = yield* makeRemote(null);
+      yield* setup;
+      yield* store.setSharing(
+        { type: "enable", publicName: "demo", name: "Alex" },
+        undefined,
+        () => Effect.void,
+      );
+      yield* store.manage(invitation);
+      const token = "a".repeat(64);
+      yield* store.join({ name: "Sam", credential: token, secret: invitation.secret });
+
+      // Non-loopback host is unconditionally rejected.
+      const nonLoopback = yield* Effect.flip(
+        Effect.scoped(
+          bindLoopback({
+            enabled: () => true,
+            remote,
+            port: 0,
+            host: "0.0.0.0",
+            expectedHostname: "friends.example.com",
+          }),
+        ),
+      );
+      assert.equal(nonLoopback.reason, "invalid");
+
+      let activeNonce: string | null = "probe-nonce-42";
+      let reusedPort = 0;
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const listener = yield* bindLoopback({
+            enabled: () => true,
+            remote,
+            port: 0,
+            expectedHostname: "friends.example.com",
+            getProbeNonce: () => activeNonce,
+            globalJoinLimit: 6,
+            acceptRatePerSecond: 1000,
+            acceptBurst: 100,
+          });
+          reusedPort = listener.port;
+          assert.isAbove(reusedPort, 0);
+
+          // Wrong Host, missing cf-ray, and multi-value cf-connecting-ip are rejected cleanly.
+          const wrongHost = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join",
+            headers: {
+              host: "other.example.com",
+              "cf-ray": "ray-1",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(wrongHost.statusCode, 404);
+          assert.equal(listener.activeIpCount("203.0.113.5"), 0);
+
+          const missingRay = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(missingRay.statusCode, 404);
+
+          const multiIp = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-2",
+              "cf-connecting-ip": "203.0.113.5, 198.51.100.1",
+            },
+          });
+          assert.equal(multiIp.statusCode, 404);
+
+          // Valid GET /join?probe echoes x-noli-friends-probe ONLY on exact match and sets no-transform.
+          const matchedProbe = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join?probe=probe-nonce-42",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-3",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(matchedProbe.statusCode, 200);
+          assert.equal(matchedProbe.headers["x-noli-friends-probe"], "probe-nonce-42");
+          assert.equal(matchedProbe.headers["cache-control"], "no-store, no-transform");
+
+          activeNonce = null;
+          const unmatchedProbe = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "GET",
+            path: "/join?probe=probe-nonce-42",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-4",
+              "cf-connecting-ip": "203.0.113.5",
+            },
+          });
+          assert.equal(unmatchedProbe.statusCode, 200);
+          assert.isUndefined(unmatchedProbe.headers["x-noli-friends-probe"]);
+
+          // Per-IP POST /join runs before the global limit (6): 8 attempts from IP A consume only 5 global slots,
+          // so IP B still passes global limit on its first POST /join.
+          for (let i = 0; i < 8; i++) {
+            const res = yield* rawLoopbackRequest({
+              port: reusedPort,
+              method: "POST",
+              path: "/join",
+              headers: {
+                host: "friends.example.com",
+                "cf-ray": `ray-join-a-${i}`,
+                "cf-connecting-ip": "203.0.113.10",
+                "content-type": "application/json",
+              },
+              body: "{}",
+            });
+            assert.equal(res.statusCode, i < 5 ? 400 : 429);
+          }
+          const ipBFirst = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "POST",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-join-b-0",
+              "cf-connecting-ip": "203.0.113.11",
+              "content-type": "application/json",
+            },
+            body: "{}",
+          });
+          assert.equal(ipBFirst.statusCode, 400);
+          const ipBSecond = yield* rawLoopbackRequest({
+            port: reusedPort,
+            method: "POST",
+            path: "/join",
+            headers: {
+              host: "friends.example.com",
+              "cf-ray": "ray-join-b-1",
+              "cf-connecting-ip": "203.0.113.11",
+              "content-type": "application/json",
+            },
+            body: "{}",
+          });
+          assert.equal(ipBSecond.statusCode, 429);
+
+          // Open a live /list NDJSON stream, advance TestClock past 10s deadline AND 20s keepalive,
+          // verify stream stays alive and emits keepalive, then verify friend removal immediately drops it.
+          const streamOpened = yield* Deferred.make<{
+            readonly res: NodeHttp.IncomingMessage;
+            readonly req: NodeHttp.ClientRequest;
+          }>();
+          const streamClosed = yield* Deferred.make<void>();
+          let receivedData = "";
+          const streamReq = NodeHttp.request(
+            {
+              hostname: "127.0.0.1",
+              port: reusedPort,
+              method: "GET",
+              path: "/list",
+              agent: false,
+              headers: {
+                host: "friends.example.com",
+                "cf-ray": "ray-list-1",
+                "cf-connecting-ip": "203.0.113.20",
+                authorization: `Bearer ${token}`,
+                "noli-friend-mesh": "1",
+              },
+            },
+            (res) => {
+              res.setEncoding("utf8");
+              res.on("data", (chunk: string) => {
+                receivedData += chunk;
+              });
+              res.once("close", () => {
+                Deferred.doneUnsafe(streamClosed, Effect.void);
+              });
+              Deferred.doneUnsafe(streamOpened, Effect.succeed({ res, req: streamReq }));
+            },
+          );
+          streamReq.end();
+
+          const opened = yield* Deferred.await(streamOpened);
+          assert.equal(opened.res.statusCode, 200);
+          assert.equal(opened.res.headers["cache-control"], "no-store, no-transform");
+          assert.equal(listener.count(), 1);
+          assert.equal(listener.activeIpCount("203.0.113.20"), 1);
+
+          // Advance TestClock > 20s: 10s pre-request deadline was cancelled and keepalive runs without cutting the stream.
+          yield* TestClock.adjust("22 seconds");
+          assert.isFalse(yield* Deferred.isDone(streamClosed));
+          assert.equal(listener.count(), 1);
+          assert.include(receivedData, "\n");
+
+          // Removing the friend immediately drops the live loopback reader via store.subscribers.
+          yield* store.manage({ type: "remove", friendId: invitation.friendId });
+          yield* Deferred.await(streamClosed);
+          assert.equal(listener.count(), 0);
+        }),
+      );
+
+      // Immediate rebind on the exact same port succeeds (awaited netServer.close prevents EADDRINUSE).
+      yield* Effect.scoped(
+        bindLoopback({
+          enabled: () => true,
+          remote,
+          port: reusedPort,
+          expectedHostname: "friends.example.com",
+        }),
+      );
+    }).pipe(
+      Effect.provide(
+        (() => {
+          const base = friendsFor();
+          const projectMetadata = ProjectEnrichmentService.layer.pipe(
+            Layer.provide(RepositoryIdentityResolver.layer),
+            Layer.provide(
+              ProjectFaviconResolver.layer.pipe(Layer.provide(NoliProjectFileLoader.layer)),
+            ),
+            Layer.provideMerge(WorkspacePaths.layer),
+          );
+          return Layer.mergeAll(
+            CommandOutputHub.layer,
+            OrchestrationEventStore.layer,
+            layerProjectService.pipe(
+              Layer.provide(projectMetadata),
+              Layer.provide(ServerSettings.layerTest()),
+            ),
+          ).pipe(
+            Layer.provideMerge(base),
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "noli-friends-loopback-" }),
+            ),
+            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(NodeCrypto.layer),
+          );
+        })(),
+      ),
+    ),
+);
+
+it.effect(
+  "FriendStore migration 028 preserves Funnel cleanup across Funnel -> cloudflared -> disable, guards remote provider edits, validates atomically, and ignores stale noteAddress",
+  () => {
+    const peer = { controllerId: "a".repeat(64), generation: "one", role: "control" };
+    const status = Effect.succeed({
+      enabled: true,
+      state: "online" as const,
+      instance_id: "demo",
+      name: "Demo",
+      auth_url: null,
+      error: null,
+      peers: [],
+      servers: [],
+      pairings: [],
+      controllers: [
+        {
+          controller_id: peer.controllerId,
+          generation: peer.generation,
+          role: peer.role,
+          name: "Remote Mac",
+          created_ms: 0,
+          request_id: "req-1",
+        },
+      ],
+    });
+    return Effect.gen(function* () {
+      const store = yield* FriendStore.FriendStore;
+      const { sql } = yield* FleetDatabase.FleetDatabase;
+
+      // 1. Remote full-control peer can enable default Funnel initially, and identical resubmit returns saved === undefined.
+      let lastSaved: FriendStore.Preferences | undefined;
+      yield* store.setSharing({ type: "enable", name: "Alex", publicName: "demo" }, peer, (saved) =>
+        Effect.sync(() => {
+          lastSaved = saved;
+        }),
+      );
+      assert.equal(lastSaved?.provider, "tailscale_funnel");
+
+      // Identical Try-again resubmit matches 0 rows so saved === undefined (never falsely treated as renameOnly).
+      yield* store.setSharing(
+        { type: "enable", name: "Alex", publicName: "demo" },
+        undefined,
+        (saved) =>
+          Effect.sync(() => {
+            lastSaved = saved;
+          }),
+      );
+      assert.isUndefined(lastSaved);
+
+      // 2. Remote peer is denied switching to cloudflared or changing customHostname/loopbackPort.
+      const remoteSwitch = yield* Effect.flip(
+        store.setSharing(
+          {
+            type: "enable",
+            name: "Alex",
+            provider: "cloudflared",
+            customHostname: "friends.example.com",
+            loopbackPort: 7444,
+          },
+          peer,
+          () => Effect.void,
+        ),
+      );
+      assert.deepInclude(remoteSwitch, { reason: "denied" });
+
+      // 3. Failed validate (missing token) rolls back cleanly and NEVER invokes publish.
+      let publishedOnFailure = false;
+      const missingToken = yield* Effect.flip(
+        store.setSharing(
+          {
+            type: "enable",
+            name: "Alex",
+            provider: "cloudflared",
+            customHostname: "friends.example.com",
+            loopbackPort: 7444,
+          },
+          undefined,
+          () =>
+            Effect.sync(() => {
+              publishedOnFailure = true;
+            }),
+          { validate: () => FriendStore.failure("invalid") },
+        ),
+      );
+      assert.deepInclude(missingToken, { reason: "invalid" });
+      assert.isFalse(publishedOnFailure);
+      assert.equal((yield* store.settings)?.provider, "tailscale_funnel");
+
+      // 4. Switch Funnel (enabled) -> cloudflared -> disable: Funnel cleanup_pending & revision stay intact!
+      yield* store.noteAddress("demo.example.ts.net", {
+        provider: "tailscale_funnel",
+        publicName: "demo",
+      });
+      yield* store.setSharing(
+        {
+          type: "enable",
+          name: "Alex",
+          provider: "cloudflared",
+          customHostname: "friends.example.com",
+          loopbackPort: 7555,
+        },
+        undefined,
+        () => Effect.void,
+      );
+      const afterSwitch = yield* store.settings;
+      assert.equal(afterSwitch?.provider, "cloudflared");
+      assert.equal(afterSwitch?.cleanup_pending, 1);
+      assert.isNull(afterSwitch?.issued_address);
+      assert.isNull(afterSwitch?.prior_address);
+      const pendingOnSwitch = (yield* store.pendingCleanup)!;
+      assert.isTrue(pendingOnSwitch.forget);
+
+      // Late Funnel noteAddress after switching to cloudflared returns undefined and does not pollute DB!
+      const staleFunnel = yield* store.noteAddress("demo.example.ts.net", {
+        provider: "tailscale_funnel",
+        publicName: "demo",
+      });
+      assert.isUndefined(staleFunnel);
+      assert.isNull((yield* store.settings)?.issued_address);
+
+      // Valid cloudflared noteAddress succeeds; stale hostname noteAddress is ignored.
+      const cfAddr = yield* store.noteAddress("friends.example.com", {
+        provider: "cloudflared",
+        customHostname: "friends.example.com",
+      });
+      assert.equal(cfAddr?.issued_address, "friends.example.com");
+      assert.isUndefined(
+        yield* store.noteAddress("other.example.com", {
+          provider: "cloudflared",
+          customHostname: "other.example.com",
+        }),
+      );
+
+      // Disabling cloudflared does NOT overwrite or lose the pending Funnel cleanup revision!
+      yield* store.setSharing({ type: "disable" }, undefined, () => Effect.void);
+      const pendingAfterDisable = (yield* store.pendingCleanup)!;
+      assert.equal(pendingAfterDisable.revision, pendingOnSwitch.revision);
+      assert.isFalse(yield* store.confirmCleanup(true, pendingOnSwitch.revision + 99));
+      assert.isTrue(yield* store.confirmCleanup(true, pendingOnSwitch.revision));
+      assert.isUndefined(yield* store.pendingCleanup);
+
+      // 5. friend_last_removed trigger does NOT mark cleanup_pending=1 when provider is cloudflared.
+      yield* sql`INSERT INTO friends(id,expires,joined) VALUES('0ee5647a-8085-4eff-b30c-9a0815ab7c97',0,1)`;
+      yield* sql`DELETE FROM friends WHERE id='0ee5647a-8085-4eff-b30c-9a0815ab7c97'`;
+      assert.isUndefined(yield* store.pendingCleanup);
+      assert.equal((yield* store.settings)?.cleanup_pending, 0);
+
+      // 6. disableIfProvider atomically disables a concurrent cloudflared enable serialized under switches.
+      const enableEntered = Deferred.makeUnsafe<void>();
+      const releaseEnable = Deferred.makeUnsafe<void>();
+      const enableFiber = yield* store
+        .setSharing(
+          {
+            type: "enable",
+            name: "Alex",
+            provider: "cloudflared",
+            customHostname: "friends.example.com",
+            loopbackPort: 7555,
+          },
+          undefined,
+          () =>
+            Deferred.succeed(enableEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseEnable)),
+            ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(enableEntered);
+      let disabledSaved: FriendStore.Preferences | undefined;
+      const disableFiber = yield* store
+        .disableIfProvider("cloudflared", (saved) =>
+          Effect.sync(() => {
+            disabledSaved = saved;
+          }),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.succeed(releaseEnable, undefined);
+      yield* Fiber.join(enableFiber);
+      yield* Fiber.join(disableFiber);
+      assert.equal(disabledSaved?.enabled, 0);
+      assert.equal((yield* store.settings)?.enabled, 0);
+    }).pipe(Effect.provide(friendsFor(status)));
+  },
+);
+
+it.effect(
+  "watchUndesiredFunnel skips SQLite reads on settled unchanged frames yet stops repeated collapsed on frames",
+  () =>
+    Effect.gen(function* () {
+      let stopCalls = 0;
+      let pendingReads = 0;
+      const helperUpdates = yield* Queue.unbounded<{
+        readonly helper: MeshControl.HelperStatus | null;
+        readonly friendsSeq: number;
+      }>();
+      const firstStopDone = Deferred.makeUnsafe<void>();
+      const secondStopDone = Deferred.makeUnsafe<void>();
+      const settledChecked = Deferred.makeUnsafe<void>();
+      const baseHelper: MeshControl.HelperStatus = {
+        enabled: true,
+        state: "online",
+        auth_url: null,
+        error: null,
+        instance_id: "a".repeat(64),
+        name: "Machine",
+        peers: [],
+        servers: [],
+        controllers: [],
+        pairings: [],
+        ipc_version: 9,
+        tailscale: {
+          enabled: true,
+          state: "online",
+          control_url: "",
+          auth_url: null,
+          error: null,
+        },
+        lan: { enabled: false, state: "disabled", error: null },
+      };
+      const offHelper: MeshControl.HelperStatus = {
+        ...baseHelper,
+        friends: { state: "off" },
+      };
+      const onHelper: MeshControl.HelperStatus = {
+        ...baseHelper,
+        friends: { state: "on", address: "demo.example.ts.net" },
+      };
+      const coordinator = yield* makeFunnelIpcCoordinator({
+        status: Effect.succeed(offHelper),
+        statusWait: () => Effect.succeed({ seq: 0, status: null }),
+        request: () => Effect.succeed(offHelper),
+        statusAfter: (req) =>
+          Effect.sync(() => {
+            if (req.op === "friends_off") {
+              stopCalls += 1;
+              if (stopCalls === 1) Deferred.doneUnsafe(firstStopDone, Exit.void);
+              if (stopCalls === 2) Deferred.doneUnsafe(secondStopDone, Exit.void);
+            }
+            return offHelper;
+          }),
+      });
+      const fiber = yield* watchUndesiredFunnel({
+        coordinator,
+        removals: Stream.never,
+        friendsHelperChanges: Stream.fromQueue(helperUpdates),
+        isFunnelUndesired: () => true,
+        pendingCleanup: Effect.sync(() => {
+          pendingReads += 1;
+          return undefined;
+        }),
+        confirmCleanup: () => Effect.succeed(true),
+        fallbackForgetName: Effect.succeed(true),
+        onCleanupState: (state) =>
+          Effect.sync(() => {
+            if (state === "idle" && pendingReads >= 1) {
+              Deferred.doneUnsafe(settledChecked, Exit.void);
+            }
+          }),
+      }).pipe(Effect.forkChild);
+
+      // Initial settled off frame queries once; repeated unchanged frames with same friendsSeq do zero reads.
+      yield* Queue.offer(helperUpdates, { helper: offHelper, friendsSeq: 1 });
+      yield* Deferred.await(settledChecked);
+      const readsAfterSettle = pendingReads;
+      yield* Queue.offer(helperUpdates, { helper: offHelper, friendsSeq: 1 });
+      yield* Queue.offer(helperUpdates, { helper: offHelper, friendsSeq: 1 });
+
+      // First late "on" frame triggers friends_off; a second collapsed "on" frame with higher friendsSeq
+      // must NOT be skipped even though helper.friends equals the previous "on" snapshot.
+      yield* Queue.offer(helperUpdates, { helper: onHelper, friendsSeq: 2 });
+      yield* Deferred.await(firstStopDone);
+      yield* Queue.offer(helperUpdates, { helper: onHelper, friendsSeq: 4 });
+      yield* Deferred.await(secondStopDone);
+
+      assert.equal(readsAfterSettle, 1);
+      // 1 initial settle + 0 for 2 duplicate off frames + 2 reads per handled "on" frame = 5.
+      assert.equal(pendingReads, 5);
+      assert.equal(stopCalls, 2);
+      yield* Fiber.interrupt(fiber);
+    }),
+);

@@ -190,3 +190,76 @@ it.live(
       }),
     ).pipe(Effect.provide(layerIngress)),
 );
+
+it.live(
+  "parses optional preface transport across mixed helper versions and rejects malformed values",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ingress = yield* MeshIngress.MeshIngress;
+        const paths = yield* MeshPaths.MeshPaths;
+        const handler = yield* NodeHttpServer.makeHandler(
+          Effect.map(HttpServerRequest.HttpServerRequest, (request) =>
+            HttpServerResponse.text(
+              Option.match(ingress.peerOf(request), {
+                onNone: () => "local;",
+                onSome: (peer) => `${peer.transport ?? "none"};`,
+              }),
+            ),
+          ),
+          { scope: yield* Scope.Scope },
+        );
+        const server = NodeHttp.createServer({ keepAlive: false }, handler);
+        yield* Effect.addFinalizer(() => Effect.sync(() => server.closeAllConnections()));
+        ingress.attach(server);
+        const answer = (preface: object) =>
+          Effect.callback<string>((resume) => {
+            let received = "";
+            const socket = NodeNet.createConnection(paths.ingressPath, () =>
+              socket.write(
+                `${JSON.stringify(preface)}\nGET / HTTP/1.1\r\nhost: mesh.invalid\r\nconnection: close\r\n\r\n`,
+              ),
+            );
+            socket.on("data", (chunk) => (received += chunk.toString("utf8")));
+            socket.once("close", () => resume(Effect.succeed(received)));
+          });
+
+        const base = { version: 1, controller_id: KEPT, role: "control", forwarded: true as const };
+        expect(yield* answer(base)).toContain("none;");
+        expect(yield* answer({ ...base, transport: "lan" })).toContain("lan;");
+        expect(yield* answer({ ...base, transport: "tailscale" })).toContain("tailscale;");
+        expect(yield* answer({ ...base, transport: "wifi" })).toBe("");
+        expect(yield* answer({ ...base, transport: 9 })).toBe("");
+      }),
+    ).pipe(Effect.provide(layerIngress)),
+);
+
+it.live("propagates verified ingress socket transport into MeshPresence while open", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const ingress = yield* MeshIngress.MeshIngress;
+      const paths = yield* MeshPaths.MeshPaths;
+      const presence = yield* MeshPresence.MeshPresence;
+      const server = NodeHttp.createServer({ keepAlive: true }, (_request, response) =>
+        response.end("ok"),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => server.closeAllConnections()));
+      ingress.attach(server);
+
+      const socket = yield* Effect.callback<NodeNet.Socket>((resume) => {
+        const client = NodeNet.createConnection(paths.ingressPath, () =>
+          client.write(
+            `${JSON.stringify({ version: 1, controller_id: KEPT, transport: "lan" })}\nGET / HTTP/1.1\r\nhost: mesh.invalid\r\n\r\n`,
+          ),
+        );
+        client.once("data", () => resume(Effect.succeed(client)));
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => socket.destroy()));
+
+      const live = (yield* presence.snapshot(pairedStatus)).controllers.find(
+        (controller) => controller.controllerId === KEPT,
+      );
+      expect(live).toMatchObject({ connected: true, transports: ["lan"] });
+    }),
+  ).pipe(Effect.provide(layerIngress)),
+);

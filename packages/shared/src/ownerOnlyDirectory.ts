@@ -1,12 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- the Windows tools run through a reference, so that callers need no process spawner.
 import * as NodeChildProcess from "node:child_process";
 
-import * as HostProcess from "@noli/shared/HostProcess";
-import { windowsSystem32Path } from "@noli/shared/windowsSystem";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
+
+import * as HostProcess from "./HostProcess.ts";
+import { windowsSystem32Path } from "./windowsSystem.ts";
 
 const TOOL_TIMEOUT_MS = 15_000;
 

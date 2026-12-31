@@ -13,7 +13,7 @@ import {
 } from "@noli/contracts/providerInstance";
 import {
   isProviderAvailable,
-  resolveEnvironmentMachineKind,
+  resolveMachineIcon,
   type ServerProvider,
 } from "@noli/contracts/server";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -91,7 +91,7 @@ export function createProvidersEnvironmentsAtom(input: {
       return {
         environmentId,
         label: presentation.entry.target.label,
-        machine: resolveEnvironmentMachineKind(presentation.serverConfig),
+        machine: resolveMachineIcon(presentation.serverConfig),
         online,
         config: online ? presentation.serverConfig : null,
         accounts: online ? get(input.accountsValueAtom(environmentId)) : [],

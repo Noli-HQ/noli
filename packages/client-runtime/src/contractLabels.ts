@@ -251,6 +251,9 @@ export function browserImportFailureMessage(
 const INSTALL_HINTS = [
   msg`Install Git from ${{ url: "https://git-scm.com/downloads" }} or with your package manager.`,
   msg`Install Jujutsu with ${{ command: "`brew install jj`" }} or from ${{ url: "https://github.com/jj-vcs/jj" }}.`,
+  msg`${{ cli: "`gh`" }} is not installed. Install it in Settings → Noli Mesh → Tools.`,
+  msg`${{ cli: "`glab`" }} is not installed. Install it in Settings → Noli Mesh → Tools.`,
+  // Older servers still send the previous Settings → About → Tools hint.
   msg`${{ cli: "`gh`" }} is not installed. Install it in Settings → About → Tools.`,
   msg`${{ cli: "`glab`" }} is not installed. Install it in Settings → About → Tools.`,
   msg`Install the Azure command-line tools (${{ cli: "`az`" }}), then enable Azure DevOps support with ${{ command: "`az extension add --name azure-devops`" }}.`,

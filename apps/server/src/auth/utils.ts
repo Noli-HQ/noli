@@ -14,7 +14,10 @@ import {
 } from "@noli/shared/hostClassification";
 import * as Mac from "effect/crypto/Mac";
 import * as Base64Url from "effect/encoding/Base64Url";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+
+import type { MeshPeer } from "../mesh/MeshIngress.ts";
 
 const SESSION_COOKIE_NAME = "noli_session";
 
@@ -154,6 +157,20 @@ export function isDirectRouteRequest(request: HttpServerRequest.HttpServerReques
     return isTailnetHost(address) || isSharedAddressSpaceHost(address);
   }
   return isPrivateNetworkHost(address);
+}
+
+/**
+ * Whether `request` arrives over a direct route eligible for 2 GiB attachment uploads. Paired
+ * `MeshIngress` connections (including the `forwarded: true` HTTP/1.1 upload lane) qualify via
+ * their socket-backed helper provenance, while Cloudflare-tunneled requests never do.
+ */
+export function isDirectUploadEligible(
+  request: HttpServerRequest.HttpServerRequest,
+  meshPeer: Option.Option<MeshPeer>,
+): boolean {
+  if (request.headers["cf-ray"] !== undefined) return false;
+  if (Option.isSome(meshPeer)) return true;
+  return isDirectRouteRequest(request);
 }
 
 /**

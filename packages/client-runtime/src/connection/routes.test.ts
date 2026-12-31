@@ -47,6 +47,14 @@ describe("connection routes", () => {
     // A short MagicDNS name also resolves on a LAN, so only the server's view of the peer counts.
     expect(isDirect("http://desk:3773/")).toBe(false);
     expect(isDirectUploadConnection(connection("http://desk:3773/"), true)).toBe(true);
+    // A prepared Mesh loopback forward uses a BearerConnectionTarget on 127.0.0.1 and stays
+    // eligible even when the server omits `tailscalePeer` (absent or LAN transport).
+    expect(
+      isDirectUploadConnection(
+        { target: FORWARD.target, httpBaseUrl: "http://127.0.0.1:4001/" },
+        false,
+      ),
+    ).toBe(true);
     expect(isDirectUploadConnection(null)).toBe(false);
   });
 });

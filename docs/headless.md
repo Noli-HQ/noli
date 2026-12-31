@@ -4,7 +4,7 @@ A headless server is Noli without the desktop app: the `noli` command, running a
 
 ## Which systems?
 
-The standalone macOS archives require [macOS 13.5 or later](https://github.com/nodejs/node/blob/v26.15.1/BUILDING.md#platform-list). On an Intel Mac running Monterey 12.7.6, use the [desktop app](../README.md#systems) and its bundled server.
+The standalone macOS archives require [macOS 13.5 or later](https://github.com/nodejs/node/blob/v26.15.1/BUILDING.md#platform-list). The macOS desktop app (Apple silicon and Intel) requires macOS 13.0 or later.
 
 Download the file for the machine from [Noli Releases](https://github.com/Noli-HQ/noli/releases):
 
@@ -32,7 +32,13 @@ Put `~/.local/bin` on your `PATH` if it is not there already. Running `install.s
 
 ### On Windows
 
-Unpack the zip anywhere your user can write and run `noli.exe serve` from a normal window, not one opened with **Run as administrator**: Noli Mesh refuses to start with administrator rights. To keep it running without a window, run `noli.exe service install`, as below. There is no `noli update` on Windows yet: to update, run `noli.exe service uninstall`, unpack the newer zip and run `noli.exe service install` from it. Windows may warn that the file is from an unknown publisher, because Noli's Windows files are not code-signed. Docker works with Docker Desktop and with Docker Engine for Windows containers; attaching, `docker exec` and builds need `docker.exe` on the machine, and browsing a volume's files is not available. SSH to this machine over Noli Mesh is not available yet.
+Unpack the zip anywhere and run `noli.exe install` in that folder, from a normal window, not one opened with **Run as administrator**: Noli Mesh refuses to start with administrator rights. Windows may warn that the file is from an unknown publisher, because Noli's Windows files are not code-signed.
+
+It copies the folder to `%USERPROFILE%\.local\lib\noli\<version>\`, names that version in the file `current` beside it, writes the command `%USERPROFILE%\.local\bin\noli.cmd` and installs the service, as below. Like `install.sh` it refuses to replace what it did not write, keeps one previous version, and skips the service with `NOLI_INSTALL_SKIP_SERVICE=1`. You can then delete the folder you unpacked. Put `%USERPROFILE%\.local\bin` on your `PATH` to run `noli` from anywhere.
+
+A server from Noli 0.2.1 or older that you started with `noli.exe service install` moves over the same way and keeps its data: unpack the newer zip and run `noli.exe install` once. From then on it updates itself. To only try Noli, run `noli.exe serve` in the unpacked folder; that copy does not update itself.
+
+Docker works with Docker Desktop and with Docker Engine for Windows containers; attaching, `docker exec` and builds need `docker.exe` on the machine, and browsing a volume's files is not available. SSH to this machine over Noli Mesh is not available yet.
 
 ### With the `.deb` on Debian or Ubuntu
 
@@ -51,18 +57,18 @@ It installs Noli to `/usr/lib/noli` and the `noli` command to `/usr/bin`, and st
 
 - **Linux:** a systemd user unit, `~/.config/systemd/user/noli.service`. A user service stops when you log out unless lingering is on for your user; `noli service install` says so and prints the `loginctl enable-linger` command, which may need an administrator. Logs: `journalctl --user -u noli`.
 - **macOS:** a launch agent, `~/Library/LaunchAgents/codes.noli.server.plist`. Logs: `~/Library/Logs/codes.noli.server.log`.
-- **Windows:** a scheduled task named `Noli server` and your account's id, with no window. It starts when you sign in, stops when you sign out, and is started again within a minute if it stops. It runs the `noli.exe` you installed it with, so run `noli.exe service install` again if you move the folder. If it does not start, run `noli.exe serve` in a window to see why.
+- **Windows:** a scheduled task named `Noli server` and your account's id, with no window. It starts when you sign in, stops when you sign out, and is started again within a minute if it stops. It runs the version that `noli.exe install` put in place. If you ran `noli.exe service install` from an unpacked folder instead, it runs that `noli.exe`: run it again if you move the folder. If it does not start, run `noli.exe serve` in a window to see why.
 
 `noli service status` shows whether the service is installed, starts at login and runs. `noli service restart` restarts it. `noli service uninstall` stops it and removes the file or task, and leaves Noli and its data in place.
 
-On Linux and macOS the service runs `~/.local/lib/noli/current/noli`, or `/usr/bin/noli` for a `.deb` install, so it keeps working across updates.
+On Linux and macOS the service runs `~/.local/lib/noli/current/noli`, or `/usr/bin/noli` for a `.deb` install, so it keeps working across updates. On Windows the task names the version's own `noli.exe`, and an update changes it.
 
 ## How do I reach it from my other machines?
 
 Over Noli Mesh, and only after you pair. With the service running:
 
 1. On the server, run `noli mesh login`. It turns Noli Mesh on and, the first time, prints a Tailscale sign-in link to open in any browser.
-2. On the machine you work from, open **Settings → Environments**, choose **Find machines** under **Noli Mesh**, then **Pair** next to the server.
+2. On the machine you work from, open **Settings → Noli Mesh**, choose **Find machines**, then **Pair** next to the server.
 3. On the server, run `noli mesh status`. It lists the pairing request with its id and emoji. Run `noli mesh approve <request id>` only if both machines show the same emoji in the same order. Add `--fleet-sync` to also let the two machines share settings, accounts, sign-ins and usage, or `--chat-only` to keep it to chats. A new sync pairing shares all four once the machines sync. Turn a category off with `noli mesh share <machine> --sign-ins off` (or `--settings`, `--accounts`, `--usage`). `noli mesh share <machine>` alone shows what is on here and what still waits for the other machine.
 4. Confirm on the machine you work from. The server then appears under your connections. No code or sign-in is needed after that.
 
@@ -79,27 +85,33 @@ noli update           # update, after asking; --yes skips the question
 
 `noli update` finds the latest stable release the same way the desktop app does, and reads the same signed `noli-updater.json`. A nightly (QA) install finds the newest signed QA build instead. It downloads the archive for this machine and checks its size, SHA-256 and updater signature before unpacking it. Then it runs the new `noli --version`, moves the new version to `~/.local/lib/noli/<version>/`, switches `current` to it in one step, restarts the service and waits up to 15 minutes for the server to report the new version, since its first start may migrate a large database. The previous version stays installed; older ones are removed.
 
-It updates only an install made by `install.sh`. A `noli` run from anywhere else, or from a version folder that is not `current`, refuses and says why. Only one update runs at a time: while one runs, `~/.local/lib/noli/update.lock` holds its process id, and a second `noli update` stops with "An update is already running". A lock left by a process that has ended is replaced.
+On Windows it downloads the zip, and the scheduled task is changed to the new version before the old server ends. If the update is cut off there, the task starts whichever version it names within a minute.
+
+It updates only an install made by `install.sh` or `noli.exe install`. A `noli` run from anywhere else, or from a version folder that is not `current`, refuses and says why. Only one update runs at a time: while one runs, `~/.local/lib/noli/update.lock` holds its process id, and a second `noli update` stops with "An update is already running". A lock left by a process that has ended is replaced.
 
 ### When an update fails
 
 A failure before `current` switches changes nothing. After the switch, Noli does not roll back by itself: the new version may already have migrated your database. It records the attempt in `~/.local/lib/noli/update-attempt.json`, with the phase it reached (`swapping`, `restarting`, `health_check`, then `health_failed` or `interrupted`), and refuses new updates until you decide. A new version that only needed longer than the wait settles this by itself: once it is up, the attempt is over and updates run again. Going back after that still needs the database copy restored first. Otherwise `noli update` prints the steps for this attempt:
 
 - To keep the new version, run `noli update --resolve`. It clears the attempt.
-- To go back, stop the service, restore the database copy the new version took before migrating (`statev2.sqlite.pre-migration-v<number>` beside the database, when the update names one), then run the previous version's own `noli update --rollback`. It switches `current` back, clears the attempt and restarts the service.
+- To go back, stop the service (on Windows the printed commands, for PowerShell, disable the task first, or it would start the server again), restore the database copy the new version took before migrating (`statev2.sqlite.pre-migration-v<number>` beside the database, when the update names one), then run the previous version's own `noli update --rollback`. It switches `current` back, clears the attempt and restarts the service.
 
 The service logs, above, show why the new version did not start.
 
 ## Can I update it from another machine?
 
-Yes, from any machine paired to it. When a newer Noli is out, the bottom of the sidebar names the machine and shows **Update**. In **Settings → Environments**, each paired server under **Noli Mesh** says when a newer Noli is available and shows **Update**. **Update all** appears when more than one can update. When a connection fails because the server runs an older Noli, the notice under that machine offers **Update** as well.
+Yes, from any machine paired to it. When a newer Noli is out, the bottom of the sidebar names the machine and shows **Update**. In **Settings → Noli Mesh**, **Updates & tools** says when a newer Noli is available and shows **Update**. When a connection fails because the server runs an older Noli, the notice under that machine offers **Update** as well.
 
-The server starts `noli update --yes --release <version> --base-dir <its Noli home>`, for the version you clicked, on its own, outside the service, so restarting the service does not stop it: on Linux as a systemd user unit named `noli-update-<id>`, on macOS as a one-shot launch agent `codes.noli.update.<id>`. The row then shows the update until it ends. Logs: `journalctl --user -u 'noli-update-*'` on Linux, `~/Library/Logs/codes.noli.update.log` on macOS.
+To look for a new version now, choose **Check for updates** there, or run **Check for updates** from the command palette. This machine and every paired one ask GitHub themselves, and each row shows what its machine found, when it last checked, or why it could not. A machine answers from its last check when that ended less than a minute ago, and waits when GitHub asks it to. **Update all** then updates every machine that has a newer version, this one last. A machine that runs Noli 0.2.1 or older cannot check when asked: its row shows what it already knew, which can be up to six hours old. Update it once, and it can.
+
+The server starts `noli update --yes --release <version> --base-dir <its Noli home>`, for the version you clicked, on its own, outside the service, so restarting the service does not stop it: on Linux as a systemd user unit named `noli-update-<id>`, on macOS as a one-shot launch agent `codes.noli.update.<id>`, on Windows as a second scheduled task named `Noli update` and your account's id, which nothing starts by itself. The row then shows the update until it ends. Logs: `journalctl --user -u 'noli-update-*'` on Linux, `~/Library/Logs/codes.noli.update.log` on macOS. Windows keeps none: run `noli update` on that machine to see why an update failed.
 
 A server that cannot update from here says why instead of showing **Update**:
 
 - it runs in a desktop app that cannot replace itself, such as a Flatpak: update the app on that machine. An AppImage or `Noli.app` updates from here, closing and reopening on that machine;
-- it was not installed with `install.sh`, or it does not run as a service: update it on that machine;
+- it was not installed with `install.sh` or `noli.exe install`, or it does not run as a service: update it on that machine;
+- the release has no package for it: update it on that machine;
+- a managed policy turns updates off: it neither checks nor updates, and `noli update` refuses too;
 - an earlier update did not finish: run `noli update` on that machine for the steps above.
 
 The sidebar shows only updates that **Update** can install. Tools such as Claude Code and Codex show there too, for this machine and for every paired machine that gives you full control. Nothing installs until you choose it, and dismissing a notice hides it until the next version.

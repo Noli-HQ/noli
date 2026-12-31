@@ -18,6 +18,7 @@ import {
   harnessToAddFor,
   meshStep,
   NO_FIRST_RUN_CHOICES,
+  onlineMeshTransportSummary,
   releaseCheckAnswered,
   waitingFleetAccounts,
 } from "./firstRunSteps.logic";
@@ -180,6 +181,12 @@ describe("the Mesh step", () => {
     expect(
       meshStep(mesh({ enabled: false, state: "disabled" }), true, NO_FIRST_RUN_CHOICES)?.phase,
     ).toBe("off");
+    expect(
+      meshStep(mesh({ state: "suspended_unrecognized" }), true, NO_FIRST_RUN_CHOICES)?.phase,
+    ).toBe("needsTrust");
+    expect(meshStep(mesh({ state: "needs_approval" }), true, NO_FIRST_RUN_CHOICES)?.phase).toBe(
+      "needsApproval",
+    );
     expect(meshStep(mesh({ state: "online" }), true, NO_FIRST_RUN_CHOICES)?.done).toBe(true);
   });
 
@@ -191,6 +198,51 @@ describe("the Mesh step", () => {
       done: false,
     });
     expect(meshStep(mesh({ state: "online" }), true, skipped)?.skipped).toBe(false);
+  });
+
+  it("summarizes live online transports on IPC 9 and falls back cleanly on IPC 8", () => {
+    const lan = (
+      state: "disabled" | "starting" | "online" | "suspended_unrecognized" | "error",
+    ) => ({
+      enabled: state !== "disabled",
+      state,
+      error: null,
+      trustedNetworks: [],
+      currentNetworks: [],
+      pairingWindowUntilMs: null,
+    });
+    const ts = (
+      state: "disabled" | "starting" | "needs_login" | "needs_approval" | "online" | "error",
+    ) => ({
+      enabled: state !== "disabled",
+      state,
+      authUrl: null,
+      error: null,
+      controlUrl: "",
+    });
+    // Legacy IPC 8 (neither lan nor tailscale sub-objects) reports generic connected.
+    expect(onlineMeshTransportSummary(mesh({ state: "online" }))).toBe("connected");
+    expect(
+      onlineMeshTransportSummary(
+        mesh({ state: "online", lan: lan("online"), tailscale: ts("disabled") }),
+      ),
+    ).toBe("lan");
+    expect(
+      onlineMeshTransportSummary(
+        mesh({ state: "online", lan: lan("disabled"), tailscale: ts("online") }),
+      ),
+    ).toBe("remote");
+    expect(
+      onlineMeshTransportSummary(
+        mesh({ state: "online", lan: lan("online"), tailscale: ts("online") }),
+      ),
+    ).toBe("lan_and_remote");
+    // Enabled but not yet online must not claim live transport connectivity.
+    expect(
+      onlineMeshTransportSummary(
+        mesh({ state: "online", lan: lan("starting"), tailscale: ts("needs_login") }),
+      ),
+    ).toBe("connected");
   });
 });
 

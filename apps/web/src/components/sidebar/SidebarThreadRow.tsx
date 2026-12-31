@@ -35,7 +35,8 @@ import { scopeThreadRef, scopedThreadKey } from "@noli/client-runtime/environmen
 import { secondTick, toServerClock } from "@noli/client-runtime/clock";
 import { AuthOrchestrationOperateScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind, ScopedThreadRef } from "@noli/contracts/environment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { ContextMenuSource } from "@noli/contracts/ipc";
 import type { ProjectIconColor } from "@noli/contracts/project";
 
@@ -343,7 +344,7 @@ function SidebarThreadTooltip({
   projectIconFallbacks: ReadonlyArray<ProjectFaviconProject>;
   projectDisplayName: string | null;
   environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
+  environmentMachine: KnownMachineIconId;
   providerEntry: SidebarProviderEntry | null;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
   showInstanceBadge: boolean;
@@ -944,7 +945,7 @@ type SidebarThreadRowProps = {
   readOpensPullRequestsInRightPanel: () => boolean;
   jumpLabel: string | null;
   environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
+  environmentMachine: KnownMachineIconId;
   project: EnvironmentProject | null;
   /** Projects whose icons the row tries, in order, when its own checkout has none. */
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -2424,7 +2425,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
   projectDisplayName: string | null;
   environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
+  environmentMachine: KnownMachineIconId;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
   isHighlighted: boolean;
   isKeyboardHighlighted?: boolean;

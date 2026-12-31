@@ -9,7 +9,8 @@ import type {
   IssueContextRecord,
   PullRequestContextMetadata,
 } from "@noli/contracts/composerContext";
-import type { EnvironmentMachineKind, ScopedThreadRef } from "@noli/contracts/environment";
+import type { ScopedThreadRef } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import type { ProjectEntry } from "@noli/contracts/project";
 import type { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ServerProviderSkill, ServerProviderSlashCommand } from "@noli/contracts/server";
@@ -104,7 +105,7 @@ export type ComposerCommandItem =
       id: string;
       type: "environment";
       environmentId: EnvironmentId;
-      machine: EnvironmentMachineKind;
+      icon: KnownMachineIconId;
       label: string;
       description: string;
     }
@@ -385,7 +386,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       ) : null}
       {props.item.type === "environment" ? (
         <EnvironmentMachineIcon
-          kind={props.item.machine}
+          kind={props.item.icon}
           aria-hidden="true"
           className="size-4 shrink-0 text-secondary-label"
         />

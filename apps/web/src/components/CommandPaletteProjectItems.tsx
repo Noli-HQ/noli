@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { groupIconFallbacks } from "@noli/client-runtime/state/project-grouping";
 import { projectSearchPathTerm } from "@noli/shared/paletteSearch";
 import { mSource, T, useGT } from "gt-react";
@@ -22,7 +22,7 @@ import { textDirection } from "~/textDirection";
 export interface CommandPaletteProjectLocation {
   readonly kind: "local" | "remote";
   readonly label: string;
-  readonly machine: EnvironmentMachineKind;
+  readonly machine: KnownMachineIconId;
 }
 
 interface ProjectItemsInput {

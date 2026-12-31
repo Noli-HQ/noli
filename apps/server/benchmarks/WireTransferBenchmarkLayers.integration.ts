@@ -51,6 +51,7 @@ import * as HostPowerMonitor from "../src/background/HostPowerMonitor.ts";
 import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfigModule from "../src/config.ts";
 import * as ServerEnvironment from "../src/environment/ServerEnvironment.ts";
+import * as ServerMachine from "../src/environment/ServerEnvironmentMachine.ts";
 import * as EnvironmentTheme from "../src/environmentTheme.ts";
 import * as FleetPolicy from "../src/fleet/FleetPolicy.ts";
 import * as ForgeProfiles from "../src/forge/ForgeProfiles.ts";
@@ -124,6 +125,8 @@ import * as WorkspacePaths from "../src/workspace/WorkspacePaths.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import { FLEET_PROJECT_IDENTITY } from "./TransferBudgetV2Fixture.integration.ts";
 import type { WireTransportMode } from "./WireTransferBenchmarkReport.integration.ts";
+
+const BENCH_MACHINE = { kind: "server", look: { icon: "rack", badge: "ubuntu" } } as const;
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
@@ -318,6 +321,15 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
             environmentThemes: true,
           },
         }),
+      }),
+    ),
+    Layer.succeed(
+      ServerMachine.ServerMachine,
+      ServerMachine.ServerMachine.of({
+        detected: Effect.succeed(BENCH_MACHINE),
+        detectedNow: Effect.succeed(BENCH_MACHINE),
+        shown: Effect.succeed(BENCH_MACHINE),
+        shownChanges: Stream.empty,
       }),
     ),
     Layer.succeed(TerminalManager.TerminalManager, input.terminalManager),

@@ -1,45 +1,58 @@
 #!/usr/bin/env node
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-timers, effecttsgo/global-date, effecttsgo/global-fetch, effecttsgo/extends-native-error -- A release qualification script that drives the built app from Node.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-timers, effecttsgo/global-fetch -- A release qualification script that drives the built app from Node.
 // Qualifies a desktop release (port plan 8.1): an older package finds a signed offer on a loopback
 // feed, a real click on "Update and relaunch" installs it, and the new build relaunches with the
 // unsent draft intact. Linux needs xvfb-run, dbus-run-session, xdotool and ss; without FUSE,
-// set APPIMAGE_EXTRACT_AND_RUN=1. macOS runs in a logged-in session and gives input over
-// DevTools, so it needs no Accessibility permission. Each target runs on its own system and CPU.
+// set APPIMAGE_EXTRACT_AND_RUN=1. macOS and Windows run in a logged-in session and get input over
+// DevTools, so they need no Accessibility permission. Each target runs on its own system and CPU.
+// Windows installs into the user's own profile: run it on a disposable machine.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeHttp from "node:http";
-import type * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
 import type { DesktopUpdateView } from "@noli/contracts/desktopUpdate";
+import { targetAssetName, type UpdateTarget } from "@noli/shared/updateManifest";
 import {
-  MANIFEST_ASSET,
-  UPDATE_REPOSITORY,
-  type UpdateTarget,
-  feedUrls,
-  targetAssetName,
-} from "@noli/shared/updateManifest";
+  WINDOWS_FILE_LIST,
+  type WindowsFileList,
+  windowsUninstallerName,
+} from "@noli/shared/windowsInstaller";
+import { windowsPowerShellPath, windowsSystem32Path } from "@noli/shared/windowsSystem";
 
-import { run as updateManifest } from "./update-manifest.ts";
+import {
+  digest,
+  Fatal,
+  type ReleaseFeed,
+  serveRelease,
+  until,
+} from "./lib/update-qualification.ts";
 
-const HOSTS: { readonly [target: string]: readonly [platform: "linux" | "darwin", arch: string] } =
-  {
-    "linux-x86_64-appimage": ["linux", "x64"],
-    "linux-aarch64-appimage": ["linux", "arm64"],
-    "darwin-aarch64-app": ["darwin", "arm64"],
-    "darwin-x86_64-app": ["darwin", "x64"],
-  };
+const HOSTS: {
+  readonly [target: string]: readonly [platform: "linux" | "darwin" | "win32", arch: string];
+} = {
+  "linux-x86_64-appimage": ["linux", "x64"],
+  "linux-aarch64-appimage": ["linux", "arm64"],
+  "darwin-aarch64-app": ["darwin", "arm64"],
+  "darwin-x86_64-macos13-app": ["darwin", "x64"],
+  "windows-x86_64-nsis": ["win32", "x64"],
+  "windows-aarch64-nsis": ["win32", "arm64"],
+};
 const isLinuxTarget = (target: string) => HOSTS[target]?.[0] === "linux";
 const USAGE = [
   "Usage: node scripts/qualify-desktop-update.ts --target <target> --old <older package> --new <release payload> --version <X.Y.Z> --report <report.json>",
   `  <target>: ${Object.keys(HOSTS).join(", ")}`,
-  "  AppImage targets take an older AppImage; app targets an older Noli.app or .app.tar.gz.",
+  "  AppImage targets take an older AppImage; app targets an older Noli.app or .app.tar.gz;",
+  "  Windows targets an older setup.exe. Windows only:",
+  "  --fail-first interrupted|damaged  first makes one real install fail, and requires the old app back",
+  "  --headless <noli.exe>             a separate server that must run through every update",
+  "  --no-powershell                   the installer cannot use PowerShell",
 ].join("\n");
 const FIXTURE_DB = NodePath.join(import.meta.dirname, "fixtures/desktop-launch/statev2.sqlite");
 const THREAD_TITLE = "Release launch check";
@@ -65,83 +78,14 @@ const { values } = NodeUtil.parseArgs({
     new: { type: "string" },
     version: { type: "string" },
     report: { type: "string" },
+    "fail-first": { type: "string" },
+    headless: { type: "string" },
+    "no-powershell": { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
 });
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
-
-/** Thrown to end a wait at once instead of retrying until its deadline. */
-class Fatal extends Error {}
-
-async function until<T>(
-  name: string,
-  check: () => Promise<T | undefined>,
-  ms = 90_000,
-  interval = 250,
-): Promise<T> {
-  let last: unknown;
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    try {
-      const value = await check();
-      if (value !== undefined) return value;
-    } catch (error) {
-      if (error instanceof Fatal) throw error;
-      last = error;
-    }
-    await NodeTimersPromises.setTimeout(interval);
-  }
-  throw new Error(
-    `${name} deadline: ${last instanceof Error ? last.message : String(last ?? "condition not met")}`,
-  );
-}
-
-async function digest(path: string, algorithm = "sha256"): Promise<Buffer> {
-  const hash = NodeCrypto.createHash(algorithm);
-  for await (const chunk of NodeFS.createReadStream(path)) hash.update(chunk as Buffer);
-  return hash.digest();
-}
-
-const base64 = (bytes: Buffer | string) => Buffer.from(bytes).toString("base64");
-
-interface ThrowawayKey {
-  readonly privateKey: NodeCrypto.KeyObject;
-  readonly keyId: Buffer;
-  /** The minisign public key as the updater's `_PUBKEY` takes it. */
-  readonly wrapped: string;
-}
-
-/** A throwaway minisign key: generated per run, never the production key. */
-function throwawayKey(): ThrowawayKey {
-  const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ed25519");
-  const keyId = NodeCrypto.randomBytes(8);
-  const raw = Buffer.from(publicKey.export({ format: "jwk" }).x!, "base64url");
-  const label = Buffer.from(keyId).reverse().toString("hex").toUpperCase();
-  const wrapped = base64(
-    `untrusted comment: minisign public key: ${label}\n${base64(Buffer.concat([Buffer.from("Ed"), keyId, raw]))}\n`,
-  );
-  return { privateKey, keyId, wrapped };
-}
-
-/** A prehashed minisign signature bound to the asset name and version, as Tauri's signer emits. */
-async function signPayload(
-  key: ThrowawayKey,
-  path: string,
-  name: string,
-  version: string,
-): Promise<string> {
-  const signature = NodeCrypto.sign(null, await digest(path, "blake2b512"), key.privateKey);
-  const comment = `timestamp:${Math.floor(Date.now() / 1000)}\tfile:${name}\tversion:${version}`;
-  const global = NodeCrypto.sign(
-    null,
-    Buffer.concat([signature, Buffer.from(comment)]),
-    key.privateKey,
-  );
-  return base64(
-    `untrusted comment: signature from qualification key\n${base64(Buffer.concat([Buffer.from("ED"), key.keyId, signature]))}\ntrusted comment: ${comment}\n${base64(global)}\n`,
-  );
-}
 
 /** One Chrome DevTools Protocol session on a page target. */
 class DevTools {
@@ -313,6 +257,14 @@ interface Host {
   input(session: DevTools): Promise<Input>;
   /** Asserts the installed package is the payload. */
   installed(sha: string): Promise<void>;
+  /** The package is replaced only after the app has quit, so it is checked once the new one runs. */
+  readonly replacedAfterExit?: boolean;
+  /** Makes the install that runs now fail; resolves once it has done so. */
+  sabotage?(how: string): Promise<void>;
+  /** Every installed file and its digest. */
+  snapshot?(): Promise<ReadonlyMap<string, string>>;
+  /** Removes what `install` put outside the scratch root. */
+  remove?(): Promise<void>;
   /** System-specific facts about the installed package, for the report. */
   extra(): Promise<Record<string, unknown>>;
 }
@@ -583,12 +535,224 @@ function macHost({ root, home, noliHome, old, candidate }: Scratch): Host {
       const kind = await run("/usr/bin/file", ["-b", helper]);
       NodeAssert.ok(
         kind.includes(
-          `Mach-O 64-bit executable ${values.target === "darwin-x86_64-app" ? "x86_64" : "arm64"}`,
+          `Mach-O 64-bit executable ${values.target === "darwin-x86_64-macos13-app" ? "x86_64" : "arm64"}`,
         ),
         `The installed Mesh helper is ${kind}`,
       );
       return { meshHelper: kind };
     },
+  };
+}
+
+// libuv's UV_FS_O_EXLOCK: Windows opens the file for nobody else.
+const EXCLUSIVE_OPEN = 0x10000000;
+
+function windowsHost({ root, home, noliHome, old }: Scratch): Host {
+  const folder = NodePath.join(process.env.LOCALAPPDATA!, "Programs", "noli");
+  const program = NodePath.join(folder, "Noli.exe");
+  const local = NodePath.join(root, "local");
+  // Cleanup removes only an install this run made, never one the user has.
+  let ours = false;
+  // The app keys its journal by the install folder in one letter case.
+  const key = () =>
+    NodeCrypto.createHash("sha256")
+      .update(NodeFS.realpathSync(folder).toLowerCase())
+      .digest()
+      .subarray(0, 8)
+      .toString("hex");
+  const powershell = async (command: string, timeout = 60_000) =>
+    (
+      await execFile(
+        windowsPowerShellPath(process.env),
+        ["-NoProfile", "-NonInteractive", "-Command", command],
+        { timeout, maxBuffer: 16 * 1024 * 1024 },
+      )
+    ).stdout.trim();
+  /** The installer the helper runs. Not through PowerShell, which takes seconds to start. */
+  const installerPid = async () => {
+    const { stdout } = await execFile(windowsSystem32Path(process.env, "tasklist.exe"), [
+      "/FO",
+      "CSV",
+      "/NH",
+    ]);
+    const image = (await NodeFSP.readdir(host.journal)).find((name) =>
+      name.startsWith("installer-"),
+    );
+    const row = stdout.split("\n").find((line) => image && line.startsWith(`"${image}",`));
+    return row === undefined ? undefined : Number(row.split('","')[1]);
+  };
+  const json = async <T>(command: string): Promise<ReadonlyArray<T>> => {
+    const out = await powershell(`ConvertTo-Json -Compress -InputObject @(${command})`);
+    return out === "" ? [] : (JSON.parse(out) as ReadonlyArray<T>);
+  };
+  const processes = async () => {
+    const all = await json<{
+      ProcessId: number;
+      ParentProcessId: number;
+      ExecutablePath: string | null;
+      CommandLine: string | null;
+    }>(
+      "Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, ExecutablePath, CommandLine",
+    );
+    const owned = all.filter((entry) =>
+      entry.ExecutablePath?.toLowerCase().startsWith(`${folder.toLowerCase()}\\`),
+    );
+    return { all, owned, pids: new Set(owned.map((entry) => entry.ProcessId)) };
+  };
+  const run = (file: string, args: ReadonlyArray<string>) =>
+    execFile(file, args, { timeout: 300_000 });
+  const files = async () => {
+    const entries = await NodeFSP.readdir(folder, { recursive: true, withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => NodePath.join(entry.parentPath, entry.name));
+  };
+  const gone = (path: string) =>
+    NodeFSP.stat(path).then(
+      () => false,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return true;
+        throw error;
+      },
+    );
+
+  const host: Host = {
+    env: {
+      ...(process.env as Record<string, string>),
+      APPDATA: NodePath.join(root, "roaming"),
+      LOCALAPPDATA: local,
+      NOLI_HOME: noliHome,
+      // What makes the installer's own check find PowerShell unusable.
+      ...(values["no-powershell"] === true ? { PSExecutionPolicyPreference: "Restricted" } : {}),
+    },
+    dirs: [home, NodePath.join(root, "roaming"), local],
+    get journal() {
+      return NodePath.join(local, "noli", "desktop-updates", key());
+    },
+    async install() {
+      NodeAssert.ok(await gone(folder), `${folder} exists: Noli is installed on this machine`);
+      ours = true;
+      await run(old, ["/S"]);
+      await NodeFSP.access(program);
+    },
+    launch: (log, env) => spawnLogged(program, DEVTOOLS_SWITCHES, root, env, log),
+    owned: async () => (ours ? [...(await processes()).pids] : []),
+    async main(excluded) {
+      const { owned, pids } = await processes();
+      return owned.find(
+        (entry) =>
+          entry.ExecutablePath?.toLowerCase() === program.toLowerCase() &&
+          entry.ProcessId !== excluded &&
+          !pids.has(entry.ParentProcessId) &&
+          // Chromium's own children and the server, should their parent be gone.
+          !/--type=|bin\.mjs/.test(entry.CommandLine ?? ""),
+      )?.ProcessId;
+    },
+    async listeners(pids) {
+      const listening = await json<{
+        LocalAddress: string;
+        LocalPort: number;
+        OwningProcess: number;
+      }>(
+        "Get-NetTCPConnection -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess",
+      );
+      return listening
+        .filter((entry) => pids.has(entry.OwningProcess))
+        .map(({ LocalAddress: address, LocalPort: port }) =>
+          address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`,
+        );
+    },
+    input: devtoolsInput,
+    replacedAfterExit: true,
+    async installed() {
+      const list = JSON.parse(
+        await NodeFSP.readFile(NodePath.join(folder, WINDOWS_FILE_LIST), "utf8"),
+      ) as WindowsFileList;
+      NodeAssert.equal(
+        list.version,
+        values.version,
+        "The installed file list is another version's",
+      );
+      for (const file of list.files) {
+        const actual = (await digest(NodePath.join(folder, file.path))).toString("hex");
+        NodeAssert.equal(actual, file.sha256, `${file.path} differs from the build`);
+      }
+    },
+    async snapshot() {
+      const found = new Map<string, string>();
+      for (const path of await files()) found.set(path, (await digest(path)).toString("hex"));
+      return found;
+    },
+    async sabotage(how) {
+      const installer = await until("the installer to start", installerPid, 300_000, 50);
+      // The old version is gone and the new one is not there yet.
+      await until(
+        "the old version to be removed",
+        async () => (await gone(program)) || undefined,
+        300_000,
+        5,
+      );
+      if (how === "interrupted") {
+        process.kill(installer);
+        return;
+      }
+      // One file the installer cannot write: it retries, gives up on it, and reports success.
+      await NodeFSP.mkdir(folder, { recursive: true });
+      const { O_CREAT, O_RDWR } = NodeFS.constants;
+      const held = await NodeFSP.open(
+        NodePath.join(folder, "LICENSES.chromium.html"),
+        O_CREAT | O_RDWR | EXCLUSIVE_OPEN,
+      );
+      await held.write("damaged");
+      try {
+        const code = await powershell(
+          `$p = Get-Process -Id ${installer}; $null = $p.Handle; $p.WaitForExit(); $p.ExitCode`,
+          600_000,
+        );
+        NodeAssert.equal(code, "0", "The installer noticed the damage, so this proves nothing");
+      } finally {
+        await held.close();
+      }
+    },
+    async remove() {
+      if (!ours) return;
+      const uninstaller = NodePath.join(folder, windowsUninstallerName("Noli.exe"));
+      if (await gone(uninstaller)) return;
+      await run(uninstaller, ["/S"]);
+      // It copies itself elsewhere and returns at once.
+      await until("Noli to be uninstalled", async () => (await gone(folder)) || undefined);
+    },
+    async extra() {
+      return {
+        failedFirst: values["fail-first"] ?? null,
+        powershell: values["no-powershell"] !== true,
+      };
+    },
+  };
+  return host;
+}
+
+/** A headless server of its own, which no desktop update may touch. */
+async function startHeadless(program: string, home: string) {
+  const child = NodeChildProcess.spawn(
+    program,
+    ["serve", "--port", "47811", "--no-browser", "--base-dir", home],
+    { cwd: NodeOS.tmpdir(), stdio: "ignore" },
+  );
+  const answers = () =>
+    fetch("http://127.0.0.1:47811/.well-known/noli/environment", {
+      signal: AbortSignal.timeout(5_000),
+    }).then(
+      (response) => response.ok || undefined,
+      () => undefined,
+    );
+  await until("the separate headless server", answers, 120_000);
+  return {
+    async check() {
+      NodeAssert.equal(child.exitCode, null, "The update ended a separate headless server");
+      NodeAssert.ok(await answers(), "The separate headless server no longer answers");
+    },
+    stop: () => child.kill(),
   };
 }
 
@@ -610,13 +774,18 @@ async function qualify(target: UpdateTarget): Promise<void> {
     { code: "ENOENT" },
     "The report already exists",
   );
+  await NodeFSP.mkdir(NodePath.dirname(reportPath), { recursive: true });
 
   // A short root keeps the server's Unix socket paths under the length limit. macOS reports
   // resolved paths, and its /tmp is a link.
   const root =
     platform === "linux"
       ? process.env.NOLI_QUALIFY_ROOT!
-      : await NodeFSP.realpath(await NodeFSP.mkdtemp("/tmp/nq-"));
+      : await NodeFSP.realpath(
+          await NodeFSP.mkdtemp(
+            platform === "win32" ? NodePath.join(NodeOS.tmpdir(), "nq-") : "/tmp/nq-",
+          ),
+        );
   const scratch: Scratch = {
     root,
     home: NodePath.join(root, "home"),
@@ -624,11 +793,10 @@ async function qualify(target: UpdateTarget): Promise<void> {
     old: NodePath.resolve(old),
     candidate: NodePath.resolve(candidate),
   };
-  const host = platform === "linux" ? linuxHost(scratch) : macHost(scratch);
+  const hosts = { linux: linuxHost, darwin: macHost, win32: windowsHost };
+  const host = hosts[platform](scratch);
   const { noliHome } = scratch;
   const assets = NodePath.join(root, "assets");
-  const payload = NodePath.join(assets, asset);
-  const manifestPath = NodePath.join(assets, MANIFEST_ASSET);
   const logs = [NodePath.join(root, "old.log"), NodePath.join(root, "verify.log")] as const;
 
   const stopOwned = async (first?: number) => {
@@ -647,50 +815,8 @@ async function qualify(target: UpdateTarget): Promise<void> {
     for (const pid of await host.owned()) signal(pid, "SIGKILL");
   };
 
-  let apiRequests = 0;
-  let manifestRequests = 0;
-  let payloadRequests = 0;
-  const violations: string[] = [];
-  let release: object | undefined;
-  const tag = `v${version}`;
-  const feed = NodeHttp.createServer((request, response) => {
-    if (request.headers.authorization !== undefined) violations.push("authorization header");
-    if (!/^Noli\//.test(request.headers["user-agent"] ?? "")) {
-      violations.push(`user-agent ${request.headers["user-agent"] ?? "(none)"}`);
-    }
-    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
-    const send = (file: string) => {
-      response.writeHead(200, {
-        "content-type": "application/octet-stream",
-        "content-length": NodeFS.statSync(file).size,
-      });
-      NodeFS.createReadStream(file).pipe(response);
-    };
-    if (path === `/api/repos/${UPDATE_REPOSITORY}/releases/latest` && release !== undefined) {
-      apiRequests++;
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify(release));
-    } else if (path === `${tagPath}/${MANIFEST_ASSET}`) {
-      manifestRequests++;
-      send(manifestPath);
-    } else if (path === `${tagPath}/${asset}`) {
-      payloadRequests++;
-      response.writeHead(302, { location: "/asset" });
-      response.end();
-    } else if (path === "/asset") {
-      send(payload);
-    } else {
-      violations.push(`unexpected ${request.method} ${path}`);
-      response.writeHead(404);
-      response.end();
-    }
-  });
-  feed.listen(0, "127.0.0.1");
-  await NodeEvents.EventEmitter.once(feed, "listening");
-  const origin = `http://127.0.0.1:${(feed.address() as NodeNet.AddressInfo).port}`;
-  const bases = { api: `${origin}/api`, web: `${origin}/web` };
-  const tagPath = new URL(feedUrls(bases).asset(tag, "x")).pathname.slice(0, -2);
-
+  let feed: ReleaseFeed | undefined;
+  let stopHeadless: (() => void) | undefined;
   const sessions: DevTools[] = [];
   /** The window the current step drives; captured when the run fails. */
   let underTest: DevTools | undefined;
@@ -757,60 +883,89 @@ async function qualify(target: UpdateTarget): Promise<void> {
     }
     // An older snapshot on purpose, as smoke-desktop-app.ts seeds: one project, two threads.
     await NodeFSP.copyFile(FIXTURE_DB, NodePath.join(noliHome, "userdata/statev2.sqlite"));
-    await NodeFSP.copyFile(scratch.candidate, payload);
-    const sha = (await digest(scratch.candidate)).toString("hex");
+    feed = await serveRelease({ target, version, candidate: scratch.candidate, assets });
+    const { sha, requests, violations } = feed;
     await host.install(sha);
 
-    const key = throwawayKey();
-    await NodeFSP.writeFile(`${payload}.sig`, await signPayload(key, payload, asset, version));
-    const published = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-    await updateManifest([
-      "build",
-      "--version",
-      version,
-      "--tag",
-      tag,
-      "--assets",
-      assets,
-      "--published-at",
-      published,
-      "--public-key",
-      key.wrapped,
-      "--qualification-target",
-      target,
-      "--qualification-web",
-      bases.web,
-      "--out",
-      manifestPath,
-    ]);
-    const manifest = JSON.parse(await NodeFSP.readFile(manifestPath, "utf8")) as {
-      platforms: Record<string, { sha256: string }>;
-    };
-    NodeAssert.equal(manifest.platforms[target]?.sha256, sha, "Manifest and payload bytes differ");
-    const urls = feedUrls(bases);
-    release = {
-      tag_name: tag,
-      draft: false,
-      prerelease: false,
-      published_at: published,
-      html_url: urls.releasePage(tag),
-      assets: await Promise.all(
-        [MANIFEST_ASSET, asset].map(async (name) => ({
-          name,
-          size: (await NodeFSP.stat(NodePath.join(assets, name))).size,
-          state: "uploaded",
-          browser_download_url: urls.asset(tag, name),
-        })),
-      ),
+    const env = { ...host.env, ...feed.env };
+
+    const journalEntries = async () =>
+      (await NodeFSP.readdir(host.journal).catch(() => [])).filter(
+        (name) => name !== "install.lock",
+      );
+    /** Backups of updates that failed on purpose and were dismissed. */
+    let kept: ReadonlyArray<string> = [];
+
+    /** Waits for the baseline to offer the release, from the qualification feed. */
+    const awaitOffer = (session: DevTools) =>
+      until(
+        "anonymous discovery of a self-installable offer",
+        async () => {
+          const view = await updateState(session);
+          if (view.checkError) throw new Fatal(`Update check failed: ${view.checkError.message}`);
+          if (view.install.kind !== "self" || view.offer?.selfInstall !== true) {
+            throw new Error(
+              `install ${JSON.stringify(view.install)}, offer ${JSON.stringify(view.offer)}`,
+            );
+          }
+          return { ...view, offer: view.offer };
+        },
+        120_000,
+      );
+
+    /**
+     * Makes one install fail for real. The helper must put back every file and registry key and
+     * open the old app, which shows what happened; dismissing that, updates must work again.
+     */
+    const failFirst = async (how: string) => {
+      NodeAssert.ok(host.sabotage && host.snapshot, "--fail-first needs a Windows target");
+      const before = await host.snapshot();
+      host.launch(NodePath.join(root, "fail.log"), env);
+      const session = await attach(NodePath.join(root, "fail.log"));
+      const { offer, currentVersion } = await awaitOffer(session);
+      const oldPid = await until("main process", () => host.main(), 60_000);
+      const sabotaged = host.sabotage(how);
+      await session.evaluate(`window.desktopBridge.updates.install(${JSON.stringify(offer.id)})`);
+      await sabotaged;
+      const reopened = await until("the old app to reopen", () => host.main(oldPid), 300_000);
+      // The app the helper opened must notice by itself what happened.
+      await until("the reopened app to record the failed update", async () => {
+        const text = await NodeFSP.readFile(NodePath.join(host.journal, "attempt.json"), "utf8");
+        return (JSON.parse(text) as { phase: string }).phase === "interrupted" || undefined;
+      });
+      await stopOwned(reopened);
+      NodeAssert.deepEqual(await host.snapshot(), before, "The old version is not back as it was");
+      const log = NodePath.join(root, "recovered.log");
+      host.launch(log, env);
+      const recovered = await attach(log);
+      const view = await until("the recovery notice", async () => {
+        const state = await updateState(recovered);
+        return state.recovery === null || state.install.kind === "link" ? undefined : state;
+      });
+      NodeAssert.equal(view.currentVersion, currentVersion, "Another version runs");
+      NodeAssert.equal(view.recovery?.state, "interrupted");
+      // `self` also proves the installer's registry keys are back.
+      NodeAssert.equal(view.install.kind, "self", "The restored app can no longer update itself");
+      await recovered.evaluate(
+        `window.desktopBridge.updates.resolveRecovery(${JSON.stringify(view.recovery?.attemptId)})`,
+      );
+      await stopOwned(await host.main());
+      // Dismissing keeps the backup, and the next update must work beside it.
+      kept = await journalEntries();
+      NodeAssert.equal(kept.length, 1, `The dismissed update left ${kept.join(", ")}`);
+      Object.assign(requests, { api: 0, manifest: 0, payload: 0 });
+      console.log(`A failed install (${how}) was undone, and the app can update again`);
     };
 
-    const env = {
-      ...host.env,
-      NOLI_UPDATE_QUALIFICATION: "1",
-      NOLI_UPDATE_QUALIFICATION_API: bases.api,
-      NOLI_UPDATE_QUALIFICATION_WEB: bases.web,
-      NOLI_UPDATE_QUALIFICATION_PUBKEY: key.wrapped,
-    };
+    const headless =
+      values.headless === undefined
+        ? null
+        : await startHeadless(NodePath.resolve(values.headless), NodePath.join(root, "headless"));
+    stopHeadless = headless?.stop;
+    if (values["fail-first"] !== undefined) {
+      await failFirst(values["fail-first"]);
+      await headless?.check();
+    }
 
     const child = host.launch(logs[0], env);
     const exited = NodeEvents.EventEmitter.once(child, "exit") as Promise<
@@ -818,32 +973,15 @@ async function qualify(target: UpdateTarget): Promise<void> {
     >;
     const session = await attach(logs[0]);
     underTest = session;
-    const offered = await until(
-      "anonymous discovery of a self-installable offer",
-      async () => {
-        const view = await updateState(session);
-        if (view.checkError) throw new Fatal(`Update check failed: ${view.checkError.message}`);
-        if (view.install.kind !== "self" || view.offer?.selfInstall !== true) {
-          throw new Error(
-            `install ${JSON.stringify(view.install)}, offer ${JSON.stringify(view.offer)}`,
-          );
-        }
-        return view;
-      },
-      120_000,
-    );
+    const offered = await awaitOffer(session);
     NodeAssert.notEqual(offered.currentVersion, version, "The baseline already runs the release");
     NodeAssert.equal(offered.offer?.version, version);
     NodeAssert.ok(
-      apiRequests > 0 && manifestRequests > 0,
+      requests.api > 0 && requests.manifest > 0,
       "Discovery did not use the qualification feed",
     );
-    NodeAssert.equal(payloadRequests, 0, "Discovery must not fetch the payload");
-    await NodeAssert.rejects(
-      NodeFSP.stat(host.journal),
-      { code: "ENOENT" },
-      "Discovery wrote a journal",
-    );
+    NodeAssert.equal(requests.payload, 0, "Discovery must not fetch the payload");
+    NodeAssert.deepEqual(await journalEntries(), kept, "Discovery wrote a journal");
 
     const input = await host.input(session);
     const baselinePid = await until("baseline main process", () => host.main(), 60_000);
@@ -923,15 +1061,16 @@ async function qualify(target: UpdateTarget): Promise<void> {
     ]);
     NodeAssert.ok(phases.length > 0, "The click did not start an update");
     NodeAssert.equal(code, 0, `The baseline exited with ${code ?? signal}`);
-    NodeAssert.equal(payloadRequests, 1, "An update must fetch the payload exactly once");
-    await host.installed(sha);
+    NodeAssert.equal(requests.payload, 1, "An update must fetch the payload exactly once");
+    if (host.replacedAfterExit !== true) await host.installed(sha);
     NodeAssert.equal(
       (await digest(scratch.candidate)).toString("hex"),
       sha,
       "The release file changed",
     );
 
-    const relaunched = await until("relaunched app", () => host.main(baselinePid), 180_000);
+    // Windows runs its installer first, which has ten minutes.
+    const relaunched = await until("relaunched app", () => host.main(baselinePid), 660_000);
     await until(
       "update journal resolved",
       async () => {
@@ -941,15 +1080,17 @@ async function qualify(target: UpdateTarget): Promise<void> {
         if (attempt !== null && RECOVERY_PHASES.includes(attempt.phase)) {
           throw new Fatal(`The update needs recovery (${attempt.phase}): ${attempt.message}`);
         }
-        const present = await NodeFSP.stat(host.journal).then(
-          () => true,
-          () => false,
-        );
-        if (present) throw new Error(`journal phase ${attempt?.phase ?? "(none)"}`);
+        const left = (await journalEntries()).filter((name) => !kept.includes(name));
+        if (left.length > 0) {
+          throw new Error(`journal phase ${attempt?.phase ?? "(none)"}: ${left.join(", ")}`);
+        }
         return true;
       },
       240_000,
     );
+
+    if (host.replacedAfterExit === true) await host.installed(sha);
+    await headless?.check();
 
     const serverVersion = await until("bundled server version", async () => {
       for (const local of await host.listeners(new Set(await host.owned()))) {
@@ -1012,7 +1153,7 @@ async function qualify(target: UpdateTarget): Promise<void> {
         serverVersion,
         offerId: offered.offer?.id,
         phases,
-        feed: { apiRequests, manifestRequests, payloadRequests },
+        feed: requests,
         draftRestored: true,
         journalResolved: true,
         ...extra,
@@ -1058,10 +1199,11 @@ async function qualify(target: UpdateTarget): Promise<void> {
     throw error;
   } finally {
     for (const session of sessions) session.close();
-    feed.closeAllConnections();
-    feed.close();
+    feed?.close();
     await stopOwned();
-    await NodeFSP.rm(root, { recursive: true, force: true });
+    stopHeadless?.();
+    await host.remove?.();
+    await NodeFSP.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
   }
 }
 

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import type { ClientSettings } from "@noli/contracts/settings";
 import * as Atom from "effect/reactivity/Atom";
 import { useGT, useMessages } from "gt-react";
@@ -26,7 +26,7 @@ interface EnvironmentLocationSource {
   readonly label: string;
   readonly isPrimary: boolean;
   readonly isLocal: boolean;
-  readonly machine: EnvironmentMachineKind;
+  readonly machine: KnownMachineIconId;
 }
 
 function sameLocationSources(
@@ -60,7 +60,7 @@ const environmentLocationSourcesAtom = Atom.make((get) =>
         label: presentation.entry.target.label,
         isPrimary,
         isLocal: isPrimary || isDesktopLocalConnectionTarget(presentation.entry.target),
-        machine: resolveEnvironmentMachineKind(presentation.serverConfig),
+        machine: resolveMachineIcon(presentation.serverConfig),
       };
     },
   ),

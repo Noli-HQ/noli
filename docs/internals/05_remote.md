@@ -21,12 +21,20 @@ Mesh change how the client reaches the server; they do not introduce a different
 ## Friends
 
 [Friends](../friends.md) is the only cross-user route. A friend joins one receiving server
-to a dedicated public entrance on the owner’s gateway through Tailscale Funnel.
+to a dedicated Friends-only public entrance on the owner’s gateway, served through either
+Tailscale Funnel (via the Mesh helper) or an optional user-owned Cloudflare Tunnel
+([`CloudflaredTunnel`](../../apps/server/src/publicIngress/CloudflaredTunnel.ts)) bound to
+an isolated `127.0.0.1` loopback listener (`bindLoopback` in
+[`ingress.ts`](../../apps/server/src/friends/ingress.ts)).
 The friend never joins the fleet. Each side’s own clients still use ordinary sessions.
 Hosting and joining are local to a machine. Replicating either grant in fleet state would
-silently delegate it to every machine.
+silently delegate it to every machine. Configuring a local tunnel provider, hostname,
+loopback port, or tunnel token is restricted to local administrators (never remote Mesh
+controllers).
 
-A person with full control of both machines can share a thread through the gateway.
+A person with full control of both machines can share a thread through the gateway when
+both machines share the same Tailscale/Headscale tailnet (with MagicDNS enabled). The
+private `/v1/share` route is strictly tailnet-only (never exposed over LAN).
 The gateway authorizes one friend and dials the source over Mesh. The source checks the
 gateway key from the private ingress against the share on its thread. The two grants
 are independent so either machine can end access while the other is offline. The private
@@ -34,10 +42,13 @@ listener has no session or general RPC route, and the machines need no pairing w
 other. A failed List is never evidence that a share ended.
 
 Keep the [listener](../../apps/server/src/friends/ingress.ts) separate from Mesh ingress,
-the application router and peer links. The public routes resolve an active share to its
-thread on the server. A fork can display inherited entries, so an entry lookup must stay
-inside the shared timeline even when the source thread differs. Closing or replacing a
-share invalidates the old stream and every outstanding action naming it.
+the application router and peer links. For `cloudflared`, enforce bind-before-spawn and
+child-exit-before-unbind before releasing the managed-tool lease, so upgrades and
+restarts never collide on the loopback port or leak orphans. The public routes resolve an
+active share to its thread on the server. A fork can display inherited entries, so an
+entry lookup must stay inside the shared timeline even when the source thread differs.
+Closing or replacing a share invalidates the old stream and every outstanding action
+naming it.
 
 ## Peer links
 
@@ -208,29 +219,36 @@ when this machine is not paired to the controller's machine, which also covers p
 controller cannot unlink here (`access:write`); the way out is on its own machine: revoke the
 link's session in Sharing & access, or lower this machine's grant there.
 
-The controller's loopback forward port carries its identity for any program on that machine, so
-the controller's helper marks those streams forwarded and this server grants nothing on identity
-alone over them: no session bootstrap, update, fleet replication, or peer-link approval and token
-(one list in [`layerIngressGate`](../../apps/server/src/mesh/http.ts), checked again in each
-handler). The controller's own server reaches those over direct helper dials. A forwarded
-connection is still that controller's, so it keeps every other controller limit and works only
-with a token it already holds. The controller's clients always arrive forwarded, so a
-`link-controller` answer is accepted there: the session token it carries is what proves the
-controller machine's owner, not the identity. The mark needs Mesh Core 0.2.0-rc.8 on both
-machines: an older helper on either side leaves the port as it was. So a server whose helper
-reported at least that version when it started puts `forwardedGuard` in its session grant, and a
-client whose port any app on its device can open (the phone) forwards only on such a grant, since
-an older helper loses the mark silently. It is sent to every paired
-server, older ones included, as a documented exception to capability negotiation: Go's HTTP server
-ignores an unknown header, and the receiving server enforces the refusal either way.
+The controller's loopback forward port carries its identity for any program on that machine. From
+Mesh Core 0.2.3 (`desktop_ipc: 8`; loopback forwarding was added in IPC 7), the helper itself owns
+each loopback listener (`forward_open`, `forward_close`) and dials every accepted connection
+forwarded, retiring the listener automatically on revocation, disconnect, logout or `forget`. A
+local helper older than IPC 7 fails closed on `forward_open` with a restart/update message (remote `0.2.x` peers stay wire-compatible in both
+directions). This server grants nothing on identity alone over forwarded streams: no session
+bootstrap, update, fleet replication, or peer-link approval and token (one list in
+[`layerIngressGate`](../../apps/server/src/mesh/http.ts), checked again in each handler). The
+controller's own server reaches those over direct helper dials (`lane: "control"` for short RPCs
+and watches on the TLS 1.3 ALPN mux; `lane: "bulk"` for fleet journal/readings transfers; older
+helpers retry without `lane`). A forwarded connection is still that controller's, so it keeps every
+other controller limit and works only with a token it already holds. The controller's clients
+always arrive forwarded, so a `link-controller` answer is accepted there: the session token it
+carries is what proves the controller machine's owner, not the identity. The mark needs Mesh Core
+0.2.0-rc.8 on both machines: an older helper on either side leaves the port as it was. So a server
+whose helper reported at least that version when it started puts `forwardedGuard` in its session
+grant, and a client whose port any app on its device can open (the phone) forwards only on such a
+grant, since an older helper loses the mark silently. It is sent to every paired server, older ones
+included, as a documented exception to capability negotiation: Go's HTTP server ignores an unknown
+header, and the receiving server enforces the refusal either way.
 
 ## Editors, terminals and SSH reach a paired machine through this one
 
 "Open in editor" or "Terminal" for a workspace on a paired machine runs on this machine's own
 server, never on the paired one, which would open it on its own desktop. This server keeps a
 managed OpenSSH alias per paired machine ([`MeshSsh`](../../apps/server/src/mesh/MeshSsh.ts))
-whose ProxyCommand is `noli mesh ssh-proxy`, so the editor's SSH runs over the helper's `ssh_dial`
-and never names an address. The host key comes from the helper's `ssh_info` and is never
+whose ProxyCommand invokes `noli-mesh ssh-stdio` directly when a stable Mesh Core 0.2.3+ helper
+binary is available (falling back to `noli mesh ssh-proxy` for AppImage/temporary mounts, older
+helpers, or Windows paths containing `%` or `"`), so the editor's SSH runs over the helper's
+`ssh_dial` and never names an address. The host key comes from the helper's `ssh_info` and is never
 re-pinned. A chat-only grant refuses SSH; that is not a lost pairing, so it never asks to pair
 again, and the alias goes while the pin stays. The helper enforces SSH, but terminals, files and
 previews reach the server as RPCs, so its session for a chat-only controller also leaves out
@@ -252,9 +270,12 @@ those scopes ([`meshControllerScopes`](../../apps/server/src/mesh/MeshSessions.t
   checked before each atomic replace.
 - **Alias names are stored, never recomputed.** The name is chosen when the key is first pinned
   and kept beside the pin, so renaming a machine never breaks an editor's recent hosts.
-- **The ProxyCommand outlives the AppImage mount.** It runs the desktop's `noli` shim
-  (`NOLI_CLI_PATH`) when there is one, and the server rewrites the aliases from the stored pins at
-  start. SSH works only while this server runs anyway: the helper is its child.
+- **The ProxyCommand outlives the AppImage mount.** Direct `noli-mesh ssh-stdio` is written only
+  for stable, non-temporary absolute helper paths (preserving stable symlinks supplied via
+  `NOLI_MESH_BINARY` or Flatpak's `current/active/files/...`; `realPath` is checked only for
+  temporary-mount detection). AppImage runs never persist paths inside `/tmp/.mount_*`; they run
+  the desktop's `noli` shim (`NOLI_CLI_PATH`) instead, and the server rewrites the aliases from the
+  stored pins at start. SSH works only while this server runs anyway: the helper is its child.
 
 ## The Mesh helper on Windows
 
@@ -266,10 +287,12 @@ but the file at that path holds a random key, and the pipe is named after the pa
   its `.context` sibling. A restart changes the key, so the file is read again for every connection.
 - **The path is hashed as it is spelled.** Two spellings of one folder name two different pipes.
 - **The helper checks the folders it is given.** A folder Node creates inherits its parent's access,
-  which the helper refuses, so [`makeOwnerOnly`](../../apps/server/src/ownerOnlyDirectory.ts) closes
+  which the helper refuses, so [`makeOwnerOnly`](../../packages/shared/src/ownerOnlyDirectory.ts) closes
   it to other accounts first. The same call protects secrets, since Windows ignores mode bits.
 - **The helper refuses administrator rights.** An elevated process's files and pipes belong to
   Administrators, not the user. Noli does not start it again, and Settings says why Mesh is off.
+  Direct `noli-mesh ssh-stdio` applies the same check (`secureProcess()`), so `ssh noli-*` must
+  likewise run from a standard, non-elevated Windows terminal.
 - **SSH needs Mesh Core 0.2.1 on the Windows side.** Its helper serves SSH itself, so Windows'
   OpenSSH Server is not involved. An older one answers `501`, which Noli reports as
   `ssh_unsupported`: that machine needs an update, not a new pairing. Reaching other machines from

@@ -11,21 +11,30 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
 import { syncDir, syncFile } from "@noli/shared/fsync";
+import { claimWindowsDirectory } from "@noli/shared/ownerOnlyDirectory";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-i18n";
 
-import { m } from "../i18n/messages.ts";
+import { m } from "../i18n/gt.ts";
 
 import { withoutAsar } from "./UpdateAsar.ts";
 import { backupName, type UpdateInstall, type UpdatePackage } from "./UpdateChannel.ts";
+import { retryBusy, windowsPathKey } from "./WindowsInstall.ts";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 export const DOCS_URL =
   "https://github.com/Noli-HQ/noli/blob/main/docs/desktop-updates.md#recovery";
+
+/** The verified Windows installer waits in the journal until the helper has run it. */
+export const INSTALLER_PREFIX = "installer-";
+// libuv's UV_FS_O_EXLOCK, which `node:fs` does not name: Windows opens the file for nobody else.
+const EXCLUSIVE_OPEN = 0x10000000;
 
 export const AttemptPhase = Schema.Literals([
   "handoff",
@@ -141,8 +150,8 @@ export class Journal {
 
   /**
    * An AppImage keeps its journal beside the real file, so every profile that runs it sees one
-   * attempt. A macOS bundle's folder may not be writable; its journal lives in the app's data,
-   * keyed by the canonical bundle path. `data` is that folder.
+   * attempt. A macOS bundle's folder may not be writable, and a Windows installer empties its own;
+   * their journals live in the app's data, keyed by the canonical path. `data` is that folder.
    */
   static for(
     install: UpdateInstall,
@@ -161,7 +170,7 @@ export class Journal {
     }
     if (data === null) return null;
     const key = NodeCrypto.createHash("sha256")
-      .update(install.root)
+      .update(install.package === "nsis" ? windowsPathKey(install.root) : install.root)
       .digest()
       .subarray(0, 8)
       .toString("hex");
@@ -174,7 +183,11 @@ export class Journal {
 
   /** Runs work that walks or removes a backup of the install; see `withoutAsar`. */
   bundleWork<T>(work: () => Promise<T>): Promise<T> {
-    return this.package === "mac-app" ? withoutAsar(work) : work();
+    return this.package === "appimage" ? work() : withoutAsar(work);
+  }
+
+  private isOwnPath(path: string, own: string): boolean {
+    return this.package === "nsis" ? windowsPathKey(path) === windowsPathKey(own) : path === own;
   }
 
   private async checkDir(): Promise<void> {
@@ -194,7 +207,8 @@ export class Journal {
     if (
       !stat.isDirectory() ||
       (uid !== undefined && stat.uid !== uid) ||
-      (stat.mode & 0o077) !== 0
+      // Windows has no mode bits; the folder got its access list when it was made.
+      (this.platform !== "win32" && (stat.mode & 0o077) !== 0)
     ) {
       throw new JournalError({
         code: "EACCES",
@@ -219,6 +233,7 @@ export class Journal {
     }
     if (created) {
       try {
+        if (this.platform === "win32") await Effect.runPromise(claimWindowsDirectory(this.path));
         await this.checkDir();
       } catch (error) {
         // A folder without Unix permissions (exFAT, CIFS) cannot hold private update files.
@@ -247,14 +262,24 @@ export class Journal {
   private async openLock(create: boolean): Promise<LockedJournal> {
     await this.checkDir();
     const lockPath = NodePath.join(this.path, "install.lock");
+    const windows = this.platform === "win32";
     let handle: NodeFSP.FileHandle;
     try {
       handle = await NodeFSP.open(
         lockPath,
-        create ? NodeFS.constants.O_RDWR | NodeFS.constants.O_CREAT : NodeFS.constants.O_RDWR,
+        NodeFS.constants.O_RDWR |
+          (create ? NodeFS.constants.O_CREAT : 0) |
+          (windows ? EXCLUSIVE_OPEN : 0),
         0o600,
       );
     } catch (error) {
+      // A sharing violation. Anything else is a folder that cannot be used, not a second Noli.
+      if (windows && isErrno(error, "EBUSY")) {
+        throw new JournalError({
+          code: "EWOULDBLOCK",
+          message: m(msg("Another Noli process owns this installation's update.")),
+        });
+      }
       if (isErrno(error, "ENOENT")) {
         throw new JournalError({
           code: "ENOENT",
@@ -263,6 +288,8 @@ export class Journal {
       }
       throw error;
     }
+    // Opening it was the lock, and nobody can replace a file that is open this way.
+    if (windows) return new LockedJournal(this, handle);
     try {
       const flock = await loadFlock();
       if (!flock(handle.fd)) {
@@ -322,8 +349,8 @@ export class Journal {
     }
     const attempt = parseAttempt(json);
     if (
-      attempt.backup_path !== this.backupPath(attempt.id) ||
-      attempt.install_path !== this.installPath
+      !this.isOwnPath(attempt.backup_path, this.backupPath(attempt.id)) ||
+      !this.isOwnPath(attempt.install_path, this.installPath)
     ) {
       throw new JournalError({
         code: "EINVAL",
@@ -357,7 +384,13 @@ export class Journal {
           );
         }
       }
-      if (sweep !== undefined && (await this.read()) === null) await sweep();
+      if ((await this.read()) === null) {
+        for (const entry of await NodeFSP.readdir(this.path)) {
+          if (!entry.startsWith(INSTALLER_PREFIX)) continue;
+          await NodeFSP.rm(NodePath.join(this.path, entry), { force: true });
+        }
+        await sweep?.();
+      }
       await lock.pruneEmpty();
     } finally {
       await lock.release();
@@ -461,7 +494,7 @@ export class LockedJournal {
         await cloneBundle(attempt.install_path, prepared, this.journal.platform);
       }
       await syncDir(preparing);
-      await NodeFSP.rename(preparing, dir);
+      await retryBusy(() => NodeFSP.rename(preparing, dir));
       await syncDir(this.journal.path);
       await syncDir(NodePath.dirname(this.journal.path));
       await this.write(attempt);
@@ -493,7 +526,7 @@ export class LockedJournal {
       await handle.close();
     }
     try {
-      await NodeFSP.rename(temp, NodePath.join(this.journal.path, "attempt.json"));
+      await retryBusy(() => NodeFSP.rename(temp, NodePath.join(this.journal.path, "attempt.json")));
     } catch (error) {
       await NodeFSP.rm(temp, { force: true });
       throw error;
@@ -515,10 +548,13 @@ export class LockedJournal {
             message: m(msg`The update backup at ${{ path: dir }} is not a folder.`),
           });
         }
-        await this.journal.bundleWork(() => NodeFSP.rm(dir, { recursive: true }));
+        // The Windows helper runs from the backup, and may still be exiting.
+        await this.journal.bundleWork(() =>
+          retryBusy(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
       }
     }
-    await NodeFSP.unlink(NodePath.join(this.journal.path, "attempt.json"));
+    await retryBusy(() => NodeFSP.unlink(NodePath.join(this.journal.path, "attempt.json")));
     await syncDir(this.journal.path);
     await this.pruneEmpty();
   }
@@ -532,6 +568,8 @@ export class LockedJournal {
     try {
       const entries = await NodeFSP.readdir(path);
       if (!entries.every((entry) => entry === "install.lock")) return;
+      // Windows cannot delete a file that is open, and with nothing left there is nothing to lock.
+      if (this.journal.platform === "win32") await this.release();
       await NodeFSP.unlink(NodePath.join(path, "install.lock"));
       await NodeFSP.rmdir(path);
       await syncDir(NodePath.dirname(path));
@@ -541,10 +579,63 @@ export class LockedJournal {
   }
 }
 
+/**
+ * The folder `Journal.for` keeps journals under. On Windows not the app's data folder: that is in
+ * the roaming profile, which would copy a whole backup of the app to a server at sign-out.
+ */
+export const journalData = (
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  userData: string,
+): string =>
+  platform === "win32" && env.LOCALAPPDATA ? NodePath.join(env.LOCALAPPDATA, "noli") : userData;
+
+/** Set for the new build by the helper that starts it: the id of its attempt. */
+export const ATTEMPT_ENV = "NOLI_UPDATE_ATTEMPT";
+/** The helper lets go of the lock right after it started the new build. */
+const STARTED_MS = 10_000;
+
+/**
+ * True while a helper replaces the Windows install this program belongs to. Its files are changing
+ * then, and a backend started now could migrate data that a failed install still has to leave alone.
+ * Only the build that very helper started, for `startedFor`, waits for it to let go.
+ */
+export async function isBeingReplaced(
+  executablePath: string,
+  data: string,
+  startedFor: string | undefined,
+  { platform = "win32" as NodeJS.Platform, startedMs = STARTED_MS } = {},
+): Promise<boolean> {
+  const executable = await NodeFSP.realpath(executablePath).catch(() =>
+    NodePath.resolve(executablePath),
+  );
+  const install: UpdateInstall = {
+    package: "nsis",
+    root: NodePath.dirname(executable),
+    executable,
+  };
+  const journal = Journal.for(install, data, platform);
+  const attempt = await journal?.read().catch(() => null);
+  if (journal === null || attempt?.phase !== "handoff") return false;
+  const deadline = Date.now() + (attempt.id === startedFor ? startedMs : 0);
+  for (;;) {
+    try {
+      await (await journal.lockExisting()).release();
+      return false;
+    } catch (error) {
+      if (!isJournalError(error) || error.code !== "EWOULDBLOCK") return false;
+      if (Date.now() >= deadline) return true;
+      await NodeTimersPromises.setTimeout(100);
+    }
+  }
+}
+
 /** `ditto` keeps the bundle's signature, extended attributes and links. */
 async function cloneBundle(from: string, to: string, platform: NodeJS.Platform): Promise<void> {
   if (platform !== "darwin") {
-    await NodeFSP.cp(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true });
+    await withoutAsar(() =>
+      NodeFSP.cp(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true }),
+    );
     return;
   }
   await execFile("/usr/bin/ditto", [from, to]).catch((error: Error) => {

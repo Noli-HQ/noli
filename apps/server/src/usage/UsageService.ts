@@ -146,7 +146,7 @@ function grokInstanceEnabled(
 }
 
 const PersistedSummaryCacheFile = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(2),
   contractVersion: Schema.Number,
   fingerprint: Schema.String,
   entries: Schema.Array(
@@ -1168,7 +1168,7 @@ export const make = Effect.gen(function* () {
         }
         if (matchingEntries.length > 0) {
           const payload = {
-            version: 1 as const,
+            version: 2 as const,
             contractVersion: USAGE_CONTRACT_VERSION,
             fingerprint,
             entries: matchingEntries,
@@ -2439,6 +2439,7 @@ export const make = Effect.gen(function* () {
       ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
       accessRequests: pendingAccessRequests,
       revision,
+      antigravityModelsCanonical: true,
     } satisfies UsageSummary;
 
     const isSettledSummary =

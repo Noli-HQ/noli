@@ -197,7 +197,7 @@ export const OpenCodeDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    // Settings → About → Tools installs OpenCode, and an endpoint key needs no sign-in.
+    // Settings → Noli Mesh → Tools installs OpenCode, and an endpoint key needs no sign-in.
     const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => ({
       ...stampInstanceIdentity(provider),
       setup: { canAuthenticate: false, canInstall: true },

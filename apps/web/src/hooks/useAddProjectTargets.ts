@@ -1,7 +1,7 @@
 import { canCreateProjectInEnvironment } from "@noli/client-runtime/operations/projects";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import { AuthSourceControlWriteScope } from "@noli/contracts/auth";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import { useEnvironments } from "../state/environments";
@@ -37,7 +37,7 @@ export function useAddProjectTargets(
       environmentId: environment.environmentId,
       label: environment.label,
       pinned: environment.pinned,
-      machine: resolveEnvironmentMachineKind(environment.serverConfig),
+      machine: resolveMachineIcon(environment.serverConfig),
     }))
     .toSorted((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;

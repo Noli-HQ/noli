@@ -147,12 +147,14 @@ function SettingsContentLayout() {
   const pathname = useRenderedSettingsPathname();
   const { search, environment } = useSettingsScope();
   const contentScopeKey =
-    pathname === "/settings/diagnostics" ||
-    pathname === "/settings/providers" ||
-    pathname === "/settings/tools" ||
-    pathname === "/settings/skills"
-      ? environment?.environmentId
-      : JSON.stringify(search);
+    pathname === "/settings/connections"
+      ? "/settings/connections"
+      : pathname === "/settings/diagnostics" ||
+          pathname === "/settings/providers" ||
+          pathname === "/settings/tools" ||
+          pathname === "/settings/skills"
+        ? environment?.environmentId
+        : JSON.stringify(search);
   const [restoreSignal, setRestoreSignal] = useState(0);
 
   return (

@@ -1,11 +1,20 @@
+// oxlint-disable effecttsgo/node-builtin-import -- MeshIngress upload tests drive a real node:net and node:http ingress socket in a temp dir.
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as AssetSigner from "./AssetSigner.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
+  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@noli/contracts/chatAttachment";
 import * as Deferred from "effect/Deferred";
@@ -13,14 +22,23 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import { docxFixture, docxParagraph } from "../../testkit/docxFixture.ts";
 import { extractedTextPath } from "../attachmentPaths.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import { layerAttachmentUploadRoute } from "../http.ts";
+import * as MeshIngress from "../mesh/MeshIngress.ts";
+import * as MeshPaths from "../mesh/MeshPaths.ts";
+import * as MeshPresence from "../mesh/MeshPresence.ts";
 import {
   claimPendingAttachments,
   releaseClaimedAttachments,
@@ -30,6 +48,7 @@ import {
   deletePendingAttachment,
   FreeDiskBytes,
   issueAttachmentUploadUrl,
+  MAX_CONCURRENT_LARGE_UPLOADS_PER_CONTROLLER,
   storeAttachmentUpload,
   validateAttachmentUploadToken,
 } from "./AttachmentUpload.ts";
@@ -315,4 +334,378 @@ describe("AttachmentUpload", () => {
       Effect.provide(layerTest),
     );
   });
+
+  it.effect(
+    "bounds concurrent large uploads per controller and releases slots even when .part cleanup fails",
+    () => {
+      const sizeBytes = PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1;
+      const controllerA = "a".repeat(64);
+      const controllerB = "b".repeat(64);
+      let diskReads = 0;
+      return Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const largeClaims = Effect.fn(function* (name: string) {
+          const issued = yield* issueAttachmentUploadUrl({
+            type: "file",
+            name,
+            mimeType: "application/octet-stream",
+            sizeBytes,
+          });
+          const claims = yield* validateAttachmentUploadToken(
+            issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length),
+          );
+          if (!claims) throw new Error("Expected valid upload claims.");
+          return claims;
+        });
+
+        const holdUpload = (name: string, controllerId: string, failPartRemove = false) =>
+          Effect.gen(function* () {
+            const started = yield* Deferred.make<void>();
+            const claims = yield* largeClaims(name);
+            const wrappedFs: FileSystem.FileSystem = failPartRemove
+              ? {
+                  ...fileSystem,
+                  remove: (target, options) =>
+                    target.endsWith(".part")
+                      ? Effect.fail(
+                          PlatformError.systemError({
+                            _tag: "Unknown",
+                            module: "FileSystem",
+                            method: "remove",
+                            pathOrDescriptor: target,
+                          }),
+                        )
+                      : fileSystem.remove(target, options),
+                }
+              : fileSystem;
+            const fiber = yield* storeAttachmentUpload(
+              claims,
+              Stream.make(new Uint8Array(1)).pipe(
+                Stream.concat(
+                  Stream.fromEffect(Deferred.succeed(started, undefined)).pipe(
+                    Stream.flatMap(() => Stream.never),
+                  ),
+                ),
+              ),
+              { controllerId },
+            ).pipe(Effect.provideService(FileSystem.FileSystem, wrappedFs), Effect.forkChild);
+            yield* Deferred.await(started);
+            return fiber;
+          });
+
+        const activeA: Array<Fiber.Fiber<unknown, unknown>> = [];
+        for (let index = 0; index < MAX_CONCURRENT_LARGE_UPLOADS_PER_CONTROLLER; index += 1) {
+          activeA.push(yield* holdUpload(`a-${index}.bin`, controllerA, index === 0));
+        }
+
+        const diskReadsBeforeReject = diskReads;
+        let removeCallsOnReject = 0;
+        const countingFs: FileSystem.FileSystem = {
+          ...fileSystem,
+          remove: (target, options) => {
+            removeCallsOnReject += 1;
+            return fileSystem.remove(target, options);
+          },
+        };
+        // 4th and 5th uploads for controllerA are rejected without reading the body, touching disk,
+        // or decrementing active slots.
+        for (const extraName of ["a-extra-1.bin", "a-extra-2.bin"]) {
+          expect(
+            yield* storeAttachmentUpload(
+              yield* largeClaims(extraName),
+              Stream.die("A 429-rejected upload must not be read."),
+              { controllerId: controllerA },
+            ).pipe(Effect.provideService(FileSystem.FileSystem, countingFs)),
+          ).toMatchObject({ ok: false, status: 429 });
+        }
+        expect(diskReads).toBe(diskReadsBeforeReject);
+        expect(removeCallsOnReject).toBe(0);
+
+        // A different controller is admitted independently.
+        expect(
+          yield* storeAttachmentUpload(
+            yield* largeClaims("b-0.bin"),
+            Stream.make(new Uint8Array(1)),
+            { controllerId: controllerB },
+          ),
+        ).toMatchObject({ ok: false, status: 400 });
+
+        // Interrupting the first upload releases its slot even when .part removal fails.
+        yield* Fiber.interrupt(activeA[0]!);
+        expect(
+          yield* storeAttachmentUpload(
+            yield* largeClaims("a-retry.bin"),
+            Stream.make(new Uint8Array(1)),
+            { controllerId: controllerA },
+          ),
+        ).toMatchObject({ ok: false, status: 400 });
+
+        for (const fiber of activeA.slice(1)) {
+          yield* Fiber.interrupt(fiber);
+        }
+        for (const entry of yield* fileSystem.readDirectory(config.attachmentsDir)) {
+          yield* fileSystem.remove(NodePath.join(config.attachmentsDir, entry), { force: true });
+        }
+      }).pipe(
+        Effect.provideService(FreeDiskBytes, () =>
+          Effect.sync(() => {
+            diskReads += 1;
+            return Number.POSITIVE_INFINITY;
+          }),
+        ),
+        Effect.provide(layerTest),
+      );
+    },
+  );
+
+  it.live(
+    "admits 2 GiB uploads over forwarded MeshIngress, rejects cf-ray and >2 GiB, and cleans up on controller revocation",
+    () => {
+      const controllerId = "c".repeat(64);
+      const layerPaths = Layer.effect(
+        MeshPaths.MeshPaths,
+        Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-upload-mesh-")),
+          ),
+          (directory) =>
+            Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+        ).pipe(
+          Effect.map((directory) =>
+            MeshPaths.MeshPaths.of({
+              stateDir: directory,
+              controlPath: NodePath.join(directory, "mesh.sock"),
+              ingressPath: NodePath.join(directory, "ingress.sock"),
+            }),
+          ),
+        ),
+      );
+      const layerIngress = MeshIngress.layer.pipe(
+        Layer.provideMerge(
+          Layer.unwrap(
+            Effect.map(MeshPaths.MeshPaths, (paths) =>
+              MeshPresence.layerAt(NodePath.join(paths.stateDir, "mesh-presence.json")),
+            ),
+          ).pipe(Layer.provide(NodeServices.layer)),
+        ),
+        Layer.provideMerge(layerPaths),
+      );
+      const layerCombined = Layer.mergeAll(layerTest, layerIngress);
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const ingress = yield* MeshIngress.MeshIngress;
+          const paths = yield* MeshPaths.MeshPaths;
+          const scope = yield* Scope.Scope;
+
+          const observedPeers: Array<Option.Option<MeshIngress.MeshPeer>> = [];
+          const partWriteStarted = yield* Deferred.make<void>();
+          let partWriteArmed = false;
+          const routeFinished = yield* Deferred.make<void>();
+          let notifyRouteFinish = false;
+
+          const wrappedFs: FileSystem.FileSystem = {
+            ...fileSystem,
+            sink: (targetPath, options) => {
+              const baseSink = fileSystem.sink(targetPath, options);
+              if (!partWriteArmed || !targetPath.endsWith(".part")) {
+                return baseSink;
+              }
+              return Sink.mapInputEffect(baseSink, (chunk: Uint8Array) =>
+                Deferred.succeed(partWriteStarted, undefined).pipe(Effect.as(chunk)),
+              );
+            },
+          };
+
+          const baseRouteEffect = yield* HttpRouter.toHttpEffect(layerAttachmentUploadRoute).pipe(
+            Effect.provideService(FileSystem.FileSystem, wrappedFs),
+            Effect.provideService(FreeDiskBytes, () => Effect.succeed(Number.POSITIVE_INFINITY)),
+          );
+          const handler = yield* NodeHttpServer.makeHandler(
+            Effect.gen(function* () {
+              const request = yield* HttpServerRequest.HttpServerRequest;
+              observedPeers.push(ingress.peerOf(request));
+              return yield* baseRouteEffect.pipe(
+                Effect.ensuring(
+                  Effect.suspend(() =>
+                    notifyRouteFinish ? Deferred.succeed(routeFinished, undefined) : Effect.void,
+                  ),
+                ),
+              );
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, wrappedFs),
+              Effect.provideService(FreeDiskBytes, () => Effect.succeed(Number.POSITIVE_INFINITY)),
+            ),
+            { scope },
+          );
+          const server = NodeHttp.createServer({ keepAlive: false }, handler);
+          yield* Effect.addFinalizer(() => Effect.sync(() => server.closeAllConnections()));
+          ingress.attach(server);
+
+          const postViaIngress = (input: {
+            readonly relativeUrl: string;
+            readonly contentLength: number;
+            readonly body: Buffer;
+            readonly extraHeaders?: ReadonlyArray<string>;
+          }) =>
+            Effect.callback<number>((resume) => {
+              let raw = "";
+              const socket = NodeNet.createConnection(paths.ingressPath, () => {
+                const preface = JSON.stringify({
+                  version: 1,
+                  controller_id: controllerId,
+                  role: "control",
+                  forwarded: true,
+                  transport: "lan",
+                });
+                const headers = [
+                  `POST ${input.relativeUrl} HTTP/1.1`,
+                  "host: mesh.invalid",
+                  `content-length: ${input.contentLength}`,
+                  "connection: close",
+                  ...(input.extraHeaders ?? []),
+                  "",
+                  "",
+                ].join("\r\n");
+                socket.write(`${preface}\n${headers}`);
+                if (input.body.length > 0) socket.write(input.body);
+                socket.end();
+              });
+              socket.on("data", (chunk) => {
+                raw += chunk.toString("utf8");
+              });
+              socket.once("close", () => {
+                const match = /^HTTP\/1\.1 (\d{3})/.exec(raw);
+                resume(Effect.succeed(match ? Number(match[1]) : 0));
+              });
+            });
+
+          // 2 GiB - 1 and 2 GiB pass eligibility on forwarded MeshIngress (failing with 400 short
+          // body instead of 413), while cf-ray on the same ingress socket is refused with 413.
+          for (const sizeBytes of [
+            PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES - 1,
+            PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
+          ]) {
+            const issued = yield* issueAttachmentUploadUrl({
+              type: "file",
+              name: `large-${sizeBytes}.bin`,
+              mimeType: "application/octet-stream",
+              sizeBytes,
+            });
+            const status = yield* postViaIngress({
+              relativeUrl: issued.relativeUrl,
+              contentLength: sizeBytes,
+              body: Buffer.from([1]),
+            });
+            expect(status).toBe(400);
+          }
+
+          const cfIssued = yield* issueAttachmentUploadUrl({
+            type: "file",
+            name: "cf-ray.bin",
+            mimeType: "application/octet-stream",
+            sizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1,
+          });
+          expect(
+            yield* postViaIngress({
+              relativeUrl: cfIssued.relativeUrl,
+              contentLength: PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1,
+              body: Buffer.alloc(0),
+              extraHeaders: ["cf-ray: 8f1-SJC"],
+            }),
+          ).toBe(413);
+
+          // Defense-in-depth > 2 GiB check: sign a token with 2 GiB + 1 claims directly.
+          const overDirect = yield* issueAttachmentUploadUrl({
+            type: "file",
+            name: "over-2gib.bin",
+            mimeType: "application/octet-stream",
+            sizeBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES + 1,
+          });
+          expect(
+            yield* postViaIngress({
+              relativeUrl: overDirect.relativeUrl,
+              contentLength: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES + 1,
+              body: Buffer.alloc(0),
+            }),
+          ).toBe(413);
+
+          expect(observedPeers.every((peer) => Option.isSome(peer))).toBe(true);
+          expect(Option.getOrThrow(observedPeers[0]!)).toMatchObject({
+            controllerId,
+            forwarded: true,
+            transport: "lan",
+          });
+
+          // Mid-upload controller revocation cleans up .part and frees concurrency/disk slots.
+          const midSize = PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1;
+          const midIssued = yield* issueAttachmentUploadUrl({
+            type: "file",
+            name: "revoked.bin",
+            mimeType: "application/octet-stream",
+            sizeBytes: midSize,
+          });
+          partWriteArmed = true;
+          notifyRouteFinish = true;
+          const openSocket = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const socket = NodeNet.createConnection(paths.ingressPath, () => {
+                const preface = JSON.stringify({
+                  version: 1,
+                  controller_id: controllerId,
+                  role: "control",
+                  forwarded: true,
+                  transport: "lan",
+                });
+                const headers = [
+                  `POST ${midIssued.relativeUrl} HTTP/1.1`,
+                  "host: mesh.invalid",
+                  `content-length: ${midSize}`,
+                  "",
+                  "",
+                ].join("\r\n");
+                socket.write(`${preface}\n${headers}`);
+                socket.write(Buffer.alloc(1024, 7));
+              });
+              socket.on("error", () => {});
+              return socket;
+            }),
+            (socket) => Effect.sync(() => socket.destroy()),
+          );
+          yield* Deferred.await(partWriteStarted);
+          yield* ingress.closeController(controllerId);
+          yield* Deferred.await(routeFinished);
+          openSocket.destroy();
+
+          expect(
+            (yield* fileSystem.readDirectory(config.attachmentsDir)).filter((entry) =>
+              entry.endsWith(".part"),
+            ),
+          ).toEqual([]);
+
+          // Concurrency slot was released: MAX_CONCURRENT_LARGE_UPLOADS_PER_CONTROLLER new uploads
+          // can now proceed.
+          const followUpClaims = yield* validateAttachmentUploadToken(
+            (yield* issueAttachmentUploadUrl({
+              type: "file",
+              name: "after-revoke.bin",
+              mimeType: "application/octet-stream",
+              sizeBytes: midSize,
+            })).relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length),
+          );
+          if (!followUpClaims) throw new Error("Expected follow-up claims.");
+          expect(
+            yield* storeAttachmentUpload(followUpClaims, Stream.make(new Uint8Array(1)), {
+              controllerId,
+            }).pipe(
+              Effect.provideService(FreeDiskBytes, () => Effect.succeed(Number.POSITIVE_INFINITY)),
+            ),
+          ).toMatchObject({ ok: false, status: 400 });
+        }),
+      ).pipe(Effect.provide(layerCombined));
+    },
+  );
 });

@@ -7,6 +7,7 @@ import type {
 } from "@noli/contracts/agentTools";
 import type { ProjectId, SecretRef } from "@noli/contracts/baseSchemas";
 import { isMachineLocalMcpServer, isPrivateNetworkMcpServer } from "@noli/contracts/fleet";
+import { isMachineBadge, isServerMachineIcon, MACHINE_ICONS } from "@noli/contracts/machineIcons";
 import { isManagedSettingPath } from "@noli/contracts/managedPolicy";
 import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import type { ServerSettings } from "@noli/contracts/settings";
@@ -33,6 +34,8 @@ function cutInstructions(text: string, limit: number) {
 export function preferences(settings: ServerSettings) {
   const {
     environmentName,
+    environmentIcon,
+    environmentBadge,
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     backgroundActivity,
@@ -41,6 +44,8 @@ export function preferences(settings: ServerSettings) {
   const instructions = cutInstructions(sourceControlWritingStyle.customInstructions, 4000);
   return {
     environmentName,
+    environmentIcon,
+    environmentBadge,
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     backgroundActivity: { profile: backgroundActivity.profile },
@@ -51,6 +56,26 @@ export function preferences(settings: ServerSettings) {
     },
   };
 }
+
+/** Settings keep a newer machine's icon they cannot draw, so a mistyped one is refused here. */
+const checkedIcon = Effect.fnUntraced(function* (
+  field: string,
+  id: string | null | undefined,
+  accepts: (id: string) => boolean,
+) {
+  if (id === null || id === undefined || accepts(id)) return;
+  const ids = Object.keys(MACHINE_ICONS).filter(accepts);
+  const plain = (text: string) => text.toLowerCase().replaceAll(/[^a-z0-9]/g, "");
+  const asked = plain(id);
+  const close = ids
+    .filter((known) => asked.length > 2 && plain(known).startsWith(asked.slice(0, 3)))
+    .slice(0, 5);
+  return yield* new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message: `Unknown ${field}. ${close.length > 0 ? `Close: ${close.join(", ")}.` : `For example: ${ids.slice(0, 5).join(", ")}.`}`,
+  });
+});
+
 type McpServerEntry = McpServerConfig | McpServerProjectOverride;
 
 /** MCP servers as `noli_mcp_servers_read` shows them: a secret only as `{ stored }`. */
@@ -378,6 +403,12 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         // The turn may have ended, or the thread's modes changed, while this waited for the lock.
         yield* check;
         const { settings } = yield* access;
+        yield* checkedIcon("environmentIcon", patch.environmentIcon, isServerMachineIcon);
+        yield* checkedIcon(
+          "environmentBadge",
+          patch.environmentBadge,
+          (id) => id === "none" || (isMachineBadge(id) && isServerMachineIcon(id)),
+        );
         return preferences(
           yield* settings.updateSettings(patch).pipe(Effect.mapError(unavailable)),
         );

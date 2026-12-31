@@ -181,6 +181,7 @@ const relayedStatus = (authority: FleetJournal.FleetAuthority): Array<FleetRelay
       via: relayed.via,
       domains: FLEET_ACTIVE_DOMAINS.filter((domain) => FleetJournal.relayedIn(relayed, domain)),
       ...(relayed.machine === undefined ? {} : { machine: relayed.machine }),
+      ...(relayed.look === undefined ? {} : { look: relayed.look }),
     }))
     .filter((relayed) => relayed.domains.length > 0)
     .sort((a, b) => a.author.localeCompare(b.author));
@@ -200,14 +201,17 @@ const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
 
   const states = new Map<string, PeerState>();
-  const exchangeLock = yield* Semaphore.make(1);
+  // Acyclic lock order: reconcileLock -> stateLock -> statementLock. `stateLock` and
+  // `statementLock` are never held across network posts, `Fiber.interrupt`, `secrets.setGrant`,
+  // or `applyReceived` vault/store work; watcher fibers never acquire `reconcileLock`.
+  const stateLock = yield* Semaphore.make(1);
   const revision = yield* SubscriptionRef.make(0);
   const wakes = yield* Queue.sliding<void>(1);
   const initial: FleetSyncStatus = { group: null, recovering: false, peers: [] };
   const statusRef = yield* SubscriptionRef.make(initial);
   const wake = Queue.offer(wakes, undefined).pipe(Effect.asVoid);
 
-  const publishStatus = Effect.gen(function* () {
+  const publishStatusUnlocked = Effect.gen(function* () {
     const authority = yield* policy.authority;
     const pins = yield* peers.pins.pipe(
       Effect.orElseSucceed(() => new Map<string, FleetPeers.FleetPin>()),
@@ -273,6 +277,9 @@ const make = Effect.gen(function* () {
   const statementLock = yield* Semaphore.make(1);
   const publishStatement = Effect.gen(function* () {
     if (!statementDue) return;
+    // Callers hold the state lock, so one still being detected is not waited for: its change signs it.
+    const shown = yield* machine.shown;
+    if (shown === null) return;
     statementDue = false;
     const outcome = yield* members.publish({
       authority: yield* policy.authority,
@@ -284,7 +291,7 @@ const make = Effect.gen(function* () {
           .map((state) => state.transport),
       ),
       names: new Map([...states.values()].map((state) => [state.transport, state.name])),
-      machine: yield* machine.icon,
+      shown,
     });
     if (outcome === "deferred") statementDue = true;
     // Peers long-polling here and servers this machine dials learn of it, as of any other change.
@@ -301,7 +308,7 @@ const make = Effect.gen(function* () {
 
   // Members are pinned peers Mesh still lists that have not refused this machine. Relayed machines
   // follow from their statements, and this machine's own statement follows its members and grants.
-  const refreshMembership = Effect.fnUntraced(function* (group?: string) {
+  const refreshMembershipUnlocked = Effect.fnUntraced(function* (group?: string) {
     const authority = yield* policy.authority;
     const joined = group ?? (authority.group.startsWith("solo.") ? undefined : authority.group);
     if (joined === undefined) return;
@@ -321,10 +328,12 @@ const make = Effect.gen(function* () {
   });
 
   // A statement received changes who is relayed, so membership is computed again before the
-  // other domains apply with it.
+  // other domains apply with it. Each `applyReceived` owns its own lock and runs outside `stateLock`.
   const applyAll = Effect.gen(function* () {
-    if ((yield* members.applyReceived) > 0) yield* refreshMembership();
-    else yield* publishStatement;
+    const appliedMembers = yield* members.applyReceived;
+    yield* stateLock.withPermits(1)(
+      appliedMembers > 0 ? refreshMembershipUnlocked() : publishStatement,
+    );
     yield* policy.applyReceived;
     yield* accounts.applyReceived;
     yield* secrets.applyReceived;
@@ -352,37 +361,50 @@ const make = Effect.gen(function* () {
     // A helper that is not on and online lists nothing, even when it answers: only a complete
     // listing says what is still paired.
     const complete = current.available !== false;
-    if (complete) yield* peers.recordPairingBaseline([...listed.keys()]);
-    // From the recorded pairings, so one removed while this process was not watching goes too.
-    if (complete) {
-      yield* peers.forgetUnlisted(new Set(listed.keys()), new Set(current.pairedControllers ?? []));
-    }
-    for (const [key, state] of states) {
-      if (listed.has(key)) continue;
-      states.delete(key);
-      yield* policy.advertise(key, []);
-      if (state.watcher !== undefined) yield* Fiber.interrupt(state.watcher);
-    }
-    for (const [key, peer] of listed) {
-      const state = states.get(key);
-      if (state !== undefined) {
-        state.name = peer.name;
-        continue;
-      }
-      states.set(key, {
-        transport: key,
-        direction: peer.direction,
-        instanceId: peer.instanceId,
-        name: peer.name,
-        problem: null,
-        lastExchangeMs: null,
-        ready: false,
-        gated: NONE,
-        watcher: undefined,
-      });
-    }
-    yield* refreshMembership();
-    yield* publishStatus;
+    const removedWatchers: Array<Fiber.Fiber<unknown>> = [];
+    yield* stateLock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          if (complete) {
+            yield* peers.recordPairingBaseline([...listed.keys()]);
+            // From the recorded pairings, so one removed while this process was not watching goes too.
+            yield* peers.forgetUnlisted(
+              new Set(listed.keys()),
+              new Set(current.pairedControllers ?? []),
+            );
+          }
+          for (const [key, state] of states) {
+            if (listed.has(key)) continue;
+            states.delete(key);
+            if (state.watcher !== undefined) {
+              removedWatchers.push(state.watcher);
+              state.watcher = undefined;
+            }
+            yield* policy.advertise(key, []);
+          }
+          for (const [key, peer] of listed) {
+            const state = states.get(key);
+            if (state !== undefined) {
+              state.name = peer.name;
+              continue;
+            }
+            states.set(key, {
+              transport: key,
+              direction: peer.direction,
+              instanceId: peer.instanceId,
+              name: peer.name,
+              problem: null,
+              lastExchangeMs: null,
+              ready: false,
+              gated: NONE,
+              watcher: undefined,
+            });
+          }
+          yield* refreshMembershipUnlocked();
+          yield* publishStatusUnlocked;
+        }),
+      )
+      .pipe(Effect.ensuring(Effect.forEach(removedWatchers, Fiber.interrupt, { discard: true })));
   });
 
   // Reconciling writes pairings and forgets grants, so it runs one at a time on the newest
@@ -391,7 +413,8 @@ const make = Effect.gen(function* () {
   const reconcile = (_trigger: FleetTransport.FleetTransportPeers) =>
     reconcileLock.withPermits(1)(transport.peers.pipe(Effect.flatMap(reconcileWith)));
 
-  const recordCapabilities = (state: PeerState, gated: ReadonlyArray<string>) => {
+  const recordCapabilitiesUnlocked = (state: PeerState, gated: ReadonlyArray<string>) => {
+    if (states.get(state.transport) !== state) return Effect.void;
     state.gated = new Set(gated);
     // A field the statement held back may be signed now that this peer can read it.
     return policy
@@ -399,11 +422,18 @@ const make = Effect.gen(function* () {
       .pipe(Effect.andThen(Effect.sync(() => (statementDue = true))));
   };
 
-  const setProblem = Effect.fnUntraced(function* (state: PeerState, problem: FleetPeerProblem) {
+  const setProblemUnlocked = Effect.fnUntraced(function* (
+    state: PeerState,
+    problem: FleetPeerProblem,
+  ) {
+    if (states.get(state.transport) !== state) return;
     state.problem = problem;
     state.ready = false;
-    if (fleetPeerProblemExcludes(problem)) yield* refreshMembership();
+    if (fleetPeerProblemExcludes(problem)) yield* refreshMembershipUnlocked();
   });
+
+  const setProblem = (state: PeerState, problem: FleetPeerProblem) =>
+    stateLock.withPermits(1)(setProblemUnlocked(state, problem));
 
   // One request; a refusal or failure becomes the peer's problem and ends the exchange.
   const post = (state: PeerState, frame: FleetReplicaRequest, timeout: Duration.Input) =>
@@ -417,22 +447,36 @@ const make = Effect.gen(function* () {
     );
 
   const bootstrapServer = Effect.fnUntraced(function* (state: PeerState) {
-    const answer = yield* post(state, { bootstrap: yield* peers.bootstrap }, FRAME_TIMEOUT);
+    const bootstrapFrame = yield* stateLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (states.get(state.transport) !== state) return undefined;
+        return yield* peers.bootstrap;
+      }),
+    );
+    if (bootstrapFrame === undefined) return false;
+    const answer = yield* post(state, { bootstrap: bootstrapFrame }, FRAME_TIMEOUT);
     if (answer === undefined) return false;
     if (!("bootstrap" in answer)) {
       yield* setProblem(state, "invalid");
       return false;
     }
-    const admission = yield* peers.admit(state.transport, answer.bootstrap);
-    if (admission._tag === "Refused") {
-      yield* setProblem(state, admission.refusal);
-      return false;
-    }
-    state.problem = null;
-    // Answering the bootstrap shows the server lets this machine sync: a new pairing shares all.
-    const granted = yield* peers.grantNewPairing(state.transport);
-    yield* refreshMembership(admission.group);
-    if (granted) {
+    const admitted = yield* stateLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (states.get(state.transport) !== state) return null;
+        const admission = yield* peers.admit(state.transport, answer.bootstrap);
+        if (admission._tag === "Refused") {
+          yield* setProblemUnlocked(state, admission.refusal);
+          return null;
+        }
+        state.problem = null;
+        // Answering the bootstrap shows the server lets this machine sync: a new pairing shares all.
+        const granted = yield* peers.grantNewPairing(state.transport);
+        yield* refreshMembershipUnlocked(admission.group);
+        return { granted };
+      }),
+    );
+    if (admitted === null) return false;
+    if (admitted.granted) {
       // A machine paired again may still carry this machine's earlier Sign-ins veto. Best effort:
       // reconciliation lifts it when the machine joins if this cannot.
       yield* secrets.setGrant(state.transport, true).pipe(Effect.ignoreCause({ log: true }));
@@ -456,36 +500,67 @@ const make = Effect.gen(function* () {
         return false;
       }
     }
-    yield* recordCapabilities(state, probe.gated);
-    state.ready = true;
-    return true;
+    return yield* stateLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (states.get(state.transport) !== state) return false;
+        yield* recordCapabilitiesUnlocked(state, probe.gated);
+        state.ready = true;
+        return true;
+      }),
+    );
   });
 
   const exchangeWith = Effect.fnUntraced(
     function* (state: PeerState) {
-      if (!state.ready && !(yield* bootstrapServer(state))) return;
+      const initialReady = yield* stateLock.withPermits(1)(
+        Effect.sync(() => (states.get(state.transport) === state ? state.ready : null)),
+      );
+      if (initialReady === null) return;
+      if (!initialReady && !(yield* bootstrapServer(state))) return;
       for (let round = 0; round < MAX_ROUNDS; round += 1) {
-        const authority = yield* policy.authority;
-        if (!authority.members.has(state.transport)) {
-          yield* setProblem(state, "not_member");
-          return;
-        }
-        const sent = pageFor(
-          yield* journal.page({
-            authority,
-            peer: state.transport,
-            known: yield* journal.peerFrontier(state.transport),
-            accepted: yield* journal.peerAuthors(state.transport),
+        const sent = yield* stateLock.withPermits(1)(
+          Effect.gen(function* () {
+            if (states.get(state.transport) !== state) return undefined;
+            const authority = yield* policy.authority;
+            if (!authority.members.has(state.transport)) {
+              yield* setProblemUnlocked(state, "not_member");
+              return undefined;
+            }
+            return pageFor(
+              yield* journal.page({
+                authority,
+                peer: state.transport,
+                known: yield* journal.peerFrontier(state.transport),
+                accepted: yield* journal.peerAuthors(state.transport),
+              }),
+              state.gated,
+            );
           }),
-          state.gated,
         );
+        if (sent === undefined) return;
         const answer = yield* post(state, { envelope: sent }, FRAME_TIMEOUT);
         if (answer === undefined) return;
         if (!("envelope" in answer)) {
           yield* setProblem(state, "invalid");
           return;
         }
-        yield* journal.receive({ authority, peer: state.transport, envelope: answer.envelope });
+        const accepted = yield* stateLock.withPermits(1)(
+          Effect.gen(function* () {
+            if (states.get(state.transport) !== state) return false;
+            const authority = yield* policy.authority;
+            if (!authority.members.has(state.transport)) {
+              yield* setProblemUnlocked(state, "not_member");
+              return false;
+            }
+            yield* journal.receive({
+              authority,
+              peer: state.transport,
+              envelope: answer.envelope,
+            });
+            return true;
+          }),
+        );
+        if (!accepted) return;
         yield* applyAll;
         // The first round learns what the server holds; later rounds stop once nothing moves.
         if (
@@ -498,9 +573,21 @@ const make = Effect.gen(function* () {
           break;
         }
       }
-      if (state.gated.has("usage.readings") && !(yield* exchangeReadings(state))) return;
-      state.problem = null;
-      state.lastExchangeMs = yield* Clock.currentTimeMillis;
+      const wantsReadings = yield* stateLock.withPermits(1)(
+        Effect.sync(() =>
+          states.get(state.transport) === state ? state.gated.has("usage.readings") : null,
+        ),
+      );
+      if (wantsReadings === null) return;
+      if (wantsReadings && !(yield* exchangeReadings(state))) return;
+      const nowMs = yield* Clock.currentTimeMillis;
+      yield* stateLock.withPermits(1)(
+        Effect.sync(() => {
+          if (states.get(state.transport) !== state) return;
+          state.problem = null;
+          state.lastExchangeMs = nowMs;
+        }),
+      );
     },
     (effect, state) => effect.pipe(Effect.catch((error) => setProblem(state, refusalOf(error)))),
   );
@@ -518,6 +605,10 @@ const make = Effect.gen(function* () {
       yield* setProblem(state, "invalid");
       return false;
     }
+    const stillPresent = yield* stateLock.withPermits(1)(
+      Effect.sync(() => states.get(state.transport) === state),
+    );
+    if (!stillPresent) return false;
     yield* readings.receive(state.transport, answer.readings.records);
     const records = yield* readings.recordsFor(state.transport, answer.readings.versions);
     if (records.length === 0) return true;
@@ -531,6 +622,10 @@ const make = Effect.gen(function* () {
       yield* setProblem(state, "invalid");
       return false;
     }
+    const stillPresentAfter = yield* stateLock.withPermits(1)(
+      Effect.sync(() => states.get(state.transport) === state),
+    );
+    if (!stillPresentAfter) return false;
     yield* readings.receive(state.transport, again.readings.records);
     return true;
   });
@@ -559,7 +654,7 @@ const make = Effect.gen(function* () {
   // some seconds, and nothing else may dial it on a machine with no client open.
   let retryMs = Duration.toMillis(RETRY_DELAY);
   let retrying = false;
-  const retryUnreachable = Effect.suspend(() => {
+  const retryUnreachableUnlocked = Effect.suspend(() => {
     const unreachable = [...states.values()].some(
       (state) => state.direction === "server" && state.problem === "unreachable",
     );
@@ -594,45 +689,74 @@ const make = Effect.gen(function* () {
         : Effect.void;
     });
 
-  const exchangeAll = exchangeLock.withPermits(1)(
-    Effect.gen(function* () {
-      exchanging = true;
-      reachedDuringPass.clear();
-      // Ledger rows wait for the next exchange; usage is not worth a wake of its own.
-      const published = yield* usage.publishPending.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("fleet-usage.publish-failed", { cause }).pipe(Effect.as(0)),
-        ),
-      );
-      if (published > 0) yield* SubscriptionRef.update(revision, (value) => value + 1);
-      for (const state of states.values()) {
-        if (state.direction !== "server") continue;
-        yield* exchangeWith(state);
-        if (state.ready && state.watcher === undefined) {
+  const syncServer = Effect.fnUntraced(function* (state: PeerState) {
+    yield* exchangeWith(state);
+    // Re-check membership and fork inside one `stateLock` section so a concurrent `reconcileWith`
+    // removal can never leave an orphaned `watchServer` fiber running.
+    yield* stateLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (states.get(state.transport) === state && state.ready && state.watcher === undefined) {
           state.watcher = yield* watchServer(state).pipe(Effect.forkIn(scope));
         }
-      }
-      exchanging = false;
-      const missed = [...reachedDuringPass].some(
-        (instanceId) => states.get(serverTransport(instanceId))?.problem === "unreachable",
-      );
-      reachedDuringPass.clear();
-      if (missed) yield* wake;
-      else yield* retryUnreachable;
-      yield* publishStatus;
-    }).pipe(Effect.ensuring(Effect.sync(() => (exchanging = false)))),
-  );
+      }),
+    );
+  });
+
+  // The single queue consumer serializes passes; individual server exchanges run without holding
+  // any lock across network calls so peer removals are never blocked behind slow peers.
+  const exchangeAll = Effect.gen(function* () {
+    exchanging = true;
+    reachedDuringPass.clear();
+    // Ledger rows wait for the next exchange; usage is not worth a wake of its own.
+    const published = yield* usage.publishPending.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("fleet-usage.publish-failed", { cause }).pipe(Effect.as(0)),
+      ),
+    );
+    if (published > 0) yield* SubscriptionRef.update(revision, (value) => value + 1);
+    const servers = yield* stateLock.withPermits(1)(
+      Effect.sync(() => [...states.values()].filter((state) => state.direction === "server")),
+    );
+    // While still solo, bootstrap sequentially so two parallel peers cannot race to establish
+    // conflicting fleet groups; once joined, fan out with bounded concurrency.
+    let index = 0;
+    while (index < servers.length) {
+      const authority = yield* policy.authority;
+      if (!authority.group.startsWith("solo.")) break;
+      yield* syncServer(servers[index]!);
+      index += 1;
+    }
+    if (index < servers.length) {
+      yield* Effect.forEach(servers.slice(index), syncServer, { concurrency: 4, discard: true });
+    }
+    exchanging = false;
+    const missed = yield* stateLock.withPermits(1)(
+      Effect.gen(function* () {
+        const anyMissed = [...reachedDuringPass].some(
+          (instanceId) => states.get(serverTransport(instanceId))?.problem === "unreachable",
+        );
+        reachedDuringPass.clear();
+        if (!anyMissed) yield* retryUnreachableUnlocked;
+        yield* publishStatusUnlocked;
+        return anyMissed;
+      }),
+    );
+    if (missed) yield* wake;
+  }).pipe(Effect.ensuring(Effect.sync(() => (exchanging = false))));
 
   const serve: FleetSync["Service"]["serve"] = Effect.fn("FleetSync.serve")(
     function* (peer, frame): Effect.fn.Return<FleetReplicaResponse, never> {
-      let state = states.get(peer);
       if ("policy_capabilities" in frame) {
-        if (state === undefined) {
+        if (!states.has(peer)) {
           yield* reconcile(yield* transport.peers).pipe(Effect.orDie);
-          state = states.get(peer);
         }
-        // A controller that sent no list has none, or has not yet learned this machine has any.
-        if (state !== undefined) yield* recordCapabilities(state, frame.gated ?? []);
+        yield* stateLock.withPermits(1)(
+          Effect.gen(function* () {
+            const state = states.get(peer);
+            // A controller that sent no list has none, or has not yet learned this machine has any.
+            if (state !== undefined) yield* recordCapabilitiesUnlocked(state, frame.gated ?? []);
+          }),
+        );
         return { policy_capabilities: 1, gated: FLEET_GATED_CAPABILITIES };
       }
       if ("watch" in frame) {
@@ -647,34 +771,43 @@ const make = Effect.gen(function* () {
       }
       if ("bootstrap" in frame) {
         // A controller that granted itself fleet sync a moment ago may precede the status push.
-        if (state === undefined) {
+        if (!states.has(peer)) {
           yield* reconcile(yield* transport.peers).pipe(Effect.orDie);
-          state = states.get(peer);
         }
-        const admission = yield* peers.admit(peer, frame.bootstrap).pipe(Effect.orDie);
-        if (admission._tag === "Refused") {
-          if (state !== undefined) state.problem = admission.refusal;
-          // A refused key must not keep the membership its old key earned for the next frame.
-          if (fleetPeerProblemExcludes(admission.refusal)) {
-            yield* refreshMembership().pipe(Effect.orDie);
-          }
-          yield* publishStatus;
-          return { refused: admission.refusal };
-        }
-        if (state !== undefined) state.problem = null;
-        const granted = yield* peers.grantNewPairing(peer).pipe(Effect.orDie);
-        yield* refreshMembership(admission.group).pipe(Effect.orDie);
-        yield* publishStatus;
-        if (granted) {
+        const outcome = yield* stateLock.withPermits(1)(
+          Effect.gen(function* () {
+            const state = states.get(peer);
+            const admission = yield* peers.admit(peer, frame.bootstrap).pipe(Effect.orDie);
+            if (admission._tag === "Refused") {
+              if (state !== undefined) state.problem = admission.refusal;
+              // A refused key must not keep the membership its old key earned for the next frame.
+              if (fleetPeerProblemExcludes(admission.refusal)) {
+                yield* refreshMembershipUnlocked().pipe(Effect.orDie);
+              }
+              yield* publishStatusUnlocked;
+              return { _tag: "refused" as const, refusal: admission.refusal };
+            }
+            if (state !== undefined) state.problem = null;
+            const granted = yield* peers.grantNewPairing(peer).pipe(Effect.orDie);
+            yield* refreshMembershipUnlocked(admission.group).pipe(Effect.orDie);
+            yield* publishStatusUnlocked;
+            const bootstrap = yield* peers.bootstrap;
+            return { _tag: "ok" as const, granted, bootstrap };
+          }),
+        );
+        if (outcome._tag === "refused") return { refused: outcome.refusal };
+        if (outcome.granted) {
           yield* secrets.setGrant(peer, true).pipe(Effect.ignoreCause({ log: true }));
           yield* bumpView;
           yield* wake;
         }
-        return { bootstrap: yield* peers.bootstrap };
+        return { bootstrap: outcome.bootstrap };
       }
-      const authority = yield* policy.authority;
-      if (!authority.members.has(peer)) return { refused: "not_member" };
       if ("readings" in frame) {
+        const isMember = yield* stateLock.withPermits(1)(
+          Effect.map(policy.authority, (authority) => authority.members.has(peer)),
+        );
+        if (!isMember) return { refused: "not_member" };
         yield* readings.receive(peer, frame.readings.records);
         return {
           readings: {
@@ -683,30 +816,51 @@ const make = Effect.gen(function* () {
           },
         };
       }
-      const answer = yield* Effect.gen(function* () {
-        yield* journal.receive({ authority, peer, envelope: frame.envelope });
-        yield* applyAll;
-        return pageFor(
-          yield* journal.page({
-            authority: yield* policy.authority,
-            peer,
-            known: yield* journal.peerFrontier(peer),
-            accepted: yield* journal.peerAuthors(peer),
-          }),
-          state?.gated ?? NONE,
-        );
-      }).pipe(
-        Effect.map((envelope): FleetReplicaResponse => ({ envelope })),
-        Effect.catch((error) =>
-          Effect.succeed<FleetReplicaResponse>({ refused: refusalOf(error) }),
+      const received = yield* stateLock.withPermits(1)(
+        Effect.gen(function* () {
+          const authority = yield* policy.authority;
+          if (!authority.members.has(peer)) {
+            return { _tag: "refused" as const, refusal: "not_member" as const };
+          }
+          yield* journal.receive({ authority, peer, envelope: frame.envelope });
+          return { _tag: "ok" as const };
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.succeed({ _tag: "refused" as const, refusal: refusalOf(error) }),
+          ),
         ),
       );
-      if (state !== undefined && "envelope" in answer) {
-        state.problem = null;
-        state.lastExchangeMs = yield* Clock.currentTimeMillis;
-        yield* publishStatus;
-      }
-      return answer;
+      if (received._tag === "refused") return { refused: received.refusal };
+      const applied = yield* applyAll.pipe(
+        Effect.as<FleetRefusal | null>(null),
+        Effect.catch((error) => Effect.succeed(refusalOf(error))),
+      );
+      if (applied !== null) return { refused: applied };
+      const nowMs = yield* Clock.currentTimeMillis;
+      return yield* stateLock.withPermits(1)(
+        Effect.gen(function* () {
+          const state = states.get(peer);
+          const envelope = pageFor(
+            yield* journal.page({
+              authority: yield* policy.authority,
+              peer,
+              known: yield* journal.peerFrontier(peer),
+              accepted: yield* journal.peerAuthors(peer),
+            }),
+            state?.gated ?? NONE,
+          );
+          if (state !== undefined) {
+            state.problem = null;
+            state.lastExchangeMs = nowMs;
+            yield* publishStatusUnlocked;
+          }
+          return { envelope } satisfies FleetReplicaResponse;
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.succeed<FleetReplicaResponse>({ refused: refusalOf(error) }),
+          ),
+        ),
+      );
     },
   );
 
@@ -720,17 +874,17 @@ const make = Effect.gen(function* () {
   );
   yield* Stream.concat(Stream.fromEffect(transport.peers), transport.peerChanges).pipe(
     Stream.runForEach((current) =>
-      exchangeLock
-        .withPermits(1)(reconcile(current))
-        .pipe(Effect.ignoreCause({ log: true }), Effect.andThen(wake)),
+      reconcile(current).pipe(Effect.ignoreCause({ log: true }), Effect.andThen(wake)),
     ),
     Effect.forkIn(scope),
   );
   yield* transport.reached.pipe(Stream.runForEach(onReached), Effect.forkIn(scope));
-  // A new icon is signed into this machine's statement, so machines that reach it show it.
-  yield* machine.iconChanges.pipe(
+  // A new icon or badge is signed into this machine's statement, so machines that reach it show it.
+  yield* machine.shownChanges.pipe(
     Stream.runForEach(() =>
-      Effect.sync(() => (statementDue = true)).pipe(Effect.andThen(publishStatement)),
+      stateLock.withPermits(1)(
+        Effect.sync(() => (statementDue = true)).pipe(Effect.andThen(publishStatement)),
+      ),
     ),
     Effect.forkIn(scope),
   );
@@ -847,31 +1001,35 @@ const make = Effect.gen(function* () {
     view,
     serve,
     approveKey: Effect.fn("FleetSync.approveKey")(function* (peer, pendingAuthor) {
-      if (!(yield* peers.approveKey(peer, pendingAuthor)))
-        return yield* new FleetRpcError({ reason: "unknown_peer" });
-      const state = states.get(peer);
-      if (state !== undefined) state.problem = null;
-      // The approved key is the machine's: its other transport may wait on the same change.
-      for (const transport of fleetMachineTransports(peer)) {
-        const sibling = states.get(transport);
-        if (sibling?.problem === "key_changed") sibling.problem = null;
-      }
-      // Members first, as everywhere a problem clears: the status must not count it before them.
-      // If they cannot be read, the approval stands and the next exchange publishes both.
-      yield* refreshMembership().pipe(
-        Effect.andThen(publishStatus),
-        Effect.ignoreCause({ log: true }),
+      yield* stateLock.withPermits(1)(
+        Effect.gen(function* () {
+          if (!(yield* peers.approveKey(peer, pendingAuthor)))
+            return yield* new FleetRpcError({ reason: "unknown_peer" });
+          const state = states.get(peer);
+          if (state !== undefined) state.problem = null;
+          // The approved key is the machine's: its other transport may wait on the same change.
+          for (const transport of fleetMachineTransports(peer)) {
+            const sibling = states.get(transport);
+            if (sibling?.problem === "key_changed") sibling.problem = null;
+          }
+          // Members first, as everywhere a problem clears: the status must not count it before them.
+          // If they cannot be read, the approval stands and the next exchange publishes both.
+          yield* refreshMembershipUnlocked().pipe(
+            Effect.andThen(publishStatusUnlocked),
+            Effect.ignoreCause({ log: true }),
+          );
+        }),
       );
       yield* wake;
     }, Effect.mapError(toRpcError)),
     setGrant: Effect.fn("FleetSync.setGrant")(function* ({ transport: peer, domain, granted }) {
       yield* journal.setGrant({ authority: yield* policy.authority, peer, domain, granted });
+      // `secrets.setGrant` holds its own vault lock, so it runs outside `stateLock`.
       if (domain === FLEET_SECRETS_DOMAIN) yield* secrets.setGrant(peer, granted);
       // Who is relayed here, and what this machine's statement says, both follow its grants.
-      yield* refreshMembership().pipe(
-        Effect.andThen(publishStatus),
-        Effect.ignoreCause({ log: true }),
-      );
+      yield* stateLock
+        .withPermits(1)(refreshMembershipUnlocked().pipe(Effect.andThen(publishStatusUnlocked)))
+        .pipe(Effect.ignoreCause({ log: true }));
       yield* bumpView;
       yield* wake;
     }, Effect.mapError(toRpcError)),

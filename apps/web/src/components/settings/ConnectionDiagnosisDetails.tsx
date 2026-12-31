@@ -85,11 +85,11 @@ export function VersionSkewNotice({
           <>
             {" "}
             <Link
-              to="/settings/about"
-              hash="software-updates"
+              to="/settings/connections"
+              hash="noli-updates"
               className="underline underline-offset-2"
             >
-              <T>Open Software updates</T>
+              <T>Open Noli updates</T>
             </Link>
           </>
         ) : null}

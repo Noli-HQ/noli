@@ -41,7 +41,7 @@ import { stringify as stringifyYaml } from "yaml";
 
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import { makeOwnerOnly } from "../ownerOnlyDirectory.ts";
+import { makeOwnerOnly } from "@noli/shared/ownerOnlyDirectory";
 import * as ProcessRunner from "../processRunner.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 

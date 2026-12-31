@@ -662,7 +662,9 @@ it.effect(
         expect(linked.urls).toEqual([meshPeerLinkUrl(instanceId)]);
         // Register, decision and token each went over a direct helper dial (no keep-alive).
         expect(dialled.length).toBe(3);
-        expect(dialled.every((options) => !options.forwarded)).toBe(true);
+        expect(dialled.every((options) => !options.forwarded && options.lane === "control")).toBe(
+          true,
+        );
         // The peer names the session from its own pairing, not from what this machine sent.
         expect((yield* linkedSessions(b)).map((session) => session.client.label)).toEqual([
           "Noli · Laptop (paired)",

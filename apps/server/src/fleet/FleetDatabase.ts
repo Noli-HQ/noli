@@ -35,6 +35,7 @@ import Migration0024 from "./Migrations/024_ForwardedDeliveries.ts";
 import Migration0025 from "./Migrations/025_LastFriendCleanup.ts";
 import Migration0026 from "./Migrations/026_ForwardedReads.ts";
 import Migration0027 from "./Migrations/027_ReadOrigins.ts";
+import Migration0028 from "./Migrations/028_FriendPublicIngress.ts";
 
 /**
  * The fleet journal's own SQLite file with its own `fleet_migrations` ledger, so fork migrations
@@ -75,6 +76,7 @@ const migrate = Migrator.make({})({
     "25_LastFriendCleanup": Migration0025,
     "26_ForwardedReads": Migration0026,
     "27_ReadOrigins": Migration0027,
+    "28_FriendPublicIngress": Migration0028,
   }),
   table: "fleet_migrations",
 });

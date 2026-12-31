@@ -1,7 +1,34 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { ForwardCompatibleOptional } from "./baseSchemas.ts";
 import { EnvironmentMachineKind } from "./environment.ts";
+import { MachineLook } from "./machineIcons.ts";
+
+/** Transport carrying a Mesh connection or discovery path (`desktop_ipc: 9`). */
+export const MeshTransport = Schema.Literals(["lan", "tailscale"]);
+export type MeshTransport = typeof MeshTransport.Type;
+
+const isMeshTransport = Schema.is(MeshTransport);
+
+const ForwardCompatibleMeshTransports = Schema.optionalKey(Schema.Unknown).pipe(
+  Schema.decodeTo(
+    Schema.optionalKey(Schema.UndefinedOr(Schema.Array(MeshTransport))),
+    SchemaTransformation.transformOptional<ReadonlyArray<MeshTransport> | undefined, unknown>({
+      decode: (raw) => {
+        if (Option.isNone(raw) || !Array.isArray(raw.value)) return Option.none();
+        const known: MeshTransport[] = [];
+        for (const item of raw.value) {
+          if (isMeshTransport(item) && !known.includes(item)) known.push(item);
+        }
+        return known.length > 0 ? Option.some(known) : Option.none();
+      },
+      encode: (raw) =>
+        Option.isSome(raw) && raw.value !== undefined && raw.value.length > 0 ? raw : Option.none(),
+    }),
+  ),
+);
 
 /** What app a controller says it is. Self-declared: it only labels the device, never grants. */
 export const MeshClientKind = Schema.Literals(["desktop", "mobile"]);
@@ -21,10 +48,14 @@ export const MeshControllerPresence = Schema.Struct({
   kind: Schema.NullOr(MeshClientKind),
   /** The icon it shows for itself, from its latest session request that named one. */
   machine: ForwardCompatibleOptional(EnvironmentMachineKind),
+  /** The icon and badge it announced, which stand over `machine` where this version knows them. */
+  look: ForwardCompatibleOptional(MachineLook),
   /** The app and version its latest session request named, e.g. `Noli 0.2.0`. */
   app: Schema.NullOr(Schema.String),
   /** At least one connection from it is open now. */
   connected: Schema.Boolean,
+  /** Live socket transports observed at this server's ingress while connected (IPC 9+). */
+  transports: ForwardCompatibleMeshTransports,
   lastSeenMs: Schema.NullOr(Schema.Number),
 });
 export type MeshControllerPresence = typeof MeshControllerPresence.Type;

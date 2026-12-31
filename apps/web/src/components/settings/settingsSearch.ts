@@ -74,12 +74,16 @@ export interface SettingsSearchItem {
   readonly mcpGatewayOnly?: boolean;
   /** Shown only where a connected machine serves Docker. */
   readonly dockerOnly?: boolean;
+  /** Shown only when Friends is turned on in Labs. */
+  readonly friendsOnly?: boolean;
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
   readonly primaryEnvironmentOnly?: boolean;
+  readonly meshCoreVersionOnly?: boolean;
   readonly wslAvailableOnly?: boolean;
   readonly peerLinksOnly?: boolean;
+  readonly managedToolsOnly?: boolean;
   readonly requiredCapability?: SettingsSearchCapability;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
@@ -93,12 +97,15 @@ export interface SettingsSearchAvailability {
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
   readonly hasPeerLinkHost?: boolean;
+  readonly hasManagedToolsEnvironment?: boolean;
   readonly capabilities?: Pick<ExecutionEnvironmentCapabilities, SettingsSearchCapability>;
   readonly hasMcpGatewayEnvironment?: boolean;
   readonly hasDockerEnvironment?: boolean;
+  readonly friendsEnabled?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
   readonly hasPrimaryEnvironment?: boolean;
+  readonly isMeshCoreVersionVisible?: boolean;
   readonly hasSecretProvidersEnvironment?: boolean;
 }
 
@@ -121,7 +128,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string | Msg
   "/settings/skills": msg("Skills"),
   "/settings/source-control": msg("Source control & issues"),
   "/settings/worktrees": msg("Worktrees"),
-  "/settings/connections": msg("Environments"),
+  "/settings/connections": "Noli Mesh",
   "/settings/access": msg("Sharing & access"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
@@ -192,16 +199,17 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
 
 /**
  * Sidebar groups. Secrets shows only when some environment's server enables secret providers,
- * Tools when a machine has sent its configuration, and Docker only when
- * a connected machine serves it.
+ * Tools when a machine has sent its configuration, Docker only when a connected machine serves
+ * it, and Friends only when toggled on in Labs.
  */
 export function settingsNavGroups(
   hasSecretProvidersEnvironment: boolean,
   hasMcpGatewayEnvironment: boolean,
   hasDockerEnvironment: boolean,
+  friendsEnabled = false,
 ) {
   return NAV_GROUPS_BY_AVAILABILITY[
-    `${hasSecretProvidersEnvironment ? 1 : 0}${hasMcpGatewayEnvironment ? 1 : 0}${hasDockerEnvironment ? 1 : 0}`
+    `${hasSecretProvidersEnvironment ? 1 : 0}${hasMcpGatewayEnvironment ? 1 : 0}${hasDockerEnvironment ? 1 : 0}${friendsEnabled ? 1 : 0}`
   ]!;
 }
 
@@ -214,14 +222,18 @@ const navGroupsWithout = (hidden: ReadonlySet<string>) =>
 /** Built once per combination, so the sidebar gets a stable list. */
 const NAV_GROUPS_BY_AVAILABILITY: Readonly<Record<string, ReturnType<typeof navGroupsWithout>>> =
   Object.fromEntries(
-    [0, 1, 2, 3, 4, 5, 6, 7].map((bits) => {
-      const [secrets, tools, docker] = [bits & 4, bits & 2, bits & 1];
+    Array.from({ length: 16 }, (_, bits) => {
+      const [secrets, tools, docker, friends] = [bits & 8, bits & 4, bits & 2, bits & 1];
       const hidden = new Set([
         ...(secrets ? [] : ["/settings/secrets"]),
         ...(tools ? [] : ["/settings/tools"]),
         ...(docker ? [] : ["/settings/docker"]),
+        ...(friends ? [] : ["/settings/friends"]),
       ]);
-      return [`${secrets ? 1 : 0}${tools ? 1 : 0}${docker ? 1 : 0}`, navGroupsWithout(hidden)];
+      return [
+        `${secrets ? 1 : 0}${tools ? 1 : 0}${docker ? 1 : 0}${friends ? 1 : 0}`,
+        navGroupsWithout(hidden),
+      ];
     }),
   );
 
@@ -242,9 +254,14 @@ const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right
     title: commandLabel(command, untranslated),
     to: "/settings/keybindings" as const,
     keybindingCommand: command,
-    searchTerms: [command, ...defaultKeys],
+    searchTerms: [
+      command,
+      ...(command === "thread.shareFriend" ? [SETTINGS_SECTION_LABELS["/settings/friends"]] : []),
+      ...defaultKeys,
+    ],
     secondary: true,
     ...(command.startsWith("docker.") ? { dockerOnly: true } : {}),
+    ...(command === "thread.shareFriend" ? { friendsOnly: true } : {}),
   };
 });
 
@@ -560,10 +577,17 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("hide show sidebar tabs pull requests issues usage")],
   },
   {
+    id: "friends-beta",
+    title: msg("Friends"),
+    to: "/settings/labs",
+    searchTerms: [msg("share thread invite join beta")],
+  },
+  {
     id: "friends",
     title: msg("Friends"),
     to: "/settings/friends",
-    searchTerms: [msg("share thread invite join Tailscale Funnel")],
+    searchTerms: [msg("share thread invite join Tailscale Funnel Cloudflare Tunnel custom domain")],
+    friendsOnly: true,
   },
   {
     id: "radio",
@@ -1239,6 +1263,14 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("about installed application version")],
   },
   {
+    id: "mesh-core-version",
+    title: msg("Noli Mesh Core"),
+    to: "/settings/about",
+    primaryEnvironmentOnly: true,
+    meshCoreVersionOnly: true,
+    searchTerms: [msg("about noli mesh core helper version")],
+  },
+  {
     id: "cli-command",
     title: msg("noli command"),
     to: "/settings/about",
@@ -1745,9 +1777,9 @@ const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "connections-environment",
-    title: msg("Environments"),
+    title: msg("Machines"),
     to: "/settings/connections",
-    searchTerms: [msg("connections server backend local environment WSL")],
+    searchTerms: [msg("environments connections server backend local environment WSL machines")],
   },
   {
     id: "connections-mesh",
@@ -1755,7 +1787,31 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/connections",
     targetId: "connections-mesh",
     searchTerms: [
-      msg("mesh remote machine pair pairing emoji tailnet tailscale revoke forget phone qr code"),
+      msg(
+        "mesh network environments remote machine pair pairing emoji tailnet tailscale headscale control server lan local network trusted networks revoke forget phone qr code",
+      ),
+    ],
+  },
+  {
+    id: "noli-updates",
+    title: msg("Noli updates"),
+    to: "/settings/connections",
+    searchTerms: [
+      msg(
+        "check for software updates automatically update all machines version upgrade release install method",
+      ),
+    ],
+  },
+  {
+    id: "managed-tools",
+    title: msg("Tools"),
+    to: "/settings/connections",
+    targetId: "managed-tools",
+    managedToolsOnly: true,
+    searchTerms: [
+      msg(
+        "managed tools install update rollback claude codex antigravity opencode gh glab cloudflared versions",
+      ),
     ],
   },
   {
@@ -1851,6 +1907,7 @@ const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/appearance",
   "/settings/source-control",
   "/settings/connections",
+  "/settings/about",
   ...RENAMED_SETTINGS_PATHS.keys(),
 ]);
 // Section anchors that moved but are not search results themselves.
@@ -1955,14 +2012,17 @@ export function filterAvailableSettingsSearchItems(
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
       (!item.primaryEnvironmentOnly || availability.hasPrimaryEnvironment === true) &&
+      (!item.meshCoreVersionOnly || availability.isMeshCoreVersionVisible === true) &&
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
+      (!item.managedToolsOnly || availability.hasManagedToolsEnvironment === true) &&
       (!item.requiredCapability || availability.capabilities?.[item.requiredCapability] === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&
       (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true) &&
-      (!item.dockerOnly || availability.hasDockerEnvironment === true),
+      (!item.dockerOnly || availability.hasDockerEnvironment === true) &&
+      (!item.friendsOnly || availability.friendsEnabled === true),
   );
 }
 

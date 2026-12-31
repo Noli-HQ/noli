@@ -6,7 +6,7 @@ import {
   resolveModelAliases,
   UsageAggregator,
 } from "./usageAggregation.ts";
-import type { RateTable } from "./usagePricing.ts";
+import { parseRateTable, type RateTable } from "./usagePricing.ts";
 import type { UsageRecord } from "@noli/provider-core/server/usage";
 
 const rates: RateTable = new Map([
@@ -225,6 +225,138 @@ describe("UsageAggregator", () => {
     expect(buckets.map((b) => [b.model, b.records, b.sessionIds])).toEqual([
       ["claude-fable-5", 3, ["session-a", "s2", "s3"]],
       ["other", 1, ["session-a"]],
+    ]);
+  });
+
+  it("groups Antigravity variants under their base model while keeping raw filters, overrides and aliases working", () => {
+    const agyRates = parseRateTable({
+      "gemini-4-neon": { input_cost_per_token: 2e-6, output_cost_per_token: 12e-6 },
+      "claude-opus-5-5": { input_cost_per_token: 5e-6, output_cost_per_token: 25e-6 },
+    });
+    const agyRecord = (model: string, rateModel?: string) =>
+      record({
+        provider: "antigravity",
+        model,
+        ...(rateModel === undefined ? {} : { rateModel }),
+        totals: {
+          uncachedInputTokens: 1_000,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+        },
+      });
+    const baseOverrides = parseRateTable({
+      // Exact variant override takes precedence over canonical base override.
+      "gemini-4-neon-high": { input_cost_per_token: 10e-6, output_cost_per_token: 10e-6 },
+      "gemini-4-neon": { input_cost_per_token: 4e-6, output_cost_per_token: 4e-6 },
+    });
+    const rows = [
+      agyRecord("gemini-4-neon"),
+      agyRecord("gemini-4-neon-h", "gemini-4-neon"),
+      agyRecord("gemini-4-neon-high", "gemini-4-neon"),
+      agyRecord("gemini-4-neon-control", "gemini-4-neon"),
+      agyRecord("claude-opus-5-5-high", "claude-opus-5-5"),
+    ];
+
+    const grouped = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates: agyRates,
+      priceOverrides: baseOverrides,
+    });
+    for (const row of rows) grouped.add(row);
+    const groupedBuckets = grouped.finish().buckets;
+    // Direct aggregation and pre-aggregation produce identical grouped buckets and override pricing.
+    const preAggregated = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates: agyRates,
+      priceOverrides: baseOverrides,
+    });
+    for (const entry of preAggregateFileRecords(rows, {
+      timeZone: "UTC",
+      rates: agyRates,
+      priceOverrides: baseOverrides,
+    }).buckets) {
+      preAggregated.addPreAggregated(entry);
+    }
+    expect(preAggregated.finish().buckets).toEqual(groupedBuckets);
+    expect(groupedBuckets.map((b) => [b.provider, b.model, b.records])).toEqual([
+      ["antigravity", "claude-opus-5-5", 1],
+      ["antigravity", "gemini-4-neon", 4],
+    ]);
+    // base (4e-3) + -h (4e-3) + -high exact override (10e-3) + -control (4e-3) = 22e-3.
+    const neonBucket = groupedBuckets.find((b) => b.model === "gemini-4-neon");
+    expect(neonBucket?.costUsd).toBeCloseTo(22e-3, 12);
+
+    // Non-Antigravity providers with `rateModel` (e.g. Pi) do not inherit canonical overrides.
+    const piOverrides = parseRateTable({
+      "claude-opus-5-5": { input_cost_per_token: 99e-6, output_cost_per_token: 99e-6 },
+    });
+    const piAgg = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates: agyRates,
+      priceOverrides: piOverrides,
+    });
+    piAgg.add(
+      record({
+        provider: "pi",
+        model: "anthropic/claude-opus-5-5",
+        rateModel: "claude-opus-5-5",
+        reportedCostUsd: 1.25,
+      }),
+    );
+    const piBucket = piAgg.finish().buckets[0];
+    expect(piBucket?.costUsd).toBeCloseTo(1.25, 12);
+    expect(piBucket?.costSource).toBe("providerReported");
+
+    // modelFilter still matches original raw variant IDs (both include and exclude).
+    const included = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates: agyRates,
+      modelFilter: { include: [{ provider: "antigravity", model: "gemini-4-neon-high" }] },
+    });
+    for (const row of rows) included.add(row);
+    expect(included.finish().buckets.map((b) => [b.model, b.records])).toEqual([
+      ["gemini-4-neon", 1],
+    ]);
+
+    const excluded = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates: agyRates,
+      modelFilter: { exclude: [{ provider: "antigravity", model: "gemini-4-neon-high" }] },
+    });
+    for (const row of rows) excluded.add(row);
+    expect(excluded.finish().buckets.map((b) => [b.model, b.records])).toEqual([
+      ["claude-opus-5-5", 1],
+      ["gemini-4-neon", 3],
+    ]);
+
+    // Saved raw-variant aliases take precedence over canonical aliases; canonical aliases apply to remaining variants.
+    const aliased = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates: agyRates,
+      modelAliases: resolveModelAliases({
+        "gemini-4-neon-high": "custom-neon-high",
+        "gemini-4-neon": "team-neon",
+      }),
+    });
+    for (const row of rows) aliased.add(row);
+    expect(aliased.finish().buckets.map((b) => [b.model, b.records])).toEqual([
+      ["claude-opus-5-5", 1],
+      ["custom-neon-high", 1],
+      ["team-neon", 3],
     ]);
   });
 });

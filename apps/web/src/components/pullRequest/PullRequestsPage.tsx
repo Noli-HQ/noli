@@ -35,7 +35,7 @@ import type {
   PullRequestListState,
   PullRequestSummary,
 } from "@noli/contracts/pullRequest";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import { useAtomValue } from "@effect/atom-react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowDownUpIcon, LayersIcon, Plug2Icon } from "lucide-react";
@@ -1488,7 +1488,7 @@ export function PullRequestsPage() {
     ...capableEnvironments.map((environment) => ({
       value: environment.environmentId,
       label: environment.label,
-      Icon: environmentMachineIcon(resolveEnvironmentMachineKind(environment.serverConfig)),
+      Icon: environmentMachineIcon(resolveMachineIcon(environment.serverConfig)),
     })),
   ];
   const sortMenu = (

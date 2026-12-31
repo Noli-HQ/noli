@@ -28,7 +28,7 @@ import type {
   PullRequestSummary,
 } from "@noli/contracts/pullRequest";
 import type { PullRequestReviewGuideStop } from "@noli/contracts/pullRequestReviewGuide";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import {
   ArrowDownUpIcon,
   ArrowLeftIcon,
@@ -1006,7 +1006,7 @@ export function PullRequestDetailPanel({
           environments.map((environment) => ({
             environmentId: environment.environmentId,
             label: environment.label,
-            machine: resolveEnvironmentMachineKind(environment.serverConfig),
+            machine: resolveMachineIcon(environment.serverConfig),
           })),
         )
       : [];

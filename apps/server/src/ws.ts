@@ -310,6 +310,7 @@ import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as ServerMachine from "./environment/ServerEnvironmentMachine.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -345,7 +346,8 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import { isDirectRouteRequest, isTailscalePeerRequest } from "./auth/utils.ts";
+import { isDirectUploadEligible, isTailscalePeerRequest } from "./auth/utils.ts";
+import * as MeshIngress from "./mesh/MeshIngress.ts";
 import * as SourceControlRateLimit from "@noli/source-control-core/server/SourceControlRateLimit";
 import { isNetworkPath } from "@noli/shared/path";
 import {
@@ -411,6 +413,7 @@ const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   environmentLabel: Effect.Effect<string>,
   scratchRoot: Effect.Effect<Option.Option<string>>,
+  detectedMachine: Effect.Effect<ServerMachine.DetectedMachine>,
   options?: { readonly discoveryDeltas?: boolean },
 ) => {
   const discoveryDeltas = options?.discoveryDeltas === true;
@@ -465,7 +468,16 @@ const withLateConfigDiscovery = <E, R>(
         )
       : Stream.empty;
 
-  return Stream.merge(labelledUpdates, Stream.merge(lateEditorConfig, lateScratchRoot)).pipe(
+  // Windows takes seconds to say what it is; the snapshot does not wait for that.
+  const lateMachine =
+    config.detectedMachine === undefined
+      ? Stream.fromEffect(detectedMachine).pipe(
+          Stream.map((machine) => ({ type: "machineDetected" as const, machine })),
+        )
+      : Stream.empty;
+
+  const lateDiscovery = Stream.merge(lateEditorConfig, Stream.merge(lateScratchRoot, lateMachine));
+  return Stream.merge(labelledUpdates, lateDiscovery).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
       (current, event): readonly [ClientServerConfig, ReadonlyArray<ServerConfigStreamEvent>] => {
@@ -489,6 +501,21 @@ const withLateConfigDiscovery = <E, R>(
           }
           case "scratchRootResolved": {
             const next = { ...current, scratchWorkspaceRoot: event.root };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
+          case "machineDetected": {
+            const { kind, look } = event.machine;
+            const next = {
+              ...current,
+              environment: {
+                ...current.environment,
+                platform: {
+                  ...current.environment.platform,
+                  ...(kind === null ? {} : { machine: kind }),
+                },
+              },
+              detectedMachine: look,
+            };
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "keybindingsUpdated":
@@ -2129,6 +2156,7 @@ export const layerServerConfigWsRpc = (options: {
       const projectService = yield* ProjectService.ProjectService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+      const serverMachine = yield* ServerMachine.ServerMachine;
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
       const hostResources = yield* HostResources.HostResources;
@@ -2162,6 +2190,7 @@ export const layerServerConfigWsRpc = (options: {
           currentSettings,
           environment,
           auth,
+          detected,
           scratchWorkspaceRoot,
           lastEventLoopStall,
         } = yield* Effect.all(
@@ -2179,6 +2208,7 @@ export const layerServerConfigWsRpc = (options: {
             currentSettings: serverSettings.getSettings,
             environment: serverEnvironment.getDescriptor,
             auth: serverAuth.getDescriptor(),
+            detected: serverMachine.detectedNow,
             scratchWorkspaceRoot: managedFolders.scratchRoot,
             lastEventLoopStall: eventLoopMonitor.latestNoticeableStall,
           },
@@ -2224,6 +2254,7 @@ export const layerServerConfigWsRpc = (options: {
                   },
                 }
               : environment,
+          ...(detected === null ? {} : { detectedMachine: detected.look }),
           auth,
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
@@ -2639,6 +2670,7 @@ export const layerServerConfigWsRpc = (options: {
                 },
                 serverEnvironment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
                 managedFolders.settledScratchRoot,
+                serverMachine.detected,
               );
               const knownConfigMatched =
                 input.knownConfigDigest !== undefined &&
@@ -5170,13 +5202,17 @@ export const makeWsRoute = <E, R>(
           surface: isClientSurface(surface) ? surface : undefined,
         }),
       );
+      const meshPeer = (yield* MeshIngress.MeshIngress).peerOf(request);
       const connection: WsConnectionContext = {
         session,
         settingsClient: readSettingsClient(url.value),
-        directFileAttachments: isDirectRouteRequest(request)
+        directFileAttachments: isDirectUploadEligible(request, meshPeer)
           ? {
               maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-              ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
+              ...(isTailscalePeerRequest(request) ||
+              Option.exists(meshPeer, (peer) => peer.transport === "tailscale")
+                ? { tailscalePeer: true as const }
+                : {}),
             }
           : undefined,
         middleware,

@@ -28,7 +28,6 @@ import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { useLiveRefresh } from "../../hooks/useLiveRefresh";
 import { useNowMinute } from "../../hooks/useNowMinute";
-import { useSearchableSetting } from "./settingsSearch";
 
 // Console log labels for the atom commands.
 const UNLINK_COMMAND_LABEL = "unlink environment";
@@ -44,24 +43,24 @@ const failureToast = (title: string, description: string, fullDescription?: bool
     }),
   );
 
-export function LinkedEnvironmentsSettings({
+/**
+ * Lazy agent links section mounted inside a machine's drill-in detail view. Only queries
+ * `peerLinkEnvironment.list` while that machine's detail view is open (zero eager page-open probes).
+ */
+export function MachineAgentLinks({
   environmentId,
-  environmentLabel,
-  isSearchTarget,
+  machineLabel,
+  isSearchTarget = false,
 }: {
   readonly environmentId: EnvironmentId;
-  readonly environmentLabel: string | null;
-  readonly isSearchTarget: boolean;
+  readonly machineLabel: string;
+  readonly isSearchTarget?: boolean;
 }) {
-  const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const links = useEnvironmentQuery(
     peerLinkEnvironment.list({ environmentId, input: {} }),
     useMessages(),
   );
-  // Links made outside this client bump nothing the shared list reads, so showing the panel
-  // asks again. Listing probes every linked environment, too costly for a timer nobody asked for.
-  // A list still loading counts as read now, so the next return to the window asks again.
   useLiveRefresh(
     () => {
       if (!links.isPending) links.refresh();
@@ -72,31 +71,20 @@ export function LinkedEnvironmentsSettings({
       refreshOnShow: true,
     },
   );
-  const search = searchableSetting("linked-environments");
   return (
     <SettingsSection
-      {...(isSearchTarget ? { id: search.id } : {})}
-      title={
-        environmentLabel === null ? (
-          search.title
-        ) : (
-          <>
-            {search.title}
-            {" · "}
-            <span dir={textDirection(environmentLabel)}>{environmentLabel}</span>
-          </>
-        )
-      }
+      {...(isSearchTarget ? { id: "linked-environments" } : {})}
+      title={gt`Agent links`}
       headerAction={<LinkMachineButton environmentId={environmentId} />}
     >
       {links.error ? (
-        <SettingsRow title={gt`Could not load linked environments`} description={links.error} />
+        <SettingsRow title={gt`Could not load linked machines`} description={links.error} />
       ) : !links.data ? (
-        <SettingsRow title={gt`Loading linked environments…`} role="status" />
+        <SettingsRow title={gt`Loading linked machines…`} role="status" />
       ) : links.data.links.length === 0 ? (
         <SettingsRow
-          title={gt`No linked environments`}
-          description={gt`Active links for this environment appear here.`}
+          title={gt`No linked machines`}
+          description={gt`Agents on ${{ machine: machineLabel }} have no linked machines yet.`}
         />
       ) : (
         links.data.links.map((link) => (
@@ -196,10 +184,10 @@ function LinkedEnvironmentRow({
               {link.label}
             </h3>
           </div>
-          <p className="text-xs text-muted-foreground">
-            {m(accessConfig[link.access].label)} · {status}
-          </p>
-          <p className="truncate text-xs text-muted-foreground/80">{link.urls.join(", ")}</p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+            <span>{m(accessConfig[link.access].label)}</span>
+            <span>{status}</span>
+          </div>
         </div>
         {canUnlink ? (
           <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">

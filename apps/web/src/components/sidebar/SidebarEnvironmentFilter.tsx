@@ -1,5 +1,5 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon, ServerIcon } from "lucide-react";
 import { useId, useState } from "react";
@@ -15,7 +15,7 @@ export function SidebarEnvironmentFilter(props: {
     readonly label: string;
   }[];
   readonly excludedEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly machineByEnvironmentId: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
+  readonly machineByEnvironmentId: ReadonlyMap<EnvironmentId, KnownMachineIconId>;
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly onChange: (excludedIds: ReadonlySet<EnvironmentId>) => void;
 }) {

@@ -25,7 +25,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import type { ManagedPolicyDocument } from "@noli/contracts/managedPolicy";
+
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import * as HeadlessUpdate from "./HeadlessUpdate.ts";
@@ -33,7 +36,9 @@ import * as HeadlessUpdate from "./HeadlessUpdate.ts";
 const TAG = "v2.0.0";
 const ARCHIVE = targetAssetName("linux-x86_64-server", "2.0.0");
 const DARWIN_ARCHIVE = targetAssetName("darwin-aarch64-server", "2.0.0");
+const WINDOWS_ARCHIVE = targetAssetName("windows-x86_64-server", "2.0.0");
 const TOP = "noli-2.0.0-linux-x64";
+const WINDOWS_TOP = "noli-2.0.0-win32-x64";
 const UID = 501;
 // No process has this id, so an unfinished attempt it wrote reads as interrupted.
 const DEAD_PID = 2_147_483_646;
@@ -109,14 +114,48 @@ function tarGz(entries: ReadonlyArray<Entry>): Buffer {
   return NodeZlib.gzipSync(Buffer.concat(parts));
 }
 
+/** Stored entries only, as every zip tool can write them. */
+function zip(files: Readonly<Record<string, string>>): Buffer {
+  const locals: Array<Buffer> = [];
+  const central: Array<Buffer> = [];
+  let offset = 0;
+  for (const [name, body] of Object.entries(files)) {
+    const bytes = Buffer.from(body);
+    const head = Buffer.alloc(30);
+    head.writeUInt32LE(0x04034b50, 0);
+    head.writeUInt16LE(name.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0);
+    entry.writeUInt16LE(3 << 8, 4);
+    entry.writeUInt32LE(NodeZlib.crc32(bytes), 16);
+    entry.writeUInt32LE(bytes.length, 20);
+    entry.writeUInt32LE(bytes.length, 24);
+    entry.writeUInt16LE(name.length, 28);
+    entry.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+    entry.writeUInt32LE(offset, 42);
+    locals.push(head, Buffer.from(name), bytes);
+    central.push(entry, Buffer.from(name));
+    offset += 30 + name.length + bytes.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(central.length / 2, 8);
+  end.writeUInt16LE(central.length / 2, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
 const versionScript = (version: string) => `#!/bin/sh\necho "noli v${version}"\n`;
 
-/** An installed version folder as `install.sh` leaves it. */
-function installVersion(lib: string, version: string): void {
+/** An installed version folder as `install.sh` or `noli.exe install` leaves it. */
+function installVersion(lib: string, version: string, windows = false): void {
   const dir = NodePath.join(lib, version);
   NodeFS.mkdirSync(dir, { recursive: true });
-  NodeFS.writeFileSync(NodePath.join(dir, "noli"), versionScript(version), { mode: 0o755 });
-  NodeFS.writeFileSync(NodePath.join(dir, "install.sh"), "#!/bin/sh\n", { mode: 0o755 });
+  const [program, other] = windows ? ["noli.exe", "noli-mesh.exe"] : ["noli", "install.sh"];
+  NodeFS.writeFileSync(NodePath.join(dir, program!), versionScript(version), { mode: 0o755 });
+  NodeFS.writeFileSync(NodePath.join(dir, other!), "#!/bin/sh\n", { mode: 0o755 });
 }
 
 interface FixtureOptions {
@@ -128,8 +167,9 @@ interface FixtureOptions {
   readonly copying?: boolean;
   /** Runs `noli` from outside `~/.local/lib/noli`, or from where the `.deb` puts it. */
   readonly executable?: "installed" | "elsewhere" | "package";
-  /** The system the server runs on; the release has a package for both. */
-  readonly system?: "linux" | "darwin";
+  /** The system the server runs on; the release has a package for each. */
+  readonly system?: "linux" | "darwin" | "win32";
+  readonly policy?: ManagedPolicyDocument;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -139,9 +179,12 @@ async function fixture(options: FixtureOptions = {}) {
   cleanups.push(() => NodeFS.rmSync(root, { recursive: true, force: true }));
   const home = NodePath.join(root, "home");
   const lib = NodePath.join(home, ".local", "lib", "noli");
-  installVersion(lib, "0.9.0");
-  installVersion(lib, "1.0.0");
-  NodeFS.symlinkSync("1.0.0", NodePath.join(lib, "current"));
+  const system = options.system ?? "linux";
+  const windows = system === "win32";
+  installVersion(lib, "0.9.0", windows);
+  installVersion(lib, "1.0.0", windows);
+  if (windows) NodeFS.writeFileSync(NodePath.join(lib, "current"), "1.0.0\n");
+  else NodeFS.symlinkSync("1.0.0", NodePath.join(lib, "current"));
   const baseDir = NodePath.join(root, "noli-home");
   const stateDir = NodePath.join(baseDir, "userdata");
   NodeFS.mkdirSync(stateDir, { recursive: true });
@@ -152,12 +195,30 @@ async function fixture(options: FixtureOptions = {}) {
     { name: `${TOP}/noli`, type: "0", body: versionScript("2.0.0"), mode: 0o755 },
     { name: `${TOP}/install.sh`, type: "0", body: "#!/bin/sh\n", mode: 0o755 },
   ]);
+  const windowsArchive = zip({
+    [`${WINDOWS_TOP}/noli.exe`]: versionScript("2.0.0"),
+    [`${WINDOWS_TOP}/noli-mesh.exe`]: "mesh",
+  });
   const signed = options.tamper === "signature" ? Buffer.from("other bytes") : archive;
   const digested = options.tamper === "digest" ? Buffer.from("other bytes") : archive;
 
   const served = { version: "1.0.0" };
   const routes = new Map<string, () => Buffer>();
-  const server = NodeHttp.createServer((request, response) => {
+  /** How the release feed answers, and how often it was asked for the latest release. */
+  const feed: {
+    asked: number;
+    opens: Promise<void> | undefined;
+    refusal: { readonly status: number; readonly headers?: Record<string, string> } | undefined;
+  } = { asked: 0, opens: undefined, refusal: undefined };
+  const server = NodeHttp.createServer(async (request, response) => {
+    if (request.url === latestPath) {
+      feed.asked += 1;
+      await feed.opens;
+      if (feed.refusal !== undefined) {
+        response.writeHead(feed.refusal.status, feed.refusal.headers).end();
+        return;
+      }
+    }
     if (request.url === "/.well-known/noli/environment") {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ serverVersion: served.version }));
@@ -199,6 +260,13 @@ async function fixture(options: FixtureOptions = {}) {
           size: archive.length,
           sha256: NodeCrypto.createHash("sha256").update(archive).digest("hex"),
         },
+        "windows-x86_64-server": {
+          url: urls.asset(TAG, WINDOWS_ARCHIVE),
+          signature: sign(keys, windowsArchive, WINDOWS_ARCHIVE, "2.0.0"),
+          name: WINDOWS_ARCHIVE,
+          size: windowsArchive.length,
+          sha256: NodeCrypto.createHash("sha256").update(windowsArchive).digest("hex"),
+        },
       },
       noli: { schema: MANIFEST_SCHEMA, repository: UPDATE_REPOSITORY, tag: TAG, channel: "stable" },
     }),
@@ -214,6 +282,7 @@ async function fixture(options: FixtureOptions = {}) {
         [MANIFEST_ASSET, manifest],
         [ARCHIVE, archive],
         [DARWIN_ARCHIVE, archive],
+        [WINDOWS_ARCHIVE, windowsArchive],
       ].map(([name, bytes]) => ({
         name,
         size: (bytes as Buffer).length,
@@ -223,10 +292,12 @@ async function fixture(options: FixtureOptions = {}) {
     }),
   );
   const path = (url: string) => new URL(url).pathname;
-  routes.set(path(urls.latestRelease), () => release);
+  const latestPath = path(urls.latestRelease);
+  routes.set(latestPath, () => release);
   routes.set(path(urls.asset(TAG, MANIFEST_ASSET)), () => manifest);
   routes.set(path(urls.asset(TAG, ARCHIVE)), () => archive);
   routes.set(path(urls.asset(TAG, DARWIN_ARCHIVE)), () => archive);
+  routes.set(path(urls.asset(TAG, WINDOWS_ARCHIVE)), () => windowsArchive);
 
   NodeFS.writeFileSync(
     NodePath.join(stateDir, "server-runtime.json"),
@@ -240,7 +311,15 @@ async function fixture(options: FixtureOptions = {}) {
   );
 
   const calls: Array<string> = [];
-  const current = () => NodeFS.readlinkSync(NodePath.join(lib, "current"));
+  // Starting an update in the background is recorded, not run; every other command runs.
+  const detached: Array<ReadonlyArray<string>> = [];
+  const current = () => currentOf(lib);
+  /** The version whose program the scheduled task runs. */
+  const task = { version: "1.0.0" };
+  const scheduler: { refuses: boolean; sawAttempt?: ReturnType<typeof attemptOf> } = {
+    refuses: false,
+  };
+  const versionAt = (executablePath: string) => NodePath.basename(NodePath.dirname(executablePath));
   const userService: UserService.UserService["Service"] = {
     install: Effect.sync(() => {
       calls.push("install");
@@ -262,18 +341,35 @@ async function fixture(options: FixtureOptions = {}) {
         NodeFS.writeFileSync(`${copy}.partial`, "co");
         NodeFS.writeFileSync(`${copy}.partial-journal`, "");
       } else NodeFS.writeFileSync(copy, "copy");
-      if (options.healthy !== false) served.version = current();
+      if (options.healthy !== false) served.version = windows ? task.version : current();
     }),
+    ...(windows
+      ? {
+          task: {
+            managed: Effect.succeed(true),
+            register: (executablePath) =>
+              Effect.suspend(() => {
+                calls.push(`register ${versionAt(executablePath)}`);
+                scheduler.sawAttempt = attemptOf(lib);
+                if (scheduler.refuses) return refused;
+                task.version = versionAt(executablePath);
+                return Effect.void;
+              }),
+            install: () => Effect.die("only noli.exe install and the service command use it"),
+            runOnce: (executablePath, args) =>
+              Effect.sync(() => void detached.push([versionAt(executablePath), ...args])),
+          } satisfies UserService.WindowsTaskControl,
+        }
+      : {}),
   };
 
+  const program = windows ? "noli.exe" : "noli";
   const executable =
     options.executable === "elsewhere"
       ? NodePath.join(root, "elsewhere", "noli")
       : options.executable === "package"
         ? "/usr/lib/noli/noli"
         : undefined;
-  // Starting an update in the background is recorded, not run; every other command runs.
-  const detached: Array<ReadonlyArray<string>> = [];
   const layerRunner = Layer.effect(
     ProcessRunner.ProcessRunner,
     Effect.gen(function* () {
@@ -298,7 +394,7 @@ async function fixture(options: FixtureOptions = {}) {
       });
     }),
   ).pipe(Layer.provide(ProcessRunner.layer));
-  const darwin = options.system === "darwin";
+  const checksEnded: Array<() => void> = [];
   const provide = <A, E>(
     use: (updates: HeadlessUpdate.HeadlessUpdate["Service"]) => Effect.Effect<A, E>,
     version = "1.0.0",
@@ -306,21 +402,26 @@ async function fixture(options: FixtureOptions = {}) {
     HeadlessUpdate.HeadlessUpdate.pipe(
       Effect.flatMap(use),
       Effect.provide(
-        HeadlessUpdate.layer({ healthTimeout: "400 millis", healthInterval: "20 millis" }).pipe(
+        HeadlessUpdate.layer({
+          healthTimeout: "400 millis",
+          healthInterval: "20 millis",
+          onCheckEnded: Effect.sync(() => checksEnded.shift()?.()),
+        }).pipe(
           Layer.provide(Layer.succeed(UserService.UserService, userService)),
           Layer.provide(layerRunner),
           Layer.provide(FetchHttpClient.layer),
           Layer.provide(ServerConfig.layerTest(root, baseDir)),
+          Layer.provide(ManagedPolicy.layerTest(options.policy)),
           Layer.provide(NodeServices.layer),
         ),
       ),
       Effect.provideService(HostProcess.HomeDirectory, home),
       Effect.provideService(
         HostProcess.ExecutablePath,
-        executable ?? NodePath.join(lib, version, "noli"),
+        executable ?? NodePath.join(lib, version, program),
       ),
-      Effect.provideService(HostProcess.Platform, darwin ? "darwin" : "linux"),
-      Effect.provideService(HostProcess.Architecture, darwin ? "arm64" : "x64"),
+      Effect.provideService(HostProcess.Platform, system),
+      Effect.provideService(HostProcess.Architecture, system === "darwin" ? "arm64" : "x64"),
       Effect.provideService(HostProcess.UserId, UID),
       Effect.provideService(HostProcess.Environment, {
         PATH: "/usr/bin:/bin",
@@ -334,11 +435,26 @@ async function fixture(options: FixtureOptions = {}) {
   const comeUp = () => {
     served.version = current();
   };
-  return { home, lib, baseDir, calls, detached, provide, comeUp };
+  /** Asks for a check and answers with the status once that check has ended. */
+  const checked = (updates: HeadlessUpdate.HeadlessUpdate["Service"]) =>
+    Effect.gen(function* () {
+      const ended = Promise.withResolvers<void>();
+      checksEnded.push(ended.resolve);
+      yield* updates.meshCheck;
+      yield* Effect.promise(() => ended.promise);
+      return yield* updates.meshStatus;
+    });
+  return { home, lib, baseDir, calls, detached, provide, comeUp, feed, checked, task, scheduler };
 }
 
 const listing = (lib: string) => NodeFS.readdirSync(lib).toSorted();
-const currentOf = (lib: string) => NodeFS.readlinkSync(NodePath.join(lib, "current"));
+/** A link, or on Windows a file. */
+const currentOf = (lib: string) => {
+  const path = NodePath.join(lib, "current");
+  return NodeFS.lstatSync(path).isSymbolicLink()
+    ? NodeFS.readlinkSync(path)
+    : NodeFS.readFileSync(path, "utf8").trim();
+};
 const attemptOf = (lib: string) =>
   JSON.parse(NodeFS.readFileSync(NodePath.join(lib, "update-attempt.json"), "utf8")) as {
     readonly phase: string;
@@ -351,6 +467,8 @@ const writeLock = (lib: string, pid: number) =>
 const lockOf = (lib: string): unknown =>
   JSON.parse(NodeFS.readFileSync(NodePath.join(lib, "update.lock"), "utf8"));
 
+const refused = new UserService.UserServiceStillRunningError();
+
 /** Checks for the release, then installs it. */
 const update = (updates: HeadlessUpdate.HeadlessUpdate["Service"], steps: Array<string> = []) =>
   updates.check.pipe(
@@ -360,6 +478,96 @@ const update = (updates: HeadlessUpdate.HeadlessUpdate["Service"], steps: Array<
         : updates.install(offer, (step) => Effect.sync(() => steps.push(step))),
     ),
   );
+
+describe("a release check a paired machine asks for", () => {
+  it.effect("is answered before the feed is, shared, and not repeated within a minute", () =>
+    Effect.gen(function* () {
+      const { provide, feed, checked } = yield* Effect.promise(() => fixture());
+      const open = Promise.withResolvers<void>();
+      feed.opens = open.promise;
+      yield* provide((updates) =>
+        Effect.gen(function* () {
+          const first = yield* updates.meshCheck;
+          expect(first).toMatchObject({ canUpdate: true, checking: true });
+          expect(first).not.toHaveProperty("offer");
+          expect(yield* updates.meshStatus).toMatchObject({ checking: true });
+
+          // The second caller joins the check that runs.
+          const joined = yield* checked(updates).pipe(Effect.forkChild);
+          open.resolve();
+          const answer = yield* Fiber.join(joined);
+          expect(answer).toMatchObject({ offer: { version: "2.0.0" }, checkedAt: 0 });
+          expect(answer).not.toHaveProperty("checkError");
+          expect(feed.asked).toBe(1);
+
+          yield* TestClock.adjust("59 seconds");
+          expect(yield* updates.meshCheck).toEqual(answer);
+          yield* TestClock.adjust("1 second");
+          yield* checked(updates);
+          expect(feed.asked).toBe(2);
+        }),
+      );
+    }),
+  );
+
+  it.effect("says why it failed, keeps the last offer and waits as long as GitHub asks", () =>
+    Effect.gen(function* () {
+      const { provide, feed, checked } = yield* Effect.promise(() => fixture());
+      yield* provide((updates) =>
+        Effect.gen(function* () {
+          yield* checked(updates);
+
+          feed.refusal = { status: 503 };
+          yield* TestClock.adjust("1 minute");
+          const failed = yield* checked(updates);
+          expect(failed).toMatchObject({
+            offer: { version: "2.0.0" },
+            checkedAt: 0,
+            checkError: { code: "unreachable" },
+          });
+          // A failure counts as a check that just ended.
+          expect(yield* updates.meshCheck).toEqual(failed);
+          expect(feed.asked).toBe(2);
+
+          feed.refusal = { status: 429, headers: { "retry-after": "600" } };
+          yield* TestClock.adjust("1 minute");
+          expect(yield* checked(updates)).toMatchObject({
+            checkError: { code: "rate_limited", retryAt: 720_000 },
+          });
+          yield* TestClock.adjust("9 minutes");
+          yield* updates.meshCheck;
+          yield* updates.meshStatus;
+          expect(feed.asked).toBe(3);
+          feed.refusal = undefined;
+          yield* TestClock.adjust("1 minute");
+          expect(yield* checked(updates)).not.toHaveProperty("checkError");
+        }),
+      );
+    }),
+  );
+
+  it.effect("neither checks nor installs where the managed policy turns updates off", () =>
+    Effect.gen(function* () {
+      const { provide, feed, detached } = yield* Effect.promise(() =>
+        fixture({
+          policy: { schemaVersion: 1, organization: "Acme", limits: { updates: { mode: "off" } } },
+        }),
+      );
+      yield* provide((updates) =>
+        Effect.gen(function* () {
+          const off = { canUpdate: false, reason: "managed", checkError: { code: "off" } };
+          expect(yield* updates.meshCheck).toMatchObject(off);
+          expect(yield* updates.startDetached("2.0.0")).toMatchObject(off);
+          expect(yield* updates.check.pipe(Effect.flip)).toMatchObject({
+            _tag: "HeadlessUpdateManagedError",
+          });
+        }),
+      );
+      expect(feed.asked).toBe(0);
+      expect(detached).toEqual([]);
+    }),
+  );
+});
 
 describe("HeadlessUpdate", () => {
   it.effect("extends the health check only while startup is in progress, with a deadline", () =>
@@ -696,6 +904,130 @@ describe("HeadlessUpdate", () => {
       );
       expect(plist).toContain("<key>KeepAlive</key>\n  <false/>");
       expect(plist).toContain(NodePath.join(home, "Library", "Logs", "codes.noli.update.log"));
+    }),
+  );
+});
+
+describe("HeadlessUpdate on Windows", () => {
+  it.live("points the task at the new version before the old server ends", () =>
+    Effect.gen(function* () {
+      const { lib, calls, provide } = yield* Effect.promise(() => fixture({ system: "win32" }));
+      const result = yield* provide((updates) => update(updates));
+      expect(result).toEqual({ from: "1.0.0", to: "2.0.0", restarted: true, removed: ["0.9.0"] });
+      expect(calls).toEqual(["register 2.0.0", "restart"]);
+      expect(currentOf(lib)).toBe("2.0.0");
+      expect(listing(lib)).toEqual(["1.0.0", "2.0.0", "current"]);
+    }),
+  );
+
+  it.live("changes nothing when the task cannot be changed", () =>
+    Effect.gen(function* () {
+      const { lib, calls, provide, scheduler } = yield* Effect.promise(() =>
+        fixture({ system: "win32" }),
+      );
+      scheduler.refuses = true;
+      const error = yield* provide((updates) => update(updates).pipe(Effect.flip));
+      expect(error).toMatchObject({ _tag: "HeadlessUpdateTaskError" });
+      expect(calls).toEqual(["register 2.0.0"]);
+      expect(currentOf(lib)).toBe("1.0.0");
+      expect(listing(lib)).not.toContain("update-attempt.json");
+    }),
+  );
+
+  // Otherwise the task runs one version for good, while every check looks at the other.
+  it.live("makes the task follow current when an update that ended early is settled", () =>
+    Effect.gen(function* () {
+      const { lib, calls, provide, task, scheduler } = yield* Effect.promise(() =>
+        fixture({ system: "win32" }),
+      );
+      installVersion(lib, "2.0.0", true);
+      const interrupted = (from: string, to: string, current: string) => {
+        NodeFS.writeFileSync(NodePath.join(lib, "current"), `${current}\n`);
+        NodeFS.writeFileSync(
+          NodePath.join(lib, "update-attempt.json"),
+          JSON.stringify({
+            schema: 1,
+            attemptId: "a",
+            from,
+            to,
+            phase: "swapping",
+            pid: DEAD_PID,
+            startedAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          }),
+        );
+      };
+      interrupted("1.0.0", "2.0.0", "2.0.0");
+      const { unresolved } = yield* provide((updates) => updates.status);
+      const steps = unresolved!.message.split("\n");
+      // Its trigger would start the new version while someone restores the database.
+      expect(steps.findIndex((line) => line.includes("Disable-ScheduledTask"))).toBeLessThan(
+        steps.findIndex((line) => line.includes("Get-ChildItem")),
+      );
+      yield* provide((updates) => updates.resolve, "2.0.0");
+      expect(calls).toEqual(["register 2.0.0"]);
+      expect(listing(lib)).not.toContain("update-attempt.json");
+
+      // Going back stopped after the task was changed, and the older server runs already.
+      interrupted("2.0.0", "1.0.0", "2.0.0");
+      const running = yield* provide(
+        (updates) => updates.settleLateStart.pipe(Effect.andThen(updates.meshStatus)),
+        "1.0.0",
+      );
+      expect(running).toMatchObject({ canUpdate: false, attempt: { phase: "interrupted" } });
+
+      // The newer server still runs, so the update's own record would soon read as settled.
+      interrupted("1.0.0", "2.0.0", "2.0.0");
+      scheduler.refuses = true;
+      yield* provide((updates) => Effect.flip(updates.rollback(() => Effect.void)), "2.0.0");
+      expect(scheduler.sawAttempt).toMatchObject({ from: "2.0.0", to: "1.0.0" });
+      expect(attemptOf(lib)).toMatchObject({ from: "1.0.0", to: "2.0.0", phase: "interrupted" });
+      scheduler.refuses = false;
+      // It got to `current`, and the older server came up later than the rollback waited.
+      interrupted("2.0.0", "1.0.0", "1.0.0");
+      yield* provide((updates) => updates.settleLateStart, "1.0.0");
+      expect(listing(lib)).not.toContain("update-attempt.json");
+
+      interrupted("2.0.0", "1.0.0", "2.0.0");
+      const back = yield* provide((updates) => updates.rollback(() => Effect.void), "2.0.0");
+      expect(back).toEqual({ from: "2.0.0", to: "1.0.0", restarted: true });
+      expect(task.version).toBe("1.0.0");
+      expect(currentOf(lib)).toBe("1.0.0");
+      expect(listing(lib)).not.toContain("update-attempt.json");
+    }),
+  );
+
+  it.live("goes back with the task first, and changes nothing when that fails", () =>
+    Effect.gen(function* () {
+      const { lib, calls, provide, scheduler } = yield* Effect.promise(() =>
+        fixture({ system: "win32" }),
+      );
+      const back = (updates: HeadlessUpdate.HeadlessUpdate["Service"]) =>
+        updates.rollback(() => Effect.void);
+      scheduler.refuses = true;
+      expect(yield* provide((updates) => Effect.flip(back(updates)))).toMatchObject({
+        _tag: "HeadlessUpdateTaskError",
+      });
+      expect(currentOf(lib)).toBe("1.0.0");
+      expect(listing(lib)).not.toContain("update-attempt.json");
+      scheduler.refuses = false;
+      expect(yield* provide(back)).toMatchObject({ from: "1.0.0", to: "0.9.0" });
+      expect(calls).toEqual(["register 0.9.0", "register 0.9.0", "restart"]);
+      expect(currentOf(lib)).toBe("0.9.0");
+    }),
+  );
+
+  it.effect("starts an update a paired machine asks for in a task of its own", () =>
+    Effect.gen(function* () {
+      const { baseDir, detached, provide, checked } = yield* Effect.promise(() =>
+        fixture({ system: "win32" }),
+      );
+      yield* provide((updates) =>
+        checked(updates).pipe(Effect.andThen(updates.startDetached("2.0.0"))),
+      );
+      expect(detached).toEqual([
+        ["1.0.0", "update", "--yes", "--release", "2.0.0", "--base-dir", baseDir],
+      ]);
     }),
   );
 });

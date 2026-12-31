@@ -375,7 +375,7 @@ jobs:
             runner: macos-26-intel
             app: x86_64
             rust: x86_64-apple-darwin
-            target: darwin-x86_64-app
+            target: darwin-x86_64-macos13-app
     # MACOS_RUNNER (see checks.yml) moves the ARM build to the owner's Mac for a run the owner started.
     runs-on: ${{ matrix.arch == 'arm64' && github.actor == github.repository_owner && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || matrix.runner }}
     timeout-minutes: 180
@@ -475,7 +475,7 @@ jobs:
           if [[ "$ARCH" == x64 ]]; then
             set -o pipefail
             minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
-            [[ "$minimum" == 12.0 || "$minimum" == 12.0.0 ]]
+            [[ "$minimum" == 13.0 || "$minimum" == 13.0.0 ]]
             test -x "$app/Contents/Resources/resource-monitor/noli-resource-monitor"
             find "$app/Contents" -type f -print0 | while IFS= read -r -d '' binary; do
               # AppleSpeech and PreviewPasskeys gate these optional helpers on the running OS.
@@ -484,14 +484,14 @@ jobs:
               esac
               kind=$(file -b "$binary")
               [[ "$kind" == Mach-O* ]] || continue
-              echo "Checking Monterey compatibility of $binary"
+              echo "Checking Ventura compatibility of $binary"
               # -m keeps a trailing "(GPU)" in the filename instead of parsing an archive member.
               xcrun otool -m -arch x86_64 -l "$binary" | awk '
                 $1 == "cmd" { cmd = $2 }
                 (cmd == "LC_BUILD_VERSION" && $1 == "minos") || (cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version") {
                   found = 1
                   split($2, v, /[.]/)
-                  if (v[1] + 0 > 12 || (v[1] + 0 == 12 && v[2] + v[3] > 0)) exit 1
+                  if (v[1] + 0 > 13 || (v[1] + 0 == 13 && v[2] + v[3] > 0)) exit 1
                 }
                 END { if (!found) exit 1 }'
             done
@@ -555,19 +555,20 @@ jobs:
             node -e 'const [a, b] = process.argv.slice(1).map((v) => v.split(".").map(Number));
               process.exit(a.map((n, i) => n - b[i]).find((n) => n !== 0) < 0 ? 0 : 1);' "$1" "$2"
           }
-          # Noli's rule, as on Linux: the highest lower stable tag if it carries this updater, else this source at 0.0.0.
+          # Noli's rule, as on Linux: the highest lower stable tag if it carries this updater and target, else this source at 0.0.0.
           baseline=same-source
           stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           while IFS= read -r tag; do
             [[ $tag =~ $stable ]] || continue
             lower "${tag#v}" "$VERSION" || continue
-            if git grep -qF NOLI_UPDATE_QUALIFICATION_API "refs/tags/$tag" -- apps/desktop/src/updates/; then
+            if git grep -qF NOLI_UPDATE_QUALIFICATION_API "refs/tags/$tag" -- apps/desktop/src/updates/ \
+              && git grep -qF '"${{ matrix.target }}"' "refs/tags/$tag" -- packages/shared/src/updateManifest.ts; then
               baseline=$tag
             else
               status=$?
               if (( status != 1 )); then exit "$status"; fi
             fi
-            # Never skip past an older stable release that lacked the updater.
+            # Never skip past an older stable release that lacked the updater or target.
             break
           done < <(git tag --list --sort=-version:refname 'v*')
           echo "Desktop update qualification baseline: $baseline"
@@ -582,6 +583,8 @@ jobs:
               --build-version "$old_version" --output-dir "$work" --verbose "${signed[@]}"
           else
             old_version=${baseline#v}
+            # The owner's Mac keeps its checkout between runs, but not this folder.
+            git worktree prune
             git worktree add --detach "$RUNNER_TEMP/baseline-tree" "refs/tags/$baseline"
             (
               cd "$RUNNER_TEMP/baseline-tree"
@@ -675,6 +678,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          # The older installer comes from the highest lower stable tag.
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v5
         with:
@@ -723,11 +728,75 @@ jobs:
             --wsl-runtime "$RUNNER_TEMP/linux/noli-$VERSION-linux-$ARCH.tar.gz"
           mkdir -p "$RUNNER_TEMP/out"
           mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_${ARCH}-setup.exe" "$RUNNER_TEMP/out/"
+      # Before the older builds, which replace the web client this packs.
       - name: Build the headless archive
         run: |
           node apps/server/scripts/cli.ts build-exe --target "win-$ARCH"
           node scripts/build-cli-archive.ts --platform win --arch "$ARCH" --version "$VERSION" \
             --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/out"
+      - name: Build the older installer and archive that the Windows checks update from
+        run: |
+          # Noli's rule, as on Linux: the highest lower stable tag if it updates itself on Windows, else this source at 0.0.0.
+          older() {
+            local stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' tag status
+            while IFS= read -r tag; do
+              [[ $tag =~ $stable ]] || continue
+              dpkg --compare-versions "${tag#v}" lt "$VERSION" || continue
+              status=0
+              git grep -qF "$1" "refs/tags/$tag" -- "$2" || status=$?
+              if (( status > 1 )); then return "$status"; fi
+              if (( status == 0 )); then echo "$tag"; else echo same-source; fi
+              return
+            done < <(git tag --list --sort=-version:refname 'v*')
+            echo same-source
+          }
+          # Not updateManifest.ts, which named the target before anything used it.
+          baseline=$(older '"nsis"' apps/desktop/src/updates/UpdateChannel.ts)
+          headless=$(older 'name: "install"' apps/server/src/binCli.ts)
+          echo "Windows update qualification baselines: desktop $baseline, headless $headless"
+
+          args=(--platform win --target nsis --arch "$ARCH" --output-dir "$RUNNER_TEMP/baseline" --verbose)
+          mkdir -p "$RUNNER_TEMP/older"
+          if [[ $baseline == same-source ]]; then
+            APP_VERSION=0.0.0 node scripts/build-desktop-artifact.ts "${args[@]}" --build-version 0.0.0
+          else
+            tree="$RUNNER_TEMP/baseline-tree"
+            git worktree add --detach "$tree" "refs/tags/$baseline"
+            monitor="native/resource-monitor/target/$RUST_TARGET/release"
+            mkdir -p "$tree/$monitor"
+            cp "$monitor/noli-resource-monitor.exe" "$tree/$monitor/"
+            (
+              cd "$tree"
+              pnpm install --frozen-lockfile
+              PATH="$PWD/node_modules/.bin:$PATH" APP_VERSION="${baseline#v}" \
+                node scripts/build-desktop-artifact.ts "${args[@]}"
+            )
+          fi
+          mv "$RUNNER_TEMP/baseline/"*"_$ARCH-setup.exe" "$RUNNER_TEMP/older/older-setup.exe"
+
+          source=$GITHUB_WORKSPACE
+          old_version=0.0.0
+          # A release that updates headless installs updates the app too, so its tree is the one above.
+          if [[ $headless != same-source ]]; then
+            source=$RUNNER_TEMP/baseline-tree
+            old_version=${headless#v}
+          fi
+          (
+            cd "$source"
+            export PATH="$PWD/node_modules/.bin:$PATH" APP_VERSION="$old_version"
+            node apps/server/scripts/cli.ts build-exe --target "win-$ARCH"
+            node scripts/build-cli-archive.ts --platform win --arch "$ARCH" --version "$old_version" \
+              --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/baseline-archive"
+          )
+          mv "$RUNNER_TEMP/baseline-archive/"*.zip "$RUNNER_TEMP/older/older.zip"
+      # Not named payloads-*: the signing jobs take those, and refuse a file they do not know.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qualification-baseline-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/older
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: payloads-windows-${{ matrix.arch }}
@@ -738,7 +807,7 @@ jobs:
           compression-level: 0
 
   windows-check:
-    name: Install and open (Windows ${{ matrix.arch }})
+    name: Install, update and open (Windows ${{ matrix.arch }})
     needs: [version, windows]
     strategy:
       fail-fast: false
@@ -746,10 +815,12 @@ jobs:
         include:
           - arch: x64
             runner: windows-2025
+            target: windows-x86_64-nsis
           - arch: arm64
             runner: windows-11-arm
+            target: windows-aarch64-nsis
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -784,6 +855,34 @@ jobs:
       - name: Drive Docker through Noli's guard
         if: matrix.arch == 'x64'
         run: node scripts/smoke-windows-docker.ts
+      - uses: actions/download-artifact@v4
+        with:
+          name: qualification-baseline-windows-${{ matrix.arch }}
+          path: older
+      # Each run first makes a real install fail and requires the old app back, then updates it. A
+      # separate headless server runs through both. ARM64's old uninstaller never has PowerShell.
+      - name: Qualify the exact installer against an older build
+        run: |
+          "$SYSTEMROOT/System32/tar.exe" -xf "payloads/noli-$VERSION-win32-$ARCH.zip"
+          node scripts/qualify-desktop-update.ts --target "${{ matrix.target }}" --old older/older-setup.exe \
+            --new "payloads/Noli_${VERSION}_${ARCH}-setup.exe" --version "$VERSION" --fail-first interrupted \
+            --headless "noli-$VERSION-win32-$ARCH/noli.exe" --report qualification/update-qualification.json
+      - name: Qualify it again without PowerShell
+        run: |
+          node scripts/qualify-desktop-update.ts --target "${{ matrix.target }}" --old older/older-setup.exe \
+            --new "payloads/Noli_${VERSION}_${ARCH}-setup.exe" --version "$VERSION" --fail-first damaged --no-powershell \
+            --headless "noli-$VERSION-win32-$ARCH/noli.exe" --report qualification/no-powershell.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-qualification-${{ matrix.target }}
+          path: qualification/update-qualification.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: update-qualification-failure-${{ matrix.target }}
+          path: qualification
+          if-no-files-found: ignore
       - name: Install the app
         run: |
           MSYS_NO_PATHCONV=1 "./payloads/Noli_${VERSION}_${ARCH}-setup.exe" /S
@@ -803,11 +902,62 @@ jobs:
           path: launch-check
           if-no-files-found: ignore
 
+  # Its own machine: it installs into the runner's profile and sets the runner's user environment.
+  windows-headless-check:
+    name: Update the headless server (Windows ${{ matrix.arch }})
+    needs: [version, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: windows-x86_64-server
+          - arch: arm64
+            runner: windows-11-arm
+            target: windows-aarch64-server
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter "@noli/scripts..."
+      - uses: actions/download-artifact@v4
+        with:
+          name: payloads-windows-${{ matrix.arch }}
+          path: payloads
+      - uses: actions/download-artifact@v4
+        with:
+          name: qualification-baseline-windows-${{ matrix.arch }}
+          path: older
+      # Updates and rolls back in the real scheduled tasks, also when the updater is killed midway.
+      - name: Qualify the exact archive against an older build
+        run: |
+          node scripts/qualify-headless-update.ts --target "${{ matrix.target }}" --old older/older.zip \
+            --new "payloads/noli-$VERSION-win32-$ARCH.zip" --version "$VERSION" --report qualification/update-qualification.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: update-qualification-${{ matrix.target }}
+          path: qualification/update-qualification.json
+          if-no-files-found: error
+
   # Release files live in $RUNNER_TEMP/release, never in the checkout: the repository tracks its
   # own assets/ directory. Every job names the files from one list and refuses anything else.
   sign-release:
     name: Sign and build the manifest
-    needs: [version, linux, linux-packages, macos, windows, windows-check]
+    needs: [version, linux, linux-packages, macos, windows, windows-check, windows-headless-check]
     if: github.ref_type == 'tag' && needs.version.outputs.release == 'true'
     environment: release-signing
     runs-on: ubuntu-24.04
@@ -835,15 +985,15 @@ jobs:
           # The updater payloads: SHIPPED_TARGETS in scripts/update-manifest.ts names the same files.
           signed=("Noli_${VERSION}_amd64.AppImage" "Noli_${VERSION}_aarch64.AppImage"
             "Noli_${VERSION}_aarch64.app.tar.gz" "Noli_${VERSION}_x86_64.app.tar.gz"
+            "Noli_${VERSION}_x64-setup.exe" "Noli_${VERSION}_arm64-setup.exe"
             "noli-${VERSION}-linux-x64.tar.gz" "noli-${VERSION}-linux-arm64.tar.gz"
-            "noli-${VERSION}-darwin-arm64.tar.gz" "noli-${VERSION}-darwin-x64.tar.gz")
+            "noli-${VERSION}-darwin-arm64.tar.gz" "noli-${VERSION}-darwin-x64.tar.gz"
+            "noli-${VERSION}-win32-x64.zip" "noli-${VERSION}-win32-arm64.zip")
           # What people install by hand.
           payloads=("${signed[@]}" "Noli_${VERSION}_aarch64.dmg" "Noli_${VERSION}_x86_64.dmg"
             "Noli_${VERSION}_amd64.deb" "Noli_${VERSION}_arm64.deb"
             "Noli_${VERSION}_x86_64.flatpak" "Noli_${VERSION}_aarch64.flatpak"
-            "noli-server_${VERSION}_amd64.deb" "noli-server_${VERSION}_arm64.deb"
-            "Noli_${VERSION}_x64-setup.exe" "Noli_${VERSION}_arm64-setup.exe"
-            "noli-${VERSION}-win32-x64.zip" "noli-${VERSION}-win32-arm64.zip")
+            "noli-server_${VERSION}_amd64.deb" "noli-server_${VERSION}_arm64.deb")
           printf '%s\n' "${payloads[@]}" > "$RUNNER_TEMP/payloads.list"
           printf '%s\n' "${signed[@]}" > "$RUNNER_TEMP/signed.list"
           { printf '%s\n' "${payloads[@]}"; printf '%s.sig\n' "${signed[@]}"; echo noli-updater.json; } \
@@ -904,7 +1054,7 @@ jobs:
 
   sign-dry-run:
     name: Sign and build the manifest (dry run, throwaway key)
-    needs: [version, linux, linux-packages, macos, windows, windows-check]
+    needs: [version, linux, linux-packages, macos, windows, windows-check, windows-headless-check]
     if: github.ref_type == 'branch' && needs.version.outputs.release == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -948,15 +1098,16 @@ jobs:
         with:
           pattern: update-qualification-*
           path: ${{ runner.temp }}/qualification
-      - name: Match the desktop payloads to their qualification reports
+      - name: Match the payloads to their qualification reports
         run: &match-qualification |
           python3 - "$ASSETS" "$RUNNER_TEMP/qualification" <<'PY'
           import hashlib, json, pathlib, sys
           assets, reports = map(pathlib.Path, sys.argv[1:3])
           manifest = json.loads((assets / 'noli-updater.json').read_bytes())
-          qualified = [t for t in manifest['platforms'] if t.endswith(('-appimage', '-app'))]
+          # The macOS and Linux headless archives are smoke-tested only.
+          qualified = [t for t in manifest['platforms'] if t.startswith('windows-') or t.endswith(('-appimage', '-app'))]
           if not qualified:
-              raise SystemExit('The manifest has no desktop payload to match')
+              raise SystemExit('The manifest has no qualified payload to match')
           for target in qualified:
               entry = manifest['platforms'][target]
               report = json.loads((reports / f'update-qualification-{target}' / 'update-qualification.json').read_bytes())
@@ -1055,7 +1206,7 @@ jobs:
           cmp "$RUNNER_TEMP/release/SHA256SUMS" "$draft/SHA256SUMS"
           (cd "$draft" && sha256sum --check --strict SHA256SUMS)
           node scripts/update-manifest.ts verify --manifest "$draft/noli-updater.json" --assets "$draft" --tag "$TAG"
-      - name: Match the desktop payloads to their qualification reports
+      - name: Match the payloads to their qualification reports
         run: *match-qualification
         env:
           ASSETS: ${{ runner.temp }}/draft

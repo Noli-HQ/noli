@@ -37,12 +37,8 @@ import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
-import {
-  EnvironmentMachineKind,
-  EnvironmentName,
-  ThreadEnvMode,
-  WorktreeSubmodules,
-} from "./environment.ts";
+import { EnvironmentName, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
+import { MachineBadgeSetting, MachineIconId } from "./machineIcons.ts";
 import { DockerCleanup, DockerPolicy, DockerRemovalDelayDays } from "./docker.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
 import {
@@ -691,6 +687,7 @@ export const ClientSettingsSchema = Schema.Struct({
   snapShotAnimations: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   wordWrap: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   broadcastMode: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  friendsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Opt-in TeX typesetting in rendered Markdown. Off keeps math parsing and
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
@@ -1614,6 +1611,8 @@ export const ServerSettings = Schema.Struct({
   providerDisplayNamesMigrated: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  /** Return an icon chosen before machines detected their own to automatic, once. */
+  environmentIconReset: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 
   enableAgentDeviceAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Enabling the Device panel must not grant providers device control. */
@@ -1719,7 +1718,12 @@ export const ServerSettings = Schema.Struct({
   defaultSidebarRowLayoutSetAt: Schema.String.check(Schema.isMaxLength(64)).pipe(
     Schema.withDecodingDefault(Effect.succeed("")),
   ),
-  environmentIcon: ForwardCompatibleNullable(EnvironmentMachineKind).pipe(
+  /** Null follows what the machine detects. */
+  environmentIcon: ForwardCompatibleNullable(MachineIconId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** The operating system in the icon's corner, or "none". Null follows what the machine detects. */
+  environmentBadge: ForwardCompatibleNullable(MachineBadgeSetting).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   /** Empty uses the machine's name. */
@@ -2574,7 +2578,8 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Record(Schema.String, Schema.Array(Schema.String)),
   ),
   defaultSidebarRowLayoutSetAt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
-  environmentIcon: Schema.optionalKey(Schema.NullOr(EnvironmentMachineKind)),
+  environmentIcon: Schema.optionalKey(Schema.NullOr(MachineIconId)),
+  environmentBadge: Schema.optionalKey(Schema.NullOr(MachineBadgeSetting)),
   environmentName: Schema.optionalKey(EnvironmentName),
   defaultThreadEnvMode: Schema.optionalKey(Schema.NullOr(ThreadEnvMode)),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),

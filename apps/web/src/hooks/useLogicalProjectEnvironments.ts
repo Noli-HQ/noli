@@ -2,7 +2,7 @@ import { availableScratchWorkspaceRoot } from "@noli/client-runtime/operations/p
 import { isScratchProject } from "@noli/client-runtime/state/projects";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import {
@@ -35,7 +35,7 @@ export function useLogicalProjectEnvironments(
       label: environment?.label ?? environmentId,
       isPrimary: environmentId === primaryEnvironmentId,
       pinned: environment?.pinned === true,
-      machine: resolveEnvironmentMachineKind(environment?.serverConfig ?? null),
+      machine: resolveMachineIcon(environment?.serverConfig ?? null),
     });
   };
   if (scratchDraft) {

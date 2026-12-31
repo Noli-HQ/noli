@@ -24,7 +24,6 @@ import {
   PaletteIcon,
   ScrollTextIcon,
   SearchIcon,
-  ServerIcon,
   Settings2Icon,
   ShieldCheckIcon,
   SmartphoneIcon,
@@ -38,7 +37,9 @@ import { T, useGT, useMessages, part, plural } from "gt-react";
 
 import { mcpFailuresByEnvironmentAtom } from "../../state/presentation";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
+import { MeshIcon } from "../MeshIcon";
 import { Button } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { PickerRowContent } from "../ui/picker-row-content";
@@ -105,7 +106,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/scheduled-tasks": CalendarClockIcon,
   "/settings/source-control": GitBranchIcon,
   "/settings/worktrees": FolderTreeIcon,
-  "/settings/connections": ServerIcon,
+  "/settings/connections": MeshIcon,
   "/settings/access": ShieldCheckIcon,
   "/settings/secrets": KeyRoundIcon,
   "/settings/maintenance": WrenchIcon,
@@ -147,14 +148,16 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [scrollActiveResult, setScrollActiveResult] = useState(true);
   const mcpIssues = useAtomValue(mcpFailuresByEnvironmentAtom);
-  const searchableItems = useAvailableSettingsSearchItems();
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
+  const isSearching = query.trim().length > 0;
+  const searchableItems = useAvailableSettingsSearchItems(isSearching);
   const navGroups = settingsNavGroups(
     useHasSecretProvidersEnvironment(),
     useHasMcpGatewayEnvironment(),
     useHasDockerEnvironment(),
+    friendsEnabled,
   );
   const results = searchSettings(query, searchableItems, m);
-  const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
   const maxResultIndex = Math.max(results.length - 1, 0);
   // Persist the clamp so a shrink-then-recover of results keeps the clamped highlight.

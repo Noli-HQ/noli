@@ -6,8 +6,12 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { getMessages, msg, T, useGT, Var } from "gt-react";
-import { type ComponentType, type ReactNode, useState } from "react";
+import { type ComponentType, type ReactNode, useRef, useState } from "react";
 
+import {
+  controlServerHost,
+  remoteProviderLabel,
+} from "~/components/settings/EnvironmentsModel.logic";
 import { Button, type ButtonSize } from "~/components/ui/button";
 import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
@@ -29,20 +33,40 @@ type MeshAction = (label: string, command: MeshCommand, destructive?: boolean) =
 export function useMeshCommand() {
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const run = async (command: MeshCommand, onSuccess?: () => void) => {
+  const seqRef = useRef(0);
+  const viewEpochRef = useRef(0);
+  const run = async (
+    command: MeshCommand,
+    onSuccess?: () => void,
+    options?: { readonly keepSuccessOnViewChange?: boolean },
+  ) => {
+    const seq = ++seqRef.current;
+    const viewEpoch = viewEpochRef.current;
     setPending(true);
     setFailure(null);
     const exit = await Effect.runPromiseExit(MeshApi.run(command));
+    if (seq === seqRef.current) setPending(false);
     if (Exit.isFailure(exit)) {
+      if (seq !== seqRef.current || viewEpoch !== viewEpochRef.current) return;
       const m = await getMessages();
+      if (seq !== seqRef.current || viewEpoch !== viewEpochRef.current) return;
       setFailure(
         thrownErrorMessage(Cause.squash(exit.cause), m) ?? m(msg("Noli Mesh did not answer.")),
       );
+      return;
     }
-    setPending(false);
-    if (Exit.isSuccess(exit)) onSuccess?.();
+    if (
+      seq === seqRef.current &&
+      (viewEpoch === viewEpochRef.current || options?.keepSuccessOnViewChange === true)
+    ) {
+      onSuccess?.();
+    }
   };
-  return { pending, failure, run };
+  const clearFailure = () => {
+    viewEpochRef.current += 1;
+    setFailure(null);
+  };
+  return { pending, failure, clearFailure, run };
 }
 
 /** What this machine's Mesh helper is doing, in a sentence. */
@@ -52,8 +76,16 @@ export function useDescribeMeshState() {
     switch (status.state) {
       case "online":
         return gt`Online. Other machines see this one as ${status.name}.`;
-      case "needs_login":
-        return gt`Sign in to Tailscale to join your tailnet.`;
+      case "needs_login": {
+        const customHost = controlServerHost(status.tailscale?.controlUrl ?? "");
+        return customHost !== null
+          ? gt`Sign in to ${{ host: customHost }} to connect remotely.`
+          : gt`Sign in to Tailscale to join your tailnet.`;
+      }
+      case "needs_approval":
+        return gt`Waiting for network administrator approval.`;
+      case "suspended_unrecognized":
+        return gt`Paused on an unrecognized local network.`;
       case "starting":
         return gt`Starting…`;
       case "disabled":
@@ -66,6 +98,32 @@ export function useDescribeMeshState() {
 
 const isShown = (pairing: MeshPairing) =>
   pairing.state === "pending" || pairing.state === "approved" || pairing.state === "expired";
+
+/** True when `MeshPairingRequests` will render at least one row. */
+export function hasShownMeshPairings(status: MeshStatus): boolean {
+  return status.pairings.some(isShown);
+}
+
+function discoverableUnpairedPeers(status: MeshStatus) {
+  const outgoing = status.pairings.filter(
+    (pairing) => isShown(pairing) && pairing.direction === "outgoing",
+  );
+  return status.peers.filter(
+    (peer) =>
+      peer.online &&
+      !peer.paired &&
+      !outgoing.some((pairing) =>
+        peer.instanceId && pairing.instanceId
+          ? pairing.instanceId === peer.instanceId
+          : pairing.peerId === peer.peerId,
+      ),
+  );
+}
+
+/** True when `MeshPeerRows` will render at least one row. */
+export function hasDiscoverableUnpairedPeers(status: MeshStatus): boolean {
+  return discoverableUnpairedPeers(status).length > 0;
+}
 
 /** An incoming request waiting for this machine's decision, which the pairing prompt asks for. */
 export const isIncomingPending = (pairing: MeshPairing) =>
@@ -150,9 +208,17 @@ export function MeshPairingRequests({
   const dismiss = useDismissPairing();
   return status.pairings.filter(isShown).map((pairing) => {
     if (pairing.state === "expired") {
-      const canPairAgain =
-        pairing.direction === "outgoing" &&
-        status.peers.some((peer) => peer.peerId === pairing.peerId && peer.online && !peer.paired);
+      const matchedPeer =
+        pairing.direction === "outgoing"
+          ? status.peers.find(
+              (peer) =>
+                (peer.instanceId && pairing.instanceId
+                  ? peer.instanceId === pairing.instanceId
+                  : peer.peerId === pairing.peerId) &&
+                peer.online &&
+                !peer.paired,
+            )
+          : undefined;
       return (
         <Row
           key={pairing.requestId}
@@ -174,8 +240,12 @@ export function MeshPairingRequests({
           }
           control={
             <div className="flex flex-wrap justify-end gap-2">
-              {canPairAgain
-                ? action(gt`Pair`, { _tag: "startPairing", peerId: pairing.peerId })
+              {matchedPeer
+                ? action(gt`Pair`, {
+                    _tag: "startPairing",
+                    ...(matchedPeer.instanceId ? { instanceId: matchedPeer.instanceId } : {}),
+                    ...(matchedPeer.peerId ? { peerId: matchedPeer.peerId } : {}),
+                  })
                 : null}
               <Button
                 size={buttonSize}
@@ -279,20 +349,27 @@ export function MeshPeerRows({
   readonly row: ComponentType<MeshRowProps>;
 }) {
   const gt = useGT();
-  const outgoing = status.pairings.filter(
-    (pairing) => isShown(pairing) && pairing.direction === "outgoing",
-  );
-  return status.peers
-    .filter(
-      (peer) =>
-        peer.online && !peer.paired && !outgoing.some((pairing) => pairing.peerId === peer.peerId),
-    )
-    .map((peer) => (
+  const remoteLabel = remoteProviderLabel(status);
+  return discoverableUnpairedPeers(status).map((peer) => {
+    const hasLan = peer.transports?.includes("lan") === true;
+    const hasTailscale = peer.transports?.includes("tailscale") === true;
+    const description =
+      hasLan && hasTailscale
+        ? gt`On your local network and ${{ remote: remoteLabel }}.`
+        : hasLan
+          ? gt`On your local network.`
+          : gt`On ${{ remote: remoteLabel }}, not paired.`;
+    return (
       <Row
-        key={peer.peerId}
+        key={peer.instanceId || peer.peerId}
         title={peer.name}
-        description={gt`On your tailnet, not paired.`}
-        control={action(gt`Pair`, { _tag: "startPairing", peerId: peer.peerId })}
+        description={description}
+        control={action(gt`Pair`, {
+          _tag: "startPairing",
+          ...(peer.instanceId ? { instanceId: peer.instanceId } : {}),
+          ...(peer.peerId ? { peerId: peer.peerId } : {}),
+        })}
       />
-    ));
+    );
+  });
 }

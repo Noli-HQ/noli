@@ -106,6 +106,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   databaseStorage: Schema.optionalKey(Schema.Boolean),
   /** Accepts the source control tool keys in managed tool requests. */
   managedSourceControl: Schema.optionalKey(Schema.Boolean),
+  /** Supports on-demand managed `cloudflared` and Friends public-ingress provider selection. */
+  friendsPublicIngress: Schema.optionalKey(Schema.Boolean),
+  /** Accepts strict public FQDN `FriendAddress` values beyond `*.ts.net`. */
+  friendsCustomDomain: Schema.optionalKey(Schema.Boolean),
   /** Supports named source control profiles and host access settings. */
   sourceControlProfiles: Schema.optionalKey(Schema.Boolean),
   batchUsageConsent: Schema.optionalKey(Schema.Boolean),
@@ -186,6 +190,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Opens Windows drive paths (`C:/x`): on Windows, and on Linux under WSL. Older servers omit it. */
   windowsDrivePaths: Schema.optionalKey(Schema.Boolean),
   environmentIcon: Schema.optionalKey(Schema.Boolean),
+  /** Settings accept any `MachineIconId` and `environmentBadge`; older servers take the seven kinds. */
+  machineIcons: Schema.optionalKey(Schema.Boolean),
   /** Settings accept `environmentName`, and the descriptor's label follows it live. */
   environmentName: Schema.optionalKey(Schema.Boolean),
   /** Subscribe to command output only when advertised; older servers never send it. */

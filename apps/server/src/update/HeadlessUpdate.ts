@@ -11,7 +11,12 @@ import { type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts/mesh";
 import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
-import { extractUpdateArchive, isUpdateArchiveError } from "@noli/shared/updateArchive";
+import {
+  extractUpdateArchive,
+  extractUpdateZip,
+  isUpdateArchiveError,
+  WINDOWS_ARCHIVE_LIMITS,
+} from "@noli/shared/updateArchive";
 import * as UpdateFeed from "@noli/shared/updateFeed";
 import {
   checkPackage,
@@ -26,6 +31,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -34,20 +40,29 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
-import { isProcessAlive, readLiveServerRuntimeState } from "../serverRuntimeState.ts";
+import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import * as UserService from "../service/UserService.ts";
+import {
+  checkVersion,
+  fileError,
+  HeadlessUpdateBusyError,
+  HeadlessUpdateFileError,
+  makeVersionFolders,
+  type VersionFoldersError,
+} from "./VersionFolders.ts";
 
 const ATTEMPT_FILE = "update-attempt.json";
-const LOCK_FILE = "update.lock";
 /** Earlier one-shot launchd jobs, unloaded before the next one starts. */
 const LAUNCHD_JOBS_DIR = "update-jobs";
 const LAUNCHD_JOB_PREFIX = "codes.noli.update.";
@@ -55,11 +70,14 @@ const LAUNCHD_JOB_PREFIX = "codes.noli.update.";
 const START_GRACE_MS = 60 * 1000;
 const OFFER_TTL_MS = 30 * 60 * 1000;
 const OFFER_RETRY_MS = 5 * 60 * 1000;
-/** A folder name `install.sh` accepts as a version. */
-const VERSION_NAME = /^[0-9A-Za-z+-][0-9A-Za-z.+-]*$/;
+/** A check someone asks for is answered from the last one when that ended this recently. */
+const CHECK_GAP_MS = 60 * 1000;
+/** GitHub names a time to come back; a feed that names one further off is not believed. */
+const MAX_RETRY_AFTER_MS = 6 * 60 * 60 * 1000;
+/** How long a check the desktop app was asked for reads as running before the app says so. */
+const DESKTOP_CHECK_GRACE_MS = 10 * 1000;
 /** What follows `.pre-migration-v` in a finished copy; one being written adds `.partial` and more. */
 const COPY_MIGRATION_ID = /^\d+$/;
-const ARCHIVE_SUFFIX = ".tar.gz";
 const DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
 export const HEALTH_TIMEOUT = Duration.minutes(15);
 export const STARTUP_LIMIT = Duration.hours(2);
@@ -90,17 +108,14 @@ type UpdateAttempt = typeof UpdateAttempt.Type;
 const decodeAttempt = Schema.decodeUnknownEffect(Schema.fromJsonString(UpdateAttempt));
 const encodeAttempt = Schema.encodeEffect(Schema.fromJsonString(UpdateAttempt));
 
-/** `~/.local/lib/noli/update.lock`: the `noli update` that runs now, from download to health check. */
-const UpdateLock = Schema.Struct({ pid: Schema.Int, to: Schema.String });
-type UpdateLock = typeof UpdateLock.Type;
-const decodeLock = Schema.decodeUnknownOption(Schema.fromJsonString(UpdateLock));
-const encodeLock = Schema.encodeSync(Schema.fromJsonString(UpdateLock));
 const decodeAttemptOption = Schema.decodeUnknownOption(Schema.fromJsonString(UpdateAttempt));
 
 const UpdateRecovery = Schema.Struct({
   platform: Schema.String,
   /** The previous version's own executable, which still runs when the new one does not. */
   previousExecutable: Schema.String,
+  /** The new version's executable. */
+  executable: Schema.String,
   baseDir: Schema.String,
   databasePath: Schema.String,
   /** The copy the new build took before migrating, or null when it took none in this attempt. */
@@ -109,13 +124,94 @@ const UpdateRecovery = Schema.Struct({
 type UpdateRecovery = typeof UpdateRecovery.Type;
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+const powerShellQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
+
+/**
+ * For PowerShell: stops the service and waits until no server runs from any of `executables`. Not
+ * for this process, which may print it and then wait for an answer.
+ * Disabled first, since the task's trigger would start it again within a minute. One line, so that
+ * nothing after a step that failed runs.
+ */
+const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
+  [
+    `$task = "Noli server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
+    "Disable-ScheduledTask $task -ErrorAction Stop",
+    "Stop-ScheduledTask $task -ErrorAction Stop",
+    `while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object { $_.Path -in ${executables.map(powerShellQuote).join(", ")} -and $_.Id -ne ${process.pid} }) { Start-Sleep 1 }`,
+  ].join("; ");
+
+/** For PowerShell, as one line for the same reason. Usually neither of the two files is there. */
+const windowsRestoreCommand = (copy: string, database: string) =>
+  `Copy-Item -Force -LiteralPath ${powerShellQuote(copy)} -Destination ${powerShellQuote(database)} -ErrorAction Stop; foreach ($file in ${powerShellQuote(`${database}-wal`)}, ${powerShellQuote(`${database}-shm`)}) { if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file -ErrorAction Stop } }`;
+
+/** For a database a newer version may have migrated, when no record names the copy taken before. */
+export const windowsRestoreAdvice = (input: {
+  readonly older: string;
+  readonly database: string;
+  readonly executables: ReadonlyArray<string>;
+}) =>
+  [
+    `If a newer Noli than ${input.older} migrated your database, ${input.older} may not start on it. Then restore the copy from before first, in PowerShell. That loses anything done since the copy.`,
+    "  1. Stop the service and wait until the server has ended, and stop here if that fails:",
+    `       ${windowsStopCommand(...input.executables)}`,
+    "  2. Restore the copy, with its number:",
+    `       ${windowsRestoreCommand(`${input.database}.pre-migration-v<number>`, input.database)}`,
+  ].join("\n");
+
+/** The steps back on Windows, for PowerShell. */
+function windowsRecoverySteps(attempt: UpdateAttempt, recovery: UpdateRecovery) {
+  const restore = (copy: string) => `       ${windowsRestoreCommand(copy, recovery.databasePath)}`;
+  return [
+    [
+      "Stop the service and wait until the server has ended, and stop here if that fails:",
+      // An update that ended early may have left either version running.
+      `       ${windowsStopCommand(recovery.executable, recovery.previousExecutable)}`,
+    ].join("\n"),
+    recovery.backupPath === null
+      ? [
+          `Look for a database copy that finished since, one dated after ${attempt.startedAt} whose name ends in a number:`,
+          `       Get-ChildItem ${powerShellQuote(`${recovery.databasePath}.pre-migration-v*`)} | Format-List FullName, LastWriteTimeUtc`,
+          "     If there is none, go to the next step. If there is one, restore it, and stop here if that fails:",
+          restore("<that copy>"),
+        ].join("\n")
+      : [
+          `Restore the database copy taken before Noli ${attempt.to} migrated it, and stop here if that fails:`,
+          restore(recovery.backupPath),
+        ].join("\n"),
+    `Switch back and restart: & ${powerShellQuote(recovery.previousExecutable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
+  ];
+}
+
+const semverOrder = (a: string, b: string) => {
+  try {
+    return compareVersions(a, b);
+  } catch {
+    return 0;
+  }
+};
+
+/** Windows records going back as well, since the task and `current` change one after the other. */
+const goesBack = (attempt: UpdateAttempt) => semverOrder(attempt.to, attempt.from) < 0;
 
 /** What went wrong with an unresolved attempt, and the steps out of it. */
-function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery): string {
+function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery, cause?: unknown): string {
+  const windows = recovery.platform === "win32";
+  if (goesBack(attempt)) {
+    return [
+      `Going back from Noli ${attempt.from} to ${attempt.to} was interrupted before it finished (attempt ${attempt.attemptId}).`,
+      windowsRestoreAdvice({
+        older: attempt.to,
+        database: recovery.databasePath,
+        executables: [recovery.previousExecutable, recovery.executable],
+      }),
+      `To finish it, in PowerShell: & ${powerShellQuote(recovery.executable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
+      "To stay on the version that is installed as the current one: noli update --resolve",
+    ].join("\n");
+  }
   const launchd = recovery.platform === "darwin";
   const database = recovery.databasePath;
   const dropWal = `       rm -f ${shellQuote(`${database}-wal`)} ${shellQuote(`${database}-shm`)}`;
-  const steps = [
+  const unixSteps = () => [
     `Stop the service: ${launchd ? "launchctl bootout gui/$(id -u)/codes.noli.server" : "systemctl --user stop noli.service"}`,
     ...(recovery.backupPath === null
       ? [
@@ -140,24 +236,33 @@ function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery): string 
   return [
     attempt.phase === "interrupted"
       ? `The update from Noli ${attempt.from} to ${attempt.to} was interrupted before it finished (attempt ${attempt.attemptId}).`
-      : `Noli ${attempt.to} did not come up healthy after the update from ${attempt.from} (attempt ${attempt.attemptId}).`,
+      : cause instanceof Error
+        ? `The update from Noli ${attempt.from} to ${attempt.to} could not restart the service (attempt ${attempt.attemptId}). ${cause.message}`
+        : `Noli ${attempt.to} did not come up healthy after the update from ${attempt.from} (attempt ${attempt.attemptId}).`,
     `Noli did not roll back by itself, because ${attempt.to} may already have migrated your data.`,
     ...(recovery.backupPath === null
       ? [`No database copy from this update has finished yet.`]
       : []),
     "",
-    `To go back to ${attempt.from}:`,
-    ...steps.map((step, index) => `  ${index + 1}. ${step}`),
+    `To go back to ${attempt.from}${windows ? ", in PowerShell" : ""}:`,
+    ...(windows ? windowsRecoverySteps(attempt, recovery) : unixSteps()).map(
+      (step, index) => `  ${index + 1}. ${step}`,
+    ),
     `To keep ${attempt.to} and clear this attempt: noli update --resolve`,
-    `Logs: ${launchd ? "~/Library/Logs/codes.noli.server.log" : "journalctl --user -u noli"}`,
+    windows
+      ? `To see why it does not start: & ${powerShellQuote(recovery.executable)} serve`
+      : `Logs: ${launchd ? "~/Library/Logs/codes.noli.server.log" : "journalctl --user -u noli"}`,
   ].join("\n");
 }
 
 class HeadlessUpdateNotInstalledError extends Schema.TaggedError<HeadlessUpdateNotInstalledError>()(
   "HeadlessUpdateNotInstalledError",
-  { executablePath: Schema.String },
+  { executablePath: Schema.String, windows: Schema.Boolean },
 ) {
   override get message(): string {
+    if (this.windows) {
+      return `This noli runs from ${this.executablePath}, not from an install under %USERPROFILE%\\.local\\lib\\noli, so it cannot update itself. Unpack the latest release from ${RELEASES_URL} and run its noli.exe install once.`;
+    }
     return `This noli runs from ${this.executablePath}, not from an install under ~/.local/lib/noli, so it cannot update itself. Get the latest release from ${RELEASES_URL}`;
   }
 }
@@ -173,9 +278,14 @@ class HeadlessUpdatePackagedError extends Schema.TaggedError<HeadlessUpdatePacka
 
 class HeadlessUpdateNotCurrentError extends Schema.TaggedError<HeadlessUpdateNotCurrentError>()(
   "HeadlessUpdateNotCurrentError",
-  { version: Schema.String, current: Schema.NullOr(Schema.String) },
+  { version: Schema.String, current: Schema.NullOr(Schema.String), windows: Schema.Boolean },
 ) {
   override get message(): string {
+    if (this.windows) {
+      return this.current === null
+        ? `%USERPROFILE%\\.local\\lib\\noli\\current is missing. Run noli.exe install from the Noli ${this.version} folder, then update.`
+        : `This is Noli ${this.version}, but %USERPROFILE%\\.local\\lib\\noli\\current is ${this.current}. Run %USERPROFILE%\\.local\\bin\\noli.cmd update instead.`;
+    }
     return this.current === null
       ? `~/.local/lib/noli/current is missing. Run install.sh from the Noli ${this.version} folder, then update.`
       : `This is Noli ${this.version}, but ~/.local/lib/noli/current is ${this.current}. Run ~/.local/bin/noli update instead.`;
@@ -243,6 +353,15 @@ const feedFailure = (cause: unknown) =>
           cause,
         });
 
+class HeadlessUpdateManagedError extends Schema.TaggedError<HeadlessUpdateManagedError>()(
+  "HeadlessUpdateManagedError",
+  { organization: Schema.String },
+) {
+  override get message(): string {
+    return `${this.organization} manages Noli updates on this machine. Ask your administrator for the new version.`;
+  }
+}
+
 class HeadlessUpdateNoPackageError extends Schema.TaggedError<HeadlessUpdateNoPackageError>()(
   "HeadlessUpdateNoPackageError",
   { version: Schema.String, releaseUrl: Schema.String },
@@ -270,39 +389,6 @@ class HeadlessUpdateArchiveError extends Schema.TaggedError<HeadlessUpdateArchiv
   }
 }
 
-class HeadlessUpdateVersionError extends Schema.TaggedError<HeadlessUpdateVersionError>()(
-  "HeadlessUpdateVersionError",
-  {
-    expected: Schema.String,
-    reported: Schema.NullOr(Schema.String),
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return this.reported === null
-      ? `The downloaded Noli ${this.expected} did not run on this machine. Nothing was changed.`
-      : `The downloaded Noli reports "${this.reported}", not "noli v${this.expected}". Nothing was changed.`;
-  }
-}
-
-class HeadlessUpdateOccupiedError extends Schema.TaggedError<HeadlessUpdateOccupiedError>()(
-  "HeadlessUpdateOccupiedError",
-  { path: Schema.String },
-) {
-  override get message(): string {
-    return `${this.path} exists and is not a Noli version folder. Move it away, then update again.`;
-  }
-}
-
-class HeadlessUpdateBusyError extends Schema.TaggedError<HeadlessUpdateBusyError>()(
-  "HeadlessUpdateBusyError",
-  { pid: Schema.NullOr(Schema.Int) },
-) {
-  override get message(): string {
-    return `An update is already running${this.pid === null ? "" : ` (noli update, process ${this.pid})`}. Wait for it to finish.`;
-  }
-}
-
 class HeadlessUpdateUnresolvedError extends Schema.TaggedError<HeadlessUpdateUnresolvedError>()(
   "HeadlessUpdateUnresolvedError",
   { attempt: UpdateAttempt, recovery: UpdateRecovery },
@@ -322,7 +408,7 @@ class HeadlessUpdateHealthError extends Schema.TaggedError<HeadlessUpdateHealthE
   },
 ) {
   override get message(): string {
-    return recoveryText(this.attempt, this.recovery);
+    return recoveryText(this.attempt, this.recovery, this.cause);
   }
 }
 
@@ -331,7 +417,7 @@ class HeadlessUpdateNoPreviousError extends Schema.TaggedError<HeadlessUpdateNoP
   {},
 ) {
   override get message(): string {
-    return "No previous Noli version is installed under ~/.local/lib/noli to roll back to.";
+    return "No previous Noli version is installed to roll back to.";
   }
 }
 
@@ -340,7 +426,8 @@ class HeadlessUpdateServiceError extends Schema.TaggedError<HeadlessUpdateServic
   { version: Schema.String, cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return `Switched to Noli ${this.version}, but the service did not restart. Run: noli service install`;
+    const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
+    return `Switched to Noli ${this.version}, but the service did not restart.${reason} Run: noli service install`;
   }
 }
 
@@ -353,12 +440,14 @@ class HeadlessUpdateNotHealthyError extends Schema.TaggedError<HeadlessUpdateNot
   }
 }
 
-class HeadlessUpdateFileError extends Schema.TaggedError<HeadlessUpdateFileError>()(
-  "HeadlessUpdateFileError",
-  { operation: Schema.String, path: Schema.String, cause: Schema.Defect() },
+/** Windows only: the update went back to the old version, which still runs. */
+class HeadlessUpdateTaskError extends Schema.TaggedError<HeadlessUpdateTaskError>()(
+  "HeadlessUpdateTaskError",
+  { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return `Could not ${this.operation} ${this.path}.`;
+    const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
+    return `Could not change the Noli service.${reason} Nothing was changed. If you installed the service from a window with administrator rights, run noli service uninstall in one, then noli service install in a normal one.`;
   }
 }
 
@@ -378,6 +467,7 @@ class HeadlessUpdateDetachError extends Schema.TaggedError<HeadlessUpdateDetachE
 }
 
 type HeadlessUpdateError =
+  | HeadlessUpdateManagedError
   | HeadlessUpdateNotInstalledError
   | HeadlessUpdatePackagedError
   | HeadlessUpdateNotCurrentError
@@ -386,15 +476,13 @@ type HeadlessUpdateError =
   | HeadlessUpdateNoPackageError
   | HeadlessUpdateVerifyError
   | HeadlessUpdateArchiveError
-  | HeadlessUpdateVersionError
-  | HeadlessUpdateOccupiedError
-  | HeadlessUpdateBusyError
+  | VersionFoldersError
   | HeadlessUpdateUnresolvedError
   | HeadlessUpdateHealthError
   | HeadlessUpdateNoPreviousError
   | HeadlessUpdateServiceError
   | HeadlessUpdateNotHealthyError
-  | HeadlessUpdateFileError
+  | HeadlessUpdateTaskError
   | HeadlessUpdateDetachError;
 
 interface UpdateStatus {
@@ -452,6 +540,11 @@ export class HeadlessUpdate extends Context.Service<
      */
     readonly meshStatus: Effect.Effect<MeshUpdateStatus>;
     /**
+     * `meshStatus` for someone who asked to look now (`?check=1`): starts a release check unless
+     * one runs or just ended, and answers without waiting for it.
+     */
+    readonly meshCheck: Effect.Effect<MeshUpdateStatus>;
+    /**
      * Starts `noli update --yes` outside the service's process tree, which a restart kills, and
      * answers as soon as it runs. A running update is answered as it is, not started twice.
      * With `release`, only that version: another offer by then is answered and nothing starts.
@@ -496,6 +589,13 @@ async function downloadPayload(input: {
 
 const EnvironmentVersion = Schema.Struct({ serverVersion: Schema.String });
 
+interface UpdateOptions extends HealthOptions {
+  /** Runs when a release check has ended and its answer can be read. */
+  readonly onCheckEnded?: Effect.Effect<void>;
+  /** For the Windows release qualification, which ends an update between its steps. */
+  readonly qualify?: (after: "switched" | "registered" | "back") => Effect.Effect<void>;
+}
+
 interface HealthOptions {
   readonly healthTimeout: Duration.Input;
   readonly healthInterval: Duration.Input;
@@ -518,7 +618,7 @@ export const waitForServerVersion = Effect.fn("HeadlessUpdate.waitForServerVersi
   }).pipe(Effect.timeoutOrElse({ duration: STARTUP_LIMIT, orElse: () => Effect.succeed(false) }));
 });
 
-const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions) {
+const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -533,58 +633,31 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
   const uid = yield* HostProcess.UserId;
   // Only a server has it; `noli update` runs without one.
   const desktopApp = yield* Effect.serviceOption(DesktopTelemetryReceiver.DesktopTelemetryReceiver);
+  const scope = yield* Scope.Scope;
+  const { document: policy } = yield* ManagedPolicy.ManagedPolicy;
+  const updatesOff = policy?.limits?.updates?.mode === "off";
+  const assertAllowed =
+    policy !== undefined && updatesOff
+      ? Effect.fail(new HeadlessUpdateManagedError({ organization: policy.organization }))
+      : Effect.void;
 
-  const libDir = path.join(homeDir, ".local", "lib", "noli");
-  const currentLink = path.join(libDir, "current");
+  const folders = yield* makeVersionFolders;
+  const { libDir, windows } = folders;
   const attemptPath = path.join(libDir, ATTEMPT_FILE);
-  const lockPath = path.join(libDir, LOCK_FILE);
-
-  const fileError = (operation: string, filePath: string) => (cause: unknown) =>
-    new HeadlessUpdateFileError({ operation, path: filePath, cause });
 
   /** The running version, when this executable is `~/.local/lib/noli/<version>/noli`. */
   const runningVersion = Effect.gen(function* () {
-    const realLib = yield* fs.realPath(libDir).pipe(Effect.option);
     const executable = yield* fs
       .realPath(executablePath)
       .pipe(Effect.orElseSucceed(() => executablePath));
     if (UserService.isPackageExecutable(executable)) {
       return yield* new HeadlessUpdatePackagedError({ executablePath: executable });
     }
-    const parts = Option.isSome(realLib)
-      ? path.relative(realLib.value, executable).split(path.sep)
-      : [];
-    const [version, name] = parts;
-    if (
-      parts.length !== 2 ||
-      name !== "noli" ||
-      version === undefined ||
-      !VERSION_NAME.test(version)
-    ) {
-      return yield* new HeadlessUpdateNotInstalledError({ executablePath: executable });
+    const version = yield* folders.versionOf(executable);
+    if (version === null) {
+      return yield* new HeadlessUpdateNotInstalledError({ executablePath: executable, windows });
     }
     return version;
-  });
-
-  const readCurrent = fs.readLink(currentLink).pipe(Effect.option, Effect.map(Option.getOrNull));
-
-  /** A folder `install.sh` or this updater wrote, never an unrelated one that sits here. */
-  const isInstalledVersion = Effect.fn("HeadlessUpdate.isInstalledVersion")(function* (
-    name: string,
-  ) {
-    if (!VERSION_NAME.test(name)) return false;
-    const dir = path.join(libDir, name);
-    if (Option.isSome(yield* fs.readLink(dir).pipe(Effect.option))) return false;
-    const info = yield* fs.stat(dir).pipe(Effect.option);
-    if (Option.isNone(info) || info.value.type !== "Directory") return false;
-    const has = (file: string) =>
-      fs.exists(path.join(dir, file)).pipe(Effect.orElseSucceed(() => false));
-    return (yield* has("noli")) && (yield* has("install.sh"));
-  });
-
-  const installedVersions = Effect.gen(function* () {
-    const names = yield* fs.readDirectory(libDir).pipe(Effect.orElseSucceed(() => []));
-    return yield* Effect.filter(names, isInstalledVersion);
   });
 
   const writeAttempt = Effect.fn("HeadlessUpdate.writeAttempt")(
@@ -604,6 +677,12 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     .remove(attemptPath, { force: true })
     .pipe(Effect.mapError(fileError("remove", attemptPath)));
 
+  const updaterRuns = ({ pid, updatedAt }: UpdateAttempt) =>
+    folders.stillRuns(
+      pid,
+      Option.match(DateTime.make(updatedAt), { onNone: () => 0, onSome: DateTime.toEpochMillis }),
+    );
+
   /** The attempt on disk; an unfinished one whose process is gone becomes `interrupted`. */
   const readAttempt = Effect.gen(function* () {
     const text = yield* fs.readFileString(attemptPath).pipe(
@@ -619,65 +698,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       Effect.mapError(fileError("read", attemptPath)),
     );
     if (attempt.phase === "health_failed" || attempt.phase === "interrupted") return attempt;
-    if (attempt.pid !== process.pid && isProcessAlive(attempt.pid)) {
+    if (attempt.pid !== process.pid && updaterRuns(attempt)) {
       return yield* new HeadlessUpdateBusyError({ pid: attempt.pid });
     }
     return yield* writeAttempt({ ...attempt, phase: "interrupted" });
   });
-
-  /** The update lock, when the process holding it still runs. */
-  const lockHolder = fs.readFileString(lockPath).pipe(
-    Effect.option,
-    Effect.map((text) =>
-      Option.flatMap(text, decodeLock).pipe(Option.filter((lock) => isProcessAlive(lock.pid))),
-    ),
-  );
-
-  const takeLock = Effect.fn("HeadlessUpdate.takeLock")(function* (to: string) {
-    const contents = `${encodeLock({ pid: process.pid, to })}\n`;
-    // A lock whose process is gone was left by a crash, and is replaced once.
-    for (const replaced of [false, true]) {
-      const created = yield* fs
-        .writeFileString(lockPath, contents, { flag: "wx", mode: 0o600 })
-        .pipe(
-          Effect.as(true),
-          Effect.catchIf(
-            (error) => error.reason._tag === "AlreadyExists",
-            () => Effect.succeed(false),
-          ),
-          Effect.mapError(fileError("lock", lockPath)),
-        );
-      if (created) return;
-      const holder = yield* lockHolder;
-      if (Option.isSome(holder) || replaced) {
-        return yield* new HeadlessUpdateBusyError({
-          pid: Option.match(holder, { onNone: () => null, onSome: (lock) => lock.pid }),
-        });
-      }
-      yield* fs
-        .remove(lockPath, { force: true })
-        .pipe(Effect.mapError(fileError("remove", lockPath)));
-    }
-  });
-
-  /** Removes the lock only while it is still this process's own. */
-  const releaseLock = fs.readFileString(lockPath).pipe(
-    Effect.option,
-    Effect.flatMap((text) =>
-      Option.exists(Option.flatMap(text, decodeLock), (lock) => lock.pid === process.pid)
-        ? fs.remove(lockPath, { force: true })
-        : Effect.void,
-    ),
-    Effect.ignore,
-  );
-
-  /** One update or rollback at a time, held from the download through the health check. */
-  const withLock = <A, E, R>(to: string, effect: Effect.Effect<A, E, R>) =>
-    Effect.acquireUseRelease(
-      takeLock(to),
-      () => effect,
-      () => releaseLock,
-    );
 
   const recoveryFor = Effect.fn("HeadlessUpdate.recoveryFor")(function* (attempt: UpdateAttempt) {
     const directory = path.dirname(config.dbPath);
@@ -698,7 +723,8 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     }
     return {
       platform,
-      previousExecutable: path.join(libDir, attempt.from, "noli"),
+      previousExecutable: folders.executable(attempt.from),
+      executable: folders.executable(attempt.to),
       baseDir: config.baseDir,
       databasePath: config.dbPath,
       backupPath,
@@ -710,20 +736,13 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       Effect.map((recovery) => new HeadlessUpdateUnresolvedError({ attempt, recovery })),
     );
 
-  const semverOrder = (a: string, b: string) => {
-    try {
-      return compareVersions(a, b);
-    } catch {
-      return 0;
-    }
-  };
-
   const previousVersion = Effect.fn("HeadlessUpdate.previousVersion")(function* (
     current: string | null,
     attempt: UpdateAttempt | null,
   ) {
-    const installed = yield* installedVersions;
-    if (attempt !== null && installed.includes(attempt.from)) return attempt.from;
+    const installed = yield* folders.installed;
+    const before = attempt === null ? null : goesBack(attempt) ? attempt.to : attempt.from;
+    if (before !== null && installed.includes(before)) return before;
     return (
       installed
         .filter((name) => current === null || semverOrder(name, current) < 0)
@@ -732,21 +751,23 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     );
   });
 
-  /** rename(2) replaces the link in one step, so `current` never goes missing. */
-  const swapCurrent = Effect.fn("HeadlessUpdate.swapCurrent")(
-    function* (version: string) {
-      const next = path.join(libDir, `.current.${process.pid}`);
-      yield* fs.remove(next, { force: true });
-      yield* fs.symlink(version, next);
-      yield* fs.rename(next, currentLink);
-    },
-    Effect.mapError(fileError("switch", currentLink)),
-  );
+  // Windows must not take a failed look for "no service": the task would keep the old version's path.
+  const serviceManaged =
+    userService.task === undefined
+      ? userService.status.pipe(
+          Effect.map((status) => status.unit === "managed"),
+          Effect.orElseSucceed(() => false),
+        )
+      : userService.task.managed.pipe(
+          Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })),
+        );
+  const serviceInstalled = serviceManaged.pipe(Effect.orElseSucceed(() => false));
 
-  const serviceInstalled = userService.status.pipe(
-    Effect.map((status) => status.unit === "managed"),
-    Effect.orElseSucceed(() => false),
-  );
+  /** Where the task and `current` can name two versions, one that runs is not enough to be done. */
+  const followsCurrent = (version: string) =>
+    windows
+      ? folders.readCurrent.pipe(Effect.map((current) => current === version))
+      : Effect.succeed(true);
 
   const reportsVersion = Effect.fn("HeadlessUpdate.reportsVersion")(
     function* (version: string) {
@@ -781,7 +802,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
    */
   const openAttempt = Effect.gen(function* () {
     const attempt = yield* readAttempt;
-    return attempt !== null && (yield* reportsVersion(attempt.to)) ? null : attempt;
+    const over =
+      attempt !== null &&
+      (yield* followsCurrent(attempt.to)) &&
+      (yield* reportsVersion(attempt.to));
+    return over ? null : attempt;
   });
 
   /** Records `health_failed` and fails with the steps out of it. */
@@ -798,75 +823,16 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     });
   });
 
-  /** Keeps `keep` and removes every other version folder; a failure only leaves disk used. */
-  const prune = Effect.fn("HeadlessUpdate.prune")(function* (keep: ReadonlyArray<string>) {
-    const removed: Array<string> = [];
-    for (const name of yield* installedVersions) {
-      if (keep.includes(name)) continue;
-      const gone = yield* fs.remove(path.join(libDir, name), { recursive: true }).pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
-      if (gone) removed.push(name);
-    }
-    return removed;
-  });
-
   const configuredFeed = (version: string) =>
     Effect.try({
       try: () => UpdateFeed.configuredFeed(version, environment),
       catch: feedFailure,
     });
 
-  const checkVersion = Effect.fn("HeadlessUpdate.checkVersion")(function* (
-    executable: string,
-    version: string,
-  ) {
-    const result = yield* runner
-      .run({
-        command: executable,
-        args: ["--version"],
-        env: { NO_COLOR: "1" },
-        timeout: Duration.seconds(30),
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) => new HeadlessUpdateVersionError({ expected: version, reported: null, cause }),
-        ),
-      );
-    const reported = result.stdout.trim();
-    if (result.code !== 0 || reported !== `noli v${version}`) {
-      return yield* new HeadlessUpdateVersionError({ expected: version, reported });
-    }
-  });
-
-  /** Moves the verified folder to `<version>`, replacing a folder an earlier update left. */
-  const placeVersion = Effect.fn("HeadlessUpdate.placeVersion")(function* (
-    unpacked: string,
-    version: string,
-  ) {
-    const versionDir = path.join(libDir, version);
-    const occupied = yield* fs
-      .exists(versionDir)
-      .pipe(Effect.mapError(fileError("inspect", versionDir)));
-    if (!occupied) {
-      return yield* fs
-        .rename(unpacked, versionDir)
-        .pipe(Effect.mapError(fileError("place", versionDir)));
-    }
-    if (!(yield* isInstalledVersion(version))) {
-      return yield* new HeadlessUpdateOccupiedError({ path: versionDir });
-    }
-    const aside = path.join(libDir, `.replaced-${version}.${process.pid}`);
-    yield* fs.rename(versionDir, aside).pipe(Effect.mapError(fileError("replace", versionDir)));
-    yield* fs.rename(unpacked, versionDir).pipe(Effect.mapError(fileError("place", versionDir)));
-    yield* fs.remove(aside, { recursive: true }).pipe(Effect.ignore);
-  });
-
   const status: HeadlessUpdate["Service"]["status"] = Effect.gen(function* () {
     const version = yield* runningVersion;
     const attempt = yield* openAttempt;
-    const previous = yield* previousVersion((yield* readCurrent) ?? version, attempt);
+    const previous = yield* previousVersion((yield* folders.readCurrent) ?? version, attempt);
     const unresolvedError = attempt === null ? null : yield* unresolved(attempt);
     return { libDir, version, attempt, unresolved: unresolvedError, previous };
   }).pipe(Effect.withSpan("HeadlessUpdate.status"));
@@ -886,12 +852,27 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     };
   });
 
-  const check: HeadlessUpdate["Service"]["check"] = runningVersion.pipe(
+  const check: HeadlessUpdate["Service"]["check"] = assertAllowed.pipe(
+    Effect.andThen(runningVersion),
     Effect.flatMap(discover),
     Effect.withSpan("HeadlessUpdate.check"),
   );
 
   // Untraced: it runs inside `install`'s span, under the lock.
+  const newAttempt = Effect.fnUntraced(function* (from: string, to: string) {
+    const startedAt = DateTime.formatIso(yield* DateTime.now);
+    return yield* writeAttempt({
+      schema: 1,
+      attemptId: NodeCrypto.randomUUID(),
+      from,
+      to,
+      phase: "swapping",
+      pid: process.pid,
+      startedAt,
+      updatedAt: startedAt,
+    });
+  });
+
   const installLocked = Effect.fnUntraced(function* (
     from: string,
     offer: UpdateOffer,
@@ -904,9 +885,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       return yield* blocked;
     }
     yield* clearAttempt;
-    const current = yield* readCurrent;
+    const current = yield* folders.readCurrent;
     if (current !== from) {
-      return yield* new HeadlessUpdateNotCurrentError({ version: from, current });
+      return yield* new HeadlessUpdateNotCurrentError({ version: from, current, windows });
     }
     const payload = offer.payload;
     if (payload === null) {
@@ -920,7 +901,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     const feed = yield* configuredFeed(from);
     const partial = path.join(libDir, `${to}.partial`);
     const archive = path.join(partial, payload.platform.name);
-    const top = payload.platform.name.slice(0, -ARCHIVE_SUFFIX.length);
+    const top = payload.platform.name.slice(0, windows ? -".zip".length : -".tar.gz".length);
 
     yield* Effect.gen(function* () {
       yield* fs.remove(partial, { recursive: true, force: true });
@@ -944,34 +925,46 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       });
       yield* onStep("unpack");
       const unpacked = yield* Effect.tryPromise({
-        try: () => extractUpdateArchive(archive, partial, (name) => name === top),
+        try: () =>
+          windows
+            ? extractUpdateZip(archive, partial, (name) => name === top, WINDOWS_ARCHIVE_LIMITS)
+            : extractUpdateArchive(archive, partial, (name) => name === top),
         catch: (cause) =>
           isUpdateArchiveError(cause)
             ? new HeadlessUpdateArchiveError({ code: cause.code, entry: cause.path, cause })
             : new HeadlessUpdateFileError({ operation: "unpack", path: archive, cause }),
       });
-      yield* checkVersion(path.join(unpacked, "noli"), to);
-      yield* placeVersion(unpacked, to);
+      yield* checkVersion(path.join(unpacked, folders.program), to).pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, runner),
+      );
+      yield* folders.place(unpacked, to);
     }).pipe(
       Effect.ensuring(fs.remove(partial, { recursive: true, force: true }).pipe(Effect.ignore)),
     );
 
-    const startedAt = DateTime.formatIso(yield* DateTime.now);
-    const swapping = yield* writeAttempt({
-      schema: 1,
-      attemptId: NodeCrypto.randomUUID(),
-      from,
-      to,
-      phase: "swapping",
-      pid: process.pid,
-      startedAt,
-      updatedAt: startedAt,
-    });
+    const service = yield* serviceManaged;
+    const swapping = yield* newAttempt(from, to);
     yield* onStep("switch");
-    yield* swapCurrent(to);
-    if (!(yield* serviceInstalled)) {
+    yield* folders.switchTo(to);
+    yield* options.qualify?.("switched") ?? Effect.void;
+    if (!service) {
       yield* clearAttempt;
-      return { from, to, restarted: false, removed: yield* prune([from, to]) };
+      return { from, to, restarted: false, removed: yield* folders.prune([from, to]) };
+    }
+    if (userService.task !== undefined) {
+      yield* userService.task
+        .register(folders.executable(to))
+        .pipe(
+          Effect.catch((cause) =>
+            folders
+              .switchTo(from)
+              .pipe(
+                Effect.andThen(clearAttempt),
+                Effect.andThen(new HeadlessUpdateTaskError({ cause })),
+              ),
+          ),
+        );
+      yield* options.qualify?.("registered") ?? Effect.void;
     }
 
     const restarting = yield* writeAttempt({ ...swapping, phase: "restarting" });
@@ -981,15 +974,16 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     yield* onStep("health");
     if (!(yield* waitForVersion(to))) return yield* healthFailed(checking);
     yield* clearAttempt;
-    return { from, to, restarted: true, removed: yield* prune([from, to]) };
+    return { from, to, restarted: true, removed: yield* folders.prune([from, to]) };
   });
 
   const install = Effect.fn("HeadlessUpdate.install")(function* (
     offer: UpdateOffer,
     onStep: (step: UpdateStep) => Effect.Effect<void>,
   ) {
+    yield* assertAllowed;
     const from = yield* runningVersion;
-    return yield* withLock(offer.version, installLocked(from, offer, onStep));
+    return yield* folders.withLock(offer.version, installLocked(from, offer, onStep));
   });
 
   const rollback = Effect.fn("HeadlessUpdate.rollback")(function* (
@@ -997,22 +991,46 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
   ) {
     const running = yield* runningVersion;
     const attempt = yield* readAttempt;
-    const from = (yield* readCurrent) ?? running;
+    const from = (yield* folders.readCurrent) ?? running;
     const to = yield* previousVersion(from, attempt);
     if (to === null) return yield* new HeadlessUpdateNoPreviousError();
     yield* Effect.annotateCurrentSpan({ from, to });
-    return yield* withLock(
+    return yield* folders.withLock(
       to,
       Effect.gen(function* () {
+        const service = yield* serviceManaged;
+        const task = service ? userService.task : undefined;
         yield* onStep("switch");
-        yield* swapCurrent(to);
-        yield* clearAttempt;
-        if (!(yield* serviceInstalled)) return { from, to, restarted: false };
+        if (task !== undefined) {
+          // Kept until the task and `current` name the same version and the old server has ended.
+          // Also over a failed update's: the newer server, still up, would call that one over.
+          const left =
+            from !== to || attempt === null
+              ? from
+              : attempt.from === to
+                ? attempt.to
+                : attempt.from;
+          yield* newAttempt(left, to);
+          yield* task
+            .register(folders.executable(to))
+            .pipe(
+              Effect.catch((cause) =>
+                (attempt === null ? clearAttempt : writeAttempt(attempt)).pipe(
+                  Effect.andThen(new HeadlessUpdateTaskError({ cause })),
+                ),
+              ),
+            );
+          yield* options.qualify?.("back") ?? Effect.void;
+        }
+        yield* folders.switchTo(to);
+        if (task === undefined) yield* clearAttempt;
+        if (!service) return { from, to, restarted: false };
         yield* onStep("restart");
         // Install, not restart: after `launchctl bootout` the agent must be bootstrapped again.
-        yield* userService.install.pipe(
+        yield* (task === undefined ? userService.install : userService.restart).pipe(
           Effect.mapError((cause) => new HeadlessUpdateServiceError({ version: to, cause })),
         );
+        if (task !== undefined) yield* clearAttempt;
         yield* onStep("health");
         if (!(yield* waitForVersion(to))) {
           return yield* new HeadlessUpdateNotHealthyError({ version: to });
@@ -1028,44 +1046,140 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     const attempt = readAttempt.pipe(
       Effect.catchTags({ HeadlessUpdateFileError: () => Effect.succeed(null) }),
     );
-    return yield* withLock(
+    return yield* folders.withLock(
       running,
-      Effect.tap(attempt, () => clearAttempt),
+      Effect.gen(function* () {
+        const cleared = yield* attempt;
+        if (userService.task !== undefined && (yield* serviceManaged)) {
+          const current = yield* folders.readCurrent;
+          if (current === null) {
+            return yield* new HeadlessUpdateNotCurrentError({ version: running, current, windows });
+          }
+          yield* userService.task
+            .register(folders.executable(current))
+            .pipe(Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })));
+        }
+        yield* clearAttempt;
+        return cleared;
+      }),
     );
   }).pipe(Effect.withSpan("HeadlessUpdate.resolve"));
 
-  let offerCache: { readonly until: number; readonly offer: UpdateOffer | null } | undefined;
+  /** What the release checks last found. A failed one keeps the offer and time before it. */
+  let known:
+    | {
+        readonly offer: UpdateOffer | null;
+        readonly checkedAt: number | undefined;
+        readonly endedAt: number;
+        readonly until: number;
+        readonly error: MeshUpdateStatus["checkError"];
+      }
+    | undefined;
+  /** The one check that runs. `asked` once someone asked for it and follows it by asking again. */
+  let checking: { readonly done: Deferred.Deferred<void>; asked: boolean } | undefined;
   /** The update this server started; it restarts, and forgets it, once the update switches. */
   let requested: { readonly to: string; readonly at: number; locked: boolean } | undefined;
   /** The install the desktop app was asked for, and what it had said before that. */
   let desktopRequest:
     | { to: string; at: number; before: DesktopAppUpdateStatus | undefined }
     | undefined;
+  /** The check the desktop app was asked for, and what it had said before that. */
+  let desktopCheck:
+    | { readonly at: number; readonly before: DesktopAppUpdateStatus; readonly sent: boolean }
+    | undefined;
   const startPermit = yield* Semaphore.make(1);
 
-  /**
-   * Asking for a status costs no release check while an earlier answer is fresh. It compares
-   * against this build's version, so a server that cannot update itself still names the release.
-   */
-  const cachedOffer = Effect.gen(function* () {
+  // It compares against this build's version, so a server that cannot update itself still names
+  // the release.
+  const releaseCheck = Effect.gen(function* () {
+    const found = yield* Effect.result(discover(packageJson.version));
     const now = yield* Clock.currentTimeMillis;
-    if (offerCache !== undefined && now < offerCache.until) return offerCache.offer;
-    const found = yield* discover(packageJson.version).pipe(Effect.option);
-    offerCache = {
-      until: now + (Option.isSome(found) ? OFFER_TTL_MS : OFFER_RETRY_MS),
-      offer: Option.getOrNull(found),
+    if (Result.isSuccess(found)) {
+      const until = now + OFFER_TTL_MS;
+      known = { offer: found.success, checkedAt: now, endedAt: now, until, error: undefined };
+      return;
+    }
+    const { failure } = found;
+    const feed = failure._tag === "HeadlessUpdateFeedError" ? failure : null;
+    const wait = Math.min(feed?.retryAfterMs ?? 0, MAX_RETRY_AFTER_MS);
+    known = {
+      offer: known?.offer ?? null,
+      checkedAt: known?.checkedAt,
+      endedAt: now,
+      until: now + Math.max(OFFER_RETRY_MS, wait),
+      error: {
+        code: feed === null ? "refused" : UpdateFeed.checkFailureCode(feed.code),
+        ...(wait > 0 ? { retryAt: now + wait } : {}),
+      },
     };
-    return offerCache.offer;
   });
-  const offered = cachedOffer.pipe(
-    Effect.map((offer) => (offer?.payload ? { offer: { version: offer.version } } : {})),
-  );
+
+  /** Runs in the server's scope: a caller that goes away does not end it for the others. */
+  const startCheck = (asked: boolean) =>
+    Effect.suspend(() => {
+      // Two callers can get here at once; nothing yields between this look and the claim below.
+      if (checking !== undefined) {
+        checking.asked ||= asked;
+        return Effect.void;
+      }
+      const done = Deferred.makeUnsafe<void>();
+      checking = { done, asked };
+      return releaseCheck.pipe(
+        Effect.interruptible,
+        Effect.ensuring(
+          Effect.suspend(() => {
+            checking = undefined;
+            return Deferred.succeed(done, undefined);
+          }),
+        ),
+        Effect.andThen(options.onCheckEnded ?? Effect.void),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+    }).pipe(Effect.uninterruptible);
+
+  const checkedRecently = (
+    now: number,
+    endedAt: number | null | undefined,
+    retryAt: number | null | undefined,
+  ) =>
+    // A clock set back since then says nothing about how long ago it was.
+    typeof endedAt === "number" &&
+    now >= endedAt &&
+    (now - endedAt < CHECK_GAP_MS || (typeof retryAt === "number" && now < retryAt));
+
+  const requestCheck = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const recent = checkedRecently(now, known?.endedAt, known?.error?.retryAt);
+    if (checking !== undefined || !recent) yield* startCheck(true);
+  });
+
+  /**
+   * The release checks as a status shows them. An answer that is still fresh costs none. A stale
+   * one waits for a new check, which older controllers need: they do not ask again soon. While a
+   * check someone asked for runs, nobody waits.
+   */
+  const release = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    // Also when the clock was set back since: `until` then says nothing.
+    const stale = known === undefined || now >= known.until || now < known.endedAt;
+    if (checking === undefined && stale) yield* startCheck(false);
+    if (checking !== undefined && !checking.asked) yield* Deferred.await(checking.done);
+    return {
+      offer: known?.offer ?? null,
+      fields: {
+        checking: checking !== undefined,
+        ...(known?.checkedAt === undefined ? {} : { checkedAt: known.checkedAt }),
+        ...(known?.error === undefined ? {} : { checkError: known.error }),
+      },
+    };
+  });
 
   const storedAttempt = fs
     .readFileString(attemptPath)
     .pipe(Effect.option, Effect.map(Option.flatMap(decodeAttemptOption)));
-  const hasEnded = ({ phase, pid }: UpdateAttempt) =>
-    phase === "health_failed" || phase === "interrupted" || !isProcessAlive(pid);
+  const hasEnded = (attempt: UpdateAttempt) =>
+    attempt.phase === "health_failed" || attempt.phase === "interrupted" || !updaterRuns(attempt);
 
   /**
    * Finishes an ended attempt for the version this server runs, as its own updater would have.
@@ -1077,16 +1191,16 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     const over = storedAttempt.pipe(
       Effect.map(Option.filter((attempt) => hasEnded(attempt) && attempt.to === running)),
     );
-    if (Option.isNone(yield* over)) return;
-    yield* withLock(
+    if (Option.isNone(yield* over) || !(yield* followsCurrent(running))) return;
+    yield* folders.withLock(
       running,
       Effect.gen(function* () {
         const attempt = yield* over;
-        if (Option.isNone(attempt)) return;
+        if (Option.isNone(attempt) || !(yield* followsCurrent(running))) return;
         yield* clearAttempt;
         // `install.sh` may have switched to another version that waits for a restart.
-        if ((yield* readCurrent) !== running) return;
-        yield* prune([attempt.value.from, attempt.value.to]);
+        if ((yield* folders.readCurrent) !== running) return;
+        yield* folders.prune([attempt.value.from, attempt.value.to]);
       }),
     );
   }).pipe(Effect.ignore, Effect.withSpan("HeadlessUpdate.settleLateStart"));
@@ -1100,13 +1214,13 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     if (Option.isSome(attempt)) {
       const { phase, to } = attempt.value;
       const ended = hasEnded(attempt.value);
-      if (!ended || to !== running) {
+      if (!ended || to !== running || !(yield* followsCurrent(running))) {
         requested = undefined;
         return { phase: ended && phase !== "health_failed" ? "interrupted" : phase, to };
       }
     }
     // This server holds the lock only to settle an ended attempt; an update is its own process.
-    const holder = Option.filter(yield* lockHolder, (lock) => lock.pid !== process.pid);
+    const holder = Option.filter(yield* folders.lockHolder, (lock) => lock.pid !== process.pid);
     if (Option.isSome(holder)) {
       if (requested !== undefined) requested.locked = true;
       return { phase: "downloading", to: holder.value.to };
@@ -1119,20 +1233,34 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     };
   });
 
-  /** What the desktop app said last, or the install it was asked for and has not reported yet. */
+  /** The desktop app was asked for a check and has said nothing since. */
+  const awaitsDesktopCheck = (app: DesktopAppUpdateStatus, now: number) =>
+    desktopCheck?.before === app &&
+    desktopCheck.sent &&
+    now >= desktopCheck.at &&
+    now - desktopCheck.at < DESKTOP_CHECK_GRACE_MS;
+
+  /** What the desktop app said last, or what it was asked for and has not reported yet. */
   const desktopAppUpdate = Effect.gen(function* () {
     const said = Option.isNone(desktopApp)
       ? Option.none<DesktopAppUpdateStatus>()
       : yield* desktopApp.value.appUpdate;
     if (Option.isNone(said)) return null;
-    const app = said.value;
+    const now = yield* Clock.currentTimeMillis;
+    const awaited = awaitsDesktopCheck(said.value, now);
+    // Asked, and the app never reacted: what it said before is no answer to that.
+    const ignored = desktopCheck?.before === said.value && !awaited;
+    const app: DesktopAppUpdateStatus = {
+      ...said.value,
+      checking: said.value.checking || awaited,
+      ...(ignored ? { checkError: { code: "not_run", retryAt: null } } : {}),
+    };
     const asked = desktopRequest;
     if (asked === undefined) return app;
-    if ((app !== asked.before && app.attempt !== null) || app.offer !== asked.to) {
+    if ((said.value !== asked.before && app.attempt !== null) || app.offer !== asked.to) {
       desktopRequest = undefined;
       return app;
     }
-    const now = yield* Clock.currentTimeMillis;
     const phase = now - asked.at < START_GRACE_MS ? "starting" : "failed";
     return { ...app, attempt: { phase, to: asked.to } };
   });
@@ -1151,12 +1279,35 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     desktopRequest = { to, at: yield* Clock.currentTimeMillis, before };
   });
 
+  /** Asks the desktop app for a check, unless one runs, just ended, or GitHub said to wait. */
+  const askDesktopCheck = Effect.gen(function* () {
+    if (Option.isNone(desktopApp)) return yield* requestCheck;
+    const said = yield* desktopApp.value.appUpdate;
+    // Until its app says something, this server names the release from its own check.
+    if (Option.isNone(said)) return yield* requestCheck;
+    const app = said.value;
+    const now = yield* Clock.currentTimeMillis;
+    if (app.checking || awaitsDesktopCheck(app, now)) return;
+    if (checkedRecently(now, app.checkEndedAt, app.checkError?.retryAt)) return;
+    const sent = yield* Effect.result(desktopApp.value.checkAppUpdate);
+    desktopCheck = { at: now, before: app, sent: Result.isSuccess(sent) };
+  });
+
   const meshStatus: HeadlessUpdate["Service"]["meshStatus"] = Effect.gen(function* () {
-    const base = { v: 1, version: packageJson.version };
+    const base = { v: 1, version: packageJson.version, checking: false };
+    if (updatesOff) {
+      return { ...base, canUpdate: false, reason: "managed", checkError: { code: "off" } };
+    }
     // The controller shows why only when there is a newer release, so every refusal names it.
     const cannot = (reason: string) =>
-      offered.pipe(
-        Effect.map((offer): MeshUpdateStatus => ({ ...base, canUpdate: false, reason, ...offer })),
+      release.pipe(
+        Effect.map(({ offer, fields }): MeshUpdateStatus => ({
+          ...base,
+          canUpdate: false,
+          reason,
+          ...(offer === null ? {} : { offer: { version: offer.version } }),
+          ...fields,
+        })),
       );
     // The desktop app updates the server it bundles, and says how that stands.
     if (config.mode === "desktop") {
@@ -1167,6 +1318,16 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
         desktop: true,
         ...(app.offer === null ? {} : { offer: { version: app.offer } }),
         ...(app.attempt === null ? {} : { attempt: app.attempt }),
+        checking: app.checking,
+        ...(app.checkedAt === null ? {} : { checkedAt: app.checkedAt }),
+        ...(app.checkError === null
+          ? {}
+          : {
+              checkError: {
+                code: app.checkError.code,
+                ...(app.checkError.retryAt === null ? {} : { retryAt: app.checkError.retryAt }),
+              },
+            }),
       };
       if (app.attempt !== null && app.attempt.phase !== "failed") {
         return meshUpdateRunning({ ...known, canUpdate: true })
@@ -1177,8 +1338,8 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
         ? { ...known, canUpdate: true }
         : { ...known, canUpdate: false, reason: "desktop" };
     }
-    if (platform !== "linux" && platform !== "darwin") {
-      return { ...base, canUpdate: false, reason: "unsupported_platform" };
+    if (platform !== "linux" && platform !== "darwin" && !windows) {
+      return yield* cannot("unsupported_platform");
     }
     const running = yield* Effect.result(runningVersion);
     if (Result.isFailure(running)) {
@@ -1195,26 +1356,31 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
       return meshUpdateRunning(status) ? status : { ...(yield* cannot("unresolved")), attempt };
     }
     if (!(yield* serviceInstalled)) return yield* cannot("no_service");
+    const { offer, fields } = yield* release;
+    const packaged = offer === null || offer.payload !== null;
     return {
       ...base,
-      canUpdate: true,
+      ...(packaged ? { canUpdate: true } : { canUpdate: false, reason: "no_package" }),
       ...(attempt === null ? {} : { attempt }),
-      ...(yield* offered),
+      ...(offer === null ? {} : { offer: { version: offer.version } }),
+      ...fields,
     };
   }).pipe(Effect.withSpan("HeadlessUpdate.meshStatus"));
 
+  const meshCheck: HeadlessUpdate["Service"]["meshCheck"] = Effect.suspend(() => {
+    if (updatesOff) return Effect.void;
+    return config.mode === "desktop" ? askDesktopCheck : requestCheck;
+  }).pipe(Effect.andThen(meshStatus), Effect.withSpan("HeadlessUpdate.meshCheck"));
+
   /**
-   * systemd-run puts the update in a transient unit of its own. On macOS a one-shot job is
+   * On Linux systemd-run puts the update in a transient unit of its own. On macOS a one-shot job is
    * bootstrapped from a plist: `launchctl submit` keeps its job alive, so a failed update would
    * run again and again.
    */
   const detachCommand = Effect.fn("HeadlessUpdate.detachCommand")(function* (
     attemptId: string,
-    release: string,
+    programArguments: ReadonlyArray<string>,
   ) {
-    const noli = path.join(currentLink, "noli");
-    // The job does not inherit a NOLI_HOME set only on the service.
-    const homeArgs = ["--base-dir", config.baseDir];
     if (platform !== "darwin") {
       return {
         command: "systemd-run",
@@ -1224,12 +1390,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
           "--collect",
           "--quiet",
           "--",
-          noli,
-          "update",
-          "--yes",
-          "--release",
-          release,
-          ...homeArgs,
+          ...programArguments,
         ],
       };
     }
@@ -1255,7 +1416,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
           plistPath,
           UserService.renderLaunchdJob({
             label,
-            programArguments: [noli, "update", "--yes", "--release", release, ...homeArgs],
+            programArguments,
             environmentPath: environment.PATH ?? "/usr/bin:/bin",
             logPath: path.join(homeDir, "Library", "Logs", "codes.noli.update.log"),
           }),
@@ -1269,20 +1430,25 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     return { command: "launchctl", args: ["bootstrap", domain, plistPath] };
   });
 
-  const startUpdate = Effect.fnUntraced(function* (release: string | undefined) {
-    // The last try failed, perhaps because the release it named is no longer the latest.
-    if (requested !== undefined) offerCache = undefined;
-    const status = yield* meshStatus;
-    if (!status.canUpdate || meshUpdateRunning(status) || status.offer === undefined) {
-      return status;
+  /** Runs `noli update --yes` where a restart of the service does not end it. */
+  const detach = Effect.fnUntraced(function* (release: string) {
+    // The job does not inherit a NOLI_HOME set only on the service.
+    const update = ["update", "--yes", "--release", release, "--base-dir", config.baseDir];
+    if (userService.task !== undefined) {
+      const current = (yield* folders.readCurrent) ?? packageJson.version;
+      return yield* userService.task
+        .runOnce(folders.executable(current), update)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new HeadlessUpdateDetachError({ command: "schtasks", exitCode: null, cause }),
+          ),
+        );
     }
-    const to = status.offer.version;
-    if (release !== undefined && release !== to) return status;
-    if (status.desktop === true) {
-      yield* askDesktopApp(to);
-      return { ...status, attempt: { phase: "starting", to } };
-    }
-    const { command, args } = yield* detachCommand(NodeCrypto.randomUUID(), to);
+    const { command, args } = yield* detachCommand(NodeCrypto.randomUUID(), [
+      path.join(folders.currentPath, "noli"),
+      ...update,
+    ]);
     const result = yield* runner
       .run({ command, args, timeout: Duration.seconds(30) })
       .pipe(
@@ -1296,6 +1462,24 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
         exitCode: result.code === null ? null : Number(result.code),
       });
     }
+  });
+
+  const startUpdate = Effect.fnUntraced(function* (release: string | undefined) {
+    // The last try failed, perhaps because the release it named is no longer the latest.
+    if (requested !== undefined && known !== undefined) {
+      known = { ...known, until: known.error?.retryAt ?? 0 };
+    }
+    const status = yield* meshStatus;
+    if (!status.canUpdate || meshUpdateRunning(status) || status.offer === undefined) {
+      return status;
+    }
+    const to = status.offer.version;
+    if (release !== undefined && release !== to) return status;
+    if (status.desktop === true) {
+      yield* askDesktopApp(to);
+      return { ...status, attempt: { phase: "starting", to } };
+    }
+    yield* detach(to);
     requested = { to, at: yield* Clock.currentTimeMillis, locked: false };
     return { ...status, attempt: { phase: "starting", to } };
   });
@@ -1313,10 +1497,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: HealthOptions)
     resolve,
     settleLateStart,
     meshStatus,
+    meshCheck,
     startDetached,
   });
 });
 
 export const layer = (
-  options: HealthOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
+  options: UpdateOptions = { healthTimeout: HEALTH_TIMEOUT, healthInterval: Duration.seconds(1) },
 ) => Layer.effect(HeadlessUpdate, make(options));

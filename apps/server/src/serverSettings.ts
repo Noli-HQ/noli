@@ -1,3 +1,4 @@
+import { isEnvironmentMachineKind } from "@noli/contracts/environment";
 import { defaultForgeAccount } from "./sourceControl/accountRouting.ts";
 import {
   writeProvider,
@@ -173,6 +174,19 @@ function migrateProviderDisplayNames(settings: ServerSettings): ServerSettings {
     ]),
   );
   return { ...settings, providerInstances, providerDisplayNamesMigrated: true };
+}
+
+// An icon chosen from the seven older kinds goes back to what the machine detects, or to the
+// policy's default. The flag is saved with the next write, so one chosen from then on stays.
+function resetEnvironmentIcon(settings: ServerSettings, defaults: ServerSettings): ServerSettings {
+  if (settings.environmentIconReset) return settings;
+  return {
+    ...settings,
+    environmentIcon: isEnvironmentMachineKind(settings.environmentIcon)
+      ? defaults.environmentIcon
+      : settings.environmentIcon,
+    environmentIconReset: true,
+  };
 }
 
 const normalizeServerSettings = (
@@ -1707,12 +1721,15 @@ const make = Effect.gen(function* () {
             ),
           );
 
-    const loaded = migrateProviderDisplayNames(
-      normalizeProviderInstances(
-        legacyProviders === undefined
-          ? settings
-          : migrateLegacyProviderSettings(settings, legacyProviders, yield* readProviderHistory),
+    const loaded = resetEnvironmentIcon(
+      migrateProviderDisplayNames(
+        normalizeProviderInstances(
+          legacyProviders === undefined
+            ? settings
+            : migrateLegacyProviderSettings(settings, legacyProviders, yield* readProviderHistory),
+        ),
       ),
+      managed.defaults,
     );
     const folded = settingsFileTrusted
       ? foldLegacyProjectSettings(loaded, legacyProjectRows)

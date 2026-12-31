@@ -2,7 +2,7 @@ import { scopeThreadRef, scopedThreadKey } from "@noli/client-runtime/environmen
 import { activeOrderKeyAt } from "@noli/client-runtime/state/thread-sort";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@noli/contracts/environment";
+import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
 import { useParams } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { UsersIcon } from "lucide-react";
@@ -84,7 +84,7 @@ export function FriendInboxRow({
   search,
 }: {
   row: SharedInboxThread;
-  machine: EnvironmentMachineKind;
+  machine: KnownMachineIconId;
   onOpen: () => void;
   jumpLabel?: string | undefined;
   revealRef?: ((row: HTMLElement, key: string) => (() => void) | undefined) | undefined;

@@ -7,7 +7,12 @@ import * as NodeZlib from "node:zlib";
 
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
-import { extractUpdateArchive, extractUpdateZip, STRICT_ARCHIVE_LIMITS } from "./updateArchive.ts";
+import {
+  extractUpdateArchive,
+  extractUpdateZip,
+  STRICT_ARCHIVE_LIMITS,
+  WINDOWS_ARCHIVE_LIMITS,
+} from "./updateArchive.ts";
 
 interface Entry {
   readonly name: string;
@@ -238,14 +243,13 @@ function zip(entries: ReadonlyArray<ZipEntry>): Buffer {
   return Buffer.concat([...locals, directory, end]);
 }
 
-async function unzip(entries: ReadonlyArray<ZipEntry>) {
+async function unzip(entries: ReadonlyArray<ZipEntry>, limits = STRICT_ARCHIVE_LIMITS) {
   const { root, destination } = await unpack([]);
   const archive = NodePath.join(root, "payload.zip");
   await NodeFSP.writeFile(archive, zip(entries));
   return {
     destination,
-    extract: () =>
-      extractUpdateZip(archive, destination, (top) => top === "package", STRICT_ARCHIVE_LIMITS),
+    extract: () => extractUpdateZip(archive, destination, (top) => top === "package", limits),
   };
 }
 
@@ -283,5 +287,19 @@ describe("extractUpdateZip", () => {
       const { extract } = await unzip(entries);
       await expect(extract()).rejects.toMatchObject({ code });
     }
+  });
+
+  it("refuses names in Noli's Windows zip that Windows would read as another file", async () => {
+    const twice = [{ name: "package/Client/a" }, { name: "package/client/A" }];
+    const cases: ReadonlyArray<readonly [ReadonlyArray<ZipEntry>, string]> = [
+      [twice, "duplicate_entry"],
+      [[{ name: "package/noli.exe:stream" }], "bad_path"],
+      [[{ name: "package\\..\\noli.exe" }], "bad_path"],
+    ];
+    for (const [entries, code] of cases) {
+      const { extract } = await unzip(entries, WINDOWS_ARCHIVE_LIMITS);
+      await expect(extract()).rejects.toMatchObject({ code });
+    }
+    expect(await (await unzip(twice)).extract()).toContain("package");
   });
 });

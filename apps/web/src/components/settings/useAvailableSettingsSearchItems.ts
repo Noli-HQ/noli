@@ -1,8 +1,12 @@
+import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import { hasFeatureFlag } from "@noli/client-runtime/state/server";
-import { AuthEnvironmentMaintainScope } from "@noli/contracts/auth";
+import { AuthAccessWriteScope, AuthEnvironmentMaintainScope } from "@noli/contracts/auth";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import { isElectron } from "~/env";
+import { useClientSettings } from "~/hooks/useSettings";
+import { meshStatusAtomFor } from "~/mesh/state";
 import { desktopWslStateAtom } from "~/state/desktopWslState";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { usePeerLinkHosts } from "~/state/peerLinks";
@@ -34,7 +38,7 @@ export function useHasDockerEnvironment() {
   );
 }
 
-export function useAvailableSettingsSearchItems() {
+export function useAvailableSettingsSearchItems(active = true) {
   const { environments } = useEnvironments();
   // Explicit booleans keep flags out of the filter cache so environment updates do not rebuild the list.
   const hasEnvironment =
@@ -57,10 +61,21 @@ export function useAvailableSettingsSearchItems() {
         environment.serverConfig.managedPolicy?.limits?.providers?.allowedDrivers === undefined,
     ) === true;
   const hasSecretProvidersEnvironment = useHasSecretProvidersEnvironment();
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const hasThreadAutoSettlement = environments.some(supportsSettingsSearchTarget());
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
+  const canReadMesh = useEnvironmentScope(primaryEnvironmentId, AuthAccessWriteScope);
+  const meshStatus = AsyncResult.getOrElse(
+    useAtomValue(meshStatusAtomFor(active && canReadMesh ? primaryEnvironmentId : null)),
+    () => null,
+  );
+  const isMeshCoreVersionVisible = meshStatus?.coreVersion !== undefined;
   const hasPeerLinkHost = usePeerLinkHosts().length > 0;
+  const hasManagedToolsEnvironment =
+    environments.some(
+      (environment) => environment.serverConfig?.environment.capabilities.managedTools === true,
+    ) === true;
   const canManageLocalBackend = canMaintain;
   const desktopWsl = useEnvironmentQuery(
     isElectron && canManageLocalBackend ? desktopWslStateAtom : null,
@@ -76,11 +91,14 @@ export function useAvailableSettingsSearchItems() {
     isWslSettingsRowVisible: wslSettingsRowVisible,
     hasThreadAutoSettlement,
     hasPeerLinkHost,
+    hasManagedToolsEnvironment,
     capabilities: { fastWorktreeCheckout, deleteOldToolCalls },
     hasTextGeneratorsEnvironment,
     hasPrimaryEnvironment: primaryEnvironmentId !== null,
+    isMeshCoreVersionVisible,
     hasSecretProvidersEnvironment,
     hasMcpGatewayEnvironment: useHasMcpGatewayEnvironment(),
     hasDockerEnvironment: useHasDockerEnvironment(),
+    friendsEnabled,
   });
 }

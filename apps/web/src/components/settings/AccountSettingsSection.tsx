@@ -33,8 +33,8 @@ export function useRenewedByLabel(renewer: AccountRenewer | undefined): string |
   const machine = renewer.name;
   if (renewer.sharing === "off_here") {
     return machine === null
-      ? gt`Renewed by another machine, but this machine doesn't share sign-ins with it. Turn on Sign-ins for it in Settings → Environments.`
-      : gt`Renewed by ${{ machine }}, but this machine doesn't share sign-ins with it. Turn on Sign-ins for ${{ machine }} in Settings → Environments.`;
+      ? gt`Renewed by another machine, but this machine doesn't share sign-ins with it. Turn on Sign-ins for it in Settings → Noli Mesh.`
+      : gt`Renewed by ${{ machine }}, but this machine doesn't share sign-ins with it. Turn on Sign-ins for ${{ machine }} in Settings → Noli Mesh.`;
   }
   if (renewer.sharing === "off_there") {
     return machine === null

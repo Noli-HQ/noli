@@ -2,7 +2,8 @@ import * as Hash from "effect/Hash";
 import { base64Bytes } from "../lib/base64";
 import { useAtomValue } from "@effect/atom-react";
 import { createFriendsAtoms, type FriendTarget } from "@noli/client-runtime/state/friends";
-import { AuthOrchestrationReadScope } from "@noli/contracts/auth";
+import { sessionDeniesScope } from "@noli/client-runtime/state/session";
+import { AuthOrchestrationReadScope, type AuthSessionState } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import {
@@ -16,33 +17,129 @@ import { useGT } from "gt-react";
 import { create } from "zustand";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { toastManager } from "../components/ui/toast";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { environmentPresentations } from "./presentation";
 import { meshInstanceId } from "@noli/client-runtime/connection";
 import { readEnvironment, useEnvironments } from "./environments";
-import { useEnvironmentsWithScope } from "./session";
+import { environmentSessionStatesAtom, sessionHasScope, useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const friends = createFriendsAtoms(
   connectionAtomRuntime,
   base64Bytes,
   (id) => !!readEnvironment(id)?.serverConfig?.environment.capabilities.friendsMesh,
+  (id) => readEnvironment(id)?.serverConfig?.environment.capabilities.friendsPublicIngress === true,
 );
 const states = environmentAtomList("friends", friends.watch);
+export type FriendHostStatus = "loading" | "ready" | "error";
+
+function friendHostStatus(result: AsyncResult.AsyncResult<unknown, unknown>): FriendHostStatus {
+  if (AsyncResult.isFailure(result)) return "error";
+  if (AsyncResult.isSuccess(result)) return "ready";
+  return "loading";
+}
+
 export function useFriendHosts() {
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const { environments } = useEnvironments();
-  const supported = environments.filter(
-    (e) => e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
-  );
+  const supported = friendsEnabled
+    ? environments.filter(
+        (e) =>
+          e.connection.phase === "connected" && e.serverConfig?.environment.capabilities.friends,
+      )
+    : [];
   const readable = useEnvironmentsWithScope(supported, AuthOrchestrationReadScope);
   const hosts = supported.filter((e) => readable.has(e.environmentId));
   const results = useAtomValue(states(environmentIdsKey(hosts.map((e) => e.environmentId))));
   return hosts.map(({ environmentId, label, entry }, i) => {
-    const state = AsyncResult.getOrElse(results[i]!, () => null);
+    const result = results[i]!;
+    const state = AsyncResult.getOrElse(result, () => null);
+    const status = friendHostStatus(result);
     const key = meshInstanceId(entry.target) ?? state?.mesh?.key;
-    return { environmentId, label, key, state };
+    return { environmentId, label, key, state, status };
   });
+}
+
+export interface FriendsShutdownCandidate<Env> {
+  readonly env: Env;
+  readonly session: AsyncResult.AsyncResult<AuthSessionState, unknown>;
+}
+
+export function classifyFriendsShutdownEnvironments<
+  Env extends {
+    readonly label: string;
+    readonly connection: { readonly phase: string };
+    readonly serverConfig: {
+      readonly environment: { readonly capabilities: { readonly friends?: boolean } };
+    } | null;
+  },
+>(friendsEnabled: boolean, environments: ReadonlyArray<Env>) {
+  if (!friendsEnabled) {
+    return { supported: [] as Env[], unresolvedConfigLabels: [] as string[] };
+  }
+  const supported: Env[] = [];
+  const unresolvedConfigLabels: string[] = [];
+  for (const env of environments) {
+    if (env.connection.phase !== "connected") continue;
+    if (env.serverConfig === null) {
+      unresolvedConfigLabels.push(env.label);
+    } else if (env.serverConfig.environment.capabilities.friends) {
+      supported.push(env);
+    }
+  }
+  return { supported, unresolvedConfigLabels };
+}
+
+export function classifyFriendsShutdownSessions<Env extends { readonly label: string }>(
+  candidates: ReadonlyArray<FriendsShutdownCandidate<Env>>,
+) {
+  const readable: Env[] = [];
+  const loadingLabels: string[] = [];
+  const failedLabels: string[] = [];
+  for (const { env, session } of candidates) {
+    if (sessionDeniesScope(session, AuthOrchestrationReadScope)) continue;
+    if (AsyncResult.isFailure(session)) {
+      failedLabels.push(env.label);
+    } else if (sessionHasScope(session, AuthOrchestrationReadScope)) {
+      readable.push(env);
+    } else {
+      loadingLabels.push(env.label);
+    }
+  }
+  return { readable, loadingLabels, failedLabels };
+}
+
+export function useFriendsShutdownState() {
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
+  const { environments } = useEnvironments();
+  const { supported, unresolvedConfigLabels } = classifyFriendsShutdownEnvironments(
+    friendsEnabled,
+    environments,
+  );
+  const sessionStates = useAtomValue(
+    environmentSessionStatesAtom(environmentIdsKey(supported.map((e) => e.environmentId))),
+  );
+  const {
+    readable,
+    loadingLabels: sessionLoadingLabels,
+    failedLabels,
+  } = classifyFriendsShutdownSessions(
+    supported.map((env, i) => ({ env, session: sessionStates[i]! })),
+  );
+  const loadingLabels = [...unresolvedConfigLabels, ...sessionLoadingLabels];
+  const results = useAtomValue(states(environmentIdsKey(readable.map((e) => e.environmentId))));
+  const hosts = readable.map(({ environmentId, label, entry }, i) => {
+    const result = results[i]!;
+    const state = AsyncResult.getOrElse(result, () => null);
+    const status = friendHostStatus(result);
+    if (status === "loading") loadingLabels.push(label);
+    else if (status === "error") failedLabels.push(label);
+    const key = meshInstanceId(entry.target) ?? state?.mesh?.key;
+    return { environmentId, label, key, state, status };
+  });
+  return { hosts, loadingLabels, failedLabels };
 }
 export function friendThreadListed(target: FriendTarget) {
   const state = AsyncResult.getOrElse(
@@ -58,6 +155,7 @@ export function friendThreadListed(target: FriendTarget) {
   );
 }
 export function canShare(environmentId: EnvironmentId, lineage: OrchestrationV2AppThreadLineage) {
+  if (!getClientSettings().friendsEnabled) return false;
   if (!canShareThreadLineage(lineage)) return false;
   const state = AsyncResult.getOrElse(
     appAtomRegistry.get(friends.watch(environmentId)),

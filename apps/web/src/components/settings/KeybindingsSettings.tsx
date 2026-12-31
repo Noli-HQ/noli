@@ -1510,12 +1510,22 @@ function keybindingAnchorIds(rows: ReturnType<typeof buildKeybindingRows>) {
 // Cache rows in a separate hook so the compiler does not rebuild them per search keystroke.
 function useKeybindingCatalog() {
   const sendShortcut = useClientSettings((settings) => settings.sendShortcut);
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const serverKeybindings = useSettingsScope().environment?.serverConfig?.keybindings;
   const m = useMessages();
-  const merged = mergeWithDefaultKeybindings(serverKeybindings ?? []);
+  const mergedAll = mergeWithDefaultKeybindings(serverKeybindings ?? []);
+  const merged = friendsEnabled
+    ? mergedAll
+    : mergedAll.filter((binding) => binding.command !== "thread.shareFriend");
+  const commandOptions = buildKeybindingCommandOptions(merged, m);
+  const allRows = buildKeybindingRows(merged, navigator.platform, sendShortcut, m);
   return {
-    commandOptions: buildKeybindingCommandOptions(merged, m),
-    allRows: buildKeybindingRows(merged, navigator.platform, sendShortcut, m),
+    commandOptions: friendsEnabled
+      ? commandOptions
+      : commandOptions.filter((command) => command !== "thread.shareFriend"),
+    allRows: friendsEnabled
+      ? allRows
+      : allRows.filter((row) => row.command !== "thread.shareFriend"),
   };
 }
 

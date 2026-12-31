@@ -82,11 +82,14 @@ const provenance = (version: string): ManagedToolStore.ManagedToolProvenance => 
 interface Harness {
   /** What the publisher names now; null for nothing offerable. */
   published: ManagedToolRelease | null;
+  cloudflaredPublished: ManagedToolRelease | null;
   checks: number;
   /** Checks that reached the OpenCode publisher. */
   opencodeChecks: number;
+  cloudflaredChecks: number;
   installs: number;
   active: ManagedToolStore.ManagedToolProvenance | null;
+  cloudflaredActive: ManagedToolStore.ManagedToolProvenance | null;
   previous: ManagedToolStore.ManagedToolProvenance | null;
   /** The first provider probe anything asked for. */
   firstProbe: Deferred.Deferred<string>;
@@ -97,12 +100,17 @@ const fakeStore = (harness: Harness) =>
   Layer.succeed(
     ManagedToolStore.ManagedToolStore,
     ManagedToolStore.ManagedToolStore.of({
-      inspect: () =>
-        Effect.sync(() =>
-          harness.active === null
+      inspect: (tool) =>
+        Effect.sync(() => {
+          const active = tool === "cloudflared" ? harness.cloudflaredActive : harness.active;
+          return active === null
             ? { _tag: "Missing" as const }
-            : { _tag: "Ready" as const, active: harness.active, previous: harness.previous },
-        ),
+            : {
+                _tag: "Ready" as const,
+                active,
+                previous: tool === "cloudflared" ? null : harness.previous,
+              };
+        }),
       install: (plan, options = {}) =>
         Effect.gen(function* () {
           harness.installs += 1;
@@ -110,12 +118,20 @@ const fakeStore = (harness: Harness) =>
           yield* phase("downloading");
           yield* phase("installing");
           yield* phase("verifying");
-          const installed = provenance(plan.version);
+          const installed: ManagedToolStore.ManagedToolProvenance = {
+            ...provenance(plan.version),
+            tool: plan.tool,
+            executable: plan.executable,
+          };
           const swap = phase("activating").pipe(
             Effect.andThen(
               Effect.sync(() => {
-                harness.previous = harness.active;
-                harness.active = installed;
+                if (plan.tool === "cloudflared") {
+                  harness.cloudflaredActive = installed;
+                } else {
+                  harness.previous = harness.active;
+                  harness.active = installed;
+                }
               }),
             ),
           );
@@ -140,10 +156,13 @@ const fakeStore = (harness: Harness) =>
 
 const makeHarness = (initial: Partial<Harness> = {}): Harness => ({
   published: null,
+  cloudflaredPublished: null,
   checks: 0,
   opencodeChecks: 0,
+  cloudflaredChecks: 0,
   installs: 0,
   active: null,
+  cloudflaredActive: null,
   previous: null,
   firstProbe: Deferred.makeUnsafe<string>(),
   ...initial,
@@ -197,6 +216,17 @@ const layerFor = (
               return null;
             }),
         },
+        {
+          tool: "cloudflared",
+          label: "Cloudflare Tunnel (cloudflared)",
+          onDemand: true,
+          supports: () => true,
+          check: () =>
+            Effect.sync(() => {
+              harness.cloudflaredChecks += 1;
+              return harness.cloudflaredPublished;
+            }),
+        },
       ],
       endpoints: DEFAULT_ENDPOINTS,
       compatibility: BUNDLED_TOOL_COMPATIBILITY,
@@ -244,7 +274,7 @@ describe("ManagedTools", () => {
       const tools = yield* ManagedTools.ManagedTools;
       yield* TestClock.adjust("1 minute");
       const state = yield* awaitState(tools, offered);
-      expect(state!.tools.map((tool) => tool.tool)).toEqual(["codex"]);
+      expect(state!.tools.map((tool) => tool.tool)).toEqual(["codex", "cloudflared"]);
       expect(harness.opencodeChecks).toBe(0);
       expect(
         yield* Effect.flip(tools.install({ tool: "opencode", offerId: "a".repeat(32) })),
@@ -264,6 +294,7 @@ describe("ManagedTools", () => {
       expect(state.tools.map((tool) => [tool.tool, tool.label])).toEqual([
         ["codex", "Codex"],
         ["opencode", "OpenCode"],
+        ["cloudflared", "Cloudflare Tunnel (cloudflared)"],
       ]);
       yield* tools.check("opencode");
       yield* awaitState(tools, (current) =>
@@ -453,4 +484,86 @@ describe("ManagedTools", () => {
       ),
     );
   });
+
+  it.effect(
+    "skips uninstalled onDemand tools in checkAll, runs targeted checks, and invokes registered swap barriers",
+    () => {
+      const barrierEvents: Array<string> = [];
+      const cfOffer = makeOffer("cloudflared", "2026.2.0", ["https://example.invalid/cf"]);
+      const cfRelease: ManagedToolRelease = {
+        offer: cfOffer,
+        plan: {
+          tool: "cloudflared",
+          version: "2026.2.0",
+          offerId: cfOffer.id,
+          source: "github",
+          feed: {
+            bases: DEFAULT_FEED_BASES,
+            channel: "stable",
+            publicKey: PRODUCTION_PUBLIC_KEY,
+            userAgent: "Noli/test",
+            qualificationPort: null,
+          },
+          url: "https://example.invalid/cf",
+          redirects: "github",
+          digest: digestFromHex("sha256", "0".repeat(64))!,
+          maxBytes: 1024,
+          payload: { _tag: "Executable" },
+          executable: "cloudflared",
+          versionOutput: /^cloudflared version 2026\.2\.0/u,
+        },
+      };
+      const harness = makeHarness({ cloudflaredPublished: cfRelease });
+      return Effect.gen(function* () {
+        const tools = yield* ManagedTools.ManagedTools;
+        const unregister = yield* tools.registerSwapBarrier("cloudflared", (swap) =>
+          Effect.sync(() => {
+            barrierEvents.push("drain");
+          }).pipe(
+            Effect.andThen(swap),
+            Effect.ensuring(
+              Effect.sync(() => {
+                barrierEvents.push("resume");
+              }),
+            ),
+          ),
+        );
+        // Periodic/bulk `check()` skips uninstalled `onDemand` tools.
+        yield* tools.check();
+        yield* TestClock.adjust("50 millis");
+        expect(harness.cloudflaredChecks).toBe(0);
+
+        // Targeted `check("cloudflared")` runs and publishes the offer.
+        yield* tools.check("cloudflared");
+        const offeredState = yield* tools.state.pipe(
+          Stream.filter((s) => s.tools.some((t) => t.tool === "cloudflared" && t.offer !== null)),
+          Stream.runHead,
+        );
+        const offerId =
+          offeredState._tag === "Some"
+            ? offeredState.value.tools.find((t) => t.tool === "cloudflared")?.offer?.id
+            : undefined;
+        expect(offerId).toBe(cfOffer.id);
+        expect(harness.cloudflaredChecks).toBe(1);
+
+        yield* tools.install({ tool: "cloudflared", offerId: offerId! });
+        yield* tools.state.pipe(
+          Stream.filter((s) =>
+            s.tools.some((t) => t.tool === "cloudflared" && t.operation?.state === "succeeded"),
+          ),
+          Stream.runHead,
+        );
+        expect(barrierEvents).toEqual(["drain", "resume"]);
+        expect(harness.cloudflaredActive?.version).toBe("2026.2.0");
+
+        // Once installed, bulk `check()` now checks for updates too.
+        yield* tools.check();
+        yield* tools.state.pipe(
+          Stream.filter(() => harness.cloudflaredChecks >= 2),
+          Stream.runHead,
+        );
+        unregister();
+      }).pipe(Effect.provide(layerFor(harness, { managedToolChecks: false })));
+    },
+  );
 });

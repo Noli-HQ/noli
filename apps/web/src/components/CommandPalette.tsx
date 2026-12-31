@@ -58,7 +58,7 @@ import type { ScopedProjectRef } from "@noli/contracts/environment";
 import type { FilesystemBrowseResult } from "@noli/contracts/filesystem";
 import { type DesktopWslState, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@noli/contracts/ipc";
 import type { Project } from "@noli/contracts/project";
-import { resolveEnvironmentMachineKind } from "@noli/contracts/server";
+import { resolveMachineIcon } from "@noli/contracts/server";
 import { forgejoDefaultKey } from "@noli/contracts/settings";
 import type { EnvironmentProject } from "@noli/client-runtime/state/shell";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
@@ -85,6 +85,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  RefreshCwIcon,
   SquarePenIcon,
   TextSearchIcon,
   WorkflowIcon,
@@ -143,6 +144,7 @@ import { useNewProject } from "../hooks/useNewProject";
 import { useSetEnvironmentPinned } from "../hooks/useEnvironmentPin";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
+import { useCheckForUpdates } from "../mesh/useCheckForUpdates";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
 import { useEnvironmentProviders } from "../state/environments";
 import {
@@ -539,6 +541,7 @@ function OpenCommandPaletteDialog(props: {
   }
   const clientSettings = useClientSettings(selectCommandPaletteClientSettings);
   const statusBarEnabled = useClientSettings((settings) => settings.statusBarEnabled);
+  const friendsEnabled = useClientSettings((settings) => settings.friendsEnabled);
   const boringSidebarEnabled = useClientSettings((settings) =>
     settings.labsWarningAccepted ? settings.boringSidebarEnabled : null,
   );
@@ -574,6 +577,7 @@ function OpenCommandPaletteDialog(props: {
   });
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const checkForUpdates = useCheckForUpdates();
   const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
@@ -854,7 +858,7 @@ function OpenCommandPaletteDialog(props: {
           ),
           isPrimary,
           pinned: environment.pinned,
-          machine: resolveEnvironmentMachineKind(environment.serverConfig),
+          machine: resolveMachineIcon(environment.serverConfig),
           isConnected: canCreateProjectInEnvironment(environment.connection.phase),
           status: connectionStatusText(environment.connection, messages),
         };
@@ -1801,32 +1805,34 @@ function OpenCommandPaletteDialog(props: {
   if (portForwardItem) actionItems.push(portForwardItem);
   actionItems.push(...dockerItems);
 
-  actionItems.push({
-    kind: "action",
-    value: "action:friend-invite",
-    searchTerms: ["join", "friends"],
-    title: gt`Open an invite`,
-    icon: <LinkIcon className={ITEM_ICON_CLASS} />,
-    run: async () =>
-      openFriends({
-        type: "join",
-        ...(activeThread ? { environmentId: activeThread.environmentId } : {}),
-      }),
-  });
-  if (activeThread && canShare(activeThread.environmentId, activeThread.lineage)) {
+  if (friendsEnabled) {
     actionItems.push({
       kind: "action",
-      value: "action:friend-share",
-      searchTerms: ["friends"],
-      title: gt`Share with a friend`,
-      shortcutCommand: "thread.shareFriend",
+      value: "action:friend-invite",
+      searchTerms: ["join", "friends"],
+      title: gt`Open an invite`,
       icon: <LinkIcon className={ITEM_ICON_CLASS} />,
       run: async () =>
-        shareWithFriend(
-          { environmentId: activeThread.environmentId, threadId: activeThread.id },
-          activeThread.title,
-        ),
+        openFriends({
+          type: "join",
+          ...(activeThread ? { environmentId: activeThread.environmentId } : {}),
+        }),
     });
+    if (activeThread && canShare(activeThread.environmentId, activeThread.lineage)) {
+      actionItems.push({
+        kind: "action",
+        value: "action:friend-share",
+        searchTerms: ["friends"],
+        title: gt`Share with a friend`,
+        shortcutCommand: "thread.shareFriend",
+        icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+        run: async () =>
+          shareWithFriend(
+            { environmentId: activeThread.environmentId, threadId: activeThread.id },
+            activeThread.title,
+          ),
+      });
+    }
   }
   if (activeThreadReferenceCopyTarget !== null) {
     actionItems.push({
@@ -2191,6 +2197,23 @@ function OpenCommandPaletteDialog(props: {
       await navigate({ to: "/settings" });
     },
   });
+
+  if (checkForUpdates !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:check-for-updates",
+      searchTerms: ["check for updates", "update", "upgrade", "version", "machines", "noli"],
+      title: gt`Check for updates`,
+      icon: <RefreshCwIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        checkForUpdates();
+        await navigate({
+          to: "/settings/connections",
+          hash: "noli-updates",
+        });
+      },
+    });
+  }
 
   // Every group, so an archived project's thread still opens its own settings.
   const currentProjectGroup =
