@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import { meshConnectionId, type EnvironmentPresentation } from "@noli/client-runtime/connection";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { DesktopUpdatesBridge, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
@@ -5,6 +6,7 @@ import type { MeshStatus } from "@noli/contracts/mesh";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Effect from "effect/Effect";
 import { useId, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -12,7 +14,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { appAtomRegistry, AppAtomRegistryProvider } from "~/rpc/atomRegistry";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({
   status: null as unknown,
@@ -219,11 +221,27 @@ function setup(status: MeshStatus) {
     servers: [{ instanceId: RACK, reachable: "offline", lastReachedMs: SEEN_MS }],
   };
   state.environments = [
-    environment("primary", "this-machine", null, "connected", "mac-laptop"),
+    environment("primary", "this-machine", null, "connected", "laptop"),
     environment("env-box", "Box", BOX, "connected", "mac-studio"),
     environment("env-rack", "Rack", RACK, "offline"),
     environment("env-studio", "Studio", STUDIO, "unsupported"),
   ];
+}
+
+/** Renders the page on `status`; `push` is a status the helper reports later. */
+async function mountRemoteAccess(status: MeshStatus) {
+  setup(status);
+  const registry = AtomRegistry.make();
+  const screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <MeshSettings />
+    </RegistryContext.Provider>,
+  );
+  const atom = state.status as Atom.Writable<AsyncResult.AsyncResult<MeshStatus>>;
+  return {
+    push: (next: MeshStatus) => act(() => registry.set(atom, AsyncResult.success(next))),
+    [Symbol.asyncDispose]: () => screen[Symbol.asyncDispose](),
+  };
 }
 
 describe("MeshSettings presence", () => {
@@ -269,7 +287,7 @@ describe("MeshSettings presence", () => {
   });
 
   it("presents Tailscale and Headscale as explicit choices in Remote access", async () => {
-    setup(
+    await using screen = await mountRemoteAccess(
       meshStatus({
         lan: {
           enabled: true,
@@ -288,7 +306,6 @@ describe("MeshSettings presence", () => {
         },
       }),
     );
-    await using screen = await render(<MeshSettings />);
     await userEvent.click(page.getByRole("button", { name: "Configure" }));
     await expect
       .element(page.getByRole("heading", { name: "Tailscale or Headscale" }))
@@ -304,7 +321,7 @@ describe("MeshSettings presence", () => {
     await expect.element(page.getByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
 
     // When configured for Headscale, selecting Tailscale offers an explicit switch button.
-    setup(
+    await screen.push(
       meshStatus({
         lan: {
           enabled: true,
@@ -323,7 +340,6 @@ describe("MeshSettings presence", () => {
         },
       }),
     );
-    await screen.rerender(<MeshSettings />);
     await expect
       .element(page.getByRole("button", { name: /^Headscale/ }))
       .toHaveAttribute("aria-pressed", "true");
@@ -341,7 +357,7 @@ describe("MeshSettings presence", () => {
       currentNetworks: [],
       pairingWindowUntilMs: null,
     };
-    setup(
+    await using screen = await mountRemoteAccess(
       meshStatus({
         lan: baseLan,
         tailscale: {
@@ -353,7 +369,6 @@ describe("MeshSettings presence", () => {
         },
       }),
     );
-    await using screen = await render(<MeshSettings />);
     await userEvent.click(page.getByRole("button", { name: "Configure" }));
 
     // Enter a Tailscale pre-auth key, then switch to Headscale and save before status updates.
@@ -371,7 +386,7 @@ describe("MeshSettings presence", () => {
     await expect.element(urlInput).toHaveValue("https://hs1.example.com");
 
     // Once status reflects hs1, the old Tailscale pre-auth key is gone.
-    setup(
+    await screen.push(
       meshStatus({
         lan: baseLan,
         tailscale: {
@@ -383,7 +398,6 @@ describe("MeshSettings presence", () => {
         },
       }),
     );
-    await screen.rerender(<MeshSettings />);
     await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
 
     // Enter a pre-auth key for hs1, then change to hs2: key is cleared and hs2 stays shown until push.
@@ -395,7 +409,7 @@ describe("MeshSettings presence", () => {
     await expect.element(urlInput).toHaveValue("https://hs2.example.com");
     await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
 
-    setup(
+    await screen.push(
       meshStatus({
         lan: baseLan,
         tailscale: {
@@ -407,7 +421,6 @@ describe("MeshSettings presence", () => {
         },
       }),
     );
-    await screen.rerender(<MeshSettings />);
     await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
 
     // Enter a pre-auth key for hs2, then switch back to Tailscale: Tailscale stays selected and key clears.
@@ -418,7 +431,7 @@ describe("MeshSettings presence", () => {
       .element(page.getByRole("button", { name: /^Tailscale/ }))
       .toHaveAttribute("aria-pressed", "true");
 
-    setup(
+    await screen.push(
       meshStatus({
         lan: baseLan,
         tailscale: {
@@ -430,7 +443,6 @@ describe("MeshSettings presence", () => {
         },
       }),
     );
-    await screen.rerender(<MeshSettings />);
     await expect.element(page.getByLabelText("Pre-auth key")).toHaveValue("");
     expect(state.meshCommands).toEqual([
       { _tag: "setControlServer", controlUrl: "https://hs1.example.com" },
@@ -473,7 +485,7 @@ describe("the desktop app's own update", () => {
       onState: () => () => undefined,
       onSaveDrafts: () => () => undefined,
     };
-    vi.stubGlobal("desktopBridge", { updates });
+    vi.stubGlobal("desktopBridge", { updates, getClientPlatform: () => "linux" });
     try {
       setup(meshStatus());
       await using _screen = await render(

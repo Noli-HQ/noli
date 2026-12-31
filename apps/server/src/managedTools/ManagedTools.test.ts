@@ -274,7 +274,7 @@ describe("ManagedTools", () => {
       const tools = yield* ManagedTools.ManagedTools;
       yield* TestClock.adjust("1 minute");
       const state = yield* awaitState(tools, offered);
-      expect(state!.tools.map((tool) => tool.tool)).toEqual(["codex"]);
+      expect(state!.tools.map((tool) => tool.tool)).toEqual(["codex", "cloudflared"]);
       expect(harness.opencodeChecks).toBe(0);
       expect(
         yield* Effect.flip(tools.install({ tool: "opencode", offerId: "a".repeat(32) })),
@@ -294,6 +294,7 @@ describe("ManagedTools", () => {
       expect(state.tools.map((tool) => [tool.tool, tool.label])).toEqual([
         ["codex", "Codex"],
         ["opencode", "OpenCode"],
+        ["cloudflared", "Cloudflare Tunnel (cloudflared)"],
       ]);
       yield* tools.check("opencode");
       yield* awaitState(tools, (current) =>

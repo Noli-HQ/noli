@@ -56,7 +56,8 @@ vi.mock(import("~/state/friends"), async (original) => ({
   openFriends: vi.fn(),
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- records scoped client setting writes directly.
-vi.mock(import("./useScopedSettings"), () => ({
+vi.mock(import("./useScopedSettings"), async (original) => ({
+  ...(await original()),
   useScopedSettings: (() => ({ friendsEnabled: mocks.friendsEnabled })) as never,
   useUpdateScopedSettings: (() => (patch: Record<string, unknown>) => {
     mocks.updateCalls.push(patch);
@@ -64,7 +65,8 @@ vi.mock(import("./useScopedSettings"), () => ({
   }) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- stubs settings search highlight metadata for isolated row rendering.
-vi.mock(import("./settingsSearch"), () => ({
+vi.mock(import("./settingsSearch"), async (original) => ({
+  ...(await original()),
   useSearchableSetting: (() => () => ({ id: "friends-beta", title: "Friends" })) as never,
 }));
 // oxlint-disable-next-line noli/no-mock-soup-in-tests -- intercepts Friends RPC actions without a server connection.

@@ -160,6 +160,53 @@ export function FriendsRow() {
   const [disabling, setDisabling] = useState(false);
   const gt = useGT();
 
+  const turnOff = async () => {
+    const activeHosts = hosts.filter(
+      (h) =>
+        h.state !== null && ((h.state.enabled && h.state.manage) || hostHasActiveShares(h.state)),
+    );
+    if (activeHosts.length > 0) {
+      const machines = activeHosts.map((h) => h.label).join(", ");
+      const confirmed = await requestConfirmDialog(
+        gt`Turn off Friends and stop sharing on ${{ machines }}? Active public entrances and shared threads on connected machines will stop.`,
+        { confirmLabel: gt`Turn off Friends` },
+      );
+      if (!confirmed) return;
+      for (const host of activeHosts) {
+        const state = host.state;
+        if (!state) continue;
+        if (hostHasActiveShares(state)) {
+          const stopped = await sendAction({
+            environmentId: host.environmentId,
+            input: { type: "stopAll" },
+          });
+          if (stopped._tag !== "Success") {
+            toastManager.add({
+              type: "error",
+              title: gt`Could not stop Friends sharing on ${{ machine: host.label }}.`,
+            });
+            return;
+          }
+        }
+        if (state.enabled && state.manage) {
+          const disabled = await sendAction({
+            environmentId: host.environmentId,
+            input: { type: "disable" },
+          });
+          if (disabled._tag !== "Success") {
+            toastManager.add({
+              type: "error",
+              title: gt`Could not turn off Friends on ${{ machine: host.label }}.`,
+            });
+            return;
+          }
+        }
+      }
+    }
+    openFriends(null);
+    updateSettings({ friendsEnabled: false });
+  };
+
   const onCheckedChange = async (checked: boolean) => {
     if (disablingRef.current) return;
     if (checked) {
@@ -180,57 +227,12 @@ export function FriendsRow() {
       });
       return;
     }
-    const activeHosts = hosts.filter(
-      (h) =>
-        h.state !== null && ((h.state.enabled && h.state.manage) || hostHasActiveShares(h.state)),
-    );
     disablingRef.current = true;
     setDisabling(true);
-    try {
-      if (activeHosts.length > 0) {
-        const machines = activeHosts.map((h) => h.label).join(", ");
-        const confirmed = await requestConfirmDialog(
-          gt`Turn off Friends and stop sharing on ${{ machines }}? Active public entrances and shared threads on connected machines will stop.`,
-          { confirmLabel: gt`Turn off Friends` },
-        );
-        if (!confirmed) return;
-        for (const host of activeHosts) {
-          const state = host.state;
-          if (!state) continue;
-          if (hostHasActiveShares(state)) {
-            const stopped = await sendAction({
-              environmentId: host.environmentId,
-              input: { type: "stopAll" },
-            });
-            if (stopped._tag !== "Success") {
-              toastManager.add({
-                type: "error",
-                title: gt`Could not stop Friends sharing on ${{ machine: host.label }}.`,
-              });
-              return;
-            }
-          }
-          if (state.enabled && state.manage) {
-            const disabled = await sendAction({
-              environmentId: host.environmentId,
-              input: { type: "disable" },
-            });
-            if (disabled._tag !== "Success") {
-              toastManager.add({
-                type: "error",
-                title: gt`Could not turn off Friends on ${{ machine: host.label }}.`,
-              });
-              return;
-            }
-          }
-        }
-      }
-      openFriends(null);
-      updateSettings({ friendsEnabled: false });
-    } finally {
+    await turnOff().finally(() => {
       disablingRef.current = false;
       setDisabling(false);
-    }
+    });
   };
 
   return (

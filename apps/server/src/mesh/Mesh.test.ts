@@ -819,6 +819,8 @@ describe("Mesh status push", () => {
         let takesLook = false;
         let holdGrant = false;
         const server = NodeNet.createServer((socket) => {
+          // The client may drop the stream with an answer unread.
+          socket.on("error", () => {});
           let request = "";
           socket.on("data", (chunk) => {
             request += chunk.toString("utf8");
@@ -911,6 +913,8 @@ describe("Mesh status push", () => {
         let requests = 0;
         const grantBody = JSON.stringify({ bearerToken: "session-token" });
         const server = NodeNet.createServer((socket) => {
+          // The client may drop the stream with an answer unread.
+          socket.on("error", () => {});
           socket.once("data", () => {
             requests += 1;
             const body = requests === 1 ? "bad" : grantBody;
@@ -997,6 +1001,8 @@ describe("Mesh status push", () => {
         };
 
         const server = NodeNet.createServer((socket) => {
+          // The client may drop the stream with an answer unread.
+          socket.on("error", () => {});
           let buffer = "";
           socket.on("data", (chunk) => {
             buffer += chunk.toString("utf8");

@@ -1,7 +1,10 @@
+import { meshConnectionId } from "@noli/client-runtime/connection";
 import type { FleetPeerStatus, FleetView } from "@noli/contracts/fleet";
 import type { MeshStatus } from "@noli/contracts/mesh";
 import type { MeshPresence } from "@noli/contracts/meshPresence";
 import { describe, expect, it } from "vite-plus/test";
+
+import type { EnvironmentPresentation } from "~/state/environments";
 
 import { buildUnifiedMachines } from "./EnvironmentsModel.logic";
 import {
@@ -14,6 +17,27 @@ const BOTH = "a".repeat(64);
 const CLOUD = "b".repeat(64);
 const OFF = "c".repeat(64);
 const PHONE = "d".repeat(64);
+
+const environment = (
+  name: string,
+  instanceId: string,
+  phase: "connected" | "connecting" | "offline",
+) =>
+  ({
+    environmentId: `env-${name}`,
+    label: name,
+    entry: {
+      target: { _tag: "BearerConnectionTarget", connectionId: meshConnectionId(instanceId) },
+    },
+    connection: { phase, error: null, traceId: null },
+    serverConfig: null,
+  }) as unknown as EnvironmentPresentation;
+
+const environments = [
+  environment("box", BOTH, "connected"),
+  environment("cloud", CLOUD, "connected"),
+  environment("nas", OFF, "offline"),
+];
 
 const status: MeshStatus = {
   available: true,
@@ -114,7 +138,7 @@ const view = {
 describe("mesh spatial & sharing topology", () => {
   it("groups peers cleanly by Local network, Remote, live unknown, and Offline outside active zones", () => {
     const machines = buildUnifiedMachines({
-      environments: [],
+      environments,
       primaryEnvironmentId: null,
       status,
       presence,
@@ -142,7 +166,7 @@ describe("mesh spatial & sharing topology", () => {
       servers: [],
     };
     const machines = buildUnifiedMachines({
-      environments: [],
+      environments,
       primaryEnvironmentId: null,
       status,
       presence: legacyPresence,

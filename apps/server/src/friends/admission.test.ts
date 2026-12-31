@@ -3,6 +3,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { checkDecision, makeRemoteTitles, reconcileShare } from "./RemoteShares.ts";
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -831,6 +832,7 @@ it.effect(
     Effect.gen(function* () {
       const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
       const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const firstFriendsOn = yield* Deferred.make<void>();
       const loginSent = yield* Deferred.make<void>();
       let friendsOnCalls = 0;
 
@@ -839,6 +841,7 @@ it.effect(
           statusAfter: () =>
             Effect.sync(() => {
               friendsOnCalls += 1;
+              Deferred.doneUnsafe(firstFriendsOn, Exit.void);
               return friendsOnCalls === 1
                 ? friendsHelperBase({
                     enabled: true,
@@ -868,6 +871,7 @@ it.effect(
         friends: { state: "needs_login" },
       });
       yield* Queue.offer(updates, { helper: needsLogin, friendsSeq: 1 });
+      yield* Deferred.await(firstFriendsOn);
       yield* TestClock.adjust("50 millis");
       // First `friends_on` returned `starting`, so `loginRequested` stays pending.
       assert.equal((yield* SubscriptionRef.get(entrance)).state, "starting");
@@ -890,6 +894,7 @@ it.effect(
     Effect.gen(function* () {
       const updates = yield* Queue.unbounded<Mesh.FriendsHelperUpdate>();
       const entrance = yield* SubscriptionRef.make<FriendEntrance>({ state: "starting" });
+      const loginSent = yield* Deferred.make<void>();
       let friendsOnCalls = 0;
       let loginCalls = 0;
 
@@ -903,6 +908,7 @@ it.effect(
           request: () =>
             Effect.sync(() => {
               loginCalls += 1;
+              Deferred.doneUnsafe(loginSent, Exit.void);
               return null;
             }),
         },
@@ -930,6 +936,7 @@ it.effect(
         lan: { enabled: true, state: "online", port: 7443, error: null },
       };
       yield* Queue.offer(updates, { helper: lanOnlyUnsupported, friendsSeq: 1 });
+      yield* Deferred.await(loginSent);
       yield* TestClock.adjust("50 millis");
       assert.equal(loginCalls, 1);
       assert.equal(friendsOnCalls, 0);
@@ -949,10 +956,12 @@ it.effect(
         lan: { enabled: true, state: "online", port: 7443, error: null },
       };
       yield* Queue.offer(updates, { helper: headscaleUnsupported, friendsSeq: 2 });
-      yield* TestClock.adjust("50 millis");
+      yield* SubscriptionRef.changes(entrance).pipe(
+        Stream.filter(({ state }) => state === "unsupported"),
+        Stream.runHead,
+      );
       assert.equal(loginCalls, 1);
       assert.equal(friendsOnCalls, 0);
-      assert.equal((yield* SubscriptionRef.get(entrance)).state, "unsupported");
       yield* Fiber.interrupt(fiber);
     }),
 );

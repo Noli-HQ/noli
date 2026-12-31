@@ -262,6 +262,8 @@ const makeFakeSpawner = (
           stderr: stderrQueue,
           exit: exitDeferred,
         });
+        // A real process closes its stderr when it exits.
+        if (yield* Deferred.isDone(exitDeferred)) yield* Queue.end(stderrQueue);
       }
 
       const handle = ChildProcessSpawner.makeHandle({

@@ -208,9 +208,10 @@ describe("readAntigravityUsage", () => {
             2,
             new Uint8Array(protoBytes(9, [...protoNumber(1, 1132), ...protoNumber(2, 12)])),
           ]);
-          // A model-less step that only learns its model by merging with a named generation.
+          // A model-less step that only learns its model by merging with a named generation: no
+          // generation shares its idx.
           yield* db.run("INSERT INTO steps VALUES (?, ?)", [
-            5,
+            9,
             new Uint8Array(protoBytes(9, [...protoNumber(2, 100), ...protoText(11, "response")])),
           ]);
           yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
