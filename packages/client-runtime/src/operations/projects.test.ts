@@ -24,9 +24,7 @@ describe("add project shared logic", () => {
     expect(normalizePastedCloneUrl("imputnet/helium")).toBe(
       "https://github.com/imputnet/helium.git",
     );
-    expect(normalizePastedCloneUrl("  noli-hq/noli  ")).toBe(
-      "https://github.com/noli-hq/noli.git",
-    );
+    expect(normalizePastedCloneUrl("  noli-hq/noli  ")).toBe("https://github.com/noli-hq/noli.git");
   });
 
   it("keeps explicit clone URLs and local paths unchanged", () => {

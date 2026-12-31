@@ -2719,8 +2719,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   arch?: typeof BuildArch.Type,
   officeUnpack: readonly string[] = [],
 ) {
+  const { join } = yield* Path.Path;
+  const root = yield* RepoRoot;
   const buildConfig: Record<string, unknown> = {
-    afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
+    afterPack: join(root, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     publish: null,
     productName: resolveDesktopProductName(version),
@@ -2757,6 +2759,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
           ],
         }),
     extraResources: [
+      // Absolute, as electron-builder resolves relative paths against the staged app.
+      ...["LICENSE", "NOTICE"].map((name) => ({ from: join(root, name), to: name })),
       ...DESKTOP_EXTRA_RESOURCES,
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),

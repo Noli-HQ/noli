@@ -44,7 +44,7 @@ jobs:
     # The MACOS_RUNNER repository variable (JSON runs-on, e.g.
     # ["self-hosted","macOS","ARM64","noli-mac"]) moves this job to the owner's Mac, only for a run
     # the owner started from this repository: forks, bots and other people always run hosted.
-    runs-on: ${{ github.actor == github.repository_owner && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || 'macos-latest' }}
+    runs-on: ${{ github.actor == 'MelonSmasher' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || 'macos-latest' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
