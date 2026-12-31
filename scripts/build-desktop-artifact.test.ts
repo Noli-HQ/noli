@@ -307,6 +307,24 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
+  it.effect("puts Noli's licence and notices in every desktop build", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      for (const [platform, target] of [
+        ["mac", "dmg"],
+        ["linux", "AppImage,deb"],
+        ["win", "nsis"],
+      ] as const) {
+        const config = yield* createBuildConfig(platform, target, "0.2.3", false, undefined);
+        const resources = config.extraResources as ReadonlyArray<{ from: string; to: string }>;
+        for (const name of ["LICENSE", "NOTICE"]) {
+          const source = resources.find((resource) => resource.to === name)?.from ?? "";
+          assert.isAbove((yield* fs.readFileString(source)).length, 0, `${platform} ${name}`);
+        }
+      }
+    }),
+  );
+
   it.effect("joins the Mesh helper's notices into one text that names each file", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
