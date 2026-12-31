@@ -63,6 +63,8 @@ function payload(target: UpdateTarget): Buffer {
     bytes.set([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]);
     bytes.set([0x41, 0x49, 0x02], 8);
     bytes[18] = target === "linux-x86_64-appimage" ? 62 : 183;
+  } else if (target.startsWith("windows-") && target.endsWith("-server")) {
+    bytes.set([0x50, 0x4b, 0x03, 0x04]);
   } else if (target.endsWith("-app") || target.endsWith("-server")) {
     bytes.set([0x1f, 0x8b]);
   } else {

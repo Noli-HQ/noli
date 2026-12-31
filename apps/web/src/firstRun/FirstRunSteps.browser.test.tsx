@@ -1070,7 +1070,9 @@ it("surfaces fleet key-change alerts on overview rows and keeps sync switches in
   await using _screen = await mount();
   await choose();
 
-  await expect.element(page.getByText("Its fleet key changed.")).toBeVisible();
+  await expect
+    .element(page.getByText("Its fleet key changed. Approve the new key to keep syncing."))
+    .toBeVisible();
   await expect.element(page.getByRole("button", { name: "Approve new key" })).toBeVisible();
   await expect.element(page.getByText("Share accounts and settings")).not.toBeInTheDocument();
 

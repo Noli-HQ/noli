@@ -339,6 +339,7 @@ it("asks about a live request before saying another one expired", async () => {
   const laptop = incoming({
     requestId: "request-laptop",
     peerId: "peer-laptop",
+    instanceId: "laptop",
     name: "laptop",
     expiresMs: LATER,
   });

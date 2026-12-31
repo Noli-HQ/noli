@@ -54,8 +54,8 @@ describe("Mesh API", { concurrent: false }, () => {
         expect(String(command.authKey)).toBe("<redacted>");
 
         yield* Effect.exit(MeshApi.run(command));
-        const request = fetchMock.mock.calls[0]?.[0] as Request | undefined;
-        const bodyText = request ? yield* Effect.promise(() => request.text()) : "";
+        const [url, init] = fetchMock.mock.calls[0] ?? [];
+        const bodyText = yield* Effect.promise(() => new Request(url, init).text());
         expect(bodyText).toContain(syntheticKey);
         expect(bodyText).not.toContain("<redacted>");
 
@@ -78,6 +78,7 @@ describe("Mesh API", { concurrent: false }, () => {
         value: {
           location: { href: "http://127.0.0.1:3773/", origin: "http://127.0.0.1:3773" },
           desktopBridge: {
+            getLocalEnvironmentBootstraps: () => [],
             getLocalEnvironmentBearerToken: vi.fn().mockResolvedValue("desktop-token-123"),
           },
         },
