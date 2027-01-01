@@ -21,7 +21,7 @@ const isDevelopmentEnv = (env: NodeJS.ProcessEnv): boolean =>
   (env.VITE_DEV_SERVER_URL?.trim().length ?? 0) > 0;
 
 /** The Noli 0.1.x marker in this app's home, decided by `lstat` alone. */
-export function findDesktopLegacyNoliHomeMarker(input: {
+function findDesktopLegacyNoliHomeMarker(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly appVersion?: string | undefined;
@@ -83,8 +83,4 @@ export function refuseDesktopStartupHome(message: string): void {
     Electron.dialog.showErrorBox(m(msg("Noli could not start")), message);
     Electron.app.exit(1);
   });
-}
-
-export function refuseLegacyNoliHome(marker: string): void {
-  refuseDesktopStartupHome(legacyNoliHomeMessage(marker));
 }
