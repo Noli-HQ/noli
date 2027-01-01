@@ -20,20 +20,31 @@ const MARKER = "X-Noli-Capture-Helper=true";
 const decodeCapabilities = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ feedbackAvailable: Schema.optional(Schema.Boolean) })),
 );
-export type KdeCapturePaths = { readonly bundle: string; readonly dataHome: string };
+export type KdeCapturePaths = {
+  readonly bundle: string;
+  readonly dataHome: string;
+  readonly linuxDataDirName?: string;
+  readonly desktopFile?: string;
+  readonly displayName?: string;
+};
 
 function kdeCapturePaths(paths: KdeCapturePaths) {
   return {
-    executable: NodePath.join(paths.dataHome, "noli", "kde-capture", KDE_CAPTURE_EXECUTABLE),
-    desktop: NodePath.join(paths.dataHome, "applications", DESKTOP_FILE),
+    executable: NodePath.join(
+      paths.dataHome,
+      paths.linuxDataDirName ?? "noli",
+      "kde-capture",
+      KDE_CAPTURE_EXECUTABLE,
+    ),
+    desktop: NodePath.join(paths.dataHome, "applications", paths.desktopFile ?? DESKTOP_FILE),
   };
 }
 
-function kdeCaptureDesktopEntry(executable: string): string {
+function kdeCaptureDesktopEntry(executable: string, displayName = "Noli SnapShots"): string {
   return [
     "[Desktop Entry]",
     "Type=Application",
-    "Name=Noli SnapShots",
+    `Name=${displayName}`,
     "NoDisplay=true",
     `Exec=${escapeDesktopEntryExecArgument(executable)} check`,
     // KService reads this custom property as a KConfig list, not an XDG ';' list.
@@ -117,7 +128,10 @@ export class KdeCaptureSetup {
           status: "error",
           message: "The capture helper is missing from this build. Update or reinstall Noli.",
         };
-      if (!installed.equals(bundle) || entry.toString() !== kdeCaptureDesktopEntry(executable))
+      if (
+        !installed.equals(bundle) ||
+        entry.toString() !== kdeCaptureDesktopEntry(executable, this.paths.displayName)
+      )
         return {
           status: "update-required",
           message: "Update the bundled capture helper to continue.",
@@ -168,10 +182,14 @@ export class KdeCaptureSetup {
         const staged = NodePath.join(staging, KDE_CAPTURE_EXECUTABLE);
         await NodeFSP.writeFile(staged, bundle, { mode: 0o755 });
         await NodeFSP.rename(staged, executable);
-        await NodeFSP.writeFile(stagedDesktop, kdeCaptureDesktopEntry(executable), {
-          mode: 0o644,
-          flag: "wx",
-        });
+        await NodeFSP.writeFile(
+          stagedDesktop,
+          kdeCaptureDesktopEntry(executable, this.paths.displayName),
+          {
+            mode: 0o644,
+            flag: "wx",
+          },
+        );
         await NodeFSP.rename(stagedDesktop, desktop);
       } finally {
         await NodeFSP.rm(stagedDesktop, { force: true });

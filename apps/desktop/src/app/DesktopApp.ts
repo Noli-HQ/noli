@@ -46,7 +46,6 @@ import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 
-const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
 const MAX_TCP_PORT = 65_535;
 const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
 
@@ -90,6 +89,7 @@ const { logInfo: logStartupInfo, logError: logStartupError } =
 
 const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(function* (
   configuredPort: Option.Option<number>,
+  startPort: number,
 ) {
   if (Option.isSome(configuredPort)) {
     return {
@@ -99,7 +99,7 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
   }
 
   const net = yield* NetService.NetService;
-  for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
+  for (let port = startPort; port <= MAX_TCP_PORT; port += 1) {
     let availableOnEveryHost = true;
 
     for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
@@ -118,7 +118,7 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
   }
 
   return yield* new DesktopBackendPortUnavailableError({
-    startPort: DEFAULT_DESKTOP_BACKEND_PORT,
+    startPort,
     maxPort: MAX_TCP_PORT,
     hosts: DESKTOP_BACKEND_PORT_PROBE_HOSTS,
   });
@@ -211,7 +211,7 @@ const startLocalBackend = Effect.gen(function* () {
   const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
   yield* electronProtocol.registerDesktopProtocol({
     custom: frontend.current,
-    scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
+    scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment, environment.isCanary),
     ...(environment.isDevelopment
       ? { targetOrigin: Option.getOrThrow(environment.devServerUrl) }
       : { assetDirectory: environment.clientAssetsDir }),
@@ -234,7 +234,9 @@ const startLocalBackend = Effect.gen(function* () {
   }
 
   if (environment.platform === "win32" && !environment.isDevelopment)
-    yield* (yield* ElectronApp.ElectronApp).setAsDefaultProtocolClient("noli").pipe(Effect.ignore);
+    yield* (yield* ElectronApp.ElectronApp)
+      .setAsDefaultProtocolClient(ElectronProtocol.getDesktopScheme(false, environment.isCanary))
+      .pipe(Effect.ignore);
   const forwardInvite = Effect.fn("DesktopApp.forwardInvite")(function* (retryMs: number) {
     const forwarded = yield* DesktopAppActivation.forwardPending(retryMs);
     if (forwarded !== null) {
@@ -268,13 +270,17 @@ const startLocalBackend = Effect.gen(function* () {
     });
     yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
       m(msg("This Noli home is unavailable")),
-      DesktopHomeOwner.homeOwnedMessage(owner, environment.baseDir),
+      DesktopHomeOwner.homeOwnedMessage(owner, environment.baseDir, environment.identity),
     );
     yield* (yield* ElectronApp.ElectronApp).quit;
     return false;
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
+  const startPort = environment.identity.defaultPort;
+  const backendPortSelection = yield* resolveDesktopBackendPort(
+    environment.configuredBackendPort,
+    startPort,
+  );
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
@@ -282,7 +288,7 @@ const startLocalBackend = Effect.gen(function* () {
       : "using configured backend port",
     {
       port: backendPort,
-      ...(backendPortSelection.selectedByScan ? { startPort: DEFAULT_DESKTOP_BACKEND_PORT } : {}),
+      ...(backendPortSelection.selectedByScan ? { startPort } : {}),
     },
   );
 
@@ -376,6 +382,7 @@ const startup = Effect.gen(function* () {
     environment.platform === "linux" && !hasCommandLinePasswordStore
       ? DesktopPreReadyPlatform.resolveEarlyLinuxElectronOptionsFromProcess(
           yield* HostProcess.HomeDirectory,
+          environment.appVersion,
         )
       : preReadyElectronOptions.linux;
   if (linuxElectronOptions !== null && !hasCommandLinePasswordStore) {

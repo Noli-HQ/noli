@@ -18,6 +18,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as NetService from "@noli/shared/Net";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
 import {
   extractUpdateArchive,
   extractUpdateZip,
@@ -176,7 +177,12 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
       detail: `exit ${String(install.exitCode)}\n${install.stdout}${install.stderr}`,
     });
   }
-  const command = path.join(home, ".local/bin", windows ? "noli.cmd" : "noli");
+  const identity = resolveInstallIdentity(input.expectVersion);
+  const command = path.join(
+    home,
+    ".local/bin",
+    windows ? identity.windowsCliCommand : identity.cliCommand,
+  );
   const installedVersion = yield* windows
     ? runExecutable(
         windowsSystem32Path(yield* HostProcess.Environment, "cmd.exe"),
@@ -191,7 +197,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     });
   }
   const served = windows
-    ? path.join(home, ".local/lib/noli", input.expectVersion, "noli.exe")
+    ? path.join(home, ".local/lib", identity.headlessLibDirName, input.expectVersion, "noli.exe")
     : command;
 
   const net = yield* NetService.NetService;
@@ -205,7 +211,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
         USERPROFILE: home,
         TMPDIR: scratch,
         TEMP: scratch,
-        NOLI_HOME: home,
+        [identity.homeEnvVar]: home,
       },
       extendEnv: false,
     }),

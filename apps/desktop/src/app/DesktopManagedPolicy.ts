@@ -44,9 +44,9 @@ const layerSystemHttpClient = FetchHttpClient.layer.pipe(
 export const layer = Layer.effect(
   DesktopManagedPolicy,
   Effect.gen(function* () {
-    const { platform } = yield* DesktopEnvironment.DesktopEnvironment;
+    const { platform, identity } = yield* DesktopEnvironment.DesktopEnvironment;
     const read = yield* Effect.cached(
-      readManagedPolicy(platform).pipe(
+      readManagedPolicy(platform, [], undefined, identity.homeDirName).pipe(
         Effect.provideContext(
           yield* Effect.context<Effect.Services<ReturnType<typeof readManagedPolicy>>>(),
         ),

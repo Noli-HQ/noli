@@ -9,7 +9,11 @@ import * as NodePath from "node:path";
 
 import type { DesktopUpdateInstallChannel } from "@noli/contracts/desktopUpdate";
 import { currentUpdateTarget, type UpdateTarget } from "@noli/shared/updateManifest";
-import { windowsUninstallerName } from "@noli/shared/windowsInstaller";
+import {
+  windowsInstallerGuid,
+  windowsInstallerKeys,
+  windowsUninstallerName,
+} from "@noli/shared/windowsInstaller";
 import { msg } from "gt-i18n";
 
 import { m } from "../i18n/gt.ts";
@@ -70,6 +74,7 @@ export interface InstallProbe {
   readonly executablePath: string;
   /** Set when the managed policy turns updates off or cannot be read. */
   readonly managedReason: string | null;
+  readonly isCanary?: boolean | undefined;
 }
 
 export interface DetectedInstall {
@@ -100,6 +105,7 @@ export function classify(input: {
   readonly flatpak: boolean;
   readonly managedReason: string | null;
   readonly located: { readonly install: UpdateInstall; readonly access: InstallAccess } | null;
+  readonly isCanary?: boolean | undefined;
 }): UpdateChannel {
   if (input.flatpak) {
     return {
@@ -138,7 +144,7 @@ export function classify(input: {
       : input.expected === "nsis"
         ? m(NOT_INSTALLED)
         : m(
-            msg`Noli did not start from its app bundle. Open ${{ bundle: "Noli.app" }}, then check again.`,
+            msg`Noli did not start from its app bundle. Open ${{ bundle: input.isCanary ? "Noli (Canary).app" : "Noli.app" }}, then check again.`,
           );
   const located = input.located;
   if (located === null || located.install.package !== input.expected) {
@@ -336,7 +342,11 @@ export async function detectInstall(probe: InstallProbe): Promise<DetectedInstal
       : expected === "mac-app"
         ? await locateMacApp(probe.executablePath)
         : expected === "nsis"
-          ? await locateNsis(probe.executablePath)
+          ? await locateNsis(probe.executablePath, () =>
+              readInstallLocation(
+                windowsInstallerKeys(windowsInstallerGuid(probe.isCanary === true)),
+              ),
+            )
           : null;
   const flatpak =
     probe.platform === "linux" &&
@@ -352,6 +362,7 @@ export async function detectInstall(probe: InstallProbe): Promise<DetectedInstal
       flatpak,
       managedReason: probe.managedReason,
       located,
+      isCanary: probe.isCanary,
     }),
     install: located?.install ?? null,
   };

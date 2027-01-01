@@ -25,7 +25,7 @@ Install the first updater-capable release manually from [Noli Releases](https://
 
 The desktop app checks [the latest stable GitHub release](https://api.github.com/repos/Noli-HQ/noli/releases/latest) 3 seconds after it starts, then every six hours, or when you check explicitly. After a failed check it waits 15 minutes, doubling each time up to six hours, and never less than GitHub asks for when it rate-limits the check. Checks are anonymous: no account, no proxy, no referer, only a `Noli/<version>` user agent. Redirects are followed at most three times and only to GitHub's own release hosts. Noli then reads `noli-updater.json` from that exact release tag. Drafts, prereleases and versions that are not newer than the running build are not offered. A release without the updater file, or without a package for this system, is offered as a link.
 
-A nightly (QA) build checks [the release list](https://api.github.com/repos/Noli-HQ/noli/releases) instead and is offered only the newest QA build signed with the nightly key, never a stable release. Stable builds never see QA builds.
+A nightly (QA) build checks [the release list](https://api.github.com/repos/Noli-HQ/noli/releases) instead and is offered only the newest QA build signed with the nightly key, never a stable or Canary release. A Canary build checks the release list for the newest `canary-` prerelease signed with the Canary key (`CANARY_PUBLIC_KEY`), runs side-by-side with Stable/Nightly using `~/.noli-canary` (`NOLI_CANARY_HOME`) and `Noli (Canary).app`, and never sees stable or QA builds. Stable builds never see QA or Canary builds.
 
 To stop the scheduled checks, turn off **Check for Noli updates automatically** in **Settings → Noli Mesh**, under **Update settings**; Noli then makes no update request until you choose **Check for updates**, here or on a paired machine with full control, and a managed policy that turns updates off overrides the switch.
 
@@ -54,8 +54,8 @@ If Noli opens and shows a recovery notice, read it before retrying. Dismiss it o
 Each installed copy has an update journal, a private folder readable only by your user:
 
 - **AppImage:** a hidden folder beside the real AppImage file (not beside a launcher symlink, not in the data directory). For `/opt/apps/Noli.AppImage` it is `/opt/apps/.Noli.AppImage.noli-update/`.
-- **macOS:** `~/Library/Application Support/noli-v2/desktop-updates/<install key>/`, one folder per installed copy of `Noli.app`.
-- **Windows:** `%LOCALAPPDATA%\noli\desktop-updates\<install key>\`.
+- **macOS:** `~/Library/Application Support/noli-v2/desktop-updates/<install key>/` (`noli-canary` on Canary), one folder per installed copy of `Noli.app` (`Noli (Canary).app`).
+- **Windows:** `%LOCALAPPDATA%\noli\desktop-updates\<install key>\` (`%LOCALAPPDATA%\noli-canary\...` on Canary).
 
 Its `attempt.json` records the attempt id, both versions, the install path, the backup path and the phase (`handoff`, `confirming`, `interrupted`, `relaunch_failed` or `health_failed`). The backup is `<attempt id>/previous.AppImage`, or a copy of the whole app in `<attempt id>/previous.app` or, on Windows, `<attempt id>\previous`.
 

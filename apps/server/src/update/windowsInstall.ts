@@ -6,6 +6,7 @@
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import { compareFolders } from "@noli/shared/folderContents";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { type InstallIdentity, resolveInstallIdentity } from "@noli/shared/installIdentity";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -18,21 +19,22 @@ import {
   checkVersion,
   fileError,
   HeadlessUpdateOccupiedError,
-  makeVersionFolders,
+  makeVersionFoldersFor,
 } from "./VersionFolders.ts";
 
-const COMMAND_MARKER = "rem Managed by Noli (noli.exe install). Do not edit.";
-
 // `endlocal` runs after its line was expanded, so the variable does not reach Noli.
-const NOLI_COMMAND = [
-  "@echo off",
-  COMMAND_MARKER,
-  "setlocal DisableDelayedExpansion",
-  'set "NOLI_CURRENT="',
-  String.raw`set /p NOLI_CURRENT=<"%~dp0..\lib\noli\current"`,
-  String.raw`endlocal & "%~dp0..\lib\noli\%NOLI_CURRENT%\noli.exe" %*`,
-  "",
-].join("\r\n");
+const renderWindowsCommand = (
+  identity: Pick<InstallIdentity, "windowsInstallCommandMarker" | "headlessLibDirName">,
+) =>
+  [
+    "@echo off",
+    identity.windowsInstallCommandMarker,
+    "setlocal DisableDelayedExpansion",
+    'set "NOLI_CURRENT="',
+    `set /p NOLI_CURRENT=<"%~dp0..\\lib\\${identity.headlessLibDirName}\\current"`,
+    `endlocal & "%~dp0..\\lib\\${identity.headlessLibDirName}\\%NOLI_CURRENT%\\noli.exe" %*`,
+    "",
+  ].join("\r\n");
 
 class HeadlessInstallPlatformError extends Schema.TaggedError<HeadlessInstallPlatformError>()(
   "HeadlessInstallPlatformError",
@@ -71,17 +73,22 @@ export interface InstallResult {
 
 export const installThisFolder = Effect.fn("windowsInstall.installThisFolder")(function* (input: {
   readonly skipService: boolean;
+  readonly version?: string;
+  readonly identity?: InstallIdentity;
 }) {
+  const version = input.version ?? packageJson.version;
+  const identity = input.identity ?? resolveInstallIdentity(version);
+  const commandMarker = identity.windowsInstallCommandMarker;
+  const expectedCommand = renderWindowsCommand(identity);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const userService = yield* UserService.UserService;
   const homeDir = yield* HostProcess.HomeDirectory;
   const executablePath = yield* HostProcess.ExecutablePath;
-  const folders = yield* makeVersionFolders;
+  const folders = yield* makeVersionFoldersFor(identity);
   const { task } = userService;
   if (task === undefined) return yield* new HeadlessInstallPlatformError();
 
-  const { version } = packageJson;
   const source = path.dirname(executablePath);
   const exists = (file: string) =>
     fs.exists(file).pipe(Effect.mapError(fileError("inspect", file)));
@@ -89,12 +96,12 @@ export const installThisFolder = Effect.fn("windowsInstall.installThisFolder")(f
     return yield* new HeadlessInstallNotPackagedError({ executablePath });
   }
 
-  const command = path.join(homeDir, ".local", "bin", "noli.cmd");
+  const command = path.join(homeDir, ".local", "bin", identity.windowsCliCommand);
   const written = yield* fs.readFileString(command).pipe(Effect.option);
   if (
     Option.match(written, {
       onNone: () => false,
-      onSome: (text) => !text.includes(COMMAND_MARKER),
+      onSome: (text) => !text.includes(commandMarker),
     }) ||
     (Option.isNone(written) && (yield* exists(command)))
   ) {
@@ -163,8 +170,8 @@ export const installThisFolder = Effect.fn("windowsInstall.installThisFolder")(f
     Effect.gen(function* () {
       yield* copyIn;
       yield* folders.switchTo(version);
-      if (!Option.contains(written, NOLI_COMMAND)) {
-        yield* writeFileStringAtomically({ filePath: command, contents: NOLI_COMMAND }).pipe(
+      if (!Option.contains(written, expectedCommand)) {
+        yield* writeFileStringAtomically({ filePath: command, contents: expectedCommand }).pipe(
           Effect.mapError(fileError("write", command)),
         );
       }

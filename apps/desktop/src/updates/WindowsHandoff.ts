@@ -81,6 +81,7 @@ export interface HelperHandover {
   readonly env: NodeJS.ProcessEnv;
   readonly pid: number;
   readonly arch: string;
+  readonly isCanary?: boolean | undefined;
 }
 
 /**
@@ -121,6 +122,7 @@ export async function handOver(input: HelperHandover): Promise<void> {
         installer: input.installer,
         switches: input.switches,
         pid: input.pid,
+        isCanary: input.isCanary === true,
         texts: {
           interrupted: m(
             msg("The installer did not finish, and Noli could not put the previous version back."),

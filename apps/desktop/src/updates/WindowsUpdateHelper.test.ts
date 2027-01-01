@@ -93,15 +93,18 @@ const replaceWith = (program?: string) => async (root: string) => {
 };
 
 describe("runHelper", () => {
-  // A QA build's program carries another name.
-  it.each(["Noli.exe", "Noli (Nightly).exe"])("starts a whole new version of %s", async (name) => {
-    const { journal, installer, log, host, input } = await handedOff(replaceWith(name), name);
-    await runHelper(input, host);
-    expect(log).toEqual(["export keys", "ready", "locked", `start ${name} app 2.0.0`]);
-    // The new build confirms the attempt itself.
-    expect((await journal.read())?.phase).toBe("handoff");
-    expect(await read(installer)).toBe(null);
-  });
+  // QA and Canary builds carry their own program names.
+  it.each(["Noli.exe", "Noli (Nightly).exe", "Noli (Canary).exe"])(
+    "starts a whole new version of %s",
+    async (name) => {
+      const { journal, installer, log, host, input } = await handedOff(replaceWith(name), name);
+      await runHelper({ ...input, isCanary: name === "Noli (Canary).exe" }, host);
+      expect(log).toEqual(["export keys", "ready", "locked", `start ${name} app 2.0.0`]);
+      // The new build confirms the attempt itself.
+      expect((await journal.read())?.phase).toBe("handoff");
+      expect(await read(installer)).toBe(null);
+    },
+  );
 
   it.each([
     [

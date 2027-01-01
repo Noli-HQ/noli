@@ -123,7 +123,9 @@ export function renderAppImageUrlHandler(input: {
   readonly executablePath: string;
   readonly pid: number;
   readonly noliHome: Option.Option<string>;
+  readonly homeEnvVar?: "NOLI_HOME" | "NOLI_CANARY_HOME";
 }): string {
+  const homeEnvVar = input.homeEnvVar ?? "NOLI_HOME";
   return [
     "#!/bin/sh",
     "# Written by Noli: opens links in the AppImage without mounting it again.",
@@ -131,7 +133,7 @@ export function renderAppImageUrlHandler(input: {
     `exe=${shellWord(input.executablePath)}`,
     `pid=${input.pid}`,
     ...(Option.isSome(input.noliHome)
-      ? [`[ -n "$NOLI_HOME" ] || export NOLI_HOME=${shellWord(input.noliHome.value)}`]
+      ? [`[ -n "$${homeEnvVar}" ] || export ${homeEnvVar}=${shellWord(input.noliHome.value)}`]
       : []),
     'if [ -O "/proc/$pid" ] && [ "$(readlink "/proc/$pid/exe")" = "$exe" ]; then',
     '  mount="/proc/$pid/root${exe%/*}"',
@@ -176,7 +178,7 @@ export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const assets = yield* DesktopAssets.DesktopAssets;
 
-  const scheme = ElectronProtocol.getDesktopScheme(environment.isDevelopment);
+  const scheme = ElectronProtocol.getDesktopScheme(environment.isDevelopment, environment.isCanary);
   const desktopEntryPath = environment.path.join(
     environment.linuxApplicationsDir,
     environment.linuxDesktopEntryName,
@@ -226,6 +228,7 @@ export const make = Effect.gen(function* () {
         executablePath: process.execPath,
         pid: process.pid,
         noliHome: Option.map(environment.configuredNoliHome, environment.path.resolve),
+        homeEnvVar: environment.identity.homeEnvVar,
       });
       const currentScript = yield* fileSystem
         .readFileString(appImageHandlerPath)

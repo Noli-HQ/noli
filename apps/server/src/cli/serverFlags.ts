@@ -1,8 +1,12 @@
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
 import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
 import * as Flag from "effect/cli/Flag";
 
+import packageJson from "../../package.json" with { type: "json" };
 import type { RuntimeMode } from "../config.ts";
+
+const installIdentity = resolveInstallIdentity(packageJson.version);
 
 // Copied rather than imported so `noli --help` and subcommand dispatch skip contracts and server config.
 const PortFlagSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));
@@ -21,7 +25,7 @@ const portFlag = Flag.Int("port").pipe(
 );
 export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.withDescription(
-    "Explicit Noli data directory; runtime state is stored under userdata (equivalent to NOLI_HOME).",
+    `Explicit Noli data directory; runtime state is stored under userdata (equivalent to ${installIdentity.homeEnvVar}).`,
   ),
   Flag.optional,
 );

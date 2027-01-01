@@ -311,6 +311,10 @@
       "types": "./src/legacyNoliHome.ts",
       "import": "./src/legacyNoliHome.ts"
     },
+    "./installIdentity": {
+      "types": "./src/installIdentity.ts",
+      "import": "./src/installIdentity.ts"
+    },
     "./planValue": {
       "types": "./src/planValue.ts",
       "import": "./src/planValue.ts"

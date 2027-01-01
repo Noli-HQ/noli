@@ -807,9 +807,14 @@ export const make = Effect.gen(function* () {
           KDE_CAPTURE_EXECUTABLE,
         ),
     dataHome: path.dirname(environment.linuxApplicationsDir),
+    linuxDataDirName: environment.identity.linuxDataDirName,
+    desktopFile: environment.identity.kdeCaptureDesktopFile,
+    displayName: environment.identity.kdeCaptureDisplayName,
   };
   const hasGnomeSetup = () =>
-    captureMode(environment.platform) === "portal" && isGnomeCaptureSession(process.env);
+    !environment.isCanary &&
+    captureMode(environment.platform) === "portal" &&
+    isGnomeCaptureSession(process.env);
   const hyprlandCapturePaths = {
     bundle: environment.isPackaged
       ? path.join(environment.resourcesPath, "hyprland-capture", HYPRLAND_CAPTURE_EXECUTABLE)
@@ -819,6 +824,7 @@ export const make = Effect.gen(function* () {
           HYPRLAND_CAPTURE_EXECUTABLE,
         ),
     dataHome: path.dirname(environment.linuxApplicationsDir),
+    linuxDataDirName: environment.identity.linuxDataDirName,
   };
   const shiftShortcutWorkerPath = path.join(__dirname, "snapShot", "GlobalShiftShortcutWorker.cjs");
   const shortcutConfig = new CaptureShortcutConfig(home);

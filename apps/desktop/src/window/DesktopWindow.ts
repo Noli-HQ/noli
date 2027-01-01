@@ -576,7 +576,7 @@ export const make = Effect.gen(function* () {
   > {
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
     yield* previewManager.getBrowserSession();
-    const applicationUrl = getDesktopUrl(environment.isDevelopment);
+    const applicationUrl = getDesktopUrl(environment.isDevelopment, environment.isCanary);
     const iconPaths = yield* assets.iconPaths;
     const iconOption = getIconOption(iconPaths, environment.platform);
     shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
@@ -1335,7 +1335,7 @@ export const make = Effect.gen(function* () {
     const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(
       window.webContents.session,
       {
-        desktopOrigin: getDesktopOrigin(environment.isDevelopment),
+        desktopOrigin: getDesktopOrigin(environment.isDevelopment, environment.isCanary),
         mainWebContentsId: window.webContents.id,
         devServerOrigin: Option.getOrUndefined(
           Option.map(environment.devServerUrl, (url) => url.origin),
@@ -1487,7 +1487,7 @@ export const make = Effect.gen(function* () {
       if (targetWindow.isDestroyed()) return;
       if (Option.isNone(existingWindow) && payload === "open-settings") {
         // A new window starts listening only after this load, so its address carries the request.
-        const url = `${getDesktopUrl(environment.isDevelopment)}#/settings`;
+        const url = `${getDesktopUrl(environment.isDevelopment, environment.isCanary)}#/settings`;
         void targetWindow.loadURL(url).catch(() => undefined);
         return;
       }

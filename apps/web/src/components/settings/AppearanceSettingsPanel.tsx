@@ -479,7 +479,7 @@ export function AppearanceSettingsPanel() {
           />
           <SettingsRow
             {...searchableSetting("environment-identification")}
-            description={gt`Choose how Dev and Nightly environments are identified.`}
+            description={gt`Choose how Dev, Nightly, and Canary environments are identified.`}
             resetAction={
               environmentIdentification === "none" ? (
                 <SettingResetButton

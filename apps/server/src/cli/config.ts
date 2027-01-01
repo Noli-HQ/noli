@@ -18,6 +18,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as CliError from "effect/cli/CliError";
 
 import { readBootstrapEnvelope } from "../bootstrap.ts";
+import { configuredHomeEnvConfig, serverInstallIdentity } from "../installIdentity.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -91,7 +92,7 @@ const EnvServerConfig = Config.all({
     Config.map(Option.getOrUndefined),
   ),
   port: Config.Port("NOLI_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  noliHome: Config.String("NOLI_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  noliHome: configuredHomeEnvConfig().pipe(Config.map(Option.getOrUndefined)),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devAllowedOrigins: Config.String("NOLI_DEV_ALLOWED_ORIGINS").pipe(
     Config.withDefault(""),
@@ -333,10 +334,11 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     {
       onSome: (value) => Effect.succeed(value),
       onNone: () => {
+        const defaultPort = serverInstallIdentity.defaultPort;
         if (mode === "desktop") {
-          return Effect.succeed(ServerConfig.DEFAULT_PORT);
+          return Effect.succeed(defaultPort);
         }
-        return selectAutomaticPort(ServerConfig.DEFAULT_PORT, "127.0.0.1");
+        return selectAutomaticPort(defaultPort, "127.0.0.1");
       },
     },
   );

@@ -27,6 +27,8 @@ import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
+import { type InstallIdentity, readConfiguredHome } from "@noli/shared/installIdentity";
+import { ensureCanaryNotUsingStandardHome, serverInstallIdentity } from "../installIdentity.ts";
 import {
   authLocationFlags,
   baseDirFlag,
@@ -38,11 +40,17 @@ import { resolveRootCliCommand } from "./invocation.ts";
 import { serverClient } from "./runningServer.ts";
 import { ThreadServerNotRunningError } from "./thread.ts";
 
-/** Under sudo, an unspecified home uses the invoking user's ~/.noli. */
-const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Option.Option<string>) {
+/** Under sudo, an unspecified home uses the invoking user's default Noli home. */
+const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
+  explicit: Option.Option<string>,
+  identity: Pick<
+    InstallIdentity,
+    "isCanary" | "homeDirName" | "homeEnvVar"
+  > = serverInstallIdentity,
+) {
   const env = yield* HostProcess.Environment;
-  const raw = Option.getOrUndefined(explicit) ?? env.NOLI_HOME;
-  if (raw !== undefined || env.SUDO_USER === undefined) return yield* resolveBaseDir(raw);
+  const raw = Option.getOrUndefined(explicit) ?? readConfiguredHome(env, identity);
+  if (raw !== undefined || env.SUDO_USER === undefined) return yield* resolveBaseDir(raw, identity);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const entry = yield* spawner
     .string(
@@ -51,9 +59,10 @@ const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Opti
     .pipe(Effect.orElseSucceed(() => ""));
   const home = entry.trim().split(":")[5];
   const path = yield* Path.Path;
-  return home
-    ? yield* ensureNotLegacyNoliHome(path.join(home, ".noli"))
-    : yield* resolveBaseDir(undefined);
+  if (!home) return yield* resolveBaseDir(undefined, identity);
+  const candidate = path.join(home, identity.homeDirName);
+  yield* ensureCanaryNotUsingStandardHome(candidate, identity);
+  return yield* ensureNotLegacyNoliHome(candidate, identity.homeEnvVar);
 });
 
 // One `apt-cache policy` call for every name: each call loads the whole package cache, which takes about a second.
@@ -144,7 +153,9 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       // sudo resets the environment, so a chosen home has to be on the command line.
       const setupCommand = yield* resolveRootCliCommand(
         PreviewBrowserHost.SETUP_SUBCOMMAND,
-        Option.isSome(baseDir) || env.NOLI_HOME !== undefined ? ["--base-dir", baseDirPath] : [],
+        Option.isSome(baseDir) || readConfiguredHome(env, serverInstallIdentity) !== undefined
+          ? ["--base-dir", baseDirPath]
+          : [],
       );
       // Root, unless sudo came from another user, is likely the server's own account.
       const rootWarning =

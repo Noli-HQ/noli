@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 
 import { MeshError, type MeshSshConfigState, type MeshSshStatus } from "@noli/contracts/mesh";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { readConfiguredCliPath } from "@noli/shared/installIdentity";
 import { resolveSelfInvocation, selfInvocationArgs } from "@noli/shared/nodeRuntime";
 import { windowsSystem32Path } from "@noli/shared/windowsSystem";
 import * as Context from "effect/Context";
@@ -18,6 +19,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { lock as lockFile } from "proper-lockfile";
 
 import * as ServerConfig from "../config.ts";
+import { serverInstallIdentity } from "../installIdentity.ts";
 import { makeOwnerOnly, WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshHelper from "./MeshHelper.ts";
@@ -461,7 +463,7 @@ const make = Effect.gen(function* () {
     return texts.flatMap((text) => [...text.matchAll(HOST_LINE)].map((match) => match[1]!));
   });
 
-  const launcher = environment.NOLI_CLI_PATH?.trim();
+  const launcher = readConfiguredCliPath(environment, serverInstallIdentity);
   // The desktop's `noli` shim outlives the AppImage mount a running build sits in.
   const stableLauncher =
     launcher !== undefined &&

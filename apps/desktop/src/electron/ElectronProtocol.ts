@@ -17,18 +17,20 @@ import { proxyRequest } from "./FrontendServer.ts";
 
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "noli";
+const DESKTOP_CANARY_SCHEME = "noli-canary";
 const DESKTOP_DEVELOPMENT_SCHEME = "noli-dev";
 
-export function getDesktopScheme(isDevelopment: boolean): string {
-  return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
+export function getDesktopScheme(isDevelopment: boolean, isCanary: boolean): string {
+  if (isDevelopment) return DESKTOP_DEVELOPMENT_SCHEME;
+  return isCanary ? DESKTOP_CANARY_SCHEME : DESKTOP_PRODUCTION_SCHEME;
 }
 
-export function getDesktopOrigin(isDevelopment: boolean): string {
-  return `${getDesktopScheme(isDevelopment)}://${DESKTOP_HOST}`;
+export function getDesktopOrigin(isDevelopment: boolean, isCanary: boolean): string {
+  return `${getDesktopScheme(isDevelopment, isCanary)}://${DESKTOP_HOST}`;
 }
 
-export function getDesktopUrl(isDevelopment: boolean): string {
-  return `${getDesktopOrigin(isDevelopment)}/`;
+export function getDesktopUrl(isDevelopment: boolean, isCanary: boolean): string {
+  return `${getDesktopOrigin(isDevelopment, isCanary)}/`;
 }
 
 export class ElectronProtocolRegistrationError extends Schema.TaggedError<ElectronProtocolRegistrationError>()(
@@ -113,6 +115,17 @@ function registerDesktopSchemePrivilegesSync(): void {
         corsEnabled: true,
         stream: true,
         // Custom schemes must opt into V8 caching; dev URLs serve changing code.
+        codeCache: true,
+      },
+    },
+    {
+      scheme: DESKTOP_CANARY_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+        stream: true,
         codeCache: true,
       },
     },

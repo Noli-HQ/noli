@@ -30,12 +30,17 @@ import {
   InvalidAppleTeamIdError,
   renderMacEntitlements,
   pruneOnnxBindings,
+  resolveDesktopBrandChannel,
+  resolveDesktopBuildIconAssets,
+  resolveDesktopProductName,
+  resolveDesktopUpdateChannel,
   resolveMacFileExclusions,
   resolveMacPasskeySigningConfiguration,
   resolveMacWebAuthnEntitlements,
   resolveMergedStageDependencies,
   StagePackageMutationOutsideStageError,
   stageWslRuntimeArchive,
+  validateCanaryProvisioningProfileAppId,
   validateLinuxPackagedPayload,
   validateMacPackagedPayload,
   validateWindowsPackagedPayload,
@@ -52,6 +57,7 @@ import {
 } from "./build-desktop-artifact.ts";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { symlinksSupported } from "@noli/shared/testing/symlinks";
+import { WINDOWS_CANARY_INSTALLER_GUID } from "@noli/shared/windowsInstaller";
 
 const WINDOWS_PAYLOAD_FIXTURE_VERSION = "1.2.3";
 
@@ -955,6 +961,104 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.propertyVal(mac.mac, "entitlements", "entitlements.mac.plist");
       assert.notProperty(mac.mac, "provisioningProfile");
     }),
+  );
+
+  it.effect(
+    "isolates Canary packaging identity, protocols, NSIS GUID, and provisioning profile checks",
+    () =>
+      Effect.gen(function* () {
+        const version = "0.2.6-canary.20261221.4";
+        assert.equal(resolveDesktopUpdateChannel(version), "canary");
+        assert.equal(resolveDesktopBrandChannel(version), "nightly");
+        assert.equal(resolveDesktopProductName(version), "Noli (Canary)");
+        assert.equal(
+          resolveDesktopBuildIconAssets(version).macIconPng,
+          resolveDesktopBuildIconAssets("0.2.6-nightly.20261221.4").macIconPng,
+        );
+
+        const mac = yield* createBuildConfig(
+          "mac",
+          "dmg",
+          version,
+          true,
+          undefined,
+          false,
+          "arm64",
+        );
+        assert.equal(mac.appId, "codes.noli.canary");
+        assert.equal(mac.productName, "Noli (Canary)");
+        assert.equal(mac.artifactName, "Noli_${version}_aarch64.${ext}");
+        assert.deepStrictEqual((mac.mac as Record<string, unknown>).protocols, [
+          { name: "Noli (Canary)", schemes: ["noli-canary"] },
+        ]);
+        assert.notProperty(
+          (mac.mac as { readonly extendInfo: Record<string, unknown> }).extendInfo,
+          "CFBundleDocumentTypes",
+        );
+        assert.equal(
+          (mac.dmg as { readonly background: string }).background,
+          "dmg/dmg-background-nightly.png",
+        );
+
+        const linux = yield* createBuildConfig(
+          "linux",
+          "AppImage",
+          version,
+          false,
+          undefined,
+          false,
+          "x64",
+        );
+        assert.equal(linux.appId, "codes.noli.canary");
+        assert.deepStrictEqual((linux.linux as Record<string, unknown>).protocols, [
+          { name: "Noli (Canary)", schemes: ["noli-canary"] },
+        ]);
+        assert.equal(
+          (
+            linux.linux as {
+              readonly desktop: { readonly entry: { readonly StartupWMClass: string } };
+            }
+          ).desktop.entry.StartupWMClass,
+          "com.noli.Noli.Canary",
+        );
+
+        const win = yield* createBuildConfig("win", "nsis", version, false, undefined, true, "x64");
+        assert.equal(win.appId, "codes.noli.canary");
+        assert.equal(win.artifactName, "Noli_${version}_x64-setup.${ext}");
+        assert.equal((win.nsis as { readonly guid: string }).guid, WINDOWS_CANARY_INSTALLER_GUID);
+
+        const profileWithAppId = (appId: string | null) =>
+          `<?xml version="1.0"?><plist version="1.0"><dict><key>Entitlements</key><dict>${
+            appId === null
+              ? ""
+              : `<key>com.apple.application-identifier</key><string>${appId}</string>`
+          }</dict></dict></plist>`;
+        const canaryConfig = { appId: "codes.noli.canary", teamId: "ABC1234567" };
+        const stableConfig = { appId: "codes.noli", teamId: "ABC1234567" };
+
+        assert.isUndefined(
+          validateCanaryProvisioningProfileAppId(
+            profileWithAppId("ABC1234567.codes.noli.canary"),
+            canaryConfig,
+          ),
+        );
+        assert.isUndefined(
+          validateCanaryProvisioningProfileAppId(profileWithAppId("ABC1234567.*"), canaryConfig),
+        );
+        assert.isDefined(
+          validateCanaryProvisioningProfileAppId(
+            profileWithAppId("ABC1234567.codes.noli"),
+            canaryConfig,
+          ),
+        );
+        assert.isDefined(
+          validateCanaryProvisioningProfileAppId(profileWithAppId(null), canaryConfig),
+        );
+        // Existing Stable profiles without explicit checking are unaffected.
+        assert.isUndefined(
+          validateCanaryProvisioningProfileAppId(profileWithAppId(null), stableConfig),
+        );
+      }),
   );
 
   it.effect("signs Windows builds with signtool on Windows and the jsign hook elsewhere", () =>

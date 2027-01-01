@@ -195,7 +195,7 @@ class LinuxCaptureConnection {
         return "screenshot-portal";
       }
     }
-    if (!isGnomeCaptureSession(process.env)) return "picker";
+    if (!isGnomeCaptureSession(process.env) || appId === "com.noli.Noli.Canary") return "picker";
     const extension = await this.properties(EXTENSION, EXTENSION_PATH, EXTENSION).catch(
       (error: unknown) => {
         if (!unavailable(error)) throw error;

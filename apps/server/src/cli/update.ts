@@ -14,6 +14,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HostProcess from "@noli/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
+import { serverInstallIdentity } from "../installIdentity.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
@@ -77,7 +78,7 @@ const resolveAttempt = Effect.gen(function* () {
   yield* Console.log(
     attempt === null
       ? "There is no update attempt to clear."
-      : `Cleared the update from ${attempt.from} to ${attempt.to}. Updates can run again. If the server still runs the other version, run: noli service restart`,
+      : `Cleared the update from ${attempt.from} to ${attempt.to}. Updates can run again. If the server still runs the other version, run: ${serverInstallIdentity.cliCommand} service restart`,
   );
 });
 
@@ -94,6 +95,7 @@ const rollBack = Effect.fn("update.rollBack")(function* (yes: boolean) {
           older: status.previous,
           database: dbPath,
           executables: [yield* HostProcess.ExecutablePath],
+          taskPrefix: serverInstallIdentity.windowsTaskPrefix,
         });
         yield* Console.log(`${advice}\n`);
       } else
@@ -104,7 +106,7 @@ const rollBack = Effect.fn("update.rollBack")(function* (yes: boolean) {
     const ok = yield* confirmed(yes, `Switch Noli back to ${status.previous} and restart it?`);
     if (!ok) {
       return yield* Console.log(
-        "Nothing changed. If you stopped the service, run: noli service restart",
+        `Nothing changed. If you stopped the service, run: ${serverInstallIdentity.cliCommand} service restart`,
       );
     }
   }
@@ -114,7 +116,7 @@ const rollBack = Effect.fn("update.rollBack")(function* (yes: boolean) {
   yield* Console.log(
     result.restarted
       ? `Noli ${result.to} is running.`
-      : `Switched to Noli ${result.to}. No Noli service is installed; restart noli to run it.`,
+      : `Switched to Noli ${result.to}. No Noli service is installed; restart ${serverInstallIdentity.cliCommand} to run it.`,
   );
 });
 
@@ -162,8 +164,8 @@ const update = Effect.fn("update.update")(function* (input: {
   }
   yield* Console.log(
     result.restarted
-      ? `Noli ${result.to} is running. ${result.from} stays installed for noli update --rollback.`
-      : `Installed Noli ${result.to}. No Noli service is installed; restart noli to run it.`,
+      ? `Noli ${result.to} is running. ${result.from} stays installed for ${serverInstallIdentity.cliCommand} update --rollback.`
+      : `Installed Noli ${result.to}. No Noli service is installed; restart ${serverInstallIdentity.cliCommand} to run it.`,
   );
   if (result.removed.length > 0) {
     yield* Console.log(`Removed older versions: ${result.removed.join(", ")}`);

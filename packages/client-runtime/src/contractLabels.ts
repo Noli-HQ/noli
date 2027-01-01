@@ -7,6 +7,7 @@ import {
   managedCapabilityDenial as contractsManagedCapabilityDenial,
   managedUpdatesDenial as contractsManagedUpdatesDenial,
   type ManagedPolicySummary,
+  type ManagedUpdateChannel,
 } from "@noli/contracts/managedPolicy";
 import {
   RUN_STOPPED_BY_PROVIDER_REASON,
@@ -92,10 +93,14 @@ export function managedNightlyDeniedMessage(organization: string, resolve: M = m
 export function managedUpdatesDenial(
   summary: ManagedPolicySummary | undefined,
   resolve: M = mSource,
+  channel: ManagedUpdateChannel = "stable",
 ): string | undefined {
-  return summary !== undefined && contractsManagedUpdatesDenial(summary) !== undefined
+  if (summary === undefined || contractsManagedUpdatesDenial(summary, channel) === undefined) {
+    return undefined;
+  }
+  return summary.limits?.updates?.mode === "off"
     ? managedUpdatesMessage(summary.organization, resolve)
-    : undefined;
+    : managedNightlyDeniedMessage(summary.organization, resolve);
 }
 
 /** @public */

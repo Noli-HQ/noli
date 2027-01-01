@@ -35,6 +35,7 @@ export const DesktopConfig = Config.all({
   xdgConfigHome: trimmedString("XDG_CONFIG_HOME"),
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
   noliHome: trimmedString("NOLI_HOME"),
+  noliCanaryHome: trimmedString("NOLI_CANARY_HOME"),
   devServerUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option),
   /** Development only: its own profile, so side-by-side dev windows don't share one or its lock. */
   userDataDirectoryOverride: trimmedString("NOLI_DESKTOP_USER_DATA_DIR"),

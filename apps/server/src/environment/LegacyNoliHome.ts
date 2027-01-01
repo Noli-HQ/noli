@@ -10,10 +10,11 @@ export class LegacyNoliHomeError extends Schema.TaggedError<LegacyNoliHomeError>
   {
     baseDir: Schema.String,
     marker: Schema.String,
+    homeEnvVar: Schema.optional(Schema.Literals(["NOLI_HOME", "NOLI_CANARY_HOME"])),
   },
 ) {
   override get message() {
-    return legacyNoliHomeMessage(this.marker);
+    return legacyNoliHomeMessage(this.marker, this.homeEnvVar);
   }
 
   override get [CliError.userMessage]() {
@@ -23,10 +24,14 @@ export class LegacyNoliHomeError extends Schema.TaggedError<LegacyNoliHomeError>
 
 /** Fails before anything opens or creates files in a home that Noli 0.1.x wrote. */
 export const ensureNotLegacyNoliHome = Effect.fn("LegacyNoliHome.ensureNotLegacyNoliHome")(
-  function* (baseDir: string) {
+  function* (baseDir: string, homeEnvVar?: "NOLI_HOME" | "NOLI_CANARY_HOME") {
     const marker = yield* inspectLegacyNoliHome(baseDir);
     if (Option.isSome(marker)) {
-      return yield* new LegacyNoliHomeError({ baseDir, marker: marker.value });
+      return yield* new LegacyNoliHomeError({
+        baseDir,
+        marker: marker.value,
+        ...(homeEnvVar === undefined ? {} : { homeEnvVar }),
+      });
     }
     return baseDir;
   },

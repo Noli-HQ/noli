@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
 import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -160,6 +161,102 @@ describe("noli.exe install", () => {
       expect(yield* Effect.flip(install())).toMatchObject({ _tag: "HeadlessUpdateVersionError" });
       expect(NodeFS.readdirSync(lib)).toEqual([]);
       expect(calls).toEqual([]);
+    }),
+  );
+
+  it.live("installs Canary side-by-side without modifying Stable folders, noli.cmd, or tasks", () =>
+    Effect.gen(function* () {
+      const root = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-windows-install-canary-")),
+      );
+      temps.push(root);
+      const home = NodePath.join(root, "home");
+      const stableLib = NodePath.join(home, ".local", "lib", "noli");
+      const stableBin = NodePath.join(home, ".local", "bin", "noli.cmd");
+      writeBuild(NodePath.join(stableLib, "1.2.0"), "1.2.0");
+      NodeFS.writeFileSync(NodePath.join(stableLib, "current"), "1.2.0\n");
+      NodeFS.mkdirSync(NodePath.dirname(stableBin), { recursive: true });
+      NodeFS.writeFileSync(
+        stableBin,
+        "@echo off\r\nrem Managed by Noli (noli.exe install). Do not edit.\r\n",
+      );
+
+      const canaryVersion = "1.2.0-canary.20261221.1";
+      const canaryIdentity = installIdentityForProfile("canary");
+      const download = NodePath.join(root, "Downloads", "noli-canary");
+      writeBuild(download, canaryVersion);
+      const createdTasks: Array<string> = [];
+      const layerRunner = Layer.effect(
+        ProcessRunner.ProcessRunner,
+        Effect.gen(function* () {
+          const real = yield* ProcessRunner.ProcessRunner;
+          const answer = (stdout = "", code = 0) => ({
+            stdout,
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(code),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          });
+          return ProcessRunner.ProcessRunner.of({
+            run: (input) => {
+              if (input.command.endsWith("powershell.exe")) return Effect.succeed(answer("4"));
+              if (!input.command.endsWith("schtasks.exe")) return real.run(input);
+              const [verb] = input.args;
+              if (verb === "/Query") return Effect.succeed(answer("", 0x80070002));
+              if (verb === "/Create") {
+                createdTasks.push(input.args[input.args.indexOf("/TN") + 1]!);
+              }
+              return Effect.succeed(answer());
+            },
+          });
+        }),
+      ).pipe(Layer.provide(ProcessRunner.layer), Layer.provide(NodeServices.layer));
+
+      const result = yield* installThisFolder({
+        skipService: false,
+        version: canaryVersion,
+        identity: canaryIdentity,
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            UserService.layerWith({ identity: canaryIdentity }).pipe(
+              Layer.provide(layerRunner),
+              Layer.provide(NodeServices.layer),
+            ),
+            layerRunner,
+            NodeServices.layer,
+          ),
+        ),
+        Effect.provideService(WindowsTool, () =>
+          Effect.succeed('"machine\\someone","S-1-5-21-1"\r\n'),
+        ),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.IsExecutable, true),
+        Effect.provideService(HostProcess.ExecutablePath, NodePath.join(download, "noli.exe")),
+      );
+
+      // Stable install is untouched.
+      expect(NodeFS.readFileSync(NodePath.join(stableLib, "current"), "utf8").trim()).toBe("1.2.0");
+      expect(NodeFS.readFileSync(stableBin, "utf8")).toContain(
+        "Managed by Noli (noli.exe install)",
+      );
+
+      // Canary uses its own lib folder, noli-canary.cmd, and scheduled task.
+      const canaryLib = NodePath.join(home, ".local", "lib", "noli-canary");
+      const canaryCmd = NodePath.join(home, ".local", "bin", "noli-canary.cmd");
+      expect(result.command).toBe(canaryCmd);
+      expect(result.task).toBe("Noli Canary server S-1-5-21-1");
+      expect(createdTasks).toEqual(["Noli Canary server S-1-5-21-1"]);
+      expect(NodeFS.readFileSync(NodePath.join(canaryLib, "current"), "utf8").trim()).toBe(
+        canaryVersion,
+      );
+      const cmdText = NodeFS.readFileSync(canaryCmd, "utf8");
+      expect(cmdText).toContain(canaryIdentity.windowsInstallCommandMarker);
+      expect(cmdText).toContain(String.raw`"%~dp0..\lib\noli-canary\%NOLI_CURRENT%\noli.exe" %*`);
     }),
   );
 });

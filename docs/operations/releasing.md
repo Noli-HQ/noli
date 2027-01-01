@@ -25,12 +25,13 @@ The Windows files are not code-signed, since Noli has no Windows certificate: Sm
 
 Repository secrets (**Settings → Secrets and variables → Actions**). Noli's release already used the first three, so they carry over:
 
-| Secret                       | Holds                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APPLE_CERTIFICATE`          | The Developer ID Application certificate and key, as base64 of a `.p12`                                                                                                                                                                                                                                                                                         |
-| `APPLE_CERTIFICATE_PASSWORD` | The `.p12` password                                                                                                                                                                                                                                                                                                                                             |
-| `APPLE_SIGNING_IDENTITY`     | `Developer ID Application: <Name> (<TEAMID>)`; the team ID comes from it                                                                                                                                                                                                                                                                                        |
-| `MACOS_PROVISIONING_PROFILE` | Optional and new: base64 of the Developer ID provisioning profile for the app ID `codes.noli`. It adds the in-app browser's passkeys: Touch ID passkeys when it grants the app's `webauthn` keychain group, and passkeys for web sites when it grants `com.apple.developer.web-browser.public-key-credential`, a restricted entitlement Apple grants on request |
+| Secret                              | Holds                                                                                                                                                                                                                                                                                                                                                           |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APPLE_CERTIFICATE`                 | The Developer ID Application certificate and key, as base64 of a `.p12`                                                                                                                                                                                                                                                                                         |
+| `APPLE_CERTIFICATE_PASSWORD`        | The `.p12` password                                                                                                                                                                                                                                                                                                                                             |
+| `APPLE_SIGNING_IDENTITY`            | `Developer ID Application: <Name> (<TEAMID>)`; the team ID comes from it                                                                                                                                                                                                                                                                                        |
+| `MACOS_PROVISIONING_PROFILE`        | Optional and new: base64 of the Developer ID provisioning profile for the app ID `codes.noli`. It adds the in-app browser's passkeys: Touch ID passkeys when it grants the app's `webauthn` keychain group, and passkeys for web sites when it grants `com.apple.developer.web-browser.public-key-credential`, a restricted entitlement Apple grants on request |
+| `MACOS_CANARY_PROVISIONING_PROFILE` | Optional: base64 of the Developer ID provisioning profile for the Canary app ID `codes.noli.canary`. When omitted, Canary signs without passkey entitlements and never reuses Stable's `MACOS_PROVISIONING_PROFILE`                                                                                                                                             |
 
 Without the first three, the macOS build is unsigned; a tag release then fails. Without the profile, the app is signed with the base entitlements and the build log says in-app browser passkeys are off; the in-app browser then has no Touch ID passkeys and no passkey bridge. Builds are signed, not notarised, as Noli's were (port plan, section 8.5).
 
@@ -51,6 +52,15 @@ An environment **`nightly-signing`** with no reviewer, deployments limited to th
 | `NIGHTLY_SIGNING_PRIVATE_KEY_PASSWORD` | Its password                                                                      |
 
 `node scripts/sign-update-payload.ts generate` makes a key in this format. Only nightly installs trust the nightly key, and only stable installs trust the release key, so neither can sign an update for the other.
+
+An environment **`canary-signing`** with no reviewer, deployments limited to the branch `canary`, and two environment secrets for the Canary key, which signs Canary builds (see [Canary builds](#canary-builds)):
+
+| Secret                                | Holds                                                                            |
+| ------------------------------------- | -------------------------------------------------------------------------------- |
+| `CANARY_SIGNING_PRIVATE_KEY`          | The Canary key in the same format as the release key (key id `FA6D63A0AAE7A4ED`) |
+| `CANARY_SIGNING_PRIVATE_KEY_PASSWORD` | Its password                                                                     |
+
+Only Canary installs trust `CANARY_PUBLIC_KEY` and read `canary-` prereleases. Stable and Nightly installs never see or accept Canary builds.
 
 ## Cutting a release
 
@@ -86,6 +96,19 @@ QA builds stay on those three systems because they are the machines the owner ru
 
 A build of `qa` is also an update for nightly installs. Its `sign` job, in the `nightly-signing` environment, signs the AppImage, the macOS updater archive, the Windows installer and the Linux and Windows headless archives with the nightly key and publishes `noli-updater.json` with them. A running QA build reads the release list and is offered the highest-versioned signed `qa-` prerelease; stable releases are not offered to it. Stable installs read only `/releases/latest`, which excludes prereleases, and trust only the release key, and the CLI resolvers read only `v` tags, so a QA build reaches none of them. A manual run from another branch is published without updater files and is never offered. A QA build installed before this updater existed runs the old one, which only looks for stable releases: install the first signed QA build by hand.
 
+## Canary builds
+
+To test commits rapidly without prompting Nightly (`qa`) users to update or touching Stable/Nightly `~/.noli` data, move `canary` to any commit, for example `git push -f origin origin/staging:canary`. Nothing merges into `canary`; it only points at the commit to build. [`.github/workflows/canary.yml`](../../.github/workflows/canary.yml) builds the same three targets as `qa.yml` — Linux x64 AppImage and headless archive, Developer ID signed macOS arm64 dmg and updater archive, and Windows x64 installer and headless archive — and publishes them as a signed prerelease tagged `canary-X.Y.Z-canary.YYYYMMDD.N`, keeping the newest ten. Once `canary.yml` is on `main`, **Run workflow** in Actions builds any branch without moving `canary`; off-branch manual runs produce downloadable workflow artifacts only and never publish or prune prereleases. A branch cut before `canary.yml` landed builds nothing when pushed to `canary`.
+
+Canary versions (`X.Y.Z-canary.YYYYMMDD.N`) must be strictly higher than the highest previously published signed `canary-*` prerelease so clients will offer the new build; both the `version` and serialized `publish` jobs fail if a lower `package.json` base version is pushed.
+
+Canary builds are branded **"Noli (Canary)"** and run completely side-by-side with Stable and Nightly:
+
+- **Home & state:** `~/.noli-canary` (override with `NOLI_CANARY_HOME`, never `NOLI_HOME`; Canary refuses to open or write inside `~/.noli`), separate Electron `userData` (`noli-canary`), separate Windows update journal (`%LOCALAPPDATA%\noli-canary`), default server port `3774`, and `noli-canary://` URL scheme (macOS Canary does not register `noli://`, `http://`, or `https://`).
+- **App & installer identity:** macOS bundle `Noli (Canary).app` (`codes.noli.canary`), Linux `StartupWMClass` `com.noli.Noli.Canary`, separate KDE/Hyprland SnapShot helper paths (`~/.local/share/noli-canary/`), and a dedicated Windows NSIS installer GUID (`96ae7143-850d-5dbf-b1e5-12a94eb2b637`) and install folder (`%LOCALAPPDATA%\Programs\noli-canary`).
+- **Headless CLI & services:** `~/.local/bin/noli-canary` (`noli-canary.cmd` on Windows), `~/.local/lib/noli-canary/`, `noli-canary.service` (systemd), `codes.noli.canary.server` (launchd), and `Noli Canary server <SID>` (Windows Task Scheduler).
+- **Known v1 caveats:** macOS in-app browser passkeys stay off unless `MACOS_CANARY_PROVISIONING_PROFILE` is provisioned for `codes.noli.canary`; GNOME Wayland extension window capture is disabled on Canary to avoid conflicting with Stable's GNOME extension; pairing a Canary instance with a production fleet still syncs settings/accounts if fleet sync is enabled; managed policy fails Canary updates closed when `updates.mode === "off"` or `updates.allowNightly === false`.
+
 ## Rotating the updater key
 
 Every installed build pins the public key (`PRODUCTION_PUBLIC_KEY` in [`packages/shared/src/updateManifest.ts`](../../packages/shared/src/updateManifest.ts)), so a new key cannot be delivered by an update signed with it. To rotate:
@@ -94,7 +117,7 @@ Every installed build pins the public key (`PRODUCTION_PUBLIC_KEY` in [`packages
 2. Release once more with the old key, with the new public key pinned in that build.
 3. Replace both `release-signing` secrets. Releases after that are signed with the new key.
 
-The nightly key rotates the same way, with `NIGHTLY_PUBLIC_KEY`, a QA build signed with the old key and the `nightly-signing` secrets. That one build pins the new key but is signed with the old one, so its `sign` job must pass the old public key to both `update-manifest.ts` commands with `--public-key`. Losing the nightly key only costs installing one QA build by hand.
+The nightly and Canary keys rotate the same way, with `NIGHTLY_PUBLIC_KEY` / `nightly-signing` or `CANARY_PUBLIC_KEY` / `canary-signing`. That one build pins the new key but is signed with the old one, so its `sign` job must pass the old public key to both `update-manifest.ts` commands with `--public-key`. Losing the nightly or Canary key only costs installing one build by hand.
 
 If the old key is lost or compromised, step 2 is impossible: pin the new key, release, and every install must be upgraded by hand once. Say so in that release's notes.
 

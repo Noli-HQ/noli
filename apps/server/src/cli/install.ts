@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 
+import { serverInstallIdentity } from "../installIdentity.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import { installThisFolder } from "../update/windowsInstall.ts";
@@ -28,12 +29,12 @@ export const installCommand = Command.make("install").pipe(
       );
       yield* Console.log(
         [
-          `Installed Noli ${result.version} in ${result.folder}.`,
+          `Installed ${serverInstallIdentity.displayName} ${result.version} in ${result.folder}.`,
           result.task === null
-            ? "Skipped the service (NOLI_INSTALL_SKIP_SERVICE=1). Run: noli service install"
-            : `The Noli service (${result.task}) runs it now, and starts it when you sign in to Windows.`,
+            ? `Skipped the service (NOLI_INSTALL_SKIP_SERVICE=1). Run: ${serverInstallIdentity.cliCommand} service install`
+            : `The ${serverInstallIdentity.displayName} service (${result.task}) runs it now, and starts it when you sign in to Windows.`,
           "You can delete the folder you unpacked.",
-          `Add ${path.dirname(result.command)} to your PATH to run noli, or run ${result.command}.`,
+          `Add ${path.dirname(result.command)} to your PATH to run ${serverInstallIdentity.cliCommand}, or run ${result.command}.`,
         ].join("\n"),
       );
     }),

@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 
+import { serverInstallIdentity } from "../installIdentity.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 
@@ -21,15 +22,17 @@ const withService = <A>(
     Effect.provide(UserService.layer.pipe(Layer.provide(ProcessRunner.layer))),
   );
 
+const systemdUnitName = serverInstallIdentity.systemdUnit.replace(/\.service$/, "");
+
 const LOG_HINTS: Record<UserService.UserServiceManager, string> = {
-  systemd: "Logs: journalctl --user -u noli",
-  launchd: "Logs: ~/Library/Logs/codes.noli.server.log",
+  systemd: `Logs: journalctl --user -u ${systemdUnitName}`,
+  launchd: `Logs: ~/Library/Logs/${serverInstallIdentity.launchdLabel}.log`,
   schtasks: "If it does not start, run `noli.exe serve` in a window to see why.",
 };
 
 const installCommand = Command.make("install").pipe(
   Command.withDescription(
-    "Run `noli serve` as a background service for this user, started at login and restarted if it stops.",
+    `Run \`${serverInstallIdentity.cliCommand} serve\` as a background service for this user, started at login and restarted if it stops.`,
   ),
   Command.withHandler(() =>
     Effect.gen(function* () {

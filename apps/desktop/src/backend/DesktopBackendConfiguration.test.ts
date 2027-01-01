@@ -700,4 +700,58 @@ describe("DesktopBackendConfiguration", () => {
       await runtime.dispose();
     }
   });
+
+  it.effect(
+    "scrubs inherited Stable NOLI_HOME and NOLI_CLI_PATH from Canary primary and WSL launches",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const homeDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "noli-canary-backend-config-test-",
+        });
+        const canaryEnv = DesktopEnvironment.layer({
+          dirname: "/repo/apps/desktop/src",
+          homeDirectory: homeDir,
+          platform: "darwin",
+          processArch: "arm64",
+          appVersion: "0.2.6-canary.20261221.1",
+          appPath: "/Applications/Noli (Canary).app/Contents/Resources/app.asar",
+          isPackaged: true,
+          resourcesPath: "/Applications/Noli (Canary).app/Contents/Resources",
+          runningUnderArm64Translation: false,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              DesktopConfig.layerTest({
+                NOLI_HOME: "/data/production",
+                NOLI_CLI_PATH: "/data/production/bin/noli",
+              }),
+            ),
+          ),
+        );
+        const primary = yield* DesktopBackendConfiguration.DesktopBackendConfiguration.pipe(
+          Effect.flatMap((cfg) => cfg.resolvePrimary),
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+              Layer.provideMerge(DesktopWslServerTree.layerTest()),
+              Layer.provideMerge(canaryEnv),
+            ),
+          ),
+          Effect.provideService(HostProcess.Environment, {
+            NOLI_HOME: "/data/production",
+            NOLI_CLI_PATH: "/data/production/bin/noli",
+          }),
+        );
+        assert.equal(primary.bootstrap.noliHome, path.join(homeDir, ".noli-canary"));
+        assert.equal(primary.bootstrap.port, 3774);
+        assert.isUndefined(primary.env.NOLI_HOME);
+        assert.isUndefined(primary.env.NOLI_CLI_PATH);
+        assert.isFalse(primary.args.includes("--base-dir"));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

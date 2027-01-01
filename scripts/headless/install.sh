@@ -1,9 +1,9 @@
 #!/bin/sh
 # Installs this extracted Noli for the current user, without sudo:
-#   ~/.local/lib/noli/<version>/   a copy of this folder
-#   ~/.local/lib/noli/current      -> <version>, switched atomically
-#   ~/.local/bin/noli              -> ../lib/noli/current/noli
-# then registers the user service with `noli service install`.
+#   ~/.local/lib/<channel>/<version>/   a copy of this folder (noli or noli-canary)
+#   ~/.local/lib/<channel>/current      -> <version>, switched atomically
+#   ~/.local/bin/<cli>                  -> ../lib/<channel>/current/noli
+# then registers the user service with `<cli> service install`.
 # One previous version stays for rollback; older ones are removed.
 # NOLI_INSTALL_SKIP_SERVICE=1 skips the service step.
 set -eu
@@ -29,12 +29,25 @@ case $version in
   '' | .* | *[!0-9A-Za-z.+-]*) fail "Unexpected version: $version" ;;
 esac
 
-lib_dir="$HOME/.local/lib/noli"
+case $version in
+  *-canary.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*)
+    lib_name="noli-canary"
+    cli_name="noli-canary"
+    display_name="Noli (Canary)"
+    ;;
+  *)
+    lib_name="noli"
+    cli_name="noli"
+    display_name="Noli"
+    ;;
+esac
+
+lib_dir="$HOME/.local/lib/$lib_name"
 version_dir="$lib_dir/$version"
 current="$lib_dir/current"
 bin_dir="$HOME/.local/bin"
-bin_link="$bin_dir/noli"
-bin_target="../lib/noli/current/noli"
+bin_link="$bin_dir/$cli_name"
+bin_target="../lib/$lib_name/current/noli"
 
 is_version_name() {
   case $1 in
@@ -116,14 +129,14 @@ if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
   done
 fi
 
-printf 'Installed Noli %s in %s.\n' "$version" "$version_dir"
+printf 'Installed %s %s in %s.\n' "$display_name" "$version" "$version_dir"
 case :${PATH:-}: in
   *":$bin_dir:"*) ;;
-  *) printf 'Add %s to your PATH to run noli.\n' "$bin_dir" ;;
+  *) printf 'Add %s to your PATH to run %s.\n' "$bin_dir" "$cli_name" ;;
 esac
 
 if [ "${NOLI_INSTALL_SKIP_SERVICE:-}" = 1 ]; then
-  printf '%s\n' 'Skipped the service (NOLI_INSTALL_SKIP_SERVICE=1). Run: noli service install'
+  printf 'Skipped the service (NOLI_INSTALL_SKIP_SERVICE=1). Run: %s service install\n' "$cli_name"
 else
   "$current/noli" service install
 fi

@@ -53,6 +53,7 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
   }
   const state = fs.mkdtempSync(path.join(os.tmpdir(), "noli-release-cache-"));
   env.NOLI_HOME = state;
+  env.NOLI_CANARY_HOME = state;
   let result;
   try {
     // Run a script file, not -e: -e defines a global __filename of "[eval]", which

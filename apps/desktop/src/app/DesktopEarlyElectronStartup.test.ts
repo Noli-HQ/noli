@@ -38,6 +38,35 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "auto");
   });
 
+  it("reads Canary early Linux password-store preference from ~/.noli-canary and ignores NOLI_HOME", () => {
+    const seen: Array<string> = [];
+    const preference = resolveEarlyLinuxPasswordStorePreference({
+      env: { NOLI_HOME: "/data/production" },
+      homeDirectory: "/home/user",
+      appVersion: "0.2.6-canary.20261221.1",
+      joinPath,
+      readFileString: (path) => {
+        seen.push(path);
+        return JSON.stringify({ linuxPasswordStore: "gnome-libsecret" });
+      },
+    });
+    assert.equal(preference, "gnome-libsecret");
+    assert.deepEqual(seen, ["/home/user/.noli-canary/userdata/desktop-settings.json"]);
+
+    const customSeen: Array<string> = [];
+    resolveEarlyLinuxPasswordStorePreference({
+      env: { NOLI_HOME: "/data/production", NOLI_CANARY_HOME: "/data/canary" },
+      homeDirectory: "/home/user",
+      appVersion: "0.2.6-canary.20261221.1",
+      joinPath,
+      readFileString: (path) => {
+        customSeen.push(path);
+        return "{}";
+      },
+    });
+    assert.deepEqual(customSeen, ["/data/canary/userdata/desktop-settings.json"]);
+  });
+
   describe("resolveLinuxDisableFeaturesSwitch", () => {
     const hyprland = { XDG_CURRENT_DESKTOP: "Hyprland", XDG_SESSION_TYPE: "wayland" };
     const releaseCommits: Record<string, string> = {

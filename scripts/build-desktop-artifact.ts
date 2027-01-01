@@ -17,7 +17,8 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
-import { WINDOWS_INSTALLER_GUID } from "@noli/shared/windowsInstaller";
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
+import { windowsInstallerGuid } from "@noli/shared/windowsInstaller";
 import { fromYaml } from "@noli/shared/schemaYaml";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveSpawnCommand } from "@noli/shared/shell";
@@ -1190,6 +1191,7 @@ const isInvalidAppleTeamIdError = Schema.is(InvalidAppleTeamIdError);
 /** Undefined without a provisioning profile: the build then signs without passkey entitlements. */
 export function resolveMacPasskeySigningConfiguration(
   env: Readonly<Record<string, string | undefined>>,
+  appId: string = DESKTOP_APP_ID,
 ): MacPasskeySigningConfiguration | undefined {
   const provisioningProfilePath = env.NOLI_MACOS_PROVISIONING_PROFILE?.trim() ?? "";
   if (provisioningProfilePath.length === 0) return undefined;
@@ -1200,10 +1202,24 @@ export function resolveMacPasskeySigningConfiguration(
   }
 
   return {
-    appId: DESKTOP_APP_ID,
+    appId,
     teamId,
     provisioningProfilePath,
   };
+}
+
+export class MacProvisioningProfileAppIdMismatchError extends Schema.TaggedError<MacProvisioningProfileAppIdMismatchError>()(
+  "MacProvisioningProfileAppIdMismatchError",
+  {
+    expectedAppIdentifier: Schema.String,
+    profileAppIdentifier: Schema.NullOr(Schema.String),
+  },
+) {
+  override get message(): string {
+    return this.profileAppIdentifier === null
+      ? `Provisioning profile is missing com.apple.application-identifier (expected ${this.expectedAppIdentifier}).`
+      : `Provisioning profile com.apple.application-identifier '${this.profileAppIdentifier}' does not authorize '${this.expectedAppIdentifier}'.`;
+  }
 }
 
 function escapeXml(value: string): string {
@@ -1225,6 +1241,7 @@ const BROWSER_PASSKEYS_ENTITLEMENT = "com.apple.developer.web-browser.public-key
 
 const ProvisioningProfilePlist = Schema.Struct({
   Entitlements: Schema.Struct({
+    "com.apple.application-identifier": Schema.optional(Schema.String),
     "keychain-access-groups": Schema.optional(Schema.Array(Schema.String)),
     [BROWSER_PASSKEYS_ENTITLEMENT]: Schema.optional(Schema.Boolean),
   }),
@@ -1242,6 +1259,36 @@ const readProfileEntitlements = (provisioningProfile: string) => {
     return undefined;
   }
 };
+
+/**
+ * Prevents embedding Stable's `codes.noli` profile into a Canary (`codes.noli.canary`) bundle,
+ * which would pass `codesign --verify` and crash at launch under AMFI.
+ */
+export function validateCanaryProvisioningProfileAppId(
+  provisioningProfile: string,
+  configuration: Pick<MacPasskeySigningConfiguration, "appId" | "teamId">,
+): MacProvisioningProfileAppIdMismatchError | undefined {
+  if (configuration.appId === DESKTOP_APP_ID) return undefined;
+  const expected = `${configuration.teamId}.${configuration.appId}`;
+  const entitlements = readProfileEntitlements(provisioningProfile);
+  const profileAppId = entitlements?.["com.apple.application-identifier"];
+  if (typeof profileAppId !== "string") {
+    return new MacProvisioningProfileAppIdMismatchError({
+      expectedAppIdentifier: expected,
+      profileAppIdentifier: null,
+    });
+  }
+  const matches = profileAppId.endsWith("*")
+    ? expected.startsWith(profileAppId.slice(0, -1))
+    : profileAppId === expected;
+  if (!matches) {
+    return new MacProvisioningProfileAppIdMismatchError({
+      expectedAppIdentifier: expected,
+      profileAppIdentifier: profileAppId,
+    });
+  }
+  return undefined;
+}
 
 export function resolveMacWebAuthnEntitlements(
   provisioningProfile: string,
@@ -2663,16 +2710,21 @@ export function resolveDesktopRuntimeDependencies(
   );
 }
 
-export function resolveDesktopUpdateChannel(version: string): "latest" | "nightly" {
+export function resolveDesktopUpdateChannel(version: string): "latest" | "nightly" | "canary" {
+  if (/-canary\.\d{8}\.\d+$/.test(version)) return "canary";
   return /-nightly\.\d{8}\.\d+$/.test(version) ? "nightly" : "latest";
 }
 
+export function resolveDesktopBrandChannel(version: string): "latest" | "nightly" {
+  return resolveDesktopUpdateChannel(version) === "latest" ? "latest" : "nightly";
+}
+
 export function resolveDesktopWebAssetBrand(version: string): WebAssetBrand {
-  return resolveWebAssetBrandForChannel(resolveDesktopUpdateChannel(version));
+  return resolveWebAssetBrandForChannel(resolveDesktopBrandChannel(version));
 }
 
 export function resolveDesktopBuildIconAssets(version: string): DesktopBuildIconAssets {
-  if (resolveDesktopUpdateChannel(version) === "nightly") {
+  if (resolveDesktopBrandChannel(version) === "nightly") {
     return {
       macIconPng: BRAND_ASSET_PATHS.nightlyMacIconPng,
       linuxIconPng: BRAND_ASSET_PATHS.nightlyLinuxIconPng,
@@ -2699,9 +2751,10 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 }
 
 export function resolveDesktopProductName(version: string): string {
-  return resolveDesktopUpdateChannel(version) === "nightly"
-    ? "Noli (Nightly)"
-    : (desktopPackageJson.productName ?? "Noli");
+  const channel = resolveDesktopUpdateChannel(version);
+  if (channel === "canary") return "Noli (Canary)";
+  if (channel === "nightly") return "Noli (Nightly)";
+  return desktopPackageJson.productName ?? "Noli";
 }
 
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
@@ -2721,9 +2774,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
 ) {
   const { join } = yield* Path.Path;
   const root = yield* RepoRoot;
+  const identity = resolveInstallIdentity(version);
+  const brandChannel = resolveDesktopBrandChannel(version);
   const buildConfig: Record<string, unknown> = {
     afterPack: join(root, "scripts/prepare-server-compile-cache.cjs"),
-    appId: DESKTOP_APP_ID,
+    appId: identity.appId,
     publish: null,
     productName: resolveDesktopProductName(version),
     artifactName: resolveDesktopArtifactName(platform, arch),
@@ -2769,7 +2824,6 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
     ],
   };
-  const updateChannel = resolveDesktopUpdateChannel(version);
 
   if (platform === "mac") {
     const path = yield* Path.Path;
@@ -2801,27 +2855,38 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         NSSpeechRecognitionUsageDescription:
           "Noli transcribes your dictation on this Mac when you choose Apple Speech.",
         // macOS lists an app under Default web browser only when it opens web
-        // pages as documents as well as http and https links (see protocols).
-        CFBundleDocumentTypes: [
-          {
-            CFBundleTypeName: "Web page",
-            CFBundleTypeRole: "Viewer",
-            LSHandlerRank: "Alternate",
-            LSItemContentTypes: ["public.html", "public.xhtml"],
-          },
-        ],
+        // pages as documents as well as http and https links (see protocols); Canary opts out.
+        ...(identity.isCanary
+          ? {}
+          : {
+              CFBundleDocumentTypes: [
+                {
+                  CFBundleTypeName: "Web page",
+                  CFBundleTypeRole: "Viewer",
+                  LSHandlerRank: "Alternate",
+                  LSItemContentTypes: ["public.html", "public.xhtml"],
+                },
+              ],
+            }),
       },
-      protocols: [
-        {
-          name: "Noli",
-          schemes: ["noli", "noli-dev"],
-        },
-        {
-          name: "Web site URL",
-          schemes: ["http", "https"],
-          role: "Viewer",
-        },
-      ],
+      protocols: identity.isCanary
+        ? [
+            {
+              name: identity.displayName,
+              schemes: [identity.scheme],
+            },
+          ]
+        : [
+            {
+              name: "Noli",
+              schemes: ["noli", "noli-dev"],
+            },
+            {
+              name: "Web site URL",
+              schemes: ["http", "https"],
+              role: "Viewer",
+            },
+          ],
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
       ...(macSigning ? { entitlements: macSigning.entitlementsPath } : {}),
       ...(macSigning?.provisioningProfilePath
@@ -2834,7 +2899,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.dmg = {
       // Finder caches DMG backgrounds by volume name; give each installer its own.
       title: `${resolveDesktopProductName(version)} ${version} Installer`,
-      background: `dmg/dmg-background-${updateChannel}.png`,
+      background: `dmg/dmg-background-${brandChannel}.png`,
       window: {
         width: 640,
         // DMG bounds include Finder's 32px title bar; keep that artwork strip clear.
@@ -2866,14 +2931,14 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       maintainer: "Alex Markessinis <alex@markessinis.me>",
       protocols: [
         {
-          name: "Noli",
-          schemes: ["noli", "noli-dev"],
+          name: identity.displayName,
+          schemes: identity.isCanary ? [identity.scheme] : ["noli", "noli-dev"],
         },
       ],
       desktop: {
         entry: {
           // Match Electron's WM_CLASS from setDesktopName so docks use this launcher.
-          StartupWMClass: "com.noli.Noli",
+          StartupWMClass: identity.linuxStartupWmClass,
         },
       },
     };
@@ -2911,7 +2976,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     );
     buildConfig.nsis = {
       // The id electron-builder would derive itself. The app reads the installer's keys by it.
-      guid: WINDOWS_INSTALLER_GUID,
+      guid: windowsInstallerGuid(identity.isCanary),
       differentialPackage: true,
       include: "apps/desktop/resources/installer.nsh",
       // For electron-updater. Added after signing, it would miss from the list the update checks.
@@ -3957,10 +4022,11 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       );
     }
   }
+  const buildIdentity = resolveInstallIdentity(appVersion);
   if (options.platform === "mac" && options.target === "dmg") {
     yield* stageDesktopDmgBackground(
       stageResourcesDir,
-      resolveDesktopUpdateChannel(appVersion),
+      resolveDesktopBrandChannel(appVersion),
       options.verbose,
     );
   }
@@ -4023,7 +4089,8 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const configuredMacPasskeySigning =
     options.platform === "mac" && options.signed
       ? yield* Effect.try({
-          try: () => resolveMacPasskeySigningConfiguration(loadRepoEnv({ repoRoot })),
+          try: () =>
+            resolveMacPasskeySigningConfiguration(loadRepoEnv({ repoRoot }), buildIdentity.appId),
           catch: MacPasskeySigningConfigurationResolutionError.fromCause,
         })
       : undefined;
@@ -4047,10 +4114,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
       });
     }
-    macWebAuthn = resolveMacWebAuthnEntitlements(
-      yield* fs.readFileString(macPasskeySigning.provisioningProfilePath),
-      macPasskeySigning,
-    );
+    const profileContent = yield* fs.readFileString(macPasskeySigning.provisioningProfilePath);
+    const appIdMismatch = validateCanaryProvisioningProfileAppId(profileContent, macPasskeySigning);
+    if (appIdMismatch) return yield* appIdMismatch;
+    macWebAuthn = resolveMacWebAuthnEntitlements(profileContent, macPasskeySigning);
     yield* Effect.log(
       `[desktop-artifact] In-app browser passkeys: Touch ID ${macWebAuthn.touchIdKeychainAccessGroup ? "enabled" : "disabled"}, browser passkeys ${macWebAuthn.browserPasskeys ? "enabled" : "disabled"}.`,
     );
@@ -4084,7 +4151,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
   const stagePackageJson: StagePackageJson = {
-    name: "noli",
+    name: buildIdentity.packageName,
     version: appVersion,
     buildVersion: appVersion,
     noliCommitHash: commitHash,

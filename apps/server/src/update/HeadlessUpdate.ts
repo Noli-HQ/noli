@@ -7,10 +7,16 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
+import { areUpdatesDisabledByPolicy } from "@noli/contracts/managedPolicy";
 import { type MeshUpdateStatus, meshUpdateRunning } from "@noli/contracts/mesh";
 import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
+import {
+  type InstallIdentity,
+  installIdentityForProfile,
+  resolveInstallIdentity,
+} from "@noli/shared/installIdentity";
 import {
   extractUpdateArchive,
   extractUpdateZip,
@@ -24,7 +30,9 @@ import {
   createPayloadVerifier,
   currentUpdateTarget,
   DEFAULT_FEED_BASES,
+  type UpdateChannel,
   UPDATE_REPOSITORY,
+  updateChannelOf,
   UpdateManifestError,
   type VerifiedOffer,
 } from "@noli/shared/updateManifest";
@@ -58,14 +66,13 @@ import {
   fileError,
   HeadlessUpdateBusyError,
   HeadlessUpdateFileError,
-  makeVersionFolders,
+  makeVersionFoldersFor,
   type VersionFoldersError,
 } from "./VersionFolders.ts";
 
 const ATTEMPT_FILE = "update-attempt.json";
 /** Earlier one-shot launchd jobs, unloaded before the next one starts. */
 const LAUNCHD_JOBS_DIR = "update-jobs";
-const LAUNCHD_JOB_PREFIX = "codes.noli.update.";
 /** How long an update asked for over Mesh reads as starting before its job takes the lock. */
 const START_GRACE_MS = 60 * 1000;
 const OFFER_TTL_MS = 30 * 60 * 1000;
@@ -83,6 +90,8 @@ export const HEALTH_TIMEOUT = Duration.minutes(15);
 export const STARTUP_LIMIT = Duration.hours(2);
 const PACKAGE_PREFIX_BYTES = 64;
 const RELEASES_URL = `${DEFAULT_FEED_BASES.web}/${UPDATE_REPOSITORY}/releases/latest`;
+const releasesUrlForChannel = (channel: UpdateChannel) =>
+  channel === "stable" ? RELEASES_URL : `${DEFAULT_FEED_BASES.web}/${UPDATE_REPOSITORY}/releases`;
 
 const UpdateAttemptPhase = Schema.Literals([
   "swapping",
@@ -120,6 +129,7 @@ const UpdateRecovery = Schema.Struct({
   databasePath: Schema.String,
   /** The copy the new build took before migrating, or null when it took none in this attempt. */
   backupPath: Schema.NullOr(Schema.String),
+  isCanary: Schema.optional(Schema.Boolean),
 });
 type UpdateRecovery = typeof UpdateRecovery.Type;
 
@@ -132,9 +142,12 @@ const powerShellQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
  * Disabled first, since the task's trigger would start it again within a minute. One line, so that
  * nothing after a step that failed runs.
  */
-const windowsStopCommand = (...executables: ReadonlyArray<string>) =>
+const windowsStopCommand = (
+  taskPrefix: "Noli" | "Noli Canary",
+  ...executables: ReadonlyArray<string>
+) =>
   [
-    `$task = "Noli server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
+    `$task = "${taskPrefix} server $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"`,
     "Disable-ScheduledTask $task -ErrorAction Stop",
     "Stop-ScheduledTask $task -ErrorAction Stop",
     `while (Get-Process noli -ErrorAction SilentlyContinue | Where-Object { $_.Path -in ${executables.map(powerShellQuote).join(", ")} -and $_.Id -ne ${process.pid} }) { Start-Sleep 1 }`,
@@ -149,23 +162,28 @@ export const windowsRestoreAdvice = (input: {
   readonly older: string;
   readonly database: string;
   readonly executables: ReadonlyArray<string>;
+  readonly taskPrefix?: "Noli" | "Noli Canary";
 }) =>
   [
     `If a newer Noli than ${input.older} migrated your database, ${input.older} may not start on it. Then restore the copy from before first, in PowerShell. That loses anything done since the copy.`,
     "  1. Stop the service and wait until the server has ended, and stop here if that fails:",
-    `       ${windowsStopCommand(...input.executables)}`,
+    `       ${windowsStopCommand(input.taskPrefix ?? "Noli", ...input.executables)}`,
     "  2. Restore the copy, with its number:",
     `       ${windowsRestoreCommand(`${input.database}.pre-migration-v<number>`, input.database)}`,
   ].join("\n");
 
 /** The steps back on Windows, for PowerShell. */
-function windowsRecoverySteps(attempt: UpdateAttempt, recovery: UpdateRecovery) {
+function windowsRecoverySteps(
+  attempt: UpdateAttempt,
+  recovery: UpdateRecovery,
+  identity: InstallIdentity,
+) {
   const restore = (copy: string) => `       ${windowsRestoreCommand(copy, recovery.databasePath)}`;
   return [
     [
       "Stop the service and wait until the server has ended, and stop here if that fails:",
       // An update that ended early may have left either version running.
-      `       ${windowsStopCommand(recovery.executable, recovery.previousExecutable)}`,
+      `       ${windowsStopCommand(identity.windowsTaskPrefix, recovery.executable, recovery.previousExecutable)}`,
     ].join("\n"),
     recovery.backupPath === null
       ? [
@@ -195,6 +213,8 @@ const goesBack = (attempt: UpdateAttempt) => semverOrder(attempt.to, attempt.fro
 
 /** What went wrong with an unresolved attempt, and the steps out of it. */
 function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery, cause?: unknown): string {
+  const identity = installIdentityForProfile(recovery.isCanary ? "canary" : "standard");
+  const systemdUnitName = identity.systemdUnit.replace(/\.service$/, "");
   const windows = recovery.platform === "win32";
   if (goesBack(attempt)) {
     return [
@@ -203,16 +223,17 @@ function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery, cause?: 
         older: attempt.to,
         database: recovery.databasePath,
         executables: [recovery.previousExecutable, recovery.executable],
+        taskPrefix: identity.windowsTaskPrefix,
       }),
       `To finish it, in PowerShell: & ${powerShellQuote(recovery.executable)} update --rollback --base-dir ${powerShellQuote(recovery.baseDir)}`,
-      "To stay on the version that is installed as the current one: noli update --resolve",
+      `To stay on the version that is installed as the current one: ${identity.cliCommand} update --resolve`,
     ].join("\n");
   }
   const launchd = recovery.platform === "darwin";
   const database = recovery.databasePath;
   const dropWal = `       rm -f ${shellQuote(`${database}-wal`)} ${shellQuote(`${database}-shm`)}`;
   const unixSteps = () => [
-    `Stop the service: ${launchd ? "launchctl bootout gui/$(id -u)/codes.noli.server" : "systemctl --user stop noli.service"}`,
+    `Stop the service: ${launchd ? `launchctl bootout gui/$(id -u)/${identity.launchdLabel}` : `systemctl --user stop ${identity.systemdUnit}`}`,
     ...(recovery.backupPath === null
       ? [
           // The copy may finish, and the migration run, between this message and the stop.
@@ -245,25 +266,32 @@ function recoveryText(attempt: UpdateAttempt, recovery: UpdateRecovery, cause?: 
       : []),
     "",
     `To go back to ${attempt.from}${windows ? ", in PowerShell" : ""}:`,
-    ...(windows ? windowsRecoverySteps(attempt, recovery) : unixSteps()).map(
+    ...(windows ? windowsRecoverySteps(attempt, recovery, identity) : unixSteps()).map(
       (step, index) => `  ${index + 1}. ${step}`,
     ),
-    `To keep ${attempt.to} and clear this attempt: noli update --resolve`,
+    `To keep ${attempt.to} and clear this attempt: ${identity.cliCommand} update --resolve`,
     windows
       ? `To see why it does not start: & ${powerShellQuote(recovery.executable)} serve`
-      : `Logs: ${launchd ? "~/Library/Logs/codes.noli.server.log" : "journalctl --user -u noli"}`,
+      : `Logs: ${launchd ? `~/Library/Logs/${identity.launchdLabel}.log` : `journalctl --user -u ${systemdUnitName}`}`,
   ].join("\n");
 }
 
 class HeadlessUpdateNotInstalledError extends Schema.TaggedError<HeadlessUpdateNotInstalledError>()(
   "HeadlessUpdateNotInstalledError",
-  { executablePath: Schema.String, windows: Schema.Boolean },
+  {
+    executablePath: Schema.String,
+    windows: Schema.Boolean,
+    headlessLibDirName: Schema.optional(Schema.String),
+    releasesUrl: Schema.optional(Schema.String),
+  },
 ) {
   override get message(): string {
+    const libName = this.headlessLibDirName ?? "noli";
+    const releasesUrl = this.releasesUrl ?? RELEASES_URL;
     if (this.windows) {
-      return `This noli runs from ${this.executablePath}, not from an install under %USERPROFILE%\\.local\\lib\\noli, so it cannot update itself. Unpack the latest release from ${RELEASES_URL} and run its noli.exe install once.`;
+      return `This noli runs from ${this.executablePath}, not from an install under %USERPROFILE%\\.local\\lib\\${libName}, so it cannot update itself. Unpack the latest release from ${releasesUrl} and run its noli.exe install once.`;
     }
-    return `This noli runs from ${this.executablePath}, not from an install under ~/.local/lib/noli, so it cannot update itself. Get the latest release from ${RELEASES_URL}`;
+    return `This noli runs from ${this.executablePath}, not from an install under ~/.local/lib/${libName}, so it cannot update itself. Get the latest release from ${releasesUrl}`;
   }
 }
 
@@ -278,17 +306,27 @@ class HeadlessUpdatePackagedError extends Schema.TaggedError<HeadlessUpdatePacka
 
 class HeadlessUpdateNotCurrentError extends Schema.TaggedError<HeadlessUpdateNotCurrentError>()(
   "HeadlessUpdateNotCurrentError",
-  { version: Schema.String, current: Schema.NullOr(Schema.String), windows: Schema.Boolean },
+  {
+    version: Schema.String,
+    current: Schema.NullOr(Schema.String),
+    windows: Schema.Boolean,
+    headlessLibDirName: Schema.optional(Schema.String),
+    cliCommand: Schema.optional(Schema.String),
+    windowsCliCommand: Schema.optional(Schema.String),
+  },
 ) {
   override get message(): string {
+    const libName = this.headlessLibDirName ?? "noli";
+    const cliCommand = this.cliCommand ?? "noli";
+    const windowsCliCommand = this.windowsCliCommand ?? "noli.cmd";
     if (this.windows) {
       return this.current === null
-        ? `%USERPROFILE%\\.local\\lib\\noli\\current is missing. Run noli.exe install from the Noli ${this.version} folder, then update.`
-        : `This is Noli ${this.version}, but %USERPROFILE%\\.local\\lib\\noli\\current is ${this.current}. Run %USERPROFILE%\\.local\\bin\\noli.cmd update instead.`;
+        ? `%USERPROFILE%\\.local\\lib\\${libName}\\current is missing. Run noli.exe install from the Noli ${this.version} folder, then update.`
+        : `This is Noli ${this.version}, but %USERPROFILE%\\.local\\lib\\${libName}\\current is ${this.current}. Run %USERPROFILE%\\.local\\bin\\${windowsCliCommand} update instead.`;
     }
     return this.current === null
-      ? `~/.local/lib/noli/current is missing. Run install.sh from the Noli ${this.version} folder, then update.`
-      : `This is Noli ${this.version}, but ~/.local/lib/noli/current is ${this.current}. Run ~/.local/bin/noli update instead.`;
+      ? `~/.local/lib/${libName}/current is missing. Run install.sh from the Noli ${this.version} folder, then update.`
+      : `This is Noli ${this.version}, but ~/.local/lib/${libName}/current is ${this.current}. Run ~/.local/bin/${cliCommand} update instead.`;
   }
 }
 
@@ -355,9 +393,12 @@ const feedFailure = (cause: unknown) =>
 
 class HeadlessUpdateManagedError extends Schema.TaggedError<HeadlessUpdateManagedError>()(
   "HeadlessUpdateManagedError",
-  { organization: Schema.String },
+  { organization: Schema.String, onlyStable: Schema.optional(Schema.Boolean) },
 ) {
   override get message(): string {
+    if (this.onlyStable === true) {
+      return `${this.organization} only allows stable Noli releases on this machine. Ask your administrator for access.`;
+    }
     return `${this.organization} manages Noli updates on this machine. Ask your administrator for the new version.`;
   }
 }
@@ -423,31 +464,32 @@ class HeadlessUpdateNoPreviousError extends Schema.TaggedError<HeadlessUpdateNoP
 
 class HeadlessUpdateServiceError extends Schema.TaggedError<HeadlessUpdateServiceError>()(
   "HeadlessUpdateServiceError",
-  { version: Schema.String, cause: Schema.Defect() },
+  { version: Schema.String, cause: Schema.Defect(), cliCommand: Schema.optional(Schema.String) },
 ) {
   override get message(): string {
     const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
-    return `Switched to Noli ${this.version}, but the service did not restart.${reason} Run: noli service install`;
+    return `Switched to Noli ${this.version}, but the service did not restart.${reason} Run: ${this.cliCommand ?? "noli"} service install`;
   }
 }
 
 class HeadlessUpdateNotHealthyError extends Schema.TaggedError<HeadlessUpdateNotHealthyError>()(
   "HeadlessUpdateNotHealthyError",
-  { version: Schema.String },
+  { version: Schema.String, cliCommand: Schema.optional(Schema.String) },
 ) {
   override get message(): string {
-    return `Switched to Noli ${this.version} and restarted the service, but the server did not report ${this.version} in time. Check: noli service status`;
+    return `Switched to Noli ${this.version} and restarted the service, but the server did not report ${this.version} in time. Check: ${this.cliCommand ?? "noli"} service status`;
   }
 }
 
 /** Windows only: the update went back to the old version, which still runs. */
 class HeadlessUpdateTaskError extends Schema.TaggedError<HeadlessUpdateTaskError>()(
   "HeadlessUpdateTaskError",
-  { cause: Schema.Defect() },
+  { cause: Schema.Defect(), cliCommand: Schema.optional(Schema.String) },
 ) {
   override get message(): string {
     const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
-    return `Could not change the Noli service.${reason} Nothing was changed. If you installed the service from a window with administrator rights, run noli service uninstall in one, then noli service install in a normal one.`;
+    const cli = this.cliCommand ?? "noli";
+    return `Could not change the Noli service.${reason} Nothing was changed. If you installed the service from a window with administrator rights, run ${cli} service uninstall in one, then ${cli} service install in a normal one.`;
   }
 }
 
@@ -590,6 +632,10 @@ async function downloadPayload(input: {
 const EnvironmentVersion = Schema.Struct({ serverVersion: Schema.String });
 
 interface UpdateOptions extends HealthOptions {
+  /** Override running version (tests only; defaults to package.json version). */
+  readonly version?: string;
+  /** Override install identity (tests only; defaults to the running build's identity). */
+  readonly identity?: InstallIdentity;
   /** Runs when a release check has ended and its answer can be read. */
   readonly onCheckEnded?: Effect.Effect<void>;
   /** For the Windows release qualification, which ends an update between its steps. */
@@ -634,28 +680,46 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
   // Only a server has it; `noli update` runs without one.
   const desktopApp = yield* Effect.serviceOption(DesktopTelemetryReceiver.DesktopTelemetryReceiver);
   const scope = yield* Scope.Scope;
+  const runningBuildVersion = options.version ?? packageJson.version;
+  const identity = options.identity ?? resolveInstallIdentity(runningBuildVersion);
+  const updateChannel = updateChannelOf(runningBuildVersion);
+  const releasesUrl = releasesUrlForChannel(updateChannel);
   const { document: policy } = yield* ManagedPolicy.ManagedPolicy;
-  const updatesOff = policy?.limits?.updates?.mode === "off";
+  const updatesOff = areUpdatesDisabledByPolicy(policy?.limits?.updates, updateChannel);
+  const onlyStable =
+    policy?.limits?.updates?.mode !== "off" &&
+    updateChannel === "canary" &&
+    policy?.limits?.updates?.allowNightly === false;
   const assertAllowed =
     policy !== undefined && updatesOff
-      ? Effect.fail(new HeadlessUpdateManagedError({ organization: policy.organization }))
+      ? Effect.fail(
+          new HeadlessUpdateManagedError({
+            organization: policy.organization,
+            onlyStable,
+          }),
+        )
       : Effect.void;
 
-  const folders = yield* makeVersionFolders;
+  const folders = yield* makeVersionFoldersFor(identity);
   const { libDir, windows } = folders;
   const attemptPath = path.join(libDir, ATTEMPT_FILE);
 
-  /** The running version, when this executable is `~/.local/lib/noli/<version>/noli`. */
+  /** The running version, when this executable is under `~/.local/lib/<channel>/<version>/noli`. */
   const runningVersion = Effect.gen(function* () {
     const executable = yield* fs
       .realPath(executablePath)
       .pipe(Effect.orElseSucceed(() => executablePath));
-    if (UserService.isPackageExecutable(executable)) {
+    if (!identity.isCanary && UserService.isPackageExecutable(executable)) {
       return yield* new HeadlessUpdatePackagedError({ executablePath: executable });
     }
     const version = yield* folders.versionOf(executable);
     if (version === null) {
-      return yield* new HeadlessUpdateNotInstalledError({ executablePath: executable, windows });
+      return yield* new HeadlessUpdateNotInstalledError({
+        executablePath: executable,
+        windows,
+        headlessLibDirName: identity.headlessLibDirName,
+        releasesUrl,
+      });
     }
     return version;
   });
@@ -728,6 +792,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       baseDir: config.baseDir,
       databasePath: config.dbPath,
       backupPath,
+      isCanary: identity.isCanary,
     };
   });
 
@@ -759,7 +824,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
           Effect.orElseSucceed(() => false),
         )
       : userService.task.managed.pipe(
-          Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })),
+          Effect.mapError(
+            (cause) => new HeadlessUpdateTaskError({ cause, cliCommand: identity.cliCommand }),
+          ),
         );
   const serviceInstalled = serviceManaged.pipe(Effect.orElseSucceed(() => false));
 
@@ -887,7 +954,14 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
     yield* clearAttempt;
     const current = yield* folders.readCurrent;
     if (current !== from) {
-      return yield* new HeadlessUpdateNotCurrentError({ version: from, current, windows });
+      return yield* new HeadlessUpdateNotCurrentError({
+        version: from,
+        current,
+        windows,
+        headlessLibDirName: identity.headlessLibDirName,
+        cliCommand: identity.cliCommand,
+        windowsCliCommand: identity.windowsCliCommand,
+      });
     }
     const payload = offer.payload;
     if (payload === null) {
@@ -960,7 +1034,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
               .switchTo(from)
               .pipe(
                 Effect.andThen(clearAttempt),
-                Effect.andThen(new HeadlessUpdateTaskError({ cause })),
+                Effect.andThen(
+                  new HeadlessUpdateTaskError({ cause, cliCommand: identity.cliCommand }),
+                ),
               ),
           ),
         );
@@ -1016,7 +1092,9 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
             .pipe(
               Effect.catch((cause) =>
                 (attempt === null ? clearAttempt : writeAttempt(attempt)).pipe(
-                  Effect.andThen(new HeadlessUpdateTaskError({ cause })),
+                  Effect.andThen(
+                    new HeadlessUpdateTaskError({ cause, cliCommand: identity.cliCommand }),
+                  ),
                 ),
               ),
             );
@@ -1028,12 +1106,22 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
         yield* onStep("restart");
         // Install, not restart: after `launchctl bootout` the agent must be bootstrapped again.
         yield* (task === undefined ? userService.install : userService.restart).pipe(
-          Effect.mapError((cause) => new HeadlessUpdateServiceError({ version: to, cause })),
+          Effect.mapError(
+            (cause) =>
+              new HeadlessUpdateServiceError({
+                version: to,
+                cause,
+                cliCommand: identity.cliCommand,
+              }),
+          ),
         );
         if (task !== undefined) yield* clearAttempt;
         yield* onStep("health");
         if (!(yield* waitForVersion(to))) {
-          return yield* new HeadlessUpdateNotHealthyError({ version: to });
+          return yield* new HeadlessUpdateNotHealthyError({
+            version: to,
+            cliCommand: identity.cliCommand,
+          });
         }
         return { from, to, restarted: true };
       }),
@@ -1053,11 +1141,22 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
         if (userService.task !== undefined && (yield* serviceManaged)) {
           const current = yield* folders.readCurrent;
           if (current === null) {
-            return yield* new HeadlessUpdateNotCurrentError({ version: running, current, windows });
+            return yield* new HeadlessUpdateNotCurrentError({
+              version: running,
+              current,
+              windows,
+              headlessLibDirName: identity.headlessLibDirName,
+              cliCommand: identity.cliCommand,
+              windowsCliCommand: identity.windowsCliCommand,
+            });
           }
           yield* userService.task
             .register(folders.executable(current))
-            .pipe(Effect.mapError((cause) => new HeadlessUpdateTaskError({ cause })));
+            .pipe(
+              Effect.mapError(
+                (cause) => new HeadlessUpdateTaskError({ cause, cliCommand: identity.cliCommand }),
+              ),
+            );
         }
         yield* clearAttempt;
         return cleared;
@@ -1092,7 +1191,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
   // It compares against this build's version, so a server that cannot update itself still names
   // the release.
   const releaseCheck = Effect.gen(function* () {
-    const found = yield* Effect.result(discover(packageJson.version));
+    const found = yield* Effect.result(discover(runningBuildVersion));
     const now = yield* Clock.currentTimeMillis;
     if (Result.isSuccess(found)) {
       const until = now + OFFER_TTL_MS;
@@ -1294,7 +1393,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
   });
 
   const meshStatus: HeadlessUpdate["Service"]["meshStatus"] = Effect.gen(function* () {
-    const base = { v: 1, version: packageJson.version, checking: false };
+    const base = { v: 1, version: runningBuildVersion, checking: false };
     if (updatesOff) {
       return { ...base, canUpdate: false, reason: "managed", checkError: { code: "off" } };
     }
@@ -1386,7 +1485,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
         command: "systemd-run",
         args: [
           "--user",
-          `--unit=noli-update-${attemptId}`,
+          `--unit=${identity.systemdUpdatePrefix}${attemptId}`,
           "--collect",
           "--quiet",
           "--",
@@ -1395,10 +1494,11 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
       };
     }
     const domain = `gui/${uid}`;
+    const launchdJobPrefix = identity.launchdUpdatePrefix;
     const jobsDir = path.join(libDir, LAUNCHD_JOBS_DIR);
     // Earlier jobs have ended (no update runs now) but stay loaded until booted out.
     for (const name of yield* fs.readDirectory(jobsDir).pipe(Effect.orElseSucceed(() => []))) {
-      if (!name.startsWith(LAUNCHD_JOB_PREFIX) || !name.endsWith(".plist")) continue;
+      if (!name.startsWith(launchdJobPrefix) || !name.endsWith(".plist")) continue;
       yield* runner
         .run({
           command: "launchctl",
@@ -1408,7 +1508,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
         .pipe(Effect.ignore);
       yield* fs.remove(path.join(jobsDir, name), { force: true }).pipe(Effect.ignore);
     }
-    const label = `${LAUNCHD_JOB_PREFIX}${attemptId}`;
+    const label = `${launchdJobPrefix}${attemptId}`;
     const plistPath = path.join(jobsDir, `${label}.plist`);
     yield* fs.makeDirectory(jobsDir, { recursive: true, mode: 0o700 }).pipe(
       Effect.andThen(
@@ -1418,7 +1518,7 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
             label,
             programArguments,
             environmentPath: environment.PATH ?? "/usr/bin:/bin",
-            logPath: path.join(homeDir, "Library", "Logs", "codes.noli.update.log"),
+            logPath: path.join(homeDir, "Library", "Logs", `${launchdJobPrefix}log`),
           }),
           { mode: 0o600 },
         ),
@@ -1432,10 +1532,10 @@ const make = Effect.fn("HeadlessUpdate.make")(function* (options: UpdateOptions)
 
   /** Runs `noli update --yes` where a restart of the service does not end it. */
   const detach = Effect.fnUntraced(function* (release: string) {
-    // The job does not inherit a NOLI_HOME set only on the service.
+    // The job does not inherit a configured home set only on the service.
     const update = ["update", "--yes", "--release", release, "--base-dir", config.baseDir];
     if (userService.task !== undefined) {
-      const current = (yield* folders.readCurrent) ?? packageJson.version;
+      const current = (yield* folders.readCurrent) ?? runningBuildVersion;
       return yield* userService.task
         .runOnce(folders.executable(current), update)
         .pipe(

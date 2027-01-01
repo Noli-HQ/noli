@@ -138,6 +138,7 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
   keys: ReadonlyArray<Jwk.PublicKey>,
   check: RemotePolicyCheck | undefined,
   installed: boolean,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ) {
   const unusable = (reason: string) => (cause: unknown) =>
     new ManagedPolicyFileError({ path: redactConfiguredUrl(url), reason, cause });
@@ -146,7 +147,7 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
   // The desktop app keeps its own: it cannot run the server's `check`, and may run without a server.
   const savedPath = path.join(
     yield* HostProcess.HomeDirectory,
-    ".noli",
+    homeDirName,
     `${check === undefined ? "desktop-" : ""}managed-policy.jwt`,
   );
   const verify = Effect.fnUntraced(function* (token: string) {
@@ -227,6 +228,7 @@ export const resolveRemotePolicy = Effect.fn("resolveRemotePolicy")(function* (
   found: { readonly source: string; readonly document: ManagedPolicyDocument },
   check: RemotePolicyCheck | undefined,
   installed: boolean,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ) {
   const { remote } = found.document;
   if (remote === undefined) return found;
@@ -250,7 +252,7 @@ export const resolveRemotePolicy = Effect.fn("resolveRemotePolicy")(function* (
               reason: "none of its publicKeys is an Ed25519 public key in PEM form",
             }),
           )
-        : readRemotePolicy(remote, keys, check, installed),
+        : readRemotePolicy(remote, keys, check, installed, homeDirName),
     ),
     Effect.map((document) => ({ source: redactConfiguredUrl(remote.url), document })),
   );
@@ -763,6 +765,7 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   platform: NodeJS.Platform,
   knownDrivers: ReadonlyArray<string> = [],
   checkRemote?: RemotePolicyCheck,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ) {
   const filePath = managedPolicyPath(platform);
   const [platformPolicy, file] = yield* Effect.all([
@@ -777,5 +780,7 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   }
   const found =
     platformPolicy ?? (file === undefined ? undefined : { source: filePath, document: file });
-  return found === undefined ? undefined : yield* resolveRemotePolicy(found, checkRemote, true);
+  return found === undefined
+    ? undefined
+    : yield* resolveRemotePolicy(found, checkRemote, true, homeDirName);
 });

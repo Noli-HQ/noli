@@ -58,7 +58,11 @@ const inlinedBenchmarkModule = () => {
 const buildVersion =
   process.env.APP_VERSION?.trim() ||
   resolveTaggedSourceVersion(NodePath.join(import.meta.dirname, "../.."), packageJson.version);
-const cliBuildChannel = /^[^-+]+-(?:nightly|preview)\./.test(buildVersion) ? "nightly" : "latest";
+const cliBuildChannel = /^[^-+]+-canary\./.test(buildVersion)
+  ? "canary"
+  : /^[^-+]+-(?:nightly|preview)\./.test(buildVersion)
+    ? "nightly"
+    : "latest";
 
 // tsdown SEA needs one chunk (sourcemaps count) and Node >=25.7, so package separately.
 // "bundle" emits the embedded CLI. "1" builds dist-exe/noli from the bootstrap.

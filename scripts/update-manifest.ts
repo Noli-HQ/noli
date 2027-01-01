@@ -24,12 +24,13 @@ import {
   checkSignatureEncoding,
   createPayloadVerifier,
   feedUrls,
+  isCanaryPublicKey,
   isNightlyPublicKey,
   isProductionPublicKey,
   isUpdateTarget,
-  NIGHTLY_PUBLIC_KEY,
   parseManifest,
   parseRfc3339Ms,
+  publicKeyForChannel,
   serializeManifest,
   tagChannel,
   tagVersion,
@@ -98,7 +99,7 @@ export async function run(args: ReadonlyArray<string>): Promise<string | null> {
   }
   const option = (flag: string) => opts.get(flag)!;
 
-  // The tag decides the channel: `v` tags are stable releases, `qa-` tags nightly QA builds.
+  // The tag decides the channel: `v` tags are stable releases, `qa-` tags nightly QA builds, `canary-` tags Canary builds.
   const tag = option("--tag");
   const channel = tagChannel(tag);
   const version = tagVersion(tag, channel);
@@ -106,15 +107,12 @@ export async function run(args: ReadonlyArray<string>): Promise<string | null> {
   const assets = option("--assets");
   const given = opts.get("--public-key");
   if (given !== undefined) checkPublicKey(given);
-  // Without --public-key, nightly payloads verify against the pinned nightly key, never production.
-  const key = given ?? (channel === "nightly" ? NIGHTLY_PUBLIC_KEY : undefined);
+  // Without --public-key, each channel verifies against its own pinned key, never another channel's.
+  const key = given ?? publicKeyForChannel(channel);
   if (command === "build") {
     if (version !== option("--version")) {
-      throw new Error(
-        channel === "stable"
-          ? "--tag must be exactly v followed by --version"
-          : "--tag must be exactly qa- followed by --version",
-      );
+      const prefix = channel === "stable" ? "v" : channel === "nightly" ? "qa-" : "canary-";
+      throw new Error(`--tag must be exactly ${prefix} followed by --version`);
     }
     const date = option("--published-at");
     if (parseRfc3339Ms(date) === null) {
@@ -171,6 +169,9 @@ function buildScope(opts: ReadonlyMap<string, string>): {
   }
   if (isNightlyPublicKey(key)) {
     throw new Error("Qualification may not use the nightly public key");
+  }
+  if (isCanaryPublicKey(key)) {
+    throw new Error("Qualification may not use the canary public key");
   }
   let url: URL;
   try {

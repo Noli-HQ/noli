@@ -270,6 +270,22 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
 
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
   });
+
+  it("isolates Canary WSL runtime install and prune scripts under .noli-canary and refuses ~/.noli", () => {
+    const installScript = buildWslRuntimeInstallScript(
+      "/mnt/c/app/noli-linux-x64.tar.gz",
+      "sha256-canary",
+      "a".repeat(64),
+      null,
+      ".noli-canary",
+    );
+    expect(installScript).toContain("$HOME/.noli-canary/wsl-runtime");
+    expect(installScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
+
+    const pruneScript = buildWslRuntimePruneScript("sha256-canary", null, ".noli-canary");
+    expect(pruneScript).toContain("$HOME/.noli-canary/wsl-runtime");
+    expect(pruneScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
+  });
 });
 
 // Path.layer joins with POSIX separators here, so the test windir is a POSIX path.

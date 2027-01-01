@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
 
 import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import type { DesktopWaylandOutputWorkerData } from "./DesktopWaylandOutputWorker.ts";
@@ -78,12 +79,14 @@ function watchForWaylandWithoutOutputs(isDevelopment: boolean): void {
 
 export const resolveEarlyLinuxElectronOptionsFromProcess = (
   homeDirectory: string,
+  appVersion: string = Electron.app.getVersion(),
 ): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
   DesktopEarlyElectronStartup.resolveEarlyLinuxElectronOptions({
     env: process.env,
     homeDirectory,
     joinPath: NodePath.posix.join,
     readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
+    appVersion,
   });
 
 export class DesktopPreReadyElectronOptions extends Context.Service<
@@ -97,6 +100,7 @@ export class DesktopPreReadyElectronOptions extends Context.Service<
 const LinuxDesktopEntryConfig = Config.all({
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
   noliHome: trimmedString("NOLI_HOME"),
+  noliCanaryHome: trimmedString("NOLI_CANARY_HOME"),
   launcherPath: trimmedString("NOLI_DESKTOP_LAUNCHER_PATH"),
   appImagePath: trimmedString("APPIMAGE"),
 });
@@ -112,14 +116,22 @@ export const make = Effect.gen(function* () {
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")
         : null;
+    const appVersion = Electron.app.getVersion();
     const linux =
-      platform === "linux" ? resolveEarlyLinuxElectronOptionsFromProcess(homeDirectory) : null;
+      platform === "linux"
+        ? resolveEarlyLinuxElectronOptionsFromProcess(homeDirectory, appVersion)
+        : null;
 
     if (linux !== null) {
+      const identity = resolveInstallIdentity(appVersion, linux.isDevelopment);
+      const configuredHome = identity.isCanary
+        ? linuxDesktopEntryConfig.noliCanaryHome
+        : linuxDesktopEntryConfig.noliHome;
       DesktopEarlyElectronStartup.restoreEarlyLinuxDeviceScaleFactor({
         env: process.env,
         homeDirectory,
         joinPath: NodePath.posix.join,
+        appVersion,
         commandLine: Electron.app.commandLine,
         readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
         writeFileString: (path, value) => {
@@ -177,7 +189,8 @@ export const make = Effect.gen(function* () {
                 appImagePath: appImagePath.value,
                 executablePath: process.execPath,
                 pid: process.pid,
-                noliHome: Option.map(linuxDesktopEntryConfig.noliHome, NodePath.posix.resolve),
+                noliHome: Option.map(configuredHome, NodePath.posix.resolve),
+                homeEnvVar: identity.homeEnvVar,
               }),
               { encoding: "utf8", mode: 0o755 },
             );
@@ -202,10 +215,10 @@ export const make = Effect.gen(function* () {
           renderUrlHandlerDesktopEntry({
             displayName: resolveDesktopAppBranding({
               isDevelopment: linux.isDevelopment,
-              appVersion: Electron.app.getVersion(),
+              appVersion,
             }).displayName,
             execTarget,
-            scheme: ElectronProtocol.getDesktopScheme(linux.isDevelopment),
+            scheme: ElectronProtocol.getDesktopScheme(linux.isDevelopment, linux.isCanary),
             ...(iconPath === undefined ? {} : { iconPath }),
           }),
           "utf8",

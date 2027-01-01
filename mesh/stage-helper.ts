@@ -2,7 +2,7 @@
 // Stages the pinned Noli Mesh Core helper. Ported from Noli's app/scripts/mesh-build.ts:
 // the lock file is the trust root, every byte is verified before it is written, and a
 // corrupt cache is an error, never a reason to fetch something else or build from source.
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-fetch -- A standalone build script with no Effect runtime: it verifies and writes files, downloads from the registry and prints the staged path.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console -- A standalone build script with no Effect runtime: it verifies and writes files, downloads from the registry and prints the staged path.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -20,6 +20,7 @@ interface MeshContracts {
 }
 interface MeshArtifact {
   readonly target: string;
+  readonly tag: string;
   readonly schema_version: number;
   readonly version: string;
   readonly source_commit: string;
@@ -32,6 +33,7 @@ interface MeshArtifact {
 }
 interface MeshLock {
   readonly registry: string;
+  readonly tag: string;
   readonly schema_version: number;
   readonly version: string;
   readonly source_commit: string;
@@ -39,11 +41,66 @@ interface MeshLock {
   readonly artifacts: ReadonlyArray<MeshArtifact>;
 }
 
-const version = "0.2.6";
-const registry = `https://github.com/Noli-HQ/noli-mesh-core/releases/download/v${version}`;
-const sourceCommit = "e9cb11c2264d7defdc2752504b6b007a5a7ca97e";
+export interface MeshReleasePin {
+  readonly tag: string;
+  readonly version: string;
+  readonly sourceCommit: string;
+  readonly registryBase?: string;
+  readonly contracts?: MeshContracts;
+}
+
+const DEFAULT_REGISTRY_BASE = "https://github.com/Noli-HQ/noli-mesh-core/releases/download";
+const DEFAULT_CONTRACTS: MeshContracts = {
+  desktop_ipc: 9,
+  mesh_wire: 1,
+  state: 3,
+};
+
+export const DEFAULT_MESH_RELEASE_PIN: MeshReleasePin = {
+  tag: "v0.2.6",
+  version: "0.2.6",
+  sourceCommit: "e9cb11c2264d7defdc2752504b6b007a5a7ca97e",
+  registryBase: DEFAULT_REGISTRY_BASE,
+  contracts: DEFAULT_CONTRACTS,
+};
+
 const meshDirectory = import.meta.dirname;
 const stagedDirectory = NodePath.join(meshDirectory, "staged");
+
+const STABLE_VERSION_PATTERN = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const PRERELEASE_TAG_PATTERN = /^(nightly|canary)-([0-9A-Za-z][0-9A-Za-z._-]*)$/;
+const PRERELEASE_IDENTIFIERS_PATTERN = /^(?:[0-9A-Za-z-]+)(?:\.[0-9A-Za-z-]+)*$/;
+
+/**
+ * Validates that a Mesh Core release tag is filesystem-safe and matches the pinned version's
+ * release channel: `vX.Y.Z` for stable releases, or `nightly-*` / `canary-*` paired with a valid
+ * prerelease version on that same channel.
+ */
+export function isValidMeshReleaseTag(tag: string, version: string): boolean {
+  if (!tag || !version || tag.includes("..")) return false;
+  if (STABLE_VERSION_PATTERN.test(version)) {
+    return tag === `v${version}`;
+  }
+  const tagMatch = PRERELEASE_TAG_PATTERN.exec(tag);
+  if (!tagMatch) return false;
+  const channel = tagMatch[1]!;
+  const dashIndex = version.indexOf("-");
+  if (dashIndex <= 0) return false;
+  const core = version.slice(0, dashIndex);
+  const prerelease = version.slice(dashIndex + 1);
+  if (!STABLE_VERSION_PATTERN.test(core) || !PRERELEASE_IDENTIFIERS_PATTERN.test(prerelease)) {
+    return false;
+  }
+  return prerelease === channel || prerelease.startsWith(`${channel}.`);
+}
+
+export function meshRegistryForPin(pin: MeshReleasePin): string {
+  if (!isValidMeshReleaseTag(pin.tag, pin.version)) {
+    throw new Error(`Invalid Mesh Core release tag/version pin: ${pin.tag} (${pin.version})`);
+  }
+  const base = (pin.registryBase ?? DEFAULT_REGISTRY_BASE).replace(/\/+$/, "");
+  return `${base}/${pin.tag}`;
+}
 
 const inventory = (artifact: MeshArtifact): ReadonlyArray<PinnedFile> => [
   artifact.executable,
@@ -59,26 +116,31 @@ const safeMember = (filename: string) =>
   filename.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 
 function validateRelease(
-  value: Pick<MeshLock, "schema_version" | "version" | "source_commit" | "contracts">,
+  value: Pick<MeshLock, "schema_version" | "tag" | "version" | "source_commit" | "contracts">,
+  pin: MeshReleasePin,
 ) {
+  const contracts = pin.contracts ?? DEFAULT_CONTRACTS;
   if (
     value.schema_version !== 1 ||
-    value.version !== version ||
-    value.source_commit !== sourceCommit ||
-    value.contracts?.desktop_ipc !== 9 ||
-    value.contracts?.mesh_wire !== 1 ||
-    value.contracts?.state !== 3
+    value.tag !== pin.tag ||
+    value.version !== pin.version ||
+    value.source_commit !== pin.sourceCommit ||
+    value.contracts?.desktop_ipc !== contracts.desktop_ipc ||
+    value.contracts?.mesh_wire !== contracts.mesh_wire ||
+    value.contracts?.state !== contracts.state
   ) {
     throw new Error("Mesh Core lock has an incompatible release or contract");
   }
 }
 
-async function pinnedArtifact(target: string): Promise<MeshArtifact> {
-  const lock: MeshLock = JSON.parse(
-    await NodeFSP.readFile(NodePath.join(meshDirectory, "mesh-core.lock.json"), "utf8"),
-  );
-  validateRelease(lock);
-  if (lock.registry !== registry || !Array.isArray(lock.artifacts)) {
+export function resolvePinnedArtifact(
+  lock: MeshLock,
+  target: string,
+  pin: MeshReleasePin = DEFAULT_MESH_RELEASE_PIN,
+): MeshArtifact {
+  const expectedRegistry = meshRegistryForPin(pin);
+  validateRelease(lock, pin);
+  if (lock.registry !== expectedRegistry || !Array.isArray(lock.artifacts)) {
     throw new Error("Invalid Mesh Core registry pin");
   }
   const matches = lock.artifacts.filter((artifact) => artifact.target === target);
@@ -86,7 +148,7 @@ async function pinnedArtifact(target: string): Promise<MeshArtifact> {
   if (matches.length !== 1 || artifact === undefined) {
     throw new Error(`No unique pinned Mesh Core artifact for ${target}`);
   }
-  validateRelease(artifact);
+  validateRelease(artifact, pin);
   const executable = target.startsWith("windows-") ? "noli-mesh.exe" : "noli-mesh";
   if (
     artifact.archive.filename !== `noli-mesh-${target}.tar.gz` ||
@@ -113,6 +175,15 @@ async function pinnedArtifact(target: string): Promise<MeshArtifact> {
     throw new Error("Invalid Mesh Core file pin");
   }
   return artifact;
+}
+
+async function pinnedArtifact(
+  target: string,
+  pin: MeshReleasePin,
+  lockPath: string,
+): Promise<MeshArtifact> {
+  const lock: MeshLock = JSON.parse(await NodeFSP.readFile(lockPath, "utf8"));
+  return resolvePinnedArtifact(lock, target, pin);
 }
 
 function verifyBytes(bytes: Uint8Array, file: PinnedFile) {
@@ -203,8 +274,12 @@ async function boundedBody(body: ReadableStream<Uint8Array>, size: number): Prom
   }
 }
 
-async function download(artifact: MeshArtifact): Promise<Buffer> {
-  let url = new URL(`${registry}/${artifact.archive.filename}`);
+async function download(
+  artifact: MeshArtifact,
+  registryUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Buffer> {
+  let url = new URL(`${registryUrl}/${artifact.archive.filename}`);
   const signal = AbortSignal.timeout(120_000);
   for (let redirects = 0; ; redirects++) {
     if (url.protocol !== "https:" || url.username || url.password) {
@@ -212,7 +287,7 @@ async function download(artifact: MeshArtifact): Promise<Buffer> {
     }
     let response: Response;
     try {
-      response = await fetch(url.href, { credentials: "omit", redirect: "manual", signal });
+      response = await fetchImpl(url.href, { credentials: "omit", redirect: "manual", signal });
     } catch {
       throw new Error("Mesh Core registry request failed");
     }
@@ -328,14 +403,28 @@ function hostTarget(): string {
   return target;
 }
 
+export interface StageMeshHelperOptions {
+  readonly pin?: MeshReleasePin;
+  readonly lockPath?: string;
+  readonly stagedDir?: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
 /** Returns the verified helper executable for `target`, downloading the pinned archive once. */
-export async function stageMeshHelper(target = hostTarget()): Promise<string> {
-  const artifact = await pinnedArtifact(target);
-  const artifactDirectory = NodePath.join(stagedDirectory, version, target);
+export async function stageMeshHelper(
+  target = hostTarget(),
+  options: StageMeshHelperOptions = {},
+): Promise<string> {
+  const pin = options.pin ?? DEFAULT_MESH_RELEASE_PIN;
+  const lockPath = options.lockPath ?? NodePath.join(meshDirectory, "mesh-core.lock.json");
+  const stagedRoot = options.stagedDir ?? stagedDirectory;
+  const registryUrl = meshRegistryForPin(pin);
+  const artifact = await pinnedArtifact(target, pin, lockPath);
+  const artifactDirectory = NodePath.join(stagedRoot, pin.tag, target);
   if (await exists(artifactDirectory)) {
     await verifyCache(artifactDirectory, artifact);
   } else {
-    const archive = await download(artifact);
+    const archive = await download(artifact, registryUrl, options.fetchImpl);
     const files = archiveFiles(archive, artifact);
     const parent = NodePath.dirname(artifactDirectory);
     await NodeFSP.mkdir(parent, { recursive: true });

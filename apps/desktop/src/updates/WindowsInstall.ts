@@ -67,14 +67,20 @@ const runReg = (args: ReadonlyArray<string>) =>
   });
 
 /** Saves the installer's keys in `folder`. Throws when one is missing or reg.exe is not allowed. */
-export async function exportInstallerKeys(folder: string): Promise<void> {
-  for (const [index, key] of WINDOWS_INSTALLER_KEYS.entries()) {
+export async function exportInstallerKeys(
+  folder: string,
+  keys: ReadonlyArray<string> = WINDOWS_INSTALLER_KEYS,
+): Promise<void> {
+  for (const [index, key] of keys.entries()) {
     await runReg(["export", key, registryFile(folder, index), "/y"]);
   }
 }
 
-export async function importInstallerKeys(folder: string): Promise<void> {
-  for (const index of WINDOWS_INSTALLER_KEYS.keys()) {
+export async function importInstallerKeys(
+  folder: string,
+  keys: ReadonlyArray<string> = WINDOWS_INSTALLER_KEYS,
+): Promise<void> {
+  for (const index of keys.keys()) {
     await runReg(["import", registryFile(folder, index)]);
   }
 }
@@ -86,10 +92,12 @@ export function exportedInstallLocation(exported: Buffer): string | null {
 }
 
 /** Where the installer put this user's copy, and will put the next; null when it did not. */
-export async function readInstallLocation(): Promise<string | null> {
+export async function readInstallLocation(
+  keys: readonly [string, string] = WINDOWS_INSTALLER_KEYS,
+): Promise<string | null> {
   const folder = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "noli-install-"));
   try {
-    await runReg(["export", WINDOWS_INSTALLER_KEYS[0], registryFile(folder, 0), "/y"]);
+    await runReg(["export", keys[0], registryFile(folder, 0), "/y"]);
     return exportedInstallLocation(await NodeFSP.readFile(registryFile(folder, 0)));
   } catch {
     return null;

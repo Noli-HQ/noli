@@ -13,12 +13,12 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import { blake2b } from "@noble/hashes/blake2";
-import { isNightlyVersion } from "@noli/shared/updateManifest";
+import { isCanaryVersion, isNightlyVersion } from "@noli/shared/updateManifest";
 
 const KEY_ENV = "UPDATER_SIGNING_PRIVATE_KEY";
 const PASSWORD_ENV = "UPDATER_SIGNING_PRIVATE_KEY_PASSWORD";
 const USAGE = `Usage:
-  node scripts/sign-update-payload.ts sign --version <X.Y.Z | X.Y.Z-nightly.YYYYMMDD.N> <payload>...
+  node scripts/sign-update-payload.ts sign --version <X.Y.Z | X.Y.Z-nightly.YYYYMMDD.N | X.Y.Z-canary.YYYYMMDD.N> <payload>...
   node scripts/sign-update-payload.ts generate --secret-key-out <file> --public-key-out <file>
 The key comes from ${KEY_ENV} and its password from ${PASSWORD_ENV}; \`generate\` writes a
 throwaway key in the same format, encrypted with ${PASSWORD_ENV}.`;
@@ -196,7 +196,9 @@ export async function run(
   }
   if (command !== "sign") throw new Error(USAGE);
   const version = values.version;
-  const signable = version && (/^\d+\.\d+\.\d+$/.test(version) || isNightlyVersion(version));
+  const signable =
+    version &&
+    (/^\d+\.\d+\.\d+$/.test(version) || isNightlyVersion(version) || isCanaryVersion(version));
   if (!signable || positionals.length === 0) {
     throw new Error(USAGE);
   }

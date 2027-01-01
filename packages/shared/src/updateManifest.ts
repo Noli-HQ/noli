@@ -21,10 +21,17 @@ export const PRODUCTION_PUBLIC_KEY =
 /** The key QA builds are signed with (key id 3A0C0877F8F04881); only nightly installs trust it. */
 export const NIGHTLY_PUBLIC_KEY =
   "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNBMEMwODc3RjhGMDQ4ODEKUldTQlNQRDRkd2dNT3YxcEtEbjhTZERLL2ZibS96N0t2YUZJVWM3ZnN6QXZLVFRmZmFmUVFqYTUK";
+/** The key Canary builds are signed with (key id FA6D63A0AAE7A4ED); only canary installs trust it. */
+export const CANARY_PUBLIC_KEY =
+  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZBNkQ2M0EwQUFFN0E0RUQKUldUdHBPZXFvR050K21kNnMyMkZkTnpjUzBZdFpwbUV5R254ZDdwa0dkLzhlU0g5Ykc5dmpmRFgK";
 
-/** Stable installs update from `v` releases; nightly (QA) installs only from `qa-` prereleases. */
-export type UpdateChannel = "stable" | "nightly";
-const TAG_PREFIX: Record<UpdateChannel, string> = { stable: "v", nightly: "qa-" };
+/** Stable installs update from `v` releases; nightly from `qa-` prereleases; canary from `canary-` prereleases. */
+export type UpdateChannel = "stable" | "nightly" | "canary";
+const TAG_PREFIX: Record<UpdateChannel, string> = {
+  stable: "v",
+  nightly: "qa-",
+  canary: "canary-",
+};
 
 export const UPDATE_TARGETS = [
   "linux-x86_64-appimage",
@@ -149,10 +156,12 @@ const ERROR_MESSAGES = {
   // Discovery.
   draft: "The latest Noli release is a draft; wait until it is published.",
   prerelease: "The latest Noli release is a prerelease, not a stable update.",
-  not_prerelease: "A Noli nightly build must be published as a prerelease.",
+  not_prerelease: "A Noli nightly or canary build must be published as a prerelease.",
   invalid_tag: "The Noli release tag must be v followed by a stable version such as v1.2.3.",
   nightly_tag:
     "The Noli nightly tag must be qa- followed by a nightly version such as qa-1.2.3-nightly.20261221.1.",
+  canary_tag:
+    "The Noli canary tag must be canary- followed by a canary version such as canary-1.2.3-canary.20261221.1.",
   release_url: "The Noli release page is not at the expected repository and tag URL.",
   manifest_too_large: "The Noli updater manifest exceeds the download limit.",
   manifest_json: "The Noli updater manifest is invalid",
@@ -305,30 +314,69 @@ export function isNightlyVersion(value: string): boolean {
   );
 }
 
-/** The channel a running build updates on: nightly for a QA build, stable for anything else. */
-export function updateChannelOf(version: string): UpdateChannel {
-  return isNightlyVersion(version) ? "nightly" : "stable";
+/** A Canary build's version, `X.Y.Z-canary.YYYYMMDD.N`, as canary.yml stamps it. */
+export function isCanaryVersion(value: string): boolean {
+  const version = parseSemver(value);
+  return (
+    version !== null &&
+    version.build.length === 0 &&
+    version.pre.length === 3 &&
+    version.pre[0] === "canary" &&
+    /^\d{8}$/.test(version.pre[1]!) &&
+    /^\d+$/.test(version.pre[2]!)
+  );
 }
 
-const channelVersion = (version: string, channel: UpdateChannel) =>
-  channel === "stable" ? isStableVersion(version) : isNightlyVersion(version);
+/** The channel a running build updates on: nightly, canary, or stable. */
+export function updateChannelOf(version: string): UpdateChannel {
+  if (isNightlyVersion(version)) return "nightly";
+  if (isCanaryVersion(version)) return "canary";
+  return "stable";
+}
+
+/** The pinned minisign public key trusted for `channel`. */
+export function publicKeyForChannel(channel: UpdateChannel): string {
+  switch (channel) {
+    case "stable":
+      return PRODUCTION_PUBLIC_KEY;
+    case "nightly":
+      return NIGHTLY_PUBLIC_KEY;
+    case "canary":
+      return CANARY_PUBLIC_KEY;
+  }
+}
+
+const channelVersion = (version: string, channel: UpdateChannel) => {
+  switch (channel) {
+    case "stable":
+      return isStableVersion(version);
+    case "nightly":
+      return isNightlyVersion(version);
+    case "canary":
+      return isCanaryVersion(version);
+  }
+};
 
 /**
- * The version a release tag names: `v` and a stable version, or for the nightly channel `qa-` and
- * a nightly version.
+ * The version a release tag names: `v` and a stable version, `qa-` and a nightly version, or
+ * `canary-` and a canary version.
  */
 export function tagVersion(tag: string, channel: UpdateChannel = "stable"): string {
   const prefix = TAG_PREFIX[channel];
   const version = tag.startsWith(prefix) ? tag.slice(prefix.length) : null;
   if (version === null || !channelVersion(version, channel)) {
-    return fail(channel === "stable" ? "invalid_tag" : "nightly_tag");
+    return fail(
+      channel === "stable" ? "invalid_tag" : channel === "nightly" ? "nightly_tag" : "canary_tag",
+    );
   }
   return version;
 }
 
 /** The channel a release tag belongs to, by its prefix. */
 export function tagChannel(tag: string): UpdateChannel {
-  return tag.startsWith(TAG_PREFIX.nightly) ? "nightly" : "stable";
+  if (tag.startsWith(TAG_PREFIX.canary)) return "canary";
+  if (tag.startsWith(TAG_PREFIX.nightly)) return "nightly";
+  return "stable";
 }
 
 // RFC3339, as the `time` crate parses it.
@@ -699,23 +747,39 @@ export function parseGithubReleases(json: string | Uint8Array): ReadonlyArray<Gi
   );
 }
 
+function pickPrerelease(
+  releases: ReadonlyArray<GithubRelease>,
+  channel: "nightly" | "canary",
+): GithubRelease | null {
+  const prefix = TAG_PREFIX[channel];
+  let best: { readonly release: GithubRelease; readonly version: Semver } | null = null;
+  for (const release of releases) {
+    if (release.draft || !release.prerelease) continue;
+    if (!release.tagName.startsWith(prefix)) continue;
+    const name = release.tagName.slice(prefix.length);
+    if (!channelVersion(name, channel)) continue;
+    if (!release.assets.some((asset) => asset.name === MANIFEST_ASSET)) continue;
+    const version = requireSemver(name);
+    if (best === null || precedence(version, best.version) > 0) best = { release, version };
+  }
+  return best?.release ?? null;
+}
+
 /**
  * The QA build a nightly install may be offered: the highest-versioned published prerelease
  * tagged `qa-<nightly version>` that carries a manifest. A build published without one (a
  * manual run off the `qa` branch, which is not signed) never hides a signed one.
  */
 export function pickNightlyRelease(releases: ReadonlyArray<GithubRelease>): GithubRelease | null {
-  let best: { readonly release: GithubRelease; readonly version: Semver } | null = null;
-  for (const release of releases) {
-    if (release.draft || !release.prerelease) continue;
-    if (!release.tagName.startsWith(TAG_PREFIX.nightly)) continue;
-    const name = release.tagName.slice(TAG_PREFIX.nightly.length);
-    if (!isNightlyVersion(name)) continue;
-    if (!release.assets.some((asset) => asset.name === MANIFEST_ASSET)) continue;
-    const version = requireSemver(name);
-    if (best === null || precedence(version, best.version) > 0) best = { release, version };
-  }
-  return best?.release ?? null;
+  return pickPrerelease(releases, "nightly");
+}
+
+/**
+ * The Canary build a canary install may be offered: the highest-versioned published prerelease
+ * tagged `canary-<canary version>` that carries a manifest.
+ */
+export function pickCanaryRelease(releases: ReadonlyArray<GithubRelease>): GithubRelease | null {
+  return pickPrerelease(releases, "canary");
 }
 
 function releaseAsset(release: GithubRelease, name: string): GithubAsset | null {
@@ -748,7 +812,7 @@ export function evaluateRelease(
   const current = requireSemver(currentVersion);
   if (release.draft) fail("draft");
   if (channel === "stable" && release.prerelease) fail("prerelease");
-  if (channel === "nightly" && !release.prerelease) fail("not_prerelease");
+  if (channel !== "stable" && !release.prerelease) fail("not_prerelease");
   const version = tagVersion(release.tagName, channel);
   const urls = feedUrls(bases);
   const releaseUrl = urls.releasePage(release.tagName);
@@ -1150,6 +1214,12 @@ export function isProductionPublicKey(wrapped: string): boolean {
 export function isNightlyPublicKey(wrapped: string): boolean {
   const candidate = keyLine(wrapped);
   return candidate !== undefined && candidate === keyLine(NIGHTLY_PUBLIC_KEY);
+}
+
+/** Whether a wrapped key is the canary key, compared by its key line. */
+export function isCanaryPublicKey(wrapped: string): boolean {
+  const candidate = keyLine(wrapped);
+  return candidate !== undefined && candidate === keyLine(CANARY_PUBLIC_KEY);
 }
 
 /** Validates a wrapped minisign public key, throwing `public_key` when it is not one. */

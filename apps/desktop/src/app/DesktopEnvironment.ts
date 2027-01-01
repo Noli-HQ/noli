@@ -16,6 +16,11 @@ import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { CLIENT_SETTINGS_FILE_NAME } from "@noli/shared/clientSettingsFile";
+import {
+  type InstallIdentity,
+  isCanaryBuildVersion,
+  resolveInstallIdentity,
+} from "@noli/shared/installIdentity";
 import type { OtlpProtocol } from "@noli/shared/observability";
 
 export interface MakeDesktopEnvironmentInput {
@@ -39,6 +44,8 @@ export class DesktopEnvironment extends Context.Service<
     readonly processArch: string;
     readonly isPackaged: boolean;
     readonly isDevelopment: boolean;
+    readonly isCanary: boolean;
+    readonly identity: InstallIdentity;
     readonly appVersion: string;
     readonly appPath: string;
     readonly resourcesPath: string;
@@ -95,6 +102,10 @@ function resolveDesktopAppStageLabel(input: {
     return "Dev";
   }
 
+  if (isCanaryBuildVersion(input.appVersion)) {
+    return "Canary";
+  }
+
   return /-nightly\.\d{8}\.\d+$/.test(input.appVersion) ? "Nightly" : null;
 }
 
@@ -148,6 +159,8 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const homeDirectory = input.homeDirectory;
   const devServerUrl = config.devServerUrl;
   const isDevelopment = Option.isSome(devServerUrl);
+  const identity = resolveInstallIdentity(input.appVersion, isDevelopment);
+  const configuredNoliHome = identity.isCanary ? config.noliCanaryHome : config.noliHome;
   const appDataDirectory =
     input.platform === "win32"
       ? Option.getOrElse(config.appDataDirectory, () =>
@@ -159,7 +172,8 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const baseDir = resolveDesktopBaseDir({
     homeDirectory,
     joinPath: path.join,
-    noliHome: config.noliHome,
+    noliHome: configuredNoliHome,
+    homeDirName: identity.homeDirName,
   });
   const rootDir = path.resolve(input.dirname, "../../..");
   const appRoot = input.isPackaged ? input.appPath : rootDir;
@@ -176,7 +190,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     baseDir,
     isDevelopment,
     joinPath: path.join,
-    noliHome: config.noliHome,
+    noliHome: configuredNoliHome,
   });
   const linuxApplicationsDir = path.join(
     Option.getOrElse(config.xdgDataHome, () => path.join(homeDirectory, ".local", "share")),
@@ -191,6 +205,8 @@ const make = Effect.fn("desktop.environment.make")(function* (
     processArch: input.processArch,
     isPackaged: input.isPackaged,
     isDevelopment,
+    isCanary: identity.isCanary,
+    identity,
     appVersion: input.appVersion,
     appPath: input.appPath,
     resourcesPath,
@@ -200,7 +216,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
       ? Option.getOrUndefined(config.userDataDirectoryOverride)
       : undefined,
     baseDir,
-    configuredNoliHome: config.noliHome,
+    configuredNoliHome,
     stateDir,
     desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
     clientSettingsPath: path.join(stateDir, CLIENT_SETTINGS_FILE_NAME),
@@ -228,9 +244,9 @@ const make = Effect.fn("desktop.environment.make")(function* (
     branding,
     displayName,
     appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () =>
-      isDevelopment ? "codes.noli.dev" : "codes.noli",
+      isDevelopment ? "codes.noli.dev" : identity.appId,
     ),
-    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment, identity.isCanary),
     linuxApplicationsDir,
     desktopLauncherPath: config.desktopLauncherPath,
     appImagePath: config.appImagePath,

@@ -27,6 +27,7 @@ import {
   resolveRemotePolicy,
 } from "@noli/shared/managedPolicyFile";
 
+import { serverInstallIdentity } from "../installIdentity.ts";
 import * as ManagedProviders from "./managedProviders.ts";
 import * as ManagedSettings from "./managedSettings.ts";
 
@@ -195,7 +196,12 @@ const checkRemote = (document: ManagedPolicyDocument) => fromDocument("remote", 
 export const load = Effect.fn("ManagedPolicy.load")(function* (path: string) {
   const document = yield* readManagedPolicyFile(path);
   if (document === undefined) return yield* fromDocument(path, undefined);
-  const found = yield* resolveRemotePolicy({ source: path, document }, checkRemote, false);
+  const found = yield* resolveRemotePolicy(
+    { source: path, document },
+    checkRemote,
+    false,
+    serverInstallIdentity.homeDirName,
+  );
   return yield* fromDocument(found.source, found.document);
 });
 
@@ -211,6 +217,7 @@ const make = Effect.gen(function* () {
         platform,
         [...ManagedProviders.knownDriverLabels().map(({ driver }) => driver), "grok"],
         checkRemote,
+        serverInstallIdentity.homeDirName,
       ).pipe(
         Effect.flatMap((found) =>
           fromDocument(found?.source ?? managedPolicyPath(platform), found?.document),

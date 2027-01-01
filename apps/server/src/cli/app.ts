@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 
+import { configuredHomeEnvConfig } from "../installIdentity.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
 
@@ -73,7 +74,7 @@ function isDesktopPlatform(platform: NodeJS.Platform): platform is DesktopAppAct
 }
 
 const appEnvironment = Config.all({
-  noliHome: Config.String("NOLI_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  noliHome: configuredHomeEnvConfig().pipe(Config.map(Option.getOrUndefined)),
   sshConnection: Config.String("SSH_CONNECTION").pipe(Config.option),
   sshTty: Config.String("SSH_TTY").pipe(Config.option),
 });

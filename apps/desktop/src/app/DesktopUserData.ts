@@ -8,11 +8,15 @@ export const resolveUserDataPath = (
     readonly appDataDirectory: string;
     readonly userDataDirectoryOverride?: string | undefined;
     readonly isDevelopment: boolean;
+    readonly isCanary?: boolean | undefined;
   },
 ) =>
   input.isDevelopment && input.userDataDirectoryOverride !== undefined
     ? path.resolve(input.userDataDirectoryOverride)
-    : path.join(input.appDataDirectory, input.isDevelopment ? "noli-dev" : "noli-v2");
+    : path.join(
+        input.appDataDirectory,
+        input.isDevelopment ? "noli-dev" : input.isCanary ? "noli-canary" : "noli-v2",
+      );
 
 const GPU_CACHE_DIRECTORIES = [
   "GPUCache",

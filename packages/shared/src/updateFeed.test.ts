@@ -15,6 +15,7 @@ import {
   type UpdateFeed,
 } from "./updateFeed.ts";
 import {
+  CANARY_PUBLIC_KEY,
   DEFAULT_FEED_BASES,
   feedUrls,
   MANIFEST_ASSET,
@@ -126,10 +127,34 @@ describe("configuredFeed", () => {
     ).toMatchObject({ publicKey: "throwaway", qualificationPort: 4000 });
   });
 
-  it("gives a QA build the nightly channel and key, and any other build the stable ones", () => {
+  it("gives a QA build the nightly channel and key, a Canary build the canary ones, and any other build the stable ones", () => {
     expect(configuredFeed("2.0.0-nightly.20261221.4", {})).toMatchObject({
       channel: "nightly",
       publicKey: NIGHTLY_PUBLIC_KEY,
+    });
+    expect(configuredFeed("2.0.0-canary.20261221.4", {})).toMatchObject({
+      channel: "canary",
+      publicKey: CANARY_PUBLIC_KEY,
+    });
+    expect(
+      configuredFeed("2.0.0-canary.20261221.4", {
+        ...qualification,
+        NOLI_UPDATE_QUALIFICATION: "1",
+      }),
+    ).toMatchObject({
+      channel: "canary",
+      publicKey: "throwaway",
+      qualificationPort: 4000,
+    });
+    expect(
+      configuredFeed("2.0.0-nightly.20261221.4", {
+        ...qualification,
+        NOLI_UPDATE_QUALIFICATION: "1",
+      }),
+    ).toMatchObject({
+      channel: "nightly",
+      publicKey: "throwaway",
+      qualificationPort: 4000,
     });
     for (const version of ["2.0.0", "2.0.0-rc.1", "2.0.0-preview.20261221.4"]) {
       expect(configuredFeed(version, {})).toMatchObject({
@@ -268,6 +293,42 @@ describe("discoverRelease", () => {
       "/api/repos/Noli-HQ/noli/releases?per_page=100",
     ]);
     await expect(discoverRelease(feed, "2.0.0-nightly.20261221.10", null)).resolves.toBeNull();
+  });
+
+  it("finds a Canary install's update in the release list, ignoring stable and nightly releases", async () => {
+    const { feed, seen } = await serve((_, response) => {
+      const urls = feedUrls(feed.bases);
+      const release = (tag: string, prerelease: boolean, signed: boolean) => ({
+        tag_name: tag,
+        draft: false,
+        prerelease,
+        html_url: urls.releasePage(tag),
+        assets: signed
+          ? [
+              {
+                name: MANIFEST_ASSET,
+                size: 42,
+                state: "uploaded",
+                browser_download_url: urls.asset(tag, MANIFEST_ASSET),
+              },
+            ]
+          : [],
+      });
+      const body = JSON.stringify([
+        release("canary-2.0.0-canary.20261221.11", true, false),
+        release("v3.0.0", false, true),
+        release("qa-2.0.0-nightly.20261221.99", true, true),
+        release("canary-2.0.0-canary.20261221.10", true, true),
+        release("canary-2.0.0-canary.20261221.9", true, true),
+      ]);
+      response.writeHead(200, { "content-type": "application/json" }).end(body);
+    }, "canary");
+    const found = await discoverRelease(feed, "2.0.0-canary.20261220.1", null);
+    expect(found?.release.tag).toBe("canary-2.0.0-canary.20261221.10");
+    expect(seen.map((request) => request.path)).toEqual([
+      "/api/repos/Noli-HQ/noli/releases?per_page=100",
+    ]);
+    await expect(discoverRelease(feed, "2.0.0-canary.20261221.10", null)).resolves.toBeNull();
   });
 
   it("gives legacy darwin-x86_64-app installs a link-only offer while serving darwin-x86_64-macos13-app and other targets", async () => {
