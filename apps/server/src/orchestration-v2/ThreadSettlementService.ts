@@ -31,6 +31,8 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as GitManager from "../git/GitManager.ts";
+import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -439,6 +441,8 @@ export const make = Effect.gen(function* () {
   });
   const terminals = yield* TerminalManager.TerminalManager;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const containerReconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
   // Repeated thread.settled retains settledAt; run the action only once per settlement.
   // After a slot timeout several shells can cover the same settlement. Zero means completed.
   const settleActions = new Map<
@@ -1091,6 +1095,17 @@ export const make = Effect.gen(function* () {
     function* (threadId: ThreadId) {
       const settled = yield* projections.getThread(threadId);
       if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
+      // Confined threads stop their container on settle and never run host settle scripts in M1.
+      const confined = Option.isSome(containerStore)
+        ? yield* containerStore.value.isConfinedThread(threadId)
+        : false;
+      if (confined) {
+        yield* terminals.closeOnSettle({ threadId });
+        if (Option.isSome(containerReconciler)) {
+          yield* containerReconciler.value.stopForSettle(threadId);
+        }
+        return;
+      }
       const settledAt =
         settled.worktreePath !== null &&
         settled.settledAt !== null &&

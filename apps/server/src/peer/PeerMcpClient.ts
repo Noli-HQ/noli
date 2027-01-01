@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { ContainerConfinement } from "@noli/contracts/containers";
 import type { OrchestrationV2LinkedSender } from "@noli/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import type { PeerLinkError } from "@noli/contracts/peerLink";
@@ -45,6 +46,7 @@ export class PeerMcpClient extends Context.Service<
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
       readonly limits: PeerCallLimits;
+      readonly confinement?: ContainerConfinement | undefined;
       readonly questionCursor?: string | undefined;
       /** The thread here the call is made for, sent as `Noli-Sender-Thread`. */
       readonly sender?: OrchestrationV2LinkedSender;
@@ -251,6 +253,9 @@ const make = Effect.gen(function* () {
       const resolved = yield* links.resolve(input.environmentId);
       const limitHeader = {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+        ...(input.confinement === undefined
+          ? {}
+          : { [McpInvocationContext.CONFINEMENT_HEADER]: input.confinement }),
       };
       const senderHeader =
         input.sender === undefined

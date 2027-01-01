@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import { supportsEnvChdir } from "@noli/shared/envTrampoline";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { windowsSystem32Path } from "@noli/shared/windowsSystem";
+import { assertHostSpawnAllowedSync } from "../containers/ContainerSpawnGuard.ts";
 import { rawAsset } from "../rawAsset.ts";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
@@ -453,6 +454,12 @@ export const spawnPiped = (
   args: ReadonlyArray<string>,
   options: Omit<NodeChildProcess.SpawnOptions, "stdio">,
 ) => {
+  assertHostSpawnAllowedSync({
+    command,
+    args,
+    cwd: typeof options.cwd === "string" ? options.cwd : undefined,
+    env: options.env,
+  });
   const child = (sharedPool ??= new SpawnWorkerPool("win32")).spawn(command, args, {
     ...options,
     stdio: ["pipe", "pipe", "pipe"],

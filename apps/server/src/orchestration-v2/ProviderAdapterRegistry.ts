@@ -1,3 +1,4 @@
+import { ContainerConfinementError } from "@noli/contracts/containers";
 import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { ProviderSetupError } from "@noli/contracts/providerSetup";
@@ -5,9 +6,11 @@ import type { ServerProvider } from "@noli/contracts/server";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import { brokenRuntimeError } from "../provider/providerCompatibility.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -72,6 +75,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
   Effect.gen(function* () {
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const manifest = yield* ModelManifest.ModelManifest;
+    const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
     return ProviderAdapterRegistryV2.of({
       get: Effect.fn("ProviderAdapterRegistryV2.get")(function (instanceId) {
         return instances.getInstance(instanceId).pipe(
@@ -98,6 +102,22 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
               ...adapter,
               openSession: (input) => {
                 const open = Effect.gen(function* () {
+                  // Driver-neutral confinement gate: M1 supports Claude Code inside containers
+                  // only; any other driver fails closed rather than launching on the host.
+                  if (
+                    Option.isSome(containerStore) &&
+                    adapter.driver !== "claudeAgent" &&
+                    (yield* containerStore.value.isConfinedThread(input.threadId))
+                  ) {
+                    return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                      driver: adapter.driver,
+                      providerSessionId: input.providerSessionId,
+                      cause: new ContainerConfinementError({
+                        code: "unsupported_driver",
+                        reason: `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
+                      }),
+                    });
+                  }
                   if (!adapter.checksVersionAtHandshake) {
                     let refused = yield* refuseBroken(yield* instance.snapshot.getSnapshot);
                     // The last probe may predate an update, so look again before refusing.

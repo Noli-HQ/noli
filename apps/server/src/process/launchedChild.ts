@@ -11,6 +11,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { assertHostSpawnAllowedSync } from "../containers/ContainerSpawnGuard.ts";
 import * as NonBlockingSpawner from "./NonBlockingSpawner.ts";
 
 export interface LaunchOptions {
@@ -28,8 +29,10 @@ export type Spawn = (
   options: LaunchOptions,
 ) => NodeChildProcess.ChildProcess | LaunchedChild;
 
-export const spawnNative: Spawn = (command, args, options) =>
-  NodeChildProcess.spawn(command, args, { ...options, stdio: [...options.stdio] });
+export const spawnNative: Spawn = (command, args, options) => {
+  assertHostSpawnAllowedSync({ command, args, cwd: options.cwd, env: options.env });
+  return NodeChildProcess.spawn(command, args, { ...options, stdio: [...options.stdio] });
+};
 
 /** A ChildProcess whose streams exist at once and connect when the command starts. */
 class LaunchedChild extends NodeEvents.EventEmitter {

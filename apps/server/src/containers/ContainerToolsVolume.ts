@@ -1,0 +1,427 @@
+// oxlint-disable effecttsgo/node-builtin-import -- streams binary SHA-256 digests off the event loop and writes POSIX tar / 0444 passwd files.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import { ContainerEngineUnavailable, ContainerOperationError } from "@noli/contracts/containers";
+import * as HostProcess from "@noli/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
+
+import * as ServerConfig from "../config.ts";
+import type { DockerConnection } from "../docker/DockerEngine.ts";
+import {
+  dockerHelperArchitecture,
+  dockerHelperImageTar,
+  dockerLoadedImageId,
+} from "../docker/DockerVolumeFiles.ts";
+import type * as ContainerPaths from "./ContainerPaths.ts";
+
+const TAR_BLOCK = 512;
+const NEVER_STARTED_CMD = "/noli-tools-helper-never-started";
+const TOOLS_READY_MARKER = ".noli-tools-ready";
+
+export const CONTAINER_BRIDGE_UID = 65532;
+
+const record = (value: unknown): Record<string, unknown> =>
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+
+function buildUstarHeader(name: string, size: number, modeOctal: string): Buffer {
+  const header = Buffer.alloc(TAR_BLOCK);
+  header.write(name, 0, 100, "utf8");
+  header.write(`${modeOctal}\0`, 100);
+  header.write("0000000\0", 108);
+  header.write("0000000\0", 116);
+  header.write(`${size.toString(8).padStart(11, "0")}\0`, 124);
+  header.write("00000000000\0", 136);
+  header.write("        ", 148);
+  header.write("0", 156);
+  header.write("ustar\0", 257);
+  header.write("00", 263);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  return header;
+}
+
+export function packExecutableTar(
+  entries: ReadonlyArray<{
+    readonly name: string;
+    readonly bytes: Uint8Array;
+    readonly modeOctal?: string;
+  }>,
+): Buffer {
+  const parts: Array<Buffer> = [];
+  for (const entry of entries) {
+    const data = Buffer.from(entry.bytes);
+    parts.push(buildUstarHeader(entry.name, data.length, entry.modeOctal ?? "0000755"), data);
+    const pad = (TAR_BLOCK - (data.length % TAR_BLOCK)) % TAR_BLOCK;
+    if (pad > 0) parts.push(Buffer.alloc(pad));
+  }
+  parts.push(Buffer.alloc(TAR_BLOCK * 2));
+  return Buffer.concat(parts);
+}
+
+export const toolsVolumeName = (arch: "arm64" | "amd64", digestHex: string): string =>
+  `noli-tools-linux-${arch}-${digestHex.slice(0, 12)}`;
+
+/**
+ * Streams a file through SHA-256 asynchronously in chunks so large binaries never block the
+ * event loop or allocate duplicate buffers during digest computation.
+ */
+function hashFileStreaming(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = NodeCrypto.createHash("sha256");
+    const stream = NodeFS.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.once("error", reject);
+    stream.once("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+/**
+ * Writes host-synthesized read-only `/etc/passwd` and `/etc/group` files so dynamic host UIDs
+ * and the distinct `noli-bridge` UID (`65532`) resolve inside the container without mutating images.
+ */
+export const ensureIdentityFiles = Effect.fn("ContainerToolsVolume.ensureIdentityFiles")(function* (
+  paths: ContainerPaths.ContainerPaths["Service"],
+  threadId: string,
+  uid: number,
+  gid: number,
+) {
+  const passwdPath = paths.passwdPathFor(threadId);
+  const groupPath = paths.groupPathFor(threadId);
+  const passwd = [
+    "root:x:0:0:root:/root:/bin/sh",
+    `noli-agent:x:${uid}:${gid}:Noli Agent:/noli/home:/bin/bash`,
+    `noli-bridge:x:${CONTAINER_BRIDGE_UID}:${gid}:Noli Bridge:/nonexistent:/usr/sbin/nologin`,
+    "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
+    "",
+  ].join("\n");
+  const group = [
+    "root:x:0:",
+    `noli-agent:x:${gid}:noli-agent,noli-bridge`,
+    "nogroup:x:65534:",
+    "",
+  ].join("\n");
+
+  yield* Effect.tryPromise({
+    try: async () => {
+      await NodeFSP.rm(passwdPath, { force: true });
+      await NodeFSP.writeFile(passwdPath, passwd, { mode: 0o444 });
+      await NodeFSP.chmod(passwdPath, 0o444);
+      await NodeFSP.rm(groupPath, { force: true });
+      await NodeFSP.writeFile(groupPath, group, { mode: 0o444 });
+      await NodeFSP.chmod(groupPath, 0o444);
+    },
+    catch: (cause) =>
+      new ContainerOperationError({
+        operation: "writeIdentityFiles",
+        detail: cause instanceof Error ? cause.message : String(cause),
+      }),
+  });
+
+  return { passwdPath, groupPath };
+});
+
+export class ContainerToolsVolume extends Context.Service<
+  ContainerToolsVolume,
+  {
+    readonly ensureToolsVolume: (
+      conn: DockerConnection,
+    ) => Effect.Effect<
+      { readonly volumeName: string; readonly arch: "arm64" | "amd64" },
+      ContainerEngineUnavailable | ContainerOperationError
+    >;
+  }
+>()("noli/containers/ContainerToolsVolume") {}
+
+interface CachedFileDigest {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly sha256: string;
+}
+
+const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const env = yield* HostProcess.Environment;
+
+  // Cache per-file streaming SHA-256 by (path, mtimeMs, size) so repeated launches skip re-hashing.
+  const digestCache = new Map<string, CachedFileDigest>();
+  // Coordinate concurrent initialization per volumeName so two launches never race on upload.
+  const volumeLocks = new Map<string, Semaphore.Semaphore>();
+  // Track volumes verified complete in this server lifetime to avoid helper container round-trips.
+  const verifiedVolumes = new Set<string>();
+
+  const withVolumeLock = <A, E, R>(volumeName: string, effect: Effect.Effect<A, E, R>) => {
+    let lock = volumeLocks.get(volumeName);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      volumeLocks.set(volumeName, lock);
+    }
+    return lock.withPermits(1)(effect);
+  };
+
+  const fileDigest = Effect.fnUntraced(function* (filePath: string) {
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const st = await NodeFSP.stat(filePath);
+        const cached = digestCache.get(filePath);
+        if (cached !== undefined && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          return cached.sha256;
+        }
+        const sha256 = await hashFileStreaming(filePath);
+        digestCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, sha256 });
+        return sha256;
+      },
+      catch: (cause) =>
+        new ContainerOperationError({
+          operation: "hashToolsBinary",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        }),
+    });
+  });
+
+  const resolveBridgeBinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
+    const bridgeFile = `noli-bridge-linux-${arch}`;
+    const candidates = [
+      env[`NOLI_CONTAINER_BRIDGE_BIN_${arch.toUpperCase()}`]?.trim(),
+      env.NOLI_CONTAINER_BRIDGE_BIN?.trim(),
+      config.meshHelperPath
+        ? NodePath.join(NodePath.dirname(config.meshHelperPath), bridgeFile)
+        : undefined,
+      NodePath.join(config.stateDir, "bin", bridgeFile),
+      NodePath.resolve(import.meta.dirname, "../../../containers/staged", bridgeFile),
+      NodePath.resolve(import.meta.dirname, "../../../../containers/staged", bridgeFile),
+    ].filter((value): value is string => Boolean(value));
+
+    for (const candidate of candidates) {
+      const exists = yield* Effect.promise(() =>
+        NodeFSP.stat(candidate)
+          .then((st) => st.isFile())
+          .catch(() => false),
+      );
+      if (exists) return candidate;
+    }
+    return yield* new ContainerEngineUnavailable({
+      reason: `Linux noli-bridge binary (${arch}) was not found. Run \`node containers/stage-broker.ts\` (or set NOLI_CONTAINER_BRIDGE_BIN).`,
+    });
+  });
+
+  const resolveOptionalClaudeBinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
+    const candidates = [
+      env[`NOLI_CONTAINER_CLAUDE_BIN_${arch.toUpperCase()}`]?.trim(),
+      env.NOLI_CONTAINER_CLAUDE_BIN?.trim(),
+      NodePath.join(config.stateDir, "bin", `claude-linux-${arch}`),
+    ].filter((value): value is string => Boolean(value));
+    for (const candidate of candidates) {
+      const exists = yield* Effect.promise(() =>
+        NodeFSP.access(candidate)
+          .then(() => true)
+          .catch(() => false),
+      );
+      if (exists) return candidate;
+    }
+    return null;
+  });
+
+  const createToolsHelper = Effect.fnUntraced(function* (
+    conn: DockerConnection,
+    arch: "arm64" | "amd64",
+    volumeName: string,
+  ) {
+    const loaded = yield* conn
+      .call("loadHelperImage", "POST", "/images/load?quiet=1", {
+        bytes: dockerHelperImageTar(arch),
+        contentType: "application/x-tar",
+      })
+      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+    const helperImage = dockerLoadedImageId(loaded.bytes.toString("utf8"));
+    if (loaded.status >= 300 || helperImage === null) {
+      return yield* new ContainerOperationError({
+        operation: "loadHelperImage",
+        detail: `Failed to load empty helper image (HTTP ${loaded.status}).`,
+      });
+    }
+
+    const createdHelper = yield* conn
+      .send("createToolsHelper", "POST", "/containers/create", {
+        Image: helperImage,
+        Cmd: [NEVER_STARTED_CMD],
+        Labels: { "noli.managed": "tools-helper" },
+        HostConfig: {
+          NetworkMode: "none",
+          Mounts: [
+            {
+              Type: "volume",
+              Source: volumeName,
+              Target: "/tools",
+              ReadOnly: false,
+            },
+          ],
+        },
+      })
+      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+    const helperId =
+      typeof record(createdHelper.body).Id === "string"
+        ? (record(createdHelper.body).Id as string)
+        : null;
+    if (createdHelper.status >= 300 || helperId === null) {
+      return yield* new ContainerOperationError({
+        operation: "createToolsHelper",
+        detail: `Failed to create never-started helper container (HTTP ${createdHelper.status}).`,
+      });
+    }
+    return helperId;
+  });
+
+  const ensureToolsVolume = Effect.fn("ContainerToolsVolume.ensureToolsVolume")(function* (
+    conn: DockerConnection,
+  ) {
+    const arch = dockerHelperArchitecture(conn.info.architecture);
+    if (arch === null) {
+      return yield* new ContainerEngineUnavailable({
+        reason: `Unsupported Docker engine architecture for Noli Containers: ${conn.info.architecture}.`,
+      });
+    }
+
+    const bridgePath = yield* resolveBridgeBinaryPath(arch);
+    const claudePath = yield* resolveOptionalClaudeBinaryPath(arch);
+
+    const bridgeSha = yield* fileDigest(bridgePath);
+    const claudeSha = claudePath === null ? "" : yield* fileDigest(claudePath);
+    const combinedDigest = NodeCrypto.createHash("sha256")
+      .update(`noli-bridge:${bridgeSha}\nclaude:${claudeSha}\n`)
+      .digest("hex");
+    const volumeName = toolsVolumeName(arch, combinedDigest);
+    const verifiedKey = `${conn.info.id}:${volumeName}`;
+
+    return yield* withVolumeLock(
+      verifiedKey,
+      Effect.gen(function* () {
+        const inspect = yield* conn
+          .send("inspectToolsVolume", "GET", `/volumes/${encodeURIComponent(volumeName)}`)
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+
+        if (inspect.status === 200 && verifiedVolumes.has(verifiedKey)) {
+          return { volumeName, arch };
+        }
+
+        if (inspect.status !== 200) {
+          const createVol = yield* conn
+            .send("createToolsVolume", "POST", "/volumes/create", {
+              Name: volumeName,
+              Labels: {
+                "noli.managed": "tools-volume",
+                "noli.arch": arch,
+              },
+            })
+            .pipe(
+              Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+            );
+          if (createVol.status >= 300) {
+            return yield* new ContainerOperationError({
+              operation: "createToolsVolume",
+              detail: `Docker returned HTTP ${createVol.status} creating ${volumeName}.`,
+            });
+          }
+        }
+
+        const helperId = yield* createToolsHelper(conn, arch, volumeName);
+        yield* Effect.ensuring(
+          Effect.gen(function* () {
+            // Verify `.noli-tools-ready` marker written last in the archive: an interrupted prior
+            // upload lacks this marker and will be re-uploaded cleanly instead of poisoning reuse.
+            if (inspect.status === 200) {
+              const markerCheck = yield* conn
+                .call(
+                  "checkToolsReadyMarker",
+                  "HEAD",
+                  `/containers/${encodeURIComponent(helperId)}/archive?path=${encodeURIComponent(`/tools/${TOOLS_READY_MARKER}`)}`,
+                )
+                .pipe(
+                  Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+                );
+              if (markerCheck.status === 200) {
+                verifiedVolumes.add(verifiedKey);
+                return;
+              }
+            }
+
+            const bridgeBytes = yield* Effect.tryPromise({
+              try: () => NodeFSP.readFile(bridgePath),
+              catch: (cause) =>
+                new ContainerOperationError({
+                  operation: "readBridgeBinary",
+                  detail: cause instanceof Error ? cause.message : String(cause),
+                }),
+            });
+            const entries: Array<{
+              readonly name: string;
+              readonly bytes: Uint8Array;
+              readonly modeOctal?: string;
+            }> = [{ name: "noli-bridge", bytes: bridgeBytes, modeOctal: "0000755" }];
+
+            if (claudePath !== null) {
+              const claudeBytes = yield* Effect.tryPromise({
+                try: () => NodeFSP.readFile(claudePath),
+                catch: (cause) =>
+                  new ContainerOperationError({
+                    operation: "readClaudeBinary",
+                    detail: cause instanceof Error ? cause.message : String(cause),
+                  }),
+              });
+              entries.push({ name: "claude", bytes: claudeBytes, modeOctal: "0000755" });
+            }
+            // Ready marker goes LAST so partial uploads can never look complete.
+            entries.push({
+              name: TOOLS_READY_MARKER,
+              bytes: Buffer.from(`${combinedDigest}\n`, "utf8"),
+              modeOctal: "0000444",
+            });
+
+            const tarBytes = packExecutableTar(entries);
+            const put = yield* conn
+              .call(
+                "uploadToolsArchive",
+                "PUT",
+                `/containers/${encodeURIComponent(helperId)}/archive?path=%2Ftools`,
+                {
+                  bytes: tarBytes,
+                  contentType: "application/x-tar",
+                },
+              )
+              .pipe(
+                Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+              );
+            if (put.status >= 300) {
+              return yield* new ContainerOperationError({
+                operation: "uploadToolsArchive",
+                detail: `Failed to upload tools archive (HTTP ${put.status}).`,
+              });
+            }
+            verifiedVolumes.add(verifiedKey);
+          }),
+          conn
+            .send(
+              "removeToolsHelper",
+              "DELETE",
+              `/containers/${encodeURIComponent(helperId)}?force=true`,
+            )
+            .pipe(Effect.ignore),
+        );
+
+        return { volumeName, arch };
+      }),
+    );
+  });
+
+  return ContainerToolsVolume.of({
+    ensureToolsVolume,
+  });
+});
+
+export const layer = Layer.effect(ContainerToolsVolume, make);

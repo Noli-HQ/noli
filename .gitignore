@@ -55,6 +55,9 @@ node_modules/
 # Verified Noli Mesh helper cache (node mesh/stage-helper.ts).
 /mesh/staged/
 
+# Verified Noli Container Broker & Bridge cache (node containers/stage-broker.ts).
+/containers/staged/
+
 # Prototype harness: per-environment state (keys, databases), captures and logs stay local.
 /.noli-prototype/envs/
 /.noli-prototype/evidence/

@@ -19,6 +19,7 @@ import Migration0008 from "./NoliMigrations/008_SharedThreads.ts";
 import Migration0009, {
   createSharedThreadsIndex,
 } from "./NoliMigrations/009_GuardedSharedThreads.ts";
+import Migration0010 from "./NoliMigrations/010_ThreadContainers.ts";
 import { backupBeforeMigrating, releaseBackup, reuseBackup } from "./PreMigrationBackup.ts";
 
 /**
@@ -36,6 +37,7 @@ const noliMigrationEntries = [
   [7, "DockerHelpers", Migration0007],
   [8, "SharedThreads", Migration0008],
   [9, "GuardedSharedThreads", Migration0009],
+  [10, "ThreadContainers", Migration0010],
 ] as const;
 
 export const noliMigrationManifest = noliMigrationEntries.map(([id, name]) => [id, name] as const);

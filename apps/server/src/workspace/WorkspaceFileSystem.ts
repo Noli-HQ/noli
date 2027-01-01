@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
@@ -301,7 +302,14 @@ export const make = Effect.gen(function* () {
     );
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
-    if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
+    // Confined container worktrees are also skipped on the host in M1 (M2 routes via noli-bridge).
+    if (
+      !path.isAbsolute(expandedPath) ||
+      isNetworkPath(expandedPath) ||
+      isInsideConfinedWorktree(expandedPath)
+    ) {
+      return null;
+    }
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
@@ -661,7 +669,20 @@ export const make = Effect.gen(function* () {
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
     "WorkspaceFileSystem.readFile",
   )(function* (input) {
+    // Host workspace file reads are disabled for confined container worktrees in M1.
+    if (isInsideConfinedWorktree(input.cwd)) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     const target = yield* resolveReadTarget(input);
+    if (target.realTargetPath !== null && isInsideConfinedWorktree(target.realTargetPath)) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     return yield* readTarget(input, target, PROJECT_READ_FILE_MAX_BYTES);
   });
 
@@ -843,8 +864,21 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
+    // Host workspace file writes are disabled for confined container worktrees in M1.
+    if (isInsideConfinedWorktree(input.cwd)) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
+    if (isInsideConfinedWorktree(target.realTargetPath)) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     const save = writeLocks.withLock(target.realTargetPath, saveTarget(input, target));
     // Runs detached, so a client that disconnects does not wait for a disk that hangs. Until the
     // write starts, its interrupt still stops the save.

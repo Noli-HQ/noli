@@ -1,0 +1,337 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
+import {
+  CONTAINER_ENGINE_UNAVAILABLE_PREFIX,
+  ContainerConfinementError,
+  ContainerEngineUnavailable,
+  ContainerOperationError,
+} from "@noli/contracts/containers";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as ContainerBroker from "./ContainerBroker.ts";
+import * as ContainerIngress from "./ContainerIngress.ts";
+import * as ContainerPaths from "./ContainerPaths.ts";
+import * as ContainerReconciler from "./ContainerReconciler.ts";
+import * as ContainerStore from "./ContainerStore.ts";
+
+const CLAUDE_PLACEHOLDER_OAUTH_TOKEN = "noli-container-oauth-placeholder";
+const CLAUDE_PLACEHOLDER_API_KEY = "sk-ant-noli-container-placeholder";
+const CONTAINER_EGRESS_PROXY_URL = "http://127.0.0.1:18080";
+export const CONTAINER_MCP_SERVER_URL = "http://127.0.0.1:18081/mcp";
+const CONTAINER_CLAUDE_BIN = "/noli/bin/claude";
+
+const CLAUDE_ALLOWED_GATEWAY_HOSTS: ReadonlySet<string> = new Set(["api.anthropic.com"]);
+
+/** Host secret / base-URL variables that must never enter a container process or its stdin updates. */
+export const CONTAINER_BLOCKED_CLAUDE_ENV_KEYS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+]);
+
+/** Non-secret Claude session/resume env vars preserved across the container boundary. */
+const CONTAINER_PASSTHROUGH_CLAUDE_ENV_KEYS = [
+  "CLAUDE_CODE_TASK_LIST_ID",
+  "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+  "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+  "CLAUDE_CODE_RESUME_REASON",
+] as const;
+
+/** Host-side credential resolver supplied by ClaudeAdapter when launching a confined Claude turn. */
+export interface ClaudeHostCredentialResolver {
+  readonly authMode: "oauth" | "api_key";
+  /** Resolves fresh upstream auth headers strictly inside Node for each gateway request. */
+  readonly resolveHeaders: () => Promise<Readonly<Record<string, string>> | null>;
+}
+
+export interface PreparedContainerClaudeLaunch {
+  readonly threadId: ThreadId;
+  readonly mcpServerUrl: string;
+  readonly containerEnv: Readonly<Record<string, string>>;
+  /** Pre-computed `noli-container-broker exec-stdio ... -- /noli/bin/claude` prefix for sync SDK spawn. */
+  readonly execStdioPrefix: ContainerBroker.ExecStdioSpec;
+  /** Synchronous exec-stdio builder that merges non-secret SDK env overrides without leaking secrets. */
+  readonly buildExecSpec: (input: {
+    readonly args: ReadonlyArray<string>;
+    readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+  }) => ContainerBroker.ExecStdioSpec;
+  /**
+   * Absorbs mid-session `updateEnvironment` credential refreshes on the host gateway and returns
+   * ONLY the safe non-secret variables that may be forwarded into the container process.
+   */
+  readonly updateCredentials: (
+    variables: Readonly<Record<string, string>>,
+  ) => Readonly<Record<string, string>>;
+  readonly spawnSpecFor: (input: {
+    readonly args: ReadonlyArray<string>;
+    readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+  }) => Effect.Effect<ContainerBroker.ExecStdioSpec, ContainerEngineUnavailable>;
+}
+
+/**
+ * Strips all host credentials and custom base URLs from a Claude environment before it enters a
+ * container. Keeps non-secret OAuth account/scope metadata and resume/task-list env vars so Claude
+ * Code stays in subscription mode, routes `https://api.anthropic.com` through the scoped-TLS broker
+ * proxy (`HTTPS_PROXY`), and leaves `ANTHROPIC_BASE_URL` unset so first-party beta flags stay intact.
+ */
+export function buildContainerClaudeEnv(
+  hostEnv: Readonly<Record<string, string | undefined>>,
+  authMode: "oauth" | "api_key",
+): Record<string, string> {
+  const out: Record<string, string> = {
+    HOME: "/noli/home",
+    CLAUDE_CONFIG_DIR: "/noli/home/.claude",
+    PATH: "/noli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    TERM: hostEnv.TERM || "xterm-256color",
+    LANG: hostEnv.LANG || "C.UTF-8",
+    HTTPS_PROXY: CONTAINER_EGRESS_PROXY_URL,
+    HTTP_PROXY: CONTAINER_EGRESS_PROXY_URL,
+    NO_PROXY: "127.0.0.1,localhost",
+    SSL_CERT_FILE: "/noli/ca/combined.crt",
+    NODE_EXTRA_CA_CERTS: "/noli/ca/ca.pem",
+    CLAUDE_CODE_ENTRYPOINT: hostEnv.CLAUDE_CODE_ENTRYPOINT || "noli-code",
+    CLAUDE_CODE_MCP_APPS_HOST: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_TELEMETRY: "1",
+    DISABLE_ERROR_REPORTING: "1",
+  };
+
+  for (const key of CONTAINER_PASSTHROUGH_CLAUDE_ENV_KEYS) {
+    const value = hostEnv[key];
+    if (value !== undefined && value.length > 0) out[key] = value;
+  }
+
+  if (authMode === "oauth") {
+    out.CLAUDE_CODE_OAUTH_TOKEN = CLAUDE_PLACEHOLDER_OAUTH_TOKEN;
+    for (const key of [
+      "CLAUDE_CODE_OAUTH_SCOPES",
+      "CLAUDE_CODE_SUBSCRIPTION_TYPE",
+      "CLAUDE_CODE_RATE_LIMIT_TIER",
+      "CLAUDE_CODE_ORGANIZATION_UUID",
+      "CLAUDE_CODE_ACCOUNT_UUID",
+    ] as const) {
+      const value = hostEnv[key];
+      if (value !== undefined && value.length > 0) out[key] = value;
+    }
+  } else {
+    out.ANTHROPIC_API_KEY = CLAUDE_PLACEHOLDER_API_KEY;
+  }
+
+  return out;
+}
+
+/** Safe prefixes for SDK-added env keys merged into the container process (never secrets or host PATH/HOME). */
+const CONTAINER_SAFE_EXTRA_ENV_PREFIXES = ["CLAUDE_CODE_", "CLAUDE_AGENT_SDK_"] as const;
+
+/** Merges container base env with safe non-secret extras from SDK spawn options. */
+export const mergeSafeContainerClaudeEnv = (
+  baseEnv: Readonly<Record<string, string>>,
+  extraEnv?: Readonly<Record<string, string | undefined>>,
+): Record<string, string> => {
+  const merged: Record<string, string> = { ...baseEnv };
+  if (extraEnv !== undefined) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined || CONTAINER_BLOCKED_CLAUDE_ENV_KEYS.has(key)) continue;
+      if (!CONTAINER_SAFE_EXTRA_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+      merged[key] = value;
+    }
+  }
+  return merged;
+};
+
+/**
+ * Extracts refreshed host auth headers from a Claude `updateEnvironment` patch and returns a
+ * scrubbed copy with all secrets and custom base URLs removed before anything touches container stdin.
+ */
+export const applyContainerClaudeEnvUpdate = (
+  variables: Readonly<Record<string, string | undefined>>,
+): {
+  readonly refreshedHeaders: Readonly<Record<string, string>> | null;
+  readonly safeContainerVariables: Record<string, string>;
+} => {
+  let refreshedHeaders: Readonly<Record<string, string>> | null = null;
+  const oauthToken = variables.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+  const apiKey = variables.ANTHROPIC_API_KEY?.trim();
+  const authToken = variables.ANTHROPIC_AUTH_TOKEN?.trim();
+  if (oauthToken) {
+    refreshedHeaders = { authorization: `Bearer ${oauthToken}` };
+  } else if (authToken) {
+    refreshedHeaders = { authorization: `Bearer ${authToken}` };
+  } else if (apiKey) {
+    refreshedHeaders = { "x-api-key": apiKey };
+  }
+
+  const safeContainerVariables: Record<string, string> = {};
+  for (const [key, value] of Object.entries(variables)) {
+    if (value === undefined || CONTAINER_BLOCKED_CLAUDE_ENV_KEYS.has(key)) continue;
+    if (!CONTAINER_SAFE_EXTRA_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+    safeContainerVariables[key] = value;
+  }
+  return { refreshedHeaders, safeContainerVariables };
+};
+
+export class ContainerClaudeLaunch extends Context.Service<
+  ContainerClaudeLaunch,
+  {
+    /**
+     * Returns `null` for unconfined host threads. For container threads, ensures the container and
+     * broker are running, binds host-side credential injection on ContainerIngress, and returns
+     * the scrubbed env + `exec-stdio` spawn builder. Never silently falls back to host.
+     */
+    readonly prepare: (input: {
+      readonly threadId: ThreadId;
+      readonly hostEnv: Readonly<Record<string, string | undefined>>;
+      readonly credentialResolver: ClaudeHostCredentialResolver;
+    }) => Effect.Effect<
+      PreparedContainerClaudeLaunch | null,
+      ContainerEngineUnavailable | ContainerConfinementError | ContainerOperationError
+    >;
+  }
+>()("noli/containers/ContainerClaudeLaunch") {}
+
+const make = Effect.gen(function* () {
+  const store = yield* ContainerStore.ContainerStore;
+  const reconciler = yield* ContainerReconciler.ContainerReconciler;
+  const ingress = yield* ContainerIngress.ContainerIngress;
+  const broker = yield* ContainerBroker.ContainerBroker;
+  const paths = yield* ContainerPaths.ContainerPaths;
+
+  const prepare = Effect.fn("ContainerClaudeLaunch.prepare")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly hostEnv: Readonly<Record<string, string | undefined>>;
+    readonly credentialResolver: ClaudeHostCredentialResolver;
+  }) {
+    const confined = yield* store.isConfinedThread(input.threadId);
+    if (!confined) return null;
+
+    const handle = yield* reconciler.ensureRunning(input.threadId).pipe(
+      Effect.mapError((err) =>
+        err._tag === "ContainerEngineUnavailable"
+          ? new ContainerEngineUnavailable({
+              ...(err.engineKind === undefined ? {} : { engineKind: err.engineKind }),
+              reason: `${CONTAINER_ENGINE_UNAVAILABLE_PREFIX} ${err.reason}`,
+            })
+          : err,
+      ),
+    );
+
+    // Host-only mutable credential override updated by ClaudeAdapter.updateEnvironment so live OAuth
+    // token refreshes rotate strictly on the host gateway and never enter container stdin.
+    let refreshedHeadersOverride: Readonly<Record<string, string>> | null = null;
+
+    yield* ingress.registerProviderBinding(input.threadId, {
+      generation: handle.record.generation,
+      allowedHosts: CLAUDE_ALLOWED_GATEWAY_HOSTS,
+      authorize: async ({ host, method, path }) => {
+        if (!CLAUDE_ALLOWED_GATEWAY_HOSTS.has(host)) {
+          return { allowed: false, denyStatus: 403, denyReason: `host ${host} not allowed` };
+        }
+        if (!ContainerIngress.isAllowedClaudeGatewayPath(path, method)) {
+          return {
+            allowed: false,
+            denyStatus: 403,
+            denyReason: `${method} ${path} not allowed`,
+          };
+        }
+        const headers =
+          refreshedHeadersOverride ?? (await input.credentialResolver.resolveHeaders());
+        if (headers === null) {
+          return {
+            allowed: false,
+            denyStatus: 401,
+            denyReason: "Claude credential unavailable on host",
+          };
+        }
+        return {
+          allowed: true,
+          injectHeaders: headers,
+          stripHeaders: ["authorization", "x-api-key"],
+        };
+      },
+    });
+
+    const baseEnv = buildContainerClaudeEnv(input.hostEnv, input.credentialResolver.authMode);
+    const execStdioPrefix = yield* broker
+      .execStdioSpec({
+        threadId: input.threadId,
+        user: handle.harnessUser,
+        workingDir: "/workspace",
+        env: Object.entries(baseEnv).map(([k, v]) => `${k}=${v}`),
+        cmd: [CONTAINER_CLAUDE_BIN],
+      })
+      .pipe(
+        Effect.mapError(
+          (err) =>
+            new ContainerEngineUnavailable({
+              ...(err.engineKind === undefined ? {} : { engineKind: err.engineKind }),
+              reason: `${CONTAINER_ENGINE_UNAVAILABLE_PREFIX} ${err.reason}`,
+            }),
+        ),
+      );
+
+    const buildExecSpec = ({
+      args,
+      extraEnv,
+    }: {
+      readonly args: ReadonlyArray<string>;
+      readonly extraEnv?: Readonly<Record<string, string | undefined>>;
+    }): ContainerBroker.ExecStdioSpec => {
+      const merged = mergeSafeContainerClaudeEnv(baseEnv, extraEnv);
+      return ContainerBroker.buildExecStdioSpec({
+        brokerBin: execStdioPrefix.command,
+        controlSocketPath: paths.controlSocketPath,
+        threadId: input.threadId,
+        user: handle.harnessUser,
+        workingDir: "/workspace",
+        env: Object.entries(merged).map(([k, v]) => `${k}=${v}`),
+        cmd: [CONTAINER_CLAUDE_BIN, ...args],
+      });
+    };
+
+    const updateCredentials = (
+      variables: Readonly<Record<string, string>>,
+    ): Readonly<Record<string, string>> => {
+      const { refreshedHeaders, safeContainerVariables } = applyContainerClaudeEnvUpdate(variables);
+      if (refreshedHeaders !== null) {
+        refreshedHeadersOverride = refreshedHeaders;
+      }
+      return safeContainerVariables;
+    };
+
+    return {
+      threadId: input.threadId,
+      mcpServerUrl: CONTAINER_MCP_SERVER_URL,
+      containerEnv: baseEnv,
+      execStdioPrefix,
+      buildExecSpec,
+      updateCredentials,
+      spawnSpecFor: ({ args, extraEnv }) => {
+        const merged = mergeSafeContainerClaudeEnv(baseEnv, extraEnv);
+        const envPairs = Object.entries(merged).map(([k, v]) => `${k}=${v}`);
+        return broker.execStdioSpec({
+          threadId: input.threadId,
+          user: handle.harnessUser,
+          workingDir: "/workspace",
+          env: envPairs,
+          cmd: [CONTAINER_CLAUDE_BIN, ...args],
+        });
+      },
+    } satisfies PreparedContainerClaudeLaunch;
+  });
+
+  return ContainerClaudeLaunch.of({
+    prepare,
+  });
+});
+
+export const layer = Layer.effect(ContainerClaudeLaunch, make);
+
+export const layerNone = Layer.succeed(
+  ContainerClaudeLaunch,
+  ContainerClaudeLaunch.of({
+    prepare: Effect.fn("ContainerClaudeLaunch.prepare")(() => Effect.succeed(null)),
+  }),
+);

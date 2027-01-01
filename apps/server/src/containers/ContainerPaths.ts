@@ -1,0 +1,103 @@
+// oxlint-disable effecttsgo/node-builtin-import -- paths are derived synchronously from stateDir and hashed thread IDs.
+import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as HostProcess from "@noli/shared/HostProcess";
+import { makeOwnerOnly } from "@noli/shared/ownerOnlyDirectory";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+
+import * as ServerConfig from "../config.ts";
+
+// sockaddr_un holds 108 bytes on Linux and 104 on macOS, terminator included.
+const MAX_SOCKET_PATH_BYTES = 100;
+
+export const containerThreadSlug = (threadId: string): string =>
+  NodeCrypto.createHash("sha256").update(threadId, "utf8").digest("hex").slice(0, 24);
+
+export class ContainerPaths extends Context.Service<
+  ContainerPaths,
+  {
+    readonly stateDir: string;
+    readonly controlSocketPath: string;
+    readonly ingressSocketPath: string;
+    readonly caRootDir: string;
+    readonly gitPointersDir: string;
+    readonly identitiesDir: string;
+    readonly caDirFor: (threadId: string) => string;
+    readonly gitPointerPathFor: (threadId: string) => string;
+    readonly passwdPathFor: (threadId: string) => string;
+    readonly groupPathFor: (threadId: string) => string;
+  }
+>()("noli/containers/ContainerPaths") {}
+
+export function deriveContainerPaths(input: {
+  readonly platform: NodeJS.Platform;
+  readonly stateDir: string;
+  readonly runtimeDir: string | undefined;
+}): ContainerPaths["Service"] {
+  const root = NodePath.join(input.stateDir, "containers");
+  const caRootDir = NodePath.join(root, "ca");
+  const gitPointersDir = NodePath.join(root, "git-pointers");
+  const identitiesDir = NodePath.join(root, "identities");
+
+  const makeService = (socketDir: string): ContainerPaths["Service"] => ({
+    stateDir: root,
+    controlSocketPath: NodePath.join(socketDir, "broker.sock"),
+    ingressSocketPath: NodePath.join(socketDir, "ingress.sock"),
+    caRootDir,
+    gitPointersDir,
+    identitiesDir,
+    caDirFor: (threadId) => NodePath.join(caRootDir, containerThreadSlug(threadId)),
+    gitPointerPathFor: (threadId) =>
+      NodePath.join(gitPointersDir, `${containerThreadSlug(threadId)}.gitfile`),
+    passwdPathFor: (threadId) =>
+      NodePath.join(identitiesDir, `${containerThreadSlug(threadId)}.passwd`),
+    groupPathFor: (threadId) =>
+      NodePath.join(identitiesDir, `${containerThreadSlug(threadId)}.group`),
+  });
+
+  if (input.platform === "win32") {
+    return makeService(NodePath.join(root, "ipc"));
+  }
+
+  const key = NodeCrypto.createHash("sha256").update(input.stateDir).digest("hex").slice(0, 16);
+  const candidates = [input.runtimeDir, NodeOS.tmpdir(), "/tmp"]
+    .filter((dir): dir is string => Boolean(dir))
+    .map((dir) => NodePath.join(dir, `noli-ctr-${key}`));
+
+  const socketDir =
+    candidates.find(
+      (dir) => Buffer.byteLength(NodePath.join(dir, "ingress.sock")) <= MAX_SOCKET_PATH_BYTES,
+    ) ?? candidates.at(-1)!;
+
+  return makeService(socketDir);
+}
+
+const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const paths = deriveContainerPaths({
+    platform: yield* HostProcess.Platform,
+    stateDir: config.stateDir,
+    runtimeDir: (yield* HostProcess.Environment).XDG_RUNTIME_DIR,
+  });
+
+  for (const directory of [
+    paths.stateDir,
+    paths.caRootDir,
+    paths.gitPointersDir,
+    paths.identitiesDir,
+    NodePath.dirname(paths.controlSocketPath),
+  ]) {
+    yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });
+    yield* makeOwnerOnly(directory);
+  }
+
+  return ContainerPaths.of(paths);
+});
+
+export const layer = Layer.effect(ContainerPaths, make);
