@@ -69,7 +69,7 @@ export interface DockerPolicyContext {
   readonly reachable: boolean;
   /** Bind sources are Windows paths, read by `DockerWindowsPaths`. */
   readonly windowsHost?: boolean;
-  /** Docker Desktop on macOS rewrites bind sources under `/host_mnt`. */
+  /** Docker Desktop on macOS rewrites bind sources under `/host_mnt` and `/socket_mnt`. */
   readonly darwinHost?: boolean;
   /** The engine runs Windows containers, whose published ports can't be bound to loopback. */
   readonly windowsContainers?: boolean;
@@ -118,15 +118,40 @@ function normalizePosixPath(path: string): string {
   return `/${parts.join("/")}`;
 }
 
+const DARWIN_MOUNT_PREFIXES = ["/host_mnt", "/socket_mnt"] as const;
+
 /**
- * Docker Desktop on macOS mounts the host root at `/host_mnt` inside its Linux VM and rewrites
- * bind sources under that prefix in container inspect output.
+ * Docker Desktop on macOS exposes host paths under `/host_mnt` and forwards host Unix sockets
+ * under `/socket_mnt` inside its Linux VM. Strips at most one leading prefix so nested prefixes
+ * are never double-stripped for allow decisions.
  */
 export function stripDarwinHostMount(path: string): string {
   const normalized = normalizePosixPath(path);
-  if (normalized === "/host_mnt") return "/";
-  if (normalized.startsWith("/host_mnt/")) return normalized.slice("/host_mnt".length);
+  for (const prefix of DARWIN_MOUNT_PREFIXES) {
+    if (normalized === prefix) return "/";
+    if (normalized.startsWith(`${prefix}/`)) return normalized.slice(prefix.length);
+  }
   return normalized;
+}
+
+/** Strips repeated leading macOS VM mount prefixes in one pass for engine-socket matching only. */
+function stripAllDarwinHostMounts(path: string): string {
+  const normalized = normalizePosixPath(path);
+  let offset = 0;
+  for (;;) {
+    let matched = false;
+    for (const prefix of DARWIN_MOUNT_PREFIXES) {
+      if (!normalized.startsWith(prefix, offset)) continue;
+      const end = offset + prefix.length;
+      if (end === normalized.length) return "/";
+      if (normalized.charCodeAt(end) === 47) {
+        offset = end;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return offset === 0 ? normalized : normalized.slice(offset);
+  }
 }
 
 /** Engine VMs link `/var/run` to `/run`, and a Mac resolves `/var/run` to `/private/var/run`. */
@@ -656,9 +681,19 @@ function bindTarget(
 ): BindTarget {
   if (context.windowsHost !== true) {
     const raw = context.darwinHost === true ? stripDarwinHostMount(source) : source;
-    // `resolvedPaths` entries from `DockerProxy` have already had any macOS `/host_mnt` stripped once.
+    // `resolvedPaths` entries from `DockerProxy` have already had any macOS `/host_mnt` or
+    // `/socket_mnt` stripped once.
     const resolved = context.resolvedPaths.get(source) ?? raw;
-    const match = matchEngineSocket(context.engineSockets, raw, resolved);
+    const match =
+      context.darwinHost === true
+        ? matchEngineSocket(
+            context.engineSockets,
+            raw,
+            resolved,
+            stripAllDarwinHostMounts(raw),
+            stripAllDarwinHostMounts(resolved),
+          )
+        : matchEngineSocket(context.engineSockets, raw, resolved);
     if (match === "none") return { kind: "path", resolved };
     return { kind: "engine", resolved, ...(match === "ancestor" ? { ancestor: true } : {}) };
   }
@@ -717,7 +752,7 @@ function bindFindings(
       });
       continue;
     }
-    if (source === context.ownSocketPath || resolved === context.ownSocketPath) continue;
+    if (context.ownSocketPath !== "" && resolved === context.ownSocketPath) continue;
     const root = context.allowedRoots.find((candidate) => isWithin(candidate, resolved));
     if (root !== undefined) {
       roots.push(root);
@@ -964,7 +999,7 @@ export function recheckBinds(
     const target = bindTarget(source, context);
     if (target.kind !== "path") return true;
     const { resolved } = target;
-    if (source === context.ownSocketPath || resolved === context.ownSocketPath) return false;
+    if (context.ownSocketPath !== "" && resolved === context.ownSocketPath) return false;
     return !context.allowedRoots.some((root) => isWithin(root, resolved));
   });
 }

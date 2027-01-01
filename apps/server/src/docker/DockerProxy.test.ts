@@ -234,6 +234,7 @@ const buildProxy = (
     readonly engine?: DockerEngine.DockerEngine["Service"];
     readonly runtimeMode?: RuntimeMode;
     readonly worktreePath?: string;
+    readonly tmpDir?: string;
     /** Every question raised, by prompt; each is declined. */
     readonly asked?: Array<string>;
     /** Answers questions instead, when given. */
@@ -291,6 +292,7 @@ const buildProxy = (
       options.environment ?? {
         XDG_RUNTIME_DIR: runtimeDir,
         LOCALAPPDATA: runtimeDir,
+        ...(options.tmpDir === undefined ? {} : { TMPDIR: options.tmpDir }),
       },
     ),
   );
@@ -1067,12 +1069,26 @@ it.layer(NodeServices.layer)("DockerProxy sockets", (it) => {
       const base = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "noli-docker-links-" }),
       );
-      const [project, closed] = [`${base}/project`, `${base}/closed`];
+      const [project, closed, outside] = [`${base}/project`, `${base}/closed`, `${base}/outside`];
       yield* fs.makeDirectory(project);
       yield* fs.makeDirectory(`${closed}/secret`, { recursive: true });
+      yield* fs.makeDirectory(outside);
       yield* fs.symlink("../closed/secret", `${project}/link`);
       yield* fs.symlink("link", `${project}/hop`);
       yield* fs.symlink("loop", `${project}/loop`);
+      yield* fs.symlink(outside, `${project}/escape`);
+      yield* fs.symlink(`/host_mnt${project}`, `${project}/via-host`);
+      yield* fs.symlink(`/socket_mnt${project}`, `${project}/via-sock`);
+      // Interior `..` after a named segment in a symlink target must fail closed rather than collapsing lexically.
+      yield* fs.symlink(`/host_mnt${project}/escape/../secret`, `${project}/parent-escape`);
+      yield* fs.symlink(`/socket_mnt${project}/escape/../secret`, `${project}/sock-parent-escape`);
+      // Self-expanding symlink target to exercise path-growth fail-closed capping.
+      yield* fs.symlink(`/host_mnt${project}/grow/${"a".repeat(200)}`, `${project}/grow`);
+      // Nonexistent terminal target so the 41-hop chain exercises LINKS_MAX even when running as root.
+      yield* fs.symlink("../missing/secret", `${project}/c0`);
+      for (let i = 1; i <= 41; i++) {
+        yield* fs.symlink(`c${i - 1}`, `${project}/c${i}`);
+      }
       yield* Effect.acquireRelease(fs.chmod(closed, 0o000), () =>
         fs.chmod(closed, 0o700).pipe(Effect.orDie),
       );
@@ -1082,80 +1098,409 @@ it.layer(NodeServices.layer)("DockerProxy sockets", (it) => {
       expect(yield* leads(`${project}/hop/new`)).toBe(`${closed}/secret/new`);
       // A folder that doesn't exist yet is still inside the project.
       expect(yield* leads(`${project}/new/data`)).toBe(`${project}/new/data`);
-      expect(yield* leads(`${project}/loop`)).toBe(`${project}/loop`);
-      // On macOS, Docker Desktop's `/host_mnt` prefix strips before symlink resolution.
+      // Unresolvable symlink loops and over-budget chains fail closed to `/`.
+      expect(yield* leads(`${project}/loop`)).toBe("/");
+      expect(yield* leads(`${project}/c41`)).toBe("/");
+      // On macOS, Docker Desktop's `/host_mnt` and `/socket_mnt` strip once before symlink resolution.
       const darwinLeads = (path: string) => Effect.promise(() => resolveNearest(path, true));
       expect(yield* darwinLeads(`/host_mnt${project}/link`)).toBe(`${closed}/secret`);
       expect(yield* darwinLeads(`/host_mnt${project}/new/data`)).toBe(`${project}/new/data`);
       expect(yield* darwinLeads("/host_mnt")).toBe("/");
+      expect(yield* darwinLeads(`/socket_mnt${project}/link`)).toBe(`${closed}/secret`);
+      expect(yield* darwinLeads(`/socket_mnt${project}/new/data`)).toBe(`${project}/new/data`);
+      expect(yield* darwinLeads("/socket_mnt")).toBe("/");
+      expect(yield* darwinLeads(`/socket_mnt/host_mnt${project}/new/data`)).toBe(
+        `/host_mnt${project}/new/data`,
+      );
+      expect(yield* darwinLeads(`/host_mnt/socket_mnt${project}/new/data`)).toBe(
+        `/socket_mnt${project}/new/data`,
+      );
+      expect(yield* darwinLeads(`/socket_mnt/socket_mnt${project}/new/data`)).toBe(
+        `/socket_mnt${project}/new/data`,
+      );
+      // Symlinked VM prefix followed by a tail symlink must still resolve the tail.
+      expect(yield* darwinLeads(`${project}/via-host/escape`)).toBe(outside);
+      expect(yield* darwinLeads(`${project}/via-sock/escape`)).toBe(outside);
+      expect(yield* darwinLeads(`${project}/via-host/link`)).toBe(`${closed}/secret`);
+      expect(yield* darwinLeads(`${project}/via-sock/link`)).toBe(`${closed}/secret`);
+      expect(yield* darwinLeads(`${project}/parent-escape`)).toBe("/");
+      expect(yield* darwinLeads(`${project}/sock-parent-escape`)).toBe("/");
+      expect(yield* darwinLeads(`${project}/parent-escape${project}/ok`)).toBe("/");
+      expect(yield* darwinLeads(`${project}/grow`)).toBe("/");
+      expect(yield* darwinLeads(`${project}/via-host/${"a/".repeat(2050)}escape`)).toBe("/");
       expect(yield* leads(`/host_mnt${project}/new/data`)).toBe(`/host_mnt${project}/new/data`);
+      expect(yield* leads(`/socket_mnt${project}/new/data`)).toBe(`/socket_mnt${project}/new/data`);
     }).pipe(Effect.scoped),
   );
 
   it.effect(
-    "on macOS, a start recheck accepts Docker Desktop /host_mnt binds inside the worktree and still blocks escapes",
+    "on macOS, create, start rechecks, and adopt breaks handle /host_mnt and /socket_mnt while blocking escapes and socket swaps",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const base = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "noli-docker-darwin-" }),
-        );
-        const worktree = `${base}/worktree`;
-        const outside = `${base}/outside`;
-        const runtimeDir = `${base}/runtime`;
+        // Short `/tmp` base so the symlinked `TMPDIR` keeps Unix socket paths under macOS's 103-byte cap.
+        const shortBase = yield* fs.makeTempDirectoryScoped({ directory: "/tmp", prefix: "nd-" });
+        const realShortBase = yield* fs.realPath(shortBase);
+        const realTmpDir = `${realShortBase}/r`;
+        const linkTmpDir = `${shortBase}/t`;
+        const worktree = `${realShortBase}/wt`;
+        const outside = `${realShortBase}/out`;
+        const runtimeDir = `${realShortBase}/rt`;
+        const homeDir = `${realShortBase}/home`;
+        const enginePath = `${realShortBase}/eng.sock`;
+        yield* fs.makeDirectory(realTmpDir, { recursive: true });
+        yield* fs.symlink(realTmpDir, linkTmpDir);
         yield* fs.makeDirectory(`${worktree}/src`, { recursive: true });
         yield* fs.makeDirectory(outside, { recursive: true });
         yield* fs.makeDirectory(runtimeDir, { recursive: true });
+        // A self-looping engine-socket candidate verifies `engineSocketSet` drops `/` rather than blocking all binds.
+        yield* fs.makeDirectory(`${homeDir}/.colima`, { recursive: true });
+        yield* fs.symlink("docker.sock", `${homeDir}/.colima/docker.sock`);
         yield* fs.symlink(outside, `${worktree}/escape`);
+        yield* fs.symlink(`/host_mnt${worktree}`, `${worktree}/via-host`);
+        yield* fs.symlink(`/socket_mnt${worktree}`, `${worktree}/via-sock`);
+        yield* fs.symlink(`/host_mnt${worktree}/escape/../secret`, `${worktree}/parent-escape`);
 
-        const goodId = "1111".padEnd(64, "0");
-        const goodMountId = "4444".padEnd(64, "0");
-        const escapeId = "2222".padEnd(64, "0");
-        const socketId = "3333".padEnd(64, "0");
-        const hostConfigsById: Readonly<Record<string, Record<string, unknown>>> = {
-          [goodId]: { Binds: [`/host_mnt${worktree}/src:/src:ro`] },
-          [goodMountId]: {
-            Mounts: [{ Type: "bind", Source: `/host_mnt${worktree}/src`, Target: "/src" }],
-          },
-          [escapeId]: { Binds: [`/host_mnt${worktree}/escape:/x`] },
-          [socketId]: { Binds: ["/host_mnt/var/run/docker.sock:/d.sock"] },
-        };
+        const engineCreates: Array<string> = [];
+        const engineServer = NodeNet.createServer((socket) => {
+          let buffered = "";
+          socket.on("data", (chunk: Buffer) => {
+            buffered += chunk.toString("latin1");
+            const end = buffered.indexOf("\r\n\r\n");
+            if (end < 0) return;
+            const length = Number(/content-length: (\d+)/i.exec(buffered.slice(0, end))?.[1] ?? 0);
+            if (buffered.length < end + 4 + length) return;
+            engineCreates.push(buffered.slice(end + 4, end + 4 + length));
+            buffered = buffered.slice(end + 4 + length);
+            const body = '{"message":"policy-passed"}';
+            socket.write(
+              `HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+            );
+          });
+        });
+        yield* Effect.acquireRelease(
+          Effect.promise(
+            () => new Promise<void>((resolve) => engineServer.listen(enginePath, resolve)),
+          ),
+          () => Effect.sync(() => engineServer.close()),
+        );
+
+        const id = (tag: string) => tag.padEnd(64, "0");
+        const adoptSocketId = id("a101");
+        const adoptOwnSockId = id("a102");
+        const hostConfigsById = new Map<string, Record<string, unknown>>();
         const sent: Array<string> = [];
-        const engine = fakeEngine((_operation, method, path) =>
-          Effect.sync(() => {
-            sent.push(`${method} ${path}`);
-            const inspect = /^\/containers\/([^/?]+)\/json$/.exec(path);
-            if (method === "GET" && inspect !== null) {
-              const id = inspect[1]!;
-              const hostConfig = hostConfigsById[id];
-              if (hostConfig !== undefined) {
-                return {
-                  status: 200,
-                  body: { Id: id, Name: `/${id.slice(0, 4)}`, HostConfig: hostConfig },
-                };
+        const engine = fakeEngine(
+          (_operation, method, path) =>
+            Effect.sync(() => {
+              sent.push(`${method} ${path}`);
+              const inspect = /^\/containers\/([^/?]+)\/json$/.exec(path);
+              if (method === "GET" && inspect !== null) {
+                const targetId = inspect[1]!;
+                const hostConfig = hostConfigsById.get(targetId);
+                if (hostConfig !== undefined) {
+                  return {
+                    status: 200,
+                    body: {
+                      Id: targetId,
+                      Name: `/${targetId.slice(0, 4)}`,
+                      HostConfig: hostConfig,
+                    },
+                  };
+                }
               }
-            }
-            return { status: method === "POST" ? 204 : 404, body: null };
-          }),
+              return { status: method === "POST" ? 204 : 404, body: null };
+            }),
+          enginePath,
+          [
+            { Id: adoptSocketId, Names: ["/adopt-sock"], State: "exited", Labels: {} },
+            { Id: adoptOwnSockId, Names: ["/adopt-own"], State: "exited", Labels: {} },
+          ],
         );
         const context = yield* buildProxy(runtimeDir, {
           engine,
           worktreePath: worktree,
-          runtimeMode: "full-access",
-        });
+          tmpDir: linkTmpDir,
+          runtimeMode: "approval-required",
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
         const proxy = Context.get(context, DockerProxy);
         const inventory = Context.get(context, DockerInventory.DockerInventory);
         const resources = Context.get(context, DockerResources.DockerResources);
+        const settings = Context.get(context, ServerSettings.ServerSettingsService);
         // Listed first, so inventory reconciliation doesn't drop the synthetic rows below.
         yield* inventory.acquire;
         yield* inventory.ready;
-        for (const [dockerId, bindRoots] of [
-          [goodId, []],
-          [goodMountId, []],
-          [escapeId, []],
-          // Grant `/` so only `/host_mnt` stripping + `isEngineSocket` can refuse `socketId`.
-          [socketId, ["/"]],
+
+        const ownSocket = proxy.socketPath(knownThread);
+        const realOwnSocket = yield* Effect.promise(() => resolveNearest(ownSocket));
+        expect(ownSocket).not.toBe(realOwnSocket);
+
+        // 1. Proxy HTTP POST /containers/create: assert policy acceptance & forwarding separately from Docker runtime.
+        const binding = yield* proxy.hold(knownThread, "session:a");
+        const postCreate = (hostConfig: Record<string, unknown>) =>
+          Effect.promise(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                const payload = JSON.stringify({ Image: "alpine", HostConfig: hostConfig });
+                const client = NodeNet.connect(binding!.socketPath);
+                let received = "";
+                let settled = false;
+                client.on("data", (chunk: Buffer) => {
+                  received += chunk.toString("latin1");
+                  const end = received.indexOf("\r\n\r\n");
+                  const length = Number(/content-length: (\d+)/i.exec(received)?.[1] ?? -1);
+                  if (end < 0 || length < 0 || received.length < end + 4 + length) return;
+                  settled = true;
+                  client.destroy();
+                  resolve(received);
+                });
+                client.once("error", (error) => {
+                  if (!settled) reject(error);
+                });
+                client.once("close", () => {
+                  if (!settled) reject(new Error(`proxy closed before full response: ${received}`));
+                });
+                client.write(
+                  `POST /v1.47/containers/create HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\n\r\n${payload}`,
+                );
+              }),
+          );
+        expect(
+          yield* postCreate({ Binds: [`/socket_mnt${ownSocket}:/var/run/docker.sock`] }),
+        ).toContain("policy-passed");
+        expect(
+          yield* postCreate({
+            Mounts: [
+              {
+                Type: "bind",
+                Source: `/socket_mnt${realOwnSocket}`,
+                Target: "/var/run/docker.sock",
+              },
+            ],
+          }),
+        ).toContain("policy-passed");
+        expect(engineCreates).toHaveLength(2);
+        for (const hostConfig of [
+          { Binds: [`${worktree}/via-sock/escape:/x`] },
+          { Binds: [`/socket_mnt/host_mnt${worktree}/src:/x`] },
+        ]) {
+          expect(yield* postCreate(hostConfig)).toMatch(/^HTTP\/1\.1 403 /);
+        }
+        // Engine sockets stay hard-refused even with bindMounts=allow.
+        yield* settings.updateDockerPolicy((policy) => ({
+          ...policy,
+          rules: { ...policy.rules, bindMounts: "allow" },
+        }));
+        for (const [hostConfig, expectedText] of [
+          [
+            { Binds: [`/socket_mnt${homeDir}/.docker/run/docker.sock:/d.sock`] },
+            `mount the Docker engine's socket /socket_mnt${homeDir}/.docker/run/docker.sock`,
+          ],
+          [
+            { Binds: ["/host_mnt/socket_mnt/var/run/docker.sock:/d.sock"] },
+            "mount the Docker engine's socket /host_mnt/socket_mnt/var/run/docker.sock",
+          ],
+          [
+            {
+              Mounts: [
+                { Type: "bind", Source: "/socket_mnt/var/run/docker.sock", Target: "/d.sock" },
+              ],
+            },
+            "mount the Docker engine's socket /socket_mnt/var/run/docker.sock",
+          ],
         ] as const) {
+          const response = yield* postCreate(hostConfig);
+          expect(response).toMatch(/^HTTP\/1\.1 403 /);
+          expect(response).toContain(expectedText);
+        }
+        expect(engineCreates).toHaveLength(2);
+        yield* proxy.unbind(knownThread);
+        // Restore default bindMounts=ask before adopt/start checks.
+        yield* settings.updateDockerPolicy((policy) => ({
+          ...policy,
+          rules: { ...policy.rules, bindMounts: "ask" },
+        }));
+
+        // 2. Adopt break reporting (`describeBreaks`) on `/socket_mnt` sources.
+        hostConfigsById.set(adoptSocketId, {
+          Binds: [`/socket_mnt${homeDir}/.docker/run/docker.sock:/d.sock`],
+        });
+        hostConfigsById.set(adoptOwnSockId, {
+          Binds: [`/socket_mnt${ownSocket}:/var/run/docker.sock`],
+        });
+        expect(
+          yield* proxy.previewAdopt({
+            target: { type: "resource", kind: "container", id: adoptSocketId },
+            to: { kind: "thread", threadId: knownThread },
+          }),
+        ).toEqual({
+          items: [
+            {
+              kind: "container",
+              id: adoptSocketId,
+              name: "adopt-sock",
+              breaks: [
+                `mount the Docker engine's socket /socket_mnt${homeDir}/.docker/run/docker.sock`,
+              ],
+            },
+          ],
+        });
+        expect(
+          yield* proxy.previewAdopt({
+            target: { type: "resource", kind: "container", id: adoptOwnSockId },
+            to: { kind: "thread", threadId: knownThread },
+          }),
+        ).toEqual({
+          items: [{ kind: "container", id: adoptOwnSockId, name: "adopt-own", breaks: [] }],
+        });
+
+        // 3. Start rechecks (`containerAction("start")`) across allowed, escaped, engine, nested, and granted-root cases.
+        const startCases: ReadonlyArray<{
+          readonly tag: string;
+          readonly hostConfig: Record<string, unknown>;
+          readonly bindRoots: ReadonlyArray<string>;
+          readonly allowed: boolean;
+        }> = [
+          {
+            tag: "1111",
+            hostConfig: { Binds: [`/host_mnt${worktree}/src:/src:ro`] },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "1112",
+            hostConfig: {
+              Mounts: [{ Type: "bind", Source: `/host_mnt${worktree}/src`, Target: "/src" }],
+            },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "1113",
+            hostConfig: { Binds: [`/socket_mnt${worktree}/app.sock:/s`] },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "1114",
+            hostConfig: {
+              Mounts: [{ Type: "bind", Source: `/socket_mnt${worktree}/app.sock`, Target: "/s" }],
+            },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "1115",
+            hostConfig: { Binds: [`/socket_mnt${ownSocket}:/var/run/docker.sock`] },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "1116",
+            hostConfig: {
+              Mounts: [
+                { Type: "bind", Source: `/socket_mnt${ownSocket}`, Target: "/var/run/docker.sock" },
+              ],
+            },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "1117",
+            hostConfig: { Binds: [`/socket_mnt${realOwnSocket}:/var/run/docker.sock`] },
+            bindRoots: [],
+            allowed: true,
+          },
+          {
+            tag: "2221",
+            hostConfig: { Binds: [`/host_mnt${worktree}/escape:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          {
+            tag: "2222",
+            hostConfig: { Binds: [`/socket_mnt${worktree}/escape:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          {
+            tag: "2223",
+            hostConfig: { Binds: [`${worktree}/via-host/escape:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          {
+            tag: "2224",
+            hostConfig: { Binds: [`${worktree}/via-sock/escape:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          {
+            tag: "2225",
+            hostConfig: { Binds: [`${worktree}/parent-escape:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          // Grant `/` so only prefix stripping + `matchEngineSocket` can refuse these engine sockets.
+          {
+            tag: "3331",
+            hostConfig: { Binds: ["/host_mnt/var/run/docker.sock:/d.sock"] },
+            bindRoots: ["/"],
+            allowed: false,
+          },
+          {
+            tag: "3332",
+            hostConfig: { Binds: ["/socket_mnt/var/run/docker.sock:/d.sock"] },
+            bindRoots: ["/"],
+            allowed: false,
+          },
+          {
+            tag: "3333",
+            hostConfig: { Binds: [`/socket_mnt${homeDir}/.docker/run/docker.sock:/d.sock`] },
+            bindRoots: ["/"],
+            allowed: false,
+          },
+          {
+            tag: "3334",
+            hostConfig: { Binds: ["/host_mnt/socket_mnt/var/run/docker.sock:/d.sock"] },
+            bindRoots: ["/"],
+            allowed: false,
+          },
+          {
+            tag: "4441",
+            hostConfig: { Binds: [`/socket_mnt/host_mnt${worktree}/src:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          {
+            tag: "4442",
+            hostConfig: { Binds: [`/host_mnt/socket_mnt${worktree}/src:/x`] },
+            bindRoots: [],
+            allowed: false,
+          },
+          // Prefixed roots stay literal so stale `/socket_mnt` or `/host_mnt` grants never promote to host paths.
+          {
+            tag: "5551",
+            hostConfig: { Binds: [`${outside}:/x`] },
+            bindRoots: [`/socket_mnt${outside}`],
+            allowed: false,
+          },
+          {
+            tag: "5552",
+            hostConfig: { Binds: [`/socket_mnt${outside}:/x`] },
+            bindRoots: [`/socket_mnt${outside}`],
+            allowed: false,
+          },
+          {
+            tag: "5553",
+            hostConfig: { Binds: [`${outside}:/x`] },
+            bindRoots: [`/host_mnt${outside}`],
+            allowed: false,
+          },
+        ];
+        for (const item of startCases) {
+          const dockerId = id(item.tag);
+          hostConfigsById.set(dockerId, item.hostConfig);
           yield* resources.record({
             engineId: "engine-1",
             kind: "container",
@@ -1170,29 +1515,61 @@ it.layer(NodeServices.layer)("DockerProxy sockets", (it) => {
             removeAfterMs: null,
             tags: [],
             startChecked: false,
-            bindRoots: [...bindRoots],
+            bindRoots: [...item.bindRoots],
             intermediates: [],
             updatedAtMs: 0,
           });
         }
+        for (const item of startCases) {
+          const dockerId = id(item.tag);
+          if (item.allowed) {
+            expect(yield* proxy.containerAction("start", dockerId, agent)).toBe(
+              `Started ${item.tag}.`,
+            );
+            expect(sent).toContain(`POST /containers/${dockerId}/start`);
+          } else {
+            const refused = yield* Effect.flip(proxy.containerAction("start", dockerId, agent));
+            expect(refused.message).toContain("which now leads outside what it may mount");
+            expect(sent).not.toContain(`POST /containers/${dockerId}/start`);
+          }
+        }
 
-        expect(yield* proxy.containerAction("start", goodId, agent)).toBe("Started 1111.");
-        expect(yield* proxy.containerAction("start", goodMountId, agent)).toBe("Started 4444.");
-        expect(sent).toContain(`POST /containers/${goodId}/start`);
-        expect(sent).toContain(`POST /containers/${goodMountId}/start`);
-        expect((yield* Effect.exit(proxy.containerAction("start", escapeId, agent)))._tag).toBe(
-          "Failure",
-        );
-        expect((yield* Effect.exit(proxy.containerAction("start", socketId, agent)))._tag).toBe(
-          "Failure",
-        );
-        expect(sent).not.toContain(`POST /containers/${escapeId}/start`);
-        expect(sent).not.toContain(`POST /containers/${socketId}/start`);
-      }).pipe(
-        Effect.provideService(HostProcess.Platform, "darwin"),
-        Effect.provideService(HostProcess.HomeDirectory, "/Users/test-user"),
-        Effect.scoped,
-      ),
+        // 4. Swapping `ownSocket` for a symlink outside the project must not grant access to `ownSocket` or its target.
+        yield* fs.makeDirectory(ownSocket.slice(0, ownSocket.lastIndexOf("/")), {
+          recursive: true,
+        });
+        yield* fs.symlink(outside, ownSocket);
+        for (const [tag, source] of [
+          ["6661", ownSocket],
+          ["6662", `/socket_mnt${ownSocket}`],
+          ["6663", outside],
+        ] as const) {
+          const dockerId = id(tag);
+          hostConfigsById.set(dockerId, { Binds: [`${source}:/x`] });
+          yield* resources.record({
+            engineId: "engine-1",
+            kind: "container",
+            dockerId,
+            createdAtMs: 0,
+            owner: { kind: "thread", threadId: knownThread, projectId },
+            origin: "agent",
+            adopted: false,
+            shared: false,
+            keep: null,
+            stoppedBy: null,
+            removeAfterMs: null,
+            tags: [],
+            startChecked: false,
+            bindRoots: [],
+            intermediates: [],
+            updatedAtMs: 0,
+          });
+          const refused = yield* Effect.flip(proxy.containerAction("start", dockerId, agent));
+          expect(refused.message).toContain(source);
+          expect(refused.message).toContain("which now leads outside what it may mount");
+          expect(sent).not.toContain(`POST /containers/${dockerId}/start`);
+        }
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin"), Effect.scoped),
   );
 
   it.effect(
