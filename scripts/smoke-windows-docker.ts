@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -34,6 +35,7 @@ import * as DockerResources from "../apps/server/src/docker/DockerResources.ts";
 import { dockerStatsReading } from "../apps/server/src/docker/DockerStats.ts";
 import * as DockerVolumeFiles from "../apps/server/src/docker/DockerVolumeFiles.ts";
 import * as ServerEnvironment from "../apps/server/src/environment/ServerEnvironment.ts";
+import * as EventSink from "../apps/server/src/orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../apps/server/src/orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../apps/server/src/orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../apps/server/src/persistence/Sqlite.ts";
@@ -178,6 +180,10 @@ const guard = (projectRoot: string, asked: Array<string>) =>
     Layer.provideMerge(DockerEngine.layer),
     Layer.provide(
       Layer.mergeAll(
+        Layer.succeed(EventSink.EventSinkV2, {
+          latestSequence: () => Effect.succeed(0),
+          stream: () => Stream.never,
+        } as unknown as EventSink.EventSinkV2["Service"]),
         Layer.succeed(ProjectionStore.ProjectionStoreV2, {
           getThreadShell: (threadId: ThreadId) =>
             Effect.succeed(
@@ -187,6 +193,7 @@ const guard = (projectRoot: string, asked: Array<string>) =>
             ),
           findThread: () => Effect.succeed(null),
           getThreadWorktreePaths: () => Effect.succeed([]),
+          listDelegationAncestors: () => Effect.succeed([]),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
         Layer.succeed(ProjectStore.ProjectStoreV2, {
           get: () => Effect.succeedSome({ workspaceRoot: projectRoot }),
