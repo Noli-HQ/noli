@@ -10,7 +10,12 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import type { UpdateInstall } from "./UpdateChannel.ts";
 import { isBeingReplaced, Journal } from "./UpdateJournal.ts";
 import type { ContainedRun } from "./WindowsProcesses.ts";
-import { type HelperHost, type HelperInput, runHelper } from "./WindowsUpdateHelper.ts";
+import {
+  type HelperHost,
+  type HelperInput,
+  helperInstallerKeys,
+  runHelper,
+} from "./WindowsUpdateHelper.ts";
 
 const temps: Array<string> = [];
 afterEach(async () => {
@@ -233,5 +238,20 @@ describe("isBeingReplaced", () => {
     const started = asked(input.attemptId, 60_000);
     await lock.release();
     expect(await started).toBe(false);
+  });
+});
+
+describe("helperInstallerKeys", () => {
+  it("selects the isolated Canary NSIS registry keys when isCanary is true", () => {
+    const standard = helperInstallerKeys({});
+    const canary = helperInstallerKeys({ isCanary: true });
+    expect(standard).toEqual([
+      "HKCU\\Software\\40eba963-2c08-5fb5-a232-8e91bbf258f4",
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\40eba963-2c08-5fb5-a232-8e91bbf258f4",
+    ]);
+    expect(canary).toEqual([
+      "HKCU\\Software\\96ae7143-850d-5dbf-b1e5-12a94eb2b637",
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\96ae7143-850d-5dbf-b1e5-12a94eb2b637",
+    ]);
   });
 });

@@ -12,7 +12,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { qualificationFeed } from "@noli/shared/updateFeed";
-import { PRODUCTION_PUBLIC_KEY } from "@noli/shared/updateManifest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -126,7 +125,7 @@ async function makeFixture(platform: NodeJS.Platform): Promise<Fixture> {
   const feed = qualificationFeed(
     "1.0.0",
     { api: `${origin}/api`, web: `${origin}/web` },
-    PRODUCTION_PUBLIC_KEY,
+    "throwaway",
   );
   const publish = (version: string, archive = toolArchive(`codex-cli ${version}`)) => {
     const path = `/codex-${version}-${NodeCrypto.randomUUID()}.tgz`;

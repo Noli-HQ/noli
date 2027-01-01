@@ -282,6 +282,10 @@ function windowsHost(
   };
 }
 
+export const helperInstallerKeys = (
+  input: Pick<HelperInput, "isCanary">,
+): readonly [string, string] => windowsInstallerKeys(windowsInstallerGuid(input.isCanary === true));
+
 /** The process `WindowsHandoff.ts` starts, talking over Node's IPC channel. */
 async function main(): Promise<void> {
   const started = Promise.withResolvers<HelperInput>();
@@ -303,7 +307,7 @@ async function main(): Promise<void> {
     // The installer gets this process's own environment.
     delete process.env.ELECTRON_RUN_AS_NODE;
     const input = await started.promise;
-    const installerKeys = windowsInstallerKeys(windowsInstallerGuid(input.isCanary === true));
+    const installerKeys = helperInstallerKeys(input);
     const host = windowsHost(send, released.promise, installerKeys);
     await withoutAsar(() => runHelper(input, host));
   } catch (error) {

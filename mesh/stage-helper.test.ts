@@ -121,6 +121,8 @@ describe("Mesh Core lockfile tooling", () => {
       ["canary-1", "0.2.7-nightly.1"],
       ["nightly-1", "0.2.7-canary.1"],
       ["canary-1", "0.2.7-canary..1"],
+      ["canary-1", "0.2.7-canary.01"],
+      ["canary-1", "0.2.7-canary.20261221.01"],
       ["qa-0.2.7-nightly.1", "0.2.7-nightly.1"],
     ] as const) {
       expect(isValidMeshReleaseTag(tag, version)).toBe(false);
@@ -232,6 +234,13 @@ describe("Mesh Core lockfile tooling", () => {
 
     expect(() =>
       resolvePinnedArtifact({ ...lock, source_commit: "d".repeat(40) }, "linux-amd64", pin),
+    ).toThrow("incompatible release");
+
+    expect(() =>
+      resolvePinnedArtifact({ ...lock, source_commit: "not-a-full-sha" }, "linux-amd64", {
+        ...pin,
+        sourceCommit: "not-a-full-sha",
+      }),
     ).toThrow("incompatible release");
 
     expect(() =>

@@ -15,6 +15,9 @@ import {
   evaluateRelease,
   type FeedBases,
   feedUrls,
+  isCanaryPublicKey,
+  isNightlyPublicKey,
+  isProductionPublicKey,
   MAX_MANIFEST_BYTES,
   MAX_RELEASE_JSON_BYTES,
   type NewerRelease,
@@ -189,6 +192,16 @@ export function qualificationFeed(
 ): UpdateFeed {
   const port = loopbackPort(bases.api);
   if (port === null || port !== loopbackPort(bases.web)) throw feedError("qualification_origin");
+  if (
+    isProductionPublicKey(publicKey) ||
+    isNightlyPublicKey(publicKey) ||
+    isCanaryPublicKey(publicKey)
+  ) {
+    throw new UpdateManifestError({
+      code: "public_key",
+      message: "Qualification feeds must use a throwaway public key, not a pinned release key.",
+    });
+  }
   return {
     bases,
     channel,

@@ -577,7 +577,20 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         __COMPAT_LAYER: withoutWindowsDetectorLayers(hostEnv.__COMPAT_LAYER),
         ELECTRON_RUN_AS_NODE: "1",
         NOLI_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
-        ...(environment.isCanary ? { NOLI_HOME: undefined, NOLI_CLI_PATH: undefined } : {}),
+        ...(environment.isCanary
+          ? {
+              ...Object.fromEntries(
+                Object.keys(hostEnv)
+                  .filter((key) => {
+                    const upper = key.toUpperCase();
+                    return upper === "NOLI_HOME" || upper === "NOLI_CLI_PATH";
+                  })
+                  .map((key) => [key, undefined] as const),
+              ),
+              NOLI_HOME: undefined,
+              NOLI_CLI_PATH: undefined,
+            }
+          : {}),
         [environment.identity.cliPathEnvVar]: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
       },

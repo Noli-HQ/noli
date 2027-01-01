@@ -72,7 +72,9 @@ function feedMessage(error: UpdateFeed.UpdateFeedError): string {
 const translated = (error: unknown) =>
   UpdateFeed.isUpdateFeedError(error)
     ? fetchError(feedMessage(error), error.retryAfterMs, UpdateFeed.checkFailureCode(error.code))
-    : error;
+    : isUpdateManifestError(error)
+      ? fetchError(refusedReleaseMessage(error.code))
+      : error;
 
 /** 15 minutes doubling per failure, capped at 6 hours and never shorter than the server asked. */
 export function retryDelayMs(failures: number, retryAfterMs: number | null): number {

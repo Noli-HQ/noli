@@ -72,7 +72,7 @@ describe("classify", () => {
   });
 
   // The installer replaces what its registry key names, not the copy that runs.
-  it.each(["Noli.exe", "Noli (Nightly).exe"])(
+  it.each(["Noli.exe", "Noli (Nightly).exe", "Noli (Canary).exe"])(
     "lets a Windows %s update itself only where its installer put it",
     async (program) => {
       const root = await NodeFSP.realpath(await tempDir());
@@ -128,6 +128,9 @@ describe("classify", () => {
 describe("appBundle", () => {
   it("requires the standard bundle layout", () => {
     expect(appBundle("/Applications/Noli.app/Contents/MacOS/Noli")).toBe("/Applications/Noli.app");
+    expect(appBundle("/Applications/Noli (Canary).app/Contents/MacOS/Noli (Canary)")).toBe(
+      "/Applications/Noli (Canary).app",
+    );
     expect(appBundle("/Users/u/noli/out/Noli")).toBeNull();
     expect(appBundle("/Applications/Noli/Contents/MacOS/Noli")).toBeNull();
   });

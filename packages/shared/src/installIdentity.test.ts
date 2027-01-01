@@ -149,6 +149,7 @@ describe("Canary isolation static guard", () => {
   ];
   const forbiddenPatterns: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
     { label: "direct .NOLI_HOME read", regex: /\.NOLI_HOME\b/ },
+    { label: 'bracket ["NOLI_HOME"] read', regex: /\[["']NOLI_HOME["']\]/ },
     { label: 'Config.String("NOLI_HOME")', regex: /Config\.String\("NOLI_HOME"\)/ },
     { label: 'trimmedString("NOLI_HOME")', regex: /trimmedString\("NOLI_HOME"\)/ },
     { label: '".local", "lib", "noli"', regex: /"\.local",\s*"lib",\s*"noli"/ },
@@ -168,7 +169,10 @@ describe("Canary isolation static guard", () => {
     "apps/desktop/src/app/DesktopConfig.ts",
     "apps/desktop/src/app/DesktopPreReadyPlatform.ts",
     "apps/desktop/src/flatpak/FlatpakHost.ts",
-    "apps/server/src/service/UserService.ts",
+  ]);
+  // Narrow line-level exceptions (e.g. Debian .deb package directory which is Standard-only).
+  const lineAllowlist = new Map<string, RegExp>([
+    ["apps/server/src/service/UserService.ts", /^const PACKAGE_LIB_DIR = "\/usr\/lib\/noli";$/],
   ]);
 
   function walkProductionFiles(dir: string): Array<string> {
@@ -210,11 +214,14 @@ describe("Canary isolation static guard", () => {
       for (const file of walkProductionFiles(root)) {
         const rel = NodePath.relative(repoRoot, file).replaceAll("\\", "/");
         if (allowlist.has(rel)) continue;
+        const allowedLine = lineAllowlist.get(rel);
         const lines = stripCommentLines(NodeFS.readFileSync(file, "utf8"), rel.endsWith(".sh"));
         lines.forEach((line, index) => {
+          const trimmed = line.trim();
+          if (allowedLine?.test(trimmed)) return;
           for (const rule of forbiddenPatterns) {
             if (rule.regex.test(line)) {
-              violations.push(`${rel}:${index + 1} [${rule.label}]: ${line.trim()}`);
+              violations.push(`${rel}:${index + 1} [${rule.label}]: ${trimmed}`);
             }
           }
         });

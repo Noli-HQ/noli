@@ -41,7 +41,7 @@ import { serverClient } from "./runningServer.ts";
 import { ThreadServerNotRunningError } from "./thread.ts";
 
 /** Under sudo, an unspecified home uses the invoking user's default Noli home. */
-const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
+export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
   explicit: Option.Option<string>,
   identity: Pick<
     InstallIdentity,
@@ -50,17 +50,31 @@ const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
 ) {
   const env = yield* HostProcess.Environment;
   const raw = Option.getOrUndefined(explicit) ?? readConfiguredHome(env, identity);
-  if (raw !== undefined || env.SUDO_USER === undefined) return yield* resolveBaseDir(raw, identity);
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const entry = yield* spawner
-    .string(
-      ChildProcess.make("getent", ["passwd", env.SUDO_USER], { stdin: "ignore", stderr: "ignore" }),
-    )
-    .pipe(Effect.orElseSucceed(() => ""));
-  const home = entry.trim().split(":")[5];
+  let sudoHome: string | undefined;
+  if (env.SUDO_USER !== undefined && (raw === undefined || identity.isCanary)) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const entry = yield* spawner
+      .string(
+        ChildProcess.make("getent", ["passwd", env.SUDO_USER], {
+          stdin: "ignore",
+          stderr: "ignore",
+        }),
+      )
+      .pipe(Effect.orElseSucceed(() => ""));
+    const parsed = entry.trim().split(":")[5];
+    if (parsed) sudoHome = parsed;
+  }
+  if (raw !== undefined) {
+    const resolved = yield* resolveBaseDir(raw, identity);
+    if (sudoHome !== undefined) {
+      yield* ensureCanaryNotUsingStandardHome(resolved, identity, sudoHome);
+    }
+    return resolved;
+  }
+  if (sudoHome === undefined) return yield* resolveBaseDir(undefined, identity);
   const path = yield* Path.Path;
-  if (!home) return yield* resolveBaseDir(undefined, identity);
-  const candidate = path.join(home, identity.homeDirName);
+  const candidate = path.join(sudoHome, identity.homeDirName);
+  yield* ensureCanaryNotUsingStandardHome(candidate, identity, sudoHome);
   yield* ensureCanaryNotUsingStandardHome(candidate, identity);
   return yield* ensureNotLegacyNoliHome(candidate, identity.homeEnvVar);
 });

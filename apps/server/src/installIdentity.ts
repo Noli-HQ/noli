@@ -61,10 +61,14 @@ const resolveCanonicalPathEffect = Effect.fn("installIdentity.resolveCanonicalPa
 /** Refuses Canary opening or writing inside Stable's default `~/.noli` home. */
 export const ensureCanaryNotUsingStandardHome = Effect.fn(
   "installIdentity.ensureCanaryNotUsingStandardHome",
-)(function* (baseDir: string, identity: Pick<InstallIdentity, "isCanary"> = serverInstallIdentity) {
+)(function* (
+  baseDir: string,
+  identity: Pick<InstallIdentity, "isCanary"> = serverInstallIdentity,
+  standardHomeOwner?: string,
+) {
   if (!identity.isCanary) return baseDir;
   const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
+  const home = standardHomeOwner ?? (yield* HostProcess.HomeDirectory);
   const platform = yield* HostProcess.Platform;
   const defaultStandardHome = path.join(home, ".noli");
   const [resolvedBase, resolvedStandard] = yield* Effect.all(

@@ -14,11 +14,13 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { afterAll, expect } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
 
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
 import { ManagedPolicyFileError } from "@noli/shared/managedPolicyFile";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import {
+  buildCanaryStandardHomeGuardShell,
   DesktopWslEnvironment,
   layer as wslEnvironmentLayer,
   buildWslRuntimeInstallScript,
@@ -32,6 +34,7 @@ import {
   WslServiceRegistry,
   type WslServiceRegistryReader,
 } from "./DesktopWslEnvironment.ts";
+import { renderWslCliLauncher } from "./wslCliCommand.ts";
 
 // The install script only fails the way this file cares about when a real shell
 // runs it, so find one that has the tools it needs: bash directly on Linux, and
@@ -287,6 +290,91 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
     expect(pruneScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
   });
 });
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "Canary WSL path isolation and launcher (executed)",
+  () => {
+    const runPosixSh = (script: string, env: Record<string, string> = {}) => {
+      const result = NodeChildProcess.spawnSync("/bin/sh", ["-s"], {
+        input: script,
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", ...env },
+      });
+      return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+
+    it("refuses symlinks, nonexistent leaves beneath symlinked ancestors, and missing canonicalization tools", () => {
+      const guard = buildCanaryStandardHomeGuardShell();
+      const result = runPosixSh(
+        [
+          "set -eu",
+          guard,
+          'work=$(mktemp -d "${TMPDIR:-/tmp}/noli-wsl-canary-guard-XXXXXX")',
+          "trap 'rm -rf \"$work\"' EXIT",
+          'home="$work/home"',
+          'mkdir -p "$home/.noli" "$home/custom-canary"',
+          'export HOME="$home"',
+          'ln -s "$home/.noli" "$home/link-to-standard"',
+          'ln -s "$home/.noli" "$home/.noli-canary"',
+          // Direct standard home, symlinked ancestor with nonexistent leaf, and symlinked .noli-canary fail.
+          'if (noli_refuse_standard_home "$home/.noli") 2>/dev/null; then exit 10; fi',
+          'if (noli_refuse_standard_home "$home/link-to-standard/nonexistent/wsl-runtime") 2>/dev/null; then exit 11; fi',
+          'if (noli_refuse_standard_home "$home/.noli-canary/wsl-runtime") 2>/dev/null; then exit 12; fi',
+          // Valid Canary home passes, including with realpath/readlink hidden from PATH.
+          'noli_refuse_standard_home "$home/custom-canary/wsl-runtime"',
+          'mkdir -p "$work/emptybin"',
+          'if ! (PATH="$work/emptybin" noli_refuse_standard_home "$home/custom-canary/nonexistent/wsl-runtime"); then exit 13; fi',
+          'if (PATH="$work/emptybin" noli_refuse_standard_home "$home/link-to-standard/nonexistent/wsl-runtime") 2>/dev/null; then exit 14; fi',
+          // Broken symlink fails closed when canonicalization tools are unavailable.
+          'rm -rf "$home/.noli"',
+          'if (PATH="$work/emptybin" noli_refuse_standard_home "$home/link-to-standard/wsl-runtime") 2>/dev/null; then exit 15; fi',
+          // Parent traversal in a nonexistent tail fails closed without realpath -m.
+          'if (PATH="$work/emptybin" noli_refuse_standard_home "$home/missing/../.noli/wsl-runtime") 2>/dev/null; then exit 16; fi',
+        ].join("\n"),
+      );
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    });
+
+    it("refuses launching Stable's runtime from the Canary WSL launcher via NOLI_CANARY_HOME or symlinks", () => {
+      const canary = installIdentityForProfile("canary");
+      const launcher = renderWslCliLauncher(canary);
+      expect(Buffer.byteLength(launcher, "utf8")).toBeLessThanOrEqual(16384);
+      const result = runPosixSh(
+        [
+          "set -eu",
+          'work=$(mktemp -d "${TMPDIR:-/tmp}/noli-wsl-canary-launcher-XXXXXX")',
+          "trap 'rm -rf \"$work\"' EXIT",
+          'home="$work/home"',
+          'export HOME="$home"',
+          'mkdir -p "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime/sha256-canary" "$home/bin"',
+          'printf \'#!/bin/sh\\necho "RAN_STABLE"\\n\' > "$home/.noli/wsl-runtime/sha256-stable/noli"',
+          'printf \'#!/bin/sh\\necho "RAN_CANARY:$NOLI_HOME:$NOLI_CANARY_CLI_PATH"\\n\' > "$home/.noli-canary/wsl-runtime/sha256-canary/noli"',
+          'chmod +x "$home/.noli/wsl-runtime/sha256-stable/noli" "$home/.noli-canary/wsl-runtime/sha256-canary/noli"',
+          'ln -s sha256-stable "$home/.noli/wsl-runtime/current"',
+          'ln -s sha256-canary "$home/.noli-canary/wsl-runtime/current"',
+          `printf '%s' ${sh(launcher)} > "$home/bin/noli-canary"`,
+          'chmod +x "$home/bin/noli-canary"',
+          // Normal Canary launch runs Canary's runtime and strips inherited NOLI_HOME.
+          'out=$(NOLI_HOME="$home/.noli" "$home/bin/noli-canary")',
+          'case "$out" in "RAN_CANARY::"*) ;; *) echo "unexpected output: $out" >&2; exit 20 ;; esac',
+          // Pointing NOLI_CANARY_HOME at ~/.noli refuses before exec.
+          'if out=$(NOLI_CANARY_HOME="$home/.noli" "$home/bin/noli-canary" 2>/dev/null); then echo "launched stable: $out" >&2; exit 21; fi',
+          // Symlinking NOLI_CANARY_HOME to ~/.noli refuses before exec.
+          'ln -s "$home/.noli" "$home/sym-home"',
+          'if out=$(NOLI_CANARY_HOME="$home/sym-home" "$home/bin/noli-canary" 2>/dev/null); then echo "launched via symlink home: $out" >&2; exit 22; fi',
+          // Symlinking Canary's current link into ~/.noli refuses before exec.
+          'ln -sfn "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime/current"',
+          'if out=$("$home/bin/noli-canary" 2>/dev/null); then echo "launched via current symlink: $out" >&2; exit 23; fi',
+          // Symlinking Canary's binary itself into ~/.noli refuses before exec.
+          'ln -sfn sha256-canary "$home/.noli-canary/wsl-runtime/current"',
+          'ln -sfn "$home/.noli/wsl-runtime/sha256-stable/noli" "$home/.noli-canary/wsl-runtime/sha256-canary/noli"',
+          'if out=$("$home/bin/noli-canary" 2>/dev/null); then echo "launched via binary symlink: $out" >&2; exit 24; fi',
+        ].join("\n"),
+      );
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    });
+  },
+);
 
 // Path.layer joins with POSIX separators here, so the test windir is a POSIX path.
 const WSL_EXE = "/windows/System32/wsl.exe";

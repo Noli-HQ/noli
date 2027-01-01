@@ -19,6 +19,7 @@ import * as Electron from "electron";
 
 import * as NetService from "@noli/shared/Net";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
 import { WindowsPathRegistry, makeWindowsPathReader } from "@noli/shared/shell";
 
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
@@ -239,10 +240,15 @@ const startupHomeRefusal = DesktopLegacyNoliHome.findDesktopStartupHomeRefusal({
   platform: startupPlatform,
 });
 if (startupHomeRefusal === undefined) {
+  const startupIdentity = resolveInstallIdentity(
+    Electron.app.getVersion(),
+    Boolean(process.env.VITE_DEV_SERVER_URL?.trim()),
+  );
   for (const arg of process.argv.slice(1))
-    if (DesktopAppActivation.receiveInvite(arg, startupPlatform)) break;
+    if (DesktopAppActivation.receiveInvite(arg, startupPlatform, startupIdentity.scheme)) break;
   Electron.app.on("open-url", (event, url) => {
-    if (DesktopAppActivation.receiveInvite(url, startupPlatform)) event.preventDefault();
+    if (DesktopAppActivation.receiveInvite(url, startupPlatform, startupIdentity.scheme))
+      event.preventDefault();
   });
   DesktopApp.program.pipe(Effect.provide(layerDesktopRuntime), NodeRuntime.runMain);
 } else {

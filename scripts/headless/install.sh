@@ -29,18 +29,33 @@ case $version in
   '' | .* | *[!0-9A-Za-z.+-]*) fail "Unexpected version: $version" ;;
 esac
 
-case $version in
-  *-canary.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*)
-    lib_name="noli-canary"
-    cli_name="noli-canary"
-    display_name="Noli (Canary)"
-    ;;
-  *)
-    lib_name="noli"
-    cli_name="noli"
-    display_name="Noli"
-    ;;
-esac
+is_canary_version() {
+  case $1 in
+    *-canary.[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*)
+      core=${1%-canary.*}
+      case $core in
+        '' | *[!0-9.]*) return 1 ;;
+      esac
+      build=${1##*-canary.[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].}
+      case $build in
+        0) return 0 ;;
+        '' | 0* | *[!0-9]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+if is_canary_version "$version"; then
+  lib_name="noli-canary"
+  cli_name="noli-canary"
+  display_name="Noli (Canary)"
+else
+  lib_name="noli"
+  cli_name="noli"
+  display_name="Noli"
+fi
 
 lib_dir="$HOME/.local/lib/$lib_name"
 version_dir="$lib_dir/$version"

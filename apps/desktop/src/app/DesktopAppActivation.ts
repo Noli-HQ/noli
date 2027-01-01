@@ -40,9 +40,13 @@ import { makeComponentLogger } from "./DesktopObservability.ts";
 let queuedInvite: DesktopAppActivationRequest | null = null;
 export const hasQueuedInvite = () => queuedInvite !== null;
 let showInvite: ((request: DesktopAppActivationRequest) => void) | undefined;
-export function receiveInvite(raw: string, platform: NodeJS.Platform) {
+export function receiveInvite(
+  raw: string,
+  platform: NodeJS.Platform,
+  scheme: "noli" | "noli-canary" = "noli",
+) {
   if (
-    !raw.startsWith("noli://join#") ||
+    !raw.startsWith(`${scheme}://join#`) ||
     (platform !== "win32" && platform !== "linux" && platform !== "darwin")
   )
     return false;

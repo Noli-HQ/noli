@@ -69,7 +69,8 @@ const stagedDirectory = NodePath.join(meshDirectory, "staged");
 
 const STABLE_VERSION_PATTERN = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const PRERELEASE_TAG_PATTERN = /^(nightly|canary)-([0-9A-Za-z][0-9A-Za-z._-]*)$/;
-const PRERELEASE_IDENTIFIERS_PATTERN = /^(?:[0-9A-Za-z-]+)(?:\.[0-9A-Za-z-]+)*$/;
+const PRERELEASE_IDENTIFIER_PATTERN = /^(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)$/;
+const SOURCE_COMMIT_PATTERN = /^[a-f0-9]{40}$/;
 
 /**
  * Validates that a Mesh Core release tag is filesystem-safe and matches the pinned version's
@@ -88,9 +89,9 @@ export function isValidMeshReleaseTag(tag: string, version: string): boolean {
   if (dashIndex <= 0) return false;
   const core = version.slice(0, dashIndex);
   const prerelease = version.slice(dashIndex + 1);
-  if (!STABLE_VERSION_PATTERN.test(core) || !PRERELEASE_IDENTIFIERS_PATTERN.test(prerelease)) {
-    return false;
-  }
+  if (!STABLE_VERSION_PATTERN.test(core)) return false;
+  const identifiers = prerelease.split(".");
+  if (identifiers.some((part) => !PRERELEASE_IDENTIFIER_PATTERN.test(part))) return false;
   return prerelease === channel || prerelease.startsWith(`${channel}.`);
 }
 
@@ -121,6 +122,7 @@ function validateRelease(
 ) {
   const contracts = pin.contracts ?? DEFAULT_CONTRACTS;
   if (
+    !SOURCE_COMMIT_PATTERN.test(pin.sourceCommit) ||
     value.schema_version !== 1 ||
     value.tag !== pin.tag ||
     value.version !== pin.version ||

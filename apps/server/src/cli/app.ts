@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 
-import { configuredHomeEnvConfig } from "../installIdentity.ts";
+import { configuredHomeEnvConfig, serverInstallIdentity } from "../installIdentity.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
 
@@ -28,7 +28,7 @@ export class DesktopAppSshUnsupportedError extends Schema.TaggedError<DesktopApp
   {},
 ) {
   override get message(): string {
-    return "`noli app` only controls a desktop app on the same machine. It cannot run over SSH.";
+    return `\`${serverInstallIdentity.cliCommand} app\` only controls a desktop app on the same machine. It cannot run over SSH.`;
   }
 }
 
@@ -37,7 +37,7 @@ export class DesktopAppPlatformUnsupportedError extends Schema.TaggedError<Deskt
   { platform: Schema.String },
 ) {
   override get message(): string {
-    return `\`noli app\` is not supported on ${this.platform}.`;
+    return `\`${serverInstallIdentity.cliCommand} app\` is not supported on ${this.platform}.`;
   }
 }
 
@@ -51,7 +51,7 @@ export class DesktopAppUnreachableError extends Schema.TaggedError<DesktopAppUnr
   },
 ) {
   override get message(): string {
-    return "Could not reach the Noli desktop app. Start or update the desktop app on this machine, then run `noli app` again. A running Noli server is not enough.";
+    return `Could not reach the ${serverInstallIdentity.displayName} desktop app. Start or update the desktop app on this machine, then run \`${serverInstallIdentity.cliCommand} app\` again. A running ${serverInstallIdentity.displayName} server is not enough.`;
   }
 }
 
@@ -65,7 +65,7 @@ export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppR
   },
 ) {
   override get message(): string {
-    return `Noli could not open ${this.workspaceRoot} (${this.code}).`;
+    return `${serverInstallIdentity.displayName} could not open ${this.workspaceRoot} (${this.code}).`;
   }
 }
 
@@ -148,7 +148,7 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
     });
   }
 
-  yield* Console.log(`Opened ${workspaceRoot} in Noli.`);
+  yield* Console.log(`Opened ${workspaceRoot} in ${serverInstallIdentity.displayName}.`);
 });
 
 export const appCommand = Command.make("app", {

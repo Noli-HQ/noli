@@ -64,7 +64,7 @@ async function serve(
     feed: qualificationFeed(
       "1.0.0",
       { api: `${origin}/api`, web: `${origin}/web` },
-      PRODUCTION_PUBLIC_KEY,
+      "throwaway",
       channel,
     ),
     seen,
@@ -178,6 +178,45 @@ describe("configuredFeed", () => {
         NOLI_UPDATE_QUALIFICATION_WEB: "http://127.0.0.1:4001/web",
       }),
     ).toThrow(expect.objectContaining({ code: "qualification_origin" }));
+  });
+
+  it("refuses any pinned release public key in qualification mode across all channels", () => {
+    const rewrappedCanary = Buffer.from(
+      `untrusted comment: rewrapped\n${Buffer.from(CANARY_PUBLIC_KEY, "base64").toString("utf8").split("\n")[1]}\n`,
+    ).toString("base64");
+    for (const pinnedKey of [
+      PRODUCTION_PUBLIC_KEY,
+      NIGHTLY_PUBLIC_KEY,
+      CANARY_PUBLIC_KEY,
+      rewrappedCanary,
+    ]) {
+      expect(() =>
+        qualificationFeed(
+          "1.0.0",
+          { api: "http://127.0.0.1:4000/api", web: "http://127.0.0.1:4000/web" },
+          pinnedKey,
+        ),
+      ).toThrow(expect.objectContaining({ code: "public_key" }));
+      for (const version of ["1.0.0", "1.0.0-nightly.20261221.1", "1.0.0-canary.20261221.1"]) {
+        expect(() =>
+          configuredFeed(version, {
+            ...qualification,
+            NOLI_UPDATE_QUALIFICATION: "1",
+            NOLI_UPDATE_QUALIFICATION_PUBKEY: pinnedKey,
+          }),
+        ).toThrow(expect.objectContaining({ code: "public_key" }));
+      }
+    }
+    const throwawayKey = Buffer.from(
+      `untrusted comment: minisign public key: 0011223344556677\n${Buffer.concat([Buffer.from("Ed"), Buffer.alloc(40, 7)]).toString("base64")}\n`,
+    ).toString("base64");
+    expect(
+      configuredFeed("1.0.0-canary.20261221.1", {
+        ...qualification,
+        NOLI_UPDATE_QUALIFICATION: "1",
+        NOLI_UPDATE_QUALIFICATION_PUBKEY: throwawayKey,
+      }),
+    ).toMatchObject({ channel: "canary", publicKey: throwawayKey, qualificationPort: 4000 });
   });
 });
 

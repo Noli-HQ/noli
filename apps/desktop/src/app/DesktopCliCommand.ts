@@ -627,7 +627,7 @@ export const make = Effect.gen(function* () {
     // Our own link into another Noli home runs first too; it is the one this install updates.
     if (Option.isSome(shadowedBy) && shadowedBy.value !== replaced) {
       return yield* fail(
-        `Another noli at ${shadowedBy.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
+        `Another ${cliCommand} at ${shadowedBy.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
       );
     }
     // An old link of ours is updated where it is, so a noli that works now keeps working. It is
@@ -671,7 +671,7 @@ export const make = Effect.gen(function* () {
       return yield* state;
     }
     return yield* fail(
-      `Another noli command is already in ~/.local/bin and ~/bin, or neither is writable. Run the launcher directly at ${launcher}.`,
+      `Another ${cliCommand} command is already in ~/.local/bin and ~/bin, or neither is writable. Run the launcher directly at ${launcher}.`,
     );
   }).pipe(Effect.withSpan("desktop.cliCommand.install"));
 
@@ -708,14 +708,16 @@ export const make = Effect.gen(function* () {
   const addToPath: DesktopCliCommand["Service"]["addToPath"] = Effect.gen(function* () {
     const installed = yield* installedAt;
     if (Option.isNone(installed) || !(yield* leadsHere(installed.value))) {
-      return yield* fail("Install the noli command first.");
+      return yield* fail(`Install the ${cliCommand} command first.`);
     }
     const setup = startupLine(installed.value);
-    if (setup === undefined) return yield* fail("Noli cannot add noli to this shell's PATH.");
+    if (setup === undefined) {
+      return yield* fail(`Noli cannot add ${cliCommand} to this shell's PATH.`);
+    }
     const shadowedBy = yield* foreignFirstOnPath;
     if (Option.isSome(shadowedBy)) {
       return yield* fail(
-        `Another noli at ${shadowedBy.value} runs first; Noli leaves it in place.`,
+        `Another ${cliCommand} at ${shadowedBy.value} runs first; Noli leaves it in place.`,
       );
     }
     if (!(yield* folderOnPath(installed.value)) && !(yield* hasLine(setup))) {
@@ -723,7 +725,7 @@ export const make = Effect.gen(function* () {
         Effect.andThen(
           fs.writeFileString(setup.path, `\n# Added by Noli\n${setup.line}\n`, { flag: "a" }),
         ),
-        Effect.mapError(() => fail(`Could not add noli to ${setup.file}.`)),
+        Effect.mapError(() => fail(`Could not add ${cliCommand} to ${setup.file}.`)),
       );
     }
     return yield* state;

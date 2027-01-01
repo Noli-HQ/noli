@@ -27,7 +27,7 @@ const systemdUnitName = serverInstallIdentity.systemdUnit.replace(/\.service$/, 
 const LOG_HINTS: Record<UserService.UserServiceManager, string> = {
   systemd: `Logs: journalctl --user -u ${systemdUnitName}`,
   launchd: `Logs: ~/Library/Logs/${serverInstallIdentity.launchdLabel}.log`,
-  schtasks: "If it does not start, run `noli.exe serve` in a window to see why.",
+  schtasks: `If it does not start, run \`${serverInstallIdentity.isCanary ? serverInstallIdentity.windowsCliCommand : "noli.exe"} serve\` in a window to see why.`,
 };
 
 const installCommand = Command.make("install").pipe(

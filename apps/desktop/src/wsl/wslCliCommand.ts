@@ -1,5 +1,8 @@
 import { type InstallIdentity, installIdentityForProfile } from "@noli/shared/installIdentity";
-import { WSL_RUNTIME_CURRENT_LINK } from "./DesktopWslEnvironment.ts";
+import {
+  buildCanaryStandardHomeGuardShell,
+  WSL_RUNTIME_CURRENT_LINK,
+} from "./DesktopWslEnvironment.ts";
 
 export type WslCliCommandAction = "state" | "install" | "uninstall";
 
@@ -17,35 +20,66 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 // The runtime folder changes with every app version, so the command follows the link the backend
 // moves at each start. It reads the same home the backend does: the login shell's configured home, else default.
-const renderLauncher = (
-  identity: Pick<InstallIdentity, "cliShimMarker" | "cliPathEnvVar" | "homeEnvVar" | "homeDirName">,
+export const renderWslCliLauncher = (
+  identity: Pick<
+    InstallIdentity,
+    "isCanary" | "displayName" | "cliShimMarker" | "cliPathEnvVar" | "homeEnvVar" | "homeDirName"
+  >,
 ) =>
-  [
-    "#!/bin/sh",
-    `# ${identity.cliShimMarker}`,
-    // Lets the CLI name this launcher, not the versioned runtime, in the commands it suggests.
-    `export ${identity.cliPathEnvVar}="$0"`,
-    // Exec the resolved folder: pruning keeps a runtime only while a process names its real path.
-    `runtime_dir=$(cd -P "\${${identity.homeEnvVar}:-$HOME/${identity.homeDirName}}/wsl-runtime/${WSL_RUNTIME_CURRENT_LINK}" 2>/dev/null && pwd -P)`,
-    'runtime="$runtime_dir/noli"',
-    'if [ -z "$runtime_dir" ] || [ ! -x "$runtime" ]; then',
-    '  echo "Noli has not started its server in WSL yet. Open the app once to set up this command." >&2',
-    "  exit 127",
-    "fi",
-    'exec "$runtime" "$@"',
-    "",
-  ].join("\n");
+  identity.isCanary
+    ? [
+        "#!/bin/sh",
+        `# ${identity.cliShimMarker}`,
+        "unset NOLI_HOME NOLI_CLI_PATH",
+        // Lets the CLI name this launcher, not the versioned runtime, in the commands it suggests.
+        `export ${identity.cliPathEnvVar}="$0"`,
+        buildCanaryStandardHomeGuardShell(),
+        `configured_home="\${${identity.homeEnvVar}:-$HOME/${identity.homeDirName}}"`,
+        'noli_refuse_standard_home "$configured_home"',
+        // Exec the resolved folder: pruning keeps a runtime only while a process names its real path.
+        `runtime_dir=$(CDPATH='' cd -P -- "$configured_home/wsl-runtime/${WSL_RUNTIME_CURRENT_LINK}" 2>/dev/null && pwd -P)`,
+        'runtime="$runtime_dir/noli"',
+        'if [ -z "$runtime_dir" ] || [ ! -x "$runtime" ]; then',
+        `  echo "${identity.displayName} has not started its server in WSL yet. Open the app once to set up this command." >&2`,
+        "  exit 127",
+        "fi",
+        'noli_refuse_standard_home "$runtime_dir"',
+        'noli_refuse_standard_home "$runtime"',
+        'exec "$runtime" "$@"',
+        "",
+      ].join("\n")
+    : [
+        "#!/bin/sh",
+        `# ${identity.cliShimMarker}`,
+        // Lets the CLI name this launcher, not the versioned runtime, in the commands it suggests.
+        `export ${identity.cliPathEnvVar}="$0"`,
+        // Exec the resolved folder: pruning keeps a runtime only while a process names its real path.
+        `runtime_dir=$(cd -P "\${${identity.homeEnvVar}:-$HOME/${identity.homeDirName}}/wsl-runtime/${WSL_RUNTIME_CURRENT_LINK}" 2>/dev/null && pwd -P)`,
+        'runtime="$runtime_dir/noli"',
+        'if [ -z "$runtime_dir" ] || [ ! -x "$runtime" ]; then',
+        '  echo "Noli has not started its server in WSL yet. Open the app once to set up this command." >&2',
+        "  exit 127",
+        "fi",
+        'exec "$runtime" "$@"',
+        "",
+      ].join("\n");
 
 /** Runs inside the distro with `sh -s`; prints `field:value` lines for parseWslCliCommandReport. */
 export const buildWslCliCommandScript = (
   action: WslCliCommandAction,
   identity: Pick<
     InstallIdentity,
-    "cliCommand" | "cliShimMarker" | "cliPathEnvVar" | "homeEnvVar" | "homeDirName"
+    | "isCanary"
+    | "displayName"
+    | "cliCommand"
+    | "cliShimMarker"
+    | "cliPathEnvVar"
+    | "homeEnvVar"
+    | "homeDirName"
   > = installIdentityForProfile("standard"),
 ) => {
   const command = identity.cliCommand;
-  const launcher = renderLauncher(identity);
+  const launcher = renderWslCliLauncher(identity);
   return [
     "set -u",
     `marker=${shellQuote(identity.cliShimMarker)}`,
