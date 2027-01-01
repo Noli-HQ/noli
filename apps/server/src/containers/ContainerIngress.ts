@@ -328,12 +328,23 @@ const make = Effect.gen(function* () {
       Option.fromNullishOr(identities.get(NodeHttpServerRequest.toIncomingMessage(request).socket)),
     attach: (server) => {
       mcpHttpServer = server;
-      // Reject WebSocket/HTTP Upgrade requests on ContainerIngress sockets before WS handlers run.
-      server.prependListener("upgrade", (req, socket) => {
-        if (identities.has(req.socket)) {
-          socket.destroy();
+      // Intercept HTTP Upgrade events before listener dispatch so downstream WebSocket handlers
+      // never execute on ContainerIngress sockets (prependListener alone does not halt emit).
+      const originalEmit = server.emit.bind(server) as (
+        event: string | symbol,
+        ...args: ReadonlyArray<unknown>
+      ) => boolean;
+      server.emit = ((event: string | symbol, ...args: ReadonlyArray<unknown>) => {
+        if (event === "upgrade") {
+          const req = args[0] as NodeHttp.IncomingMessage | undefined;
+          const socket = args[1] as NodeNet.Socket | undefined;
+          if (req !== undefined && identities.has(req.socket)) {
+            socket?.destroy();
+            return true;
+          }
         }
-      });
+        return originalEmit(event, ...args);
+      }) as typeof server.emit;
     },
     registerProviderBinding: Effect.fn("ContainerIngress.registerProviderBinding")(
       (threadId: ThreadId, binding: ContainerProviderAuthBinding) =>

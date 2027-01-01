@@ -254,6 +254,11 @@
     "purpose": "Disable host workspace file reads, writes, and metadata probes on confined container worktrees in M1"
   },
   {
+    "file": "apps/server/src/workspace/WorkspaceEntries.ts",
+    "symbol": "isInsideConfinedWorktree",
+    "purpose": "Disable host directory listing, browsing, indexing, and content search on confined container worktrees in M1"
+  },
+  {
     "file": "apps/server/src/mcp/McpInvocationContext.ts",
     "symbol": "CONFINEMENT_HEADER, confinement",
     "purpose": "Carry unspoofable container confinement on McpInvocationScope and across Mesh peer links"

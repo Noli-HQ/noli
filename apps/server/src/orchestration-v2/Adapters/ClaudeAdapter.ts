@@ -2406,12 +2406,15 @@ export const makeClaudeQueryRunner = (
                 signal: spawnOptions.signal,
                 windowsHide: true,
               });
-              child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-                appendStderr(chunk);
-                options.stderr?.(chunk);
-              });
-              child.stderr?.once("close", stderrDone);
-              child.once("exit", stderrDone);
+              if (child.stderr !== null) {
+                child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+                  appendStderr(chunk);
+                  options.stderr?.(chunk);
+                });
+                child.stderr.once("close", stderrDone);
+              } else {
+                stderrDone();
+              }
               child.once("error", stderrDone);
               return child as ClaudeSpawnedProcess;
             }
@@ -3136,7 +3139,11 @@ export const makeClaudeQueryRunner = (
       input: ClaudeAgentSdkSubagentLookupInput,
       limit?: number,
     ) {
-      if (input.dir !== null && isInsideConfinedWorktree(input.dir)) {
+      if (
+        (containerStore !== undefined &&
+          (yield* containerStore.isConfinedThread(input.threadId))) ||
+        (input.dir !== null && isInsideConfinedWorktree(input.dir))
+      ) {
         return yield* queryRunnerError(
           new ContainerConfinementError({
             code: "confinement_escalation",

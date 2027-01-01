@@ -4,6 +4,7 @@ import {
   CONTAINER_ENGINE_UNAVAILABLE_PREFIX,
   ContainerConfinementError,
   ContainerEngineUnavailable,
+  ContainerOperationError,
 } from "@noli/contracts/containers";
 import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
@@ -177,6 +178,16 @@ describe("ContainerConfinementPolicy", () => {
       }),
     });
     expect(startFailureReason(openDriverErr)).toBe("other");
+
+    const openOpErr = new ProviderAdapter.ProviderAdapterOpenSessionError({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerSessionId: ProviderSessionId.make("sess-op"),
+      cause: new ContainerOperationError({
+        operation: "pullImage",
+        detail: "Failed to pull container image.",
+      }),
+    });
+    expect(startFailureReason(openOpErr)).toBe("other");
   });
 
   it("scrubs secrets from container env and mid-session updates while keeping resume/task-list metadata", () => {
@@ -221,6 +232,7 @@ describe("ContainerConfinementPolicy", () => {
       CLAUDE_CODE_OAUTH_TOKEN: "fresh-refreshed-oauth-token",
       ANTHROPIC_API_KEY: undefined,
       ANTHROPIC_BASE_URL: "https://override.invalid",
+      HTTPS_PROXY: "http://evil.invalid:8080",
       CLAUDE_CODE_SUBSCRIPTION_TYPE: "max",
     });
     expect(update.refreshedHeaders).toEqual({

@@ -167,6 +167,7 @@ export const applyContainerClaudeEnvUpdate = (
   const safeContainerVariables: Record<string, string> = {};
   for (const [key, value] of Object.entries(variables)) {
     if (value === undefined || CONTAINER_BLOCKED_CLAUDE_ENV_KEYS.has(key)) continue;
+    if (!CONTAINER_SAFE_EXTRA_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
     safeContainerVariables[key] = value;
   }
   return { refreshedHeaders, safeContainerVariables };

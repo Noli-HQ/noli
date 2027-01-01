@@ -328,7 +328,8 @@ const isContainerStartError = (error: unknown): boolean => {
   for (let depth = 0; depth < 12 && typeof current === "object" && current !== null; depth += 1) {
     if (
       Predicate.isTagged(current, "ContainerEngineUnavailable") ||
-      Predicate.isTagged(current, "ContainerConfinementError")
+      Predicate.isTagged(current, "ContainerConfinementError") ||
+      Predicate.isTagged(current, "ContainerOperationError")
     ) {
       return true;
     }

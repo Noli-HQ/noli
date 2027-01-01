@@ -28,6 +28,7 @@ import { isExplicitRelativePath, isNetworkPath, isWindowsAbsolutePath } from "@n
 import { PATH_QUERY_PREFIX_PATTERN } from "@noli/shared/searchRanking";
 
 import { expandHomePath } from "@noli/provider-core/server/pathExpansion";
+import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -260,9 +261,11 @@ export const make = Effect.gen(function* () {
 
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
     function* (cwd, mode) {
+      if (isInsideConfinedWorktree(cwd)) return;
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
         Effect.orElseSucceed(() => cwd),
       );
+      if (isInsideConfinedWorktree(normalizedCwd)) return;
       for (const variant of WorkspaceSearchIndex.WORKSPACE_SEARCH_INDEX_VARIANTS) {
         const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, variant);
         if (!(yield* RcMap.has(workspaceSearchIndexes.rcMap, indexKey))) {
@@ -312,6 +315,9 @@ export const make = Effect.gen(function* () {
       const endsWithSeparator = /[\\/]$/.test(input.partialPath) || input.partialPath === "~";
       const parentPath = endsWithSeparator ? resolvedInputPath : path.dirname(resolvedInputPath);
       const prefix = endsWithSeparator ? "" : path.basename(resolvedInputPath);
+      if (isInsideConfinedWorktree(parentPath) || isInsideConfinedWorktree(resolvedInputPath)) {
+        return { parentPath, entries: [] };
+      }
 
       const dirents = yield* Effect.tryPromise({
         try: () => NodeFSP.readdir(parentPath, { withFileTypes: true }),
@@ -347,6 +353,7 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const fullPath = path.join(parentPath, dirent.name);
+        if (isInsideConfinedWorktree(fullPath)) continue;
         if (dirent.isDirectory()) {
           entries.push({ name: dirent.name, fullPath });
         } else if (dirent.isSymbolicLink()) {
@@ -378,7 +385,9 @@ export const make = Effect.gen(function* () {
 
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
     function* (input) {
+      if (isInsideConfinedWorktree(input.cwd)) return { entries: [], truncated: false };
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+      if (isInsideConfinedWorktree(normalizedCwd)) return { entries: [], truncated: false };
       const normalizedQuery = input.query.trim().replace(PATH_QUERY_PREFIX_PATTERN, "");
       const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
       markSearched(indexKey, yield* Clock.currentTimeMillis);
@@ -490,7 +499,9 @@ export const make = Effect.gen(function* () {
   const searchContents: WorkspaceEntries["Service"]["searchContents"] = Effect.fn(
     "WorkspaceEntries.searchContents",
   )(function* (input) {
+    if (isInsideConfinedWorktree(input.cwd)) return { matches: [], truncated: false };
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+    if (isInsideConfinedWorktree(normalizedCwd)) return { matches: [], truncated: false };
     const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
     markSearched(indexKey, yield* Clock.currentTimeMillis);
     return yield* Effect.gen(function* () {
@@ -501,7 +512,9 @@ export const make = Effect.gen(function* () {
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
     function* (input) {
+      if (isInsideConfinedWorktree(input.cwd)) return { entries: [], truncated: false };
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+      if (isInsideConfinedWorktree(normalizedCwd)) return { entries: [], truncated: false };
       if (input.directoryPath !== undefined) {
         const directoryPath = input.directoryPath;
         const toError = (cause: unknown) =>
@@ -795,7 +808,9 @@ export const make = Effect.gen(function* () {
   const listIgnoredFiles: WorkspaceEntries["Service"]["listIgnoredFiles"] = Effect.fn(
     "WorkspaceEntries.listIgnoredFiles",
   )(function* (input) {
+    if (isInsideConfinedWorktree(input.cwd)) return { files: [], truncated: false };
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+    if (isInsideConfinedWorktree(normalizedCwd)) return { files: [], truncated: false };
     // Filter while streaming so files past any output size stay reachable by search,
     // and keep only the first paths in sort order to bound memory.
     const query = input.query?.toLowerCase() ?? "";

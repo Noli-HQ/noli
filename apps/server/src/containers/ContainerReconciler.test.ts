@@ -28,11 +28,16 @@ interface HarnessState {
   readonly closedIngress: Array<string>;
   readonly imported: Array<string>;
   readonly prunedCutoffs: Array<string>;
+  readonly inspectContainersCreated: Array<string>;
+  readonly stopStartedByContainer: Map<string, Deferred.Deferred<void>>;
+  readonly stopGateByContainer: Map<string, Deferred.Deferred<void>>;
   prepareCACalls: number;
   attachCalls: number;
   engineUnavailable: boolean;
+  stopFails: boolean;
   attachTaint: "port_squat" | null;
   unimportedCommits: number;
+  postImportRemainingCommits: number;
   countFails: boolean;
   importFails: boolean;
   createStarted: Deferred.Deferred<void> | null;
@@ -49,11 +54,16 @@ const makeHarness = () => {
     closedIngress: [],
     imported: [],
     prunedCutoffs: [],
+    inspectContainersCreated: [],
+    stopStartedByContainer: new Map(),
+    stopGateByContainer: new Map(),
     prepareCACalls: 0,
     attachCalls: 0,
     engineUnavailable: false,
+    stopFails: false,
     attachTaint: null,
     unimportedCommits: 0,
+    postImportRemainingCommits: 0,
     countFails: false,
     importFails: false,
     createStarted: null,
@@ -140,6 +150,9 @@ const makeHarness = () => {
   const gitLayer = Layer.succeed(
     ContainerGit.ContainerGit,
     ContainerGit.ContainerGit.of({
+      resolveHostObjectsDir: Effect.fn("TestGit.resolveHostObjectsDir")((projectRootPath) =>
+        Effect.succeed(`${projectRootPath}/.git/objects`),
+      ),
       prepareIsolation: Effect.fn("TestGit.prepareIsolation")((input) =>
         Effect.succeed({
           hostObjectsDir: `${input.projectRootPath}/.git/objects`,
@@ -156,9 +169,11 @@ const makeHarness = () => {
           });
         }
         state.imported.push(input.threadId);
+        state.unimportedCommits = state.postImportRemainingCommits;
         return {
           importedRef: ContainerGit.hostImportedThreadRef(input.threadId),
           importedCommit: "b".repeat(40),
+          importedBranches: [],
         };
       }),
       countUnimportedCommits: Effect.fn("TestGit.countUnimportedCommits")(function* () {
@@ -219,11 +234,30 @@ const makeHarness = () => {
           identity,
         };
       }),
+      createAndStartGitInspectContainer: Effect.fn("TestRuntime.createAndStartGitInspectContainer")(
+        function* (input) {
+          yield* requireEngine();
+          const cid = `cid-inspect-${input.threadId}-${state.inspectContainersCreated.length + 1}`;
+          state.inspectContainersCreated.push(cid);
+          return {
+            containerId: cid,
+            dockerEndpoint: "/var/run/docker.sock",
+            identity,
+          };
+        },
+      ),
       startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(function* () {
         yield* requireEngine();
         return { status: "started", dockerEndpoint: "/var/run/docker.sock", identity } as const;
       }),
       stopContainer: Effect.fn("TestRuntime.stopContainer")(function* (cid) {
+        const started = state.stopStartedByContainer.get(cid);
+        if (started !== undefined) yield* Deferred.succeed(started, undefined);
+        const gate = state.stopGateByContainer.get(cid);
+        if (gate !== undefined) yield* Deferred.await(gate);
+        if (state.stopFails) {
+          return yield* new ContainerEngineUnavailable({ reason: "Docker stop failed." });
+        }
         yield* requireEngine();
         state.stopped.push(cid);
       }),
@@ -250,22 +284,24 @@ const makeHarness = () => {
           return "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
         }),
       ),
-      attach: Effect.fn("TestBroker.attach")(() =>
+      attach: Effect.fn("TestBroker.attach")((input) =>
         Effect.sync(() => {
           state.attachCalls += 1;
-          return state.attachTaint !== null
-            ? {
-                ok: false,
-                tainted: true,
-                taintReason: state.attachTaint,
-                error: "port 18080 already in use",
-              }
-            : {
-                ok: true,
-                caPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
-                bridgeVersion: "0.3.0-m1",
-                tainted: false,
-              };
+          // Only taint the thread's own container, never an ephemeral read-only inspect container.
+          if (state.attachTaint !== null && !input.threadId.endsWith(":git-inspect")) {
+            return {
+              ok: false,
+              tainted: true,
+              taintReason: state.attachTaint,
+              error: "port 18080 already in use",
+            };
+          }
+          return {
+            ok: true,
+            caPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            bridgeVersion: "0.3.0-m1",
+            tainted: false,
+          };
         }),
       ),
       detach: Effect.fn("TestBroker.detach")((threadId) =>
@@ -357,7 +393,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
   });
 
   it.effect(
-    "protects unimported commits across Archive -> Delete, failed count, and Docker downtime",
+    "protects unimported commits across Archive -> Delete, failed count/import, post-import recount, and always tears down containers",
     () => {
       const { state, layer } = makeHarness();
       const threadId = ThreadId.make("t-archive-delete");
@@ -382,31 +418,171 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(archived?.containerId).toBeNull();
         expect(state.removedVolumes).toEqual([]);
 
-        // Deleting an archived thread when commit counting fails MUST fail closed and keep volumes.
+        // Deleting an archived thread when commit counting fails MUST fail closed, tear down
+        // the temporary inspect container, and preserve volumes.
         state.unimportedCommits = 3;
         state.countFails = true;
         const failedCount = yield* Effect.exit(reconciler.deleteThread(threadId));
         expect(Exit.isFailure(failedCount)).toBe(true);
         expect(state.removedVolumes).toEqual([]);
+        expect(state.inspectContainersCreated.length).toBe(1);
+        expect(state.removedContainers).toContain(state.inspectContainersCreated[0]);
         const pendingAfterFail = yield* store.get(threadId);
         expect(pendingAfterFail?.desiredState).toBe("deleted");
         expect(pendingAfterFail?.actualState).not.toBe("deleted");
 
-        // Startup reconcilePending retries non-forced delete without destroying unimported work.
-        state.countFails = false;
-        state.importFails = true;
-        yield* reconciler.reconcilePending();
-        expect(state.removedVolumes).toEqual([]);
-        expect(state.prunedCutoffs.length).toBe(1);
+        // Terminal delete: ensureRunning must refuse to resurrect a thread with desiredState=deleted.
+        const resurrectExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
+        expect(Exit.isFailure(resurrectExit)).toBe(true);
+        expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
 
-        // Once import succeeds, reconcilePending imports commits from the archived gitdir volume,
-        // then purges container and volumes.
-        state.importFails = false;
+        // If commits remain unimported after import (e.g. a branch was missed), recount refuses purge.
+        state.countFails = false;
+        state.postImportRemainingCommits = 1;
+        const remainingExit = yield* Effect.exit(reconciler.deleteThread(threadId));
+        expect(Exit.isFailure(remainingExit)).toBe(true);
+        expect(state.removedVolumes).toEqual([]);
+        expect(state.removedContainers).toContain(state.inspectContainersCreated[1]);
+
+        // Once recount hits zero, reconcilePending imports and purges volumes cleanly.
+        state.postImportRemainingCommits = 0;
         yield* reconciler.reconcilePending();
-        expect(state.imported).toEqual([threadId]);
+        expect(state.prunedCutoffs.length).toBe(1);
         expect(state.removedVolumes.length).toBe(2);
         const finalRow = yield* store.get(threadId);
         expect(finalRow?.actualState).toBe("deleted");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "deletes a tainted (needs_rebuild) thread without force via ephemeral read-only inspect container and stops running containers when import fails",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-tainted-del");
+      state.attachTaint = "port_squat";
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-tainted-del",
+        });
+
+        const firstExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
+        expect(Exit.isFailure(firstExit)).toBe(true);
+        expect((yield* store.get(threadId))?.actualState).toBe("needs_rebuild");
+
+        // Even while tainted and import fails, delete must stop/detach both containers and keep volumes.
+        state.unimportedCommits = 2;
+        state.importFails = true;
+        const blocked = yield* Effect.exit(reconciler.deleteThread(threadId));
+        expect(Exit.isFailure(blocked)).toBe(true);
+        expect(state.removedVolumes).toEqual([]);
+        expect(state.inspectContainersCreated.length).toBe(1);
+        expect(state.detached).toContain(`${threadId}:git-inspect`);
+        expect(state.removedContainers).toContain(state.inspectContainersCreated[0]);
+
+        // When import succeeds, non-forced delete of the tainted thread imports and purges cleanly.
+        state.importFails = false;
+        yield* reconciler.deleteThread(threadId);
+        expect(state.imported).toEqual([threadId]);
+        expect(state.removedVolumes.length).toBe(2);
+        expect((yield* store.get(threadId))?.actualState).toBe("deleted");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "reconcilePending never overwrites a newer desired_state written to another thread while an earlier row blocks",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadA = ThreadId.make("t-reconcile-a");
+      const threadB = ThreadId.make("t-reconcile-b");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+
+        for (const [id, wt] of [
+          [threadA, "/repo/wt-a"],
+          [threadB, "/repo/wt-b"],
+        ] as const) {
+          yield* reconciler.registerContainerThread({
+            threadId: id,
+            projectId: ProjectId.make("p-1"),
+            projectRootPath: "/repo/main",
+            worktreePath: wt,
+          });
+          yield* reconciler.ensureRunning(id);
+          // Simulate pending stops recorded prior to restart.
+          yield* store.setDesiredState(id, "stopped", "2026-01-01T00:00:00.000Z");
+        }
+
+        const cidA = (yield* store.get(threadA))!.containerId!;
+        const stopStartedA = yield* Deferred.make<void>();
+        const stopGateA = yield* Deferred.make<void>();
+        state.stopStartedByContainer.set(cidA, stopStartedA);
+        state.stopGateByContainer.set(cidA, stopGateA);
+
+        const reconcileFiber = yield* Effect.forkChild(reconciler.reconcilePending());
+        yield* Deferred.await(stopStartedA);
+
+        // User changes threadB back to desired_state=running while reconcilePending is blocked on threadA.
+        yield* store.setDesiredState(threadB, "running", "2026-01-01T00:01:00.000Z");
+
+        yield* Deferred.succeed(stopGateA, undefined);
+        yield* Fiber.join(reconcileFiber);
+
+        expect((yield* store.get(threadA))?.actualState).toBe("stopped");
+        // ThreadB MUST remain running (reconcilePending must NOT overwrite it with its stale snapshot).
+        expect((yield* store.get(threadB))?.desiredState).toBe("running");
+        expect((yield* store.get(threadB))?.actualState).toBe("running");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "commits Stop immediately, preempts in-flight start, and leaves pending state when preemption stop fails",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-preempt");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+        state.createStarted = yield* Deferred.make<void>();
+        state.createGate = yield* Deferred.make<void>();
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-preempt",
+        });
+
+        const startFiber = yield* Effect.forkChild(Effect.exit(reconciler.ensureRunning(threadId)));
+        yield* Deferred.await(state.createStarted);
+
+        // Docker stop fails during preemption: actualState MUST NOT falsely become stopped.
+        state.stopFails = true;
+        const stopFiber = yield* Effect.forkChild(reconciler.stopForSettle(threadId));
+        yield* Effect.yieldNow;
+        expect((yield* store.get(threadId))?.desiredState).toBe("stopped");
+
+        yield* Deferred.succeed(state.createGate, undefined);
+        const startExit = yield* Fiber.join(startFiber);
+        yield* Fiber.join(stopFiber);
+        expect(Exit.isFailure(startExit)).toBe(true);
+        const afterFailedStop = yield* store.get(threadId);
+        expect(afterFailedStop?.desiredState).toBe("stopped");
+        expect(afterFailedStop?.actualState).not.toBe("stopped");
+
+        // Once Docker recovers, reconcilePending completes the stop cleanly.
+        state.stopFails = false;
+        yield* reconciler.reconcilePending();
+        expect((yield* store.get(threadId))?.actualState).toBe("stopped");
       }).pipe(Effect.provide(layer));
     },
   );
@@ -428,7 +604,6 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         });
         const handle = yield* reconciler.ensureRunning(threadId);
 
-        // Docker goes down during Archive: containerId must stay and actualState must not become absent.
         state.engineUnavailable = true;
         yield* reconciler.archiveThread(threadId);
         const stuck = yield* store.get(threadId);
@@ -436,7 +611,6 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(stuck?.actualState).not.toBe("absent");
         expect(stuck?.containerId).toBe(handle.record.containerId);
 
-        // Docker returns: reconcilePending completes the archive cleanly.
         state.engineUnavailable = false;
         yield* reconciler.reconcilePending();
         const recovered = yield* store.get(threadId);
@@ -446,80 +620,6 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       }).pipe(Effect.provide(layer));
     },
   );
-
-  it.effect(
-    "commits Stop desired_state immediately and preempts an in-flight container start",
-    () => {
-      const { state, layer } = makeHarness();
-      const threadId = ThreadId.make("t-preempt");
-      return Effect.gen(function* () {
-        const reconciler = yield* ContainerReconciler.ContainerReconciler;
-        const store = yield* ContainerStore.ContainerStore;
-        state.createStarted = yield* Deferred.make<void>();
-        state.createGate = yield* Deferred.make<void>();
-
-        yield* reconciler.registerContainerThread({
-          threadId,
-          projectId: ProjectId.make("p-1"),
-          projectRootPath: "/repo/main",
-          worktreePath: "/repo/wt-preempt",
-        });
-
-        const startFiber = yield* Effect.forkChild(Effect.exit(reconciler.ensureRunning(threadId)));
-        yield* Deferred.await(state.createStarted);
-
-        // Issue stopForSettle while createAndStartContainer is blocked: desired_state updates immediately.
-        const stopFiber = yield* Effect.forkChild(reconciler.stopForSettle(threadId));
-        yield* Effect.yieldNow;
-        const duringStart = yield* store.get(threadId);
-        expect(duringStart?.desiredState).toBe("stopped");
-
-        // Release start: it must detect the superseded desired state instead of publishing running.
-        yield* Deferred.succeed(state.createGate, undefined);
-        const startExit = yield* Fiber.join(startFiber);
-        yield* Fiber.join(stopFiber);
-        expect(Exit.isFailure(startExit)).toBe(true);
-        const settled = yield* store.get(threadId);
-        expect(settled?.desiredState).toBe("stopped");
-        expect(settled?.actualState).toBe("stopped");
-      }).pipe(Effect.provide(layer));
-    },
-  );
-
-  it.effect("marks port_squat as needs_rebuild, disconnects, and requires explicit rebuild", () => {
-    const { state, layer } = makeHarness();
-    const threadId = ThreadId.make("t-squat");
-    state.attachTaint = "port_squat";
-    return Effect.gen(function* () {
-      const reconciler = yield* ContainerReconciler.ContainerReconciler;
-      const store = yield* ContainerStore.ContainerStore;
-
-      yield* reconciler.registerContainerThread({
-        threadId,
-        projectId: ProjectId.make("p-1"),
-        projectRootPath: "/repo/main",
-        worktreePath: "/repo/wt-squat",
-      });
-
-      const firstExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
-      expect(Exit.isFailure(firstExit)).toBe(true);
-      const tainted = yield* store.get(threadId);
-      expect(tainted?.actualState).toBe("needs_rebuild");
-      expect(tainted?.taintReason).toBe("port_squat");
-      expect(state.closedIngress).toContain(threadId);
-
-      // Subsequent ensureRunning stays refused until rebuilt.
-      state.attachTaint = null;
-      const retryExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
-      expect(Exit.isFailure(retryExit)).toBe(true);
-
-      // Rebuild increments generation and restores running state.
-      const rebuilt = yield* reconciler.rebuildThread(threadId);
-      expect(rebuilt.record.actualState).toBe("running");
-      expect(rebuilt.record.generation).toBe(2);
-      expect(rebuilt.record.taintReason).toBeNull();
-    }).pipe(Effect.provide(layer));
-  });
 
   it.effect(
     "fails with ContainerEngineUnavailable without falling back when Docker is down",

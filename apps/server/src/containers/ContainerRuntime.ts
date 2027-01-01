@@ -75,6 +75,19 @@ export type StartExistingContainerResult =
     }
   | { readonly status: "not_found" };
 
+export interface CreateGitInspectContainerInput {
+  readonly threadId: ThreadId;
+  readonly image: string;
+  readonly gitdirVolume: string;
+  readonly hostObjectsDir: string;
+}
+
+export interface CreatedGitInspectContainer {
+  readonly containerId: string;
+  readonly dockerEndpoint: string;
+  readonly identity: ContainerIdentityConfig;
+}
+
 export class ContainerRuntime extends Context.Service<
   ContainerRuntime,
   {
@@ -90,6 +103,18 @@ export class ContainerRuntime extends Context.Service<
       input: CreateThreadContainerInput,
     ) => Effect.Effect<
       CreatedThreadContainer,
+      ContainerEngineUnavailable | ContainerOperationError
+    >;
+    /**
+     * Starts an ephemeral read-only container mounting ONLY `gitdirVolume:ro`, `hostObjectsDir:ro`,
+     * and `toolsVolume:ro` (no worktree mount, never reusing a tainted thread container) so Delete
+     * can safely count and import unimported commits even when a thread is archived, tainted, or
+     * its worktree directory is gone.
+     */
+    readonly createAndStartGitInspectContainer: (
+      input: CreateGitInspectContainerInput,
+    ) => Effect.Effect<
+      CreatedGitInspectContainer,
       ContainerEngineUnavailable | ContainerOperationError
     >;
     readonly startExistingContainer: (
@@ -421,7 +446,8 @@ const make = Effect.gen(function* () {
       '  printf "[safe]\\n\\tdirectory = /workspace\\n" > /noli/home/.gitconfig',
       "fi",
       "if [ ! -e /noli/gitdir/index ] && [ ! -L /noli/gitdir/index ] && command -v git >/dev/null 2>&1; then",
-      '  git --git-dir=/noli/gitdir read-tree "$NOLI_BASE_COMMIT"',
+      "  rm -f /noli/gitdir/index.lock",
+      '  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory=/noli/gitdir -c core.fsmonitor=false --git-dir=/noli/gitdir read-tree "$NOLI_BASE_COMMIT"',
       "fi",
       'chown -hR "$NOLI_UID:$NOLI_GID" /noli/home /noli/gitdir',
       "chmod 0700 /noli/home /noli/gitdir",
@@ -711,6 +737,114 @@ const make = Effect.gen(function* () {
     } satisfies CreatedThreadContainer;
   });
 
+  const createAndStartGitInspectContainer = Effect.fn(
+    "ContainerRuntime.createAndStartGitInspectContainer",
+  )(function* (input: CreateGitInspectContainerInput) {
+    const { connection, identity } = yield* connectEngine();
+    yield* ensureImage(connection, input.image);
+    const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
+    const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
+      paths,
+      input.threadId,
+      identity.uid,
+      identity.gid,
+    );
+
+    const createResp = yield* connection
+      .send("createGitInspectContainer", "POST", "/containers/create", {
+        Image: input.image,
+        User: "0:0",
+        WorkingDir: "/tmp",
+        Entrypoint: ["/noli/bin/noli-bridge", "init"],
+        Labels: {
+          "noli.managed": "git-inspect",
+          "noli.thread_id": input.threadId,
+        },
+        HostConfig: {
+          NetworkMode: "none",
+          CapDrop: ["ALL"],
+          CapAdd: ["KILL"],
+          SecurityOpt: ["no-new-privileges:true"],
+          ReadonlyRootfs: true,
+          PidsLimit: 128,
+          Memory: 512 * 1024 * 1024,
+          Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+          Mounts: [
+            {
+              Type: "bind",
+              Source: input.hostObjectsDir,
+              Target: "/noli/git-objects",
+              ReadOnly: true,
+            },
+            {
+              Type: "bind",
+              Source: passwdPath,
+              Target: "/etc/passwd",
+              ReadOnly: true,
+            },
+            {
+              Type: "bind",
+              Source: groupPath,
+              Target: "/etc/group",
+              ReadOnly: true,
+            },
+            {
+              Type: "volume",
+              Source: toolsVolume,
+              Target: "/noli/bin",
+              ReadOnly: true,
+            },
+            {
+              Type: "volume",
+              Source: input.gitdirVolume,
+              Target: "/noli/gitdir",
+              ReadOnly: true,
+              VolumeOptions: { NoCopy: true },
+            },
+          ],
+        },
+      })
+      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+
+    const containerId =
+      typeof record(createResp.body).Id === "string"
+        ? (record(createResp.body).Id as string)
+        : null;
+    if (createResp.status >= 300 || containerId === null) {
+      return yield* new ContainerOperationError({
+        operation: "createGitInspectContainer",
+        detail: `Docker returned HTTP ${createResp.status} creating read-only git-inspect container.`,
+      });
+    }
+
+    const startResp = yield* connection
+      .send(
+        "startGitInspectContainer",
+        "POST",
+        `/containers/${encodeURIComponent(containerId)}/start`,
+      )
+      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+    if (startResp.status >= 300 && startResp.status !== 304) {
+      yield* connection
+        .send(
+          "cleanupFailedGitInspect",
+          "DELETE",
+          `/containers/${encodeURIComponent(containerId)}?force=true`,
+        )
+        .pipe(Effect.ignore);
+      return yield* new ContainerOperationError({
+        operation: "startGitInspectContainer",
+        detail: `Failed to start git-inspect container (HTTP ${startResp.status}).`,
+      });
+    }
+
+    return {
+      containerId,
+      dockerEndpoint: connection.endpoint.socketPath,
+      identity,
+    } satisfies CreatedGitInspectContainer;
+  });
+
   const startExistingContainer = Effect.fn("ContainerRuntime.startExistingContainer")(function* (
     containerId: string,
   ): Effect.fn.Return<
@@ -793,6 +927,7 @@ const make = Effect.gen(function* () {
     connectEngine,
     writeCABundle,
     createAndStartContainer,
+    createAndStartGitInspectContainer,
     startExistingContainer,
     stopContainer,
     removeContainer,

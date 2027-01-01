@@ -17,7 +17,7 @@ import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 
 const IMPORT_TIMEOUT = Duration.minutes(2);
-const IMPORT_MAX_PACK_BYTES = 256 * 1024 * 1024;
+export const IMPORT_MAX_PACK_BYTES = 256 * 1024 * 1024;
 const STDIO_CAPTURE_MAX_BYTES = 128 * 1024;
 
 export interface PreparedHostGitIsolation {
@@ -29,15 +29,20 @@ export interface PreparedHostGitIsolation {
 
 export interface ContainerGitImportInput {
   readonly threadId: ThreadId;
+  /** Optional broker thread target when running through an ephemeral read-only inspect container. */
+  readonly execThreadId?: string | undefined;
   readonly projectRootPath: string;
   readonly brokerBin: string;
   readonly controlSocketPath: string;
   readonly containerUser: string;
+  /** Host-enforced stdout byte cap on `exec-stdio` (defaults to 256 MiB). */
+  readonly maxStdoutBytes?: number | undefined;
 }
 
 export interface ContainerGitImportResult {
   readonly importedRef: string;
   readonly importedCommit: string;
+  readonly importedBranches: ReadonlyArray<string>;
 }
 
 export const hostBaseKeepRef = (threadId: ThreadId): string =>
@@ -45,6 +50,14 @@ export const hostBaseKeepRef = (threadId: ThreadId): string =>
 
 export const hostImportedThreadRef = (threadId: ThreadId): string =>
   `refs/noli/threads/${ContainerPaths.containerThreadSlug(threadId)}`;
+
+/** Sibling namespace to `hostImportedThreadRef` to avoid Git ref file/directory conflicts. */
+export const hostImportedBranchPrefix = (threadId: ThreadId): string =>
+  `refs/noli/thread-branches/${ContainerPaths.containerThreadSlug(threadId)}`;
+
+/** Sibling namespace preserving earlier imported tips before force-updates. */
+export const hostImportedHistoryPrefix = (threadId: ThreadId): string =>
+  `refs/noli/thread-history/${ContainerPaths.containerThreadSlug(threadId)}`;
 
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 
@@ -107,6 +120,9 @@ export const assertDedicatedWorktree = Effect.fn("ContainerGit.assertDedicatedWo
 export class ContainerGit extends Context.Service<
   ContainerGit,
   {
+    readonly resolveHostObjectsDir: (
+      projectRootPath: string,
+    ) => Effect.Effect<string, ContainerOperationError>;
     readonly prepareIsolation: (input: {
       readonly threadId: ThreadId;
       readonly projectRootPath: string;
@@ -218,7 +234,7 @@ const make = Effect.gen(function* () {
       "--control",
       input.controlSocketPath,
       "--thread",
-      input.threadId,
+      input.execThreadId ?? input.threadId,
       "--user",
       input.containerUser,
       "--",
@@ -227,6 +243,19 @@ const make = Effect.gen(function* () {
       ...gitArgs,
     ]);
     return yield* runChecked(operation, command, Duration.seconds(30));
+  });
+
+  const resolveHostObjectsDir = Effect.fn("ContainerGit.resolveHostObjectsDir")(function* (
+    projectRootPath: string,
+  ) {
+    const commonDirRaw = yield* runGitInProjectRoot("gitCommonDir", projectRootPath, [
+      "rev-parse",
+      "--git-common-dir",
+    ]);
+    const commonDir = yield* Effect.promise(() =>
+      realpathOrResolve(NodePath.resolve(projectRootPath, commonDirRaw)),
+    );
+    return NodePath.join(commonDir, "objects");
   });
 
   // Read the base commit for a freshly created worktree without running host `git` inside it:
@@ -330,9 +359,34 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // Collect all host commit SHAs already imported for this thread (HEAD, per-branch refs, and
+  // preserved history refs) so resets/rebases never drop previously imported work.
+  const listHostImportedShas = Effect.fnUntraced(function* (
+    projectRootPath: string,
+    threadId: ThreadId,
+  ) {
+    const headRef = hostImportedThreadRef(threadId);
+    const branchPrefix = hostImportedBranchPrefix(threadId);
+    const historyPrefix = hostImportedHistoryPrefix(threadId);
+    const raw = yield* runGitInProjectRoot("listHostImportedShas", projectRootPath, [
+      "for-each-ref",
+      "--format=%(objectname)",
+      headRef,
+      branchPrefix,
+      historyPrefix,
+    ]).pipe(Effect.orElseSucceed(() => ""));
+    const shas = new Set<string>();
+    for (const line of raw.split("\n")) {
+      const sha = line.trim();
+      if (SHA_PATTERN.test(sha)) shas.add(sha);
+    }
+    return [...shas];
+  });
+
   // Always import commits over `git-upload-pack` with `fsckObjects=true` (never `git bundle`, which
-  // silently bypasses fsckObjects on Git 2.43), capped in size and wall-clock time, verifying exit
-  // code and that the imported host ref matches the container's actual HEAD commit.
+  // silently bypasses fsckObjects on Git 2.43), importing BOTH HEAD and every branch under
+  // `refs/heads/*`, preserving earlier imported tips in `.../history/<sha>`, enforcing the byte cap
+  // directly on host `exec-stdio --max-stdout-bytes`, and verifying every imported tip SHA.
   const importCommits = Effect.fn("ContainerGit.importCommits")(function* (
     input: ContainerGitImportInput,
   ) {
@@ -348,10 +402,42 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const importedRef = hostImportedThreadRef(input.threadId);
-    const uploadPackCmd =
-      'exec "$NOLI_BROKER_BIN" exec-stdio --control "$NOLI_BROKER_CONTROL" --thread "$NOLI_BROKER_THREAD" --user "$NOLI_BROKER_USER" -- git-upload-pack /noli/gitdir #';
+    const rawBranches = yield* runBrokerGitInContainer("listContainerBranches", input, [
+      "for-each-ref",
+      "--format=%(refname:strip=2) %(objectname)",
+      "refs/heads",
+    ]);
+    const containerBranches: Array<{ readonly name: string; readonly sha: string }> = [];
+    for (const line of rawBranches.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) continue;
+      const space = trimmed.lastIndexOf(" ");
+      if (space <= 0) continue;
+      const name = trimmed.slice(0, space);
+      const sha = trimmed.slice(space + 1);
+      if (SHA_PATTERN.test(sha)) containerBranches.push({ name, sha });
+    }
 
+    const importedRef = hostImportedThreadRef(input.threadId);
+    const branchPrefix = hostImportedBranchPrefix(input.threadId);
+    const historyPrefix = hostImportedHistoryPrefix(input.threadId);
+
+    // Pin previously imported tips before force-updating so a rebase/reset in the container
+    // never makes earlier host-imported commits unreachable.
+    const previousShas = yield* listHostImportedShas(input.projectRootPath, input.threadId);
+    for (const prevSha of previousShas) {
+      yield* runGitInProjectRoot("preserveImportedTip", input.projectRootPath, [
+        "update-ref",
+        `${historyPrefix}/${prevSha.slice(0, 12)}`,
+        prevSha,
+      ]).pipe(Effect.ignore);
+    }
+
+    const maxBytes = input.maxStdoutBytes ?? IMPORT_MAX_PACK_BYTES;
+    const uploadPackCmd =
+      'exec "$NOLI_BROKER_BIN" exec-stdio --control "$NOLI_BROKER_CONTROL" --thread "$NOLI_BROKER_THREAD" --user "$NOLI_BROKER_USER" --max-stdout-bytes "$NOLI_MAX_STDOUT_BYTES" -- git-upload-pack /noli/gitdir #';
+
+    const refspecs = [`+HEAD:${importedRef}`, `+refs/heads/*:${branchPrefix}/*`];
     yield* runGitInProjectRoot(
       "importCommits",
       input.projectRootPath,
@@ -361,21 +447,20 @@ const make = Effect.gen(function* () {
         "-c",
         "fetch.fsckObjects=true",
         "-c",
-        `fetch.maxInputSize=${IMPORT_MAX_PACK_BYTES}`,
-        "-c",
         "protocol.file.allow=always",
         "fetch",
         "--no-tags",
         "--no-recurse-submodules",
         `--upload-pack=${uploadPackCmd}`,
         ".",
-        `+HEAD:${importedRef}`,
+        ...refspecs,
       ],
       {
         NOLI_BROKER_BIN: input.brokerBin,
         NOLI_BROKER_CONTROL: input.controlSocketPath,
-        NOLI_BROKER_THREAD: input.threadId,
+        NOLI_BROKER_THREAD: input.execThreadId ?? input.threadId,
         NOLI_BROKER_USER: input.containerUser,
+        NOLI_MAX_STDOUT_BYTES: String(maxBytes),
       },
       IMPORT_TIMEOUT,
     );
@@ -388,37 +473,55 @@ const make = Effect.gen(function* () {
     if (importedCommit !== expectedHead) {
       return yield* new ContainerOperationError({
         operation: "importCommits",
-        detail: `Imported commit ${importedCommit} does not match container HEAD ${expectedHead}.`,
+        detail: `Imported HEAD commit ${importedCommit} does not match container HEAD ${expectedHead}.`,
       });
     }
-    return { importedRef, importedCommit };
+
+    const importedBranches: Array<string> = [];
+    for (const branch of containerBranches) {
+      const targetRef = `${branchPrefix}/${branch.name}`;
+      const gotSha = yield* runGitInProjectRoot("verifyImportedBranch", input.projectRootPath, [
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        `${targetRef}^{commit}`,
+      ]);
+      if (gotSha !== branch.sha) {
+        return yield* new ContainerOperationError({
+          operation: "importCommits",
+          detail: `Imported branch ${branch.name} (${gotSha}) does not match container tip (${branch.sha}).`,
+        });
+      }
+      importedBranches.push(targetRef);
+    }
+
+    return { importedRef, importedCommit, importedBranches };
   });
 
+  // Counts commits reachable from HEAD and all `refs/heads/*` branches in `/noli/gitdir` that are
+  // not yet reachable from `baseCommit` or any host-imported ref for this thread. (Stashes, tags,
+  // and unreachable detached commits are intentionally outside M1's branch-tip preservation scope.)
   const countUnimportedCommits = Effect.fn("ContainerGit.countUnimportedCommits")(function* (
     input: ContainerGitImportInput & { readonly baseCommit: string },
   ) {
-    const importedRef = hostImportedThreadRef(input.threadId);
-    const importedSha = yield* runGitInProjectRoot("resolveImported", input.projectRootPath, [
-      "rev-parse",
-      "--verify",
-      `${importedRef}^{commit}`,
-    ]).pipe(Effect.orElseSucceed(() => ""));
-    const compareBase = SHA_PATTERN.test(importedSha) ? importedSha : input.baseCommit;
-    if (!SHA_PATTERN.test(compareBase)) {
+    if (!SHA_PATTERN.test(input.baseCommit)) {
       return yield* new ContainerOperationError({
         operation: "countUnimportedCommits",
         detail: "Invalid base commit SHA for unimported commit check.",
       });
     }
+    const knownHostShas = new Set<string>([
+      input.baseCommit,
+      ...(yield* listHostImportedShas(input.projectRootPath, input.threadId)),
+    ]);
 
-    // Count commits reachable from HEAD or any branch in `/noli/gitdir` not yet in host compareBase.
     const out = yield* runBrokerGitInContainer("countUnimportedCommits", input, [
       "rev-list",
       "--count",
       "HEAD",
       "--branches",
       "--not",
-      compareBase,
+      ...knownHostShas,
     ]);
     const count = Number.parseInt(out, 10);
     if (!Number.isFinite(count) || count < 0) {
@@ -447,6 +550,7 @@ const make = Effect.gen(function* () {
   });
 
   return ContainerGit.of({
+    resolveHostObjectsDir,
     prepareIsolation,
     importCommits,
     countUnimportedCommits,
