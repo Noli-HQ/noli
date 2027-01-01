@@ -239,6 +239,8 @@ const buildProxy = (
     /** Answers questions instead, when given. */
     readonly ask?: DockerApprovals.DockerApprovals["Service"]["ask"];
     readonly notice?: DockerApprovals.DockerApprovals["Service"]["notice"];
+    /** Replaces the default test environment when provided. */
+    readonly environment?: NodeJS.ProcessEnv;
   } = {},
 ) =>
   Layer.build(
@@ -284,10 +286,13 @@ const buildProxy = (
       Layer.provideMerge(ServerSettings.ServerSettingsService.layerTest()),
     ),
   ).pipe(
-    Effect.provideService(HostProcess.Environment, {
-      XDG_RUNTIME_DIR: runtimeDir,
-      LOCALAPPDATA: runtimeDir,
-    }),
+    Effect.provideService(
+      HostProcess.Environment,
+      options.environment ?? {
+        XDG_RUNTIME_DIR: runtimeDir,
+        LOCALAPPDATA: runtimeDir,
+      },
+    ),
   );
 
 it.layer(NodeServices.layer)("DockerProxy sockets", (it) => {
@@ -1185,6 +1190,386 @@ it.layer(NodeServices.layer)("DockerProxy sockets", (it) => {
         expect(sent).not.toContain(`POST /containers/${socketId}/start`);
       }).pipe(
         Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.HomeDirectory, "/Users/test-user"),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect(
+    "on Linux, blocks rootless runtime socket dirs across create and start while allowing unrelated XDG subdirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        // Keep the proxy socket path short to stay under macOS's 104-byte sun_path limit.
+        const runtimeDir = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ directory: "/tmp", prefix: "ndp-" }),
+        );
+        const base = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ directory: "/tmp", prefix: "ndr-" }),
+        );
+        const worktree = `${base}/wt`;
+        const enginePath = `${base}/e.sock`;
+        yield* fs.makeDirectory(worktree, { recursive: true });
+        yield* fs.makeDirectory(`${runtimeDir}/pulse`, { recursive: true });
+        yield* fs.symlink(`${runtimeDir}/docker/containerd`, `${worktree}/escape-containerd`);
+
+        const engineSaw: Array<string> = [];
+        const server = NodeNet.createServer((socket) => {
+          let buffered = "";
+          socket.on("data", (chunk: Buffer) => {
+            buffered += chunk.toString("latin1");
+            const end = buffered.indexOf("\r\n\r\n");
+            if (end < 0) return;
+            const length = Number(/content-length: (\d+)/i.exec(buffered.slice(0, end))?.[1] ?? 0);
+            if (buffered.length < end + 4 + length) return;
+            engineSaw.push(buffered.slice(end + 4, end + 4 + length));
+            buffered = buffered.slice(end + 4 + length);
+            const body = '{"message":"forwarded"}';
+            socket.write(
+              `HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+            );
+          });
+        });
+        yield* Effect.acquireRelease(
+          Effect.promise(() => new Promise<void>((resolve) => server.listen(enginePath, resolve))),
+          () => Effect.sync(() => server.close()),
+        );
+
+        const context = yield* buildProxy(runtimeDir, {
+          engine: fakeEngine(undefined, enginePath),
+          worktreePath: worktree,
+          runtimeMode: "full-access",
+        });
+        yield* Context.get(context, ServerSettings.ServerSettingsService).updateDockerPolicy(
+          (policy) => ({ ...policy, rules: { ...policy.rules, bindMounts: "allow" } }),
+        );
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        const binding = yield* Context.get(context, DockerProxy).hold(knownThread, "session:a");
+        const createOverProxy = (binds: ReadonlyArray<string>) =>
+          Effect.promise(
+            () =>
+              new Promise<string>((resolve) => {
+                const payload = JSON.stringify({ Image: "alpine", HostConfig: { Binds: binds } });
+                const client = NodeNet.connect(binding!.socketPath);
+                let received = "";
+                client.on("data", (chunk: Buffer) => {
+                  received += chunk.toString("latin1");
+                  const end = received.indexOf("\r\n\r\n");
+                  const length = Number(/content-length: (\d+)/i.exec(received)?.[1] ?? -1);
+                  if (end < 0 || length < 0 || received.length < end + 4 + length) return;
+                  client.destroy();
+                  resolve(received);
+                });
+                client.write(
+                  `POST /v1.47/containers/create HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`,
+                );
+              }),
+          );
+
+        for (const [source, expectedText] of [
+          [`${runtimeDir}/docker`, "which contains the Docker engine's socket"],
+          [`${runtimeDir}/docker/containerd`, "which contains the Docker engine's socket"],
+          [`${runtimeDir}/docker/containerd/containerd.sock`, "mount the Docker engine's socket"],
+          [`${runtimeDir}/dockerd-rootless`, "which contains the Docker engine's socket"],
+          [`${runtimeDir}/podman/other.sock`, "mount the Docker engine's socket"],
+          [`${runtimeDir}/containerd/containerd.sock`, "mount the Docker engine's socket"],
+          [`${worktree}/escape-containerd`, "which contains the Docker engine's socket"],
+        ] as const) {
+          const answer = yield* createOverProxy([`${source}:/x`]);
+          expect(answer).toMatch(/^HTTP\/1\.1 403 /);
+          expect(answer).toContain(expectedText);
+        }
+        expect(engineSaw).toEqual([]);
+
+        // Unrelated XDG subdirs and the thread's own proxy socket pass through.
+        for (const allowed of [`${runtimeDir}/pulse`, binding!.socketPath]) {
+          expect(yield* createOverProxy([`${allowed}:/x`])).toContain("forwarded");
+        }
+        expect(engineSaw).toHaveLength(2);
+
+        // Start recheck with `bindRoots: ["/"]` proves engineSocket refusal for symlinked XDG,
+        // unset-XDG `/run/user/<uid>` fallback, symlinked endpoints, and relative endpoints.
+        const recordRows = (
+          resources: DockerResources.DockerResources["Service"],
+          ids: ReadonlyArray<string>,
+        ) =>
+          Effect.forEach(ids, (dockerId) =>
+            resources.record({
+              engineId: "engine-1",
+              kind: "container",
+              dockerId,
+              createdAtMs: 0,
+              owner: { kind: "thread", threadId: knownThread, projectId },
+              origin: "agent",
+              adopted: false,
+              shared: false,
+              keep: null,
+              stoppedBy: null,
+              removeAfterMs: null,
+              tags: [],
+              startChecked: false,
+              bindRoots: ["/"],
+              intermediates: [],
+              updatedAtMs: 0,
+            }),
+          );
+        const startEngine = (
+          socketPath: string,
+          bindsById: Readonly<Record<string, ReadonlyArray<string>>>,
+          sent: Array<string>,
+        ) =>
+          fakeEngine(
+            (_operation, method, path) =>
+              Effect.sync(() => {
+                sent.push(`${method} ${path}`);
+                const inspect = /^\/containers\/([^/?]+)\/json$/.exec(path);
+                if (method === "GET" && inspect !== null) {
+                  const id = inspect[1]!;
+                  const binds = bindsById[id];
+                  if (binds !== undefined) {
+                    return {
+                      status: 200,
+                      body: { Id: id, Name: `/${id.slice(0, 4)}`, HostConfig: { Binds: binds } },
+                    };
+                  }
+                }
+                return { status: method === "POST" ? 204 : 404, body: null };
+              }),
+            socketPath,
+          );
+
+        const xdgLink = `${base}/xdg-link`;
+        yield* fs.symlink(runtimeDir, xdgLink);
+        const symlinkSent: Array<string> = [];
+        const idXdgRefused = "a111".padEnd(64, "0");
+        const idXdgAllowed = "a222".padEnd(64, "0");
+        const symlinkCtx = yield* buildProxy(runtimeDir, {
+          engine: startEngine(
+            "/var/run/docker.sock",
+            {
+              [idXdgRefused]: [`${runtimeDir}/docker/containerd:/x`],
+              [idXdgAllowed]: [`${runtimeDir}/pulse:/x`],
+            },
+            symlinkSent,
+          ),
+          environment: { XDG_RUNTIME_DIR: xdgLink },
+          runtimeMode: "full-access",
+        });
+        yield* Context.get(symlinkCtx, DockerInventory.DockerInventory).acquire;
+        yield* Context.get(symlinkCtx, DockerInventory.DockerInventory).ready;
+        yield* recordRows(Context.get(symlinkCtx, DockerResources.DockerResources), [
+          idXdgRefused,
+          idXdgAllowed,
+        ]);
+        const symlinkProxy = Context.get(symlinkCtx, DockerProxy);
+        expect(
+          (yield* Effect.exit(symlinkProxy.containerAction("start", idXdgRefused, agent)))._tag,
+        ).toBe("Failure");
+        expect(yield* symlinkProxy.containerAction("start", idXdgAllowed, agent)).toBe(
+          "Started a222.",
+        );
+        expect(symlinkSent).not.toContain(`POST /containers/${idXdgRefused}/start`);
+        expect(symlinkSent).toContain(`POST /containers/${idXdgAllowed}/start`);
+
+        const linkedEndpoint = `${base}/linked-endpoint.sock`;
+        yield* fs.symlink("/run/user/9999/docker.sock", linkedEndpoint);
+        const unsetSent: Array<string> = [];
+        const idUidFallback = "b111".padEnd(64, "0");
+        const idEndpointUid = "b222".padEnd(64, "0");
+        const idUnsetAllowed = "b333".padEnd(64, "0");
+        const unsetCtx = yield* buildProxy(runtimeDir, {
+          engine: startEngine(
+            linkedEndpoint,
+            {
+              [idUidFallback]: ["/run/user/42424/docker/containerd:/x"],
+              [idEndpointUid]: ["/run/user/9999/docker/containerd:/x"],
+              [idUnsetAllowed]: [`${runtimeDir}/pulse:/x`],
+            },
+            unsetSent,
+          ),
+          environment: {},
+          runtimeMode: "full-access",
+        });
+        yield* Context.get(unsetCtx, DockerInventory.DockerInventory).acquire;
+        yield* Context.get(unsetCtx, DockerInventory.DockerInventory).ready;
+        yield* recordRows(Context.get(unsetCtx, DockerResources.DockerResources), [
+          idUidFallback,
+          idEndpointUid,
+          idUnsetAllowed,
+        ]);
+        const unsetProxy = Context.get(unsetCtx, DockerProxy);
+        expect(
+          (yield* Effect.exit(unsetProxy.containerAction("start", idUidFallback, agent)))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.exit(unsetProxy.containerAction("start", idEndpointUid, agent)))._tag,
+        ).toBe("Failure");
+        expect(yield* unsetProxy.containerAction("start", idUnsetAllowed, agent)).toBe(
+          "Started b333.",
+        );
+        expect(unsetSent).not.toContain(`POST /containers/${idUidFallback}/start`);
+        expect(unsetSent).not.toContain(`POST /containers/${idEndpointUid}/start`);
+        expect(unsetSent).toContain(`POST /containers/${idUnsetAllowed}/start`);
+
+        const relativeEndpoint = "noli-test-relative-docker.sock";
+        const resolvedRelativeEndpoint = yield* Effect.promise(() =>
+          resolveNearest(relativeEndpoint),
+        );
+        const relSent: Array<string> = [];
+        const idRelEndpoint = "c111".padEnd(64, "0");
+        const relCtx = yield* buildProxy(runtimeDir, {
+          engine: startEngine(
+            relativeEndpoint,
+            { [idRelEndpoint]: [`${resolvedRelativeEndpoint}:/d.sock`] },
+            relSent,
+          ),
+          environment: {},
+          runtimeMode: "full-access",
+        });
+        yield* Context.get(relCtx, DockerInventory.DockerInventory).acquire;
+        yield* Context.get(relCtx, DockerInventory.DockerInventory).ready;
+        yield* recordRows(Context.get(relCtx, DockerResources.DockerResources), [idRelEndpoint]);
+        expect(
+          (yield* Effect.exit(
+            Context.get(relCtx, DockerProxy).containerAction("start", idRelEndpoint, agent),
+          ))._tag,
+        ).toBe("Failure");
+        expect(relSent).not.toContain(`POST /containers/${idRelEndpoint}/start`);
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.UserId, 42424),
+        Effect.provideService(HostProcess.HomeDirectory, "/home/test-user"),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect(
+    "on macOS, probes explicit XDG_RUNTIME_DIR sockets without expanding Linux runtime dirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const xdgDir = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-docker-mac-xdg-" }),
+        );
+        const idXdgRoot = "d111".padEnd(64, "0");
+        const idXdgDockerSock = "d222".padEnd(64, "0");
+        const idXdgPodmanDir = "d333".padEnd(64, "0");
+        const idXdgPodmanOther = "d444".padEnd(64, "0");
+        const idRunUserSock = "d555".padEnd(64, "0");
+        const idRunUserRoot = "d666".padEnd(64, "0");
+        const idRunUserContainerd = "d777".padEnd(64, "0");
+        const bindsById: Readonly<Record<string, ReadonlyArray<string>>> = {
+          [idXdgRoot]: [`${xdgDir}:/x`],
+          [idXdgDockerSock]: [`${xdgDir}/docker.sock:/x`],
+          [idXdgPodmanDir]: [`${xdgDir}/podman:/x`],
+          [idXdgPodmanOther]: [`${xdgDir}/podman/other.sock:/x`],
+          [idRunUserSock]: ["/run/user/1000/docker.sock:/x"],
+          [idRunUserRoot]: ["/run/user/1000:/x"],
+          [idRunUserContainerd]: ["/run/user/1000/docker/containerd:/x"],
+        };
+        const makeStartProxy = (socketPath: string, sent: Array<string>) =>
+          Effect.gen(function* () {
+            const engine = fakeEngine(
+              (_operation, method, path) =>
+                Effect.sync(() => {
+                  sent.push(`${method} ${path}`);
+                  const inspect = /^\/containers\/([^/?]+)\/json$/.exec(path);
+                  if (method === "GET" && inspect !== null) {
+                    const id = inspect[1]!;
+                    const binds = bindsById[id];
+                    if (binds !== undefined) {
+                      return {
+                        status: 200,
+                        body: { Id: id, Name: `/${id.slice(0, 4)}`, HostConfig: { Binds: binds } },
+                      };
+                    }
+                  }
+                  return { status: method === "POST" ? 204 : 404, body: null };
+                }),
+              socketPath,
+            );
+            const context = yield* buildProxy(xdgDir, {
+              engine,
+              environment: { XDG_RUNTIME_DIR: xdgDir },
+              runtimeMode: "full-access",
+            });
+            const inventory = Context.get(context, DockerInventory.DockerInventory);
+            const resources = Context.get(context, DockerResources.DockerResources);
+            yield* inventory.acquire;
+            yield* inventory.ready;
+            for (const dockerId of Object.keys(bindsById)) {
+              yield* resources.record({
+                engineId: "engine-1",
+                kind: "container",
+                dockerId,
+                createdAtMs: 0,
+                owner: { kind: "thread", threadId: knownThread, projectId },
+                origin: "agent",
+                adopted: false,
+                shared: false,
+                keep: null,
+                stoppedBy: null,
+                removeAfterMs: null,
+                tags: [],
+                startChecked: false,
+                bindRoots: ["/"],
+                intermediates: [],
+                updatedAtMs: 0,
+              });
+            }
+            return Context.get(context, DockerProxy);
+          });
+
+        const sent: Array<string> = [];
+        const proxy = yield* makeStartProxy("/var/run/docker.sock", sent);
+        // No socket files exist under XDG_RUNTIME_DIR yet, so mounting XDG_RUNTIME_DIR is not refused.
+        expect(yield* proxy.containerAction("start", idXdgRoot, agent)).toBe("Started d111.");
+        expect(yield* proxy.containerAction("start", idXdgPodmanDir, agent)).toBe("Started d333.");
+
+        // Once XDG_RUNTIME_DIR/docker.sock exists, both it and XDG_RUNTIME_DIR are refused.
+        yield* fs.writeFileString(`${xdgDir}/docker.sock`, "");
+        expect(
+          (yield* Effect.exit(proxy.containerAction("start", idXdgDockerSock, agent)))._tag,
+        ).toBe("Failure");
+        expect((yield* Effect.exit(proxy.containerAction("start", idXdgRoot, agent)))._tag).toBe(
+          "Failure",
+        );
+
+        // Once XDG_RUNTIME_DIR/podman/podman.sock exists, both podman dir and sibling sockets are refused.
+        yield* fs.makeDirectory(`${xdgDir}/podman`, { recursive: true });
+        yield* fs.writeFileString(`${xdgDir}/podman/podman.sock`, "");
+        expect(
+          (yield* Effect.exit(proxy.containerAction("start", idXdgPodmanDir, agent)))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.exit(proxy.containerAction("start", idXdgPodmanOther, agent)))._tag,
+        ).toBe("Failure");
+        expect(sent).not.toContain(`POST /containers/${idXdgDockerSock}/start`);
+        expect(sent).not.toContain(`POST /containers/${idXdgPodmanOther}/start`);
+        expect(
+          sent.filter((line) => line === `POST /containers/${idXdgPodmanDir}/start`),
+        ).toHaveLength(1);
+
+        // An endpoint under /run/user/<uid> refuses itself and its ancestor, without Linux dir expansion.
+        const runUserSent: Array<string> = [];
+        const runUserProxy = yield* makeStartProxy("/run/user/1000/docker.sock", runUserSent);
+        expect(
+          (yield* Effect.exit(runUserProxy.containerAction("start", idRunUserSock, agent)))._tag,
+        ).toBe("Failure");
+        expect(
+          (yield* Effect.exit(runUserProxy.containerAction("start", idRunUserRoot, agent)))._tag,
+        ).toBe("Failure");
+        expect(yield* runUserProxy.containerAction("start", idRunUserContainerd, agent)).toBe(
+          "Started d777.",
+        );
+        expect(runUserSent).not.toContain(`POST /containers/${idRunUserSock}/start`);
+        expect(runUserSent).not.toContain(`POST /containers/${idRunUserRoot}/start`);
+        expect(runUserSent).toContain(`POST /containers/${idRunUserContainerd}/start`);
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.UserId, 1000),
         Effect.provideService(HostProcess.HomeDirectory, "/Users/test-user"),
         Effect.scoped,
       ),

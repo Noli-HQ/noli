@@ -147,6 +147,162 @@ describe("DockerPolicy.evaluateContainerCreate", () => {
     }
   });
 
+  it("refuses rootless runtime socket directories under XDG_RUNTIME_DIR without blocking unrelated siblings", () => {
+    const sockets = new Set(
+      DockerPolicy.dockerEngineSocketPaths({
+        home: "/home/me",
+        endpointSocket: "/var/run/docker.sock",
+        discovered: [],
+        runtimeDirs: ["/run/user/1000/", "", "relative/dir", "/", "///", "/tmp/.."],
+      }),
+    );
+    const lenient = context({
+      rules: { ...rules, bindMounts: "allow" },
+      engineSockets: sockets,
+    });
+    for (const source of [
+      "/run/user/1000",
+      "/var/run/user/1000/docker/containerd",
+      "/run/user/1000/docker",
+      "/run/user/1000/docker/containerd",
+      "/run/user/1000/docker/containerd/containerd.sock",
+      "/run/user/1000/docker/containerd/containerd.sock.ttrpc",
+      "/run/user/1000/dockerd-rootless",
+      "/run/user/1000/dockerd-rootless/api.sock",
+      "/run/user/1000/podman",
+      "/run/user/1000/podman/podman.sock",
+      "/run/user/1000/podman/api.sock",
+      "/run/user/1000/containerd",
+      "/run/user/1000/containerd/containerd.sock",
+      "/run/user/1000/containerd-rootless",
+      "/run/user/1000/containerd-rootless/api.sock",
+      "/home/me/.docker/run/docker/containerd",
+      "/home/me/.docker/run/docker/containerd/containerd.sock",
+      "/home/me/.docker/run/dockerd-rootless",
+      "/home/me/.docker/run/dockerd-rootless/api.sock",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), lenient),
+      ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+    }
+    // Paired socket directories report folder wording; leaf/child sockets report socket wording.
+    for (const dir of [
+      "/run/docker/containerd",
+      "/run/user/1000/docker",
+      "/run/user/1000/docker/containerd",
+      "/run/user/1000/dockerd-rootless",
+      "/run/user/1000/podman",
+      "/run/user/1000/containerd",
+      "/run/user/1000/containerd-rootless",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${dir}:/x`] }), lenient),
+      ).toMatchObject({
+        kind: "refuse",
+        findings: [
+          {
+            rule: "engineSocket",
+            detail: `mount ${dir}, which contains the Docker engine's socket`,
+          },
+        ],
+      });
+    }
+    for (const sock of [
+      "/run/user/1000/docker/containerd/containerd.sock",
+      "/run/user/1000/docker/containerd/containerd.sock.ttrpc",
+      "/run/user/1000/podman/api.sock",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${sock}:/x`] }), lenient),
+      ).toMatchObject({
+        kind: "refuse",
+        findings: [{ rule: "engineSocket", detail: `mount the Docker engine's socket ${sock}` }],
+      });
+    }
+    // Strict-ancestor folder wording must not depend on Set insertion order.
+    const dirFirst = context({
+      rules: { ...rules, bindMounts: "allow" },
+      engineSockets: new Set([
+        "/run/user/1000/docker/containerd",
+        "/run/user/1000/docker/containerd/containerd.sock",
+      ]),
+    });
+    const sockFirst = context({
+      rules: { ...rules, bindMounts: "allow" },
+      engineSockets: new Set([
+        "/run/user/1000/docker/containerd/containerd.sock",
+        "/run/user/1000/docker/containerd",
+      ]),
+    });
+    for (const ordered of [dirFirst, sockFirst]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(
+          create({ Binds: ["/run/user/1000/docker/containerd:/x"] }),
+          ordered,
+        ),
+      ).toMatchObject({
+        kind: "refuse",
+        findings: [
+          {
+            rule: "engineSocket",
+            detail:
+              "mount /run/user/1000/docker/containerd, which contains the Docker engine's socket",
+          },
+        ],
+      });
+    }
+    // Invalid runtimeDirs never synthesize root-level directories, and unrelated XDG siblings stay allowed.
+    for (const source of [
+      "/docker",
+      "/podman",
+      "/run/user/1000/pulse",
+      "/run/user/1000/wayland-0",
+      "/run/user/1000/bus",
+      "/run/user/1000/docker-custom",
+      "/run/user/1000/podman-other",
+      "/run/user/1000/noli-ab/d/thread.sock",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), lenient).kind,
+      ).toBe("allow");
+    }
+  });
+
+  it("validates runtimeDirs and extracts /run/user/<uid> without guessing siblings for custom endpoints", () => {
+    expect(DockerPolicy.normalizeRuntimeDir("/run/user/1000/")).toBe("/run/user/1000");
+    for (const invalid of [null, undefined, "", "relative/dir", "/", "///", "/tmp/.."]) {
+      expect(DockerPolicy.normalizeRuntimeDir(invalid)).toBeNull();
+    }
+    expect(DockerPolicy.runUserRuntimeDir("/run/user/1000/docker.sock")).toBe("/run/user/1000");
+    expect(DockerPolicy.runUserRuntimeDir("/var/run/user/1000/podman/podman.sock")).toBe(
+      "/run/user/1000",
+    );
+    expect(DockerPolicy.runUserRuntimeDir("/run/user/1000foo/docker.sock")).toBeNull();
+    expect(DockerPolicy.runUserRuntimeDir("/srv/docker.sock")).toBeNull();
+    expect(DockerPolicy.runUserRuntimeDir("relative/run/user/1000/docker.sock")).toBeNull();
+
+    // Custom endpoints outside /run/user/<uid> refuse themselves without blocking neighbor folders.
+    const custom = context({
+      rules: { ...rules, bindMounts: "allow" },
+      engineSockets: new Set(
+        DockerPolicy.dockerEngineSocketPaths({
+          home: "/home/me",
+          endpointSocket: "/srv/docker.sock",
+          discovered: ["/home/me/docker.sock"],
+        }),
+      ),
+    });
+    expect(
+      DockerPolicy.evaluateContainerCreate(create({ Binds: ["/srv/docker.sock:/x"] }), custom),
+    ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+    expect(
+      DockerPolicy.evaluateContainerCreate(create({ Binds: ["/srv/docker:/x"] }), custom).kind,
+    ).toBe("allow");
+    expect(
+      DockerPolicy.evaluateContainerCreate(create({ Binds: ["/home/me/docker:/x"] }), custom).kind,
+    ).toBe("allow");
+  });
+
   it("strips Docker Desktop /host_mnt prefixes on macOS for both create checks and start rechecks", () => {
     const mac = context({
       darwinHost: true,
