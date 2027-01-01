@@ -9,6 +9,7 @@ import {
   type ProviderTurnId,
 } from "@noli/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@noli/contracts/chatAttachment";
+import { CONTAINER_ENGINE_UNAVAILABLE_PREFIX } from "@noli/contracts/containers";
 import {
   WORKSPACE_MISSING_ERROR_CODE,
   missingWorkspaceMessage,
@@ -322,14 +323,36 @@ const SIGN_IN_WARNING_INTERVAL_MS = 10 * 60 * 1000;
 const SIGN_IN_REQUIRED_MESSAGE =
   "This account isn't signed in on this machine. Sign in to it in Settings → Providers.";
 
+const isContainerStartError = (error: unknown): boolean => {
+  let current = error;
+  for (let depth = 0; depth < 12 && typeof current === "object" && current !== null; depth += 1) {
+    if (
+      Predicate.isTagged(current, "ContainerEngineUnavailable") ||
+      Predicate.isTagged(current, "ContainerConfinementError")
+    ) {
+      return true;
+    }
+    if (
+      "message" in current &&
+      typeof current.message === "string" &&
+      current.message.includes(CONTAINER_ENGINE_UNAVAILABLE_PREFIX)
+    ) {
+      return true;
+    }
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+};
+
 /**
  * Why a turn failed to start, as fallback reads it. Only a provider session that would not open
- * says anything about the account; a failure inside Noli would fail the same way anywhere, so it
- * stays `other` and the turn does not move.
+ * says anything about the account; a failure inside Noli (including container engine downtime or
+ * confinement refusal) would fail the same way anywhere, so it stays `other` and never moves.
  */
 export const startFailureReason = (
   error: unknown,
 ): OrchestrationV2ProviderFailureReason | undefined => {
+  if (isContainerStartError(error)) return "other";
   let current = error;
   for (let depth = 0; depth < 8 && typeof current === "object" && current !== null; depth += 1) {
     if (isProviderAdapterOpenSessionError(current)) {
@@ -1806,7 +1829,9 @@ export const layer: Layer.Layer<
           isProviderAdapterOpenSessionError(failure.cause) &&
           failure.cause.requiresSignIn === true;
         const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
-        if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
+        const containerFailure = isContainerStartError(failure);
+        if (input.willRetry === true && !requiresSignIn && !workspaceMissing && !containerFailure)
+          return yield* failure;
         // A missing workspace has its own recovery; any account would find it missing too.
         const reason = workspaceMissing ? undefined : startFailureReason(failure);
         const nowMs = yield* Clock.currentTimeMillis;

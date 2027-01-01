@@ -3,6 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import * as HostProcess from "@noli/shared/HostProcess";
+
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -21,9 +23,17 @@ export interface HostSpawnInspection {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }
 
-const isWithinRoot = (candidate: string, root: string): boolean => {
-  const normCandidate = NodePath.resolve(candidate);
-  const normRoot = NodePath.resolve(root);
+const isCaseInsensitivePlatform = (platform: NodeJS.Platform): boolean =>
+  platform === "darwin" || platform === "win32";
+
+const normalizeForCompare = (value: string, caseInsensitive: boolean): string => {
+  const resolved = NodePath.resolve(value);
+  return caseInsensitive ? resolved.toLowerCase() : resolved;
+};
+
+const isWithinRoot = (candidate: string, root: string, caseInsensitive: boolean): boolean => {
+  const normCandidate = normalizeForCompare(candidate, caseInsensitive);
+  const normRoot = normalizeForCompare(root, caseInsensitive);
   if (normCandidate === normRoot) return true;
   const prefix = normRoot.endsWith(NodePath.sep) ? normRoot : `${normRoot}${NodePath.sep}`;
   return normCandidate.startsWith(prefix);
@@ -50,32 +60,48 @@ async function resolveNearestRealpath(targetPath: string): Promise<string> {
   }
 }
 
+const looksPathShaped = (value: string): boolean =>
+  value.includes("/") || value.includes("\\") || value === ".." || value.startsWith(".");
+
 const extractCandidatePaths = (spec: HostSpawnInspection): ReadonlyArray<string> => {
   const candidates: Array<string> = [];
-  const baseDir = spec.cwd !== undefined ? NodePath.resolve(spec.cwd) : undefined;
+  const baseDir = spec.cwd !== undefined ? NodePath.resolve(spec.cwd) : process.cwd();
   const pushPath = (raw: string | undefined) => {
     if (raw === undefined || raw.length === 0) return;
     if (NodePath.isAbsolute(raw)) {
       candidates.push(raw);
-    } else if (baseDir !== undefined) {
+    } else {
       candidates.push(NodePath.resolve(baseDir, raw));
     }
   };
 
-  if (baseDir !== undefined) candidates.push(baseDir);
+  if (spec.cwd !== undefined) candidates.push(baseDir);
 
   if (spec.env !== undefined) {
-    pushPath(spec.env.GIT_DIR);
-    pushPath(spec.env.GIT_WORK_TREE);
-    pushPath(spec.env.GIT_COMMON_DIR);
+    for (const key of [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_COMMON_DIR",
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_CONFIG_GLOBAL",
+    ] as const) {
+      pushPath(spec.env[key]);
+    }
+    const alternates = spec.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    if (alternates !== undefined && alternates.length > 0) {
+      for (const part of alternates.split(NodePath.delimiter)) {
+        pushPath(part);
+      }
+    }
   }
 
-  // Executable path targeting a confined worktree (e.g., `/worktree/node_modules/.bin/foo` or `./script.sh`).
-  if (spec.command.includes("/") || spec.command.includes("\\")) {
+  // Executable path targeting a confined worktree (absolute or relative).
+  if (looksPathShaped(spec.command)) {
     pushPath(spec.command);
   }
 
-  // Inspect git flags (`git -C <dir>`, `--git-dir=<dir>`, `--work-tree=<dir>`) and path-shaped arguments.
+  // Inspect git flags (`-C`, `--git-dir`, `--work-tree`), `--flag=path`, and path-shaped arguments.
   for (let i = 0; i < spec.args.length; i++) {
     const arg = spec.args[i]!;
     if (arg === "-C" || arg === "--git-dir" || arg === "--work-tree") {
@@ -83,20 +109,18 @@ const extractCandidatePaths = (spec: HostSpawnInspection): ReadonlyArray<string>
       i++;
       continue;
     }
-    if (arg.startsWith("--git-dir=")) {
-      pushPath(arg.slice("--git-dir=".length));
-      continue;
-    }
-    if (arg.startsWith("--work-tree=")) {
-      pushPath(arg.slice("--work-tree=".length));
-      continue;
-    }
     if (arg.startsWith("-C") && arg.length > 2) {
       pushPath(arg.slice(2));
       continue;
     }
-    if (NodePath.isAbsolute(arg)) {
-      candidates.push(arg);
+    const eqIndex = arg.indexOf("=");
+    if (arg.startsWith("-") && eqIndex > 0) {
+      const value = arg.slice(eqIndex + 1);
+      if (looksPathShaped(value)) pushPath(value);
+      continue;
+    }
+    if (NodePath.isAbsolute(arg) || looksPathShaped(arg)) {
+      pushPath(arg);
     }
   }
 
@@ -143,16 +167,35 @@ function resolveNearestRealpathSync(targetPath: string): string {
 }
 
 /**
+ * Synchronous O(1)-when-empty check for host file/worker entry points to refuse accessing a
+ * confined container worktree in M1. Resolves nearest existing realpath so symlinks are caught.
+ */
+export function isInsideConfinedWorktree(targetPath: string): boolean {
+  const roots = currentConfinedWorktreeRoots();
+  if (roots.size === 0) return false;
+  const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
+  for (const root of roots) {
+    if (isWithinRoot(targetPath, root, caseInsensitive)) return true;
+  }
+  const real = resolveNearestRealpathSync(targetPath);
+  for (const root of roots) {
+    if (isWithinRoot(real, root, caseInsensitive)) return true;
+  }
+  return false;
+}
+
+/**
  * Synchronous guard for host spawn entry points outside Effect's ChildProcessSpawner
  * (e.g. `SpawnWorker.spawnPiped`). Zero I/O when no confined container worktrees are active.
  */
 export function assertHostSpawnAllowedSync(spec: HostSpawnInspection): void {
   const roots = currentConfinedWorktreeRoots();
   if (roots.size === 0) return;
+  const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
   const candidates = extractCandidatePaths(spec);
   for (const candidate of candidates) {
     for (const root of roots) {
-      if (isWithinRoot(candidate, root)) {
+      if (isWithinRoot(candidate, root, caseInsensitive)) {
         throw new Error(
           `Host subprocess "${spec.command}" refused: "${candidate}" is inside a confined container worktree.`,
         );
@@ -160,7 +203,7 @@ export function assertHostSpawnAllowedSync(spec: HostSpawnInspection): void {
     }
     const real = resolveNearestRealpathSync(candidate);
     for (const root of roots) {
-      if (isWithinRoot(real, root)) {
+      if (isWithinRoot(real, root, caseInsensitive)) {
         throw new Error(
           `Host subprocess "${spec.command}" refused: "${real}" is inside a confined container worktree.`,
         );
@@ -169,16 +212,16 @@ export function assertHostSpawnAllowedSync(spec: HostSpawnInspection): void {
   }
 }
 
-const makeWithRoots = (getRoots: () => ReadonlySet<string>) => {
+const makeWithRoots = (getRoots: () => ReadonlySet<string>, caseInsensitive: boolean) => {
   const findMatchedWorktree = Effect.fnUntraced(function* (candidate: string) {
     const roots = getRoots();
     if (roots.size === 0) return null;
     for (const root of roots) {
-      if (isWithinRoot(candidate, root)) return candidate;
+      if (isWithinRoot(candidate, root, caseInsensitive)) return candidate;
     }
     const real = yield* Effect.promise(() => resolveNearestRealpath(candidate));
     for (const root of roots) {
-      if (isWithinRoot(real, root)) return real;
+      if (isWithinRoot(real, root, caseInsensitive)) return real;
     }
     return null;
   });
@@ -210,14 +253,18 @@ const makeWithRoots = (getRoots: () => ReadonlySet<string>) => {
 
 const make = Effect.gen(function* () {
   const store = yield* ContainerStore.ContainerStore;
-  return makeWithRoots(() => store.confinedWorktreeRoots());
+  const platform = yield* HostProcess.Platform;
+  return makeWithRoots(() => store.confinedWorktreeRoots(), isCaseInsensitivePlatform(platform));
 });
 
 export const layer = Layer.effect(ContainerSpawnGuard, make);
 
 /** Reads the process-wide registry updated by ContainerStore, with zero SQLite dependency. */
-export const layerGlobal = Layer.sync(ContainerSpawnGuard, () =>
-  makeWithRoots(currentConfinedWorktreeRoots),
+export const layerGlobal = Layer.effect(
+  ContainerSpawnGuard,
+  Effect.map(HostProcess.Platform, (platform) =>
+    makeWithRoots(currentConfinedWorktreeRoots, isCaseInsensitivePlatform(platform)),
+  ),
 );
 
 export const layerNoop = Layer.succeed(

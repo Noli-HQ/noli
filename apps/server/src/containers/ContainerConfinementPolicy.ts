@@ -11,27 +11,35 @@ export const CONTAINER_CONFINEMENT_HEADER = "noli-confinement";
 
 /**
  * Default-deny M1 MCP tool allowlist for confined container threads.
- * Every tool absent from this set — including Docker, project mutation, MCP config, host scripts,
+ * Cross-thread/project listing and search, Docker, project mutations, MCP config, host scripts,
  * scheduled tasks, workflows, previews, devices, attachments, secret requests, forge, and thread
- * launch — is refused even when the thread runs in `full-access` mode.
+ * launch are all refused even when the thread runs in `full-access` mode.
  */
 export const CONTAINER_M1_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
   "tool_search",
   "tool_call",
   "noli_submit_output",
   "send_to_user",
-  "noli_thread_list",
   "noli_thread_read",
-  "noli_thread_search",
   "noli_thread_organize",
   "noli_queue",
   "noli_pending_request",
-  "noli_project_list",
-  "noli_project_read",
   "noli_environment_read",
   "noli_model_roles",
   "orchestrator_capabilities",
   "noli_theme_read",
+]);
+
+/**
+ * Allowlisted tools whose parameters accept a `threadId`: for confined callers they MUST only
+ * target the calling container thread itself so a confined agent can never read, queue, steer,
+ * settle, or answer pending requests on an unconfined host thread.
+ */
+export const CONTAINER_SELF_THREAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "noli_thread_read",
+  "noli_thread_organize",
+  "noli_queue",
+  "noli_pending_request",
 ]);
 
 export const isMcpToolAllowedForConfinement = (
@@ -51,6 +59,55 @@ export const assertMcpToolAllowedForConfinement = (
           message: `Tool ${toolName} is not permitted for confined container threads.`,
         }),
       );
+
+/**
+ * Enforces self-thread scoping for allowlisted thread tools when the caller is confined.
+ * Fails closed if no calling thread identity is present or if any targeted thread differs.
+ */
+export const assertConfinedMcpParams = (
+  scope: {
+    readonly confinement?: ContainerConfinement | undefined;
+    readonly thread?: { readonly threadId: string } | undefined;
+  },
+  toolName: string,
+  params: unknown,
+): Effect.Effect<void, OrchestratorMcpFailure> => {
+  if (scope.confinement !== "container") return Effect.void;
+  if (!CONTAINER_SELF_THREAD_ONLY_TOOLS.has(toolName)) return Effect.void;
+  const selfThreadId = scope.thread?.threadId;
+  if (selfThreadId === undefined) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Tool ${toolName} requires the calling confined thread identity.`,
+      }),
+    );
+  }
+  if (typeof params !== "object" || params === null) return Effect.void;
+  const rec = params as Record<string, unknown>;
+  const targetThreadId = typeof rec.threadId === "string" ? rec.threadId : undefined;
+  if (targetThreadId !== undefined && targetThreadId !== selfThreadId) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Confined container thread ${selfThreadId} cannot target another thread (${targetThreadId}) with ${toolName}.`,
+      }),
+    );
+  }
+  if (Array.isArray(rec.threadIds)) {
+    for (const candidate of rec.threadIds) {
+      if (typeof candidate === "string" && candidate !== selfThreadId) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Confined container thread ${selfThreadId} cannot target another thread (${candidate}) with ${toolName}.`,
+          }),
+        );
+      }
+    }
+  }
+  return Effect.void;
+};
 
 /**
  * Monotonic confinement rule: confinement can tighten (`host -> container`), never relax

@@ -23,7 +23,10 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ProviderContinuationRequests from "@noli/provider-core/server/ProviderContinuationRequests";
-import { assertMcpToolAllowedForConfinement } from "../containers/ContainerConfinementPolicy.ts";
+import {
+  assertConfinedMcpParams,
+  assertMcpToolAllowedForConfinement,
+} from "../containers/ContainerConfinementPolicy.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ToolFailures from "./ToolFailures.ts";
 import {
@@ -530,11 +533,15 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         return forwarded === undefined ? result : yield* forwarded(params, target, result);
       });
   }
-  // Enforce default-deny container confinement across every toolkit and record failure codes.
+  // Enforce default-deny container confinement and self-thread scoping across every toolkit.
   for (const [name, handle] of Object.entries(handlers)) {
     handlers[name] = (params: unknown) =>
       McpInvocationContext.McpInvocationContext.pipe(
-        Effect.flatMap((scope) => assertMcpToolAllowedForConfinement(scope.confinement, name)),
+        Effect.flatMap((scope) =>
+          assertMcpToolAllowedForConfinement(scope.confinement, name).pipe(
+            Effect.andThen(assertConfinedMcpParams(scope, name, params)),
+          ),
+        ),
         Effect.andThen(
           (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
             params,

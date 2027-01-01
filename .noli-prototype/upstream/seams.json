@@ -230,13 +230,28 @@
   },
   {
     "file": "apps/server/src/server.ts",
-    "symbol": "ContainerIngress.ContainerIngress, NoliServerLayers.layerContainerTransport, NoliServerLayers.layerContainerGuardedSpawner, NoliServerLayers.layerContainers, NoliServerLayers.layerContainerReconcilerStartup",
-    "purpose": "Attach ContainerIngress to HTTP, wrap host ChildProcessSpawner with ContainerSpawnGuard, and provide M1 container services and startup reconciliation"
+    "symbol": "ContainerIngress.ContainerIngress, ContainerIngress.layerIngressGate, NoliServerLayers.layerContainerTransport, NoliServerLayers.layerContainerGuardedSpawner, NoliServerLayers.layerContainers, NoliServerLayers.layerContainerReconcilerStartup",
+    "purpose": "Attach ContainerIngress to HTTP with a /mcp-only global gate, wrap host ChildProcessSpawner with ContainerSpawnGuard, and provide M1 container services and startup reconciliation"
   },
   {
     "file": "apps/server/src/process/SpawnWorker.ts",
     "symbol": "assertHostSpawnAllowedSync",
     "purpose": "Refuse direct Windows/SpawnWorker host subprocesses targeting a confined container worktree"
+  },
+  {
+    "file": "apps/server/src/process/launchedChild.ts",
+    "symbol": "assertHostSpawnAllowedSync",
+    "purpose": "Refuse direct spawnNative host subprocesses targeting a confined container worktree"
+  },
+  {
+    "file": "apps/server/src/terminal/NodePtyAdapter.ts",
+    "symbol": "assertHostSpawnAllowedSync",
+    "purpose": "Disable host PTY shells inside confined container worktrees in M1"
+  },
+  {
+    "file": "apps/server/src/workspace/WorkspaceFileSystem.ts",
+    "symbol": "isInsideConfinedWorktree",
+    "purpose": "Disable host workspace file reads, writes, and metadata probes on confined container worktrees in M1"
   },
   {
     "file": "apps/server/src/mcp/McpInvocationContext.ts",
@@ -245,8 +260,13 @@
   },
   {
     "file": "apps/server/src/mcp/McpToolAccess.ts",
-    "symbol": "assertMcpToolAllowedForConfinement",
-    "purpose": "Default-deny MCP tools outside the M1 container allowlist across every toolkit"
+    "symbol": "assertMcpToolAllowedForConfinement, assertConfinedMcpParams",
+    "purpose": "Default-deny MCP tools outside the M1 container allowlist and enforce self-thread scoping across every toolkit"
+  },
+  {
+    "file": "apps/server/src/mcp/McpGatewayHttp.ts",
+    "symbol": "ContainerIngress.ContainerIngress",
+    "purpose": "Refuse /mcp/up gateway requests arriving from ContainerIngress sockets"
   },
   {
     "file": "apps/server/src/mcp/McpHttpServer.ts",
@@ -269,9 +289,24 @@
     "purpose": "Send Noli-Confinement header on forwarded Mesh MCP calls"
   },
   {
+    "file": "apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts",
+    "symbol": "ContainerStore.ContainerStore, ContainerConfinementError",
+    "purpose": "Fail closed when a non-Claude driver attempts to open a session on a confined container thread in M1"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
+    "symbol": "CONTAINER_ENGINE_UNAVAILABLE_PREFIX, isContainerStartError",
+    "purpose": "Classify ContainerEngineUnavailable and ContainerConfinementError as non-fallback 'other' so confined turns never fail over to host or another account"
+  },
+  {
+    "file": "packages/provider-core/src/server/failure.ts",
+    "symbol": "ContainerEngineUnavailable, ContainerConfinementError",
+    "purpose": "Surface curated container unavailability and confinement error messages directly to the user"
+  },
+  {
     "file": "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
-    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch",
-    "purpose": "Launch confined Claude Code threads through noli-container-broker exec-stdio with host-only credentials and no host stdio MCP"
+    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch, ContainerStore.ContainerStore, isInsideConfinedWorktree",
+    "purpose": "Launch confined Claude Code threads through noli-container-broker exec-stdio with host-only credentials, fail closed if container launch is absent, keep refreshed tokens off container stdin, and disable host history workers on confined worktrees"
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/claudeFailureReason.ts",

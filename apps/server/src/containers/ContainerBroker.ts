@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- supervises the Go container broker daemon over an owner-only Unix socket / pipe.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
@@ -13,8 +14,10 @@ import {
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
@@ -23,6 +26,8 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 
 const RPC_TIMEOUT_MS = 15_000;
 const STARTUP_WAIT_MS = 5_000;
+const STOP_GRACE = Duration.seconds(3);
+const STOP_KILL_WAIT = Duration.seconds(1);
 
 interface BrokerControlRequest {
   readonly op: string;
@@ -57,6 +62,7 @@ export interface BrokerAttachInput {
 
 export interface BrokerAttachResult {
   readonly ok: boolean;
+  readonly caPem?: string | undefined;
   readonly bridgeVersion?: string | undefined;
   readonly tainted: boolean;
   readonly taintReason?: ContainerTaintReason | undefined;
@@ -67,6 +73,33 @@ export interface ExecStdioSpec {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
 }
+
+export const buildExecStdioSpec = (input: {
+  readonly brokerBin: string;
+  readonly controlSocketPath: string;
+  readonly threadId: ThreadId;
+  readonly user: string;
+  readonly workingDir: string;
+  readonly env: ReadonlyArray<string>;
+  readonly cmd: ReadonlyArray<string>;
+}): ExecStdioSpec => {
+  const args: Array<string> = [
+    "exec-stdio",
+    "--control",
+    input.controlSocketPath,
+    "--thread",
+    input.threadId,
+    "--user",
+    input.user,
+    "--workdir",
+    input.workingDir,
+  ];
+  for (const pair of input.env) {
+    args.push("--env", pair);
+  }
+  args.push("--", ...input.cmd);
+  return { command: input.brokerBin, args };
+};
 
 export class ContainerBroker extends Context.Service<
   ContainerBroker,
@@ -102,6 +135,21 @@ const toTaintReason = (raw: string | undefined): ContainerTaintReason | undefine
   if (raw === "port_squat" || raw === "version_mismatch" || raw === "bridge_error") return raw;
   return undefined;
 };
+
+const signalChild = (
+  proc: NodeChildProcess.ChildProcess,
+  sig: NodeJS.Signals,
+): Effect.Effect<void> =>
+  Effect.sync(() => {
+    try {
+      proc.kill(sig);
+    } catch {
+      // Child already exited.
+    }
+  });
+
+const awaitExitWithin = (exited: Promise<void>, timeout: Duration.Input): Effect.Effect<boolean> =>
+  Effect.promise(() => exited).pipe(Effect.timeoutOption(timeout), Effect.map(Option.isSome));
 
 const sendControlRpc = (
   socketAddress: string,
@@ -149,22 +197,35 @@ const make = Effect.gen(function* () {
   const startupLock = Semaphore.makeUnsafe(1);
 
   let child: NodeChildProcess.ChildProcess | null = null;
+  let childExit: Promise<void> | null = null;
   let activeDockerEndpoint: string | null = null;
 
-  const stopChild = () => {
+  // Wait for the previous broker to exit before spawning a replacement so its deferred
+  // `os.Remove(controlSocket)` cannot unlink the new broker's socket.
+  const stopChildAndWait = Effect.fnUntraced(function* () {
     const current = child;
+    const exited = childExit;
     child = null;
+    childExit = null;
     activeDockerEndpoint = null;
-    if (current !== null && current.exitCode === null) {
+    if (current === null) return;
+    if (current.exitCode === null && current.signalCode === null) {
       current.stdin?.end();
-      current.kill("SIGTERM");
+      yield* signalChild(current, "SIGTERM");
     }
-  };
+    if (exited === null) return;
+    const stopped = yield* awaitExitWithin(exited, STOP_GRACE);
+    if (!stopped && current.exitCode === null && current.signalCode === null) {
+      yield* signalChild(current, "SIGKILL");
+      yield* awaitExitWithin(exited, STOP_KILL_WAIT);
+    }
+  });
 
-  yield* Effect.addFinalizer(() => Effect.sync(stopChild));
+  yield* Effect.addFinalizer(() => stopChildAndWait());
 
   const resolveBrokerBinary = Effect.fnUntraced(function* () {
     const exeName = platform === "win32" ? "noli-container-broker.exe" : "noli-container-broker";
+    const accessMode = platform === "win32" ? NodeFS.constants.F_OK : NodeFS.constants.X_OK;
     const candidates = [
       env.NOLI_CONTAINER_BROKER_BIN?.trim(),
       config.meshHelperPath
@@ -175,7 +236,7 @@ const make = Effect.gen(function* () {
 
     for (const candidate of candidates) {
       const ok = yield* Effect.promise(() =>
-        NodeFSP.access(candidate)
+        NodeFSP.access(candidate, accessMode)
           .then(() => true)
           .catch(() => false),
       );
@@ -183,7 +244,7 @@ const make = Effect.gen(function* () {
     }
     return yield* new ContainerEngineUnavailable({
       reason:
-        "noli-container-broker binary was not found. Build or stage noli-container-broker (or set NOLI_CONTAINER_BROKER_BIN).",
+        "Executable noli-container-broker binary was not found. Build or stage noli-container-broker (or set NOLI_CONTAINER_BROKER_BIN).",
     });
   });
 
@@ -216,9 +277,9 @@ const make = Effect.gen(function* () {
         if (child !== null && child.exitCode === null && activeDockerEndpoint === dockerEndpoint) {
           const pinged = yield* rpc({ op: "ping" }).pipe(Effect.orElseSucceed(() => null));
           if (pinged?.ok === true) return binPath;
-          stopChild();
+          yield* stopChildAndWait();
         } else if (child !== null) {
-          stopChild();
+          yield* stopChildAndWait();
         }
 
         const ingressAddr = yield* meshEndpointAddress(paths.ingressSocketPath).pipe(
@@ -242,21 +303,45 @@ const make = Effect.gen(function* () {
           },
         );
         let stderrTail = "";
+        const spawnState: { error: Error | null } = { error: null };
+        let resolveExit!: () => void;
+        const exitPromise = new Promise<void>((resolve) => {
+          resolveExit = resolve;
+        });
         proc.stderr?.on("data", (chunk: Buffer) => {
           stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
+        });
+        proc.once("error", (err) => {
+          spawnState.error = err;
+          if (child === proc) {
+            child = null;
+            childExit = null;
+            activeDockerEndpoint = null;
+          }
+          resolveExit();
         });
         proc.once("exit", () => {
           if (child === proc) {
             child = null;
+            childExit = null;
             activeDockerEndpoint = null;
           }
+          resolveExit();
         });
         child = proc;
+        childExit = exitPromise;
         activeDockerEndpoint = dockerEndpoint;
 
         const deadline = (yield* Clock.currentTimeMillis) + STARTUP_WAIT_MS;
         while ((yield* Clock.currentTimeMillis) < deadline) {
+          if (spawnState.error !== null) {
+            yield* stopChildAndWait();
+            return yield* new ContainerEngineUnavailable({
+              reason: `Failed to spawn noli-container-broker: ${spawnState.error.message}`,
+            });
+          }
           if (proc.exitCode !== null) {
+            yield* stopChildAndWait();
             return yield* new ContainerEngineUnavailable({
               reason: `noli-container-broker exited during startup (code ${proc.exitCode}): ${stderrTail.trim()}`,
             });
@@ -265,7 +350,7 @@ const make = Effect.gen(function* () {
           if (pong?.ok === true) return binPath;
           yield* Effect.sleep("50 millis");
         }
-        stopChild();
+        yield* stopChildAndWait();
         return yield* new ContainerEngineUnavailable({
           reason: `Timed out waiting for noli-container-broker control socket (${stderrTail.trim()}).`,
         });
@@ -302,6 +387,7 @@ const make = Effect.gen(function* () {
     });
     return {
       ok: resp.ok,
+      caPem: resp.ca_pem,
       bridgeVersion: resp.bridge_version,
       tainted: resp.tainted === true,
       taintReason: toTaintReason(resp.taint_reason ?? resp.error_code),
@@ -341,23 +427,12 @@ const make = Effect.gen(function* () {
     readonly env: ReadonlyArray<string>;
     readonly cmd: ReadonlyArray<string>;
   }) {
-    const command = yield* resolveBrokerBinary();
-    const args: Array<string> = [
-      "exec-stdio",
-      "--control",
-      paths.controlSocketPath,
-      "--thread",
-      input.threadId,
-      "--user",
-      input.user,
-      "--workdir",
-      input.workingDir,
-    ];
-    for (const pair of input.env) {
-      args.push("--env", pair);
-    }
-    args.push("--", ...input.cmd);
-    return { command, args } satisfies ExecStdioSpec;
+    const brokerBin = yield* resolveBrokerBinary();
+    return buildExecStdioSpec({
+      brokerBin,
+      controlSocketPath: paths.controlSocketPath,
+      ...input,
+    });
   });
 
   return ContainerBroker.of({

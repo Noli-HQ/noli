@@ -974,6 +974,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(layerServerSettings),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(layerCommandReadiness),
+  Layer.provide(ContainerIngress.layerIngressGate),
   Layer.provide(MeshHttp.layerIngressGate),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),

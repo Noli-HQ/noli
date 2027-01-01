@@ -67,8 +67,27 @@ const sendIngressAuth = (
     });
   });
 
+it("restricts ContainerIngress HTTP requests to POST/GET/DELETE /mcp and method-pins Claude paths", () => {
+  expect(ContainerIngress.isAllowedContainerIngressRequest("POST", "/mcp")).toBe(true);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("GET", "/mcp?session=1")).toBe(true);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("DELETE", "/mcp/")).toBe(true);
+
+  expect(ContainerIngress.isAllowedContainerIngressRequest("PUT", "/mcp")).toBe(false);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("POST", "/mcp/up/github")).toBe(false);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("GET", "/api/settings")).toBe(false);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("GET", "/ws")).toBe(false);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("GET", "/oauth/callback")).toBe(false);
+  expect(ContainerIngress.isAllowedContainerIngressRequest("GET", "/mcp/%2e%2e/api")).toBe(false);
+
+  expect(ContainerIngress.isAllowedClaudeGatewayPath("/v1/messages", "POST")).toBe(true);
+  expect(ContainerIngress.isAllowedClaudeGatewayPath("/v1/messages", "GET")).toBe(false);
+  expect(ContainerIngress.isAllowedClaudeGatewayPath("/v1/models", "GET")).toBe(true);
+  expect(ContainerIngress.isAllowedClaudeGatewayPath("/v1/models", "DELETE")).toBe(false);
+  expect(ContainerIngress.isAllowedClaudeGatewayPath("/v1/admin/keys", "POST")).toBe(false);
+});
+
 it.live(
-  "authorizes only allowlisted Claude paths for matching (thread, generation) and closes sockets on closeThread",
+  "authorizes only allowlisted Claude paths for matching (thread, generation), blocks HTTP upgrades, and closes sockets on closeThread",
   () =>
     Effect.gen(function* () {
       const paths = yield* ContainerPaths.ContainerPaths;
@@ -77,9 +96,13 @@ it.live(
       const threadB = ThreadId.make("thread-ingress-b");
 
       // Attach a stub HTTP server to accept MCP sockets and hold them open.
+      let upgradeReachedApp = false;
       const mcpServer = NodeHttp.createServer((_req, res) => {
         res.writeHead(200);
         res.write("ok");
+      });
+      mcpServer.on("upgrade", () => {
+        upgradeReachedApp = true;
       });
       yield* Effect.addFinalizer(() => Effect.sync(() => mcpServer.close()));
       ingress.attach(mcpServer);
@@ -87,13 +110,13 @@ it.live(
       yield* ingress.registerProviderBinding(threadA, {
         generation: 2,
         allowedHosts: new Set(["api.anthropic.com"]),
-        authorize: async ({ path }) =>
-          ContainerIngress.isAllowedClaudeGatewayPath(path)
+        authorize: async ({ method, path }) =>
+          ContainerIngress.isAllowedClaudeGatewayPath(path, method)
             ? { allowed: true, injectHeaders: { Authorization: "Bearer host-secret-token" } }
             : { allowed: false, denyStatus: 403, denyReason: "path not allowed" },
       });
 
-      // 1. Valid thread + generation + path injects host-side credential.
+      // 1. Valid thread + generation + method + path injects host-side credential.
       const ok = yield* Effect.promise(() =>
         sendIngressAuth(
           paths.ingressSocketPath,
@@ -119,8 +142,8 @@ it.live(
       expect(ok.json.allowed).toBe(true);
       expect(ok.json.inject_headers).toEqual({ Authorization: "Bearer host-secret-token" });
 
-      // 2. Disallowed path is rejected cleanly without leaking any header.
-      const deniedPath = yield* Effect.promise(() =>
+      // 2. Wrong HTTP method on an allowlisted path is refused.
+      const wrongMethod = yield* Effect.promise(() =>
         sendIngressAuth(
           paths.ingressSocketPath,
           {
@@ -136,13 +159,13 @@ it.live(
             generation: 2,
             confinement: "container",
             host: "api.anthropic.com",
-            method: "POST",
-            path: "/v1/admin/keys",
+            method: "GET",
+            path: "/v1/messages",
           },
         ),
       );
-      expect(deniedPath.json.allowed).toBe(false);
-      expect(deniedPath.json.inject_headers).toBeUndefined();
+      expect(wrongMethod.json.allowed).toBe(false);
+      expect(wrongMethod.json.inject_headers).toBeUndefined();
 
       // 3. Stale generation is refused (403).
       const staleGen = yield* Effect.promise(() =>
@@ -169,7 +192,25 @@ it.live(
       expect(staleGen.status).toBe(403);
       expect(staleGen.json.allowed).toBe(false);
 
-      // 4. Open MCP sockets for threadA and threadB; closeThread(threadA) closes only threadA.
+      // 4. WebSocket upgrade attempts on ContainerIngress sockets are destroyed before WS handlers run.
+      yield* Effect.callback<void>((resume) => {
+        const sock = NodeNet.createConnection(paths.ingressSocketPath, () => {
+          sock.write(
+            `${JSON.stringify({
+              version: 1,
+              thread_id: threadA,
+              generation: 2,
+              confinement: "container",
+              channel: "mcp",
+            })}\nGET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        });
+        sock.once("close", () => resume(Effect.void));
+        sock.once("error", () => resume(Effect.void));
+      });
+      expect(upgradeReachedApp).toBe(false);
+
+      // 5. Open MCP sockets for threadA and threadB; closeThread(threadA) closes only threadA.
       const openMcp = (threadId: ThreadId) =>
         Effect.callback<NodeNet.Socket>((resume) => {
           const sock = NodeNet.createConnection(paths.ingressSocketPath, () => {

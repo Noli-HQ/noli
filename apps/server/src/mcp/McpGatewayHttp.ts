@@ -15,6 +15,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
+import * as ContainerIngress from "../containers/ContainerIngress.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -108,9 +109,18 @@ const makeHandler = Effect.gen(function* () {
   );
 
   const notices = yield* McpSignInNotices.McpSignInNotices;
+  const containerIngress = yield* Effect.serviceOption(ContainerIngress.ContainerIngress);
 
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    // Defense-in-depth alongside ContainerIngress.layerIngressGate: confined containers may never
+    // reach host `/mcp/up/*` gateway routes.
+    if (
+      Option.isSome(containerIngress) &&
+      Option.isSome(containerIngress.value.identityOf(request))
+    ) {
+      return refuse(403, "container_route_forbidden", "Containers may not reach /mcp/up routes.");
+    }
     // The transport allows no browser Origin; refuse it before credentials, as the MCP spec requires.
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const url = requestUrl(request);

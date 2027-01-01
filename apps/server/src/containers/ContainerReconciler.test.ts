@@ -5,8 +5,10 @@ import {
   ContainerOperationError,
   type ContainerRecord,
 } from "@noli/contracts/containers";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
@@ -25,10 +27,16 @@ interface HarnessState {
   readonly detached: Array<string>;
   readonly closedIngress: Array<string>;
   readonly imported: Array<string>;
+  readonly prunedCutoffs: Array<string>;
+  prepareCACalls: number;
+  attachCalls: number;
   engineUnavailable: boolean;
   attachTaint: "port_squat" | null;
   unimportedCommits: number;
+  countFails: boolean;
   importFails: boolean;
+  createStarted: Deferred.Deferred<void> | null;
+  createGate: Deferred.Deferred<void> | null;
 }
 
 const makeHarness = () => {
@@ -40,10 +48,16 @@ const makeHarness = () => {
     detached: [],
     closedIngress: [],
     imported: [],
+    prunedCutoffs: [],
+    prepareCACalls: 0,
+    attachCalls: 0,
     engineUnavailable: false,
     attachTaint: null,
     unimportedCommits: 0,
+    countFails: false,
     importFails: false,
+    createStarted: null,
+    createGate: null,
   };
 
   const storeLayer = Layer.succeed(
@@ -98,6 +112,11 @@ const makeHarness = () => {
       listActiveGrants: Effect.fn("TestStore.listActiveGrants")(() => Effect.succeed([])),
       insertGrant: Effect.fn("TestStore.insertGrant")(() => Effect.void),
       revokeGrant: Effect.fn("TestStore.revokeGrant")(() => Effect.void),
+      pruneOldDeleted: Effect.fn("TestStore.pruneOldDeleted")((cutoff) =>
+        Effect.sync(() => {
+          state.prunedCutoffs.push(cutoff);
+        }),
+      ),
       confinedWorktreeRoots: () => new Set(),
     }),
   );
@@ -142,9 +161,15 @@ const makeHarness = () => {
           importedCommit: "b".repeat(40),
         };
       }),
-      countUnimportedCommits: Effect.fn("TestGit.countUnimportedCommits")(() =>
-        Effect.succeed(state.unimportedCommits),
-      ),
+      countUnimportedCommits: Effect.fn("TestGit.countUnimportedCommits")(function* () {
+        if (state.countFails) {
+          return yield* new ContainerOperationError({
+            operation: "countUnimportedCommits",
+            detail: "rev-list exited with code 128",
+          });
+        }
+        return state.unimportedCommits;
+      }),
       cleanupIsolation: Effect.fn("TestGit.cleanupIsolation")(() => Effect.void),
     }),
   );
@@ -156,13 +181,16 @@ const makeHarness = () => {
     bridgeUser: "65532:1000",
   };
 
+  const requireEngine = () =>
+    state.engineUnavailable
+      ? Effect.fail(new ContainerEngineUnavailable({ reason: "Docker daemon is stopped." }))
+      : Effect.void;
+
   const runtimeLayer = Layer.succeed(
     ContainerRuntime.ContainerRuntime,
     ContainerRuntime.ContainerRuntime.of({
       connectEngine: Effect.fn("TestRuntime.connectEngine")(function* () {
-        if (state.engineUnavailable) {
-          return yield* new ContainerEngineUnavailable({ reason: "Docker daemon is stopped." });
-        }
+        yield* requireEngine();
         return {
           connection: {
             endpoint: { socketPath: "/var/run/docker.sock", source: "known" },
@@ -173,8 +201,15 @@ const makeHarness = () => {
       writeCABundle: Effect.fn("TestRuntime.writeCABundle")((id) =>
         Effect.succeed(`/tmp/noli-test-ctr/ca/${id}`),
       ),
-      createAndStartContainer: Effect.fn("TestRuntime.createAndStartContainer")((input) =>
-        Effect.succeed({
+      createAndStartContainer: Effect.fn("TestRuntime.createAndStartContainer")(function* (input) {
+        yield* requireEngine();
+        if (state.createStarted !== null) {
+          yield* Deferred.succeed(state.createStarted, undefined);
+        }
+        if (state.createGate !== null) {
+          yield* Deferred.await(state.createGate);
+        }
+        return {
           containerId: `cid-${input.threadId}-g${input.generation}`,
           engineId: "engine-1",
           dockerEndpoint: "/var/run/docker.sock",
@@ -182,26 +217,24 @@ const makeHarness = () => {
           homeVolume: ContainerRuntime.homeVolumeName(input.threadId),
           gitdirVolume: ContainerRuntime.gitdirVolumeName(input.threadId),
           identity,
-        }),
-      ),
-      startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(() =>
-        Effect.succeed({ dockerEndpoint: "/var/run/docker.sock", identity }),
-      ),
-      stopContainer: Effect.fn("TestRuntime.stopContainer")((cid) =>
-        Effect.sync(() => {
-          state.stopped.push(cid);
-        }),
-      ),
-      removeContainer: Effect.fn("TestRuntime.removeContainer")((cid) =>
-        Effect.sync(() => {
-          state.removedContainers.push(cid);
-        }),
-      ),
-      removeVolumes: Effect.fn("TestRuntime.removeVolumes")((vols) =>
-        Effect.sync(() => {
-          state.removedVolumes.push(...vols);
-        }),
-      ),
+        };
+      }),
+      startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(function* () {
+        yield* requireEngine();
+        return { status: "started", dockerEndpoint: "/var/run/docker.sock", identity } as const;
+      }),
+      stopContainer: Effect.fn("TestRuntime.stopContainer")(function* (cid) {
+        yield* requireEngine();
+        state.stopped.push(cid);
+      }),
+      removeContainer: Effect.fn("TestRuntime.removeContainer")(function* (cid) {
+        yield* requireEngine();
+        state.removedContainers.push(cid);
+      }),
+      removeVolumes: Effect.fn("TestRuntime.removeVolumes")(function* (vols) {
+        yield* requireEngine();
+        state.removedVolumes.push(...vols);
+      }),
     }),
   );
 
@@ -212,19 +245,28 @@ const makeHarness = () => {
         Effect.succeed("/usr/local/bin/noli-container-broker"),
       ),
       prepareCA: Effect.fn("TestBroker.prepareCA")(() =>
-        Effect.succeed("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"),
+        Effect.sync(() => {
+          state.prepareCACalls += 1;
+          return "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+        }),
       ),
       attach: Effect.fn("TestBroker.attach")(() =>
-        Effect.succeed(
-          state.attachTaint !== null
+        Effect.sync(() => {
+          state.attachCalls += 1;
+          return state.attachTaint !== null
             ? {
                 ok: false,
                 tainted: true,
                 taintReason: state.attachTaint,
                 error: "port 18080 already in use",
               }
-            : { ok: true, bridgeVersion: "0.3.0-m1", tainted: false },
-        ),
+            : {
+                ok: true,
+                caPem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+                bridgeVersion: "0.3.0-m1",
+                tainted: false,
+              };
+        }),
       ),
       detach: Effect.fn("TestBroker.detach")((threadId) =>
         Effect.sync(() => {
@@ -290,39 +332,159 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("keeps /noli/home and /noli/gitdir volumes across Settle and Archive", () => {
+  it.effect("reuses a healthy running attachment without rotating CA or detaching streams", () => {
     const { state, layer } = makeHarness();
-    const threadId = ThreadId.make("t-lifecycle");
+    const threadId = ThreadId.make("t-idempotent");
     return Effect.gen(function* () {
       const reconciler = yield* ContainerReconciler.ContainerReconciler;
-      const store = yield* ContainerStore.ContainerStore;
-
       yield* reconciler.registerContainerThread({
         threadId,
         projectId: ProjectId.make("p-1"),
         projectRootPath: "/repo/main",
-        worktreePath: "/repo/wt-1",
+        worktreePath: "/repo/wt-idem",
       });
 
-      const handle = yield* reconciler.ensureRunning(threadId);
-      expect(handle.record.actualState).toBe("running");
+      const first = yield* reconciler.ensureRunning(threadId);
+      expect(state.prepareCACalls).toBe(1);
+      expect(state.detached).toEqual([]);
 
-      // Settle stops container and detaches broker, keeping containerId and both volumes.
-      yield* reconciler.stopForSettle(threadId);
-      const afterSettle = yield* store.get(threadId);
-      expect(afterSettle?.actualState).toBe("stopped");
-      expect(afterSettle?.containerId).toBe(handle.record.containerId);
-      expect(state.removedVolumes).toEqual([]);
-
-      // Archive removes container while preserving both `/noli/home` and `/noli/gitdir` volumes.
-      yield* reconciler.archiveThread(threadId);
-      const afterArchive = yield* store.get(threadId);
-      expect(afterArchive?.actualState).toBe("absent");
-      expect(afterArchive?.containerId).toBeNull();
-      expect(state.removedContainers).toContain(handle.record.containerId);
-      expect(state.removedVolumes).toEqual([]);
+      const second = yield* reconciler.ensureRunning(threadId);
+      expect(second.record.containerId).toBe(first.record.containerId);
+      expect(state.prepareCACalls).toBe(1);
+      expect(state.detached).toEqual([]);
+      expect(state.closedIngress).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "protects unimported commits across Archive -> Delete, failed count, and Docker downtime",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-archive-delete");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-arch-del",
+        });
+
+        const handle = yield* reconciler.ensureRunning(threadId);
+        expect(handle.record.actualState).toBe("running");
+
+        // Archive removes container while preserving both `/noli/home` and `/noli/gitdir`.
+        yield* reconciler.archiveThread(threadId);
+        const archived = yield* store.get(threadId);
+        expect(archived?.actualState).toBe("absent");
+        expect(archived?.containerId).toBeNull();
+        expect(state.removedVolumes).toEqual([]);
+
+        // Deleting an archived thread when commit counting fails MUST fail closed and keep volumes.
+        state.unimportedCommits = 3;
+        state.countFails = true;
+        const failedCount = yield* Effect.exit(reconciler.deleteThread(threadId));
+        expect(Exit.isFailure(failedCount)).toBe(true);
+        expect(state.removedVolumes).toEqual([]);
+        const pendingAfterFail = yield* store.get(threadId);
+        expect(pendingAfterFail?.desiredState).toBe("deleted");
+        expect(pendingAfterFail?.actualState).not.toBe("deleted");
+
+        // Startup reconcilePending retries non-forced delete without destroying unimported work.
+        state.countFails = false;
+        state.importFails = true;
+        yield* reconciler.reconcilePending();
+        expect(state.removedVolumes).toEqual([]);
+        expect(state.prunedCutoffs.length).toBe(1);
+
+        // Once import succeeds, reconcilePending imports commits from the archived gitdir volume,
+        // then purges container and volumes.
+        state.importFails = false;
+        yield* reconciler.reconcilePending();
+        expect(state.imported).toEqual([threadId]);
+        expect(state.removedVolumes.length).toBe(2);
+        const finalRow = yield* store.get(threadId);
+        expect(finalRow?.actualState).toBe("deleted");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "retains containerId and retries cleanup via reconcilePending after Docker failures",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-cleanup-retry");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-retry",
+        });
+        const handle = yield* reconciler.ensureRunning(threadId);
+
+        // Docker goes down during Archive: containerId must stay and actualState must not become absent.
+        state.engineUnavailable = true;
+        yield* reconciler.archiveThread(threadId);
+        const stuck = yield* store.get(threadId);
+        expect(stuck?.desiredState).toBe("absent");
+        expect(stuck?.actualState).not.toBe("absent");
+        expect(stuck?.containerId).toBe(handle.record.containerId);
+
+        // Docker returns: reconcilePending completes the archive cleanly.
+        state.engineUnavailable = false;
+        yield* reconciler.reconcilePending();
+        const recovered = yield* store.get(threadId);
+        expect(recovered?.actualState).toBe("absent");
+        expect(recovered?.containerId).toBeNull();
+        expect(state.removedContainers).toContain(handle.record.containerId);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "commits Stop desired_state immediately and preempts an in-flight container start",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-preempt");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+        state.createStarted = yield* Deferred.make<void>();
+        state.createGate = yield* Deferred.make<void>();
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-preempt",
+        });
+
+        const startFiber = yield* Effect.forkChild(Effect.exit(reconciler.ensureRunning(threadId)));
+        yield* Deferred.await(state.createStarted);
+
+        // Issue stopForSettle while createAndStartContainer is blocked: desired_state updates immediately.
+        const stopFiber = yield* Effect.forkChild(reconciler.stopForSettle(threadId));
+        yield* Effect.yieldNow;
+        const duringStart = yield* store.get(threadId);
+        expect(duringStart?.desiredState).toBe("stopped");
+
+        // Release start: it must detect the superseded desired state instead of publishing running.
+        yield* Deferred.succeed(state.createGate, undefined);
+        const startExit = yield* Fiber.join(startFiber);
+        yield* Fiber.join(stopFiber);
+        expect(Exit.isFailure(startExit)).toBe(true);
+        const settled = yield* store.get(threadId);
+        expect(settled?.desiredState).toBe("stopped");
+        expect(settled?.actualState).toBe("stopped");
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("marks port_squat as needs_rebuild, disconnects, and requires explicit rebuild", () => {
     const { state, layer } = makeHarness();
@@ -356,34 +518,6 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       expect(rebuilt.record.actualState).toBe("running");
       expect(rebuilt.record.generation).toBe(2);
       expect(rebuilt.record.taintReason).toBeNull();
-    }).pipe(Effect.provide(layer));
-  });
-
-  it.effect("protects unimported commits on Delete before purging volumes (Council A2)", () => {
-    const { state, layer } = makeHarness();
-    const threadId = ThreadId.make("t-delete-guard");
-    return Effect.gen(function* () {
-      const reconciler = yield* ContainerReconciler.ContainerReconciler;
-      yield* reconciler.registerContainerThread({
-        threadId,
-        projectId: ProjectId.make("p-1"),
-        projectRootPath: "/repo/main",
-        worktreePath: "/repo/wt-del",
-      });
-      yield* reconciler.ensureRunning(threadId);
-
-      // When auto-import fails, delete refuses and preserves volumes.
-      state.unimportedCommits = 2;
-      state.importFails = true;
-      const blocked = yield* Effect.exit(reconciler.deleteThread(threadId));
-      expect(Exit.isFailure(blocked)).toBe(true);
-      expect(state.removedVolumes).toEqual([]);
-
-      // When auto-import succeeds, delete imports first, then removes container and volumes.
-      state.importFails = false;
-      yield* reconciler.deleteThread(threadId);
-      expect(state.imported).toEqual([threadId]);
-      expect(state.removedVolumes.length).toBe(2);
     }).pipe(Effect.provide(layer));
   });
 

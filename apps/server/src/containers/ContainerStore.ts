@@ -129,6 +129,8 @@ export class ContainerStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ContainerGrant>>;
     readonly insertGrant: (grant: ContainerGrant) => Effect.Effect<void>;
     readonly revokeGrant: (grantId: string, revokedAt: string) => Effect.Effect<void>;
+    /** Retention cleanup: removes deleted container rows and old revoked grants before `cutoffIso`. */
+    readonly pruneOldDeleted: (cutoffIso: string) => Effect.Effect<void>;
     /** O(1) snapshot of active confined worktree roots for ContainerSpawnGuard. */
     readonly confinedWorktreeRoots: () => ReadonlySet<string>;
   }
@@ -278,28 +280,69 @@ const make = Effect.gen(function* () {
     return true;
   });
 
+  // Targeted UPDATE never touches `desired_state`, eliminating lost-update races with setDesiredState.
   const updateState = Effect.fn("ContainerStore.updateState")(function* (
     threadId: ThreadId,
     patch: ContainerStatePatch,
   ) {
-    const current = yield* get(threadId);
-    if (current === null) return;
-    const next: ContainerRecord = {
-      ...current,
-      containerId: patch.containerId !== undefined ? patch.containerId : current.containerId,
-      engineId: patch.engineId !== undefined ? patch.engineId : current.engineId,
-      toolsVolume: patch.toolsVolume !== undefined ? patch.toolsVolume : current.toolsVolume,
-      gitdirVolume: patch.gitdirVolume !== undefined ? patch.gitdirVolume : current.gitdirVolume,
-      homeVolume: patch.homeVolume !== undefined ? patch.homeVolume : current.homeVolume,
-      baseRef: patch.baseRef !== undefined ? patch.baseRef : current.baseRef,
-      baseCommit: patch.baseCommit !== undefined ? patch.baseCommit : current.baseCommit,
-      generation: patch.generation !== undefined ? patch.generation : current.generation,
-      actualState: patch.actualState !== undefined ? patch.actualState : current.actualState,
-      taintReason: patch.taintReason !== undefined ? patch.taintReason : current.taintReason,
-      lastError: patch.lastError !== undefined ? patch.lastError : current.lastError,
-      updatedAt: patch.updatedAt,
-    };
-    yield* upsert(next);
+    const updated = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<ThreadContainerRow>`
+            SELECT * FROM thread_containers WHERE thread_id = ${threadId} LIMIT 1
+          `;
+          const row = rows[0];
+          if (row === undefined) return null;
+          const containerId =
+            patch.containerId !== undefined ? patch.containerId : row.container_id;
+          const engineId = patch.engineId !== undefined ? patch.engineId : row.engine_id;
+          const toolsVolume =
+            patch.toolsVolume !== undefined ? patch.toolsVolume : row.tools_volume;
+          const gitdirVolume =
+            patch.gitdirVolume !== undefined ? patch.gitdirVolume : row.gitdir_volume;
+          const homeVolume = patch.homeVolume !== undefined ? patch.homeVolume : row.home_volume;
+          const baseRef = patch.baseRef !== undefined ? patch.baseRef : row.base_ref;
+          const baseCommit = patch.baseCommit !== undefined ? patch.baseCommit : row.base_commit;
+          const generation = patch.generation !== undefined ? patch.generation : row.generation;
+          const actualState = (
+            patch.actualState !== undefined ? patch.actualState : row.actual_state
+          ) as ContainerActualState;
+          const taintReason =
+            patch.taintReason !== undefined ? patch.taintReason : row.taint_reason;
+          const lastError = patch.lastError !== undefined ? patch.lastError : row.last_error;
+
+          yield* sql`
+            UPDATE thread_containers
+            SET container_id = ${containerId},
+                engine_id = ${engineId},
+                tools_volume = ${toolsVolume},
+                gitdir_volume = ${gitdirVolume},
+                home_volume = ${homeVolume},
+                base_ref = ${baseRef},
+                base_commit = ${baseCommit},
+                generation = ${generation},
+                actual_state = ${actualState},
+                taint_reason = ${taintReason},
+                last_error = ${lastError},
+                updated_at = ${patch.updatedAt}
+            WHERE thread_id = ${threadId}
+          `;
+          return {
+            executionTarget: row.execution_target as ExecutionTarget,
+            actualState,
+            worktreePath: row.worktree_path,
+          };
+        }),
+      )
+      .pipe(Effect.orDie);
+    if (updated !== null) {
+      yield* trackWorktree(
+        threadId,
+        updated.executionTarget,
+        updated.actualState,
+        updated.worktreePath,
+      );
+    }
   });
 
   const listActiveGrants = Effect.fn("ContainerStore.listActiveGrants")(function* (
@@ -349,6 +392,19 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.orDie);
   });
 
+  const pruneOldDeleted = Effect.fn("ContainerStore.pruneOldDeleted")(function* (
+    cutoffIso: string,
+  ) {
+    yield* sql`
+        DELETE FROM thread_containers
+        WHERE actual_state = 'deleted' AND desired_state = 'deleted' AND updated_at < ${cutoffIso}
+      `;
+    yield* sql`
+        DELETE FROM container_grants
+        WHERE revoked_at IS NOT NULL AND revoked_at < ${cutoffIso}
+      `;
+  }, Effect.orDie);
+
   return ContainerStore.of({
     get,
     isConfinedThread,
@@ -359,6 +415,7 @@ const make = Effect.gen(function* () {
     listActiveGrants,
     insertGrant,
     revokeGrant,
+    pruneOldDeleted,
     confinedWorktreeRoots: () => allRoots,
   });
 });
@@ -379,6 +436,7 @@ export const layerEmpty = Layer.succeed(
     listActiveGrants: Effect.fn("ContainerStore.listActiveGrants")(() => Effect.succeed([])),
     insertGrant: Effect.fn("ContainerStore.insertGrant")(() => Effect.void),
     revokeGrant: Effect.fn("ContainerStore.revokeGrant")(() => Effect.void),
+    pruneOldDeleted: Effect.fn("ContainerStore.pruneOldDeleted")(() => Effect.void),
     confinedWorktreeRoots: () => new Set(),
   }),
 );

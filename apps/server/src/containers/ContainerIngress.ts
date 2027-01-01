@@ -10,8 +10,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
+import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { listenAtMeshEndpoint } from "../mesh/meshEndpoint.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 
@@ -68,21 +71,41 @@ const ProviderAuthRequestSchema = Schema.fromJsonString(
 );
 const decodeProviderAuthRequest = Schema.decodeUnknownOption(ProviderAuthRequestSchema);
 
-/** Exact Claude API paths allowed through the M1 scoped-TLS provider gateway. */
-export const CLAUDE_GATEWAY_ALLOWED_PATHS: ReadonlySet<string> = new Set([
-  "/v1/messages",
-  "/v1/messages/count_tokens",
-  "/v1/complete",
-  "/v1/models",
-  "/api/oauth/profile",
-  "/api/oauth/claude_cli/roles",
-  "/api/oauth/claude_cli/client_data",
+/** Exact HTTP method + path pairs allowed through the M1 Claude scoped-TLS provider gateway. */
+export const CLAUDE_GATEWAY_ALLOWED_ENDPOINTS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["/v1/messages", new Set(["POST"])],
+  ["/v1/messages/count_tokens", new Set(["POST"])],
+  ["/v1/complete", new Set(["POST"])],
+  ["/v1/models", new Set(["GET"])],
+  ["/api/oauth/profile", new Set(["GET"])],
+  ["/api/oauth/claude_cli/roles", new Set(["GET"])],
+  ["/api/oauth/claude_cli/client_data", new Set(["GET"])],
 ]);
 
-export const isAllowedClaudeGatewayPath = (rawPath: string): boolean => {
+export const isAllowedClaudeGatewayPath = (rawPath: string, method = "POST"): boolean => {
   const queryIndex = rawPath.indexOf("?");
   const pathname = queryIndex >= 0 ? rawPath.slice(0, queryIndex) : rawPath;
-  return CLAUDE_GATEWAY_ALLOWED_PATHS.has(pathname);
+  const methods = CLAUDE_GATEWAY_ALLOWED_ENDPOINTS.get(pathname);
+  return methods !== undefined && methods.has(method.toUpperCase());
+};
+
+/**
+ * Decodes and normalizes a request URL the same way MeshHttp's ingress gate does so encoded
+ * slashes or trailing slashes cannot bypass the `/mcp`-only container HTTP gate.
+ */
+export const routedContainerIngressPath = (url: string): string | null => {
+  try {
+    const path = decodeURIComponent(url.split(/[?#;]/, 1)[0] ?? "").replace(/\/{2,}/g, "/");
+    return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+  } catch {
+    return null;
+  }
+};
+
+export const isAllowedContainerIngressRequest = (method: string, url: string): boolean => {
+  const path = routedContainerIngressPath(url);
+  if (path !== MCP_HTTP_PATH) return false;
+  return method === "POST" || method === "GET" || method === "DELETE";
 };
 
 export class ContainerIngress extends Context.Service<
@@ -96,7 +119,7 @@ export class ContainerIngress extends Context.Service<
     readonly identityOf: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Option.Option<ContainerIngressIdentity>;
-    /** Serves container MCP streams through the main HTTP stack. Call once before listening. */
+    /** Serves container MCP streams through the main HTTP stack (denying HTTP upgrades). */
     readonly attach: (server: NodeHttp.Server) => void;
     /** Binds a thread's host-side provider credential resolver for `/authorize-provider`. */
     readonly registerProviderBinding: (
@@ -108,6 +131,31 @@ export class ContainerIngress extends Context.Service<
     readonly closeThread: (threadId: ThreadId) => Effect.Effect<void>;
   }
 >()("noli/containers/ContainerIngress") {}
+
+const forbiddenResponse = HttpServerResponse.jsonUnsafe(
+  { error: "container_route_forbidden", message: "Containers may reach only /mcp." },
+  { status: 403, headers: { "cache-control": "no-store" } },
+);
+
+/**
+ * Global HTTP gate paired with `MeshHttp.layerIngressGate` in `server.ts`.
+ * Any HTTP request arriving on a ContainerIngress socket is strictly restricted to `/mcp`
+ * (blocking `/mcp/up/*`, `/api/*`, `/ws`, `/oauth/*`, `/assets/*`, and SPA routes).
+ */
+export const layerIngressGate = HttpRouter.middleware(
+  (httpEffect) =>
+    Effect.flatMap(Effect.serviceOption(ContainerIngress), (maybeIngress) => {
+      if (Option.isNone(maybeIngress)) return httpEffect;
+      return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+        const identity = maybeIngress.value.identityOf(request);
+        if (Option.isNone(identity)) return httpEffect;
+        return isAllowedContainerIngressRequest(request.method, request.url)
+          ? httpEffect
+          : Effect.succeed(forbiddenResponse);
+      });
+    }),
+  { global: true },
+);
 
 const readBoundedBody = (req: NodeHttp.IncomingMessage, limit: number): Promise<string | null> =>
   new Promise((resolve) => {
@@ -133,6 +181,17 @@ const make = Effect.gen(function* () {
   const providerBindings = new Map<string, ContainerProviderAuthBinding>();
   let mcpHttpServer: NodeHttp.Server | undefined;
 
+  const safeJsonReply = (
+    req: NodeHttp.IncomingMessage,
+    res: NodeHttp.ServerResponse,
+    status: number,
+    payload: unknown,
+  ) => {
+    if (req.socket.destroyed || res.writableEnded) return;
+    res.writeHead(status, { "content-type": "application/json", connection: "close" });
+    res.end(JSON.stringify(payload));
+  };
+
   const authHttpServer = NodeHttp.createServer((req, res) => {
     const socketIdentity = identities.get(req.socket);
     if (
@@ -140,26 +199,28 @@ const make = Effect.gen(function* () {
       req.method !== "POST" ||
       req.url !== "/authorize-provider"
     ) {
-      res.writeHead(403, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({ allowed: false, deny_reason: "invalid ingress authorization request" }),
-      );
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_reason: "invalid ingress authorization request",
+      });
       return;
     }
 
     void (async () => {
       const raw = await readBoundedBody(req, AUTH_BODY_LIMIT_BYTES);
       if (raw === null) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({ allowed: false, deny_reason: "request body invalid or too large" }),
-        );
+        safeJsonReply(req, res, 400, {
+          allowed: false,
+          deny_reason: "request body invalid or too large",
+        });
         return;
       }
       const parsed = decodeProviderAuthRequest(raw);
       if (Option.isNone(parsed)) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ allowed: false, deny_reason: "malformed provider auth payload" }));
+        safeJsonReply(req, res, 400, {
+          allowed: false,
+          deny_reason: "malformed provider auth payload",
+        });
         return;
       }
       const payload = parsed.value;
@@ -167,24 +228,26 @@ const make = Effect.gen(function* () {
         payload.thread_id !== socketIdentity.threadId ||
         payload.generation !== socketIdentity.generation
       ) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ allowed: false, deny_reason: "container identity mismatch" }));
+        safeJsonReply(req, res, 403, {
+          allowed: false,
+          deny_reason: "container identity mismatch",
+        });
         return;
       }
       const binding = providerBindings.get(socketIdentity.threadId);
       if (binding === undefined || binding.generation !== socketIdentity.generation) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({ allowed: false, deny_reason: "no active provider binding for thread" }),
-        );
+        safeJsonReply(req, res, 403, {
+          allowed: false,
+          deny_reason: "no active provider binding for thread",
+        });
         return;
       }
       const host = payload.host.toLowerCase();
       if (!binding.allowedHosts.has(host)) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({ allowed: false, deny_reason: `provider host ${host} not allowed` }),
-        );
+        safeJsonReply(req, res, 403, {
+          allowed: false,
+          deny_reason: `provider host ${host} not allowed`,
+        });
         return;
       }
       try {
@@ -193,32 +256,24 @@ const make = Effect.gen(function* () {
           method: payload.method,
           path: payload.path,
         });
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            allowed: decision.allowed,
-            ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
-            ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
-            ...(decision.injectHeaders === undefined
-              ? {}
-              : { inject_headers: decision.injectHeaders }),
-            ...(decision.stripHeaders === undefined
-              ? {}
-              : { strip_headers: decision.stripHeaders }),
-            ...(decision.upstreamBaseUrl === undefined
-              ? {}
-              : { upstream_base_url: decision.upstreamBaseUrl }),
-          }),
-        );
+        safeJsonReply(req, res, 200, {
+          allowed: decision.allowed,
+          ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
+          ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
+          ...(decision.injectHeaders === undefined
+            ? {}
+            : { inject_headers: decision.injectHeaders }),
+          ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
+          ...(decision.upstreamBaseUrl === undefined
+            ? {}
+            : { upstream_base_url: decision.upstreamBaseUrl }),
+        });
       } catch (cause) {
-        res.writeHead(502, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            allowed: false,
-            deny_status: 502,
-            deny_reason: cause instanceof Error ? cause.message : "credential lookup failed",
-          }),
-        );
+        safeJsonReply(req, res, 502, {
+          allowed: false,
+          deny_status: 502,
+          deny_reason: cause instanceof Error ? cause.message : "credential lookup failed",
+        });
       }
     })();
   });
@@ -273,6 +328,12 @@ const make = Effect.gen(function* () {
       Option.fromNullishOr(identities.get(NodeHttpServerRequest.toIncomingMessage(request).socket)),
     attach: (server) => {
       mcpHttpServer = server;
+      // Reject WebSocket/HTTP Upgrade requests on ContainerIngress sockets before WS handlers run.
+      server.prependListener("upgrade", (req, socket) => {
+        if (identities.has(req.socket)) {
+          socket.destroy();
+        }
+      });
     },
     registerProviderBinding: Effect.fn("ContainerIngress.registerProviderBinding")(
       (threadId: ThreadId, binding: ContainerProviderAuthBinding) =>

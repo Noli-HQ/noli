@@ -14,7 +14,7 @@ import {
 import * as ContainerSpawnGuard from "./ContainerSpawnGuard.ts";
 
 it.live(
-  "refuses host spawns targeting confined worktrees via cwd, symlink, git -C, GIT_DIR, or command path",
+  "refuses host spawns targeting confined worktrees via cwd, symlink, --flag=path, relative paths, git env, or command path",
   () =>
     Effect.gen(function* () {
       const rootDir = yield* Effect.acquireRelease(
@@ -35,6 +35,10 @@ it.live(
       const realWorktree = NodeFS.realpathSync(worktree);
       setConfinedWorktreeRoots("thread-confined-1", [worktree, realWorktree]);
 
+      expect(ContainerSpawnGuard.isInsideConfinedWorktree(worktree)).toBe(true);
+      expect(ContainerSpawnGuard.isInsideConfinedWorktree(symlinkToWorktree)).toBe(true);
+      expect(ContainerSpawnGuard.isInsideConfinedWorktree(safeDir)).toBe(false);
+
       const guard = yield* ContainerSpawnGuard.ContainerSpawnGuard;
 
       const blockedSpecs: ReadonlyArray<ContainerSpawnGuard.HostSpawnInspection> = [
@@ -42,6 +46,9 @@ it.live(
         { command: "npx", args: ["mcp-server"], cwd: NodePath.join(worktree, "node_modules") },
         { command: "sh", args: ["-c", "id"], cwd: symlinkToWorktree },
         { command: "git", args: ["-C", worktree, "status"], cwd: safeDir },
+        { command: "node", args: [`--config=${NodePath.join(worktree, "x.js")}`], cwd: safeDir },
+        { command: "node", args: ["../confined-wt/evil.js"], cwd: safeDir },
+        { command: "node", args: ["./confined-wt/evil.js"], cwd: rootDir },
         {
           command: "git",
           args: ["status"],
@@ -53,6 +60,12 @@ it.live(
           args: ["status"],
           cwd: safeDir,
           env: { GIT_WORK_TREE: symlinkToWorktree },
+        },
+        {
+          command: "git",
+          args: ["status"],
+          cwd: safeDir,
+          env: { GIT_INDEX_FILE: NodePath.join(worktree, "index") },
         },
         { command: NodePath.join(worktree, "node_modules", ".bin", "foo"), args: [], cwd: safeDir },
       ];
@@ -78,6 +91,7 @@ it.live(
 
       // Removing the thread's roots restores normal access.
       setConfinedWorktreeRoots("thread-confined-1", []);
+      expect(ContainerSpawnGuard.isInsideConfinedWorktree(worktree)).toBe(false);
       const afterUntrack = yield* Effect.exit(
         guard.assertHostSpawnAllowed({ command: "git", args: ["status"], cwd: worktree }),
       );

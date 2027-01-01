@@ -12,7 +12,10 @@ import {
 } from "@noli/provider-core/server/promptSuggestion";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import { claudeFailureReason } from "./claudeFailureReason.ts";
+import { ContainerConfinementError } from "@noli/contracts/containers";
 import * as ContainerClaudeLaunch from "../../containers/ContainerClaudeLaunch.ts";
+import { isInsideConfinedWorktree } from "../../containers/ContainerSpawnGuard.ts";
+import * as ContainerStore from "../../containers/ContainerStore.ts";
 import {
   CLAUDE_INGRESS_BUFFER,
   type ClaudeGeneration,
@@ -1932,6 +1935,9 @@ export const makeClaudeQueryRunner = (
     const containerClaudeLaunch = Option.getOrUndefined(
       yield* Effect.serviceOption(ContainerClaudeLaunch.ContainerClaudeLaunch),
     );
+    const containerStore = Option.getOrUndefined(
+      yield* Effect.serviceOption(ContainerStore.ContainerStore),
+    );
     const state = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig.ServerConfig));
     const settings = Option.getOrUndefined(
       yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
@@ -2235,13 +2241,38 @@ export const makeClaudeQueryRunner = (
       };
       const oauthToken = rawLaunchEnv.CLAUDE_CODE_OAUTH_TOKEN;
       const apiKey = rawLaunchEnv.ANTHROPIC_API_KEY;
+      const containerHostEnv: NodeJS.ProcessEnv = {
+        ...rawLaunchEnv,
+        ...(input.resume
+          ? {
+              CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1",
+              CLAUDE_CODE_RESUME_REASON: "user_resume",
+            }
+          : {}),
+      };
+      if (containerClaudeLaunch === undefined) {
+        const confined =
+          (containerStore !== undefined &&
+            (yield* containerStore.isConfinedThread(input.threadId))) ||
+          (sdkOptions.cwd !== undefined && isInsideConfinedWorktree(sdkOptions.cwd));
+        if (confined) {
+          return yield* queryRunnerError(
+            new ContainerConfinementError({
+              code: "container_tainted",
+              reason:
+                "Container launch service is unavailable; refusing to launch a confined thread on the host.",
+            }),
+            "container",
+          );
+        }
+      }
       const preparedContainer =
         containerClaudeLaunch === undefined
           ? null
           : yield* containerClaudeLaunch
               .prepare({
                 threadId: input.threadId,
-                hostEnv: rawLaunchEnv,
+                hostEnv: containerHostEnv,
                 credentialResolver:
                   typeof oauthToken === "string" && oauthToken.length > 0
                     ? {
@@ -2306,6 +2337,7 @@ export const makeClaudeQueryRunner = (
       }
       const queryOptions = {
         ...sdkOptions,
+        ...(preparedContainer !== null ? { cwd: "/workspace" } : {}),
         ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
         env: preparedContainer === null ? baseQueryEnv : preparedContainer.containerEnv,
       };
@@ -2362,20 +2394,25 @@ export const makeClaudeQueryRunner = (
         options.spawnClaudeCodeProcess ??
         (preparedContainer !== null
           ? (spawnOptions: ClaudeSpawnOptions) => {
-              const child = NodeChildProcess.spawn(
-                preparedContainer.execStdioPrefix.command,
-                [...preparedContainer.execStdioPrefix.args, ...spawnOptions.args],
-                {
-                  cwd: state?.stateDir ?? process.cwd(),
-                  stdio: ["pipe", "pipe", "pipe"],
-                  signal: spawnOptions.signal,
-                  windowsHide: true,
-                },
-              );
+              let stderrDone = () => {};
+              stderrClosed = new Promise((resolve) => (stderrDone = resolve));
+              const spec = preparedContainer.buildExecSpec({
+                args: spawnOptions.args,
+                extraEnv: spawnOptions.env,
+              });
+              const child = NodeChildProcess.spawn(spec.command, spec.args, {
+                cwd: state?.stateDir ?? process.cwd(),
+                stdio: ["pipe", "pipe", "pipe"],
+                signal: spawnOptions.signal,
+                windowsHide: true,
+              });
               child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
                 appendStderr(chunk);
                 options.stderr?.(chunk);
               });
+              child.stderr?.once("close", stderrDone);
+              child.once("exit", stderrDone);
+              child.once("error", stderrDone);
               return child as ClaudeSpawnedProcess;
             }
           : (spawnOptions: ClaudeSpawnOptions) => {
@@ -3038,16 +3075,22 @@ export const makeClaudeQueryRunner = (
             }),
           ),
         ),
-        // The variables are secrets: they reach no log.
-        updateEnvironment: (variables) =>
-          Effect.callback<void, ClaudeAgentSdkQueryRunnerError>((resume) => {
+        // The variables are secrets: they reach no log. For container threads, update the host
+        // credential gateway in place and forward only scrubbed non-secret variables to stdin.
+        updateEnvironment: (variables) => {
+          const forwardVariables =
+            preparedContainer === null ? variables : preparedContainer.updateCredentials(variables);
+          if (preparedContainer !== null && Object.keys(forwardVariables).length === 0) {
+            return Effect.void;
+          }
+          return Effect.callback<void, ClaudeAgentSdkQueryRunnerError>((resume) => {
             const stdin = spawnedProcess?.stdin;
             if (processExited || stdin === undefined || !stdin.writable) {
               resume(Effect.fail(queryRunnerError("Claude is not running.", "updateEnvironment")));
               return;
             }
             // One write per line, as the SDK does, so neither lands inside the other's message.
-            stdin.write(claudeEnvironmentUpdateLine(variables), (cause) =>
+            stdin.write(claudeEnvironmentUpdateLine(forwardVariables), (cause) =>
               resume(
                 cause ? Effect.fail(queryRunnerError(cause, "updateEnvironment")) : Effect.void,
               ),
@@ -3058,7 +3101,8 @@ export const makeClaudeQueryRunner = (
               orElse: () =>
                 Effect.fail(queryRunnerError("Claude reads no input.", "updateEnvironment")),
             }),
-          ),
+          );
+        },
         // A job started since the last poll is recorded before the CLI is told to exit.
         close: Effect.suspend(() => {
           stopper.beginTeardown();
@@ -3092,6 +3136,16 @@ export const makeClaudeQueryRunner = (
       input: ClaudeAgentSdkSubagentLookupInput,
       limit?: number,
     ) {
+      if (input.dir !== null && isInsideConfinedWorktree(input.dir)) {
+        return yield* queryRunnerError(
+          new ContainerConfinementError({
+            code: "confinement_escalation",
+            reason:
+              "Host Claude transcript worker is disabled for confined container worktrees in M1.",
+          }),
+          "getSubagentMessages",
+        );
+      }
       const options = {
         ...(input.dir === null ? {} : { dir: input.dir }),
         ...(limit === undefined ? {} : { limit }),
@@ -3166,6 +3220,19 @@ export const makeClaudeQueryRunner = (
       forkSession: Effect.fn("ClaudeAgentSdkQueryRunner.forkSession")(function* (
         input: ClaudeAgentSdkSessionForkInput,
       ) {
+        if (
+          (containerStore !== undefined &&
+            (yield* containerStore.isConfinedThread(input.threadId))) ||
+          (input.options?.dir !== undefined && isInsideConfinedWorktree(input.options.dir))
+        ) {
+          return yield* queryRunnerError(
+            new ContainerConfinementError({
+              code: "confinement_escalation",
+              reason: "Host Claude session fork is disabled for confined container threads in M1.",
+            }),
+            "forkSession",
+          );
+        }
         const protocolLogger = makeClaudeAgentSdkProtocolLogger({
           nativeEventLogger,
           threadId: input.threadId,

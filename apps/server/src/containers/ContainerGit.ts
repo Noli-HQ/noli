@@ -5,13 +5,20 @@ import * as NodePath from "node:path";
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 import { ContainerConfinementError, ContainerOperationError } from "@noli/contracts/containers";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as PlatformError from "effect/PlatformError";
+import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+
+const IMPORT_TIMEOUT = Duration.minutes(2);
+const IMPORT_MAX_PACK_BYTES = 256 * 1024 * 1024;
+const STDIO_CAPTURE_MAX_BYTES = 128 * 1024;
 
 export interface PreparedHostGitIsolation {
   readonly hostObjectsDir: string;
@@ -49,6 +56,25 @@ const realpathOrResolve = async (target: string): Promise<string> => {
     return resolved;
   }
 };
+
+const collectBoundedText = (
+  stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
+  maxBytes: number,
+): Effect.Effect<string> =>
+  Stream.runFold(
+    stream,
+    () => ({ chunks: [] as Array<Uint8Array>, total: 0 }),
+    (acc, chunk) => {
+      if (acc.total >= maxBytes) return acc;
+      const take = chunk.subarray(0, maxBytes - acc.total);
+      acc.chunks.push(take);
+      acc.total += take.length;
+      return acc;
+    },
+  ).pipe(
+    Effect.map(({ chunks }) => Buffer.concat(chunks).toString("utf8")),
+    Effect.orElseSucceed(() => ""),
+  );
 
 /**
  * Container threads require a dedicated worktree so the owner's main checkout and shared `.git`
@@ -108,32 +134,104 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const paths = yield* ContainerPaths.ContainerPaths;
 
+  /**
+   * Spawns a command, captures stdout+stderr, and explicitly verifies exitCode === 0.
+   * Unlike `spawner.string`, non-zero exit codes (such as `fsckObjects` rejecting a malicious pack)
+   * always fail with `ContainerOperationError`.
+   */
+  const runChecked = Effect.fnUntraced(function* (
+    operation: string,
+    command: ChildProcess.Command,
+    timeout: Duration.Input = Duration.seconds(30),
+  ) {
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* spawner.spawn(command).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ContainerOperationError({
+                operation,
+                detail: cause.message,
+              }),
+          ),
+        );
+        const [stdout, stderr, exitCode] = yield* Effect.all(
+          [
+            collectBoundedText(handle.stdout, STDIO_CAPTURE_MAX_BYTES),
+            collectBoundedText(handle.stderr, STDIO_CAPTURE_MAX_BYTES),
+            handle.exitCode.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ContainerOperationError({
+                    operation,
+                    detail: cause.message,
+                  }),
+              ),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        if (exitCode !== 0) {
+          return yield* new ContainerOperationError({
+            operation,
+            detail: `exited with code ${exitCode}: ${(stderr || stdout).trim()}`,
+          });
+        }
+        return stdout.trim();
+      }),
+    ).pipe(
+      Effect.timeoutOrElse({
+        duration: timeout,
+        orElse: () =>
+          Effect.fail(
+            new ContainerOperationError({
+              operation,
+              detail: `timed out after ${Duration.format(Duration.fromInputUnsafe(timeout))}`,
+            }),
+          ),
+      }),
+    );
+  });
+
   const runGitInProjectRoot = Effect.fnUntraced(function* (
     operation: string,
     projectRootPath: string,
     args: ReadonlyArray<string>,
     env?: Readonly<Record<string, string>>,
+    timeout: Duration.Input = Duration.seconds(30),
   ) {
     const command = ChildProcess.make(
       "git",
       ["-C", projectRootPath, ...args],
       env === undefined ? {} : { env, extendEnv: true },
     );
-    const output = yield* spawner.string(command).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ContainerOperationError({
-            operation,
-            detail: cause.message,
-          }),
-      ),
-    );
-    return output.trim();
+    return yield* runChecked(operation, command, timeout);
+  });
+
+  const runBrokerGitInContainer = Effect.fnUntraced(function* (
+    operation: string,
+    input: ContainerGitImportInput,
+    gitArgs: ReadonlyArray<string>,
+  ) {
+    const command = ChildProcess.make(input.brokerBin, [
+      "exec-stdio",
+      "--control",
+      input.controlSocketPath,
+      "--thread",
+      input.threadId,
+      "--user",
+      input.containerUser,
+      "--",
+      "git",
+      "--git-dir=/noli/gitdir",
+      ...gitArgs,
+    ]);
+    return yield* runChecked(operation, command, Duration.seconds(30));
   });
 
   // Read the base commit for a freshly created worktree without running host `git` inside it:
   // inspect its `.git` file as plain text only to look up the already-host-owned gitdir under
-  // `<projectRoot>/.git/worktrees/`, then resolve the ref inside `projectRootPath`.
+  // `<projectRoot>/.git/worktrees/`, validating with realpath and guarding against flag injection.
   const resolveBaseCommit = Effect.fnUntraced(function* (
     projectRootPath: string,
     worktreePath: string,
@@ -144,8 +242,12 @@ const make = Effect.gen(function* () {
     );
     const gitdirRel = dotGit === null ? undefined : parseGitfileTarget(dotGit);
     if (gitdirRel !== undefined) {
-      const candidate = NodePath.resolve(worktreePath, gitdirRel);
-      const worktreesRoot = NodePath.join(commonDir, "worktrees");
+      const candidate = yield* Effect.promise(() =>
+        realpathOrResolve(NodePath.resolve(worktreePath, gitdirRel)),
+      );
+      const worktreesRoot = yield* Effect.promise(() =>
+        realpathOrResolve(NodePath.join(commonDir, "worktrees")),
+      );
       if (candidate.startsWith(`${worktreesRoot}${NodePath.sep}`)) {
         const headRaw = yield* Effect.promise(() =>
           NodeFSP.readFile(NodePath.join(candidate, "HEAD"), "utf8").catch(() => null),
@@ -155,12 +257,15 @@ const make = Effect.gen(function* () {
           const refTarget = trimmed.startsWith("ref:")
             ? trimmed.slice("ref:".length).trim()
             : trimmed;
-          const sha = yield* runGitInProjectRoot("resolveBaseCommit", projectRootPath, [
-            "rev-parse",
-            "--verify",
-            `${refTarget}^{commit}`,
-          ]).pipe(Effect.orElseSucceed(() => ""));
-          if (SHA_PATTERN.test(sha)) return sha;
+          if (refTarget.length > 0 && !refTarget.startsWith("-")) {
+            const sha = yield* runGitInProjectRoot("resolveBaseCommit", projectRootPath, [
+              "rev-parse",
+              "--verify",
+              "--end-of-options",
+              `${refTarget}^{commit}`,
+            ]).pipe(Effect.orElseSucceed(() => ""));
+            if (SHA_PATTERN.test(sha)) return sha;
+          }
         }
       }
     }
@@ -226,11 +331,23 @@ const make = Effect.gen(function* () {
   });
 
   // Always import commits over `git-upload-pack` with `fsckObjects=true` (never `git bundle`, which
-  // silently bypasses fsckObjects on Git 2.43). Every dynamic parameter passes via env vars so no
-  // path or thread ID is ever shell-interpolated.
+  // silently bypasses fsckObjects on Git 2.43), capped in size and wall-clock time, verifying exit
+  // code and that the imported host ref matches the container's actual HEAD commit.
   const importCommits = Effect.fn("ContainerGit.importCommits")(function* (
     input: ContainerGitImportInput,
   ) {
+    const expectedHead = yield* runBrokerGitInContainer("resolveContainerHead", input, [
+      "rev-parse",
+      "--verify",
+      "HEAD^{commit}",
+    ]);
+    if (!SHA_PATTERN.test(expectedHead)) {
+      return yield* new ContainerOperationError({
+        operation: "resolveContainerHead",
+        detail: `Container HEAD did not resolve to a commit SHA: ${expectedHead}`,
+      });
+    }
+
     const importedRef = hostImportedThreadRef(input.threadId);
     const uploadPackCmd =
       'exec "$NOLI_BROKER_BIN" exec-stdio --control "$NOLI_BROKER_CONTROL" --thread "$NOLI_BROKER_THREAD" --user "$NOLI_BROKER_USER" -- git-upload-pack /noli/gitdir #';
@@ -243,6 +360,8 @@ const make = Effect.gen(function* () {
         "transfer.fsckObjects=true",
         "-c",
         "fetch.fsckObjects=true",
+        "-c",
+        `fetch.maxInputSize=${IMPORT_MAX_PACK_BYTES}`,
         "-c",
         "protocol.file.allow=always",
         "fetch",
@@ -258,6 +377,7 @@ const make = Effect.gen(function* () {
         NOLI_BROKER_THREAD: input.threadId,
         NOLI_BROKER_USER: input.containerUser,
       },
+      IMPORT_TIMEOUT,
     );
 
     const importedCommit = yield* runGitInProjectRoot(
@@ -265,6 +385,12 @@ const make = Effect.gen(function* () {
       input.projectRootPath,
       ["rev-parse", "--verify", `${importedRef}^{commit}`],
     );
+    if (importedCommit !== expectedHead) {
+      return yield* new ContainerOperationError({
+        operation: "importCommits",
+        detail: `Imported commit ${importedCommit} does not match container HEAD ${expectedHead}.`,
+      });
+    }
     return { importedRef, importedCommit };
   });
 
@@ -278,34 +404,30 @@ const make = Effect.gen(function* () {
       `${importedRef}^{commit}`,
     ]).pipe(Effect.orElseSucceed(() => ""));
     const compareBase = SHA_PATTERN.test(importedSha) ? importedSha : input.baseCommit;
-    if (!SHA_PATTERN.test(compareBase)) return 0;
+    if (!SHA_PATTERN.test(compareBase)) {
+      return yield* new ContainerOperationError({
+        operation: "countUnimportedCommits",
+        detail: "Invalid base commit SHA for unimported commit check.",
+      });
+    }
 
-    const cmd = ChildProcess.make(input.brokerBin, [
-      "exec-stdio",
-      "--control",
-      input.controlSocketPath,
-      "--thread",
-      input.threadId,
-      "--user",
-      input.containerUser,
-      "--",
-      "git",
-      "--git-dir=/noli/gitdir",
+    // Count commits reachable from HEAD or any branch in `/noli/gitdir` not yet in host compareBase.
+    const out = yield* runBrokerGitInContainer("countUnimportedCommits", input, [
       "rev-list",
       "--count",
-      `${compareBase}..HEAD`,
+      "HEAD",
+      "--branches",
+      "--not",
+      compareBase,
     ]);
-    const out = yield* spawner.string(cmd).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ContainerOperationError({
-            operation: "countUnimportedCommits",
-            detail: cause.message,
-          }),
-      ),
-    );
-    const count = Number.parseInt(out.trim(), 10);
-    return Number.isFinite(count) && count > 0 ? count : 0;
+    const count = Number.parseInt(out, 10);
+    if (!Number.isFinite(count) || count < 0) {
+      return yield* new ContainerOperationError({
+        operation: "countUnimportedCommits",
+        detail: `Unexpected rev-list count output: ${out}`,
+      });
+    }
+    return count;
   });
 
   const cleanupIsolation = Effect.fn("ContainerGit.cleanupIsolation")(function* (input: {

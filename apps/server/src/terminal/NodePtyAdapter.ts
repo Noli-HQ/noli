@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import * as HostProcess from "@noli/shared/HostProcess";
 
 import * as PtyAdapter from "@noli/shared/PtyAdapter";
+import { assertHostSpawnAllowedSync } from "../containers/ContainerSpawnGuard.ts";
 
 export class NodePtyModuleLoadError extends Schema.TaggedError<NodePtyModuleLoadError>()(
   "NodePtyModuleLoadError",
@@ -356,6 +357,13 @@ const make = Effect.fn("NodePtyAdapter.make")(function* () {
           : input.env;
       const ptyProcess = yield* Effect.try({
         try: () => {
+          // Host terminals are disabled for confined container worktrees in M1 (M2 runs them in-container).
+          assertHostSpawnAllowedSync({
+            command: input.shell,
+            args: input.args ?? [],
+            cwd: input.cwd,
+            env,
+          });
           const nativeProcess = nodePty.spawn(input.shell, input.args ?? [], {
             cwd: input.cwd,
             cols: input.cols,
