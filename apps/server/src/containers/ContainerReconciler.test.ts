@@ -10,6 +10,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
@@ -94,6 +96,12 @@ const makeHarness = () => {
         Effect.sync(() => {
           const cur = state.records.get(threadId);
           if (cur === undefined || cur.desiredState === desiredState) return false;
+          if (
+            desiredState !== "deleted" &&
+            (cur.desiredState === "deleted" || cur.actualState === "deleted")
+          ) {
+            return false;
+          }
           state.records.set(threadId, { ...cur, desiredState, updatedAt });
           return true;
         }),
@@ -246,6 +254,9 @@ const makeHarness = () => {
           };
         },
       ),
+      removeGitInspectOrphan: Effect.fn("TestRuntime.removeGitInspectOrphan")(function* () {
+        yield* requireEngine();
+      }),
       startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(function* () {
         yield* requireEngine();
         return { status: "started", dockerEndpoint: "/var/run/docker.sock", identity } as const;
@@ -618,6 +629,164 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(recovered?.containerId).toBeNull();
         expect(state.removedContainers).toContain(handle.record.containerId);
       }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "aborts non-forced delete before git inspection or volume removal if stopping the container fails",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-stop-fail-del");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-stop-fail",
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        state.stopFails = true;
+        state.unimportedCommits = 2;
+        const exit = yield* Effect.exit(reconciler.deleteThread(threadId));
+        expect(Exit.isFailure(exit)).toBe(true);
+        // Must NEVER inspect gitdir, import commits, or purge volumes while original container may still run.
+        expect(state.inspectContainersCreated).toEqual([]);
+        expect(state.imported).toEqual([]);
+        expect(state.removedVolumes).toEqual([]);
+        expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
+        expect((yield* store.get(threadId))?.actualState).not.toBe("deleted");
+
+        // Once stop succeeds, reconcilePending finishes safe inspect + import + purge.
+        state.stopFails = false;
+        yield* reconciler.reconcilePending();
+        expect(state.inspectContainersCreated.length).toBe(1);
+        expect(state.imported).toEqual([threadId]);
+        expect(state.removedVolumes.length).toBe(2);
+        expect((yield* store.get(threadId))?.actualState).toBe("deleted");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "enforces terminal deletion atomically so a stale concurrent ensureRunning cannot overwrite desired_state=deleted",
+    () => {
+      const { layer } = makeHarness();
+      const threadId = ThreadId.make("t-atomic-del");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-1"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-atomic-del",
+        });
+        // Commit delete intent, then simulate a stale concurrent caller attempting setDesiredState("running").
+        yield* store.setDesiredState(threadId, "deleted", "2026-01-01T00:00:00.000Z");
+        const overwrote = yield* store.setDesiredState(
+          threadId,
+          "running",
+          "2026-01-01T00:00:01.000Z",
+        );
+        expect(overwrote).toBe(false);
+        expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
+
+        const startExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
+        expect(Exit.isFailure(startExit)).toBe(true);
+        expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "ContainerGit.importCommits fails closed when history update-ref fails before force-fetch runs",
+    () => {
+      const calls: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> = [];
+      const headSha = "1".repeat(40);
+      const prevSha = "2".repeat(40);
+      const makeHandle = (stdout: string, exitCode: number) =>
+        ({
+          pid: 1,
+          stdout: Stream.make(new TextEncoder().encode(stdout)),
+          stderr: Stream.make(new TextEncoder().encode(exitCode === 0 ? "" : "lock failed")),
+          exitCode: Effect.succeed(exitCode),
+        }) as unknown as ChildProcessSpawner.ChildProcessHandle;
+
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(
+          Effect.fn("FakeSpawner.spawn")((cmd) =>
+            Effect.sync(() => {
+              if (cmd._tag !== "StandardCommand") return makeHandle("", 1);
+              const args = cmd.args.map(String);
+              calls.push({ command: cmd.command, args });
+              // Container rev-parse HEAD -> headSha
+              if (args.includes("rev-parse") && args.includes("HEAD^{commit}")) {
+                return makeHandle(`${headSha}\n`, 0);
+              }
+              // Container branch list -> main
+              if (args.includes("for-each-ref") && args.includes("refs/heads")) {
+                return makeHandle(`main ${headSha}\n`, 0);
+              }
+              // Host prior imported tips -> prevSha
+              if (args.includes("for-each-ref")) {
+                return makeHandle(`${prevSha}\n`, 0);
+              }
+              // Host history pin update-ref FAILS -> must abort before fetch!
+              if (args.includes("update-ref")) {
+                return makeHandle("", 1);
+              }
+              return makeHandle("", 0);
+            }),
+          ),
+        ),
+      );
+      const pathsLayer = Layer.succeed(
+        ContainerPaths.ContainerPaths,
+        ContainerPaths.ContainerPaths.of({
+          stateDir: "/tmp/noli-test-git",
+          controlSocketPath: "/tmp/noli-test-git/b.sock",
+          ingressSocketPath: "/tmp/noli-test-git/i.sock",
+          caRootDir: "/tmp/noli-test-git/ca",
+          gitPointersDir: "/tmp/noli-test-git/gp",
+          identitiesDir: "/tmp/noli-test-git/id",
+          caDirFor: (id) => `/tmp/noli-test-git/ca/${id}`,
+          gitPointerPathFor: (id) => `/tmp/noli-test-git/gp/${id}.gitfile`,
+          passwdPathFor: (id) => `/tmp/noli-test-git/id/${id}.passwd`,
+          groupPathFor: (id) => `/tmp/noli-test-git/id/${id}.group`,
+        }),
+      );
+      const gitTestLayer = ContainerGit.layer.pipe(
+        Layer.provide(Layer.mergeAll(spawnerLayer, pathsLayer)),
+      );
+
+      return Effect.gen(function* () {
+        const containerGit = yield* ContainerGit.ContainerGit;
+        const exit = yield* Effect.exit(
+          containerGit.importCommits({
+            threadId: ThreadId.make("t-history-guard"),
+            projectRootPath: "/repo/main",
+            brokerBin: "/usr/local/bin/noli-container-broker",
+            controlSocketPath: "/tmp/noli-test-git/b.sock",
+            containerUser: "1000:1000",
+          }),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        // Verify `git fetch` was NEVER invoked after history update-ref failed, and `--workdir /tmp` was passed.
+        expect(calls.some((c) => c.args.includes("fetch"))).toBe(false);
+        const brokerCalls = calls.filter((c) => c.command.includes("noli-container-broker"));
+        expect(brokerCalls.length).toBeGreaterThan(0);
+        for (const call of brokerCalls) {
+          const wdIdx = call.args.indexOf("--workdir");
+          expect(wdIdx).toBeGreaterThanOrEqual(0);
+          expect(call.args[wdIdx + 1]).toBe("/tmp");
+        }
+      }).pipe(Effect.provide(gitTestLayer));
     },
   );
 

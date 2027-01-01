@@ -28,7 +28,10 @@ import { isExplicitRelativePath, isNetworkPath, isWindowsAbsolutePath } from "@n
 import { PATH_QUERY_PREFIX_PATTERN } from "@noli/shared/searchRanking";
 
 import { expandHomePath } from "@noli/provider-core/server/pathExpansion";
-import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
+import {
+  isInsideConfinedWorktree,
+  isInsideConfinedWorktreeAsync,
+} from "../containers/ContainerSpawnGuard.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -315,7 +318,10 @@ export const make = Effect.gen(function* () {
       const endsWithSeparator = /[\\/]$/.test(input.partialPath) || input.partialPath === "~";
       const parentPath = endsWithSeparator ? resolvedInputPath : path.dirname(resolvedInputPath);
       const prefix = endsWithSeparator ? "" : path.basename(resolvedInputPath);
-      if (isInsideConfinedWorktree(parentPath) || isInsideConfinedWorktree(resolvedInputPath)) {
+      if (
+        (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(parentPath))) ||
+        (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(resolvedInputPath)))
+      ) {
         return { parentPath, entries: [] };
       }
 
@@ -353,7 +359,6 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const fullPath = path.join(parentPath, dirent.name);
-        if (isInsideConfinedWorktree(fullPath)) continue;
         if (dirent.isDirectory()) {
           entries.push({ name: dirent.name, fullPath });
         } else if (dirent.isSymbolicLink()) {
@@ -375,10 +380,17 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      const confinedFlags = yield* Effect.forEach(
+        entries,
+        (entry) => Effect.promise(() => isInsideConfinedWorktreeAsync(entry.fullPath)),
+        { concurrency: 16 },
+      );
+      const visibleEntries = entries.filter((_, index) => !confinedFlags[index]);
+
       const compare = new Intl.Collator(undefined, { numeric: true }).compare;
       return {
         parentPath,
-        entries: entries.toSorted((left, right) => compare(left.name, right.name)),
+        entries: visibleEntries.toSorted((left, right) => compare(left.name, right.name)),
       };
     },
   );
@@ -459,7 +471,7 @@ export const make = Effect.gen(function* () {
           : undefined;
     if (listed === undefined) return [];
     const realCwd = yield* Effect.promise(() => NodeFSP.realpath(cwd).catch(() => cwd));
-    const worktreeRoots = listed.split("\0\0").flatMap((record) => {
+    const rawWorktreeRoots = listed.split("\0\0").flatMap((record) => {
       const fields = record.split("\0");
       const worktree = fields.find((field) => field.startsWith("worktree "));
       // A `prunable` record's directory is gone; another checkout may now sit there.
@@ -473,6 +485,13 @@ export const make = Effect.gen(function* () {
         ? []
         : [relativeRoot.split(path.sep).join("/")];
     });
+    const confinedRootFlags = yield* Effect.forEach(
+      rawWorktreeRoots,
+      (relativeRoot) =>
+        Effect.promise(() => isInsideConfinedWorktreeAsync(path.join(realCwd, relativeRoot))),
+      { concurrency: 16 },
+    );
+    const worktreeRoots = rawWorktreeRoots.filter((_, index) => !confinedRootFlags[index]);
     const isFile = (candidate: string) =>
       Effect.promise(async () => {
         const stat = await NodeFSP.stat(path.join(realCwd, candidate)).catch(() => null);
@@ -533,6 +552,9 @@ export const make = Effect.gen(function* () {
                   relativePath: directoryPath,
                 })
                 .pipe(Effect.mapError(toError));
+        if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(target.absolutePath))) {
+          return { entries: [], truncated: false };
+        }
         const { entries, throughSymlink, nestedGitRoots } = yield* Effect.tryPromise({
           try: async () => {
             const root = await NodeFSP.realpath(normalizedCwd);
@@ -551,6 +573,13 @@ export const make = Effect.gen(function* () {
                 ? !path.relative(root, resolved).split(path.sep).includes(".git")
                 : !isNetworkPath(resolved) && !resolved.split(path.sep).includes(".git");
             const directory = await NodeFSP.realpath(target.absolutePath);
+            if (await isInsideConfinedWorktreeAsync(directory)) {
+              return {
+                entries: [] as Array<ProjectEntry>,
+                throughSymlink: false,
+                nestedGitRoots: [],
+              };
+            }
             const relative = path.relative(root, directory);
             if (!isListable(directory) || target.relativePath.split("/").includes(".git")) {
               throw new Error("Directory must not be a network share or inside .git.");

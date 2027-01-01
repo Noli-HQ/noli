@@ -167,6 +167,24 @@ function resolveNearestRealpathSync(targetPath: string): string {
 }
 
 /**
+ * Asynchronous O(1)-when-empty check for host directory/browse loops so checking confined
+ * container worktrees never performs blocking `realpathSync` I/O on the event loop (Noli Rule #4).
+ */
+export async function isInsideConfinedWorktreeAsync(targetPath: string): Promise<boolean> {
+  const roots = currentConfinedWorktreeRoots();
+  if (roots.size === 0) return false;
+  const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
+  for (const root of roots) {
+    if (isWithinRoot(targetPath, root, caseInsensitive)) return true;
+  }
+  const real = await resolveNearestRealpath(targetPath);
+  for (const root of roots) {
+    if (isWithinRoot(real, root, caseInsensitive)) return true;
+  }
+  return false;
+}
+
+/**
  * Synchronous O(1)-when-empty check for host file/worker entry points to refuse accessing a
  * confined container worktree in M1. Resolves nearest existing realpath so symlinks are caught.
  */

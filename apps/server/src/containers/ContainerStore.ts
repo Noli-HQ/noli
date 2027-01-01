@@ -265,19 +265,54 @@ const make = Effect.gen(function* () {
     );
   });
 
+  // Terminal deletion is enforced atomically in SQL so a concurrent stale caller cannot
+  // overwrite `desired_state = 'deleted'` back to another state.
   const setDesiredState = Effect.fn("ContainerStore.setDesiredState")(function* (
     threadId: ThreadId,
     desiredState: ContainerDesiredState,
     updatedAt: string,
   ) {
-    const existing = yield* get(threadId);
-    if (existing === null || existing.desiredState === desiredState) return false;
-    yield* sql`
-      UPDATE thread_containers
-      SET desired_state = ${desiredState}, updated_at = ${updatedAt}
-      WHERE thread_id = ${threadId} AND desired_state != ${desiredState}
-    `.pipe(Effect.orDie);
-    return true;
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql<{
+            readonly desired_state: string;
+            readonly actual_state: string;
+          }>`
+            SELECT desired_state, actual_state
+            FROM thread_containers
+            WHERE thread_id = ${threadId}
+            LIMIT 1
+          `;
+          const row = rows[0];
+          if (row === undefined) return false;
+          if (
+            desiredState !== "deleted" &&
+            (row.desired_state === "deleted" || row.actual_state === "deleted")
+          ) {
+            return false;
+          }
+          if (row.desired_state === desiredState) return false;
+          if (desiredState === "deleted") {
+            yield* sql`
+              UPDATE thread_containers
+              SET desired_state = ${desiredState}, updated_at = ${updatedAt}
+              WHERE thread_id = ${threadId} AND desired_state != ${desiredState}
+            `;
+          } else {
+            yield* sql`
+              UPDATE thread_containers
+              SET desired_state = ${desiredState}, updated_at = ${updatedAt}
+              WHERE thread_id = ${threadId}
+                AND desired_state != ${desiredState}
+                AND desired_state != 'deleted'
+                AND actual_state != 'deleted'
+            `;
+          }
+          return true;
+        }),
+      )
+      .pipe(Effect.orDie);
   });
 
   // Targeted UPDATE never touches `desired_state`, eliminating lost-update races with setDesiredState.

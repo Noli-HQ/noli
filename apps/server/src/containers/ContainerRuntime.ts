@@ -33,6 +33,9 @@ export const homeVolumeName = (threadId: ThreadId): string =>
 export const gitdirVolumeName = (threadId: ThreadId): string =>
   `noli-gitdir-${ContainerPaths.containerThreadSlug(threadId)}`;
 
+export const gitInspectContainerName = (threadId: ThreadId): string =>
+  `noli-git-inspect-${ContainerPaths.containerThreadSlug(threadId)}`;
+
 export interface ContainerIdentityConfig {
   readonly uid: number;
   readonly gid: number;
@@ -117,6 +120,10 @@ export class ContainerRuntime extends Context.Service<
       CreatedGitInspectContainer,
       ContainerEngineUnavailable | ContainerOperationError
     >;
+    /** Removes any leftover read-only git-inspect container left by a server crash during Delete. */
+    readonly removeGitInspectOrphan: (
+      threadId: ThreadId,
+    ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly startExistingContainer: (
       containerId: string,
     ) => Effect.Effect<
@@ -538,7 +545,12 @@ const make = Effect.gen(function* () {
   });
 
   const removeConflictingOrphan = Effect.fnUntraced(
-    function* (conn: DockerEngine.DockerConnection, containerName: string, threadId: ThreadId) {
+    function* (
+      conn: DockerEngine.DockerConnection,
+      containerName: string,
+      threadId: ThreadId,
+      expectedManaged: "thread-container" | "git-inspect",
+    ) {
       const inspected = yield* conn.send(
         "inspectOrphanContainer",
         "GET",
@@ -547,7 +559,7 @@ const make = Effect.gen(function* () {
       if (inspected.status === 404) return true;
       if (inspected.status !== 200) return false;
       const labels = record(record(record(inspected.body).Config).Labels);
-      if (labels["noli.managed"] !== "thread-container" || labels["noli.thread_id"] !== threadId) {
+      if (labels["noli.managed"] !== expectedManaged || labels["noli.thread_id"] !== threadId) {
         return false;
       }
       const deleted = yield* conn.send(
@@ -688,7 +700,12 @@ const make = Effect.gen(function* () {
 
     let createResp = yield* sendCreate();
     if (createResp.status === 409) {
-      const cleaned = yield* removeConflictingOrphan(connection, containerName, input.threadId);
+      const cleaned = yield* removeConflictingOrphan(
+        connection,
+        containerName,
+        input.threadId,
+        "thread-container",
+      );
       if (cleaned) {
         createResp = yield* sendCreate();
       }
@@ -750,60 +767,69 @@ const make = Effect.gen(function* () {
       identity.gid,
     );
 
+    const inspectName = gitInspectContainerName(input.threadId);
+    // Clean up any leftover inspect container from a previous crashed Delete before creating a new one.
+    yield* removeConflictingOrphan(connection, inspectName, input.threadId, "git-inspect");
+
     const createResp = yield* connection
-      .send("createGitInspectContainer", "POST", "/containers/create", {
-        Image: input.image,
-        User: "0:0",
-        WorkingDir: "/tmp",
-        Entrypoint: ["/noli/bin/noli-bridge", "init"],
-        Labels: {
-          "noli.managed": "git-inspect",
-          "noli.thread_id": input.threadId,
+      .send(
+        "createGitInspectContainer",
+        "POST",
+        `/containers/create?name=${encodeURIComponent(inspectName)}`,
+        {
+          Image: input.image,
+          User: "0:0",
+          WorkingDir: "/tmp",
+          Entrypoint: ["/noli/bin/noli-bridge", "init"],
+          Labels: {
+            "noli.managed": "git-inspect",
+            "noli.thread_id": input.threadId,
+          },
+          HostConfig: {
+            NetworkMode: "none",
+            CapDrop: ["ALL"],
+            CapAdd: ["KILL"],
+            SecurityOpt: ["no-new-privileges:true"],
+            ReadonlyRootfs: true,
+            PidsLimit: 128,
+            Memory: 512 * 1024 * 1024,
+            Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+            Mounts: [
+              {
+                Type: "bind",
+                Source: input.hostObjectsDir,
+                Target: "/noli/git-objects",
+                ReadOnly: true,
+              },
+              {
+                Type: "bind",
+                Source: passwdPath,
+                Target: "/etc/passwd",
+                ReadOnly: true,
+              },
+              {
+                Type: "bind",
+                Source: groupPath,
+                Target: "/etc/group",
+                ReadOnly: true,
+              },
+              {
+                Type: "volume",
+                Source: toolsVolume,
+                Target: "/noli/bin",
+                ReadOnly: true,
+              },
+              {
+                Type: "volume",
+                Source: input.gitdirVolume,
+                Target: "/noli/gitdir",
+                ReadOnly: true,
+                VolumeOptions: { NoCopy: true },
+              },
+            ],
+          },
         },
-        HostConfig: {
-          NetworkMode: "none",
-          CapDrop: ["ALL"],
-          CapAdd: ["KILL"],
-          SecurityOpt: ["no-new-privileges:true"],
-          ReadonlyRootfs: true,
-          PidsLimit: 128,
-          Memory: 512 * 1024 * 1024,
-          Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
-          Mounts: [
-            {
-              Type: "bind",
-              Source: input.hostObjectsDir,
-              Target: "/noli/git-objects",
-              ReadOnly: true,
-            },
-            {
-              Type: "bind",
-              Source: passwdPath,
-              Target: "/etc/passwd",
-              ReadOnly: true,
-            },
-            {
-              Type: "bind",
-              Source: groupPath,
-              Target: "/etc/group",
-              ReadOnly: true,
-            },
-            {
-              Type: "volume",
-              Source: toolsVolume,
-              Target: "/noli/bin",
-              ReadOnly: true,
-            },
-            {
-              Type: "volume",
-              Source: input.gitdirVolume,
-              Target: "/noli/gitdir",
-              ReadOnly: true,
-              VolumeOptions: { NoCopy: true },
-            },
-          ],
-        },
-      })
+      )
       .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
 
     const containerId =
@@ -843,6 +869,24 @@ const make = Effect.gen(function* () {
       dockerEndpoint: connection.endpoint.socketPath,
       identity,
     } satisfies CreatedGitInspectContainer;
+  });
+
+  const removeGitInspectOrphan = Effect.fn("ContainerRuntime.removeGitInspectOrphan")(function* (
+    threadId: ThreadId,
+  ) {
+    const { connection } = yield* connectEngine();
+    const ok = yield* removeConflictingOrphan(
+      connection,
+      gitInspectContainerName(threadId),
+      threadId,
+      "git-inspect",
+    );
+    if (!ok) {
+      return yield* new ContainerOperationError({
+        operation: "removeGitInspectOrphan",
+        detail: `Could not remove leftover git-inspect container for thread ${threadId}.`,
+      });
+    }
   });
 
   const startExistingContainer = Effect.fn("ContainerRuntime.startExistingContainer")(function* (
@@ -928,6 +972,7 @@ const make = Effect.gen(function* () {
     writeCABundle,
     createAndStartContainer,
     createAndStartGitInspectContainer,
+    removeGitInspectOrphan,
     startExistingContainer,
     stopContainer,
     removeContainer,

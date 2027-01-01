@@ -237,6 +237,10 @@ const make = Effect.gen(function* () {
       input.execThreadId ?? input.threadId,
       "--user",
       input.containerUser,
+      // Explicitly use `/tmp` (always mounted in both thread and read-only git-inspect containers)
+      // because exec-stdio defaults `--workdir` to `/workspace`, which does not exist in inspect containers.
+      "--workdir",
+      "/tmp",
       "--",
       "git",
       "--git-dir=/noli/gitdir",
@@ -360,7 +364,8 @@ const make = Effect.gen(function* () {
   });
 
   // Collect all host commit SHAs already imported for this thread (HEAD, per-branch refs, and
-  // preserved history refs) so resets/rebases never drop previously imported work.
+  // preserved history refs). Fails closed on Git errors (empty output with exit 0 is normal when
+  // no refs exist yet) so previously imported work can never be silently dropped.
   const listHostImportedShas = Effect.fnUntraced(function* (
     projectRootPath: string,
     threadId: ThreadId,
@@ -374,7 +379,7 @@ const make = Effect.gen(function* () {
       headRef,
       branchPrefix,
       historyPrefix,
-    ]).pipe(Effect.orElseSucceed(() => ""));
+    ]);
     const shas = new Set<string>();
     for (const line of raw.split("\n")) {
       const sha = line.trim();
@@ -422,20 +427,40 @@ const make = Effect.gen(function* () {
     const branchPrefix = hostImportedBranchPrefix(input.threadId);
     const historyPrefix = hostImportedHistoryPrefix(input.threadId);
 
-    // Pin previously imported tips before force-updating so a rebase/reset in the container
-    // never makes earlier host-imported commits unreachable.
+    // Pin previously imported tips before clearing/force-updating so a rebase/reset in the container
+    // never makes earlier host-imported commits unreachable. Fail closed if pinning fails.
     const previousShas = yield* listHostImportedShas(input.projectRootPath, input.threadId);
     for (const prevSha of previousShas) {
       yield* runGitInProjectRoot("preserveImportedTip", input.projectRootPath, [
         "update-ref",
         `${historyPrefix}/${prevSha.slice(0, 12)}`,
         prevSha,
-      ]).pipe(Effect.ignore);
+      ]);
+    }
+
+    // Clear stale imported branch refs after pinning history so renaming `foo` -> `foo/bar`
+    // between imports never triggers a Git ref directory/file conflict during fetch.
+    const existingBranchRefsRaw = yield* runGitInProjectRoot(
+      "listHostImportedBranches",
+      input.projectRootPath,
+      ["for-each-ref", "--format=%(refname)", branchPrefix],
+    );
+    const incomingBranchRefs = new Set(
+      containerBranches.map((branch) => `${branchPrefix}/${branch.name}`),
+    );
+    for (const line of existingBranchRefsRaw.split("\n")) {
+      const refName = line.trim();
+      if (refName.length === 0 || incomingBranchRefs.has(refName)) continue;
+      yield* runGitInProjectRoot("pruneStaleImportedBranch", input.projectRootPath, [
+        "update-ref",
+        "-d",
+        refName,
+      ]);
     }
 
     const maxBytes = input.maxStdoutBytes ?? IMPORT_MAX_PACK_BYTES;
     const uploadPackCmd =
-      'exec "$NOLI_BROKER_BIN" exec-stdio --control "$NOLI_BROKER_CONTROL" --thread "$NOLI_BROKER_THREAD" --user "$NOLI_BROKER_USER" --max-stdout-bytes "$NOLI_MAX_STDOUT_BYTES" -- git-upload-pack /noli/gitdir #';
+      'exec "$NOLI_BROKER_BIN" exec-stdio --control "$NOLI_BROKER_CONTROL" --thread "$NOLI_BROKER_THREAD" --user "$NOLI_BROKER_USER" --workdir /tmp --max-stdout-bytes "$NOLI_MAX_STDOUT_BYTES" -- git-upload-pack /noli/gitdir #';
 
     const refspecs = [`+HEAD:${importedRef}`, `+refs/heads/*:${branchPrefix}/*`];
     yield* runGitInProjectRoot(

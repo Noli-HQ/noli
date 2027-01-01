@@ -657,7 +657,8 @@ const make = Effect.gen(function* () {
     if (record.actualState === "deleted" || record.desiredState !== "deleted") return;
 
     // Immediately disconnect and stop the thread's own container so a failed import can NEVER
-    // leave a live container or active MCP/egress lanes running on a deleted thread.
+    // leave a live container or active MCP/egress lanes running on a deleted thread. For non-forced
+    // delete, abort if stopping fails so gitdir inspection and volume removal NEVER race a still-running container.
     yield* broker.detach(threadId);
     yield* ingress.closeThread(threadId);
     if (record.containerId !== null) {
@@ -665,7 +666,15 @@ const make = Effect.gen(function* () {
         Effect.as(null),
         Effect.catch((err) => Effect.succeed(err)),
       );
-      if (stopErr === null && record.actualState === "running") {
+      if (stopErr !== null) {
+        if (!force) {
+          yield* store.updateState(threadId, {
+            lastError: errorDetail(stopErr),
+            updatedAt: yield* nowIso,
+          });
+          return yield* stopErr;
+        }
+      } else if (record.actualState === "running") {
         yield* store.updateState(threadId, { actualState: "stopped", updatedAt: yield* nowIso });
       }
     }
@@ -675,6 +684,8 @@ const make = Effect.gen(function* () {
     }
 
     const cleanupErr = yield* Effect.gen(function* () {
+      // Sweep any crashed leftover git-inspect container so it cannot keep gitdirVolume mounted.
+      yield* runtime.removeGitInspectOrphan(threadId);
       if (record.containerId !== null) {
         yield* runtime.stopContainer(record.containerId);
         yield* runtime.removeContainer(record.containerId);
