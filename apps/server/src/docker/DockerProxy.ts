@@ -532,15 +532,30 @@ export async function resolveNearest(path: string, darwinHost = false): Promise<
   for (let links = 0; ;) {
     try {
       return NodePath.join(await NodeFSP.realpath(current), ...tail.toReversed());
-    } catch {
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "ENAMETOOLONG"
+      ) {
+        return "/";
+      }
       const parent = NodePath.dirname(current);
       if (parent === current) return initial;
       // A link this user can't follow is there all the same, and Docker runs with more rights: it
-      // counts as where it points, never as the folder it sits in.
-      const link = links < LINKS_MAX ? await readLink(current) : null;
-      if (link !== null) {
+      // counts as where it points, never as the folder it sits in. Re-attach `tail` so symlinks
+      // inside it are still checked, and fail closed to `/` if resolution exceeds the caps.
+      const link = await readLink(current);
+      if (link.kind === "unsafe") return "/";
+      if (link.kind === "target") {
+        if (links >= LINKS_MAX) return "/";
         links++;
-        current = darwinHost ? DockerPolicy.stripDarwinHostMount(link) : link;
+        const target = darwinHost ? DockerPolicy.stripDarwinHostMount(link.path) : link.path;
+        const next = tail.length === 0 ? target : NodePath.join(target, ...tail.toReversed());
+        if (next.length > LINK_PATH_MAX) return "/";
+        current = next;
+        tail.length = 0;
         continue;
       }
       tail.push(NodePath.basename(current));
@@ -551,14 +566,39 @@ export async function resolveNearest(path: string, darwinHost = false): Promise<
 
 /** As many as Linux itself follows. */
 const LINKS_MAX = 40;
+/** Backstop beside `ENAMETOOLONG` capping re-attached symlink growth (UTF-16 code units). */
+const LINK_PATH_MAX = 4096;
 
-/** Where a link points, from the real folder it is in, or null for anything else. */
-const readLink = async (path: string): Promise<string | null> => {
+/** True when a raw symlink target puts `..` after a named segment (unsafe to collapse lexically). */
+const hasInteriorParentRef = (target: string): boolean => {
+  let seenSegment = false;
+  for (const part of target.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (seenSegment) return true;
+      continue;
+    }
+    seenSegment = true;
+  }
+  return false;
+};
+
+type ReadLinkResult =
+  | { readonly kind: "none" }
+  | { readonly kind: "unsafe" }
+  | { readonly kind: "target"; readonly path: string };
+
+/** Where a link points, from the real folder it is in, or unsafe/none. */
+const readLink = async (path: string): Promise<ReadLinkResult> => {
   try {
     const target = await NodeFSP.readlink(path);
-    return NodePath.resolve(await NodeFSP.realpath(NodePath.dirname(path)), target);
+    if (hasInteriorParentRef(target)) return { kind: "unsafe" };
+    return {
+      kind: "target",
+      path: NodePath.resolve(await NodeFSP.realpath(NodePath.dirname(path)), target),
+    };
   } catch {
-    return null;
+    return { kind: "none" };
   }
 };
 
@@ -730,8 +770,11 @@ const make = Effect.gen(function* () {
   const darwinHost = platform === "darwin";
   const windowsFiles = yield* DockerWindowsPaths.WindowsFiles;
   const findDockerCli = yield* DockerDialStdio.DockerCli;
-  /** Where each path leads; on Windows, only those Noli can be sure of. */
-  const resolvePaths = (paths: Iterable<string>) =>
+  /** Where each host path leads; on Windows, only those Noli can be sure of. */
+  const resolveHostPaths = (paths: Iterable<string>) =>
+    windowsHost ? DockerWindowsPaths.resolveWindowsFolders(paths, windowsFiles) : resolveAll(paths);
+  /** Where each bind source leads, stripping at most one macOS VM mount prefix. */
+  const resolveBindSources = (paths: Iterable<string>) =>
     windowsHost
       ? DockerWindowsPaths.resolveWindowsFolders(paths, windowsFiles)
       : resolveAll(paths, darwinHost);
@@ -740,7 +783,7 @@ const make = Effect.gen(function* () {
       ? new Set()
       : new Set(
           windowsHost
-            ? [home, ...(yield* Effect.promise(() => resolvePaths([home]))).values()]
+            ? [home, ...(yield* Effect.promise(() => resolveHostPaths([home]))).values()]
             : [NodePath.resolve(home), yield* Effect.promise(() => resolveNearest(home))],
         );
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
@@ -751,11 +794,13 @@ const make = Effect.gen(function* () {
   const bound = new Map<ThreadId, BoundThread>();
 
   // Short and outside the state dir: Unix socket paths stop at 104 to 108 bytes.
-  const socketDir = NodePath.join(
-    (platform === "darwin" ? env.TMPDIR : env.XDG_RUNTIME_DIR) || NodeOS.tmpdir(),
+  const socketBaseDir =
+    (platform === "darwin" ? env.TMPDIR : env.XDG_RUNTIME_DIR) || NodeOS.tmpdir();
+  const socketSubpath = NodePath.join(
     `noli-${sha256(environmentId).slice(0, SOCKET_DIR_HASH)}`,
     "d",
   );
+  const socketDir = NodePath.join(socketBaseDir, socketSubpath);
   const socketPath = (threadId: ThreadId) =>
     NodePath.join(socketDir, `${sha256(threadId).slice(0, SOCKET_THREAD_HASH)}.sock`);
   // The threads' keys on Windows. Not in Temp, which Windows cleans while a session still runs.
@@ -827,7 +872,7 @@ const make = Effect.gen(function* () {
     if (windowsHost) {
       // Every pipe is refused by its name; these are the engine's sockets that are files.
       const folders = DockerWindowsPaths.windowsEngineFolders(home, env.LOCALAPPDATA);
-      return new Set([...folders, ...(await resolvePaths(folders)).values()]);
+      return new Set([...folders, ...(await resolveHostPaths(folders)).values()]);
     }
     const podmanMachineDir =
       home === ""
@@ -838,7 +883,7 @@ const make = Effect.gen(function* () {
     const darwinXdgPodmanDir = darwinXdgDir === null ? null : `${darwinXdgDir}/podman`;
     const darwinXdgPodmanSock =
       darwinXdgPodmanDir === null ? null : `${darwinXdgPodmanDir}/podman.sock`;
-    const [resolvedEndpoint, hasPodmanMachine, hasDarwinXdgDocker, hasDarwinXdgPodman] =
+    const [rawResolvedEndpoint, hasPodmanMachine, hasDarwinXdgDocker, hasDarwinXdgPodman] =
       await Promise.all([
         engineSocket === "" ? Promise.resolve(null) : resolveNearest(engineSocket, darwinHost),
         // Podman Machine lives under `~/.local/share`; include it only when present so non-Podman
@@ -849,6 +894,8 @@ const make = Effect.gen(function* () {
         darwinXdgDockerSock === null ? Promise.resolve(false) : pathMayExist(darwinXdgDockerSock),
         darwinXdgPodmanSock === null ? Promise.resolve(false) : pathMayExist(darwinXdgPodmanSock),
       ]);
+    // Drop `/` so a looping or unresolvable socket path never turns the engine denylist into `/`.
+    const resolvedEndpoint = rawResolvedEndpoint === "/" ? null : rawResolvedEndpoint;
     const discovered: Array<string> = [
       ...(resolvedEndpoint !== null && resolvedEndpoint !== engineSocket ? [resolvedEndpoint] : []),
       ...(hasPodmanMachine && podmanMachineDir !== null
@@ -883,7 +930,7 @@ const make = Effect.gen(function* () {
     const all = [
       ...written,
       ...(resolvedEndpoint === null ? [] : [resolvedEndpoint]),
-      ...resolved.values(),
+      ...[...resolved.values()].filter((path) => path !== "/"),
     ];
     return new Set([...all, ...all.map((path) => DockerPolicy.canonicalRunPath(path))]);
   };
@@ -1621,23 +1668,20 @@ const make = Effect.gen(function* () {
     const { rules, projectId, worktree, derived, granted } = yield* ownerRoots(owner);
     const explicit = [...granted, ...extraRoots];
     const ownSocket = owner.threadId === null || windowsHost ? "" : socketPath(owner.threadId);
-    // Resolved like the sources: on a Mac the socket's `/var/folders` is `/private/var/folders`.
-    // The thread's worktree is checked like its siblings'; the project root is the user's choice
-    // and may be a symlink.
-    const [paths, ownWorktree] = yield* Effect.promise(() =>
+    // Resolve only the OS temp base for `ownSocket`, not `noli-<env>/d/<thread>.sock`, so a
+    // symlink swapped in below it can't move `ownSocketPath`. Keep bind sources and host roots in
+    // separate maps so macOS `/host_mnt` and `/socket_mnt` strip only from bind sources.
+    const [sourcePaths, rootPaths, ownWorktree] = yield* Effect.promise(() =>
       Promise.all([
-        resolvePaths([
-          ...sources,
-          ...derived,
-          ...explicit,
-          ...(ownSocket === "" ? [] : [ownSocket]),
-        ]),
+        resolveBindSources(sources),
+        resolveHostPaths([...derived, ...explicit, ...(ownSocket === "" ? [] : [socketBaseDir])]),
         worktree === null ? null : worktreeRoot(worktree),
       ]),
     );
-    const resolvedOf = (path: string) => paths.get(path) ?? path;
+    const resolvedSourceOf = (path: string) => sourcePaths.get(path) ?? path;
+    const resolvedRootOf = (path: string) => rootPaths.get(path) ?? path;
     // On Windows one Noli can't be sure of is no root.
-    const isRoot = (path: string) => !windowsHost || paths.has(path);
+    const isRoot = (path: string) => !windowsHost || rootPaths.has(path);
     const asWritten = (root: string, resolved: string) =>
       windowsHost
         ? DockerWindowsPaths.sameWindowsPath(NodePath.win32.normalize(root), resolved)
@@ -1647,20 +1691,23 @@ const make = Effect.gen(function* () {
       ...(ownWorktree === null ? [] : [ownWorktree]),
       ...derived
         .filter(isRoot)
-        .map(resolvedOf)
+        .map(resolvedRootOf)
         .filter((root) => !isBroadRoot(root, homes)),
       ...explicit
         .filter(isRoot)
         .filter((root) => {
-          const resolved = resolvedOf(root);
+          const resolved = resolvedRootOf(root);
           return !isBroadRoot(resolved, homes) || asWritten(root, resolved);
         })
-        .map(resolvedOf),
+        .map(resolvedRootOf),
     ];
-    const ownSocketPath = resolvedOf(ownSocket);
+    const ownSocketPath =
+      ownSocket === ""
+        ? ""
+        : NodePath.join(resolvedRootOf(socketBaseDir), socketSubpath, NodePath.basename(ownSocket));
     const outside = sources.some((source) => {
-      const resolved = resolvedOf(source);
-      if (source === ownSocket || resolved === ownSocketPath) return false;
+      const resolved = resolvedSourceOf(source);
+      if (ownSocketPath !== "" && resolved === ownSocketPath) return false;
       return !roots.some((root) => DockerPolicy.isWithin(root, resolved));
     });
     // Read only when a bind is not already inside: most creates bind nothing or the worktree.
@@ -1674,7 +1721,7 @@ const make = Effect.gen(function* () {
         allowedRoots: [...new Set([...roots, ...worktrees])],
         ownSocketPath,
         engineSockets: sockets,
-        resolvedPaths: paths,
+        resolvedPaths: sourcePaths,
         reachable: addresses.reachable,
         windowsHost,
         darwinHost,

@@ -303,46 +303,200 @@ describe("DockerPolicy.evaluateContainerCreate", () => {
     ).toBe("allow");
   });
 
-  it("strips Docker Desktop /host_mnt prefixes on macOS for both create checks and start rechecks", () => {
-    const mac = context({
+  it("strips Docker Desktop /host_mnt and /socket_mnt prefixes on macOS across create, recheck, and breaks", () => {
+    const ownSocketPath = "/private/var/folders/aa/bb/T/noli-ab/d/thread.sock";
+    const macSockets = new Set(
+      DockerPolicy.dockerEngineSocketPaths({
+        home: "/Users/me",
+        endpointSocket: "/var/run/docker.sock",
+        discovered: [],
+      }),
+    );
+    const macAsking = context({
       darwinHost: true,
-      rules: { ...rules, bindMounts: "allow" },
+      ownSocketPath,
+      engineSockets: macSockets,
       resolvedPaths: new Map([
         ["/host_mnt/work/tree/src", "/work/tree/src"],
         ["/host_mnt/work/tree/link", "/etc"],
+        ["/socket_mnt/work/tree/app.sock", "/work/tree/app.sock"],
+        ["/socket_mnt/work/tree/link", "/etc"],
+        [`/socket_mnt${ownSocketPath}`, ownSocketPath],
+        // Already stripped once by `resolvedPaths`; must not be stripped a second time.
+        ["/host_mnt/host_mnt/work/tree/src", "/host_mnt/work/tree/src"],
+        ["/socket_mnt/socket_mnt/work/tree/src", "/socket_mnt/work/tree/src"],
+        ["/socket_mnt/host_mnt/work/tree/src", "/host_mnt/work/tree/src"],
+        ["/host_mnt/socket_mnt/work/tree/src", "/socket_mnt/work/tree/src"],
       ]),
     });
+    const macLenient = context({
+      ...macAsking,
+      rules: { ...rules, bindMounts: "allow" },
+    });
+
+    for (const [input, expected] of [
+      ["//host_mnt//var/run/docker.sock", "/var/run/docker.sock"],
+      ["/host_mnt_other/app", "/host_mnt_other/app"],
+      ["/socket_mnt", "/"],
+      ["/socket_mnt/", "/"],
+      ["//socket_mnt//var/run/docker.sock", "/var/run/docker.sock"],
+      ["/socket_mnt/foo/../var/run/docker.sock", "/var/run/docker.sock"],
+      ["/socket_mnt_other/app", "/socket_mnt_other/app"],
+      ["/Socket_mnt/work/tree/src", "/Socket_mnt/work/tree/src"],
+      ["/HOST_MNT/work/tree/src", "/HOST_MNT/work/tree/src"],
+      ["/host_mnt/host_mnt/work/tree/src", "/host_mnt/work/tree/src"],
+      ["/socket_mnt/socket_mnt/work/tree/src", "/socket_mnt/work/tree/src"],
+      ["/socket_mnt/host_mnt/work/tree/src", "/host_mnt/work/tree/src"],
+      ["/host_mnt/socket_mnt/work/tree/src", "/socket_mnt/work/tree/src"],
+    ] as const) {
+      expect(DockerPolicy.stripDarwinHostMount(input)).toBe(expected);
+    }
+
+    // Engine sockets and nested engine-socket prefixes are hard-refused even with bindMounts=allow.
+    for (const source of [
+      "/host_mnt/var/run/docker.sock",
+      "/host_mnt/var/run",
+      "/host_mnt",
+      "/socket_mnt/var/run/docker.sock",
+      "/socket_mnt/private/var/run/docker.sock",
+      "/socket_mnt/Users/me/.docker/run/docker.sock",
+      "/socket_mnt/Users/me/.docker/run",
+      "/socket_mnt",
+      "/host_mnt/socket_mnt/var/run/docker.sock",
+      "/socket_mnt/host_mnt/Users/me/.docker/run/docker.sock",
+      "/socket_mnt/socket_mnt/var/run/docker.sock",
+      "/host_mnt/host_mnt/var/run/docker.sock",
+      "/socket_mnt/host_mnt",
+      `${"/host_mnt".repeat(200)}/var/run/docker.sock`,
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), macLenient),
+      ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+      expect(
+        DockerPolicy.evaluateContainerCreate(
+          create({ Mounts: [{ Type: "bind", Source: source, Target: "/x" }] }),
+          macLenient,
+        ),
+      ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+    }
+
+    // Under ask policy, worktree mounts and the thread's own socket pass; outside and nested paths ask.
+    for (const source of ["/socket_mnt/work/tree/app.sock", `/socket_mnt${ownSocketPath}`]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), macAsking).kind,
+      ).toBe("allow");
+      expect(
+        DockerPolicy.evaluateContainerCreate(
+          create({ Mounts: [{ Type: "bind", Source: source, Target: "/x" }] }),
+          macAsking,
+        ).kind,
+      ).toBe("allow");
+    }
+    for (const [source, resolved] of [
+      ["/socket_mnt/etc/app.sock", "/etc/app.sock"],
+      ["/socket_mnt/etc", "/etc"],
+    ] as const) {
+      const verdict = DockerPolicy.evaluateContainerCreate(
+        create({ Binds: [`${source}:/x`] }),
+        macAsking,
+      );
+      expect(verdict.kind).toBe("ask");
+      if (verdict.kind === "ask") {
+        expect(DockerPolicy.dockerApprovalAsks(verdict.findings)).toEqual([
+          { rule: "bindMounts", value: source, resolved },
+        ]);
+      }
+    }
+    for (const source of [
+      "/host_mnt/host_mnt/work/tree/src",
+      "/socket_mnt/socket_mnt/work/tree/src",
+      "/socket_mnt/host_mnt/work/tree/src",
+      "/host_mnt/socket_mnt/work/tree/src",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), macAsking).kind,
+      ).toBe("ask");
+    }
+
+    // Start rechecks accept worktree and own-socket mounts, and reject escapes, engine sockets, and nested prefixes.
     expect(
       DockerPolicy.recheckBinds(
         [
           "/host_mnt/work/tree/src",
+          "/socket_mnt/work/tree/app.sock",
+          `/socket_mnt${ownSocketPath}`,
           "/host_mnt/work/tree/link",
+          "/socket_mnt/work/tree/link",
           "/host_mnt/etc",
-          // Already stripped once by `resolvedPaths`; must not be stripped a second time.
+          "/socket_mnt/etc",
+          "/socket_mnt/var/run/docker.sock",
+          "/host_mnt/socket_mnt/var/run/docker.sock",
           "/host_mnt/host_mnt/work/tree/src",
+          "/socket_mnt/socket_mnt/work/tree/src",
+          "/socket_mnt/host_mnt/work/tree/src",
+          "/host_mnt/socket_mnt/work/tree/src",
         ],
-        context({
-          ...mac,
-          resolvedPaths: new Map([
-            ...mac.resolvedPaths,
-            ["/host_mnt/host_mnt/work/tree/src", "/host_mnt/work/tree/src"],
-          ]),
-        }),
+        macLenient,
       ),
-    ).toEqual(["/host_mnt/work/tree/link", "/host_mnt/etc", "/host_mnt/host_mnt/work/tree/src"]);
-    for (const source of ["/host_mnt/var/run/docker.sock", "/host_mnt/var/run", "/host_mnt"]) {
-      expect(
-        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), mac),
-      ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
-    }
-    expect(DockerPolicy.stripDarwinHostMount("//host_mnt//var/run/docker.sock")).toBe(
-      "/var/run/docker.sock",
-    );
-    expect(DockerPolicy.stripDarwinHostMount("/host_mnt_other/app")).toBe("/host_mnt_other/app");
-    // On non-macOS hosts `/host_mnt` is treated as a literal path.
+    ).toEqual([
+      "/host_mnt/work/tree/link",
+      "/socket_mnt/work/tree/link",
+      "/host_mnt/etc",
+      "/socket_mnt/etc",
+      "/socket_mnt/var/run/docker.sock",
+      "/host_mnt/socket_mnt/var/run/docker.sock",
+      "/host_mnt/host_mnt/work/tree/src",
+      "/socket_mnt/socket_mnt/work/tree/src",
+      "/socket_mnt/host_mnt/work/tree/src",
+      "/host_mnt/socket_mnt/work/tree/src",
+    ]);
+
+    // Existing-container break reporting catches `/socket_mnt` engine sockets and ignores allowed mounts.
     expect(
-      DockerPolicy.recheckBinds(["/host_mnt/work/tree/src"], context({ resolvedPaths: new Map() })),
-    ).toEqual(["/host_mnt/work/tree/src"]);
+      DockerPolicy.dockerContainerBreaks(
+        {
+          HostConfig: {
+            Binds: [
+              "/socket_mnt/work/tree/app.sock:/a.sock",
+              `/socket_mnt${ownSocketPath}:/var/run/docker.sock`,
+              "/socket_mnt/var/run/docker.sock:/d1.sock",
+              "/socket_mnt/Users/me/.docker/run/docker.sock:/d2.sock",
+            ],
+          },
+        },
+        macAsking,
+      ),
+    ).toEqual([
+      "mount the Docker engine's socket /socket_mnt/var/run/docker.sock",
+      "mount the Docker engine's socket /socket_mnt/Users/me/.docker/run/docker.sock",
+    ]);
+
+    // A symlink swapped in at `ownSocketPath` must not pass by raw source equality.
+    const swapped = context({
+      ...macAsking,
+      resolvedPaths: new Map([[ownSocketPath, "/etc"]]),
+    });
+    expect(
+      DockerPolicy.evaluateContainerCreate(create({ Binds: [`${ownSocketPath}:/s`] }), swapped)
+        .kind,
+    ).toBe("ask");
+    expect(DockerPolicy.recheckBinds([ownSocketPath], swapped)).toEqual([ownSocketPath]);
+
+    // On non-macOS hosts `/host_mnt` and `/socket_mnt` are treated as literal paths.
+    expect(
+      DockerPolicy.recheckBinds(
+        [
+          "/host_mnt/work/tree/src",
+          "/socket_mnt/work/tree/app.sock",
+          `/socket_mnt${ownSocketPath}`,
+        ],
+        context({ ownSocketPath, resolvedPaths: new Map() }),
+      ),
+    ).toEqual([
+      "/host_mnt/work/tree/src",
+      "/socket_mnt/work/tree/app.sock",
+      `/socket_mnt${ownSocketPath}`,
+    ]);
   });
 
   it("publishing asks only on a machine other hosts can reach", () => {
