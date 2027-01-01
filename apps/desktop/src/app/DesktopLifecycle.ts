@@ -224,8 +224,9 @@ function quitFromSignal(
 export const relaunchArguments = (
   argv: ReadonlyArray<string>,
   isDevelopment: boolean,
+  isCanary: boolean,
 ): ReadonlyArray<string> => {
-  const appLinkPrefix = `${ElectronProtocol.getDesktopScheme(isDevelopment)}:`;
+  const appLinkPrefix = `${ElectronProtocol.getDesktopScheme(isDevelopment, isCanary)}:`;
   return argv.slice(1).filter((arg) => !arg.toLowerCase().startsWith(appLinkPrefix));
 };
 
@@ -246,7 +247,13 @@ const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
       }
       yield* electronApp.relaunch({
         execPath: yield* HostProcess.ExecutablePath,
-        args: [...relaunchArguments(yield* HostProcess.Arguments, environment.isDevelopment)],
+        args: [
+          ...relaunchArguments(
+            yield* HostProcess.Arguments,
+            environment.isDevelopment,
+            environment.isCanary,
+          ),
+        ],
       });
       yield* electronApp.exit(0);
     }).pipe(

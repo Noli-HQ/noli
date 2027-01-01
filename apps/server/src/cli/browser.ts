@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
+import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -27,6 +28,8 @@ import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
+import { type InstallIdentity, readConfiguredHome } from "@noli/shared/installIdentity";
+import { ensureCanaryNotUsingStandardHome, serverInstallIdentity } from "../installIdentity.ts";
 import {
   authLocationFlags,
   baseDirFlag,
@@ -38,22 +41,67 @@ import { resolveRootCliCommand } from "./invocation.ts";
 import { serverClient } from "./runningServer.ts";
 import { ThreadServerNotRunningError } from "./thread.ts";
 
-/** Under sudo, an unspecified home uses the invoking user's ~/.noli. */
-const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Option.Option<string>) {
+class CanarySudoUserHomeLookupError extends Schema.TaggedError<CanarySudoUserHomeLookupError>()(
+  "CanarySudoUserHomeLookupError",
+  { sudoUser: Schema.String },
+) {
+  override get message(): string {
+    return `Noli (Canary) could not determine the home directory for SUDO_USER=${this.sudoUser}; refusing to run browser setup without verifying it does not touch ~/.noli.`;
+  }
+
+  override get [CliError.userMessage]() {
+    return this.message;
+  }
+}
+
+/** Under sudo, an unspecified home uses the invoking user's default Noli home. */
+export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
+  explicit: Option.Option<string>,
+  identity: Pick<
+    InstallIdentity,
+    "isCanary" | "homeDirName" | "homeEnvVar"
+  > = serverInstallIdentity,
+) {
   const env = yield* HostProcess.Environment;
-  const raw = Option.getOrUndefined(explicit) ?? env.NOLI_HOME;
-  if (raw !== undefined || env.SUDO_USER === undefined) return yield* resolveBaseDir(raw);
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const entry = yield* spawner
-    .string(
-      ChildProcess.make("getent", ["passwd", env.SUDO_USER], { stdin: "ignore", stderr: "ignore" }),
-    )
-    .pipe(Effect.orElseSucceed(() => ""));
-  const home = entry.trim().split(":")[5];
   const path = yield* Path.Path;
-  return home
-    ? yield* ensureNotLegacyNoliHome(path.join(home, ".noli"))
-    : yield* resolveBaseDir(undefined);
+  const explicitTrimmed = Option.getOrUndefined(explicit)?.trim();
+  const raw =
+    (explicitTrimmed && explicitTrimmed.length > 0 ? explicitTrimmed : undefined) ??
+    readConfiguredHome(env, identity);
+  let sudoHome: string | undefined;
+  if (env.SUDO_USER !== undefined && (raw === undefined || identity.isCanary)) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const entry = yield* spawner
+      .string(
+        ChildProcess.make("getent", ["passwd", env.SUDO_USER], {
+          stdin: "ignore",
+          stderr: "ignore",
+        }),
+      )
+      .pipe(Effect.orElseSucceed(() => ""));
+    const fields = entry.trim().split(":");
+    if (identity.isCanary) {
+      const parsed = fields.length >= 6 && fields[0] === env.SUDO_USER ? fields[5] : undefined;
+      if (parsed && path.isAbsolute(parsed)) sudoHome = parsed;
+      if (sudoHome === undefined) {
+        return yield* new CanarySudoUserHomeLookupError({ sudoUser: env.SUDO_USER });
+      }
+    } else if (fields[5]) {
+      sudoHome = fields[5];
+    }
+  }
+  if (raw !== undefined) {
+    const resolved = yield* resolveBaseDir(raw, identity);
+    if (sudoHome !== undefined) {
+      yield* ensureCanaryNotUsingStandardHome(resolved, identity, sudoHome);
+    }
+    return resolved;
+  }
+  if (sudoHome === undefined) return yield* resolveBaseDir(undefined, identity);
+  const candidate = path.join(sudoHome, identity.homeDirName);
+  yield* ensureCanaryNotUsingStandardHome(candidate, identity, sudoHome);
+  yield* ensureCanaryNotUsingStandardHome(candidate, identity);
+  return yield* ensureNotLegacyNoliHome(candidate, identity.homeEnvVar);
 });
 
 // One `apt-cache policy` call for every name: each call loads the whole package cache, which takes about a second.
@@ -144,7 +192,9 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       // sudo resets the environment, so a chosen home has to be on the command line.
       const setupCommand = yield* resolveRootCliCommand(
         PreviewBrowserHost.SETUP_SUBCOMMAND,
-        Option.isSome(baseDir) || env.NOLI_HOME !== undefined ? ["--base-dir", baseDirPath] : [],
+        Option.isSome(baseDir) || readConfiguredHome(env, serverInstallIdentity) !== undefined
+          ? ["--base-dir", baseDirPath]
+          : [],
       );
       // Root, unless sudo came from another user, is likely the server's own account.
       const rootWarning =

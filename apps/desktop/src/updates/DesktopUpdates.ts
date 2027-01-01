@@ -5,10 +5,11 @@
  * window, the backend pool and the app's lifecycle.
  */
 import type { DesktopUpdateInstallResult, DesktopUpdateView } from "@noli/contracts/desktopUpdate";
+import { areUpdatesDisabledByPolicy } from "@noli/contracts/managedPolicy";
 import type { DesktopAppUpdateStatus } from "@noli/contracts/resourceTelemetry";
 import * as HostProcess from "@noli/shared/HostProcess";
 import type { UpdateFeed } from "@noli/shared/updateFeed";
-import type { UpdateTarget } from "@noli/shared/updateManifest";
+import { updateChannelOf, type UpdateTarget } from "@noli/shared/updateManifest";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -142,7 +143,11 @@ const isInstallBeingReplaced = Effect.gen(function* () {
   // For this start only, not for the servers and terminals this app opens.
   delete env[ATTEMPT_ENV];
   return yield* Effect.promise(() =>
-    isBeingReplaced(executablePath, journalData(environment.platform, env, userData), startedFor),
+    isBeingReplaced(
+      executablePath,
+      journalData(environment.platform, env, userData, environment.isCanary),
+      startedFor,
+    ),
   );
 }).pipe(Effect.withSpan("DesktopUpdates.isInstallBeingReplaced"));
 
@@ -191,6 +196,7 @@ export const layer = Layer.effect(
       environment.platform,
       env,
       resolveUserDataPath(path, environment),
+      environment.isCanary,
     );
 
     const sendToMain = (channel: string, payload: unknown) =>
@@ -348,7 +354,7 @@ export const layer = Layer.effect(
         return yield* installError(
           "install",
           m(
-            msg`Your user can't replace ${{ bundle: "Noli.app" }} in its folder. Move Noli to a folder you can write, such as Applications in your home folder, or install the update from the release page.`,
+            msg`Your user can't replace ${{ bundle: environment.identity.macBundleName }} in its folder. Move Noli to a folder you can write, such as Applications in your home folder, or install the update from the release page.`,
           ),
         );
       }
@@ -440,7 +446,7 @@ export const layer = Layer.effect(
           (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_QUIT_STOP_TIMEOUT }),
           { concurrency: "unbounded", discard: true },
         );
-        const switches = relaunchArguments(argv, environment.isDevelopment);
+        const switches = relaunchArguments(argv, environment.isDevelopment, environment.isCanary);
         const handedOff = yield* step("install", async () => {
           const recorded = await handoff({
             staged,
@@ -464,6 +470,7 @@ export const layer = Layer.effect(
               env,
               pid: process.pid,
               arch: environment.processArch,
+              isCanary: environment.isCanary,
             });
             // The helper's now, and it removes it.
             replacement = null;
@@ -546,13 +553,20 @@ export const layer = Layer.effect(
     const start = Effect.gen(function* () {
       if (yield* beingReplaced) return;
       const policy = yield* managedPolicy.read.pipe(Effect.result);
+      const updateChannel = updateChannelOf(version);
+      const policyUpdates =
+        policy._tag === "Success" ? policy.success?.document.limits?.updates : undefined;
       const offReason =
         policy._tag === "Failure"
           ? m(msg("Noli could not read this machine's managed policy, so in-app updates are off."))
-          : policy.success?.document.limits?.updates?.mode === "off"
-            ? m(
-                msg`${{ organization: policy.success.document.organization }} manages Noli updates.`,
-              )
+          : policy.success !== undefined && areUpdatesDisabledByPolicy(policyUpdates, updateChannel)
+            ? policyUpdates?.mode === "off"
+              ? m(
+                  msg`${{ organization: policy.success.document.organization }} manages Noli updates.`,
+                )
+              : m(
+                  msg`${{ organization: policy.success.document.organization }} manages Noli updates. Only stable releases can be installed.`,
+                )
             : null;
       const probe: InstallProbe = {
         platform: environment.platform,
@@ -561,6 +575,7 @@ export const layer = Layer.effect(
         appImagePath: Option.getOrNull(environment.appImagePath),
         executablePath,
         managedReason: offReason,
+        isCanary: environment.isCanary,
       };
       const prepared = yield* Effect.promise(async () => {
         const detected = await detectInstall(probe);

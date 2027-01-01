@@ -3,7 +3,12 @@ import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 
 import { qualificationFeed, type UpdateFeed } from "@noli/shared/updateFeed";
-import { DEFAULT_FEED_BASES, PRODUCTION_PUBLIC_KEY } from "@noli/shared/updateManifest";
+import {
+  CANARY_PUBLIC_KEY,
+  DEFAULT_FEED_BASES,
+  NIGHTLY_PUBLIC_KEY,
+  PRODUCTION_PUBLIC_KEY,
+} from "@noli/shared/updateManifest";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { CADENCE_MS, configuredFeed, feedGet, retryDelayMs } from "./UpdateDiscovery.ts";
@@ -38,11 +43,7 @@ async function serve(
   const origin = `http://127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`;
   return {
     origin,
-    feed: qualificationFeed(
-      "1.0.0",
-      { api: `${origin}/api`, web: `${origin}/web` },
-      PRODUCTION_PUBLIC_KEY,
-    ),
+    feed: qualificationFeed("1.0.0", { api: `${origin}/api`, web: `${origin}/web` }, "throwaway"),
     seen,
   };
 }
@@ -95,6 +96,15 @@ describe("configuredFeed", () => {
         NOLI_UPDATE_QUALIFICATION_WEB: "http://127.0.0.1:4001/web",
       }),
     ).toThrow(/one http:\/\/127\.0\.0\.1 origin/);
+    for (const pinnedKey of [PRODUCTION_PUBLIC_KEY, NIGHTLY_PUBLIC_KEY, CANARY_PUBLIC_KEY]) {
+      expect(() =>
+        configuredFeed("1.0.0-canary.20261221.1", {
+          ...qualification,
+          NOLI_UPDATE_QUALIFICATION: "1",
+          NOLI_UPDATE_QUALIFICATION_PUBKEY: pinnedKey,
+        }),
+      ).toThrow(/public_key/);
+    }
   });
 });
 

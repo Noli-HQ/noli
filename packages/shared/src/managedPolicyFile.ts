@@ -26,6 +26,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { writeFileStringAtomically } from "./atomicWrite.ts";
 import * as HostProcess from "./HostProcess.ts";
 import { redactConfiguredUrl, redactingEveryUrlParam } from "./httpObservability.ts";
+import { isPathWithinDirectory } from "./installIdentity.ts";
+import { resolveCanonicalPathEffect } from "./symlink.ts";
 
 export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFileError>()(
   "ManagedPolicyFileError",
@@ -129,6 +131,28 @@ type RemotePolicyCheck = (
   document: ManagedPolicyDocument,
 ) => Effect.Effect<unknown, ManagedPolicyFileError>;
 
+/** Prevents Canary remote-policy caching from reading or overwriting Stable's `~/.noli` cache. */
+const isCanaryCachePathSafe = Effect.fn("managedPolicyFile.isCanaryCachePathSafe")(function* (
+  savedPath: string,
+  homeDir: string,
+  homeDirName: ".noli" | ".noli-canary",
+) {
+  if (homeDirName !== ".noli-canary") return true;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const standardHome = path.join(homeDir, ".noli");
+  return yield* Effect.all(
+    [resolveCanonicalPathEffect(savedPath), resolveCanonicalPathEffect(standardHome)],
+    { concurrency: "unbounded" },
+  ).pipe(
+    Effect.map(
+      ([resolvedSaved, resolvedStandard]) =>
+        !isPathWithinDirectory(resolvedSaved, resolvedStandard, platform),
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+});
+
 /**
  * Download the policy `remote` points at, or use the last copy that verified. The user owns that
  * copy, so the signature stops edits and `aud` stops another URL's policy being swapped in.
@@ -138,15 +162,17 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
   keys: ReadonlyArray<Jwk.PublicKey>,
   check: RemotePolicyCheck | undefined,
   installed: boolean,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ) {
   const unusable = (reason: string) => (cause: unknown) =>
     new ManagedPolicyFileError({ path: redactConfiguredUrl(url), reason, cause });
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const homeDir = yield* HostProcess.HomeDirectory;
   // The desktop app keeps its own: it cannot run the server's `check`, and may run without a server.
   const savedPath = path.join(
-    yield* HostProcess.HomeDirectory,
-    ".noli",
+    homeDir,
+    homeDirName,
     `${check === undefined ? "desktop-" : ""}managed-policy.jwt`,
   );
   const verify = Effect.fnUntraced(function* (token: string) {
@@ -189,11 +215,20 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
       verify(token).pipe(
         Effect.tap(() =>
           installed
-            ? writeFileStringAtomically({ filePath: savedPath, contents: token }).pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning("Could not save the managed policy.", cause),
-                ),
-              )
+            ? Effect.gen(function* () {
+                if (!(yield* isCanaryCachePathSafe(savedPath, homeDir, homeDirName))) {
+                  yield* Effect.logWarning(
+                    "Refusing to save Canary managed policy cache inside the standard ~/.noli home.",
+                    { path: savedPath },
+                  );
+                  return;
+                }
+                yield* writeFileStringAtomically({ filePath: savedPath, contents: token }).pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Could not save the managed policy.", cause),
+                  ),
+                );
+              })
             : Effect.void,
         ),
       ),
@@ -201,14 +236,27 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
     Effect.catchTags({
       ManagedPolicyFileError: (error) =>
         installed
-          ? fs.readFileString(savedPath).pipe(
-              Effect.flatMap(verify),
-              Effect.tap(() =>
-                Effect.logWarning("Using the saved managed policy; the current one is unusable.", {
+          ? Effect.gen(function* () {
+              if (!(yield* isCanaryCachePathSafe(savedPath, homeDir, homeDirName))) {
+                yield* Effect.logWarning(
+                  "Refusing to read Canary managed policy cache because its path resolves inside ~/.noli.",
+                  { path: savedPath },
+                );
+                return yield* unusable(
+                  "the Canary managed policy cache path resolves inside ~/.noli",
+                )(error.cause);
+              }
+              const saved = yield* fs.readFileString(savedPath);
+              const document = yield* verify(saved);
+              yield* Effect.logWarning(
+                "Using the saved managed policy; the current one is unusable.",
+                {
                   url: redactConfiguredUrl(url),
                   reason: error.reason,
-                }),
-              ),
+                },
+              );
+              return document;
+            }).pipe(
               Effect.mapError(() =>
                 unusable(`${error.reason}, and no usable earlier copy is saved`)(error.cause),
               ),
@@ -227,6 +275,7 @@ export const resolveRemotePolicy = Effect.fn("resolveRemotePolicy")(function* (
   found: { readonly source: string; readonly document: ManagedPolicyDocument },
   check: RemotePolicyCheck | undefined,
   installed: boolean,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ) {
   const { remote } = found.document;
   if (remote === undefined) return found;
@@ -250,7 +299,7 @@ export const resolveRemotePolicy = Effect.fn("resolveRemotePolicy")(function* (
               reason: "none of its publicKeys is an Ed25519 public key in PEM form",
             }),
           )
-        : readRemotePolicy(remote, keys, check, installed),
+        : readRemotePolicy(remote, keys, check, installed, homeDirName),
     ),
     Effect.map((document) => ({ source: redactConfiguredUrl(remote.url), document })),
   );
@@ -763,6 +812,7 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   platform: NodeJS.Platform,
   knownDrivers: ReadonlyArray<string> = [],
   checkRemote?: RemotePolicyCheck,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ) {
   const filePath = managedPolicyPath(platform);
   const [platformPolicy, file] = yield* Effect.all([
@@ -777,5 +827,7 @@ export const readManagedPolicy = Effect.fn("readManagedPolicy")(function* (
   }
   const found =
     platformPolicy ?? (file === undefined ? undefined : { source: filePath, document: file });
-  return found === undefined ? undefined : yield* resolveRemotePolicy(found, checkRemote, true);
+  return found === undefined
+    ? undefined
+    : yield* resolveRemotePolicy(found, checkRemote, true, homeDirName);
 });

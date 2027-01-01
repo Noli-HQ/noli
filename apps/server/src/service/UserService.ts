@@ -1,5 +1,6 @@
 import { writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { type InstallIdentity, readConfiguredHome } from "@noli/shared/installIdentity";
 import { windowsPowerShellPath, windowsSystem32Path } from "@noli/shared/windowsSystem";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -12,12 +13,13 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import { deriveServerPaths } from "../config.ts";
+import { serverInstallIdentity } from "../installIdentity.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { windowsUserSid } from "@noli/shared/ownerOnlyDirectory";
 import * as ProcessRunner from "../processRunner.ts";
 import { isServerOwnershipHeld } from "../serverOwnership.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import { makeVersionFolders } from "../update/VersionFolders.ts";
+import { makeVersionFoldersFor } from "../update/VersionFolders.ts";
 import {
   encodeWindowsTask,
   renderWindowsTask,
@@ -29,15 +31,12 @@ import {
   windowsUpdateTaskName,
 } from "./windowsTask.ts";
 
-const SYSTEMD_UNIT_FILE = "noli.service";
-const LAUNCHD_LABEL = "codes.noli.server";
-/** Uninstall and reinstall touch only a file carrying this line, never one the user wrote. */
-const MANAGED_MARKER = "Managed by Noli (noli service install). Do not edit.";
-const SYSTEMD_MARKER_LINE = `# ${MANAGED_MARKER}`;
-const LAUNCHD_MARKER_LINE = `<!-- ${MANAGED_MARKER} -->`;
 /** Where the headless `.deb` unpacks the server; it links `/usr/bin/noli` to `noli` here. */
 const PACKAGE_LIB_DIR = "/usr/lib/noli";
 const PACKAGE_BIN = "/usr/bin/noli";
+
+const systemdMarkerLine = (marker: string) => `# ${marker}`;
+const launchdMarkerLine = (marker: string) => `<!-- ${marker} -->`;
 
 /** True for an executable the `.deb` installed, which only the package manager replaces. */
 export const isPackageExecutable = (realExecutablePath: string) =>
@@ -48,11 +47,14 @@ export const isPackageExecutable = (realExecutablePath: string) =>
  * network-online target; the server retries its own networking, and reads the login
  * shell's PATH at startup.
  */
-const renderSystemdUnit = (execStart: string) =>
+const renderSystemdUnit = (
+  execStart: string,
+  identity: Pick<InstallIdentity, "serviceManagedMarker" | "systemdServiceDescription">,
+) =>
   [
-    SYSTEMD_MARKER_LINE,
+    systemdMarkerLine(identity.serviceManagedMarker),
     "[Unit]",
-    "Description=Noli server",
+    `Description=${identity.systemdServiceDescription}`,
     "StartLimitIntervalSec=300",
     "StartLimitBurst=5",
     "",
@@ -86,21 +88,25 @@ const escapeXmlText = (value: string) =>
 const renderLaunchdPlist = (input: {
   readonly homeDir: string;
   readonly environmentPath: string;
+  readonly identity: Pick<
+    InstallIdentity,
+    "launchdLabel" | "serviceManagedMarker" | "headlessLibDirName"
+  >;
 }) => {
   const path = (...segments: ReadonlyArray<string>) => [input.homeDir, ...segments].join("/");
-  const logPath = escapeXmlText(path("Library", "Logs", `${LAUNCHD_LABEL}.log`));
+  const logPath = escapeXmlText(path("Library", "Logs", `${input.identity.launchdLabel}.log`));
   // ExitTimeOut gives the server time to stop its agents. Interactive avoids background throttling.
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,
     `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
-    LAUNCHD_MARKER_LINE,
+    launchdMarkerLine(input.identity.serviceManagedMarker),
     `<plist version="1.0">`,
     `<dict>`,
     `  <key>Label</key>`,
-    `  <string>${LAUNCHD_LABEL}</string>`,
+    `  <string>${input.identity.launchdLabel}</string>`,
     `  <key>ProgramArguments</key>`,
     `  <array>`,
-    `    <string>${escapeXmlText(path(".local", "lib", "noli", "current", "noli"))}</string>`,
+    `    <string>${escapeXmlText(path(".local", "lib", input.identity.headlessLibDirName, "current", "noli"))}</string>`,
     `    <string>serve</string>`,
     `  </array>`,
     `  <key>EnvironmentVariables</key>`,
@@ -213,10 +219,10 @@ class UserServiceUnmanagedError extends Schema.TaggedError<UserServiceUnmanagedE
 
 class UserServiceNotInstalledError extends Schema.TaggedError<UserServiceNotInstalledError>()(
   "UserServiceNotInstalledError",
-  { unitPath: Schema.String },
+  { unitPath: Schema.String, cliCommand: Schema.optional(Schema.String) },
 ) {
   override get message(): string {
-    return `The Noli service is not installed (${this.unitPath} is missing). Run: noli service install`;
+    return `The Noli service is not installed (${this.unitPath} is missing). Run: ${this.cliCommand ?? "noli"} service install`;
   }
 }
 
@@ -334,7 +340,9 @@ const STOP_TIMEOUT = Duration.seconds(120);
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
 
 interface UserServiceOptions {
-  /** Windows only: the server whose stop a restart waits for, by default the one on `NOLI_HOME`. */
+  /** Installation identity; defaults to the running build's channel identity. */
+  readonly identity?: InstallIdentity;
+  /** Windows only: the server whose stop a restart waits for, by default the one on the configured home env var. */
   readonly serverRuntimeStatePath?: string;
   /** Windows only: runs after the task was ended, before anything looks whether the server stopped. */
   readonly onEnded?: Effect.Effect<void>;
@@ -354,6 +362,7 @@ interface Commands {
 const makeWindowsService = Effect.fnUntraced(function* (
   { run, probe }: Commands,
   options: UserServiceOptions,
+  identity: InstallIdentity,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -361,11 +370,16 @@ const makeWindowsService = Effect.fnUntraced(function* (
   const homeDir = yield* HostProcess.HomeDirectory;
   const runningExecutable = yield* HostProcess.ExecutablePath;
   const isPackaged = yield* HostProcess.IsExecutable;
-  const folders = yield* makeVersionFolders;
+  const folders = yield* makeVersionFoldersFor(identity);
+  const serverTaskName = (userSid: string) => windowsTaskName(userSid, identity.windowsTaskPrefix);
+  const updateTaskName = (userSid: string) =>
+    windowsUpdateTaskName(userSid, identity.windowsTaskPrefix);
   const serverRuntimeStatePath =
     options.serverRuntimeStatePath ??
-    (yield* deriveServerPaths(yield* resolveBaseDir(environment.NOLI_HOME), undefined))
-      .serverRuntimeStatePath;
+    (yield* deriveServerPaths(
+      yield* resolveBaseDir(readConfiguredHome(environment, identity), identity),
+      undefined,
+    )).serverRuntimeStatePath;
 
   const schtasks = (
     step: string,
@@ -408,7 +422,11 @@ const makeWindowsService = Effect.fnUntraced(function* (
       });
     }
     const unit: UnitState =
-      code !== 0 ? "absent" : stdout.includes(MANAGED_MARKER) ? "managed" : "unmanaged";
+      code !== 0
+        ? "absent"
+        : stdout.includes(identity.serviceManagedMarker)
+          ? "managed"
+          : "unmanaged";
     return { userSid, taskName, unit, definition: stdout };
   });
 
@@ -496,7 +514,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
     if (unit === "unmanaged") return yield* new UserServiceUnmanagedError({ unitPath: taskName });
     const definition = renderWindowsTask({
       ...task,
-      description: `${what} ${MANAGED_MARKER}`,
+      description: `${what} ${identity.serviceManagedMarker}`,
       userSid,
       conhostPath: windowsSystem32Path(environment, "conhost.exe"),
       homeDir,
@@ -517,7 +535,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
     return { taskName, replaced: unit === "managed" };
   });
   const registerServer = (executablePath: string) =>
-    register(windowsTaskName, "Noli server.", {
+    register(serverTaskName, `${identity.systemdServiceDescription}.`, {
       executablePath,
       args: ["serve"],
       starts: "always",
@@ -532,8 +550,13 @@ const makeWindowsService = Effect.fnUntraced(function* (
   });
 
   const requireManaged = Effect.gen(function* () {
-    const { taskName, unit } = yield* inspectTask(windowsTaskName);
-    if (unit === "absent") return yield* new UserServiceNotInstalledError({ unitPath: taskName });
+    const { taskName, unit } = yield* inspectTask(serverTaskName);
+    if (unit === "absent") {
+      return yield* new UserServiceNotInstalledError({
+        unitPath: taskName,
+        cliCommand: identity.cliCommand,
+      });
+    }
     if (unit === "unmanaged") return yield* new UserServiceUnmanagedError({ unitPath: taskName });
     return taskName;
   });
@@ -550,7 +573,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
       return yield* installProgram(installed ? folders.executable(current) : runningExecutable);
     }).pipe(Effect.withSpan("UserService.install")),
     uninstall: Effect.gen(function* () {
-      const { taskName, unit } = yield* inspectTask(windowsTaskName);
+      const { taskName, unit } = yield* inspectTask(serverTaskName);
       if (unit === "absent") return false;
       if (unit === "unmanaged") return yield* new UserServiceUnmanagedError({ unitPath: taskName });
       // Its repeating trigger would start an enabled task again.
@@ -559,14 +582,14 @@ const makeWindowsService = Effect.fnUntraced(function* (
         Effect.catchTags({ UserServiceStillRunningError: () => Effect.void }),
       );
       yield* run(schtasks("removing the scheduled task", "/Delete", taskName, ["/F"]));
-      const update = yield* inspectTask(windowsUpdateTaskName);
+      const update = yield* inspectTask(updateTaskName);
       if (update.unit === "managed") {
         yield* run(schtasks("removing the update task", "/Delete", update.taskName, ["/F"]));
       }
       return true;
     }).pipe(Effect.withSpan("UserService.uninstall")),
     status: Effect.gen(function* () {
-      const { taskName, unit } = yield* inspectTask(windowsTaskName);
+      const { taskName, unit } = yield* inspectTask(serverTaskName);
       const state = unit === "absent" ? "" : yield* taskState(taskName);
       return {
         manager: "schtasks" as const,
@@ -585,7 +608,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
       Effect.withSpan("UserService.restart"),
     ),
     task: {
-      managed: inspectTask(windowsTaskName).pipe(
+      managed: inspectTask(serverTaskName).pipe(
         Effect.map(({ unit }) => unit === "managed"),
         Effect.withSpan("UserService.task.managed"),
       ),
@@ -597,7 +620,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
       install: (executablePath) =>
         installProgram(executablePath).pipe(Effect.withSpan("UserService.task.install")),
       runOnce: Effect.fn("UserService.task.runOnce")(function* (executablePath, args) {
-        const { taskName } = yield* register(windowsUpdateTaskName, "Updates Noli.", {
+        const { taskName } = yield* register(updateTaskName, `Updates ${identity.displayName}.`, {
           executablePath,
           args,
           starts: "once",
@@ -609,6 +632,7 @@ const makeWindowsService = Effect.fnUntraced(function* (
 });
 
 const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
+  const identity = options.identity ?? serverInstallIdentity;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const runner = yield* ProcessRunner.ProcessRunner;
@@ -627,16 +651,19 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
   const xdgConfigHome = environment.XDG_CONFIG_HOME ?? "";
   const unitPath =
     manager === "launchd"
-      ? path.join(homeDir, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`)
+      ? path.join(homeDir, "Library", "LaunchAgents", `${identity.launchdLabel}.plist`)
       : path.join(
           path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(homeDir, ".config"),
           "systemd",
           "user",
-          SYSTEMD_UNIT_FILE,
+          identity.systemdUnit,
         );
-  const markerLine = manager === "launchd" ? LAUNCHD_MARKER_LINE : SYSTEMD_MARKER_LINE;
+  const markerLine =
+    manager === "launchd"
+      ? launchdMarkerLine(identity.serviceManagedMarker)
+      : systemdMarkerLine(identity.serviceManagedMarker);
   const domainTarget = `gui/${uid}`;
-  const launchdTarget = `${domainTarget}/${LAUNCHD_LABEL}`;
+  const launchdTarget = `${domainTarget}/${identity.launchdLabel}`;
   const systemctl = (
     step: string,
     args: ReadonlyArray<string>,
@@ -705,7 +732,7 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
       Effect.orElseSucceed(() => ({ ok: false, stdout: "" })),
     );
 
-  if (platform === "win32") return yield* makeWindowsService({ run, probe }, options);
+  if (platform === "win32") return yield* makeWindowsService({ run, probe }, options, identity);
 
   const lingerEnabled = probe("loginctl", [
     "show-user",
@@ -720,10 +747,18 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
       .realPath(runningExecutable)
       .pipe(Effect.orElseSucceed(() => runningExecutable));
     // The `.deb` keeps `/usr/bin/noli` across upgrades; nothing under `~/.local` is involved.
-    const packaged = kind === "systemd" && isPackageExecutable(realExecutable);
+    const packaged =
+      !identity.isCanary && kind === "systemd" && isPackageExecutable(realExecutable);
     if (!packaged) {
       // `install.sh` points `current` at the active version folder, so the unit survives updates.
-      const executablePath = path.join(homeDir, ".local", "lib", "noli", "current", "noli");
+      const executablePath = path.join(
+        homeDir,
+        ".local",
+        "lib",
+        identity.headlessLibDirName,
+        "current",
+        "noli",
+      );
       if (!(yield* fs.exists(executablePath).pipe(Effect.mapError(fileError)))) {
         return yield* new UserServiceExecutableMissingError({ executablePath });
       }
@@ -733,8 +768,15 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
     const replaced = state === "managed";
     const contents =
       kind === "systemd"
-        ? renderSystemdUnit(packaged ? PACKAGE_BIN : "%h/.local/lib/noli/current/noli")
-        : renderLaunchdPlist({ homeDir, environmentPath: environment.PATH ?? "/usr/bin:/bin" });
+        ? renderSystemdUnit(
+            packaged ? PACKAGE_BIN : `%h/.local/lib/${identity.headlessLibDirName}/current/noli`,
+            identity,
+          )
+        : renderLaunchdPlist({
+            homeDir,
+            environmentPath: environment.PATH ?? "/usr/bin:/bin",
+            identity,
+          });
     yield* writeFileStringAtomically({ filePath: unitPath, contents }).pipe(
       Effect.mapError(fileError),
       Effect.provideService(FileSystem.FileSystem, fs),
@@ -743,10 +785,10 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
     if (kind === "systemd") {
       yield* runAll([
         systemctl("reloading systemd user units", ["daemon-reload"]),
-        systemctl("enabling and starting the service", ["enable", "--now", SYSTEMD_UNIT_FILE]),
+        systemctl("enabling and starting the service", ["enable", "--now", identity.systemdUnit]),
         // A running service keeps the old executable until it restarts.
         ...(replaced
-          ? [systemctl("restarting the service", ["restart", SYSTEMD_UNIT_FILE], STOP_TIMEOUT)]
+          ? [systemctl("restarting the service", ["restart", identity.systemdUnit], STOP_TIMEOUT)]
           : []),
       ]);
       return { manager: kind, unitPath, replaced, lingerOff: !(yield* lingerEnabled) };
@@ -789,7 +831,7 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
         ? [
             systemctl(
               "stopping and disabling the service",
-              ["disable", "--now", SYSTEMD_UNIT_FILE],
+              ["disable", "--now", identity.systemdUnit],
               STOP_TIMEOUT,
             ),
           ]
@@ -820,8 +862,8 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
     }
     const [enabled, active, linger] = yield* Effect.all(
       [
-        probe("systemctl", ["--user", "is-enabled", SYSTEMD_UNIT_FILE]),
-        probe("systemctl", ["--user", "is-active", SYSTEMD_UNIT_FILE]),
+        probe("systemctl", ["--user", "is-enabled", identity.systemdUnit]),
+        probe("systemctl", ["--user", "is-active", identity.systemdUnit]),
         lingerEnabled,
       ],
       { concurrency: "unbounded" },
@@ -839,11 +881,16 @@ const make = Effect.fnUntraced(function* (options: UserServiceOptions) {
   const restart: UserService["Service"]["restart"] = Effect.gen(function* () {
     const kind = yield* requireManager;
     const state = yield* inspectUnit;
-    if (state === "absent") return yield* new UserServiceNotInstalledError({ unitPath });
+    if (state === "absent") {
+      return yield* new UserServiceNotInstalledError({
+        unitPath,
+        cliCommand: identity.cliCommand,
+      });
+    }
     if (state === "unmanaged") return yield* new UserServiceUnmanagedError({ unitPath });
     yield* run(
       kind === "systemd"
-        ? systemctl("restarting the service", ["restart", SYSTEMD_UNIT_FILE], STOP_TIMEOUT)
+        ? systemctl("restarting the service", ["restart", identity.systemdUnit], STOP_TIMEOUT)
         : {
             step: "restarting the launch agent",
             command: "launchctl",

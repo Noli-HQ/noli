@@ -72,4 +72,36 @@ describe("DesktopEnvironment", () => {
       assert.equal(production.stateDir, "/Users/alice/.noli/userdata");
     }),
   );
+
+  it.effect(
+    "isolates packaged Canary home, stage label, and platform ids from inherited NOLI_HOME",
+    () =>
+      Effect.gen(function* () {
+        const canaryVersion = "0.2.6-canary.20261221.1";
+        const canary = yield* makeEnvironment(
+          { appVersion: canaryVersion, isPackaged: true, platform: "linux" },
+          { NOLI_HOME: "/data/production" },
+        );
+        assert.equal(canary.isCanary, true);
+        assert.equal(canary.branding.stageLabel, "Canary");
+        assert.equal(canary.displayName, "Noli (Canary)");
+        assert.equal(canary.baseDir, "/Users/alice/.noli-canary");
+        assert.equal(canary.stateDir, "/Users/alice/.noli-canary/userdata");
+        assert.equal(canary.appUserModelId, "codes.noli.canary");
+        assert.equal(canary.linuxDesktopEntryName, "com.noli.Noli.Canary.desktop");
+
+        const canaryCustom = yield* makeEnvironment(
+          { appVersion: canaryVersion, isPackaged: true },
+          { NOLI_HOME: "/data/production", NOLI_CANARY_HOME: "/data/canary" },
+        );
+        assert.equal(canaryCustom.baseDir, "/data/canary");
+
+        const canaryDev = yield* makeEnvironment(
+          { appVersion: canaryVersion, isPackaged: false },
+          { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+        );
+        assert.equal(canaryDev.isCanary, false);
+        assert.equal(canaryDev.stateDir, "/Users/alice/.noli/dev");
+      }),
+  );
 });

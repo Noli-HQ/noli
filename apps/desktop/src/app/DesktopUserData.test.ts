@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import { clearStaleGpuCaches } from "./DesktopUserData.ts";
+import { clearStaleGpuCaches, resolveUserDataPath } from "./DesktopUserData.ts";
 
 const gpuCacheDirectories = [
   "GPUCache",
@@ -54,4 +54,23 @@ it.effect.each([{ profile: "written by Electron 44.10.0", marker: "44.10.0" }])(
         "44.10.1 shaders",
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("separates Canary userData from Stable and Dev", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const appDataDirectory = "/Users/alice/Library/Application Support";
+    assert.equal(
+      resolveUserDataPath(path, { appDataDirectory, isDevelopment: false, isCanary: false }),
+      path.join(appDataDirectory, "noli-v2"),
+    );
+    assert.equal(
+      resolveUserDataPath(path, { appDataDirectory, isDevelopment: false, isCanary: true }),
+      path.join(appDataDirectory, "noli-canary"),
+    );
+    assert.equal(
+      resolveUserDataPath(path, { appDataDirectory, isDevelopment: true, isCanary: true }),
+      path.join(appDataDirectory, "noli-dev"),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -1,3 +1,4 @@
+import { readConfiguredHome, resolveInstallIdentity } from "@noli/shared/installIdentity";
 import { fromLenientJson } from "@noli/shared/schemaJson";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -21,22 +22,26 @@ interface EarlyDesktopSettingsInput {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
   readonly readFileString: (path: string) => string;
+  readonly appVersion?: string | undefined;
 }
 
 type EarlyLinuxElectronOptionsInput = EarlyDesktopSettingsInput;
 
 export interface EarlyLinuxElectronOptions {
   readonly isDevelopment: boolean;
+  readonly isCanary: boolean;
   readonly linuxDesktopEntryName: string;
   readonly passwordStore: LinuxPasswordStoreSwitch | null;
 }
 
-export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string =>
+export const resolveLinuxDesktopEntryName = (isDevelopment: boolean, isCanary = false): string =>
   FlatpakHost.flatpakInfo !== null
     ? `${FlatpakHost.flatpakInfo.appId}.desktop`
     : isDevelopment
       ? "com.noli.Noli.Development.desktop"
-      : "com.noli.Noli.desktop";
+      : isCanary
+        ? "com.noli.Noli.Canary.desktop"
+        : "com.noli.Noli.desktop";
 
 const trimNonEmpty = (value: string | undefined): string | null => {
   const trimmed = value?.trim();
@@ -57,16 +62,20 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
+  readonly appVersion?: string | undefined;
 }): string {
-  const noliHome = Option.fromUndefinedOr(input.env.NOLI_HOME);
+  const isDevelopment = isDevelopmentEnvironment(input.env);
+  const identity = resolveInstallIdentity(input.appVersion ?? "", isDevelopment);
+  const noliHome = Option.fromUndefinedOr(readConfiguredHome(input.env, identity));
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,
     noliHome,
+    homeDirName: identity.homeDirName,
   });
   const stateDir = resolveDesktopStateDir({
     baseDir,
-    isDevelopment: isDevelopmentEnvironment(input.env),
+    isDevelopment,
     joinPath: input.joinPath,
     noliHome,
   });
@@ -162,9 +171,11 @@ export function resolveEarlyLinuxElectronOptions(
 ): EarlyLinuxElectronOptions {
   const preference = resolveEarlyLinuxPasswordStorePreference(input);
   const isDevelopment = isDevelopmentEnvironment(input.env);
+  const identity = resolveInstallIdentity(input.appVersion ?? "", isDevelopment);
   return {
     isDevelopment,
-    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+    isCanary: identity.isCanary,
+    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment, identity.isCanary),
     passwordStore: resolveLinuxPasswordStoreSwitch({
       preference,
       env: input.env,

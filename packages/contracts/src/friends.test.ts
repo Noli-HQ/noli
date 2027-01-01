@@ -15,6 +15,12 @@ it("keeps the invitation in the fragment for both the landing page and the deskt
   expect(
     parseFriendInvite("noli://join#address=" + invite.address + "&" + url.split("#")[1]),
   ).toEqual(invite);
+  expect(
+    parseFriendInvite("noli-canary://join#address=" + invite.address + "&" + url.split("#")[1]),
+  ).toEqual(invite);
+  expect(
+    parseFriendInvite("noli-other://join#address=" + invite.address + "&" + url.split("#")[1]),
+  ).toBeNull();
 });
 
 it("accepts only a complete invitation to a public address", () => {

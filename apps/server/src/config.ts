@@ -19,9 +19,13 @@ import {
 } from "@noli/shared/observability";
 import * as OtelEnvironment from "@noli/shared/otelEnvironment";
 import { releaseResourceAttributes } from "@noli/shared/releaseResource";
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
 import packageJson from "../package.json" with { type: "json" };
 
 export const DEFAULT_PORT = 3773;
+export const DEFAULT_CANARY_PORT = 3774;
+export const defaultPortForVersion = (version: string = packageJson.version) =>
+  resolveInstallIdentity(version).defaultPort;
 
 export const RuntimeMode = Schema.Literals(["web", "desktop"]);
 export type RuntimeMode = typeof RuntimeMode.Type;

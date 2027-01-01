@@ -19,6 +19,7 @@ import * as Electron from "electron";
 
 import * as NetService from "@noli/shared/Net";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { resolveInstallIdentity } from "@noli/shared/installIdentity";
 import { WindowsPathRegistry, makeWindowsPathReader } from "@noli/shared/shell";
 
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
@@ -230,19 +231,26 @@ const layerDesktopRuntime = layerDesktopApplicationRuntime.pipe(
 );
 
 // Before any layer: pre-ready setup and logging already write into the home.
-const legacyNoliHomeMarker = DesktopLegacyNoliHome.findDesktopLegacyNoliHomeMarker({
+// oxlint-disable-next-line noli/no-global-process-runtime -- runs before the Effect runtime starts.
+const startupPlatform = process.platform;
+const startupHomeRefusal = DesktopLegacyNoliHome.findDesktopStartupHomeRefusal({
   env: process.env,
   homeDirectory: NodeOS.homedir(),
+  appVersion: Electron.app.getVersion(),
+  platform: startupPlatform,
 });
-if (legacyNoliHomeMarker === undefined) {
-  // oxlint-disable-next-line noli/no-global-process-runtime -- macOS delivers open-url before the Effect runtime starts.
-  const platform = process.platform;
+if (startupHomeRefusal === undefined) {
+  const startupIdentity = resolveInstallIdentity(
+    Electron.app.getVersion(),
+    Boolean(process.env.VITE_DEV_SERVER_URL?.trim()),
+  );
   for (const arg of process.argv.slice(1))
-    if (DesktopAppActivation.receiveInvite(arg, platform)) break;
+    if (DesktopAppActivation.receiveInvite(arg, startupPlatform, startupIdentity.scheme)) break;
   Electron.app.on("open-url", (event, url) => {
-    if (DesktopAppActivation.receiveInvite(url, platform)) event.preventDefault();
+    if (DesktopAppActivation.receiveInvite(url, startupPlatform, startupIdentity.scheme))
+      event.preventDefault();
   });
   DesktopApp.program.pipe(Effect.provide(layerDesktopRuntime), NodeRuntime.runMain);
 } else {
-  DesktopLegacyNoliHome.refuseLegacyNoliHome(legacyNoliHomeMarker);
+  DesktopLegacyNoliHome.refuseDesktopStartupHome(startupHomeRefusal);
 }

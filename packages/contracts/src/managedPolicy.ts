@@ -280,9 +280,28 @@ export function isManagedDriverAllowed(
   return allowed === undefined || allowed.includes(driver);
 }
 
+export type ManagedUpdateChannel = "stable" | "nightly" | "canary";
+
+/**
+ * Whether `updates` disables self-updates for `channel`. `mode === "off"` disables all channels;
+ * Canary also fails closed when an enterprise policy restricts updates to stable (`allowNightly: false`).
+ */
+export function areUpdatesDisabledByPolicy(
+  updates: Pick<ManagedUpdatesPolicy, "mode" | "allowNightly"> | undefined,
+  channel: ManagedUpdateChannel = "stable",
+): boolean {
+  if (updates === undefined) return false;
+  return updates.mode === "off" || (channel === "canary" && updates.allowNightly === false);
+}
+
 /** Why updates are unavailable on an environment with `summary`, or undefined when allowed. */
-export function managedUpdatesDenial(summary: ManagedPolicySummary | undefined) {
-  return summary?.limits?.updates?.mode === "off"
+export function managedUpdatesDenial(
+  summary: ManagedPolicySummary | undefined,
+  channel: ManagedUpdateChannel = "stable",
+) {
+  const updates = summary?.limits?.updates;
+  if (summary === undefined || !areUpdatesDisabledByPolicy(updates, channel)) return undefined;
+  return updates?.mode === "off"
     ? managedUpdatesMessage(summary.organization)
-    : undefined;
+    : managedNightlyDeniedMessage(summary.organization);
 }

@@ -14,7 +14,7 @@ const notOnPath = (launcherPath: string | null): DesktopCliCommandState => ({
 });
 
 describe("resolveTriageCommand", () => {
-  it("prefers noli on PATH, then the desktop launcher", async () => {
+  it("prefers noli on PATH, then the desktop launcher, preserving Canary command names", async () => {
     const onPath = { ...notOnPath("/home/me/.noli/bin/noli"), onPath: true };
     await expect(resolveTriageCommand(desktopWith(async () => onPath))).resolves.toBe(
       "noli triage",
@@ -22,6 +22,13 @@ describe("resolveTriageCommand", () => {
     await expect(
       resolveTriageCommand(desktopWith(async () => notOnPath("/home/me/.noli/bin/noli"))),
     ).resolves.toBe("/home/me/.noli/bin/noli triage");
+    const canaryOnPath = {
+      ...notOnPath("C:\\Users\\me\\.noli-canary\\bin\\noli-canary.cmd"),
+      onPath: true,
+    };
+    await expect(resolveTriageCommand(desktopWith(async () => canaryOnPath))).resolves.toBe(
+      "noli-canary triage",
+    );
   });
 
   it("in WSL-only mode runs the Windows launcher whatever the distro's PATH says", async () => {

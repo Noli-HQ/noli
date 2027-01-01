@@ -3,11 +3,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
 import * as NetService from "@noli/shared/Net";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -17,7 +21,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
-import { browserCommand, openBrowserUrl } from "./browser.ts";
+import { browserCommand, openBrowserUrl, setupBaseDir } from "./browser.ts";
 
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const BROWSER_ROOT = "/home/me/.noli/tools/chrome-headless-shell";
@@ -253,4 +257,121 @@ it.effect.each([
     }).pipe(Effect.provideService(HostProcess.Environment, input.env));
     expect({ thread, host, printed: yield* TestConsole.errorLines }).toEqual(input.expected);
   }).pipe(Effect.provide(Layer.fresh(TestConsole.layer))),
+);
+
+it.effect(
+  "refuses Canary browser setup targeting SUDO_USER's ~/.noli even when HOME is /root",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "noli-browser-sudo-canary-" });
+      const sudoHome = path.join(tempRoot, "me");
+      const rootHome = path.join(tempRoot, "root");
+      const sudoStandardHome = path.join(sudoHome, ".noli");
+      const sudoCanaryHome = path.join(sudoHome, ".noli-canary");
+      yield* fs.makeDirectory(sudoStandardHome, { recursive: true });
+      yield* fs.makeDirectory(rootHome, { recursive: true });
+
+      const canary = installIdentityForProfile("canary");
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          if (command._tag !== "StandardCommand") throw new Error("Expected a standard command");
+          const output =
+            command.command === "getent" && command.args[1] === "me"
+              ? `me:x:1000:1000:Me:${sudoHome}:/bin/bash\n`
+              : "";
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.make(new TextEncoder().encode(output)),
+            stderr: Stream.empty,
+            all: Stream.make(new TextEncoder().encode(output)),
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }),
+      );
+
+      const resolveWith = (explicit: Option.Option<string>, env: Record<string, string>) =>
+        setupBaseDir(explicit, canary).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, rootHome),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.exit,
+        );
+
+      // Valid default resolves SUDO_USER's ~/.noli-canary and ignores inherited NOLI_HOME.
+      const valid = yield* resolveWith(Option.none(), {
+        SUDO_USER: "me",
+        NOLI_HOME: sudoStandardHome,
+      });
+      expect(Exit.isSuccess(valid) && valid.value).toBe(sudoCanaryHome);
+
+      // Whitespace-only --base-dir falls back to SUDO_USER's ~/.noli-canary cleanly.
+      const whitespace = yield* resolveWith(Option.some("   "), { SUDO_USER: "me" });
+      expect(Exit.isSuccess(whitespace) && whitespace.value).toBe(sudoCanaryHome);
+
+      // Explicit --base-dir targeting SUDO_USER's ~/.noli is refused.
+      const explicitCollision = yield* resolveWith(Option.some(sudoStandardHome), {
+        SUDO_USER: "me",
+      });
+      expect(Exit.isFailure(explicitCollision)).toBe(true);
+
+      // NOLI_CANARY_HOME targeting a subdir of SUDO_USER's ~/.noli is refused.
+      const envCollision = yield* resolveWith(Option.none(), {
+        SUDO_USER: "me",
+        NOLI_CANARY_HOME: path.join(sudoStandardHome, "nested"),
+      });
+      expect(Exit.isFailure(envCollision)).toBe(true);
+
+      // Default ~/.noli-canary symlinked to SUDO_USER's ~/.noli is refused.
+      yield* fs.symlink(sudoStandardHome, sudoCanaryHome);
+      const symlinkCollision = yield* resolveWith(Option.none(), { SUDO_USER: "me" });
+      expect(Exit.isFailure(symlinkCollision)).toBe(true);
+
+      // Failed or malformed getent lookup under SUDO_USER fails closed for Canary (even with explicit --base-dir).
+      for (const [label, output, exitCode] of [
+        ["missing user", "", 2],
+        ["malformed entry", "me:x:1000", 0],
+        ["relative home", "me:x:1000:1000:Me:relative/home:/bin/bash\n", 0],
+        ["wrong user", `other:x:1000:1000:Other:${sudoHome}:/bin/bash\n`, 0],
+      ] as const) {
+        const brokenSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+              exitStatus: Effect.succeed({
+                _tag: "Exited",
+                code: ChildProcessSpawner.ExitCode(exitCode),
+              }),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.make(new TextEncoder().encode(output)),
+              stderr: Stream.empty,
+              all: Stream.make(new TextEncoder().encode(output)),
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          ),
+        );
+        const failedLookup = yield* setupBaseDir(Option.some(sudoStandardHome), canary).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, rootHome),
+          Effect.provideService(HostProcess.Environment, { SUDO_USER: "me" }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, brokenSpawner),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(failedLookup), label).toBe(true);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -12,7 +12,6 @@ import {
 import { fromJsonStringPretty, fromLenientJson } from "@noli/shared/schemaJson";
 import { themeCssLoadsRemoteFiles } from "@noli/shared/themeCss";
 import { BUILT_IN_THEME_IDS, UNPUBLISHABLE_THEME_IDS } from "@noli/shared/themePalettes";
-import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -37,6 +36,7 @@ import {
   readPublishedThemes,
   readThemeFileGuarded,
 } from "../environmentTheme.ts";
+import { configuredHomeEnvConfig } from "../installIdentity.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { baseDirFlag } from "./config.ts";
@@ -191,7 +191,7 @@ export class ThemeTargetMissingError extends Schema.TaggedError<ThemeTargetMissi
   }
 }
 
-const envNoliHome = Config.String("NOLI_HOME").pipe(Config.option);
+const envNoliHome = configuredHomeEnvConfig();
 const DEV_STATE_PLACEHOLDER_URL = new URL("http://localhost");
 
 const hasLiveServer = (statePath: string) =>

@@ -20,6 +20,12 @@ function launcherCommand(launcherPath: string) {
     : `'${launcherPath.replaceAll("'", `'"'"'`)}'`;
 }
 
+function launcherCommandName(launcherPath: string) {
+  const base = launcherPath.split(/[\\/]/).at(-1) ?? "";
+  const name = base.replace(/\.cmd$/i, "");
+  return name || "noli";
+}
+
 /** Desktop can run its bundled launcher without Node; everything else falls back to npx. */
 export async function resolveTriageCommand(bridge: DesktopBridge | undefined) {
   try {
@@ -28,7 +34,7 @@ export async function resolveTriageCommand(bridge: DesktopBridge | undefined) {
     if (state?.launcherPath) {
       // In WSL-only mode onPath describes the distro, not the host shell this command is pasted into.
       return state.onPath && state.wslDistro === undefined
-        ? "noli triage"
+        ? `${launcherCommandName(state.launcherPath)} triage`
         : `${launcherCommand(state.launcherPath)} triage`;
     }
   } catch (error) {
@@ -120,7 +126,7 @@ function readEnvironment(bridge: DesktopBridge | undefined): BootErrorEnvironmen
   const version = import.meta.env.APP_VERSION;
   return {
     version,
-    channel: /-(nightly|preview)\./.exec(version)?.[1] || "stable",
+    channel: /-(canary|nightly|preview)\./.exec(version)?.[1] || "stable",
     surface: bridge ? "desktop" : "web",
     platform: clientPlatform(bridge),
     userAgent: navigator.userAgent,

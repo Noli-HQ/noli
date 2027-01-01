@@ -587,8 +587,11 @@ export const journalData = (
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   userData: string,
+  isCanary = false,
 ): string =>
-  platform === "win32" && env.LOCALAPPDATA ? NodePath.join(env.LOCALAPPDATA, "noli") : userData;
+  platform === "win32" && env.LOCALAPPDATA
+    ? NodePath.join(env.LOCALAPPDATA, isCanary ? "noli-canary" : "noli")
+    : userData;
 
 /** Set for the new build by the helper that starts it: the id of its attempt. */
 export const ATTEMPT_ENV = "NOLI_UPDATE_ATTEMPT";

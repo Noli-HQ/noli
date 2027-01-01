@@ -1,0 +1,503 @@
+# Canary builds: a Linux x64 AppImage and headless archive, a Developer ID signed macOS arm64 dmg
+# and updater archive, and a Windows x64 installer and headless archive of one commit, published as
+# a signed GitHub prerelease for rapid development testing. No test suite and no update
+# qualification. See docs/operations/releasing.md#canary-builds.
+#
+# A Canary build is versioned X.Y.Z-canary.YYYYMMDD.N, brands itself "Noli (Canary)", and isolates
+# its data directory (~/.noli-canary), app identity (codes.noli.canary), URL scheme (noli-canary),
+# default port (3774), CLI command (noli-canary), and services from Stable and Nightly. Its tag
+# starts with canary-, never v or qa-, and only runs on refs/heads/canary are signed and published;
+# manual dispatches from other branches produce downloadable workflow artifacts only.
+name: Canary build
+
+on:
+  push:
+    branches: [canary]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# Never cancel a refs/heads/canary run mid-publish; off-branch dispatches can supersede each other.
+concurrency:
+  group: canary-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/canary' }}
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.stamp.outputs.version }}
+      tag: ${{ steps.stamp.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Stamp the Canary version
+        id: stamp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          server=$(jq -r .version apps/server/package.json)
+          desktop=$(jq -r .version apps/desktop/package.json)
+          if [[ "$server" != "$desktop" ]]; then
+            echo "apps/server ($server) and apps/desktop ($desktop) versions differ" >&2
+            exit 1
+          fi
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "$server" =~ ^$number\.$number\.$number$ ]]; then
+            echo "Expected a stable package version, got $server" >&2
+            exit 1
+          fi
+          version="$server-canary.$(date -u +%Y%m%d).$GITHUB_RUN_NUMBER"
+          tag="canary-$version"
+          # Fail fast when publishing to refs/heads/canary if a higher signed Canary already exists.
+          if [[ "${GITHUB_REF}" == "refs/heads/canary" ]]; then
+            releases_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+            printf '%s' "$releases_json" | node scripts/canary-releases.ts check-monotonic "$version"
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Canary version: $version"
+
+  linux:
+    name: Build (Linux x64)
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsecret-1-dev pkg-config imagemagick patchelf
+          rustup target add x86_64-unknown-linux-gnu
+      - run: pnpm install --frozen-lockfile
+      - run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Bundle the newest benchmark snapshot
+        run: node scripts/benchmarks-prepare.ts
+      - name: Build the AppImage
+        run: |
+          node scripts/build-desktop-artifact.ts --platform linux --target AppImage --arch x64 \
+            --build-version "$VERSION" --output-dir "$RUNNER_TEMP/desktop" --verbose
+          mkdir -p "$RUNNER_TEMP/out"
+          mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_amd64.AppImage" "$RUNNER_TEMP/out/"
+      # After the AppImage: it reuses the resource monitor that build compiled.
+      - name: Build and smoke the headless archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe
+          monitor="$RUNNER_TEMP/resource-monitor/linux-x64"
+          mkdir -p "$monitor"
+          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/noli-resource-monitor "$monitor/"
+          node scripts/build-cli-archive.ts --platform linux --arch x64 --version "$VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/out"
+          node scripts/smoke-cli-archive.ts --archive "$RUNNER_TEMP/out/noli-$VERSION-linux-x64.tar.gz" \
+            --expect-version "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canary-linux-x64
+          path: |
+            ${{ runner.temp }}/out/Noli_${{ needs.version.outputs.version }}_amd64.AppImage
+            ${{ runner.temp }}/out/noli-${{ needs.version.outputs.version }}-linux-x64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  macos:
+    name: Build (macOS arm64, signed)
+    needs: version
+    # MACOS_RUNNER (see checks.yml) moves this job to the owner's Mac for a run the owner started.
+    runs-on: ${{ github.actor == 'MelonSmasher' && vars.MACOS_RUNNER && fromJSON(vars.MACOS_RUNNER) || 'macos-latest' }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - run: rustup target add aarch64-apple-darwin
+      - run: pnpm install --frozen-lockfile
+      - run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Bundle the newest benchmark snapshot
+        run: node scripts/benchmarks-prepare.ts
+      - name: Configure Developer ID signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          MACOS_CANARY_PROVISIONING_PROFILE: ${{ secrets.MACOS_CANARY_PROVISIONING_PROFILE }}
+        run: |
+          if [[ -z "$APPLE_CERTIFICATE" || -z "$APPLE_CERTIFICATE_PASSWORD" || -z "$APPLE_SIGNING_IDENTITY" ]]; then
+            echo "A Canary build must be signed: set APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD and APPLE_SIGNING_IDENTITY" >&2
+            exit 1
+          fi
+          if [[ ! "$APPLE_SIGNING_IDENTITY" =~ \(([A-Z0-9]{10})\)$ ]]; then
+            echo "APPLE_SIGNING_IDENTITY must end in the team ID, as 'Developer ID Application: Name (TEAMID)'" >&2
+            exit 1
+          fi
+          team=${BASH_REMATCH[1]}
+          keychain="$RUNNER_TEMP/noli-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 16)
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/noli-signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/noli-signing.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/noli-signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain" | grep -F "\"$APPLE_SIGNING_IDENTITY\""
+          # Optional: Canary uses its own profile for codes.noli.canary; never embed Stable's profile.
+          if [[ -n "$MACOS_CANARY_PROVISIONING_PROFILE" ]]; then
+            profile="$RUNNER_TEMP/noli-canary.provisionprofile"
+            printf '%s' "$MACOS_CANARY_PROVISIONING_PROFILE" | base64 --decode > "$profile"
+            security cms -D -i "$profile" >/dev/null
+            {
+              echo "NOLI_APPLE_TEAM_ID=$team"
+              echo "NOLI_MACOS_PROVISIONING_PROFILE=$profile"
+            } >> "$GITHUB_ENV"
+          fi
+      - name: Build the signed app and dmg
+        env:
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
+            --build-version "$VERSION" --output-dir "$RUNNER_TEMP/desktop" --verbose --signed
+          mkdir -p "$RUNNER_TEMP/out"
+          mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_aarch64.dmg" "$RUNNER_TEMP/out/"
+          mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_aarch64.app.tar.gz" "$RUNNER_TEMP/out/"
+      - name: Check the bundle's identity, schemes, Mesh helper, and signature
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          app_dir="$RUNNER_TEMP/app-check"
+          mkdir "$app_dir"
+          tar -xzf "$RUNNER_TEMP/out/Noli_${VERSION}_aarch64.app.tar.gz" -C "$app_dir"
+          apps=("$app_dir"/*.app)
+          app=${apps[0]}
+          test "$(basename "$app")" = "Noli (Canary).app"
+          helper="$app/Contents/Resources/mesh/noli-mesh"
+          test -x "$helper"
+          file "$helper" | grep -F 'Mach-O 64-bit executable arm64'
+          codesign --verify --deep --strict "$app"
+          codesign -dvv "$app" 2>&1 | grep -Fx "Identifier=codes.noli.canary"
+          codesign -dvv "$app" 2>&1 | grep -Fx "Authority=$APPLE_SIGNING_IDENTITY"
+          codesign -dvv "$helper" 2>&1 | grep -Fx "Authority=$APPLE_SIGNING_IDENTITY"
+          plutil -convert json -o - "$app/Contents/Info.plist" | node -e '
+            const fs = require("node:fs");
+            const plist = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (plist.CFBundleIdentifier !== "codes.noli.canary") {
+              console.error("Unexpected CFBundleIdentifier:", plist.CFBundleIdentifier);
+              process.exit(1);
+            }
+            const schemes = (plist.CFBundleURLTypes || []).flatMap((t) => t.CFBundleURLSchemes || []);
+            if (!schemes.includes("noli-canary")) {
+              console.error("Missing noli-canary URL scheme:", schemes);
+              process.exit(1);
+            }
+            for (const forbidden of ["noli", "noli-dev", "http", "https"]) {
+              if (schemes.includes(forbidden)) {
+                console.error("Canary bundle must not register " + forbidden + ":// scheme:", schemes);
+                process.exit(1);
+              }
+            }
+            if (plist.CFBundleDocumentTypes !== undefined) {
+              console.error("Canary bundle must not register CFBundleDocumentTypes");
+              process.exit(1);
+            }
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canary-macos-arm64
+          path: |
+            ${{ runner.temp }}/out/Noli_${{ needs.version.outputs.version }}_aarch64.dmg
+            ${{ runner.temp }}/out/Noli_${{ needs.version.outputs.version }}_aarch64.app.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Delete the signing keychain
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/noli-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/noli-signing.keychain-db"; fi
+          rm -f "$RUNNER_TEMP/noli-canary.provisionprofile"
+
+  windows-monitor:
+    name: Build the resource monitor (Windows x64)
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+          mkdir -p monitor/x86_64-pc-windows-msvc
+          cp native/resource-monitor/target/x86_64-pc-windows-msvc/release/noli-resource-monitor.exe monitor/x86_64-pc-windows-msvc/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-resource-monitor-x64
+          path: monitor
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Build (Windows x64)
+    needs: [version, linux, windows-monitor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      APP_VERSION: ${{ needs.version.outputs.version }}
+      RUST_TARGET: x86_64-pc-windows-msvc
+      NOLI_DESKTOP_REUSE_RESOURCE_MONITOR: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsecret-1-dev pkg-config imagemagick zip
+      - run: pnpm install --frozen-lockfile
+      - run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Bundle the newest benchmark snapshot
+        run: node scripts/benchmarks-prepare.ts
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-resource-monitor-x64
+          path: ${{ runner.temp }}/monitor
+      - name: Put the resource monitor where the packagers look
+        run: |
+          for directory in "native/resource-monitor/target/$RUST_TARGET/release" "$RUNNER_TEMP/resource-monitor/win32-x64"; do
+            mkdir -p "$directory"
+            cp "$RUNNER_TEMP/monitor/$RUST_TARGET/noli-resource-monitor.exe" "$directory/"
+          done
+      # tsdown fetches the target's Node once, without a retry or a checksum; seed its cache instead.
+      - name: Download the target's Node.js
+        run: |
+          node_version=$(jq -r .engines.node package.json)
+          name="node-v$node_version-win-x64"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -O "https://nodejs.org/dist/v$node_version/$name.zip" \
+            -O "https://nodejs.org/dist/v$node_version/SHASUMS256.txt"
+          grep " $name.zip\$" SHASUMS256.txt | sha256sum --check --strict -
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/tsdown/node/v$node_version/win-x64"
+          mkdir -p "$cache"
+          unzip -p "$name.zip" "$name/node.exe" > "$cache/node.exe"
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-linux-x64
+          path: ${{ runner.temp }}/linux
+      - name: Build the installer
+        run: |
+          node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64 \
+            --build-version "$VERSION" --output-dir "$RUNNER_TEMP/desktop" --verbose \
+            --wsl-runtime "$RUNNER_TEMP/linux/noli-$VERSION-linux-x64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/out"
+          mv "$RUNNER_TEMP/desktop/Noli_${VERSION}_x64-setup.exe" "$RUNNER_TEMP/out/"
+      - name: Build the headless archive
+        run: |
+          node apps/server/scripts/cli.ts build-exe --target win-x64
+          node scripts/build-cli-archive.ts --platform win --arch x64 --version "$VERSION" \
+            --resource-monitor-dir "$RUNNER_TEMP/resource-monitor" --output-dir "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canary-windows-x64
+          path: |
+            ${{ runner.temp }}/out/Noli_${{ needs.version.outputs.version }}_x64-setup.exe
+            ${{ runner.temp }}/out/noli-${{ needs.version.outputs.version }}-win32-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Only a build of refs/heads/canary is signed; canary-signing admits no other branch.
+  sign:
+    name: Sign the updater payloads (canary key)
+    needs: [version, linux, macos, windows]
+    if: github.ref == 'refs/heads/canary'
+    environment: canary-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-linux-x64
+          path: ${{ runner.temp }}/canary
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-macos-arm64
+          path: ${{ runner.temp }}/canary
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-windows-x64
+          path: ${{ runner.temp }}/canary
+      - name: Sign the updater payloads
+        env:
+          UPDATER_SIGNING_PRIVATE_KEY: ${{ secrets.CANARY_SIGNING_PRIVATE_KEY }}
+          UPDATER_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.CANARY_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          : "${UPDATER_SIGNING_PRIVATE_KEY:?Set CANARY_SIGNING_PRIVATE_KEY in the canary-signing environment}"
+          cd "$RUNNER_TEMP/canary"
+          node "$GITHUB_WORKSPACE/scripts/sign-update-payload.ts" sign --version "$VERSION" \
+            "Noli_${VERSION}_amd64.AppImage" "Noli_${VERSION}_aarch64.app.tar.gz" "Noli_${VERSION}_x64-setup.exe" \
+            "noli-${VERSION}-linux-x64.tar.gz" "noli-${VERSION}-win32-x64.zip"
+      - name: Build and verify the manifest
+        run: |
+          targets=linux-x86_64-appimage,darwin-aarch64-app,windows-x86_64-nsis,linux-x86_64-server,windows-x86_64-server
+          node scripts/update-manifest.ts build --version "$VERSION" --tag "$TAG" --assets "$RUNNER_TEMP/canary" \
+            --targets "$targets" --published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --out "$RUNNER_TEMP/canary/noli-updater.json"
+          node scripts/update-manifest.ts verify --manifest "$RUNNER_TEMP/canary/noli-updater.json" \
+            --assets "$RUNNER_TEMP/canary" --tag "$TAG" --targets "$targets"
+          mkdir "$RUNNER_TEMP/signed"
+          mv "$RUNNER_TEMP/canary/"*.sig "$RUNNER_TEMP/canary/noli-updater.json" "$RUNNER_TEMP/signed/"
+      # Kept outside the canary-* prefix so signature artifacts never mix with unsigned build outputs.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-canary-metadata
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only signed refs/heads/canary builds publish; off-branch manual dispatches stop at workflow artifacts.
+  publish:
+    name: Publish the Canary prerelease
+    needs: [version, linux, macos, windows, sign]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/canary'
+      && needs.version.result == 'success' && needs.linux.result == 'success'
+      && needs.macos.result == 'success' && needs.windows.result == 'success'
+      && needs.sign.result == 'success' }}
+    concurrency:
+      group: canary-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      # Canary prereleases kept, newest first; older ones and their tags are deleted.
+      KEEP: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-linux-x64
+          path: ${{ runner.temp }}/canary
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-macos-arm64
+          path: ${{ runner.temp }}/canary
+      - uses: actions/download-artifact@v4
+        with:
+          name: canary-windows-x64
+          path: ${{ runner.temp }}/canary
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-canary-metadata
+          path: ${{ runner.temp }}/canary
+      - name: Verify monotonic Canary version and publish
+        run: |
+          set -euo pipefail
+          # Serialized monotonicity guard: refuse to publish below or equal to an existing signed Canary.
+          releases_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          printf '%s' "$releases_json" | node scripts/canary-releases.ts check-monotonic "$VERSION"
+
+          cd "$RUNNER_TEMP/canary"
+          files=(
+            "Noli_${VERSION}_amd64.AppImage"
+            "noli-${VERSION}-linux-x64.tar.gz"
+            "Noli_${VERSION}_aarch64.dmg"
+            "Noli_${VERSION}_aarch64.app.tar.gz"
+            "Noli_${VERSION}_x64-setup.exe"
+            "noli-${VERSION}-win32-x64.zip"
+            "Noli_${VERSION}_amd64.AppImage.sig"
+            "noli-${VERSION}-linux-x64.tar.gz.sig"
+            "Noli_${VERSION}_aarch64.app.tar.gz.sig"
+            "Noli_${VERSION}_x64-setup.exe.sig"
+            "noli-${VERSION}-win32-x64.zip.sig"
+            "noli-updater.json"
+          )
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          notes=$(cat <<EOF
+          Canary build of [\`${GITHUB_SHA::12}\`](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA) from \`$GITHUB_REF_NAME\`. [Build log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
+
+          **Not a release.** No test suite or update qualification ran. Canary installs update to it: its updater payloads are signed with the Canary key. It runs side-by-side with Stable and Nightly using isolated data (\`~/.noli-canary\`), app identity (\`codes.noli.canary\`), and default port (\`3774\`).
+          EOF
+          )
+          # gh uploads the files to a draft and publishes it only when every upload has finished.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Canary $VERSION" --notes "$notes" -- "${files[@]}" SHA256SUMS
+          echo "[Canary $VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Prune older Canary prereleases
+        run: |
+          set -euo pipefail
+          releases_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          tags_to_prune=$(printf '%s' "$releases_json" | node scripts/canary-releases.ts prune-tags "$TAG" "$KEEP")
+          while IFS= read -r old_tag; do
+            [[ -n "$old_tag" ]] || continue
+            gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done <<< "$tags_to_prune"

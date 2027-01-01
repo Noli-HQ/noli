@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
+  areUpdatesDisabledByPolicy,
   ManagedPolicyLimits,
   ManagedProviderInstance,
   ManagedProviderLimits,
@@ -325,6 +326,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.la
             Effect.flip,
           );
         }
+
+        // allowNightly: false blocks Canary updates while preserving existing Nightly/Stable behavior.
+        assert.isTrue(areUpdatesDisabledByPolicy({ mode: "auto", allowNightly: false }, "canary"));
+        assert.isFalse(
+          areUpdatesDisabledByPolicy({ mode: "auto", allowNightly: false }, "nightly"),
+        );
+        assert.isFalse(areUpdatesDisabledByPolicy({ mode: "auto", allowNightly: false }, "stable"));
+        assert.isFalse(areUpdatesDisabledByPolicy({ mode: "auto", allowNightly: true }, "canary"));
+        assert.isTrue(areUpdatesDisabledByPolicy({ mode: "off" }, "canary"));
+        assert.isTrue(areUpdatesDisabledByPolicy({ mode: "off" }, "nightly"));
+        assert.isTrue(areUpdatesDisabledByPolicy({ mode: "off" }, "stable"));
       }),
     );
 

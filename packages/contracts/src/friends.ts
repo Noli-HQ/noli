@@ -97,7 +97,9 @@ export function parseFriendInvite(raw: string): FriendInvite | null {
     const address =
       url.protocol === "https:" && url.pathname === "/join"
         ? url.hostname
-        : url.protocol === "noli:" && url.hostname === "join" && url.pathname === ""
+        : (url.protocol === "noli:" || url.protocol === "noli-canary:") &&
+            url.hostname === "join" &&
+            url.pathname === ""
           ? params.get("address")
           : null;
     const value = {

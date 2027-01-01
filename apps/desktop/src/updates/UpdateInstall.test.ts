@@ -179,8 +179,9 @@ describe("relaunchCommand", () => {
       "--no-sandbox",
       "--password-store=basic",
       "--ozone-platform=wayland",
-      `${getDesktopScheme(false)}://thread/1`,
+      `${getDesktopScheme(false, false)}://thread/1`,
     ],
+    false,
     false,
   );
 
@@ -190,6 +191,13 @@ describe("relaunchCommand", () => {
       "--password-store=basic",
       "--ozone-platform=wayland",
     ]);
+    expect(
+      relaunchArguments(
+        ["/tmp/.mount_Noli/noli", "--no-sandbox", `${getDesktopScheme(false, true)}://thread/1`],
+        false,
+        true,
+      ),
+    ).toEqual(["--no-sandbox"]);
   });
 
   it("drops the AppImage runtime, closes inherited descriptors and starts in the launch folder", () => {

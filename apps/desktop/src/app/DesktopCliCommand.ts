@@ -39,9 +39,9 @@ export class DesktopCliCommandError extends Schema.TaggedError<DesktopCliCommand
 const userCandidates = (home: string) => [`${home}/.local/bin`, `${home}/bin`];
 
 // Older builds also linked into these macOS folders. Such a link is found, updated in place, and
-// removed, but no new link goes there.
-const knownLocations = (home: string, platform: NodeJS.Platform) =>
-  platform === "darwin"
+// removed, but no new link goes there. Canary never touches legacy folders.
+const knownLocations = (home: string, platform: NodeJS.Platform, isCanary: boolean) =>
+  platform === "darwin" && !isCanary
     ? [...userCandidates(home), "/opt/homebrew/bin", "/usr/local/bin"]
     : userCandidates(home);
 
@@ -273,6 +273,8 @@ export const make = Effect.gen(function* () {
   const userPathStore = yield* WindowsUserPathStore;
   const path = environment.path;
   const windows = environment.platform === "win32";
+  const cliCommand = environment.identity.cliCommand;
+  const shimMarker = environment.identity.cliShimMarker;
   const launcher = DesktopCliShim.launcherPath(environment);
   const binDirectory = path.dirname(launcher);
   const ownedPathMarker = path.join(environment.stateDir, "cli-command-path-entry");
@@ -299,7 +301,7 @@ export const make = Effect.gen(function* () {
       const info = yield* fs.stat(link);
       if (info.type !== "File" || Number(info.size) > 16_384) return false;
       const content = yield* fs.readFileString(link);
-      return content.includes(DesktopCliShim.MARKER);
+      return content.includes(shimMarker);
     },
     Effect.orElseSucceed(() => false),
   );
@@ -312,7 +314,7 @@ export const make = Effect.gen(function* () {
       if (resolved !== ours) return false;
       const info = yield* fs.stat(candidate);
       if (info.type !== "File" || Number(info.size) > 16_384) return false;
-      return (yield* fs.readFileString(candidate)).includes(DesktopCliShim.MARKER);
+      return (yield* fs.readFileString(candidate)).includes(shimMarker);
     },
     Effect.orElseSucceed(() => false),
   );
@@ -375,7 +377,7 @@ export const make = Effect.gen(function* () {
 
   const firstOnPath = Effect.gen(function* () {
     for (const directory of pathEntries(env.PATH, ":")) {
-      const candidate = path.join(directory, "noli");
+      const candidate = path.join(directory, cliCommand);
       if (yield* isExecutableFile(candidate)) return Option.some(candidate);
     }
     return Option.none<string>();
@@ -403,8 +405,12 @@ export const make = Effect.gen(function* () {
         ? Option.some(launcher)
         : Option.none<string>();
     }
-    for (const directory of knownLocations(environment.homeDirectory, environment.platform)) {
-      const link = path.join(directory, "noli");
+    for (const directory of knownLocations(
+      environment.homeDirectory,
+      environment.platform,
+      environment.isCanary,
+    )) {
+      const link = path.join(directory, cliCommand);
       if (yield* isOurLink(link)) return Option.some(link);
     }
     return Option.none<string>();
@@ -459,7 +465,9 @@ export const make = Effect.gen(function* () {
             "wsl.exe",
             [...(distro === null ? [] : ["-d", distro]), "--exec", "sh", "-s"],
             {
-              stdin: Stream.encodeText(Stream.make(buildWslCliCommandScript(action))),
+              stdin: Stream.encodeText(
+                Stream.make(buildWslCliCommandScript(action, environment.identity)),
+              ),
               stderr: "ignore",
             },
           ),
@@ -553,14 +561,17 @@ export const make = Effect.gen(function* () {
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.flatMap(
       Option.match({
-        onNone: () => Effect.fail(fail(`Could not set up the noli launcher at ${launcher}.`)),
+        onNone: () =>
+          Effect.fail(fail(`Could not set up the ${cliCommand} launcher at ${launcher}.`)),
         onSome: () => Effect.void,
       }),
     ),
   );
 
   const install: DesktopCliCommand["Service"]["install"] = Effect.gen(function* () {
-    if (!environment.isPackaged) return yield* fail("The noli command needs an installed app.");
+    if (!environment.isPackaged) {
+      return yield* fail(`The ${cliCommand} command needs an installed app.`);
+    }
     const distro = yield* wslDistro;
     if (Option.isSome(distro)) return yield* runInWsl(distro.value, "install");
     yield* ensureLauncher;
@@ -616,7 +627,7 @@ export const make = Effect.gen(function* () {
     // Our own link into another Noli home runs first too; it is the one this install updates.
     if (Option.isSome(shadowedBy) && shadowedBy.value !== replaced) {
       return yield* fail(
-        `Another noli at ${shadowedBy.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
+        `Another ${cliCommand} at ${shadowedBy.value} runs first in a new terminal. Remove it, or run the launcher directly at ${launcher}.`,
       );
     }
     // An old link of ours is updated where it is, so a noli that works now keeps working. It is
@@ -627,7 +638,7 @@ export const make = Effect.gen(function* () {
       ...candidates.filter((candidate) => onPath.includes(candidate)),
       ...candidates.filter((candidate) => !onPath.includes(candidate)),
     ])) {
-      const link = path.join(directory, "noli");
+      const link = path.join(directory, cliCommand);
       const created = (yield* exists(directory))
         ? yield* writableDirectory(directory)
         : yield* fs.makeDirectory(directory, { recursive: true }).pipe(
@@ -660,7 +671,7 @@ export const make = Effect.gen(function* () {
       return yield* state;
     }
     return yield* fail(
-      `Another noli command is already in ~/.local/bin and ~/bin, or neither is writable. Run the launcher directly at ${launcher}.`,
+      `Another ${cliCommand} command is already in ~/.local/bin and ~/bin, or neither is writable. Run the launcher directly at ${launcher}.`,
     );
   }).pipe(Effect.withSpan("desktop.cliCommand.install"));
 
@@ -679,8 +690,12 @@ export const make = Effect.gen(function* () {
       yield* fs.remove(pendingPathMarker).pipe(Effect.ignore);
       return yield* state;
     }
-    for (const directory of knownLocations(environment.homeDirectory, environment.platform)) {
-      const link = path.join(directory, "noli");
+    for (const directory of knownLocations(
+      environment.homeDirectory,
+      environment.platform,
+      environment.isCanary,
+    )) {
+      const link = path.join(directory, cliCommand);
       if (yield* isOurLink(link)) {
         yield* fs.remove(link).pipe(Effect.mapError(() => fail(`Could not remove ${link}.`)));
       }
@@ -693,14 +708,16 @@ export const make = Effect.gen(function* () {
   const addToPath: DesktopCliCommand["Service"]["addToPath"] = Effect.gen(function* () {
     const installed = yield* installedAt;
     if (Option.isNone(installed) || !(yield* leadsHere(installed.value))) {
-      return yield* fail("Install the noli command first.");
+      return yield* fail(`Install the ${cliCommand} command first.`);
     }
     const setup = startupLine(installed.value);
-    if (setup === undefined) return yield* fail("Noli cannot add noli to this shell's PATH.");
+    if (setup === undefined) {
+      return yield* fail(`Noli cannot add ${cliCommand} to this shell's PATH.`);
+    }
     const shadowedBy = yield* foreignFirstOnPath;
     if (Option.isSome(shadowedBy)) {
       return yield* fail(
-        `Another noli at ${shadowedBy.value} runs first; Noli leaves it in place.`,
+        `Another ${cliCommand} at ${shadowedBy.value} runs first; Noli leaves it in place.`,
       );
     }
     if (!(yield* folderOnPath(installed.value)) && !(yield* hasLine(setup))) {
@@ -708,7 +725,7 @@ export const make = Effect.gen(function* () {
         Effect.andThen(
           fs.writeFileString(setup.path, `\n# Added by Noli\n${setup.line}\n`, { flag: "a" }),
         ),
-        Effect.mapError(() => fail(`Could not add noli to ${setup.file}.`)),
+        Effect.mapError(() => fail(`Could not add ${cliCommand} to ${setup.file}.`)),
       );
     }
     return yield* state;
@@ -735,7 +752,9 @@ export const make = Effect.gen(function* () {
       // A noli that is not ours in these folders, even off PATH, means the user has one already. On
       // Windows the app never writes there, so any noli there is someone else's.
       for (const directory of userCandidates(environment.homeDirectory)) {
-        for (const name of windows ? ["noli.cmd", "noli.exe"] : ["noli"]) {
+        for (const name of windows
+          ? [environment.identity.windowsCliCommand, `${cliCommand}.exe`]
+          : [cliCommand]) {
           const other = path.join(directory, name);
           const present =
             (yield* exists(other)) || Option.isSome(yield* fs.readLink(other).pipe(Effect.option));

@@ -29,7 +29,9 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 
+import type { InstallIdentity } from "@noli/shared/installIdentity";
 import { ensureNotLegacyNoliHome } from "./environment/LegacyNoliHome.ts";
+import { ensureCanaryNotUsingStandardHome, serverInstallIdentity } from "./installIdentity.ts";
 
 // A single-executable server resolves packages on disk only through `require`.
 const requireForKoffi = NodeModule.createRequire(import.meta.url);
@@ -345,12 +347,19 @@ export const expandHomePath = Effect.fn(function* (input: string) {
   return input;
 });
 
-// Every command that uses a home resolves it here, so the Noli 0.1.x refusal runs before any file opens.
-export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
+// Every command that uses a home resolves it here, so the Canary isolation and Noli 0.1.x refusals run before any file opens.
+export const resolveBaseDir = Effect.fn(function* (
+  raw: string | undefined,
+  identity: Pick<
+    InstallIdentity,
+    "isCanary" | "homeDirName" | "homeEnvVar"
+  > = serverInstallIdentity,
+) {
   const { join, resolve } = yield* Path.Path;
   const baseDir =
     !raw || raw.trim().length === 0
-      ? join(yield* HostProcess.HomeDirectory, ".noli")
+      ? join(yield* HostProcess.HomeDirectory, identity.homeDirName)
       : resolve(yield* expandHomePath(raw.trim()));
-  return yield* ensureNotLegacyNoliHome(baseDir);
+  yield* ensureCanaryNotUsingStandardHome(baseDir, identity);
+  return yield* ensureNotLegacyNoliHome(baseDir, identity.homeEnvVar);
 });

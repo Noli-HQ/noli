@@ -7,6 +7,7 @@ import * as NodeOS from "node:os";
 
 import { isWindowsRenameLock, writeFileStringAtomically } from "@noli/shared/atomicWrite";
 import * as HostProcess from "@noli/shared/HostProcess";
+import type { InstallIdentity } from "@noli/shared/installIdentity";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -16,6 +17,7 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
+import { serverInstallIdentity } from "../installIdentity.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isProcessAlive } from "../serverRuntimeState.ts";
 
@@ -106,7 +108,9 @@ export const checkVersion = Effect.fn("VersionFolders.checkVersion")(function* (
   }
 });
 
-export const makeVersionFolders = Effect.gen(function* () {
+export const makeVersionFoldersFor = Effect.fn("VersionFolders.make")(function* (
+  identity: Pick<InstallIdentity, "headlessLibDirName"> = serverInstallIdentity,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const homeDir = yield* HostProcess.HomeDirectory;
@@ -121,7 +125,7 @@ export const makeVersionFolders = Effect.gen(function* () {
   const stillRuns = (pid: number, writtenAt: number) =>
     (!windows || writtenAt >= bootedAt) && isProcessAlive(pid);
 
-  const libDir = path.join(homeDir, ".local", "lib", "noli");
+  const libDir = path.join(homeDir, ".local", "lib", identity.headlessLibDirName);
   const currentPath = path.join(libDir, "current");
   const lockPath = path.join(libDir, LOCK_FILE);
   const program = windows ? "noli.exe" : "noli";
@@ -327,3 +331,5 @@ export const makeVersionFolders = Effect.gen(function* () {
     withLock,
   };
 });
+
+export const makeVersionFolders = makeVersionFoldersFor();

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Installs this extracted Noli for the current user, without sudo:
-#   ~/.local/lib/noli/<version>/   a copy of this folder
-#   ~/.local/lib/noli/current      -> <version>, switched atomically
-#   ~/.local/bin/noli              -> ../lib/noli/current/noli
-# then registers the user service with `noli service install`.
+#   ~/.local/lib/<channel>/<version>/   a copy of this folder (noli or noli-canary)
+#   ~/.local/lib/<channel>/current      -> <version>, switched atomically
+#   ~/.local/bin/<cli>                  -> ../lib/<channel>/current/noli
+# then registers the user service with `<cli> service install`.
 # One previous version stays for rollback; older ones are removed.
 # NOLI_INSTALL_SKIP_SERVICE=1 skips the service step.
 set -eu
@@ -29,12 +29,50 @@ case $version in
   '' | .* | *[!0-9A-Za-z.+-]*) fail "Unexpected version: $version" ;;
 esac
 
-lib_dir="$HOME/.local/lib/noli"
+is_semver_part() {
+  case $1 in
+    0) return 0 ;;
+    '' | 0* | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+is_canary_version() {
+  case $1 in
+    *-canary.[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*)
+      core=${1%-canary.*}
+      build=${1##*-canary.[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].}
+      case $core in
+        *.*.*.*) return 1 ;;
+        *.*.*) ;;
+        *) return 1 ;;
+      esac
+      major=${core%%.*}
+      rest=${core#*.}
+      minor=${rest%%.*}
+      patch=${rest#*.}
+      is_semver_part "$major" && is_semver_part "$minor" && is_semver_part "$patch" && is_semver_part "$build"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+if is_canary_version "$version"; then
+  lib_name="noli-canary"
+  cli_name="noli-canary"
+  display_name="Noli (Canary)"
+else
+  lib_name="noli"
+  cli_name="noli"
+  display_name="Noli"
+fi
+
+lib_dir="$HOME/.local/lib/$lib_name"
 version_dir="$lib_dir/$version"
 current="$lib_dir/current"
 bin_dir="$HOME/.local/bin"
-bin_link="$bin_dir/noli"
-bin_target="../lib/noli/current/noli"
+bin_link="$bin_dir/$cli_name"
+bin_target="../lib/$lib_name/current/noli"
 
 is_version_name() {
   case $1 in
@@ -116,14 +154,14 @@ if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
   done
 fi
 
-printf 'Installed Noli %s in %s.\n' "$version" "$version_dir"
+printf 'Installed %s %s in %s.\n' "$display_name" "$version" "$version_dir"
 case :${PATH:-}: in
   *":$bin_dir:"*) ;;
-  *) printf 'Add %s to your PATH to run noli.\n' "$bin_dir" ;;
+  *) printf 'Add %s to your PATH to run %s.\n' "$bin_dir" "$cli_name" ;;
 esac
 
 if [ "${NOLI_INSTALL_SKIP_SERVICE:-}" = 1 ]; then
-  printf '%s\n' 'Skipped the service (NOLI_INSTALL_SKIP_SERVICE=1). Run: noli service install'
+  printf 'Skipped the service (NOLI_INSTALL_SKIP_SERVICE=1). Run: %s service install\n' "$cli_name"
 else
   "$current/noli" service install
 fi

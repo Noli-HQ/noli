@@ -32,8 +32,11 @@ export function findLegacyNoliHomeMarker(
   return undefined;
 }
 
-export const legacyNoliHomeMessage = (marker: string) =>
-  `This folder belongs to Noli 0.1 (${marker}). Noli will not open or change it. Start with --base-dir <another folder>, or set NOLI_HOME.`;
+export const legacyNoliHomeMessage = (
+  marker: string,
+  homeEnvVar: "NOLI_HOME" | "NOLI_CANARY_HOME" = "NOLI_HOME",
+) =>
+  `This folder belongs to Noli 0.1 (${marker}). Noli will not open or change it. Start with --base-dir <another folder>, or set ${homeEnvVar}.`;
 
 /** Decides by `lstat` alone: reads, lists and creates nothing in `home`. */
 export const inspectLegacyNoliHome = Effect.fn("legacyNoliHome.inspect")(function* (

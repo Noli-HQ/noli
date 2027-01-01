@@ -17,12 +17,24 @@
   "9ef9136fccf9d5ea": "Noli utilisera le backend Windows pour ce lancement et réessaiera WSL au prochain démarrage de l’app.",
   "1d2cdba7f33a334f": "Le backend WSL n’a pas pu démarrer",
   "ff0eaa82b1fdf443": "Retour au backend Windows pour que Noli puisse s’ouvrir. Réactivez le backend WSL depuis Paramètres > Partage et accès une fois la distribution WSL réparée.",
+  "f564f7af40dcd9bf": [
+    "Un autre serveur Noli, comme le service en arrière-plan, utilise ce répertoire de données. Arrêtez ce serveur ou exécutez `",
+    ["command"],
+    "` avec `--base-dir` pour son home, puis rouvrez Noli. Vous pouvez aussi définir un ",
+    ["envVar"],
+    " distinct et vous appairer avec le serveur en cours d’exécution."
+  ],
+  "950f4874999a1000": ["Un autre serveur Noli, comme le service en arrière-plan, utilise ce répertoire de données. Arrêtez ce serveur ou exécutez `", ["command"], "`, puis rouvrez Noli. Vous pouvez aussi définir un ", ["envVar"], " distinct et vous appairer avec le serveur en cours d’exécution."],
   "fda8ae0fbfc49c72": "Un autre serveur Noli, comme le service en arrière-plan, utilise ce répertoire de données, ou un ancien service en arrière-plan est configuré pour lui. Arrêtez ce serveur ou essayez `noli update`. Si l’ancien lanceur ne peut pas se mettre à jour, exécutez `noli service uninstall` puis, si besoin, réinstallez avec `noli service install` depuis une CLI à jour. Utilisez `npx noli@latest` si `noli` est absent ou obsolète, et passez `--base-dir` avec le home Noli du service à chaque commande. Rouvrez ensuite Noli. Vous pouvez aussi définir un NOLI_HOME distinct et vous appairer avec le serveur en cours d’exécution.",
   "c64ac8f3c6e6e498": [
     "Un autre serveur Noli, comme le service en arrière-plan, utilise ce répertoire de données, ou un ancien service en arrière-plan est configuré pour lui. Arrêtez ce serveur ou essayez `noli update`. Si l’ancien lanceur ne peut pas se mettre à jour, exécutez `noli service uninstall` puis, si besoin, réinstallez avec `noli service install` depuis une CLI à jour. Utilisez `npx noli@latest` si `noli` est absent ou obsolète, et passez `",
     ["flag"],
     "` à chaque commande. Rouvrez ensuite Noli. Vous pouvez aussi définir un NOLI_HOME distinct et vous appairer avec le serveur en cours d’exécution."
   ],
+  "5db91eb64a622044": ["Le service en arrière-plan de Noli utilise ce home Noli (PID ", ["pid"], ", port ", ["port"], ", version ", ["version"], "). Arrêtez-le avec `", ["command"], "`, puis rouvrez Noli. Vous pouvez aussi définir un ", ["envVar"], " distinct et vous appairer avec le serveur en cours d’exécution."],
+  "2e181280dc7c82e5": ["Le service en arrière-plan de Noli utilise ce home Noli (PID ", ["pid"], ", port ", ["port"], "). Arrêtez-le avec `", ["command"], "`, puis rouvrez Noli. Vous pouvez aussi définir un ", ["envVar"], " distinct et vous appairer avec le serveur en cours d’exécution."],
+  "f415ea9e95880454": ["Un autre serveur Noli (par exemple `", ["command"], "`) utilise ce home Noli (PID ", ["pid"], ", port ", ["port"], ", version ", ["version"], "). Arrêtez ce serveur, puis rouvrez Noli. Vous pouvez aussi définir un ", ["envVar"], " distinct."],
+  "fc252a778865fe3e": ["Un autre serveur Noli (par exemple `", ["command"], "`) utilise ce home Noli (PID ", ["pid"], ", port ", ["port"], "). Arrêtez ce serveur, puis rouvrez Noli. Vous pouvez aussi définir un ", ["envVar"], " distinct."],
   "3530b77cb4d18e38": ["Le service en arrière-plan de Noli utilise ce home Noli (PID ", ["pid"], ", port ", ["port"], ", version ", ["version"], "). Arrêtez-le avec `", ["command"], "`, puis rouvrez Noli. Vous pouvez aussi définir un NOLI_HOME distinct et vous appairer avec le serveur en cours d’exécution."],
   "395116a45c15a572": ["Le service en arrière-plan de Noli utilise ce home Noli (PID ", ["pid"], ", port ", ["port"], "). Arrêtez-le avec `", ["command"], "`, puis rouvrez Noli. Vous pouvez aussi définir un NOLI_HOME distinct et vous appairer avec le serveur en cours d’exécution."],
   "98f22d2462790e6b": "Désactiver l’environnement local ?",
@@ -151,6 +163,7 @@
   "dfef222f0220d7da": "Noli a été mis à jour. Rouvrez-le",
   "eb6696d35583d6a2": "Noli n’a pas pu lire la stratégie gérée de cette machine, les mises à jour intégrées sont donc désactivées.",
   "bf856f1adfe415b4": [["organization"], " gère les mises à jour de Noli."],
+  "db9b99c1ced1e6c7": [["organization"], " gère les mises à jour de Noli. Seules les versions stables peuvent être installées."],
   "f66d04292dc2470b": "Noli n’a pas pu enregistrer ce réglage. Réessayez.",
   "a7c4e127e26304f5": "L’archive de mise à jour est tronquée.",
   "c26e421b700a4deb": "L’archive de mise à jour a un en-tête incorrect.",

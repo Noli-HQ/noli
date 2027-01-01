@@ -11,6 +11,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 
+import { windowsInstallerGuid, windowsInstallerKeys } from "@noli/shared/windowsInstaller";
+
 import { withoutAsar } from "./UpdateAsar.ts";
 import type { UpdateInstall } from "./UpdateChannel.ts";
 import { ATTEMPT_ENV, isJournalError, Journal, type LockedJournal } from "./UpdateJournal.ts";
@@ -46,6 +48,7 @@ export interface HelperInput {
   readonly switches: ReadonlyArray<string>;
   /** The app's process, which must be gone before anything is replaced. */
   readonly pid: number;
+  readonly isCanary?: boolean | undefined;
   /** Worded by the app, in its language. */
   readonly texts: {
     readonly interrupted: string;
@@ -228,14 +231,18 @@ const isRunning = (pid: number) => {
   }
 };
 
-function windowsHost(send: (message: HelperMessage) => void, released: Promise<void>): HelperHost {
+function windowsHost(
+  send: (message: HelperMessage) => void,
+  released: Promise<void>,
+  installerKeys: readonly [string, string],
+): HelperHost {
   const ffi = loadKernel32();
   return {
     platform: "win32",
     send,
     released,
-    exportKeys: exportInstallerKeys,
-    importKeys: importInstallerKeys,
+    exportKeys: (folder) => exportInstallerKeys(folder, installerKeys),
+    importKeys: (folder) => importInstallerKeys(folder, installerKeys),
     appExited: async (pid, withinMs) => {
       const deadline = Date.now() + withinMs;
       while (isRunning(pid)) {
@@ -275,6 +282,10 @@ function windowsHost(send: (message: HelperMessage) => void, released: Promise<v
   };
 }
 
+export const helperInstallerKeys = (
+  input: Pick<HelperInput, "isCanary">,
+): readonly [string, string] => windowsInstallerKeys(windowsInstallerGuid(input.isCanary === true));
+
 /** The process `WindowsHandoff.ts` starts, talking over Node's IPC channel. */
 async function main(): Promise<void> {
   const started = Promise.withResolvers<HelperInput>();
@@ -295,8 +306,9 @@ async function main(): Promise<void> {
   try {
     // The installer gets this process's own environment.
     delete process.env.ELECTRON_RUN_AS_NODE;
-    const host = windowsHost(send, released.promise);
     const input = await started.promise;
+    const installerKeys = helperInstallerKeys(input);
+    const host = windowsHost(send, released.promise, installerKeys);
     await withoutAsar(() => runHelper(input, host));
   } catch (error) {
     send({ type: "failed", detail: error instanceof Error ? error.message : String(error) });

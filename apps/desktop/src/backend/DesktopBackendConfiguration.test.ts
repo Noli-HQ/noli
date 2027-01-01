@@ -700,4 +700,132 @@ describe("DesktopBackendConfiguration", () => {
       await runtime.dispose();
     }
   });
+
+  it.effect(
+    "scrubs inherited Stable NOLI_HOME and NOLI_CLI_PATH from Canary primary and WSL launches",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const homeDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "noli-canary-backend-config-test-",
+        });
+        const canaryEnv = DesktopEnvironment.layer({
+          dirname: "/repo/apps/desktop/src",
+          homeDirectory: homeDir,
+          platform: "darwin",
+          processArch: "arm64",
+          appVersion: "0.2.6-canary.20261221.1",
+          appPath: "/Applications/Noli (Canary).app/Contents/Resources/app.asar",
+          isPackaged: true,
+          resourcesPath: "/Applications/Noli (Canary).app/Contents/Resources",
+          runningUnderArm64Translation: false,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              DesktopConfig.layerTest({
+                NOLI_HOME: "/data/production",
+                NOLI_CLI_PATH: "/data/production/bin/noli",
+              }),
+            ),
+          ),
+        );
+        const primary = yield* DesktopBackendConfiguration.DesktopBackendConfiguration.pipe(
+          Effect.flatMap((cfg) => cfg.resolvePrimary),
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+              Layer.provideMerge(DesktopWslServerTree.layerTest()),
+              Layer.provideMerge(canaryEnv),
+            ),
+          ),
+          Effect.provideService(HostProcess.Environment, {
+            NOLI_HOME: "/data/production",
+            Noli_Home: "/data/production-mixed",
+            NOLI_CLI_PATH: "/data/production/bin/noli",
+            Noli_Cli_Path: "/data/production/bin/noli-mixed",
+          }),
+        );
+        assert.equal(primary.bootstrap.noliHome, path.join(homeDir, ".noli-canary"));
+        assert.equal(primary.bootstrap.port, 3774);
+        assert.isUndefined(primary.env.NOLI_HOME);
+        assert.isUndefined(primary.env.Noli_Home);
+        assert.isUndefined(primary.env.NOLI_CLI_PATH);
+        assert.isUndefined(primary.env.Noli_Cli_Path);
+        assert.isFalse(primary.args.includes("--base-dir"));
+
+        const canaryWindowsEnv = DesktopEnvironment.layer({
+          dirname: "/repo/apps/desktop/src",
+          homeDirectory: homeDir,
+          platform: "win32",
+          processArch: "x64",
+          appVersion: "0.2.6-canary.20261221.1",
+          appPath: homeDir,
+          isPackaged: true,
+          resourcesPath: homeDir,
+          runningUnderArm64Translation: false,
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              DesktopConfig.layerTest({
+                NOLI_HOME: "C:\\Users\\test\\.noli",
+                NOLI_CLI_PATH: "C:\\Users\\test\\.local\\bin\\noli.cmd",
+              }),
+            ),
+          ),
+        );
+        const wslUnpackedRoot = path.join(homeDir, "app.asar.unpacked");
+        const wslEntry = path.join(wslUnpackedRoot, "apps/server/dist/bin.mjs");
+        yield* fileSystem.makeDirectory(path.dirname(wslEntry), { recursive: true });
+        yield* fileSystem.writeFileString(wslEntry, "");
+        const wsl = yield* DesktopBackendConfiguration.DesktopBackendConfiguration.pipe(
+          Effect.flatMap((cfg) => cfg.resolveWsl({ port: 3774, distro: "Ubuntu" })),
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(
+                DesktopWslEnvironment.layerTest({
+                  isAvailable: true,
+                  distros: [{ name: "Ubuntu", isDefault: true, version: 2 }],
+                  windowsToWslPath: () => Option.some("/mnt/c/app"),
+                  ensureNodePty: () => ({
+                    ok: true,
+                    nodePath: "/usr/bin/node",
+                    resolvedPath: "/usr/bin:/bin",
+                    noliHome: "/home/linux/.noli-canary-custom",
+                  }),
+                }),
+              ),
+              Layer.provideMerge(
+                DesktopWslServerTree.layerTest({
+                  result: { ok: true, root: wslUnpackedRoot },
+                }),
+              ),
+              Layer.provideMerge(canaryWindowsEnv),
+            ),
+          ),
+          Effect.provideService(HostProcess.Environment, {
+            NOLI_HOME: "C:\\Users\\test\\.noli",
+            Noli_Home: "C:\\Users\\test\\.noli-mixed",
+            NOLI_CLI_PATH: "C:\\Users\\test\\.local\\bin\\noli.cmd",
+          }),
+        );
+        assert.isUndefined(wsl.env.NOLI_HOME);
+        assert.isUndefined(wsl.env.Noli_Home);
+        assert.isUndefined(wsl.env.NOLI_CLI_PATH);
+        assert.include(wsl.args, "NOLI_CANARY_HOME=/home/linux/.noli-canary-custom");
+        assert.isFalse(wsl.args.some((arg) => arg.startsWith("NOLI_HOME=")));
+        assert.isTrue(
+          wsl.args.some((arg, index) => arg === "-u" && wsl.args[index + 1] === "NOLI_HOME"),
+        );
+        assert.isTrue(
+          wsl.args.some((arg, index) => arg === "-u" && wsl.args[index + 1] === "NOLI_CLI_PATH"),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
 });

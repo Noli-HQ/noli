@@ -7,6 +7,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -509,5 +510,103 @@ describe("UserService on Windows", () => {
       const absent = yield* withTask({ registered: null }, (s) => s.status);
       expect(absent.value).toMatchObject({ unit: "absent", enabled: false, running: false });
     }),
+  );
+});
+
+describe("UserService side-by-side Canary isolation", () => {
+  const canaryIdentity = installIdentityForProfile("canary");
+
+  it.effect(
+    "installs Linux noli-canary.service and macOS launchd plist without touching Stable",
+    () =>
+      Effect.gen(function* () {
+        const home = makeHome();
+        const canaryDir = NodePath.join(
+          home,
+          ".local",
+          "lib",
+          "noli-canary",
+          "1.2.3-canary.20261221.1",
+        );
+        NodeFS.mkdirSync(canaryDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(canaryDir, "noli"), "#!/bin/sh\n", { mode: 0o755 });
+        NodeFS.symlinkSync(
+          "1.2.3-canary.20261221.1",
+          NodePath.join(home, ".local", "lib", "noli-canary", "current"),
+        );
+
+        yield* withService({ platform: "linux", home }, (s) => s.install);
+        const stableUnitBefore = NodeFS.readFileSync(unitPath(home), "utf8");
+
+        const canaryCalls: Array<ReadonlyArray<string>> = [];
+        const runCanary: ProcessRunner.ProcessRunner["Service"]["run"] = (request) =>
+          Effect.sync(() => {
+            if (request.command === "loginctl") return output("yes\n");
+            canaryCalls.push([request.command, ...request.args]);
+            return output();
+          });
+
+        const linuxCanary = yield* UserService.UserService.pipe(
+          Effect.flatMap((s) => s.install),
+          Effect.provide(
+            UserService.layerWith({ identity: canaryIdentity }).pipe(
+              Layer.provide(Layer.succeed(ProcessRunner.ProcessRunner, { run: runCanary })),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.UserId, UID),
+          Effect.provideService(HostProcess.ExecutablePath, NodePath.join(canaryDir, "noli")),
+          Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin:/bin" }),
+        );
+
+        const canaryUnitPath = NodePath.join(
+          home,
+          ".config",
+          "systemd",
+          "user",
+          "noli-canary.service",
+        );
+        expect(linuxCanary.unitPath).toBe(canaryUnitPath);
+        expect(NodeFS.readFileSync(unitPath(home), "utf8")).toBe(stableUnitBefore);
+        const canaryUnit = NodeFS.readFileSync(canaryUnitPath, "utf8");
+        expect(canaryUnit).toContain(`# ${canaryIdentity.serviceManagedMarker}`);
+        expect(canaryUnit).toContain("\nDescription=Noli (Canary) server\n");
+        expect(canaryUnit).toContain("\nExecStart=%h/.local/lib/noli-canary/current/noli serve\n");
+        expect(canaryCalls).toEqual([
+          ["systemctl", "--user", "daemon-reload"],
+          ["systemctl", "--user", "enable", "--now", "noli-canary.service"],
+        ]);
+
+        const macCanary = yield* UserService.UserService.pipe(
+          Effect.flatMap((s) => s.install),
+          Effect.provide(
+            UserService.layerWith({ identity: canaryIdentity }).pipe(
+              Layer.provide(Layer.succeed(ProcessRunner.ProcessRunner, { run: runCanary })),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.UserId, UID),
+          Effect.provideService(HostProcess.ExecutablePath, NodePath.join(canaryDir, "noli")),
+          Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin:/bin" }),
+        );
+
+        const canaryPlistPath = NodePath.join(
+          home,
+          "Library",
+          "LaunchAgents",
+          "codes.noli.canary.server.plist",
+        );
+        expect(macCanary.unitPath).toBe(canaryPlistPath);
+        const plist = NodeFS.readFileSync(canaryPlistPath, "utf8");
+        expect(plist).toContain(`<!-- ${canaryIdentity.serviceManagedMarker} -->`);
+        expect(plist).toContain("<string>codes.noli.canary.server</string>");
+        expect(plist).toContain(".local/lib/noli-canary/current/noli</string>");
+        expect(plist).toContain("Library/Logs/codes.noli.canary.server.log</string>");
+        expect(NodeFS.existsSync(plistPath(home))).toBe(false);
+      }),
   );
 });

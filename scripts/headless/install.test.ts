@@ -82,4 +82,56 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("headless insta
       await NodeFSP.rm(root, { recursive: true, force: true });
     }
   });
+
+  it("installs Canary side-by-side without touching an existing Stable install", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "noli-install-canary-"));
+    try {
+      const home = NodePath.join(root, "home");
+      const stableLib = NodePath.join(home, ".local/lib/noli");
+      const canaryLib = NodePath.join(home, ".local/lib/noli-canary");
+      expect(install(await makePackage(root, "1.2.0"), home).status).toBe(0);
+      for (const version of [
+        "1.2.0-canary.20261221.1",
+        "1.2.0-canary.20261221.2",
+        "1.2.0-canary.20261221.3",
+      ]) {
+        expect(install(await makePackage(root, version), home).status).toBe(0);
+      }
+
+      // Stable layout is completely untouched.
+      expect(await NodeFSP.readlink(NodePath.join(stableLib, "current"))).toBe("1.2.0");
+      expect(await NodeFSP.readlink(NodePath.join(home, ".local/bin/noli"))).toBe(
+        "../lib/noli/current/noli",
+      );
+      expect((await NodeFSP.readdir(stableLib)).toSorted()).toEqual(["1.2.0", "current"]);
+
+      // Canary uses its own lib folder, current link, and bin command while keeping `noli v<version>`.
+      expect(await NodeFSP.readlink(NodePath.join(canaryLib, "current"))).toBe(
+        "1.2.0-canary.20261221.3",
+      );
+      expect(await NodeFSP.readlink(NodePath.join(home, ".local/bin/noli-canary"))).toBe(
+        "../lib/noli-canary/current/noli",
+      );
+      expect((await NodeFSP.readdir(canaryLib)).toSorted()).toEqual([
+        "1.2.0-canary.20261221.2",
+        "1.2.0-canary.20261221.3",
+        "current",
+      ]);
+      const run = NodeChildProcess.spawnSync(NodePath.join(home, ".local/bin/noli-canary"), {
+        encoding: "utf8",
+      });
+      expect(run.stdout.trim()).toBe("noli v1.2.0-canary.20261221.3");
+
+      // Malformed Canary-like versions do not route into Canary's isolated directories.
+      expect(install(await makePackage(root, "1.2-canary.20261221.1"), home).status).toBe(0);
+      expect(await NodeFSP.readlink(NodePath.join(canaryLib, "current"))).toBe(
+        "1.2.0-canary.20261221.3",
+      );
+      expect(await NodeFSP.readlink(NodePath.join(stableLib, "current"))).toBe(
+        "1.2-canary.20261221.1",
+      );
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
 });

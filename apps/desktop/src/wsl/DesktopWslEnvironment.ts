@@ -278,10 +278,103 @@ export const WSL_RUNTIME_CURRENT_LINK = "current";
 
 const sanitizeWslRuntimeId = (value: string): string => value.replace(/[^A-Za-z0-9._-]/g, "_");
 
-const runtimeParentAssignment = (noliHome: string | null): string =>
-  noliHome === null
-    ? 'runtime_parent="$HOME/.noli/wsl-runtime"'
-    : `runtime_parent=${shellQuote(`${noliHome}/wsl-runtime`)}`;
+/**
+ * Pure-POSIX shell functions that canonicalize a path (resolving symlinked ancestors and
+ * nonexistent leaf segments) and fail closed if canonicalization fails or targets `$HOME/.noli`.
+ */
+export const buildCanaryStandardHomeGuardShell = (): string =>
+  [
+    "noli_canonicalize() {",
+    "  target=$1",
+    '  [ -n "$target" ] || return 1',
+    '  case "$target" in',
+    "    /*) ;;",
+    "    *)",
+    "      cwd=$(pwd -P 2>/dev/null) || return 1",
+    '      target="$cwd/$target"',
+    "      ;;",
+    "  esac",
+    '  while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do',
+    "    target=${target%/}",
+    "  done",
+    "  if command -v realpath >/dev/null 2>&1; then",
+    '    if resolved=$(realpath -m -- "$target" 2>/dev/null) && [ -n "$resolved" ]; then',
+    "      printf '%s\\n' \"$resolved\"",
+    "      return 0",
+    "    fi",
+    "  fi",
+    "  cur=$target",
+    '  tail=""',
+    '  while [ ! -d "$cur" ]; do',
+    '    if [ -L "$cur" ]; then',
+    "      if command -v readlink >/dev/null 2>&1; then",
+    '        if link=$(readlink -f -- "$cur" 2>/dev/null) && [ -n "$link" ]; then',
+    '          case "$link" in',
+    "            /) printf '/%s\\n' \"${tail#/}\" ;;",
+    '            *) printf \'%s%s\\n\' "${link%/}" "$tail" ;;',
+    "          esac",
+    "          return 0",
+    "        fi",
+    "      fi",
+    "      return 1",
+    "    fi",
+    '    case "$cur" in',
+    "      /) break ;;",
+    "    esac",
+    "    base=${cur##*/}",
+    "    parent=${cur%/*}",
+    '    [ -n "$parent" ] || parent=/',
+    '    if [ "$base" = ".." ]; then',
+    "      return 1",
+    '    elif [ -n "$base" ] && [ "$base" != "." ]; then',
+    '      tail="/$base$tail"',
+    "    fi",
+    "    cur=$parent",
+    "  done",
+    '  [ -d "$cur" ] || return 1',
+    "  resolved=$(CDPATH='' cd -P -- \"$cur\" 2>/dev/null && pwd -P) || return 1",
+    '  case "$resolved" in',
+    "    /) printf '/%s\\n' \"${tail#/}\" ;;",
+    '    *) printf \'%s%s\\n\' "$resolved" "$tail" ;;',
+    "  esac",
+    "}",
+    "noli_refuse_standard_home() {",
+    '  [ -n "${HOME:-}" ] || {',
+    "    printf 'Noli (Canary) cannot verify its WSL home path without HOME; refusing to continue.\\n' >&2",
+    "    exit 1",
+    "  }",
+    '  standard_home=$(noli_canonicalize "$HOME/.noli") || {',
+    "    printf 'Noli (Canary) could not verify the standard Noli home path; refusing to continue.\\n' >&2",
+    "    exit 1",
+    "  }",
+    '  resolved_target=$(noli_canonicalize "$1") || {',
+    "    printf 'Noli (Canary) could not verify its WSL path (%s); refusing to continue.\\n' \"$1\" >&2",
+    "    exit 1",
+    "  }",
+    '  case "$resolved_target" in',
+    '    "$standard_home"|"$standard_home"/*)',
+    "      printf 'Noli (Canary) refuses to touch the standard Noli home (%s)\\n' \"$standard_home\" >&2",
+    "      exit 1",
+    "      ;;",
+    "  esac",
+    "}",
+  ].join("\n");
+
+const runtimeParentAssignment = (
+  noliHome: string | null,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
+): string => {
+  const assign =
+    noliHome === null
+      ? `runtime_parent="$HOME/${homeDirName}/wsl-runtime"`
+      : `runtime_parent=${shellQuote(`${noliHome}/wsl-runtime`)}`;
+  if (homeDirName !== ".noli-canary") return assign;
+  return [
+    assign,
+    buildCanaryStandardHomeGuardShell(),
+    'noli_refuse_standard_home "$runtime_parent"',
+  ].join("\n");
+};
 
 // A null archive path asks for a staging directory to copy the archive into, unless the cache is ready.
 export const buildWslRuntimeInstallScript = (
@@ -289,14 +382,19 @@ export const buildWslRuntimeInstallScript = (
   runtimeId: string,
   archiveSha256: string,
   noliHome: string | null,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
 ): string => {
   const safeRuntimeId = sanitizeWslRuntimeId(runtimeId);
+  const isCanary = homeDirName === ".noli-canary";
   const readyCheck = [
     "set -eu",
-    runtimeParentAssignment(noliHome),
+    runtimeParentAssignment(noliHome, homeDirName),
     `runtime_root="$runtime_parent/${safeRuntimeId}"`,
     `ready_marker="$runtime_root/${WSL_RUNTIME_READY_MARKER}"`,
     "runtime_entry_runs() {",
+    ...(isCanary
+      ? ['  noli_refuse_standard_home "$1"', '  noli_refuse_standard_home "$1/noli"']
+      : []),
     '  [ -x "$1/noli" ] && "$1/noli" --version >/dev/null',
     "}",
     // Hash the entry to detect a swapped or partially written executable, even if it still runs.
@@ -311,6 +409,12 @@ export const buildWslRuntimeInstallScript = (
     '    [ "$recorded_entry_digest" = "$(runtime_server_entry_digest "$runtime_root")" ]',
     "}",
     "select_runtime() {",
+    ...(isCanary
+      ? [
+          '  noli_refuse_standard_home "$runtime_root"',
+          `  noli_refuse_standard_home "$runtime_root/${WSL_RUNTIME_SELECTED_MARKER}"`,
+        ]
+      : []),
     `  touch "$runtime_root/${WSL_RUNTIME_SELECTED_MARKER}"`,
     // A failed link only leaves the noli command on the runtime before; startup goes on.
     `  ln -sfn ${shellQuote(safeRuntimeId)} "$runtime_parent/.current.tmp.$$" &&`,
@@ -319,8 +423,15 @@ export const buildWslRuntimeInstallScript = (
     'mkdir -p "$runtime_parent"',
     `runtime_lock="$runtime_parent/.${safeRuntimeId}.install.lock"`,
     "trap 'exit 1' HUP INT TERM",
+    ...(isCanary ? ['noli_refuse_standard_home "$runtime_lock"'] : []),
     'exec 9> "$runtime_lock"',
     "flock -x 9",
+    ...(isCanary
+      ? [
+          'noli_refuse_standard_home "$runtime_root"',
+          'noli_refuse_standard_home "$runtime_root/noli"',
+        ]
+      : []),
     "if runtime_is_ready; then",
     "  select_runtime",
     `  printf 'runtimeRoot:%s\\n' "$runtime_root"`,
@@ -395,15 +506,21 @@ export const buildWslRuntimeInstallScript = (
 // Two hours exceeds cold-install time while bounding orphan retention.
 const ORPHANED_RUNTIME_SCRATCH_MAX_AGE_MINUTES = 120;
 
-export const buildWslRuntimePruneScript = (runtimeId: string, noliHome: string | null): string => {
+export const buildWslRuntimePruneScript = (
+  runtimeId: string,
+  noliHome: string | null,
+  homeDirName: ".noli" | ".noli-canary" = ".noli",
+): string => {
   const safeRuntimeId = sanitizeWslRuntimeId(runtimeId);
+  const isCanary = homeDirName === ".noli-canary";
   return [
     "set -eu",
-    runtimeParentAssignment(noliHome),
+    runtimeParentAssignment(noliHome, homeDirName),
     `current_runtime="$runtime_parent/${safeRuntimeId}"`,
     '[ -d "$runtime_parent" ] || exit 0',
     // Serialize pruning so backends cannot select and delete different previous caches.
     'prune_lock="$runtime_parent/.prune.lock"',
+    ...(isCanary ? ['noli_refuse_standard_home "$prune_lock"'] : []),
     'exec 8> "$prune_lock"',
     "flock -x 8",
     // Without /proc, retention cannot distinguish caches used by live backends.
@@ -414,6 +531,7 @@ export const buildWslRuntimePruneScript = (runtimeId: string, noliHome: string |
     'previous_runtime=""',
     'for candidate in "$runtime_parent"/sha256-*; do',
     '  [ -d "$candidate" ] || continue',
+    ...(isCanary ? ['  noli_refuse_standard_home "$candidate"'] : []),
     '  [ "$candidate" != "$current_runtime" ] || continue',
     `  [ -f "$candidate/${WSL_RUNTIME_READY_MARKER}" ] || continue`,
     '  if [ -z "$previous_runtime" ] || [ "$candidate" -nt "$previous_runtime" ]; then',
@@ -422,11 +540,13 @@ export const buildWslRuntimePruneScript = (runtimeId: string, noliHome: string |
     "done",
     'for candidate in "$runtime_parent"/sha256-*; do',
     '  [ -d "$candidate" ] || continue',
+    ...(isCanary ? ['  noli_refuse_standard_home "$candidate"'] : []),
     '  [ "$candidate" != "$current_runtime" ] || continue',
     '  [ "$candidate" != "$previous_runtime" ] || continue',
     '  ! runtime_in_use "$candidate" || continue',
     "  candidate_name=${candidate##*/}",
     '  candidate_lock="$runtime_parent/.${candidate_name}.install.lock"',
+    ...(isCanary ? ['  noli_refuse_standard_home "$candidate_lock"'] : []),
     '  exec 9> "$candidate_lock"',
     "  flock -n 9 || continue",
     `  selected_marker="$candidate/${WSL_RUNTIME_SELECTED_MARKER}"`,
@@ -439,6 +559,7 @@ export const buildWslRuntimePruneScript = (runtimeId: string, noliHome: string |
     "done",
     'for scratch in "$runtime_parent"/.*.tmp.* "$runtime_parent"/.*.stale.*; do',
     '  [ -d "$scratch" ] || continue',
+    ...(isCanary ? ['  noli_refuse_standard_home "$scratch"'] : []),
     `  find "$scratch" -maxdepth 0 -mmin +${String(ORPHANED_RUNTIME_SCRATCH_MAX_AGE_MINUTES)} -print -quit | grep -q . || continue`,
     '  rm -rf -- "$scratch"',
     "done",
@@ -465,15 +586,17 @@ const formatNodePtyProbeFailureReason = (exitCode: number): string | null =>
 
 // Capture login-shell PATH because the server launches provider CLIs by name.
 const RESOLVED_PATH_LINE = `printf 'resolvedPath:%s\\n' "$PATH"`;
-// wsl.exe --exec skips the profile, so the server only sees a profile-exported NOLI_HOME if passed on.
-const NOLI_HOME_LINE = `printf 'noliHome:%s\\n' "\${NOLI_HOME:-}"`;
+// wsl.exe --exec skips the profile, so the server only sees a profile-exported home variable if passed on.
+const noliHomeLine = (homeEnvVar: "NOLI_HOME" | "NOLI_CANARY_HOME" = "NOLI_HOME") =>
+  `printf 'noliHome:%s\\n' "\${${homeEnvVar}:-}"`;
 
 const NODE_PTY_PROBE_SCRIPT = (
   linuxServerDir: string,
+  homeEnvVar: "NOLI_HOME" | "NOLI_CANARY_HOME" = "NOLI_HOME",
 ) => `printf 'nodePath:%s\\n' "$(command -v node 2>/dev/null)"
 printf 'nodeVersion:%s\\n' "$(node -p 'process.versions.node' 2>/dev/null)"
 ${RESOLVED_PATH_LINE}
-${NOLI_HOME_LINE}
+${noliHomeLine(homeEnvVar)}
 cd ${shellQuote(linuxServerDir)} && node <<'NODE' >/dev/null 2>&1
 // The WSL Node can't read inside app.asar, so confirm what the server needs is
 // unpacked on the real filesystem before reporting the backend healthy. Exit 3
@@ -501,8 +624,10 @@ NODE`;
 
 // Resolve version-managed Node for providers without making runtime readiness depend on it.
 // The install script already ran the staged noli, so running it again here only adds a second startup.
-export const buildWslRuntimeProbeScript = () =>
-  `bash -lc ${shellQuote(`${buildWslNodeEnvPreamble()}${RESOLVED_PATH_LINE}\n${NOLI_HOME_LINE}`)} 2>/dev/null || ${RESOLVED_PATH_LINE}`;
+export const buildWslRuntimeProbeScript = (
+  homeEnvVar: "NOLI_HOME" | "NOLI_CANARY_HOME" = "NOLI_HOME",
+) =>
+  `bash -lc ${shellQuote(`${buildWslNodeEnvPreamble()}${RESOLVED_PATH_LINE}\n${noliHomeLine(homeEnvVar)}`)} 2>/dev/null || ${RESOLVED_PATH_LINE}`;
 
 const TOOLCHAIN_CHECK_SCRIPT = [
   "for tool in node make g++ python3; do",
@@ -619,8 +744,9 @@ const formatMissingToolsReason = (
 
 const probeWslRuntimeImpl = Effect.fn("DesktopWslEnvironment.probeWslRuntimeImpl")(function* (
   distro: string | null,
+  homeEnvVar: "NOLI_HOME" | "NOLI_CANARY_HOME" = "NOLI_HOME",
 ): Effect.fn.Return<ProbeWslRuntimeResult, never, ChildProcessSpawner.ChildProcessSpawner> {
-  const probe = yield* runWslShell(distro, buildWslRuntimeProbeScript(), PROBE_TIMEOUT, {
+  const probe = yield* runWslShell(distro, buildWslRuntimeProbeScript(homeEnvVar), PROBE_TIMEOUT, {
     resolveNode: false,
   });
   const transportFailureReason = formatWslShellTransportFailureReason(
@@ -648,6 +774,7 @@ const ensureNodePtyImpl = Effect.fn("DesktopWslEnvironment.ensureNodePtyImpl")(f
   distro: string | null,
   linuxRepoRoot: string,
   options: EnsureWslNodePtyOptions = {},
+  homeEnvVar: "NOLI_HOME" | "NOLI_CANARY_HOME" = "NOLI_HOME",
 ): Effect.fn.Return<EnsureWslNodePtyResult, never, ChildProcessSpawner.ChildProcessSpawner> {
   // node-pty lives in the apps/server workspace's node_modules; resolve from
   // there rather than the monorepo root, where Bun's hoist layout omits it.
@@ -655,7 +782,7 @@ const ensureNodePtyImpl = Effect.fn("DesktopWslEnvironment.ensureNodePtyImpl")(f
 
   const probe = yield* runWslShell(
     distro,
-    NODE_PTY_PROBE_SCRIPT(linuxServerDir),
+    NODE_PTY_PROBE_SCRIPT(linuxServerDir, homeEnvVar),
     PROBE_TIMEOUT,
     options,
   );
@@ -824,10 +951,17 @@ const runWslRuntimeInstall = Effect.fn("desktop.wsl.runRuntimeInstall")(function
   archive: WslRuntimeArchive,
   noliHome: string | null,
   linuxArchivePath: string | null,
+  homeDirName: ".noli" | ".noli-canary",
 ): Effect.fn.Return<WslRuntimeInstallOutcome, never, ChildProcessSpawner.ChildProcessSpawner> {
   const install = yield* runWslShell(
     distro,
-    buildWslRuntimeInstallScript(linuxArchivePath, archive.runtimeId, archive.sha256, noliHome),
+    buildWslRuntimeInstallScript(
+      linuxArchivePath,
+      archive.runtimeId,
+      archive.sha256,
+      noliHome,
+      homeDirName,
+    ),
     RUNTIME_INSTALL_TIMEOUT,
     { resolveNode: false },
   );
@@ -867,8 +1001,9 @@ const installWslRuntimeFromHostCopy = Effect.fn("desktop.wsl.installRuntimeFromH
     archive: WslRuntimeArchive,
     noliHome: string | null,
     archiveBytes: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
+    homeDirName: ".noli" | ".noli-canary",
   ): Effect.fn.Return<PrepareWslRuntimeResult, never, ChildProcessSpawner.ChildProcessSpawner> {
-    const staged = yield* runWslRuntimeInstall(distro, archive, noliHome, null);
+    const staged = yield* runWslRuntimeInstall(distro, archive, noliHome, null, homeDirName);
     if (!staged.ok || parseWslRuntimeRoot(staged.stdout) !== null) {
       return toPrepareWslRuntimeResult(staged);
     }
@@ -910,7 +1045,7 @@ const installWslRuntimeFromHostCopy = Effect.fn("desktop.wsl.installRuntimeFromH
         } as const;
       }
       return toPrepareWslRuntimeResult(
-        yield* runWslRuntimeInstall(distro, archive, noliHome, linuxArchivePath),
+        yield* runWslRuntimeInstall(distro, archive, noliHome, linuxArchivePath, homeDirName),
       );
     });
 
@@ -932,6 +1067,7 @@ const prepareWslRuntimeImpl = Effect.fn("desktop.wsl.prepareRuntimeImpl")(functi
     distro: string | null,
     windowsPath: string,
   ) => Effect.Effect<Option.Option<string>, Cause.TimeoutError>,
+  homeDirName: ".noli" | ".noli-canary",
 ): Effect.fn.Return<
   PrepareWslRuntimeResult,
   never,
@@ -947,10 +1083,11 @@ const prepareWslRuntimeImpl = Effect.fn("desktop.wsl.prepareRuntimeImpl")(functi
       archive,
       noliHome,
       fileSystem.stream(archive.windowsPath),
+      homeDirName,
     );
   }
   return toPrepareWslRuntimeResult(
-    yield* runWslRuntimeInstall(distro, archive, noliHome, linuxArchivePath.value),
+    yield* runWslRuntimeInstall(distro, archive, noliHome, linuxArchivePath.value, homeDirName),
   );
 });
 
@@ -958,10 +1095,11 @@ const pruneWslRuntimesImpl = Effect.fn("desktop.wsl.pruneRuntimesImpl")(function
   distro: string | null,
   runtimeId: string,
   noliHome: string | null,
+  homeDirName: ".noli" | ".noli-canary",
 ): Effect.fn.Return<void, never, ChildProcessSpawner.ChildProcessSpawner> {
   const result = yield* runWslShell(
     distro,
-    buildWslRuntimePruneScript(runtimeId, noliHome),
+    buildWslRuntimePruneScript(runtimeId, noliHome, homeDirName),
     RUNTIME_PRUNE_TIMEOUT,
     { resolveNode: false },
   );
@@ -1399,20 +1537,28 @@ export const layer = Layer.effect(
       getUserHome,
       prepareRuntime: Effect.fn("desktop.wsl.prepareRuntime")(function (distro, archive, noliHome) {
         return provideSpawner(
-          prepareWslRuntimeImpl(distro, archive, noliHome, windowsToWslPath).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-          ),
+          prepareWslRuntimeImpl(
+            distro,
+            archive,
+            noliHome,
+            windowsToWslPath,
+            environment.identity.homeDirName,
+          ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)),
         );
       }),
       pruneRuntimes: Effect.fn("desktop.wsl.pruneRuntimes")(function (distro, runtimeId, noliHome) {
-        return provideSpawner(pruneWslRuntimesImpl(distro, runtimeId, noliHome));
+        return provideSpawner(
+          pruneWslRuntimesImpl(distro, runtimeId, noliHome, environment.identity.homeDirName),
+        );
       }),
       probeRuntime: Effect.fn("desktop.wsl.probeRuntime")(function (distro) {
-        return provideSpawner(probeWslRuntimeImpl(distro));
+        return provideSpawner(probeWslRuntimeImpl(distro, environment.identity.homeEnvVar));
       }),
       ensureNodePty: Effect.fn("desktop.wsl.ensureNodePty")(
         function (distro, linuxAppRoot, options) {
-          return provideSpawner(ensureNodePtyImpl(distro, linuxAppRoot, options));
+          return provideSpawner(
+            ensureNodePtyImpl(distro, linuxAppRoot, options, environment.identity.homeEnvVar),
+          );
         },
       ),
     });

@@ -25,7 +25,9 @@ import * as OtelEnvironment from "@noli/shared/otelEnvironment";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@noli/shared/HostProcess";
-import { deriveServerPaths } from "../config.ts";
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
+import { defaultPortForVersion, deriveServerPaths } from "../config.ts";
+import { resolveBaseDir } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { resolveServerConfig } from "./config.ts";
@@ -568,6 +570,42 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         });
         expect(resolved.otlpLogsVariable).toBeUndefined();
         expect(resolved.meshHelperPath).toBe("/opt/noli/resources/mesh/noli-mesh");
+      }),
+  );
+
+  it.effect(
+    "resolves Canary baseDir under ~/.noli-canary, refuses ~/.noli (including via symlinks), and defaults to port 3774",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fakeHome = yield* fs.makeTempDirectoryScoped({ prefix: "noli-canary-home-" });
+        const standardHome = path.join(fakeHome, ".noli");
+        yield* fs.makeDirectory(standardHome, { recursive: true });
+        const symlinkToStandard = path.join(fakeHome, "link-to-standard");
+        yield* fs.symlink(standardHome, symlinkToStandard);
+        const canary = installIdentityForProfile("canary");
+
+        const resolvedDefault = yield* resolveBaseDir(undefined, canary).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, fakeHome),
+        );
+        expect(resolvedDefault).toBe(path.join(fakeHome, ".noli-canary"));
+
+        const directCollision = yield* resolveBaseDir(standardHome, canary).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, fakeHome),
+          Effect.flip,
+        );
+        expect(directCollision._tag).toBe("CanaryDefaultHomeCollisionError");
+
+        const symlinkCollision = yield* resolveBaseDir(
+          path.join(symlinkToStandard, "nonexistent-leaf"),
+          canary,
+        ).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome), Effect.flip);
+        expect(symlinkCollision._tag).toBe("CanaryDefaultHomeCollisionError");
+
+        expect(defaultPortForVersion("0.2.6")).toBe(3773);
+        expect(defaultPortForVersion("0.2.6-nightly.20261221.1")).toBe(3773);
+        expect(defaultPortForVersion("0.2.6-canary.20261221.1")).toBe(3774);
       }),
   );
 });

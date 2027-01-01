@@ -9,7 +9,6 @@ import * as NodePath from "node:path";
 
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { configuredFeed, qualificationFeed, type UpdateFeed } from "@noli/shared/updateFeed";
-import { PRODUCTION_PUBLIC_KEY } from "@noli/shared/updateManifest";
 import * as Effect from "effect/Effect";
 
 import {
@@ -45,7 +44,7 @@ async function serve(reply: (path: string, response: NodeHttp.ServerResponse) =>
   const feed = qualificationFeed(
     "1.0.0",
     { api: `${origin}/api`, web: `${origin}/web` },
-    PRODUCTION_PUBLIC_KEY,
+    "throwaway",
   );
   const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "noli-managed-fetch-"));
   cleanups.push(() => NodeFSP.rm(dir, { recursive: true, force: true }));

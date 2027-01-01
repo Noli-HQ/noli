@@ -1,8 +1,8 @@
 [
   {
     "file": "apps/desktop/src/main.ts",
-    "symbol": "DesktopLegacyNoliHome.findDesktopLegacyNoliHomeMarker, DesktopLegacyNoliHome.refuseLegacyNoliHome",
-    "purpose": "Refuse to start the desktop app on a Noli 0.1.x data directory"
+    "symbol": "DesktopLegacyNoliHome.findDesktopStartupHomeRefusal, DesktopLegacyNoliHome.refuseDesktopStartupHome",
+    "purpose": "Refuse to start the desktop app on a Noli 0.1.x data directory or Canary on Stable's ~/.noli"
   },
   {
     "file": "apps/server/src/os-jank.ts",

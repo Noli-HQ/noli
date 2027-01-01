@@ -1,12 +1,14 @@
-export type ReleaseChannel = "dev" | "stable" | "nightly" | "preview";
+export type ReleaseChannel = "dev" | "stable" | "nightly" | "canary" | "preview";
 
 // Desktop PR preview builds are labeled separately for local observability.
 export const releaseChannelOf = (version: string): ReleaseChannel =>
   /-nightly\.\d{8}\.\d+$/.test(version)
     ? "nightly"
-    : /-(?:pr\.\d+\.\d+|preview\.\d{8}\.\d+)$/.test(version)
-      ? "preview"
-      : "stable";
+    : /-canary\.\d{8}\.\d+$/.test(version)
+      ? "canary"
+      : /-(?:pr\.\d+\.\d+|preview\.\d{8}\.\d+)$/.test(version)
+        ? "preview"
+        : "stable";
 
 // Effect lets code attributes beat OTEL_RESOURCE_ATTRIBUTES, so the operator value is applied here.
 export const releaseResourceAttributes = (

@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { type CliShimTarget, renderCliShim } from "./DesktopCliShim.ts";
@@ -190,5 +191,50 @@ describe("renderCliShim", () => {
     );
     expect(bare).toEqual([]);
     expect(lines).toContain('set "NOLI_CLI_PATH=C:\\Users\\José\\.noli\\bin\\noli.cmd"');
+  });
+
+  it("isolates Canary POSIX and Windows shims with NOLI_CANARY_HOME and distinct markers", () => {
+    const canary = installIdentityForProfile("canary");
+    const root = tempRoot();
+    const app = NodePath.join(root, "app");
+    writeExecutable(
+      app,
+      '#!/bin/sh\necho "cli=$NOLI_CANARY_CLI_PATH home=$NOLI_CANARY_HOME std_home=$NOLI_HOME"\nexit 0\n',
+    );
+    const shim = NodePath.join(root, "bin", canary.cliCommand);
+    const posixScript = renderCliShim({
+      target: { kind: "direct", executable: app, entry: "/bin.mjs" },
+      shimPath: shim,
+      noliHome: `${root}/canary-home`,
+      marker: canary.cliShimMarker,
+      homeEnvVar: canary.homeEnvVar,
+      cliPathEnvVar: canary.cliPathEnvVar,
+    });
+    expect(posixScript).toContain(canary.cliShimMarker);
+    expect(posixScript).not.toContain(installIdentityForProfile("standard").cliShimMarker);
+    writeExecutable(shim, posixScript);
+    const result = run(shim, [], { NOLI_HOME: "/data/production" });
+    expect(result.stdout).toContain(`cli=${shim}`);
+    expect(result.stdout).toContain(`home=${root}/canary-home`);
+
+    const winScript = renderCliShim({
+      target: {
+        kind: "windows",
+        executable: "C:\\Apps\\Noli (Canary).exe",
+        entry: "C:\\Apps\\server.asar\\bin.mjs",
+      },
+      shimPath: "C:\\Users\\me\\.noli-canary\\bin\\noli-canary.cmd",
+      noliHome: "C:\\Users\\me\\.noli-canary",
+      marker: canary.cliShimMarker,
+      homeEnvVar: canary.homeEnvVar,
+      cliPathEnvVar: canary.cliPathEnvVar,
+    });
+    expect(winScript).toContain(canary.cliShimMarker);
+    expect(winScript).toContain(
+      'set "NOLI_CANARY_CLI_PATH=C:\\Users\\me\\.noli-canary\\bin\\noli-canary.cmd"',
+    );
+    expect(winScript).toContain(
+      'if not defined NOLI_CANARY_HOME set "NOLI_CANARY_HOME=C:\\Users\\me\\.noli-canary"',
+    );
   });
 });

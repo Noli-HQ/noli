@@ -70,3 +70,30 @@ export const resolveSymlinkTarget = Effect.fn("symlink.resolveSymlinkTarget")(fu
     pathOrDescriptor: filePath,
   });
 });
+
+/**
+ * Resolves `targetPath` to a canonical path even when its final segment or terminal symlink target
+ * does not exist yet: follows terminal symlink chains via `resolveSymlinkTarget`, then resolves the
+ * deepest existing ancestor via `FileSystem.realPath`.
+ */
+export const resolveCanonicalPathEffect = Effect.fn("symlink.resolveCanonicalPath")(function* (
+  targetPath: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const followed = yield* resolveSymlinkTarget(targetPath);
+  let current = path.resolve(followed);
+  const tail: Array<string> = [];
+  for (;;) {
+    const resolved = yield* fs.realPath(current).pipe(Effect.option);
+    if (Option.isSome(resolved)) {
+      return tail.length === 0 ? resolved.value : path.join(resolved.value, ...tail.reverse());
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return tail.length === 0 ? current : path.join(current, ...tail.reverse());
+    }
+    tail.push(path.basename(current));
+    current = parent;
+  }
+});

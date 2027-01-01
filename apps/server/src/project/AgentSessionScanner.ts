@@ -1011,7 +1011,8 @@ function isNoliManagedWorktree(
   const normalized = normalizeForWorktreeMatch(candidatePath, caseFold);
   return (
     normalized.startsWith(normalizeForWorktreeMatch(worktreesDir, caseFold)) ||
-    normalized.includes("/.noli/worktrees/")
+    normalized.includes("/.noli/worktrees/") ||
+    normalized.includes("/.noli-canary/worktrees/")
   );
 }
 

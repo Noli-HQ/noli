@@ -15,15 +15,18 @@ import {
   evaluateRelease,
   type FeedBases,
   feedUrls,
+  isCanaryPublicKey,
+  isNightlyPublicKey,
+  isProductionPublicKey,
   MAX_MANIFEST_BYTES,
   MAX_RELEASE_JSON_BYTES,
   type NewerRelease,
-  NIGHTLY_PUBLIC_KEY,
   parseGithubRelease,
   parseGithubReleases,
   parseManifest,
+  pickCanaryRelease,
   pickNightlyRelease,
-  PRODUCTION_PUBLIC_KEY,
+  publicKeyForChannel,
   selectPayload,
   type UpdateChannel,
   updateChannelOf,
@@ -189,6 +192,16 @@ export function qualificationFeed(
 ): UpdateFeed {
   const port = loopbackPort(bases.api);
   if (port === null || port !== loopbackPort(bases.web)) throw feedError("qualification_origin");
+  if (
+    isProductionPublicKey(publicKey) ||
+    isNightlyPublicKey(publicKey) ||
+    isCanaryPublicKey(publicKey)
+  ) {
+    throw new UpdateManifestError({
+      code: "public_key",
+      message: "Qualification feeds must use a throwaway public key, not a pinned release key.",
+    });
+  }
   return {
     bases,
     channel,
@@ -200,12 +213,14 @@ export function qualificationFeed(
 
 /**
  * The production feed for the running build's channel, or the qualification feed when explicitly
- * enabled. A QA build (`X.Y.Z-nightly.YYYYMMDD.N`) updates only from signed QA builds.
+ * enabled. Nightly (`X.Y.Z-nightly.YYYYMMDD.N`) and Canary (`X.Y.Z-canary.YYYYMMDD.N`) builds
+ * update only from signed releases on their own channel.
  */
 export function configuredFeed(
   currentVersion: string,
   env: Readonly<Record<string, string | undefined>>,
 ): UpdateFeed {
+  const channel = updateChannelOf(currentVersion);
   if (env.NOLI_UPDATE_QUALIFICATION === "1") {
     const api = env.NOLI_UPDATE_QUALIFICATION_API;
     const web = env.NOLI_UPDATE_QUALIFICATION_WEB;
@@ -213,13 +228,12 @@ export function configuredFeed(
     if (api === undefined || web === undefined || key === undefined) {
       throw feedError("qualification_incomplete");
     }
-    return qualificationFeed(currentVersion, { api, web }, key);
+    return qualificationFeed(currentVersion, { api, web }, key, channel);
   }
-  const channel = updateChannelOf(currentVersion);
   return {
     bases: DEFAULT_FEED_BASES,
     channel,
-    publicKey: channel === "nightly" ? NIGHTLY_PUBLIC_KEY : PRODUCTION_PUBLIC_KEY,
+    publicKey: publicKeyForChannel(channel),
     userAgent: `Noli/${currentVersion}`,
     qualificationPort: null,
   };
@@ -401,9 +415,13 @@ export async function discoverRelease(
   const github =
     feed.channel === "stable"
       ? parseGithubRelease(await feedRead(feed, urls.latestRelease, MAX_RELEASE_JSON_BYTES))
-      : pickNightlyRelease(
-          parseGithubReleases(await feedRead(feed, urls.releases, MAX_RELEASE_JSON_BYTES)),
-        );
+      : feed.channel === "canary"
+        ? pickCanaryRelease(
+            parseGithubReleases(await feedRead(feed, urls.releases, MAX_RELEASE_JSON_BYTES)),
+          )
+        : pickNightlyRelease(
+            parseGithubReleases(await feedRead(feed, urls.releases, MAX_RELEASE_JSON_BYTES)),
+          );
   if (github === null) return null;
   const release = evaluateRelease(github, currentVersion, feed.bases, feed.channel);
   if (release === null) return null;

@@ -14,9 +14,10 @@ export function resolveDesktopBaseDir(input: {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
   readonly noliHome: Option.Option<string>;
+  readonly homeDirName?: ".noli" | ".noli-canary";
 }): string {
   return Option.getOrElse(normalizeConfiguredBaseDir(input.noliHome), () =>
-    input.joinPath(input.homeDirectory, ".noli"),
+    input.joinPath(input.homeDirectory, input.homeDirName ?? ".noli"),
   );
 }
 

@@ -3,8 +3,12 @@
  * without its launcher, and the one that updates it. Task Scheduler keeps the task itself, so no
  * file of ours describes it.
  */
-export const windowsTaskName = (userSid: string) => `Noli server ${userSid}`;
-export const windowsUpdateTaskName = (userSid: string) => `Noli update ${userSid}`;
+export const windowsTaskName = (userSid: string, taskPrefix: "Noli" | "Noli Canary" = "Noli") =>
+  `${taskPrefix} server ${userSid}`;
+export const windowsUpdateTaskName = (
+  userSid: string,
+  taskPrefix: "Noli" | "Noli Canary" = "Noli",
+) => `${taskPrefix} update ${userSid}`;
 
 const escapeXmlText = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");

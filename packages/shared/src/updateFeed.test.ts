@@ -15,6 +15,7 @@ import {
   type UpdateFeed,
 } from "./updateFeed.ts";
 import {
+  CANARY_PUBLIC_KEY,
   DEFAULT_FEED_BASES,
   feedUrls,
   MANIFEST_ASSET,
@@ -63,7 +64,7 @@ async function serve(
     feed: qualificationFeed(
       "1.0.0",
       { api: `${origin}/api`, web: `${origin}/web` },
-      PRODUCTION_PUBLIC_KEY,
+      "throwaway",
       channel,
     ),
     seen,
@@ -126,10 +127,34 @@ describe("configuredFeed", () => {
     ).toMatchObject({ publicKey: "throwaway", qualificationPort: 4000 });
   });
 
-  it("gives a QA build the nightly channel and key, and any other build the stable ones", () => {
+  it("gives a QA build the nightly channel and key, a Canary build the canary ones, and any other build the stable ones", () => {
     expect(configuredFeed("2.0.0-nightly.20261221.4", {})).toMatchObject({
       channel: "nightly",
       publicKey: NIGHTLY_PUBLIC_KEY,
+    });
+    expect(configuredFeed("2.0.0-canary.20261221.4", {})).toMatchObject({
+      channel: "canary",
+      publicKey: CANARY_PUBLIC_KEY,
+    });
+    expect(
+      configuredFeed("2.0.0-canary.20261221.4", {
+        ...qualification,
+        NOLI_UPDATE_QUALIFICATION: "1",
+      }),
+    ).toMatchObject({
+      channel: "canary",
+      publicKey: "throwaway",
+      qualificationPort: 4000,
+    });
+    expect(
+      configuredFeed("2.0.0-nightly.20261221.4", {
+        ...qualification,
+        NOLI_UPDATE_QUALIFICATION: "1",
+      }),
+    ).toMatchObject({
+      channel: "nightly",
+      publicKey: "throwaway",
+      qualificationPort: 4000,
     });
     for (const version of ["2.0.0", "2.0.0-rc.1", "2.0.0-preview.20261221.4"]) {
       expect(configuredFeed(version, {})).toMatchObject({
@@ -153,6 +178,52 @@ describe("configuredFeed", () => {
         NOLI_UPDATE_QUALIFICATION_WEB: "http://127.0.0.1:4001/web",
       }),
     ).toThrow(expect.objectContaining({ code: "qualification_origin" }));
+  });
+
+  it("refuses any pinned release public key in qualification mode across all channels", () => {
+    const canaryKeyLine = Buffer.from(CANARY_PUBLIC_KEY, "base64").toString("utf8").split("\n")[1]!;
+    const rewrappedCanary = Buffer.from(
+      `untrusted comment: rewrapped\n${canaryKeyLine}\n`,
+    ).toString("base64");
+    const retaggedBytes = Buffer.from(canaryKeyLine, "base64");
+    retaggedBytes[1] = 0x44; // ED instead of Ed, same key ID + Ed25519 key material
+    const retaggedCanary = Buffer.from(
+      `untrusted comment: retagged\n${retaggedBytes.toString("base64")}\n`,
+    ).toString("base64");
+    for (const pinnedKey of [
+      PRODUCTION_PUBLIC_KEY,
+      NIGHTLY_PUBLIC_KEY,
+      CANARY_PUBLIC_KEY,
+      rewrappedCanary,
+      retaggedCanary,
+    ]) {
+      expect(() =>
+        qualificationFeed(
+          "1.0.0",
+          { api: "http://127.0.0.1:4000/api", web: "http://127.0.0.1:4000/web" },
+          pinnedKey,
+        ),
+      ).toThrow(expect.objectContaining({ code: "public_key" }));
+      for (const version of ["1.0.0", "1.0.0-nightly.20261221.1", "1.0.0-canary.20261221.1"]) {
+        expect(() =>
+          configuredFeed(version, {
+            ...qualification,
+            NOLI_UPDATE_QUALIFICATION: "1",
+            NOLI_UPDATE_QUALIFICATION_PUBKEY: pinnedKey,
+          }),
+        ).toThrow(expect.objectContaining({ code: "public_key" }));
+      }
+    }
+    const throwawayKey = Buffer.from(
+      `untrusted comment: minisign public key: 0011223344556677\n${Buffer.concat([Buffer.from("Ed"), Buffer.alloc(40, 7)]).toString("base64")}\n`,
+    ).toString("base64");
+    expect(
+      configuredFeed("1.0.0-canary.20261221.1", {
+        ...qualification,
+        NOLI_UPDATE_QUALIFICATION: "1",
+        NOLI_UPDATE_QUALIFICATION_PUBKEY: throwawayKey,
+      }),
+    ).toMatchObject({ channel: "canary", publicKey: throwawayKey, qualificationPort: 4000 });
   });
 });
 
@@ -268,6 +339,42 @@ describe("discoverRelease", () => {
       "/api/repos/Noli-HQ/noli/releases?per_page=100",
     ]);
     await expect(discoverRelease(feed, "2.0.0-nightly.20261221.10", null)).resolves.toBeNull();
+  });
+
+  it("finds a Canary install's update in the release list, ignoring stable and nightly releases", async () => {
+    const { feed, seen } = await serve((_, response) => {
+      const urls = feedUrls(feed.bases);
+      const release = (tag: string, prerelease: boolean, signed: boolean) => ({
+        tag_name: tag,
+        draft: false,
+        prerelease,
+        html_url: urls.releasePage(tag),
+        assets: signed
+          ? [
+              {
+                name: MANIFEST_ASSET,
+                size: 42,
+                state: "uploaded",
+                browser_download_url: urls.asset(tag, MANIFEST_ASSET),
+              },
+            ]
+          : [],
+      });
+      const body = JSON.stringify([
+        release("canary-2.0.0-canary.20261221.11", true, false),
+        release("v3.0.0", false, true),
+        release("qa-2.0.0-nightly.20261221.99", true, true),
+        release("canary-2.0.0-canary.20261221.10", true, true),
+        release("canary-2.0.0-canary.20261221.9", true, true),
+      ]);
+      response.writeHead(200, { "content-type": "application/json" }).end(body);
+    }, "canary");
+    const found = await discoverRelease(feed, "2.0.0-canary.20261220.1", null);
+    expect(found?.release.tag).toBe("canary-2.0.0-canary.20261221.10");
+    expect(seen.map((request) => request.path)).toEqual([
+      "/api/repos/Noli-HQ/noli/releases?per_page=100",
+    ]);
+    await expect(discoverRelease(feed, "2.0.0-canary.20261221.10", null)).resolves.toBeNull();
   });
 
   it("gives legacy darwin-x86_64-app installs a link-only offer while serving darwin-x86_64-macos13-app and other targets", async () => {

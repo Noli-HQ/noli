@@ -1,5 +1,8 @@
-import { MARKER } from "../app/DesktopCliShim.ts";
-import { WSL_RUNTIME_CURRENT_LINK } from "./DesktopWslEnvironment.ts";
+import { type InstallIdentity, installIdentityForProfile } from "@noli/shared/installIdentity";
+import {
+  buildCanaryStandardHomeGuardShell,
+  WSL_RUNTIME_CURRENT_LINK,
+} from "./DesktopWslEnvironment.ts";
 
 export type WslCliCommandAction = "state" | "install" | "uninstall";
 
@@ -16,28 +19,71 @@ const PATH_MARKER = "__NOLI_LOGIN_PATH__";
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 // The runtime folder changes with every app version, so the command follows the link the backend
-// moves at each start. It reads the same home the backend does: the login shell's NOLI_HOME, else ~/.noli.
-const LAUNCHER = [
-  "#!/bin/sh",
-  `# ${MARKER}`,
-  // Lets the CLI name this launcher, not the versioned runtime, in the commands it suggests.
-  'export NOLI_CLI_PATH="$0"',
-  // Exec the resolved folder: pruning keeps a runtime only while a process names its real path.
-  `runtime_dir=$(cd -P "\${NOLI_HOME:-$HOME/.noli}/wsl-runtime/${WSL_RUNTIME_CURRENT_LINK}" 2>/dev/null && pwd -P)`,
-  'runtime="$runtime_dir/noli"',
-  'if [ -z "$runtime_dir" ] || [ ! -x "$runtime" ]; then',
-  '  echo "Noli has not started its server in WSL yet. Open the app once to set up this command." >&2',
-  "  exit 127",
-  "fi",
-  'exec "$runtime" "$@"',
-  "",
-].join("\n");
+// moves at each start. It reads the same home the backend does: the login shell's configured home, else default.
+export const renderWslCliLauncher = (
+  identity: Pick<
+    InstallIdentity,
+    "isCanary" | "displayName" | "cliShimMarker" | "cliPathEnvVar" | "homeEnvVar" | "homeDirName"
+  >,
+) =>
+  identity.isCanary
+    ? [
+        "#!/bin/sh",
+        `# ${identity.cliShimMarker}`,
+        "unset NOLI_HOME NOLI_CLI_PATH",
+        // Lets the CLI name this launcher, not the versioned runtime, in the commands it suggests.
+        `export ${identity.cliPathEnvVar}="$0"`,
+        buildCanaryStandardHomeGuardShell(),
+        `configured_home="\${${identity.homeEnvVar}:-$HOME/${identity.homeDirName}}"`,
+        'noli_refuse_standard_home "$configured_home"',
+        // Exec the resolved folder: pruning keeps a runtime only while a process names its real path.
+        `runtime_dir=$(CDPATH='' cd -P -- "$configured_home/wsl-runtime/${WSL_RUNTIME_CURRENT_LINK}" 2>/dev/null && pwd -P)`,
+        'runtime="$runtime_dir/noli"',
+        'if [ -z "$runtime_dir" ] || [ ! -x "$runtime" ]; then',
+        `  echo "${identity.displayName} has not started its server in WSL yet. Open the app once to set up this command." >&2`,
+        "  exit 127",
+        "fi",
+        'noli_refuse_standard_home "$runtime_dir"',
+        'noli_refuse_standard_home "$runtime"',
+        'exec "$runtime" "$@"',
+        "",
+      ].join("\n")
+    : [
+        "#!/bin/sh",
+        `# ${identity.cliShimMarker}`,
+        // Lets the CLI name this launcher, not the versioned runtime, in the commands it suggests.
+        `export ${identity.cliPathEnvVar}="$0"`,
+        // Exec the resolved folder: pruning keeps a runtime only while a process names its real path.
+        `runtime_dir=$(cd -P "\${${identity.homeEnvVar}:-$HOME/${identity.homeDirName}}/wsl-runtime/${WSL_RUNTIME_CURRENT_LINK}" 2>/dev/null && pwd -P)`,
+        'runtime="$runtime_dir/noli"',
+        'if [ -z "$runtime_dir" ] || [ ! -x "$runtime" ]; then',
+        '  echo "Noli has not started its server in WSL yet. Open the app once to set up this command." >&2',
+        "  exit 127",
+        "fi",
+        'exec "$runtime" "$@"',
+        "",
+      ].join("\n");
 
 /** Runs inside the distro with `sh -s`; prints `field:value` lines for parseWslCliCommandReport. */
-export const buildWslCliCommandScript = (action: WslCliCommandAction) =>
-  [
+export const buildWslCliCommandScript = (
+  action: WslCliCommandAction,
+  identity: Pick<
+    InstallIdentity,
+    | "isCanary"
+    | "displayName"
+    | "cliCommand"
+    | "cliShimMarker"
+    | "cliPathEnvVar"
+    | "homeEnvVar"
+    | "homeDirName"
+  > = installIdentityForProfile("standard"),
+) => {
+  const command = identity.cliCommand;
+  const launcher = renderWslCliLauncher(identity);
+  return [
     "set -u",
-    `marker=${shellQuote(MARKER)}`,
+    `marker=${shellQuote(identity.cliShimMarker)}`,
+    `cmd=${shellQuote(command)}`,
     'local_bin="$HOME/.local/bin"',
     'home_bin="$HOME/bin"',
     // wsl.exe --exec skips the profile, and a new terminal runs it, so ask the login shell for PATH.
@@ -59,7 +105,7 @@ export const buildWslCliCommandScript = (action: WslCliCommandAction) =>
     '  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c <"$1")" -le 16384 ] && grep -qF -- "$marker" "$1"',
     "}",
     "installed_at() {",
-    '  for candidate in "$local_bin/noli" "$home_bin/noli"; do',
+    '  for candidate in "$local_bin/$cmd" "$home_bin/$cmd"; do',
     '    if is_ours "$candidate"; then printf \'%s\\n\' "$candidate"; return 0; fi',
     "  done",
     "}",
@@ -72,8 +118,8 @@ export const buildWslCliCommandScript = (action: WslCliCommandAction) =>
     "  IFS=:",
     "  set -f",
     "  for entry in $1; do",
-    '    if [ -n "$entry" ] && [ -f "$entry/noli" ] && [ -x "$entry/noli" ]; then',
-    "      IFS=$saved_ifs; set +f; printf '%s\\n' \"${entry%/}/noli\"; return 0",
+    '    if [ -n "$entry" ] && [ -f "$entry/$cmd" ] && [ -x "$entry/$cmd" ]; then',
+    "      IFS=$saved_ifs; set +f; printf '%s\\n' \"${entry%/}/$cmd\"; return 0",
     "    fi",
     "  done",
     "  IFS=$saved_ifs",
@@ -102,23 +148,23 @@ export const buildWslCliCommandScript = (action: WslCliCommandAction) =>
           "target=$(installed_at)",
           'first=$(first_t3 "$path")',
           'if [ -n "$first" ] && [ ! "$first" -ef "$target" ] && ! is_ours "$first"; then',
-          '  fail "Another noli at $first runs first in a new terminal. Remove it, then install again."',
+          `  fail "Another ${command} at $first runs first in a new terminal. Remove it, then install again."`,
           "fi",
-          // Prefer a folder a new terminal already searches; never replace a noli the app did not write.
+          // Prefer a folder a new terminal already searches; never replace a command the app did not write.
           'if [ -z "$target" ]; then',
           '  for dir in "$local_bin" "$home_bin"; do',
-          '    if on_path "$dir" "$path" && [ ! -e "$dir/noli" ] && [ ! -L "$dir/noli" ]; then target="$dir/noli"; break; fi',
+          '    if on_path "$dir" "$path" && [ ! -e "$dir/$cmd" ] && [ ! -L "$dir/$cmd" ]; then target="$dir/$cmd"; break; fi',
           "  done",
           "fi",
           'if [ -z "$target" ]; then',
           '  for dir in "$local_bin" "$home_bin"; do',
-          '    if [ ! -e "$dir/noli" ] && [ ! -L "$dir/noli" ]; then target="$dir/noli"; break; fi',
+          '    if [ ! -e "$dir/$cmd" ] && [ ! -L "$dir/$cmd" ]; then target="$dir/$cmd"; break; fi',
           "  done",
           "fi",
-          '[ -n "$target" ] || fail "Another noli command is already in ~/.local/bin and ~/bin."',
+          `[ -n "$target" ] || fail "Another ${command} command is already in ~/.local/bin and ~/bin."`,
           'staging="$target.$$.tmp"',
           'if ! { mkdir -p "${target%/*}" &&',
-          `  printf '%s' ${shellQuote(LAUNCHER)} >"$staging" &&`,
+          `  printf '%s' ${shellQuote(launcher)} >"$staging" &&`,
           '  chmod 755 "$staging" && mv -f "$staging" "$target"; }; then',
           '  rm -f "$staging"',
           '  fail "Could not write $target."',
@@ -126,7 +172,7 @@ export const buildWslCliCommandScript = (action: WslCliCommandAction) =>
         ]
       : action === "uninstall"
         ? [
-            'for candidate in "$local_bin/noli" "$home_bin/noli"; do',
+            'for candidate in "$local_bin/$cmd" "$home_bin/$cmd"; do',
             '  if is_ours "$candidate"; then rm -f "$candidate" || fail "Could not remove $candidate."; fi',
             "done",
           ]
@@ -134,6 +180,7 @@ export const buildWslCliCommandScript = (action: WslCliCommandAction) =>
     "report",
     "",
   ].join("\n");
+};
 
 export const parseWslCliCommandReport = (stdout: string): WslCliCommandReport => {
   const fields = new Map<string, string>();

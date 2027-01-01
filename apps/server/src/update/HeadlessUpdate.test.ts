@@ -10,6 +10,7 @@ import * as NodeZlib from "node:zlib";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { installIdentityForProfile } from "@noli/shared/installIdentity";
 import {
   feedUrls,
   MANIFEST_ASSET,
@@ -32,6 +33,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import * as HeadlessUpdate from "./HeadlessUpdate.ts";
+import { makeVersionFoldersFor } from "./VersionFolders.ts";
 
 const TAG = "v2.0.0";
 const ARCHIVE = targetAssetName("linux-x86_64-server", "2.0.0");
@@ -1029,5 +1031,160 @@ describe("HeadlessUpdate on Windows", () => {
         ["1.0.0", "update", "--yes", "--release", "2.0.0", "--base-dir", baseDir],
       ]);
     }),
+  );
+});
+
+describe("HeadlessUpdate Canary isolation and policy", () => {
+  const canaryIdentity = installIdentityForProfile("canary");
+  const canaryVersion = "1.0.0-canary.20261221.1";
+
+  it.effect(
+    "isolates Canary VersionFolders switchTo and prune from a populated Stable layout",
+    () =>
+      Effect.gen(function* () {
+        const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-vf-canary-"));
+        cleanups.push(() => NodeFS.rmSync(home, { recursive: true, force: true }));
+        const stableLib = NodePath.join(home, ".local", "lib", "noli");
+        const canaryLib = NodePath.join(home, ".local", "lib", "noli-canary");
+        installVersion(stableLib, "1.0.0");
+        installVersion(stableLib, "1.1.0");
+        NodeFS.symlinkSync("1.1.0", NodePath.join(stableLib, "current"));
+        installVersion(canaryLib, "1.0.0-canary.20261221.1");
+        installVersion(canaryLib, "1.0.0-canary.20261221.2");
+        installVersion(canaryLib, "1.0.0-canary.20261221.3");
+
+        const folders = yield* makeVersionFoldersFor(canaryIdentity).pipe(
+          Effect.provide(NodeServices.layer),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        yield* folders.switchTo("1.0.0-canary.20261221.3");
+        const removed = yield* folders.prune([
+          "1.0.0-canary.20261221.2",
+          "1.0.0-canary.20261221.3",
+        ]);
+        expect(removed).toEqual(["1.0.0-canary.20261221.1"]);
+        expect(currentOf(canaryLib)).toBe("1.0.0-canary.20261221.3");
+        // Stable's layout and `current` link are completely untouched.
+        expect(currentOf(stableLib)).toBe("1.1.0");
+        expect(listing(stableLib)).toEqual(["1.0.0", "1.1.0", "current"]);
+      }),
+  );
+
+  it.effect(
+    "blocks Canary updates under managed allowNightly: false while leaving Nightly unchanged",
+    () =>
+      Effect.gen(function* () {
+        const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-policy-canary-"));
+        cleanups.push(() => NodeFS.rmSync(root, { recursive: true, force: true }));
+        const home = NodePath.join(root, "home");
+        const baseDir = NodePath.join(root, "canary-home");
+        const canaryLib = NodePath.join(home, ".local", "lib", "noli-canary");
+        installVersion(canaryLib, canaryVersion);
+        NodeFS.symlinkSync(canaryVersion, NodePath.join(canaryLib, "current"));
+        const policy: ManagedPolicyDocument = {
+          schemaVersion: 1,
+          organization: "Acme Corp",
+          limits: { updates: { mode: "auto", allowNightly: false } },
+        };
+        const userService: UserService.UserService["Service"] = {
+          install: Effect.succeed({
+            manager: "systemd",
+            unitPath: "noli-canary.service",
+            replaced: false,
+            lingerOff: false,
+          }),
+          uninstall: Effect.succeed(false),
+          status: Effect.succeed({
+            manager: "systemd",
+            unitPath: "noli-canary.service",
+            unit: "managed",
+            enabled: true,
+            running: true,
+            linger: true,
+          }),
+          restart: Effect.void,
+        };
+        const runWith = <A, E>(
+          version: string,
+          identity: typeof canaryIdentity,
+          execPath: string,
+          use: (updates: HeadlessUpdate.HeadlessUpdate["Service"]) => Effect.Effect<A, E>,
+        ) =>
+          HeadlessUpdate.HeadlessUpdate.pipe(
+            Effect.flatMap(use),
+            Effect.provide(
+              HeadlessUpdate.layer({
+                version,
+                identity,
+                healthTimeout: "400 millis",
+                healthInterval: "20 millis",
+              }).pipe(
+                Layer.provide(Layer.succeed(UserService.UserService, userService)),
+                Layer.provide(ProcessRunner.layer),
+                Layer.provide(FetchHttpClient.layer),
+                Layer.provide(ServerConfig.layerTest(root, baseDir)),
+                Layer.provide(ManagedPolicy.layerTest(policy)),
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provideService(HostProcess.ExecutablePath, execPath),
+            Effect.provideService(HostProcess.Platform, "linux"),
+            Effect.provideService(HostProcess.Architecture, "x64"),
+            Effect.provideService(HostProcess.UserId, UID),
+            Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin:/bin" }),
+          );
+
+        const canaryDenied = yield* runWith(
+          canaryVersion,
+          canaryIdentity,
+          NodePath.join(canaryLib, canaryVersion, "noli"),
+          (u) => Effect.flip(u.check),
+        );
+        expect(canaryDenied).toMatchObject({
+          _tag: "HeadlessUpdateManagedError",
+          organization: "Acme Corp",
+          onlyStable: true,
+        });
+        expect(canaryDenied.message).toContain("only allows stable Noli releases");
+
+        const canaryMesh = yield* runWith(
+          canaryVersion,
+          canaryIdentity,
+          NodePath.join(canaryLib, canaryVersion, "noli"),
+          (u) => u.meshStatus,
+        );
+        expect(canaryMesh).toMatchObject({
+          canUpdate: false,
+          reason: "managed",
+          checkError: { code: "off" },
+        });
+
+        // Unresolved Canary attempt prints Canary-specific service and CLI commands.
+        NodeFS.writeFileSync(
+          NodePath.join(canaryLib, "update-attempt.json"),
+          JSON.stringify({
+            schema: 1,
+            attemptId: "canary-a1",
+            from: canaryVersion,
+            to: "1.0.0-canary.20261221.2",
+            phase: "health_failed",
+            pid: DEAD_PID,
+            startedAt: "2026-12-21T00:00:00.000Z",
+            updatedAt: "2026-12-21T00:00:00.000Z",
+          }),
+        );
+        const status = yield* runWith(
+          canaryVersion,
+          canaryIdentity,
+          NodePath.join(canaryLib, canaryVersion, "noli"),
+          (u) => u.status,
+        );
+        const recovery = status.unresolved!.message;
+        expect(recovery).toContain("systemctl --user stop noli-canary.service");
+        expect(recovery).toContain("noli-canary update --resolve");
+        expect(recovery).toContain("journalctl --user -u noli-canary");
+      }),
   );
 });

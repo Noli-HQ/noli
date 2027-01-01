@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 
 import fixtures from "./updateManifest.fixtures.json" with { type: "json" };
 import {
+  CANARY_PUBLIC_KEY,
   DEFAULT_FEED_BASES,
   MANIFEST_ASSET,
   MANIFEST_SCHEMA,
@@ -26,11 +27,16 @@ import {
   currentUpdateTarget,
   evaluateRelease,
   feedUrls,
+  isCanaryPublicKey,
+  isNightlyPublicKey,
+  isProductionPublicKey,
   parseGithubRelease,
   parseGithubReleases,
   parseManifest,
   parseRfc3339Ms,
+  pickCanaryRelease,
   pickNightlyRelease,
+  publicKeyForChannel,
   selectPayload,
   serializeManifest,
   targetAssetName,
@@ -260,6 +266,120 @@ describe("nightly channel", () => {
     ]);
     expectCode(() => parseGithubReleases(JSON.stringify(entry)), "release_json");
     expectCode(() => parseGithubReleases(JSON.stringify([JSON.stringify(entry)])), "release_json");
+  });
+});
+
+describe("canary channel", () => {
+  const CANARY = "2.0.0-canary.20261221.10";
+  const TAG = `canary-${CANARY}`;
+  const canary = (version: string, overrides: Partial<GithubRelease> = {}) => {
+    const tagName = `canary-${version}`;
+    const url = official.asset(tagName, MANIFEST_ASSET);
+    return github({
+      tagName,
+      prerelease: true,
+      htmlUrl: official.releasePage(tagName),
+      assets: [{ name: MANIFEST_ASSET, size: 42, state: "uploaded", browserDownloadUrl: url }],
+      ...overrides,
+    });
+  };
+  const nightly = (version: string) => {
+    const tagName = `qa-${version}`;
+    return github({
+      tagName,
+      prerelease: true,
+      htmlUrl: official.releasePage(tagName),
+      assets: [
+        {
+          name: MANIFEST_ASSET,
+          size: 42,
+          state: "uploaded",
+          browserDownloadUrl: official.asset(tagName, MANIFEST_ASSET),
+        },
+      ],
+    });
+  };
+
+  it("pins a distinct Canary public key with embedded key id FA6D63A0AAE7A4ED", () => {
+    checkPublicKey(CANARY_PUBLIC_KEY);
+    expect(isCanaryPublicKey(CANARY_PUBLIC_KEY)).toBe(true);
+    expect(isProductionPublicKey(CANARY_PUBLIC_KEY)).toBe(false);
+    expect(isNightlyPublicKey(CANARY_PUBLIC_KEY)).toBe(false);
+    expect(publicKeyForChannel("canary")).toBe(CANARY_PUBLIC_KEY);
+    expect(publicKeyForChannel("nightly")).toBe(NIGHTLY_PUBLIC_KEY);
+    expect(publicKeyForChannel("stable")).toBe(PRODUCTION_PUBLIC_KEY);
+    expect(unwrap(CANARY_PUBLIC_KEY)).toContain("FA6D63A0AAE7A4ED");
+  });
+
+  it("classifies Canary versions separately from Stable and Nightly", () => {
+    expect(updateChannelOf(CANARY)).toBe("canary");
+    for (const version of [
+      "2.0.0",
+      "2.0.0-canary.2026122.1",
+      "2.0.0-canary.20261221.01",
+      "2.0.0-canary.20261221.1+ci",
+    ]) {
+      expect(updateChannelOf(version)).toBe("stable");
+    }
+  });
+
+  it("picks only signed canary-* prereleases and keeps Nightly blind to Canary", () => {
+    const list = [
+      github({ tagName: "v3.0.0", htmlUrl: official.releasePage("v3.0.0") }),
+      nightly("2.0.0-nightly.20261221.99"),
+      canary("2.0.0-canary.20261221.9"),
+      canary(CANARY),
+      canary("2.0.0-canary.20261221.11", { assets: [] }),
+      canary("2.0.0-canary.20261221.12", { draft: true }),
+      canary("2.0.0-rc.1"),
+    ];
+    expect(pickCanaryRelease(list)?.tagName).toBe(TAG);
+    expect(pickNightlyRelease(list)?.tagName).toBe("qa-2.0.0-nightly.20261221.99");
+    expect(pickCanaryRelease([github(), nightly("2.0.0-nightly.20261221.1")])).toBeNull();
+  });
+
+  it("enforces strict three-channel isolation in evaluateRelease and checkManifestBinding", () => {
+    const offer = evaluateRelease(
+      canary(CANARY),
+      "2.0.0-canary.20261220.3",
+      DEFAULT_FEED_BASES,
+      "canary",
+    );
+    expect(offer?.version).toBe(CANARY);
+    expect(evaluateRelease(canary(CANARY), CANARY, DEFAULT_FEED_BASES, "canary")).toBeNull();
+    expectCode(
+      () => evaluateRelease(canary(CANARY), "1.0.0", DEFAULT_FEED_BASES, "stable"),
+      "prerelease",
+    );
+    expectCode(
+      () => evaluateRelease(canary(CANARY), "1.0.0", DEFAULT_FEED_BASES, "nightly"),
+      "nightly_tag",
+    );
+    expectCode(
+      () =>
+        evaluateRelease(nightly("2.0.0-nightly.20261221.1"), "1.0.0", DEFAULT_FEED_BASES, "canary"),
+      "canary_tag",
+    );
+    expectCode(
+      () => evaluateRelease(github(), "1.0.0", DEFAULT_FEED_BASES, "canary"),
+      "not_prerelease",
+    );
+
+    const manifest: UpdateManifest = {
+      version: CANARY,
+      notes: official.releasePage(TAG),
+      pub_date: DATE,
+      platforms: {},
+      noli: {
+        schema: MANIFEST_SCHEMA,
+        repository: UPDATE_REPOSITORY,
+        tag: TAG,
+        channel: "canary",
+      },
+    };
+    checkManifestBinding(manifest, TAG, CANARY, "canary");
+    expectCode(() => checkManifestBinding(manifest, TAG, CANARY, "stable"), "manifest_binding");
+    expectCode(() => checkManifestBinding(manifest, TAG, CANARY, "nightly"), "manifest_binding");
   });
 });
 

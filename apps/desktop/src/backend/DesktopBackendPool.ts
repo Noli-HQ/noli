@@ -238,10 +238,17 @@ export const layer = Layer.effect(
         // A WSL primary owns the distro's home, so the desktop home's owner record says nothing about it.
         (run.runningDistro === undefined
           ? DesktopHomeOwner.readLiveHomeOwner().pipe(
-              Effect.map((owner) => DesktopHomeOwner.homeOwnedMessage(owner, environment.baseDir)),
+              Effect.map((owner) =>
+                DesktopHomeOwner.homeOwnedMessage(owner, environment.baseDir, environment.identity),
+              ),
               Effect.provideContext(homeOwnerContext),
             )
-          : Effect.succeed(DesktopHomeOwner.unknownHomeOwnerMessage(run.wslNoliHome ?? null))
+          : Effect.succeed(
+              DesktopHomeOwner.unknownHomeOwnerMessage(
+                run.wslNoliHome ?? null,
+                environment.identity,
+              ),
+            )
         ).pipe(
           Effect.flatMap((message) =>
             electronDialog.showErrorBox(m(msg("This Noli home is unavailable")), message),

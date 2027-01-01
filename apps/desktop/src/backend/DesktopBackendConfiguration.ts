@@ -577,7 +577,21 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         __COMPAT_LAYER: withoutWindowsDetectorLayers(hostEnv.__COMPAT_LAYER),
         ELECTRON_RUN_AS_NODE: "1",
         NOLI_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
-        NOLI_CLI_PATH: Option.getOrUndefined(input.cliPath),
+        ...(environment.isCanary
+          ? {
+              ...Object.fromEntries(
+                Object.keys(hostEnv)
+                  .filter((key) => {
+                    const upper = key.toUpperCase();
+                    return upper === "NOLI_HOME" || upper === "NOLI_CLI_PATH";
+                  })
+                  .map((key) => [key, undefined] as const),
+              ),
+              NOLI_HOME: undefined,
+              NOLI_CLI_PATH: undefined,
+            }
+          : {}),
+        [environment.identity.cliPathEnvVar]: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
       },
       extendEnv: true,
@@ -685,7 +699,15 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
 
   const parentEnvWithoutNoliHome: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (key === "NOLI_HOME") continue;
+    const upper = key.toUpperCase();
+    if (
+      upper === "NOLI_HOME" ||
+      upper === "NOLI_CANARY_HOME" ||
+      upper === "NOLI_CLI_PATH" ||
+      upper === "NOLI_CANARY_CLI_PATH"
+    ) {
+      continue;
+    }
     parentEnvWithoutNoliHome[key] = value;
   }
   const wslEnv = mergeWslEnv(parentEnvWithoutNoliHome.WSLENV, forwardedEnvNames);
@@ -755,8 +777,11 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "env",
       "-u",
       "SHELL",
+      ...(environment.isCanary ? ["-u", "NOLI_HOME", "-u", "NOLI_CLI_PATH"] : []),
       `PATH=${launchPath}`,
-      ...(preflight.noliHome === null ? [] : [`NOLI_HOME=${preflight.noliHome}`]),
+      ...(preflight.noliHome === null
+        ? []
+        : [`${environment.identity.homeEnvVar}=${preflight.noliHome}`]),
       ...command,
       "--bootstrap-fd",
       "0",
@@ -780,7 +805,7 @@ export const make = Effect.gen(function* () {
   const mac = yield* Mac.Mac;
   const random = yield* SecureRandom.SecureRandom;
   const primaryPort = yield* Ref.make(
-    Option.getOrElse(environment.configuredBackendPort, () => 3773),
+    Option.getOrElse(environment.configuredBackendPort, () => environment.identity.defaultPort),
   );
   // Random generation yields; serialize it so concurrent backends cannot capture distinct bootstrap secrets.
   const secretRef = yield* SynchronizedRef.make(Option.none<string>());

@@ -1,6 +1,7 @@
 import type { DesktopAppStageLabel } from "@noli/contracts/ipc";
 
 const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
+const CANARY_SERVER_VERSION_PATTERN = /^[^-+]+-canary\.\d{8}\.\d+$/;
 
 /** A stable build has no stage label and is plain "Noli". */
 export function formatAppDisplayName(input: {
@@ -22,6 +23,13 @@ export function resolveServerBackedAppStageLabel(input: {
   readonly primaryServerVersion: string | null | undefined;
   readonly fallbackStageLabel: DesktopAppStageLabel | null;
 }): DesktopAppStageLabel | null {
+  if (
+    input.primaryServerVersion &&
+    CANARY_SERVER_VERSION_PATTERN.test(input.primaryServerVersion)
+  ) {
+    // oxlint-disable-next-line noli/no-untranslated-copy -- release channel name, part of the product name
+    return "Canary";
+  }
   return input.primaryServerVersion &&
     NIGHTLY_SERVER_VERSION_PATTERN.test(input.primaryServerVersion)
     ? // oxlint-disable-next-line noli/no-untranslated-copy -- release channel name, part of the product name

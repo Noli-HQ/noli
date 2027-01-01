@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 
+import { type InstallIdentity, installIdentityForProfile } from "@noli/shared/installIdentity";
 import { compareSemverVersions } from "@noli/shared/semver";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -229,8 +230,25 @@ export const awaitHomeAvailable = Effect.fn("DesktopHomeOwner.awaitHomeAvailable
  * For a home whose owner is unknown. `baseDir` is the Noli home itself (not its `userdata`), or null
  * when the backend's home is not known here, as for a WSL distro without an absolute NOLI_HOME.
  */
-export const unknownHomeOwnerMessage = (baseDir: string | null): string =>
-  baseDir === null
+export const unknownHomeOwnerMessage = (
+  baseDir: string | null,
+  identity: Pick<
+    InstallIdentity,
+    "cliCommand" | "homeEnvVar" | "isCanary"
+  > = installIdentityForProfile("standard"),
+): string => {
+  if (identity.isCanary) {
+    const cli = identity.cliCommand;
+    const homeVar = identity.homeEnvVar;
+    return baseDir === null
+      ? m(
+          msg`Another Noli server, such as the background service, is using this data directory. Stop that server or run \`${{ command: `${cli} service uninstall` }}\` with \`--base-dir\` for its home, then reopen Noli. You can also set a separate ${{ envVar: homeVar }} and pair with the running server.`,
+        )
+      : m(
+          msg`Another Noli server, such as the background service, is using this data directory. Stop that server or run \`${{ command: `${cli} service uninstall --base-dir "${baseDir}"` }}\`, then reopen Noli. You can also set a separate ${{ envVar: homeVar }} and pair with the running server.`,
+        );
+  }
+  return baseDir === null
     ? m(
         msg(
           "Another Noli server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try `noli update`. If the older launcher cannot update, run `noli service uninstall` and optionally reinstall with `noli service install` from a current CLI. Use `npx noli@latest` if `noli` is missing or outdated, and pass `--base-dir` with the service's Noli home to each command. Then reopen Noli. You can also set a separate NOLI_HOME and pair with the running server.",
@@ -239,18 +257,45 @@ export const unknownHomeOwnerMessage = (baseDir: string | null): string =>
     : m(
         msg`Another Noli server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try \`noli update\`. If the older launcher cannot update, run \`noli service uninstall\` and optionally reinstall with \`noli service install\` from a current CLI. Use \`npx noli@latest\` if \`noli\` is missing or outdated, and pass \`${{ flag: `--base-dir "${baseDir}"` }}\` to each command. Then reopen Noli. You can also set a separate NOLI_HOME and pair with the running server.`,
       );
+};
 
 /** `baseDir` is the Noli home itself, not its `userdata` state directory. */
-export const homeOwnedMessage = (owner: Option.Option<HomeOwner>, baseDir: string): string => {
-  const uninstallCommand = `noli service uninstall --base-dir "${baseDir}"`;
+export const homeOwnedMessage = (
+  owner: Option.Option<HomeOwner>,
+  baseDir: string,
+  identity: Pick<
+    InstallIdentity,
+    "cliCommand" | "homeEnvVar" | "isCanary"
+  > = installIdentityForProfile("standard"),
+): string => {
+  const uninstallCommand = `${identity.cliCommand} service uninstall --base-dir "${baseDir}"`;
   return Option.match(owner, {
-    onNone: () => unknownHomeOwnerMessage(baseDir),
+    onNone: () => unknownHomeOwnerMessage(baseDir, identity),
     onSome: (owner) => {
       const variables = {
         pid: String(owner.pid),
         port: String(owner.port),
         version: owner.serverVersion ?? "",
       };
+      if (identity.isCanary) {
+        if (owner.serviceManaged) {
+          return owner.serverVersion
+            ? m(
+                msg`The Noli background service is using this Noli home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}, version ${{ version: variables.version }}). Stop it with \`${{ command: uninstallCommand }}\` and reopen Noli. You can also set a separate ${{ envVar: identity.homeEnvVar }} and pair with the running server.`,
+              )
+            : m(
+                msg`The Noli background service is using this Noli home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}). Stop it with \`${{ command: uninstallCommand }}\` and reopen Noli. You can also set a separate ${{ envVar: identity.homeEnvVar }} and pair with the running server.`,
+              );
+        }
+        const serveCommand = `${identity.cliCommand} serve`;
+        return owner.serverVersion
+          ? m(
+              msg`Another Noli server (for example \`${{ command: serveCommand }}\`) is using this Noli home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}, version ${{ version: variables.version }}). Stop that server, and reopen Noli. You can also set a separate ${{ envVar: identity.homeEnvVar }}.`,
+            )
+          : m(
+              msg`Another Noli server (for example \`${{ command: serveCommand }}\`) is using this Noli home (PID ${{ pid: variables.pid }}, port ${{ port: variables.port }}). Stop that server, and reopen Noli. You can also set a separate ${{ envVar: identity.homeEnvVar }}.`,
+            );
+      }
       if (owner.serviceManaged) {
         return owner.serverVersion
           ? m(

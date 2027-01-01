@@ -5,9 +5,11 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as HostProcess from "@noli/shared/HostProcess";
+import { readConfiguredCliPath, resolveInstallIdentity } from "@noli/shared/installIdentity";
 import { resolveCommandPath } from "@noli/shared/shell";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { serverInstallIdentity } from "../installIdentity.ts";
 
 export type CliRunner = "npx" | "pnpm dlx" | "bunx";
 
@@ -73,8 +75,9 @@ function formatCliCommand(input: {
   readonly version: string;
 }): string {
   const runner = detectCliRunner(input.entryPath);
+  const cliCommand = resolveInstallIdentity(input.version).cliCommand;
   if (runner === null) {
-    return `noli ${input.subcommand}`;
+    return `${cliCommand} ${input.subcommand}`;
   }
   return `${runner} ${suggestedPackageSpec(input.version)} ${input.subcommand}`;
 }
@@ -100,7 +103,7 @@ export const hostShellWord = (platform: NodeJS.Platform, value: string) =>
 /** Script installs have no single launcher; desktop shims and standalone binaries do. */
 const resolveInstallLauncher = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const shim = (yield* HostProcess.Environment).NOLI_CLI_PATH?.trim();
+  const shim = readConfiguredCliPath(yield* HostProcess.Environment, serverInstallIdentity);
   if (shim && (yield* fs.exists(shim).pipe(Effect.orElseSucceed(() => false)))) {
     return Option.some(shim);
   }
@@ -119,15 +122,17 @@ export const resolveHostCliCommand = Effect.fn("invocation.resolveHostCliCommand
   systemPathOnly = false,
 ) {
   const platform = yield* HostProcess.Platform;
+  const cliCommand = serverInstallIdentity.cliCommand;
   const withArgs = (prefix: string) =>
     // An empty subcommand names the root `noli` command.
     [prefix.trimEnd(), ...args.map((arg) => hostShellWord(platform, arg))].join(" ");
   const command = yield* resolveCliCommand(subcommand);
-  if (command !== `noli ${subcommand}`) return { command: withArgs(command), launcher: false };
-  const onPath = yield* resolveCommandPath("noli");
+  if (command !== `${cliCommand} ${subcommand}`)
+    return { command: withArgs(command), launcher: false };
+  const onPath = yield* resolveCommandPath(cliCommand);
   if (onPath !== null) {
     const path = yield* Path.Path;
-    const shim = (yield* HostProcess.Environment).NOLI_CLI_PATH?.trim();
+    const shim = readConfiguredCliPath(yield* HostProcess.Environment, serverInstallIdentity);
     const fs = yield* FileSystem.FileSystem;
     const real = (file: string) => fs.realPath(file).pipe(Effect.orElseSucceed(() => null));
     // Windows `noli.cmd` shims are text files that never realpath to the executable they run.

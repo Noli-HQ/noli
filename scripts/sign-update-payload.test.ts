@@ -107,20 +107,26 @@ describe("sign-update-payload", () => {
     expect(() => verify(tampered, signature, keys.publicKey)).toThrow(UpdateManifestError);
   });
 
-  it("signs a QA build's nightly version and refuses any other prerelease", async () => {
+  it("signs QA nightly and Canary versions and refuses any other prerelease", async () => {
     const { dir } = payload();
     const nightly = "2.0.0-nightly.20261221.4";
-    const path = NodePath.join(dir, targetAssetName("linux-x86_64-appimage", nightly));
-    NodeFS.writeFileSync(path, "app bytes");
+    const canary = "2.0.0-canary.20261221.4";
+    const nightlyPath = NodePath.join(dir, targetAssetName("linux-x86_64-appimage", nightly));
+    const canaryPath = NodePath.join(dir, targetAssetName("linux-x86_64-appimage", canary));
+    NodeFS.writeFileSync(nightlyPath, "app bytes");
+    NodeFS.writeFileSync(canaryPath, "canary app bytes");
     const keys = minisignSecretKey(PASSWORD);
     const env = {
       UPDATER_SIGNING_PRIVATE_KEY: keys.secretKey,
       UPDATER_SIGNING_PRIVATE_KEY_PASSWORD: PASSWORD,
     };
-    await expect(run(["sign", "--version", "2.0.0-rc.1", path], env)).rejects.toThrow();
-    await run(["sign", "--version", nightly, path], env);
-    const signature = Buffer.from(NodeFS.readFileSync(`${path}.sig`, "utf8"), "base64");
-    expect(signature.toString("utf8")).toContain(`\tversion:${nightly}\n`);
+    await expect(run(["sign", "--version", "2.0.0-rc.1", nightlyPath], env)).rejects.toThrow();
+    await run(["sign", "--version", nightly, nightlyPath], env);
+    const nightlySig = Buffer.from(NodeFS.readFileSync(`${nightlyPath}.sig`, "utf8"), "base64");
+    expect(nightlySig.toString("utf8")).toContain(`\tversion:${nightly}\n`);
+    await run(["sign", "--version", canary, canaryPath], env);
+    const canarySig = Buffer.from(NodeFS.readFileSync(`${canaryPath}.sig`, "utf8"), "base64");
+    expect(canarySig.toString("utf8")).toContain(`\tversion:${canary}\n`);
   });
 
   it("refuses a wrong password by the key's checksum", async () => {
