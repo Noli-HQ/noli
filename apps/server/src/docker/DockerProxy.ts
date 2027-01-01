@@ -523,21 +523,24 @@ const timeMs = (value: unknown): number => {
 };
 
 /** A bind source as Docker will resolve it: through symlinks, from the nearest existing parent. */
-export async function resolveNearest(path: string): Promise<string> {
-  let current = NodePath.resolve(path);
+export async function resolveNearest(path: string, darwinHost = false): Promise<string> {
+  const initial = darwinHost
+    ? DockerPolicy.stripDarwinHostMount(NodePath.resolve(path))
+    : NodePath.resolve(path);
+  let current = initial;
   const tail: Array<string> = [];
   for (let links = 0; ;) {
     try {
       return NodePath.join(await NodeFSP.realpath(current), ...tail.toReversed());
     } catch {
       const parent = NodePath.dirname(current);
-      if (parent === current) return NodePath.resolve(path);
+      if (parent === current) return initial;
       // A link this user can't follow is there all the same, and Docker runs with more rights: it
       // counts as where it points, never as the folder it sits in.
       const link = links < LINKS_MAX ? await readLink(current) : null;
       if (link !== null) {
         links++;
-        current = link;
+        current = darwinHost ? DockerPolicy.stripDarwinHostMount(link) : link;
         continue;
       }
       tail.push(NodePath.basename(current));
@@ -610,9 +613,12 @@ export async function trustedWindowsWorktreeRoot(
   }
 }
 
-const resolveAll = async (paths: Iterable<string>): Promise<ReadonlyMap<string, string>> => {
+const resolveAll = async (
+  paths: Iterable<string>,
+  darwinHost = false,
+): Promise<ReadonlyMap<string, string>> => {
   const unique = [...new Set(paths)];
-  const resolved = await Promise.all(unique.map(resolveNearest));
+  const resolved = await Promise.all(unique.map((path) => resolveNearest(path, darwinHost)));
   return new Map(unique.map((path, index) => [path, resolved[index]!] as const));
 };
 
@@ -720,11 +726,14 @@ const make = Effect.gen(function* () {
   const env = yield* HostProcess.Environment;
   const home = yield* HostProcess.HomeDirectory;
   const windowsHost = platform === "win32";
+  const darwinHost = platform === "darwin";
   const windowsFiles = yield* DockerWindowsPaths.WindowsFiles;
   const findDockerCli = yield* DockerDialStdio.DockerCli;
   /** Where each path leads; on Windows, only those Noli can be sure of. */
   const resolvePaths = (paths: Iterable<string>) =>
-    windowsHost ? DockerWindowsPaths.resolveWindowsFolders(paths, windowsFiles) : resolveAll(paths);
+    windowsHost
+      ? DockerWindowsPaths.resolveWindowsFolders(paths, windowsFiles)
+      : resolveAll(paths, darwinHost);
   const homes: ReadonlySet<string> =
     home === ""
       ? new Set()
@@ -803,11 +812,19 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => true),
     );
 
-  const engineSockets = (engineSocket: string) =>
+  const engineSockets = (engineSocket: string, extra: ReadonlyArray<string> = []) =>
     DockerPolicy.dockerEngineSocketPaths({
       home,
       endpointSocket: engineSocket,
-      discovered: env.XDG_RUNTIME_DIR ? [NodePath.join(env.XDG_RUNTIME_DIR, "docker.sock")] : [],
+      discovered: [
+        ...(env.XDG_RUNTIME_DIR
+          ? [
+              NodePath.join(env.XDG_RUNTIME_DIR, "docker.sock"),
+              NodePath.join(env.XDG_RUNTIME_DIR, "podman", "podman.sock"),
+            ]
+          : []),
+        ...extra,
+      ],
     });
   const engineSocketSet = async (engineSocket: string) => {
     if (windowsHost) {
@@ -815,11 +832,27 @@ const make = Effect.gen(function* () {
       const folders = DockerWindowsPaths.windowsEngineFolders(home, env.LOCALAPPDATA);
       return new Set([...folders, ...(await resolvePaths(folders)).values()]);
     }
-    const written = engineSockets(engineSocket);
-    const resolved = await resolveAll(written);
-    return new Set(
-      [...written, ...resolved.values()].map((path) => DockerPolicy.canonicalRunPath(path)),
+    // Podman Machine lives under `~/.local/share`; include it only when present so non-Podman
+    // hosts don't hard-refuse `~/.local` or `~/.local/share`.
+    const podmanMachineDir =
+      home === ""
+        ? null
+        : NodePath.join(home, ".local", "share", "containers", "podman", "machine");
+    const hasPodmanMachine =
+      podmanMachineDir !== null &&
+      (await NodeFSP.access(podmanMachineDir).then(
+        () => true,
+        () => false,
+      ));
+    const written = engineSockets(
+      engineSocket,
+      hasPodmanMachine && podmanMachineDir !== null
+        ? [podmanMachineDir, NodePath.join(podmanMachineDir, "podman.sock")]
+        : [],
     );
+    const resolved = await resolveAll(written, darwinHost);
+    const all = [...written, ...resolved.values()];
+    return new Set([...all, ...all.map((path) => DockerPolicy.canonicalRunPath(path))]);
   };
 
   const rowOf = (session: Standpoint, kind: DockerResources.DockerRowKind, id: string) =>
@@ -1611,6 +1644,7 @@ const make = Effect.gen(function* () {
         resolvedPaths: paths,
         reachable: addresses.reachable,
         windowsHost,
+        darwinHost,
       } satisfies DockerPolicy.DockerPolicyContext,
       // Whether Docker Desktop on Windows takes `::1` is unproven, and one it refused would fail
       // every published port.

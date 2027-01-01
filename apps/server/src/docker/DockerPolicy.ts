@@ -69,6 +69,8 @@ export interface DockerPolicyContext {
   readonly reachable: boolean;
   /** Bind sources are Windows paths, read by `DockerWindowsPaths`. */
   readonly windowsHost?: boolean;
+  /** Docker Desktop on macOS rewrites bind sources under `/host_mnt`. */
+  readonly darwinHost?: boolean;
   /** The engine runs Windows containers, whose published ports can't be bound to loopback. */
   readonly windowsContainers?: boolean;
 }
@@ -101,43 +103,125 @@ export function resolveDockerPolicy(
   };
 }
 
+/** Collapses duplicate slashes, `.`, `..` and trailing slashes on an absolute POSIX path. */
+function normalizePosixPath(path: string): string {
+  if (!path.startsWith("/")) return path;
+  const parts: Array<string> = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  return `/${parts.join("/")}`;
+}
+
+/**
+ * Docker Desktop on macOS mounts the host root at `/host_mnt` inside its Linux VM and rewrites
+ * bind sources under that prefix in container inspect output.
+ */
+export function stripDarwinHostMount(path: string): string {
+  const normalized = normalizePosixPath(path);
+  if (normalized === "/host_mnt") return "/";
+  if (normalized.startsWith("/host_mnt/")) return normalized.slice("/host_mnt".length);
+  return normalized;
+}
+
+/** Engine VMs link `/var/run` to `/run`, and a Mac resolves `/var/run` to `/private/var/run`. */
+export function canonicalRunPath(path: string): string {
+  const normalized = normalizePosixPath(path);
+  if (normalized === "/private/var/run" || normalized === "/var/run") return "/run";
+  if (normalized.startsWith("/private/var/run/")) {
+    return `/run/${normalized.slice("/private/var/run/".length)}`;
+  }
+  if (normalized.startsWith("/var/run/")) {
+    return `/run/${normalized.slice("/var/run/".length)}`;
+  }
+  return normalized;
+}
+
+type EngineSocketMatch = "none" | "socket" | "ancestor";
+
+/**
+ * Checks whether any path is an engine socket, sits inside a refused socket directory (`"socket"`),
+ * or is an ancestor directory that would expose an engine socket inside the container (`"ancestor"`).
+ */
+function matchEngineSocket(
+  sockets: ReadonlySet<string>,
+  ...paths: ReadonlyArray<string>
+): EngineSocketMatch {
+  if (sockets.size === 0) return "none";
+  const candidates = new Set<string>();
+  for (const path of paths) {
+    if (path === "") continue;
+    const normalized = normalizePosixPath(path);
+    candidates.add(normalized);
+    candidates.add(canonicalRunPath(normalized));
+  }
+  if (candidates.size === 0) return "none";
+  let ancestor = false;
+  for (const socket of sockets) {
+    if (socket === "") continue;
+    const normalizedSocket = normalizePosixPath(socket);
+    const canonicalSocket = canonicalRunPath(normalizedSocket);
+    for (const candidate of candidates) {
+      if (isWithin(normalizedSocket, candidate) || isWithin(canonicalSocket, candidate)) {
+        return "socket";
+      }
+      if (isWithin(candidate, normalizedSocket) || isWithin(candidate, canonicalSocket)) {
+        ancestor = true;
+      }
+    }
+  }
+  return ancestor ? "ancestor" : "none";
+}
+
+export const isEngineSocket = (sockets: ReadonlySet<string>, ...paths: ReadonlyArray<string>) =>
+  matchEngineSocket(sockets, ...paths) !== "none";
+
 /**
  * Engine sockets that are never a bind source: they hand the container the whole engine (or, for
  * containerd, everything under it). Mac paths cover Docker Desktop and OrbStack; the SSH agent
  * socket is the Mac's own.
  */
-/** Engine VMs link `/var/run` to `/run`, and a Mac resolves `/var/run` to `/private/var/run`. */
-export const canonicalRunPath = (path: string) =>
-  path.startsWith("/private/var/run/")
-    ? `/run/${path.slice("/private/var/run/".length)}`
-    : path.startsWith("/var/run/")
-      ? `/run/${path.slice("/var/run/".length)}`
-      : path;
-
-export const isEngineSocket = (sockets: ReadonlySet<string>, ...paths: ReadonlyArray<string>) =>
-  paths.some((path) => sockets.has(path) || sockets.has(canonicalRunPath(path)));
-
 export function dockerEngineSocketPaths(input: {
   readonly home: string;
   readonly endpointSocket: string | null;
   readonly discovered: ReadonlyArray<string>;
 }): ReadonlyArray<string> {
   return [
-    ...(input.endpointSocket === null ? [] : [input.endpointSocket]),
-    ...input.discovered,
+    ...(input.endpointSocket === null || input.endpointSocket === "" ? [] : [input.endpointSocket]),
+    ...input.discovered.filter((path) => path !== ""),
     "/var/run/docker.sock",
     "/run/docker.sock",
     "/run/docker.sock.real",
     "/run/docker.raw.sock",
+    "/run/docker/containerd",
+    "/var/run/docker/containerd",
+    "/run/containerd",
+    "/var/run/containerd",
     "/run/containerd/containerd.sock",
     "/var/run/containerd/containerd.sock",
+    "/run/podman",
+    "/var/run/podman",
+    "/run/podman/podman.sock",
+    "/var/run/podman/podman.sock",
+    "/run/host-services",
     "/run/host-services/ssh-auth.sock",
-    `${input.home}/.docker/run/docker.sock`,
-    `${input.home}/.docker/run/docker-cli-api.sock`,
-    `${input.home}/.docker/run/docker-proxy.sock`,
-    `${input.home}/.orbstack/run/docker.sock`,
-    `${input.home}/.colima/default/docker.sock`,
-    `${input.home}/.colima/docker.sock`,
+    "/run/guest-services",
+    ...(input.home === ""
+      ? []
+      : [
+          `${input.home}/.docker/run/docker.sock`,
+          `${input.home}/.docker/run/docker-cli-api.sock`,
+          `${input.home}/.docker/run/docker-proxy.sock`,
+          `${input.home}/.docker/desktop/docker.sock`,
+          `${input.home}/.orbstack/run/docker.sock`,
+          `${input.home}/.colima/default/docker.sock`,
+          `${input.home}/.colima/docker.sock`,
+        ]),
   ];
 }
 
@@ -505,7 +589,7 @@ function verdictOf(
 
 type BindTarget =
   /** The engine itself: never a bind source. */
-  | { readonly kind: "engine"; readonly resolved: string }
+  | { readonly kind: "engine"; readonly resolved: string; readonly ancestor?: boolean }
   | { readonly kind: "path"; readonly resolved: string }
   | { readonly kind: "unchecked"; readonly reason: string };
 
@@ -514,15 +598,16 @@ function bindTarget(
   source: string,
   context: Pick<
     DockerPolicyContext,
-    "engineSockets" | "resolvedPaths" | "ownSocketPath" | "windowsHost"
+    "engineSockets" | "resolvedPaths" | "ownSocketPath" | "windowsHost" | "darwinHost"
   >,
 ): BindTarget {
   if (context.windowsHost !== true) {
-    const resolved = context.resolvedPaths.get(source) ?? source;
-    return {
-      kind: isEngineSocket(context.engineSockets, source, resolved) ? "engine" : "path",
-      resolved,
-    };
+    const raw = context.darwinHost === true ? stripDarwinHostMount(source) : source;
+    // `resolvedPaths` entries from `DockerProxy` have already had any macOS `/host_mnt` stripped once.
+    const resolved = context.resolvedPaths.get(source) ?? raw;
+    const match = matchEngineSocket(context.engineSockets, raw, resolved);
+    if (match === "none") return { kind: "path", resolved };
+    return { kind: "engine", resolved, ...(match === "ancestor" ? { ancestor: true } : {}) };
   }
   const named = windowsSource(source);
   if (named.kind === "engine") return { kind: "engine", resolved: source };
@@ -534,12 +619,13 @@ function bindTarget(
       reason: "it leads somewhere Noli can't follow, or its drive is mapped for this user alone",
     };
   }
-  return {
-    kind: [...context.engineSockets].some((folder) => isWithinRefusedFolder(folder, resolved))
-      ? "engine"
-      : "path",
-    resolved,
-  };
+  if ([...context.engineSockets].some((folder) => isWithinRefusedFolder(folder, resolved))) {
+    return { kind: "engine", resolved };
+  }
+  if ([...context.engineSockets].some((folder) => isWithinRefusedFolder(resolved, folder))) {
+    return { kind: "engine", resolved, ancestor: true };
+  }
+  return { kind: "path", resolved };
 }
 
 /** Checks bind sources: engine sockets never, the thread's socket always, else the roots. */
@@ -572,7 +658,9 @@ function bindFindings(
         detail:
           context.windowsHost === true && isWindowsPipe(source)
             ? `mount the named pipe ${source}, which can hand over the Docker engine`
-            : `mount the Docker engine's socket ${source}`,
+            : lead.ancestor === true
+              ? `mount ${source}, which contains the Docker engine's socket`
+              : `mount the Docker engine's socket ${source}`,
       });
       continue;
     }

@@ -80,6 +80,115 @@ describe("DockerPolicy.evaluateContainerCreate", () => {
     }
   });
 
+  it("refuses ancestor directories of engine sockets even when bindMounts is allow", () => {
+    const sockets = new Set(
+      DockerPolicy.dockerEngineSocketPaths({
+        home: "/home/me",
+        endpointSocket: "/var/run/docker.sock",
+        discovered: ["/run/user/1000/docker.sock", "/run/user/1000/podman/podman.sock"],
+      }),
+    );
+    const lenient = context({
+      rules: { ...rules, bindMounts: "allow" },
+      engineSockets: sockets,
+    });
+    for (const source of [
+      "/var/run",
+      "/var/run/",
+      "/private/var/run",
+      "/run",
+      "/var",
+      "/",
+      "/run/docker",
+      "/run/docker/containerd",
+      "/run/docker/containerd/containerd.sock",
+      "/run/containerd",
+      "/run/containerd/containerd.sock.ttrpc",
+      "/run/podman",
+      "/run/podman/podman.sock",
+      "/var/run/podman/podman.sock",
+      "/run/host-services",
+      "/run/host-services/backend.sock",
+      "/run/user/1000",
+      "/run/user/1000/podman",
+      "/home/me/.docker",
+      "/home/me/.docker/run",
+      "/home/me/.docker/desktop/docker.sock",
+      "/home/me/.orbstack/run",
+      "/home/me/.colima",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), lenient),
+      ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+    }
+    // Ancestor directories explain that they contain a socket rather than claiming to be one.
+    expect(
+      DockerPolicy.evaluateContainerCreate(create({ Binds: ["/var/run:/x"] }), lenient),
+    ).toMatchObject({
+      kind: "refuse",
+      findings: [
+        {
+          rule: "engineSocket",
+          detail: "mount /var/run, which contains the Docker engine's socket",
+        },
+      ],
+    });
+    // Sibling paths, `~/.local/share` without Podman Machine, and the thread's own socket stay allowed.
+    for (const source of [
+      "/var/log",
+      "/var/running",
+      "/home/me/app",
+      "/home/me/.local/share",
+      "/run/user/1000/noli-ab/d/thread.sock",
+    ]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), lenient).kind,
+      ).toBe("allow");
+    }
+  });
+
+  it("strips Docker Desktop /host_mnt prefixes on macOS for both create checks and start rechecks", () => {
+    const mac = context({
+      darwinHost: true,
+      rules: { ...rules, bindMounts: "allow" },
+      resolvedPaths: new Map([
+        ["/host_mnt/work/tree/src", "/work/tree/src"],
+        ["/host_mnt/work/tree/link", "/etc"],
+      ]),
+    });
+    expect(
+      DockerPolicy.recheckBinds(
+        [
+          "/host_mnt/work/tree/src",
+          "/host_mnt/work/tree/link",
+          "/host_mnt/etc",
+          // Already stripped once by `resolvedPaths`; must not be stripped a second time.
+          "/host_mnt/host_mnt/work/tree/src",
+        ],
+        context({
+          ...mac,
+          resolvedPaths: new Map([
+            ...mac.resolvedPaths,
+            ["/host_mnt/host_mnt/work/tree/src", "/host_mnt/work/tree/src"],
+          ]),
+        }),
+      ),
+    ).toEqual(["/host_mnt/work/tree/link", "/host_mnt/etc", "/host_mnt/host_mnt/work/tree/src"]);
+    for (const source of ["/host_mnt/var/run/docker.sock", "/host_mnt/var/run", "/host_mnt"]) {
+      expect(
+        DockerPolicy.evaluateContainerCreate(create({ Binds: [`${source}:/x`] }), mac),
+      ).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+    }
+    expect(DockerPolicy.stripDarwinHostMount("//host_mnt//var/run/docker.sock")).toBe(
+      "/var/run/docker.sock",
+    );
+    expect(DockerPolicy.stripDarwinHostMount("/host_mnt_other/app")).toBe("/host_mnt_other/app");
+    // On non-macOS hosts `/host_mnt` is treated as a literal path.
+    expect(
+      DockerPolicy.recheckBinds(["/host_mnt/work/tree/src"], context({ resolvedPaths: new Map() })),
+    ).toEqual(["/host_mnt/work/tree/src"]);
+  });
+
   it("publishing asks only on a machine other hosts can reach", () => {
     const host = { PublishAllPorts: true };
     expect(
@@ -111,6 +220,7 @@ describe("DockerPolicy on a Windows host", () => {
         ["C:\\work\\trees", "C:\\work\\trees"],
         ["C:\\Users\\me\\.docker\\run\\x", "C:\\Users\\me\\.docker\\run\\x"],
         ["C:\\Users\\me\\.docker\\RUN", "C:\\Users\\me\\.docker\\RUN"],
+        ["C:\\Users\\me\\.docker", "C:\\Users\\me\\.docker"],
         ["C:\\work\\TREE", "C:\\work\\TREE"],
       ]),
       windowsHost: true,
@@ -142,6 +252,7 @@ describe("DockerPolicy on a Windows host", () => {
       "refuse",
       "engineSocket",
     ],
+    ["a parent folder of engine sockets", bind("C:\\Users\\me\\.docker"), "refuse", "engineSocket"],
     [
       "a folder that differs from the worktree in case",
       bind("C:\\work\\TREE"),
