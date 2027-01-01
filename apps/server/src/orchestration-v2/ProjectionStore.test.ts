@@ -17609,4 +17609,402 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isAtMost(fullSteps, trimmedSteps * 1.25);
       }),
   );
+
+  it.effect(
+    "listDelegationAncestors enforces active delegation lineage, cumulative chain activity, follow-up provenance, and indexed query plans",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const projectId = ProjectId.make("project:delegation-ancestors");
+        const otherProjectId = ProjectId.make("project:delegation-ancestors-other");
+        const now = DateTime.makeUnsafe("2026-12-20T12:00:00.000Z");
+        let seq = 0;
+        const nextEventId = () => EventId.make(`event:delegation-ancestors:${++seq}`);
+
+        const putThread = (id: ThreadId, overrides: Parameters<typeof makeThread>[2] = {}) =>
+          store.apply(
+            threadCreatedEvent(
+              nextEventId(),
+              makeThread(id, now, {
+                projectId,
+                lineage: {
+                  parentThreadId: null,
+                  rootThreadId: id,
+                  relationshipToParent: null,
+                },
+                ...overrides,
+              }),
+            ),
+          );
+
+        const putSubagent = (input: {
+          readonly id: NodeId;
+          readonly threadId: ThreadId;
+          readonly childThreadId: ThreadId;
+          readonly status:
+            | "idle"
+            | "pending"
+            | "running"
+            | "waiting"
+            | "completed"
+            | "failed"
+            | "cancelled"
+            | "interrupted";
+          readonly origin?: "app_owned" | "provider_native";
+          readonly completedAt?: DateTime.Utc | null;
+          readonly result?: string | null;
+          readonly cancelledRunId?: RunId;
+          readonly disposed?: boolean;
+        }) =>
+          store.apply({
+            id: nextEventId(),
+            threadId: input.threadId,
+            occurredAt: now,
+            type: "subagent.updated",
+            payload: {
+              id: input.id,
+              threadId: input.threadId,
+              runId: null,
+              parentNodeId: NodeId.make(`node:parent:${input.id}`),
+              origin: input.origin ?? "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: input.childThreadId,
+              nativeTaskRef: null,
+              prompt: "work",
+              title: "work",
+              model: null,
+              ...(input.disposed === true
+                ? { completionDelivery: { state: "disposed" as const, observedByRunId: null } }
+                : {}),
+              ...(input.cancelledRunId === undefined
+                ? {}
+                : { cancelledRunId: input.cancelledRunId }),
+              status: input.status,
+              result: input.result ?? null,
+              startedAt: now,
+              completedAt: input.completedAt ?? null,
+              updatedAt: now,
+            },
+          });
+
+        const gp = ThreadId.make("thread:del:gp");
+        const parent = ThreadId.make("thread:del:p");
+        const child = ThreadId.make("thread:del:c");
+        const sibling = ThreadId.make("thread:del:sib");
+        const launched = ThreadId.make("thread:del:launched");
+        const forked = ThreadId.make("thread:del:fork");
+        const sideChat = ThreadId.make("thread:del:side");
+        const workflow = ThreadId.make("thread:del:wf");
+        const crossProject = ThreadId.make("thread:del:xproj");
+        const taskGpToP = NodeId.make("node:del:gp-p");
+        const taskPToC = NodeId.make("node:del:p-c");
+        const taskPToSib = NodeId.make("node:del:p-sib");
+
+        yield* putThread(gp);
+        yield* putThread(parent, {
+          lineage: { parentThreadId: gp, rootThreadId: gp, relationshipToParent: "subagent" },
+          forkedFrom: { type: "node", nodeId: taskGpToP },
+        });
+        yield* putThread(child, {
+          lineage: { parentThreadId: parent, rootThreadId: gp, relationshipToParent: "subagent" },
+          forkedFrom: { type: "node", nodeId: taskPToC },
+        });
+        yield* putThread(sibling, {
+          lineage: { parentThreadId: parent, rootThreadId: gp, relationshipToParent: "subagent" },
+          forkedFrom: { type: "node", nodeId: taskPToSib },
+        });
+        yield* putThread(launched);
+        yield* putThread(forked, {
+          lineage: { parentThreadId: parent, rootThreadId: gp, relationshipToParent: "fork" },
+        });
+        yield* putThread(sideChat, {
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: gp,
+            relationshipToParent: "subagent",
+            sideChat: true,
+          },
+        });
+        yield* putThread(workflow, {
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: gp,
+            relationshipToParent: "subagent",
+            workflowStep: true,
+          },
+        });
+        yield* putThread(crossProject, {
+          projectId: otherProjectId,
+          lineage: { parentThreadId: parent, rootThreadId: gp, relationshipToParent: "subagent" },
+          forkedFrom: {
+            type: "node",
+            nodeId: NodeId.make("node:del:p-xproj"),
+          },
+        });
+
+        // Both edges active (disposed delivery on GP->P does NOT cancel running child access).
+        yield* putSubagent({
+          id: taskGpToP,
+          threadId: gp,
+          childThreadId: parent,
+          status: "running",
+          disposed: true,
+        });
+        yield* putSubagent({
+          id: taskPToC,
+          threadId: parent,
+          childThreadId: child,
+          status: "waiting",
+        });
+        yield* putSubagent({
+          id: taskPToSib,
+          threadId: parent,
+          childThreadId: sibling,
+          status: "pending",
+        });
+        yield* putSubagent({
+          id: NodeId.make("node:del:p-xproj"),
+          threadId: parent,
+          childThreadId: crossProject,
+          status: "running",
+        });
+
+        const traced = traceSqlStatements();
+        assert.deepEqual(
+          yield* store.listDelegationAncestors(child).pipe(Effect.withTracer(traced.tracer)),
+          [
+            { threadId: parent, active: true },
+            { threadId: gp, active: true },
+          ],
+        );
+
+        // Verify SQLite uses the partial expression index on BOTH columns and the child_thread_id index.
+        const lineageQuery = traced.statements.find((statement) =>
+          statement.includes("orchestration_v2_projection_runs_delegated_task_idx"),
+        );
+        assert.isDefined(lineageQuery);
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${lineageQuery}`,
+        ))
+          .map((row) => row.detail)
+          .join("\n");
+        assert.include(
+          plan,
+          "USING INDEX orchestration_v2_projection_runs_delegated_task_idx (thread_id=? AND <expr>=?)",
+        );
+        assert.include(
+          plan,
+          "USING INDEX orchestration_v2_projection_subagents_child_thread_idx (child_thread_id=?)",
+        );
+
+        // Non-delegated, sibling, fork, sideChat, workflowStep, and cross-project isolation.
+        assert.deepEqual(yield* store.listDelegationAncestors(launched), []);
+        assert.deepEqual(yield* store.listDelegationAncestors(forked), []);
+        assert.deepEqual(yield* store.listDelegationAncestors(sideChat), []);
+        assert.deepEqual(yield* store.listDelegationAncestors(workflow), []);
+        assert.isFalse(
+          (yield* store.listDelegationAncestors(sibling)).some((row) => row.threadId === child),
+        );
+        assert.deepEqual(yield* store.listDelegationAncestors(crossProject), [
+          { threadId: parent, active: false },
+          { threadId: gp, active: false },
+        ]);
+
+        // Mixed-activity direction 1: GP -> P inactive while P -> C active => P active, GP inactive.
+        yield* putSubagent({
+          id: taskGpToP,
+          threadId: gp,
+          childThreadId: parent,
+          status: "completed",
+          completedAt: now,
+          result: "done",
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(child), [
+          { threadId: parent, active: true },
+          { threadId: gp, active: false },
+        ]);
+
+        // Mixed-activity direction 2: GP -> P active while P -> C inactive => BOTH inactive (cumulative).
+        yield* putSubagent({
+          id: taskGpToP,
+          threadId: gp,
+          childThreadId: parent,
+          status: "running",
+        });
+        yield* putSubagent({
+          id: taskPToC,
+          threadId: parent,
+          childThreadId: child,
+          status: "idle",
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(child), [
+          { threadId: parent, active: false },
+          { threadId: gp, active: false },
+        ]);
+
+        // CancelledRunId deactivates even if status is still running.
+        yield* putSubagent({
+          id: taskPToC,
+          threadId: parent,
+          childThreadId: child,
+          status: "running",
+          cancelledRunId: RunId.make("run:cancelled"),
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(child), [
+          { threadId: parent, active: false },
+          { threadId: gp, active: false },
+        ]);
+
+        // Settled original task + sibling/user follow-up does NOT reopen parent access.
+        yield* putSubagent({
+          id: taskPToC,
+          threadId: parent,
+          childThreadId: child,
+          status: "completed",
+          completedAt: now,
+          result: "done",
+        });
+        const siblingFollowupTask = NodeId.make("node:del:sib-followup");
+        const siblingMessageId = MessageId.make("msg:del:sib");
+        yield* store.apply({
+          id: nextEventId(),
+          threadId: child,
+          occurredAt: now,
+          type: "message.updated",
+          payload: {
+            id: siblingMessageId,
+            threadId: child,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            text: "from sibling",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: sibling,
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply(
+          runEvent(
+            nextEventId(),
+            "run.created",
+            makeRun(child, RunId.make("run:del:sib-followup"), now, {
+              ordinal: 1,
+              status: "running",
+              userMessageId: siblingMessageId,
+              delegatedTaskId: siblingFollowupTask,
+            }),
+          ),
+        );
+        yield* putSubagent({
+          id: siblingFollowupTask,
+          threadId: parent,
+          childThreadId: child,
+          status: "running",
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(child), [
+          { threadId: parent, active: false },
+          { threadId: gp, active: false },
+        ]);
+
+        // Parent-initiated follow-up (senderThreadId = parent) with non-rolled-back run reopens access.
+        const parentFollowupTask = NodeId.make("node:del:parent-followup");
+        const parentMessageId = MessageId.make("msg:del:parent");
+        yield* store.apply({
+          id: nextEventId(),
+          threadId: child,
+          occurredAt: now,
+          type: "message.updated",
+          payload: {
+            id: parentMessageId,
+            threadId: child,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            text: "from parent",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "mcp",
+            senderThreadId: parent,
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply(
+          runEvent(
+            nextEventId(),
+            "run.created",
+            makeRun(child, RunId.make("run:del:parent-followup"), now, {
+              ordinal: 2,
+              status: "running",
+              userMessageId: parentMessageId,
+              delegatedTaskId: parentFollowupTask,
+            }),
+          ),
+        );
+        yield* putSubagent({
+          id: parentFollowupTask,
+          threadId: parent,
+          childThreadId: child,
+          status: "running",
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(child), [
+          { threadId: parent, active: true },
+          { threadId: gp, active: true },
+        ]);
+
+        // Provider-native subagent never grants parent access.
+        const nativeChild = ThreadId.make("thread:del:native");
+        const nativeTask = NodeId.make("node:del:native");
+        yield* putThread(nativeChild, {
+          lineage: { parentThreadId: parent, rootThreadId: gp, relationshipToParent: "subagent" },
+          forkedFrom: { type: "node", nodeId: nativeTask },
+        });
+        yield* putSubagent({
+          id: nativeTask,
+          threadId: parent,
+          childThreadId: nativeChild,
+          origin: "provider_native",
+          status: "running",
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(nativeChild), [
+          { threadId: parent, active: false },
+          { threadId: gp, active: false },
+        ]);
+
+        // Archiving parent breaks chain for child.
+        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = ${DateTime.formatIso(now)} WHERE thread_id = ${parent}`;
+        assert.deepEqual(yield* store.listDelegationAncestors(child), [
+          { threadId: parent, active: false },
+          { threadId: gp, active: false },
+        ]);
+
+        // Cycle protection, depth cap (16), and malformed JSON safety never throw.
+        const cycA = ThreadId.make("thread:del:cyc-a");
+        const cycB = ThreadId.make("thread:del:cyc-b");
+        yield* putThread(cycA, {
+          lineage: { parentThreadId: cycB, rootThreadId: cycA, relationshipToParent: "subagent" },
+        });
+        yield* putThread(cycB, {
+          lineage: { parentThreadId: cycA, rootThreadId: cycA, relationshipToParent: "subagent" },
+        });
+        assert.deepEqual(yield* store.listDelegationAncestors(cycA), [
+          { threadId: cycB, active: false },
+        ]);
+
+        const malformed = ThreadId.make("thread:del:malformed");
+        yield* putThread(malformed);
+        yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{not-json' WHERE thread_id = ${malformed}`;
+        assert.deepEqual(yield* store.listDelegationAncestors(malformed), []);
+        yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${malformed}`;
+      }),
+  );
 });

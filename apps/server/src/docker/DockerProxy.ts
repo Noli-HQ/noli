@@ -61,6 +61,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
@@ -131,6 +132,20 @@ export interface DockerProxyBinding {
   readonly environment: Readonly<Record<string, string>>;
 }
 
+/**
+ * Delegation lineage for a thread: `none` for non-subagents (zero lineage queries), `known` with
+ * active and inactive ancestor thread sets for subagents, or `unavailable` when SQLite could not
+ * be read (fail-closed on requests).
+ */
+export type DelegationLineage =
+  | { readonly kind: "none" }
+  | {
+      readonly kind: "known";
+      readonly active: ReadonlySet<ThreadId>;
+      readonly inactive: ReadonlySet<ThreadId>;
+    }
+  | { readonly kind: "unavailable" };
+
 /** Who asks for an ownership change: you through a client, or a thread's agent (MCP). */
 export type DockerActor =
   | { readonly kind: "user" }
@@ -139,9 +154,33 @@ export type DockerActor =
       readonly threadId: ThreadId;
       readonly projectId: ProjectId;
       readonly projectScope: boolean;
+      readonly isSubagent?: boolean;
+      readonly lineage?: DelegationLineage;
     };
 
 export type AgentActor = Extract<DockerActor, { readonly kind: "agent" }>;
+
+/**
+ * Shared read visibility check for MCP (`docker_list`, `docker_stats`): own thread, active
+ * delegation ancestors under both thread and project scope, and project resources when granted.
+ */
+export function canAgentReadOwner(
+  actor: Pick<AgentActor, "threadId" | "projectId" | "lineage">,
+  owner:
+    | { readonly kind: "thread"; readonly threadId: ThreadId; readonly projectId: ProjectId }
+    | { readonly kind: "project"; readonly projectId: ProjectId }
+    | { readonly kind: "user" },
+  scope: "thread" | "project",
+): boolean {
+  if (owner.kind === "thread") {
+    if (owner.threadId === actor.threadId) return true;
+    return actor.lineage?.kind === "known" && actor.lineage.active.has(owner.threadId);
+  }
+  if (owner.kind === "project") {
+    return scope === "project" && owner.projectId === actor.projectId;
+  }
+  return false;
+}
 
 /** Something the proxy or the watcher did on its own that the thread should hear about. */
 export type DockerProxyNotice =
@@ -475,6 +514,11 @@ const NO_DOCKER_CLI =
   "Noli: attaching, exec and builds need docker.exe on this machine, and Noli found none in Docker's own folders or on its PATH.";
 /** Unread access isn't no access: whatever needs it is refused with this. */
 const ACCESS_UNREAD = "Noli: the Docker access records couldn't be read; try again.";
+/** Unread delegation lineage fails closed on requests rather than opening transitive access. */
+const LINEAGE_UNAVAILABLE = "Noli: could not verify delegation status for this thread; try again.";
+const NO_DELEGATION: DelegationLineage = { kind: "none" };
+const CONTAINER_DEP_MAX = 16;
+const LINEAGE_WARN_INTERVAL_MS = 60_000;
 /** Exec IDs a bound socket remembers, for the calls that follow their create. */
 const EXECS_REMEMBERED = 256;
 const NOLI_LABEL = /^codes\.noli\./;
@@ -672,16 +716,30 @@ function machineAddresses() {
 
 const describeOwner = (owner: DockerOwner | null): DockerOwner => owner ?? { kind: "user" };
 
+interface RememberedExec {
+  readonly containerId: string;
+  /** Approved existing-container/volume policy finding details from `execCreate`. */
+  readonly approved: ReadonlyArray<string>;
+}
+
+interface TrackedStream {
+  readonly containerId: string;
+  /** True for `logs -f`, `stats`, and `wait` (closed on expired ancestor, kept for own containers). */
+  readonly readOnly: boolean;
+}
+
 interface BoundThread {
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
+  readonly isSubagent: boolean;
+  readonly rootThreadId: ThreadId | null;
   readonly endpoint: DockerThreadEndpoint.ThreadEndpoint;
   readonly scope: Scope.Closeable;
   /** Provider sessions and terminals of the thread using the socket. */
   readonly holders: Set<string>;
   readonly fibers: Set<Fiber.Fiber<void>>;
-  /** Exec IDs made through this socket and the container each runs in. */
-  readonly execs: Map<string, string>;
+  /** Exec IDs made through this socket, their container and approved policy findings. */
+  readonly execs: Map<string, RememberedExec>;
   /**
    * One-shot slots, by engine and name (`slotKey`): a container of yours the thread renamed or
    * removed with no replacement yet, which the next create of that name on that engine replaces.
@@ -698,8 +756,10 @@ interface BoundThread {
    * revoke and a request's slot or rebuild step each see the other whole.
    */
   readonly bookkeeping: Semaphore.Semaphore;
-  /** Open log, attach and exec streams, by the container each reads. */
-  readonly streams: Map<ProxyConnection, string>;
+  /** Open log, stats, wait, attach and exec streams, by the container each reads. */
+  readonly streams: Map<ProxyConnection, TrackedStream>;
+  /** Open `/events` streams (`null` while initial standpoint check is in flight, else active ancestors). */
+  readonly eventsStreams: Map<ProxyConnection, ReadonlySet<ThreadId> | null>;
 }
 
 interface ReplacementSlot {
@@ -733,6 +793,8 @@ interface Standpoint {
   readonly view: DockerInventory.DockerInventoryView;
   readonly bound: { readonly threadId: ThreadId; readonly projectId: ProjectId };
   readonly projectScope: boolean;
+  readonly isSubagent: boolean;
+  readonly lineage: DelegationLineage;
 }
 
 /** One request's view of the engine and of what the thread may touch. */
@@ -760,6 +822,7 @@ const make = Effect.gen(function* () {
   const maxRuntimeMode = settings.managedPolicy?.limits?.maxRuntimeMode;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
+  const eventSink = yield* EventSink.EventSinkV2;
   const environmentId: EnvironmentId = yield* (yield* ServerEnvironment.ServerEnvironment)
     .getEnvironmentId;
   const platform = yield* HostProcess.Platform;
@@ -842,11 +905,79 @@ const make = Effect.gen(function* () {
       .get(shell.projectId)
       .pipe(Effect.orElseSucceed(() => Option.none()));
     const workspaceRoot = Option.getOrUndefined(project)?.workspaceRoot;
+    const lineage = (
+      shell as {
+        readonly lineage?: {
+          readonly relationshipToParent?: string | null;
+          readonly sideChat?: boolean;
+          readonly workflowStep?: boolean;
+          readonly rootThreadId?: ThreadId | null;
+        };
+      }
+    ).lineage;
+    const isSubagent =
+      lineage?.relationshipToParent === "subagent" &&
+      lineage.sideChat !== true &&
+      lineage.workflowStep !== true;
     return {
       projectId: shell.projectId,
       worktree: shell.worktreePath || null,
       roots: workspaceRoot ? [workspaceRoot] : [],
+      isSubagent,
+      rootThreadId: lineage?.rootThreadId ?? null,
     };
+  });
+
+  let lastLineageWarnMs = 0;
+
+  const ancestorsToLineage = (
+    ancestors: ReadonlyArray<ProjectionStore.DelegationAncestor>,
+  ): DelegationLineage => {
+    const active = new Set<ThreadId>();
+    const inactive = new Set<ThreadId>();
+    for (const ancestor of ancestors) {
+      if (ancestor.active) active.add(ancestor.threadId);
+      else inactive.add(ancestor.threadId);
+    }
+    return { kind: "known", active, inactive };
+  };
+
+  /** Active and inactive ancestors for a subagent; non-subagents return `none` with zero queries. */
+  const lineageFor = Effect.fnUntraced(function* (threadId: ThreadId, isSubagent: boolean) {
+    if (!isSubagent) return NO_DELEGATION;
+    return yield* projections.listDelegationAncestors(threadId).pipe(
+      Effect.map(ancestorsToLineage),
+      Effect.catch((cause) =>
+        Effect.gen(function* () {
+          const nowMs = yield* Clock.currentTimeMillis;
+          if (nowMs - lastLineageWarnMs >= LINEAGE_WARN_INTERVAL_MS) {
+            lastLineageWarnMs = nowMs;
+            yield* Effect.logWarning(
+              "Could not read Docker delegation lineage; refusing ancestor access.",
+              cause,
+            );
+          }
+          return { kind: "unavailable" } satisfies DelegationLineage;
+        }),
+      ),
+    );
+  });
+
+  /** Refreshes live lineage, inventory, rows and access after a wait or before streaming. */
+  const refreshStandpoint = Effect.fnUntraced(function* <S extends Standpoint>(standpoint: S) {
+    const lineage = yield* lineageFor(standpoint.bound.threadId, standpoint.isSubagent);
+    const view = yield* inventory.view;
+    const rows = yield* resources.rows(standpoint.engineId);
+    const access = yield* resources
+      .access(standpoint.engineId)
+      .pipe(Effect.orElseSucceed(() => standpoint.access));
+    return {
+      ...standpoint,
+      lineage,
+      view,
+      rows,
+      access,
+    } satisfies Standpoint as S;
   });
 
   /** Whether the thread's mode asks, read when a question would be raised: a thread can switch. */
@@ -1110,7 +1241,7 @@ const make = Effect.gen(function* () {
   ) {
     const { threadId } = session.bound;
     const verdict = yield* evaluate;
-    if (verdict.kind === "allow") return { verdict, approved: [] } as const;
+    if (verdict.kind === "allow") return { verdict, approved: [], waited: false } as const;
     const breaks = verdict.findings.map((finding) => finding.detail);
     if (verdict.kind === "refuse") {
       const [first] = verdict.findings;
@@ -1128,6 +1259,7 @@ const make = Effect.gen(function* () {
           bindRoots: verdict.bindRoots,
         } satisfies DockerPolicy.DockerPolicyVerdict,
         approved: breaks,
+        waited: false,
       } as const;
     }
     const held = yield* holdFor(
@@ -1153,7 +1285,7 @@ const make = Effect.gen(function* () {
     if ("refusal" in held) return { refusal: held.refusal } as const;
     const again = yield* recheckPolicy(session, evaluate, breaks, request.operation);
     if ("refusal" in again) return { refusal: again.refusal } as const;
-    return { verdict: again.verdict, approved: breaks } as const;
+    return { verdict: again.verdict, approved: breaks, waited: true } as const;
   });
 
   /**
@@ -1432,7 +1564,11 @@ const make = Effect.gen(function* () {
     if ("refusal" in decided) {
       return { refused: yield* refuse(conn, request, decided.refusal) } as const;
     }
-    return { verdict: decided.verdict, approved: decided.approved } as const;
+    return {
+      verdict: decided.verdict,
+      approved: decided.approved,
+      waited: decided.waited,
+    } as const;
   });
 
   /** Docker's CLI, looked for until it is found; only a Windows host needs it. */
@@ -1794,13 +1930,61 @@ const make = Effect.gen(function* () {
     resolved: Pick<Resolved, "id" | "createdAtMs">,
   ) => accessIn(session.access, session.bound.threadId, kind, resolved);
 
+  const isActiveAncestor = (
+    lineage: DelegationLineage,
+    owner: DockerResources.DockerRowOwner | null | undefined,
+  ): boolean =>
+    owner?.kind === "thread" && lineage.kind === "known" && lineage.active.has(owner.threadId);
+
+  const REFUSAL_VERBS: Readonly<Record<string, string>> = {
+    stopping: "stop",
+    starting: "start",
+    restarting: "restart",
+    removing: "remove",
+    renaming: "rename",
+    updating: "update",
+    pausing: "pause",
+    unpausing: "unpause",
+    resizing: "resize",
+    attaching: "attach to",
+    "attaching to": "attach to",
+    "waiting on": "wait on",
+    killing: "kill",
+    "copying files into": "copy files into",
+    "copying files from": "copy files from",
+    "running a command in": "run a command in",
+    exporting: "export",
+  };
+  const refusalVerb = (operation: string) => REFUSAL_VERBS[operation] ?? operation;
+
+  const ancestorWriteRefusal = (resource: string, operation: string, composeHint = false) =>
+    `Noli: ${resource} belongs to an ancestor thread; delegated threads can inspect and use it while the delegation is active, but cannot ${refusalVerb(operation)} it.${composeHint ? " To run a separate stack, pass a different Compose project name (-p)." : ""}`;
+
+  const expiredAncestorRefusal = (containerName: string, expired: ReadonlyArray<string>) =>
+    `Noli: container ${containerName} uses ${listText(expired)} from an ancestor thread whose delegation is no longer active.`;
+
+  const disallowedAncestorContainerRefs = (body: Json): ReadonlySet<string> => {
+    const host = record(body.HostConfig);
+    const disallowed = new Set<string>();
+    for (const field of ["PidMode", "IpcMode", "UsernsMode", "UTSMode", "CgroupnsMode"] as const) {
+      const value = text(host[field]);
+      if (value.startsWith("container:")) disallowed.add(value.slice("container:".length));
+    }
+    for (const from of Array.isArray(host.VolumesFrom) ? host.VolumesFrom.map(text) : []) {
+      const ref = from.split(":")[0] ?? "";
+      if (ref !== "") disallowed.add(ref);
+    }
+    return disallowed;
+  };
+
   type Standing =
     | { readonly kind: "own"; readonly row: DockerResources.DockerResourceRow }
+    | { readonly kind: "ancestor"; readonly row: DockerResources.DockerResourceRow }
     | { readonly kind: "access"; readonly grant: DockerResources.DockerAccessRow }
     | { readonly kind: "yours" }
     | { readonly kind: "other"; readonly owner: DockerResources.DockerRowOwner | null };
 
-  /** What the thread may do with a resource: its own, yours it has access to, yours, another's. */
+  /** What the thread may do with a resource: its own, an active ancestor's, yours (with or without access), or another's. */
   const standingOf = (
     session: Standpoint,
     kind: "container" | "volume" | "network",
@@ -1812,9 +1996,9 @@ const make = Effect.gen(function* () {
     }
     const row = ownerOf(session, kind, resolved);
     if (row !== null) {
-      return inScope(session, row.owner)
-        ? { kind: "own", row }
-        : { kind: "other", owner: row.owner };
+      if (inScope(session, row.owner)) return { kind: "own", row };
+      if (isActiveAncestor(session.lineage, row.owner)) return { kind: "ancestor", row };
+      return { kind: "other", owner: row.owner };
     }
     const grant = accessOf(session, kind, resolved);
     return grant === undefined ? { kind: "yours" } : { kind: "access", grant };
@@ -1861,72 +2045,322 @@ const make = Effect.gen(function* () {
     return undefined;
   };
 
-  /**
-   * The resources of yours (no ownership row) a container uses: volumes it mounts, networks it
-   * is on, containers whose volumes or namespaces it shares.
-   */
-  const yoursUsed = (
-    rows: ReadonlyMap<string, DockerResources.DockerResourceRow>,
-    view: DockerInventory.DockerInventoryView,
-    json: Json,
-  ): ReadonlyArray<AccessTarget> => {
-    const uses = dockerContainerUses(json);
-    const found: Array<AccessTarget> = [];
-    for (const name of uses.volumes) {
-      const entry = view.entries.get(DockerInventory.dockerEntryKey("volume", name));
-      if (entry === undefined) continue;
-      const row = rows.get(DockerResources.dockerRowKey("volume", name));
-      if (row !== undefined && row.createdAtMs === entry.createdAtMs) continue;
-      found.push(entryTarget(entry));
+  /** A network in the inventory by exact ID or name (ID prefixes fall through to Docker lookup). */
+  const networkEntry = (view: DockerInventory.DockerInventoryView, ref: string) => {
+    const exact = view.entries.get(DockerInventory.dockerEntryKey("network", ref));
+    if (exact !== undefined) return exact;
+    for (const entry of view.entries.values()) {
+      if (entry.kind === "network" && entry.name === ref) return entry;
     }
+    return undefined;
+  };
+
+  interface OwnedDependency {
+    readonly kind: DockerResources.DockerAccessKind;
+    readonly id: string;
+    readonly name: string;
+    readonly row: DockerResources.DockerResourceRow;
+  }
+
+  interface ContainerDependencies {
+    readonly yours: ReadonlyArray<AccessTarget>;
+    readonly owned: ReadonlyArray<OwnedDependency>;
+    readonly containers: ReadonlyArray<Resolved>;
+    readonly volumes: ReadonlyArray<Resolved>;
+  }
+
+  /** Resolves a network reference (including name-only entries before first start) to a live ID. */
+  const resolveNetworkRef = Effect.fnUntraced(function* (
+    ctx: Pick<Standpoint, "docker" | "view">,
+    network: { readonly id: string; readonly name: string },
+    strict: boolean,
+  ) {
+    if (network.id !== "") {
+      const entry = ctx.view.entries.get(DockerInventory.dockerEntryKey("network", network.id));
+      if (entry !== undefined) {
+        return {
+          id: entry.id,
+          name: entry.name,
+          createdAtMs: entry.createdAtMs,
+          ...(entry.composeProject === undefined ? {} : { compose: entry.composeProject }),
+        } as const;
+      }
+      return {
+        id: network.id,
+        name: network.name || network.id,
+        createdAtMs: 0,
+      } as const;
+    }
+    if (network.name === "") return null;
+    const entry = networkEntry(ctx.view, network.name);
+    if (entry !== undefined) {
+      if (entry.builtIn === true || DockerPolicy.isBuiltInNetwork(entry.name, "")) return null;
+      return {
+        id: entry.id,
+        name: entry.name,
+        createdAtMs: entry.createdAtMs,
+        ...(entry.composeProject === undefined ? {} : { compose: entry.composeProject }),
+      } as const;
+    }
+    const found = strict
+      ? yield* lookup(ctx, "network", network.name)
+      : yield* resolve(ctx, "network", network.name).pipe(Effect.orElseSucceed(() => null));
+    if (found === null || isBuiltIn(found)) return null;
+    const compose = composeLabel(found.json);
+    return {
+      id: found.id,
+      name: found.name,
+      createdAtMs: found.createdAtMs,
+      ...(compose === "" ? {} : { compose }),
+    } as const;
+  });
+
+  /**
+   * Walks a container's direct and transitive dependencies (volumes, networks including name-only
+   * entries, and referenced owned containers), bounded and cycle-guarded.
+   */
+  const inspectContainerDependencies = Effect.fnUntraced(function* (
+    ctx: Pick<Standpoint, "docker" | "rows" | "view">,
+    rootJson: Json,
+    options: {
+      readonly rootId?: string | undefined;
+      readonly strict: boolean;
+      readonly collectVolumes: boolean;
+    },
+  ) {
+    const yours: Array<AccessTarget> = [];
+    const owned: Array<OwnedDependency> = [];
+    const containers: Array<Resolved> = [];
+    const volumes: Array<Resolved> = [];
+    const seenYours = new Set<string>();
+    const seenOwned = new Set<string>();
+    const seenVolumes = new Set<string>();
+    const visitedContainers = new Set<string>();
+    if (options.rootId !== undefined && options.rootId !== "") {
+      visitedContainers.add(options.rootId);
+    }
+
+    const addYours = (target: AccessTarget) => {
+      const key = `${target.kind}:${target.id}`;
+      if (!seenYours.has(key)) {
+        seenYours.add(key);
+        yours.push(target);
+      }
+    };
+    const addOwned = (dep: OwnedDependency) => {
+      const key = `${dep.kind}:${dep.id}`;
+      if (!seenOwned.has(key)) {
+        seenOwned.add(key);
+        owned.push(dep);
+      }
+    };
+
+    const queue: Array<Json> = [rootJson];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const uses = dockerContainerUses(current);
+
+      for (const name of uses.volumes) {
+        if (seenVolumes.has(name)) continue;
+        seenVolumes.add(name);
+        const entry = ctx.view.entries.get(DockerInventory.dockerEntryKey("volume", name));
+        if (entry !== undefined && !options.collectVolumes) {
+          const row = ctx.rows.get(DockerResources.dockerRowKey("volume", name));
+          if (row !== undefined && row.createdAtMs === entry.createdAtMs) {
+            addOwned({ kind: "volume", id: name, name, row });
+          } else {
+            addYours(entryTarget(entry));
+          }
+          continue;
+        }
+        const found = options.strict
+          ? yield* lookup(ctx, "volume", name)
+          : yield* resolve(ctx, "volume", name).pipe(Effect.orElseSucceed(() => null));
+        if (found === null) continue;
+        if (options.collectVolumes) volumes.push(found);
+        const row = ctx.rows.get(DockerResources.dockerRowKey("volume", found.id));
+        if (row !== undefined && row.createdAtMs === found.createdAtMs) {
+          addOwned({ kind: "volume", id: found.id, name: found.name, row });
+        } else {
+          addYours(targetOf("volume", found));
+        }
+      }
+
+      for (const network of uses.networks) {
+        const resolved = yield* resolveNetworkRef(ctx, network, options.strict);
+        if (resolved === null) continue;
+        const row = ctx.rows.get(DockerResources.dockerRowKey("network", resolved.id));
+        if (row !== undefined) {
+          addOwned({ kind: "network", id: resolved.id, name: resolved.name, row });
+        } else {
+          addYours({ kind: "network", ...resolved });
+        }
+      }
+
+      for (const ref of uses.containers) {
+        const found = options.strict
+          ? yield* lookup(ctx, "container", ref)
+          : yield* resolve(ctx, "container", ref).pipe(Effect.orElseSucceed(() => null));
+        if (found === null) continue;
+        const row = ctx.rows.get(DockerResources.dockerRowKey("container", found.id));
+        if (row !== undefined) {
+          addOwned({ kind: "container", id: found.id, name: found.name, row });
+          if (!visitedContainers.has(found.id)) {
+            if (visitedContainers.size >= CONTAINER_DEP_MAX) {
+              if (options.strict) {
+                return yield* new DockerLookupFailed({
+                  kind: "container",
+                  ref,
+                  status: 400,
+                  detail: "container dependency chain exceeds limit",
+                });
+              }
+              continue;
+            }
+            visitedContainers.add(found.id);
+            containers.push(found);
+            queue.push(found.json);
+          }
+        } else {
+          addYours(targetOf("container", found));
+        }
+      }
+    }
+
+    return { yours, owned, containers, volumes } satisfies ContainerDependencies;
+  });
+
+  /** What a container uses, as `kind:id` keys (resolving name-only networks to live IDs). */
+  const resolveUsesOf = Effect.fnUntraced(function* (
+    ctx: Pick<Standpoint, "docker" | "view">,
+    json: Json,
+  ) {
+    const uses = dockerContainerUses(json);
+    const keys = new Set<string>(uses.volumes.map((name) => `volume:${name}`));
     for (const network of uses.networks) {
-      if (rows.has(DockerResources.dockerRowKey("network", network.id))) continue;
-      const entry = view.entries.get(DockerInventory.dockerEntryKey("network", network.id));
-      found.push(
-        entry === undefined
-          ? { kind: "network", id: network.id, name: network.name, createdAtMs: 0 }
-          : entryTarget(entry),
-      );
+      const resolved = yield* resolveNetworkRef(ctx, network, false);
+      if (resolved !== null) keys.add(`network:${resolved.id}`);
     }
     for (const ref of uses.containers) {
-      const entry = containerEntry(view, ref);
-      if (entry === undefined || rows.has(DockerResources.dockerRowKey("container", entry.id))) {
-        continue;
+      const entry = containerEntry(ctx.view, ref);
+      if (entry !== undefined) {
+        keys.add(`container:${entry.id}`);
+      } else {
+        const found = yield* resolve(ctx, "container", ref).pipe(Effect.orElseSucceed(() => null));
+        if (found !== null) keys.add(`container:${found.id}`);
       }
-      found.push(entryTarget(entry));
     }
-    return found;
+    return keys as ReadonlySet<string>;
+  });
+
+  /**
+   * Checks whether an `own` container's dependencies include a resource owned by an inactive
+   * ancestor thread (never skipping `dep.row.adopted`), or any foreign thread when lineage is
+   * unavailable. Callers exempt `adopted === true` on the subject `own` container only.
+   */
+  const expiredAncestorOwnedUsed = (
+    lineage: DelegationLineage,
+    subjectThreadId: ThreadId,
+    deps: Pick<ContainerDependencies, "owned">,
+  ):
+    | { readonly kind: "ok" }
+    | { readonly kind: "unavailable" }
+    | { readonly kind: "expired"; readonly resources: ReadonlyArray<string> } => {
+    const foreign = deps.owned.filter(
+      (dep) => dep.row.owner.kind === "thread" && dep.row.owner.threadId !== subjectThreadId,
+    );
+    if (foreign.length === 0) return { kind: "ok" };
+    if (lineage.kind === "unavailable") return { kind: "unavailable" };
+    if (lineage.kind === "none") return { kind: "ok" };
+    const expired = foreign
+      .filter(
+        (dep) => dep.row.owner.kind === "thread" && lineage.inactive.has(dep.row.owner.threadId),
+      )
+      .map((dep) => `${dep.kind} ${dep.name}`);
+    return expired.length > 0 ? { kind: "expired", resources: expired } : { kind: "ok" };
   };
 
-  /** What a container uses, as `kind:id` keys (a volume by name), for a replacement to reuse. */
-  const usesOf = (view: DockerInventory.DockerInventoryView, json: Json): ReadonlySet<string> => {
-    const uses = dockerContainerUses(json);
-    return new Set([
-      ...uses.volumes.map((name) => `volume:${name}`),
-      ...uses.networks.map((network) => `network:${network.id}`),
-      ...uses.containers.flatMap((ref) => {
-        const entry = containerEntry(view, ref);
-        return entry === undefined ? [] : [`container:${entry.id}`];
-      }),
-    ]);
+  /**
+   * For an `ancestor` container, every transitive owned dependency must also be in scope or belong
+   * to an active ancestor (catches expired grandparents and unrelated threads).
+   */
+  const ancestorForeignDepsRefusal = (
+    session: Standpoint,
+    containerName: string,
+    deps: Pick<ContainerDependencies, "owned">,
+  ): string | null => {
+    const disallowed = deps.owned.filter(
+      (dep) =>
+        !inScope(session, dep.row.owner) && !isActiveAncestor(session.lineage, dep.row.owner),
+    );
+    if (disallowed.length === 0) return null;
+    if (session.lineage.kind === "unavailable") return LINEAGE_UNAVAILABLE;
+    if (session.lineage.kind === "known") {
+      const inactive = session.lineage.inactive;
+      const expired = disallowed
+        .filter((dep) => dep.row.owner.kind === "thread" && inactive.has(dep.row.owner.threadId))
+        .map((dep) => `${dep.kind} ${dep.name}`);
+      if (expired.length > 0) return expiredAncestorRefusal(containerName, expired);
+    }
+    const first = disallowed[0]!;
+    return notOwned(`${first.kind} ${first.name}`, first.row.owner);
   };
+
+  /**
+   * Evaluates an ancestor container, every transitively referenced owned container, and every
+   * mounted existing named volume under the child thread's own DockerPolicy.
+   */
+  const evaluateExistingContainerTree = Effect.fnUntraced(function* (
+    session: Session,
+    container: Resolved,
+    deps: Pick<ContainerDependencies, "containers" | "volumes">,
+  ) {
+    const allContainers = [container, ...deps.containers];
+    const sources = allContainers.flatMap((item) =>
+      DockerPolicy.dockerContainerBindSources(item.json, windowsHost),
+    );
+    const { rules, context } = yield* policyContext(session, sources);
+    const verdicts: Array<DockerPolicy.DockerPolicyVerdict> = [
+      ...allContainers.map((item) => DockerPolicy.evaluateExistingContainer(item.json, context)),
+      ...deps.volumes.map((volume) => DockerPolicy.evaluateExistingVolume(volume.json, rules)),
+    ];
+    return DockerPolicy.combinePolicyVerdicts(verdicts);
+  });
 
   /** Docker may start it on its own and something in it must be checked on every start. */
-  const ownStartChecked = (
-    rows: ReadonlyMap<string, DockerResources.DockerResourceRow>,
-    view: DockerInventory.DockerInventoryView,
+  const ownStartChecked = Effect.fnUntraced(function* (
+    ctx: Pick<Standpoint, "docker" | "rows" | "view">,
     json: Json,
-  ) => {
+    subjectId?: string,
+    subjectThreadId?: ThreadId | null,
+  ) {
     const facts = DockerPolicy.dockerCreateFacts(
       { HostConfig: record(json.HostConfig) },
       windowsHost,
     );
-    return (
-      facts.restarts &&
-      (DockerPolicy.dockerContainerBindSources(json, windowsHost).length > 0 ||
-        yoursUsed(rows, view, json).length > 0)
+    if (!facts.restarts) return false;
+    if (DockerPolicy.dockerContainerBindSources(json, windowsHost).length > 0) return true;
+    return yield* inspectContainerDependencies(ctx, json, {
+      rootId: subjectId,
+      strict: true,
+      collectVolumes: false,
+    }).pipe(
+      Effect.map(
+        (deps) =>
+          deps.yours.length > 0 ||
+          deps.owned.some(
+            (dep) =>
+              dep.row.owner.kind === "thread" &&
+              (subjectThreadId === undefined ||
+                subjectThreadId === null ||
+                dep.row.owner.threadId !== subjectThreadId),
+          ),
+      ),
+      // Post-response callers cannot abort or fail: default to true so recheckStart still runs.
+      Effect.catchTags({ DockerLookupFailed: () => Effect.succeed(true) }),
+      Effect.orElseSucceed(() => true),
     );
-  };
+  });
   /** A rebuilt service is yours: only its bind mounts are checked, as on a check-only row. */
   const replacementStartChecked = (json: Json) =>
     DockerPolicy.dockerCreateFacts({ HostConfig: record(json.HostConfig) }, windowsHost).restarts &&
@@ -1987,7 +2421,8 @@ const make = Effect.gen(function* () {
     const reduce = (item: unknown) => {
       const json = record(item);
       if (kind === "container") {
-        if (inScope(session, rowOf(session, "container", text(json.Id))?.owner)) return item;
+        const owner = rowOf(session, "container", text(json.Id))?.owner;
+        if (inScope(session, owner) || isActiveAncestor(session.lineage, owner)) return item;
         if (accessRowOf(session, "container", text(json.Id)) !== undefined) return item;
         return {
           Id: json.Id,
@@ -2001,7 +2436,9 @@ const make = Effect.gen(function* () {
       }
       if (kind === "network") {
         if (DockerPolicy.isBuiltInNetwork(text(json.Name), text(json.Driver))) return item;
-        return inScope(session, rowOf(session, "network", text(json.Id))?.owner) ||
+        const owner = rowOf(session, "network", text(json.Id))?.owner;
+        return inScope(session, owner) ||
+          isActiveAncestor(session.lineage, owner) ||
           accessRowOf(session, "network", text(json.Id)) !== undefined
           ? item
           : { Name: json.Name, Id: json.Id, ...composeLabels(json) };
@@ -2010,7 +2447,7 @@ const make = Effect.gen(function* () {
       const row = rowOf(session, "volume", identity.id);
       return (row !== undefined &&
         row.createdAtMs === identity.createdAtMs &&
-        inScope(session, row.owner)) ||
+        (inScope(session, row.owner) || isActiveAncestor(session.lineage, row.owner))) ||
         (row === undefined && accessOf(session, "volume", identity) !== undefined)
         ? item
         : { Name: json.Name, ...composeLabels(json) };
@@ -2040,38 +2477,44 @@ const make = Effect.gen(function* () {
     return false;
   };
 
-  /** Events of the thread's scope only; a container's own labels count while its row lands. */
+  /** Events of the thread's scope and active ancestors; a container's labels count while its row lands. */
   const eventInScope = (session: Session, line: string) => {
     const event = record(parseJson(Buffer.from(line)));
     const actor = record(event.Actor);
     const id = text(actor.ID);
     const attributes = record(actor.Attributes);
+    const visibleOwner = (owner: DockerResources.DockerRowOwner | null | undefined) =>
+      inScope(session, owner) || isActiveAncestor(session.lineage, owner);
     const containerInScope = (containerId: string) =>
-      inScope(session, rowOf(session, "container", containerId)?.owner) ||
+      visibleOwner(rowOf(session, "container", containerId)?.owner) ||
       accessRowOf(session, "container", containerId) !== undefined;
+    const labelThread = text(attributes["codes.noli.thread"]);
     switch (text(event.Type)) {
       case "container":
         return (
           containerInScope(id) ||
-          (attributes["codes.noli.thread"] === session.bound.threadId &&
-            attributes["codes.noli.environment"] === environmentId)
+          (attributes["codes.noli.environment"] === environmentId &&
+            labelThread !== "" &&
+            (labelThread === session.bound.threadId ||
+              (session.lineage.kind === "known" &&
+                session.lineage.active.has(labelThread as ThreadId))))
         );
       case "network":
         return (
-          inScope(session, rowOf(session, "network", id)?.owner) ||
+          visibleOwner(rowOf(session, "network", id)?.owner) ||
           accessRowOf(session, "network", id) !== undefined ||
           (DockerPolicy.isBuiltInNetwork(text(attributes.name), text(attributes.type)) &&
             containerInScope(text(attributes.container)))
         );
       case "volume":
         return (
-          inScope(session, rowOf(session, "volume", id)?.owner) ||
+          visibleOwner(rowOf(session, "volume", id)?.owner) ||
           accessRowOf(session, "volume", id) !== undefined ||
           containerInScope(text(attributes.container))
         );
       case "image":
         return (
-          inScope(session, rowOf(session, "image", id)?.owner) ||
+          visibleOwner(rowOf(session, "image", id)?.owner) ||
           ownImageNamed(session, tagName(text(attributes.name) || id) ?? "")
         );
       default:
@@ -2204,7 +2647,7 @@ const make = Effect.gen(function* () {
     return {
       engineId: session.engineId,
       originalId: original.id,
-      uses: usesOf(session.view, original.json),
+      uses: yield* resolveUsesOf(session, original.json),
     } as const;
   });
 
@@ -2257,23 +2700,26 @@ const make = Effect.gen(function* () {
    * The thread renamed or removed a container of yours it has access to: the next create of that
    * name rebuilds it, unless it already has a replacement or this is compose's final rename.
    */
-  const openSlot = (
+  const openSlot = Effect.fnUntraced(function* (
     session: Session,
     container: Resolved,
     grant: DockerResources.DockerAccessRow,
     renamedTo: string | null,
     /** The thread's revoke count read with the grant: what was revoked since stays out. */
     revokes: number,
-  ) =>
-    bookkept(
+  ) {
+    // Resolve network names outside the bookkeeping semaphore so no lock is held across I/O.
+    const uses = yield* resolveUsesOf(session, container.json);
+    yield* bookkept(
       session,
       Effect.sync(() => {
         // Removed, its grant can leave the mirror with the container; only a revoke shuts the slot.
         const live = accessRowOf(session, "container", container.id);
         if (live === undefined && renamedTo !== null) return;
-        openSlotNow(session, container, live ?? grant, renamedTo, revokes);
+        openSlotNow(session, container, live ?? grant, renamedTo, revokes, uses);
       }),
     );
+  });
 
   const openSlotNow = (
     session: Session,
@@ -2281,6 +2727,7 @@ const make = Effect.gen(function* () {
     grant: DockerResources.DockerAccessRow,
     renamedTo: string | null,
     revokes: number,
+    uses: ReadonlySet<string>,
   ) => {
     if (revokedAfter(session, `container:${container.id}`, revokes)) return;
     if (
@@ -2295,11 +2742,7 @@ const make = Effect.gen(function* () {
       engineId: session.engineId,
       originalId: container.id,
       // A use revoked since isn't the rebuild's to reuse: it asks for that one again.
-      uses: new Set(
-        [...usesOf(session.view, container.json)].filter(
-          (use) => !revokedAfter(session, use, revokes),
-        ),
-      ),
+      uses: new Set([...uses].filter((use) => !revokedAfter(session, use, revokes))),
     });
   };
 
@@ -2334,8 +2777,9 @@ const make = Effect.gen(function* () {
         return DockerPolicy.evaluateContainerCreate(body, policy.context);
       }),
     );
+    let current = session;
     const settled = yield* settle(
-      session,
+      current,
       conn,
       request,
       evaluate,
@@ -2344,6 +2788,7 @@ const make = Effect.gen(function* () {
       toJsonText(body),
     );
     if ("refused" in settled) return settled.refused;
+    if (settled.waited) current = yield* refreshStandpoint(current);
     let verdict = settled.verdict;
     const rebuildChanged = `Noli: access to what ${label} rebuilds changed while it was checked; run it again.`;
     /** A rebuild stays one of the same original, with nothing it rests on revoked since. */
@@ -2351,49 +2796,172 @@ const make = Effect.gen(function* () {
       now === null
         ? was === null
         : (was === null || now.originalId === was.originalId) &&
-          !replacementRevoked(session, now, revokes);
-    let replacing = yield* replacementFor(session, name);
+          !replacementRevoked(current, now, revokes);
+    let replacing = yield* replacementFor(current, name);
     if (!rebuildStands(start.slot, replacing)) return yield* refuse(conn, request, rebuildChanged);
+    const disallowedAncestor = disallowedAncestorContainerRefs(body);
 
-    // What it names must be in scope; yours it may use once you give access, and a rebuilt
-    // service may use what its original used.
-    const named = Effect.fnUntraced(function* () {
-      const asked: Array<AccessTarget> = [];
+    type AncestorTarget =
+      | {
+          readonly kind: "container";
+          readonly found: Resolved;
+          readonly deps: ContainerDependencies;
+        }
+      | { readonly kind: "volume"; readonly found: Resolved };
+
+    // What it names must be in scope or an active ancestor's (with allowlisted container modes);
+    // yours it may use once you give access, and a rebuilt service may use what its original used.
+    const named = Effect.fnUntraced(function* (ctx: Session) {
+      const askedByKey = new Map<string, AccessTarget>();
       const missing: Array<string> = [];
-      const check = (kind: "container" | "network" | "volume", found: Resolved) => {
-        if (replacing?.uses.has(`${kind}:${found.id}`) === true) return null;
-        const standing = standingOf(session, kind, found);
-        if (standing.kind === "other") return notOwned(`${kind} ${found.name}`, standing.owner);
-        if (standing.kind === "yours") asked.push(targetOf(kind, found));
-        return null;
+      const ancestorTargets: Array<AncestorTarget> = [];
+      const addAsked = (target: AccessTarget) => {
+        const key = `${target.kind}:${target.id}`;
+        if (!askedByKey.has(key)) askedByKey.set(key, target);
       };
       // A missing one gets the proxy's 404: a name passed on could name something new by then.
       for (const ref of facts.containers) {
-        const found = yield* lookup(session, "container", ref);
+        const found = yield* lookup(ctx, "container", ref);
         if (found === null) return { notFound: `No such container: ${ref}` } as const;
-        const refusal = check("container", found);
-        if (refusal !== null) return { refusal } as const;
+        if (replacing?.uses.has(`container:${found.id}`) === true) continue;
+        const standing = standingOf(ctx, "container", found);
+        switch (standing.kind) {
+          case "other":
+            return { refusal: notOwned(`container ${found.name}`, standing.owner) } as const;
+          case "yours":
+            addAsked(targetOf("container", found));
+            break;
+          case "access":
+            break;
+          case "own": {
+            // A newly created container is never exempted even if it references an adopted own container.
+            const deps = yield* inspectContainerDependencies(ctx, found.json, {
+              rootId: found.id,
+              strict: true,
+              collectVolumes: false,
+            });
+            const expired = expiredAncestorOwnedUsed(ctx.lineage, ctx.bound.threadId, deps);
+            if (expired.kind === "unavailable") return { refusal: LINEAGE_UNAVAILABLE } as const;
+            if (expired.kind === "expired") {
+              return { refusal: expiredAncestorRefusal(found.name, expired.resources) } as const;
+            }
+            for (const target of deps.yours) {
+              if (accessOf(ctx, target.kind, target) === undefined) addAsked(target);
+            }
+            break;
+          }
+          case "ancestor": {
+            if (disallowedAncestor.has(ref)) {
+              return {
+                refusal: ancestorWriteRefusal(
+                  `container ${found.name}`,
+                  "share namespaces or VolumesFrom with",
+                ),
+              } as const;
+            }
+            const deps = yield* inspectContainerDependencies(ctx, found.json, {
+              rootId: found.id,
+              strict: true,
+              collectVolumes: true,
+            });
+            const foreignRefusal = ancestorForeignDepsRefusal(ctx, found.name, deps);
+            if (foreignRefusal !== null) return { refusal: foreignRefusal } as const;
+            for (const target of deps.yours) {
+              if (accessOf(ctx, target.kind, target) === undefined) addAsked(target);
+            }
+            ancestorTargets.push({ kind: "container", found, deps });
+            break;
+          }
+        }
       }
       for (const ref of facts.networks) {
-        const found = yield* lookup(session, "network", ref);
+        const found = yield* lookup(ctx, "network", ref);
         if (found === null) return { notFound: `network ${ref} not found` } as const;
-        if (isBuiltIn(found)) continue;
-        const refusal = check("network", found);
-        if (refusal !== null) return { refusal } as const;
+        if (isBuiltIn(found) || replacing?.uses.has(`network:${found.id}`) === true) continue;
+        const standing = standingOf(ctx, "network", found);
+        switch (standing.kind) {
+          case "other":
+            return { refusal: notOwned(`network ${found.name}`, standing.owner) } as const;
+          case "yours":
+            addAsked(targetOf("network", found));
+            break;
+          case "own":
+          case "access":
+          case "ancestor":
+            break;
+        }
       }
       for (const volume of facts.volumes) {
-        const found = yield* lookup(session, "volume", volume);
-        const refusal = found === null ? (missing.push(volume), null) : check("volume", found);
-        if (refusal !== null) return { refusal } as const;
+        const found = yield* lookup(ctx, "volume", volume);
+        if (found === null) {
+          missing.push(volume);
+          continue;
+        }
+        if (replacing?.uses.has(`volume:${found.id}`) === true) continue;
+        const standing = standingOf(ctx, "volume", found);
+        switch (standing.kind) {
+          case "other":
+            return { refusal: notOwned(`volume ${found.name}`, standing.owner) } as const;
+          case "yours":
+            addAsked(targetOf("volume", found));
+            break;
+          case "own":
+          case "access":
+            break;
+          case "ancestor":
+            ancestorTargets.push({ kind: "volume", found });
+            break;
+        }
       }
-      return { asked, missing } as const;
+      return { asked: [...askedByKey.values()], missing, ancestorTargets } as const;
     });
-    let checked = yield* named();
+
+    const evaluateAncestors = (ctx: Session, targets: ReadonlyArray<AncestorTarget>) =>
+      Effect.forEach(targets, (target) =>
+        target.kind === "container"
+          ? evaluateExistingContainerTree(ctx, target.found, target.deps)
+          : policyFor(ctx.bound.projectId).pipe(
+              Effect.map(({ rules }) =>
+                DockerPolicy.evaluateExistingVolume(target.found.json, rules),
+              ),
+            ),
+      ).pipe(Effect.map(DockerPolicy.combinePolicyVerdicts));
+
+    let checked = yield* named(current);
     if ("notFound" in checked) return yield* noSuch(conn, request, checked.notFound);
     if ("refusal" in checked) return yield* refuse(conn, request, checked.refusal);
+    let ancestorApproved: ReadonlyArray<string> = [];
+    let anyWaited = false;
+    if (checked.ancestorTargets.length > 0) {
+      const ancestorDecided = yield* decide(
+        current,
+        evaluateAncestors(current, checked.ancestorTargets),
+        {
+          operation: `creating ${label} using ancestor resources`,
+          resource: listText(
+            checked.ancestorTargets.map((target) => `${target.kind} ${target.found.name}`),
+          ),
+          key: `${requestKey(request, toJsonText(body))}\u0000ancestors`,
+          conn,
+        },
+      );
+      if ("refusal" in ancestorDecided)
+        return yield* refuse(conn, request, ancestorDecided.refusal);
+      ancestorApproved = ancestorDecided.approved;
+      if (ancestorDecided.waited) {
+        anyWaited = true;
+        if (checked.asked.length > 0) {
+          current = yield* refreshStandpoint(current);
+          const stillValid = yield* named(current);
+          if ("notFound" in stillValid) return yield* noSuch(conn, request, stillValid.notFound);
+          if ("refusal" in stillValid) return yield* refuse(conn, request, stillValid.refusal);
+          checked = stillValid;
+        }
+      }
+    }
     if (checked.asked.length > 0) {
       const access = yield* askAccess(
-        session,
+        current,
         conn,
         request,
         checked.asked,
@@ -2401,20 +2969,34 @@ const make = Effect.gen(function* () {
         toJsonText(body),
       );
       if ("refused" in access) return access.refused;
-      // While the question waited, names could move, access go (taking a rebuild's slot with it)
-      // and the rules change. A rebuild whose footing went is refused, never made the thread's.
-      const rebuilt = yield* replacementFor(session, name);
+      anyWaited = true;
+    }
+    if (anyWaited) {
+      // While questions waited, delegation could end, names could move, access go (taking a
+      // rebuild's slot with it) and the rules change.
+      current = yield* refreshStandpoint(current);
+      const rebuilt = yield* replacementFor(current, name);
       if (!rebuildStands(replacing, rebuilt)) return yield* refuse(conn, request, rebuildChanged);
       replacing = rebuilt;
-      checked = yield* named();
+      checked = yield* named(current);
       if ("notFound" in checked) return yield* noSuch(conn, request, checked.notFound);
       if ("refusal" in checked) return yield* refuse(conn, request, checked.refusal);
       if (checked.asked.length > 0) {
         return yield* refuse(conn, request, accessChanged(checked.asked));
       }
-      const again = yield* recheckPolicy(session, evaluate, settled.approved, `creating ${label}`);
+      const again = yield* recheckPolicy(current, evaluate, settled.approved, `creating ${label}`);
       if ("refusal" in again) return yield* refuse(conn, request, again.refusal);
       verdict = again.verdict;
+      if (checked.ancestorTargets.length > 0) {
+        const againAncestors = yield* recheckPolicy(
+          current,
+          evaluateAncestors(current, checked.ancestorTargets),
+          ancestorApproved,
+          `creating ${label} using ancestor resources`,
+        );
+        if ("refusal" in againAncestors)
+          return yield* refuse(conn, request, againAncestors.refusal);
+      }
     }
     // A named volume Docker would make implicitly is made here, so it is recorded as the thread's.
     const nonce = NodeCrypto.randomBytes(16).toString("hex");
@@ -2422,13 +3004,13 @@ const make = Effect.gen(function* () {
     const removeMade =
       checked.missing.length === 0
         ? Effect.void
-        : removeMadeVolumes(session, nonce, checked.missing, madeAt);
+        : removeMadeVolumes(current, nonce, checked.missing, madeAt);
     // Until Docker answers the create, a failure on the way takes what this request made with it.
     const orRemoveMade = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(Effect.onError(() => removeMade));
     for (const volume of checked.missing) {
       const made = yield* orRemoveMade(
-        createVolumeWithNonce(session, DockerPolicy.dockerImplicitVolume(body, volume), nonce),
+        createVolumeWithNonce(current, DockerPolicy.dockerImplicitVolume(body, volume), nonce),
       );
       if (made.answer.status === 201 && !made.existing) {
         madeAt.set(volume, text(record(made.answer.body).CreatedAt));
@@ -2455,7 +3037,7 @@ const make = Effect.gen(function* () {
 
     const rewritten = record(
       // Windows containers can't; the rules have asked about each of those ports instead.
-      session.docker.windowsContainers
+      current.docker.windowsContainers
         ? body
         : DockerPolicy.bindPortsToLoopback(body, ipv6Loopback),
     );
@@ -2465,7 +3047,7 @@ const make = Effect.gen(function* () {
     // A rebuilt service stays yours, so it carries no Noli labels.
     const outgoing =
       replacing === null
-        ? { ...bound, Labels: stampLabels(session, rewritten.Labels) }
+        ? { ...bound, Labels: stampLabels(current, rewritten.Labels) }
         : {
             ...bound,
             Labels: Object.fromEntries(
@@ -2483,14 +3065,14 @@ const make = Effect.gen(function* () {
     const revoked =
       rebuilding !== null &&
       (yield* bookkept(
-        session,
-        Effect.sync(() => replacementRevoked(session, rebuilding, revokes)),
+        current,
+        Effect.sync(() => replacementRevoked(current, rebuilding, revokes)),
       ));
     if (revoked) {
       yield* removeMade;
       return yield* refuse(conn, request, rebuildChanged);
     }
-    const startedMs = session.nowMs;
+    const startedMs = current.nowMs;
     const result = yield* orRemoveMade(
       forward(conn, request, {
         query,
@@ -2499,9 +3081,9 @@ const make = Effect.gen(function* () {
       }),
     );
     const id = text(record(parseJson(result.body)).Id);
-    const slot = slotKey(session.engineId, name);
-    if (result.status === 201 && session.bound.slots.get(slot) === replacing) {
-      session.bound.slots.delete(slot);
+    const slot = slotKey(current.engineId, name);
+    if (result.status === 201 && current.bound.slots.get(slot) === replacing) {
+      current.bound.slots.delete(slot);
     }
     if (result.status !== 201 || id === "") {
       // What this create made for itself goes with it; the CLI's retry after a pull makes it again.
@@ -2510,7 +3092,7 @@ const make = Effect.gen(function* () {
       return outcomeOf(result);
     }
 
-    const inspect = yield* session.docker.send(
+    const inspect = yield* current.docker.send(
       "inspect container",
       "GET",
       INSPECT_PATHS.container(id),
@@ -2521,8 +3103,8 @@ const make = Effect.gen(function* () {
     if (rebuilding !== null) {
       // Access of its own, never ownership: deleting the thread never removes the service.
       const grant: DockerResources.DockerAccessRow = {
-        engineId: session.engineId,
-        threadId: session.bound.threadId,
+        engineId: current.engineId,
+        threadId: current.bound.threadId,
         kind: "container",
         dockerId: id,
         createdAtMs,
@@ -2534,9 +3116,9 @@ const make = Effect.gen(function* () {
       // In the mirror before the lock is released, so a revoke from then on ends it; revoked while
       // Docker made it, it stays yours, with no access for the thread.
       const persist = yield* bookkept(
-        session,
+        current,
         Effect.suspend(() =>
-          replacementRevoked(session, rebuilding, revokes)
+          replacementRevoked(current, rebuilding, revokes)
             ? Effect.succeed(Effect.void)
             : resources.grantAccessNow([grant]),
         ),
@@ -2548,7 +3130,7 @@ const make = Effect.gen(function* () {
           Effect.logWarning("Could not record access to a rebuilt Docker service.", cause).pipe(
             Effect.andThen(
               approvals.notice(
-                session.bound.threadId,
+                current.bound.threadId,
                 `Noli could not save this thread's access to rebuilt container ${name} and keeps retrying; if Noli restarts first, the thread loses that access${grant.startChecked ? " and Docker can start the container without its bind mount checks" : ""}.`,
               ),
             ),
@@ -2564,20 +3146,20 @@ const make = Effect.gen(function* () {
     for (const mount of Array.isArray(json.Mounts) ? json.Mounts.map(record) : []) {
       const volume = text(mount.Name);
       if (mount.Type !== "volume" || volume === "" || namedVolumes.has(volume)) continue;
-      if (rowOf(session, "volume", volume) !== undefined) continue;
-      const found = yield* resolve(session, "volume", volume);
+      if (rowOf(current, "volume", volume) !== undefined) continue;
+      const found = yield* resolve(current, "volume", volume);
       if (
         found !== null &&
         record(found.json.Labels)["com.docker.volume.anonymous"] !== undefined &&
         found.createdAtMs >= startedMs - 2000
       ) {
-        yield* writeRow(newRow(session, "volume", volume, { createdAtMs: found.createdAtMs }));
+        yield* writeRow(newRow(current, "volume", volume, { createdAtMs: found.createdAtMs }));
       }
     }
     yield* writeRow(
-      newRow(session, "container", id, {
+      newRow(current, "container", id, {
         createdAtMs,
-        startChecked: ownStartChecked(session.rows, session.view, json),
+        startChecked: yield* ownStartChecked(current, json, id, current.bound.threadId),
         bindRoots,
       }),
     );
@@ -2605,24 +3187,32 @@ const make = Effect.gen(function* () {
       toJsonText(read.body),
     );
     if ("refused" in settled) return settled.refused;
+    const current = settled.waited ? yield* refreshStandpoint(session) : session;
     const { answer, existing } = yield* createVolumeWithNonce(
-      session,
+      current,
       read.body,
       NodeCrypto.randomBytes(16).toString("hex"),
     );
     if (existing) {
-      // Docker answers with the volume that already has the name: only one in scope is shown.
+      // Docker answers with the volume that already has the name: only one in scope or an active
+      // ancestor's is shown.
       const json = record(answer.body);
-      const standing = standingOf(session, "volume", {
+      const standing = standingOf(current, "volume", {
         id: text(json.Name),
         createdAtMs: timeMs(json.CreatedAt),
       });
-      if (standing.kind !== "own" && standing.kind !== "access") {
-        return yield* refuse(
-          conn,
-          request,
-          notOwned(`volume ${name}`, standing.kind === "other" ? standing.owner : null),
-        );
+      switch (standing.kind) {
+        case "own":
+        case "access":
+        case "ancestor":
+          break;
+        case "yours":
+        case "other":
+          return yield* refuse(
+            conn,
+            request,
+            notOwned(`volume ${name}`, standing.kind === "other" ? standing.owner : null),
+          );
       }
     }
     const body = Buffer.from(toJsonText(answer.body ?? {}));
@@ -2859,50 +3449,180 @@ const make = Effect.gen(function* () {
       const builtIn = yield* builtInNetworkNames(session, [mode.ref]);
       for (const name of builtIn.values()) query.set("networkmode", name);
     }
-    const settled = yield* settle(
-      session,
-      conn,
-      request,
-      policyFor(session.bound.projectId).pipe(
-        Effect.map(({ rules }) => DockerPolicy.evaluateBuild(query, rules)),
-      ),
-      "this build",
-      "build",
+    const evaluateBuild = policyFor(session.bound.projectId).pipe(
+      Effect.map(({ rules }) => DockerPolicy.evaluateBuild(query, rules)),
     );
+    let current = session;
+    const settled = yield* settle(current, conn, request, evaluateBuild, "this build", "build");
     if ("refused" in settled) return settled.refused;
-    // Build steps join that network or container: in scope, or yours once you give access.
+    if (settled.waited) current = yield* refreshStandpoint(current);
+    // Build steps join that network or container: in scope, an active ancestor's, or yours once you give access.
     const joins = DockerPolicy.dockerNetworkModeTarget(query.get("networkmode") ?? "");
-    const joined = joins === null ? null : yield* lookup(session, joins.kind, joins.ref);
-    if (joins !== null && joined === null) {
-      return yield* noSuch(
+    const checkJoined = Effect.fnUntraced(function* (ctx: Session) {
+      if (joins === null) return { kind: "none" } as const;
+      const joined = yield* lookup(ctx, joins.kind, joins.ref);
+      if (joined === null) {
+        return {
+          kind: "notFound",
+          message:
+            joins.kind === "container"
+              ? `No such container: ${joins.ref}`
+              : `network ${joins.ref} not found`,
+        } as const;
+      }
+      if (joins.kind === "network" && isBuiltIn(joined)) return { kind: "builtin" } as const;
+      const standing = standingOf(ctx, joins.kind, joined);
+      switch (standing.kind) {
+        case "other":
+          return {
+            kind: "refusal",
+            message: notOwned(`${joins.kind} ${joined.name}`, standing.owner),
+          } as const;
+        case "yours":
+          return {
+            kind: "ask",
+            joined,
+            targets: [targetOf(joins.kind, joined)],
+            operation: `building on your ${joins.kind} ${joined.name}`,
+          } as const;
+        case "access":
+          return { kind: "ok", joined } as const;
+        case "own": {
+          if (joins.kind === "container") {
+            const deps = yield* inspectContainerDependencies(ctx, joined.json, {
+              rootId: joined.id,
+              strict: true,
+              collectVolumes: false,
+            });
+            if (!standing.row.adopted) {
+              const expired = expiredAncestorOwnedUsed(ctx.lineage, ctx.bound.threadId, deps);
+              if (expired.kind === "unavailable") {
+                return { kind: "refusal", message: LINEAGE_UNAVAILABLE } as const;
+              }
+              if (expired.kind === "expired") {
+                return {
+                  kind: "refusal",
+                  message: expiredAncestorRefusal(joined.name, expired.resources),
+                } as const;
+              }
+            }
+            const missing = deps.yours.filter(
+              (target) => accessOf(ctx, target.kind, target) === undefined,
+            );
+            if (missing.length > 0) {
+              return {
+                kind: "ask",
+                joined,
+                targets: missing,
+                operation: `building on ${joined.name}, which uses ${listText(missing.map((target) => `your ${target.kind} ${target.name}`))}`,
+              } as const;
+            }
+          }
+          return { kind: "ok", joined } as const;
+        }
+        case "ancestor": {
+          if (joins.kind === "network") return { kind: "ok", joined } as const;
+          const deps = yield* inspectContainerDependencies(ctx, joined.json, {
+            rootId: joined.id,
+            strict: true,
+            collectVolumes: true,
+          });
+          const foreignRefusal = ancestorForeignDepsRefusal(ctx, joined.name, deps);
+          if (foreignRefusal !== null) return { kind: "refusal", message: foreignRefusal } as const;
+          const missing = deps.yours.filter(
+            (target) => accessOf(ctx, target.kind, target) === undefined,
+          );
+          return { kind: "ancestorContainer", joined, deps, missing } as const;
+        }
+      }
+    });
+    let joinState = yield* checkJoined(current);
+    if (joinState.kind === "notFound") return yield* noSuch(conn, request, joinState.message);
+    if (joinState.kind === "refusal") return yield* refuse(conn, request, joinState.message);
+    let anyWaited = false;
+    let ancestorApproved: ReadonlyArray<string> = [];
+    if (joinState.kind === "ancestorContainer") {
+      const ancestorDecided = yield* decide(
+        current,
+        evaluateExistingContainerTree(current, joinState.joined, joinState.deps),
+        {
+          operation: `building on ancestor container ${joinState.joined.name}`,
+          resource: `container ${joinState.joined.name}`,
+          key: `${requestKey(request, "")}\u0000build-ancestor:${joinState.joined.id}`,
+          conn,
+        },
+      );
+      if ("refusal" in ancestorDecided)
+        return yield* refuse(conn, request, ancestorDecided.refusal);
+      ancestorApproved = ancestorDecided.approved;
+      if (ancestorDecided.waited) anyWaited = true;
+      if (joinState.missing.length > 0) {
+        if (ancestorDecided.waited) {
+          current = yield* refreshStandpoint(current);
+          const stillValid = yield* checkJoined(current);
+          if (stillValid.kind === "notFound")
+            return yield* noSuch(conn, request, stillValid.message);
+          if (stillValid.kind === "refusal")
+            return yield* refuse(conn, request, stillValid.message);
+          joinState = stillValid;
+        }
+        if (joinState.kind === "ancestorContainer" && joinState.missing.length > 0) {
+          const asked = yield* askAccess(
+            current,
+            conn,
+            request,
+            joinState.missing,
+            `building on ancestor container ${joinState.joined.name}, which uses ${listText(joinState.missing.map((target) => `your ${target.kind} ${target.name}`))}`,
+          );
+          if ("refused" in asked) return asked.refused;
+          anyWaited = true;
+        }
+      }
+    } else if (joinState.kind === "ask") {
+      const asked = yield* askAccess(
+        current,
         conn,
         request,
-        joins.kind === "container"
-          ? `No such container: ${joins.ref}`
-          : `network ${joins.ref} not found`,
+        joinState.targets,
+        joinState.operation,
       );
+      if ("refused" in asked) return asked.refused;
+      anyWaited = true;
     }
-    if (joins !== null && joined !== null && !(joins.kind === "network" && isBuiltIn(joined))) {
-      const standing = standingOf(session, joins.kind, joined);
-      if (standing.kind === "other") {
-        return yield* refuse(
-          conn,
-          request,
-          notOwned(`${joins.kind} ${joined.name}`, standing.owner),
-        );
+    if (anyWaited) {
+      current = yield* refreshStandpoint(current);
+      joinState = yield* checkJoined(current);
+      if (joinState.kind === "notFound") return yield* noSuch(conn, request, joinState.message);
+      if (joinState.kind === "refusal") return yield* refuse(conn, request, joinState.message);
+      if (joinState.kind === "ask") {
+        return yield* refuse(conn, request, accessChanged(joinState.targets));
       }
-      if (standing.kind === "yours") {
-        const asked = yield* askAccess(
-          session,
-          conn,
-          request,
-          [targetOf(joins.kind, joined)],
-          `building on your ${joins.kind} ${joined.name}`,
+      if (joinState.kind === "ancestorContainer") {
+        if (joinState.missing.length > 0) {
+          return yield* refuse(conn, request, accessChanged(joinState.missing));
+        }
+        const againAncestor = yield* recheckPolicy(
+          current,
+          evaluateExistingContainerTree(current, joinState.joined, joinState.deps),
+          ancestorApproved,
+          `building on ancestor container ${joinState.joined.name}`,
         );
-        if ("refused" in asked) return asked.refused;
+        if ("refusal" in againAncestor) return yield* refuse(conn, request, againAncestor.refusal);
       }
+      const againBuild = yield* recheckPolicy(
+        current,
+        evaluateBuild,
+        settled.approved,
+        "this build",
+      );
+      if ("refusal" in againBuild) return yield* refuse(conn, request, againBuild.refusal);
+    }
+    if (joins !== null && "joined" in joinState) {
       // By ID: the name checked could name another by now.
-      query.set("networkmode", joins.kind === "container" ? `container:${joined.id}` : joined.id);
+      query.set(
+        "networkmode",
+        joins.kind === "container" ? `container:${joinState.joined.id}` : joinState.joined.id,
+      );
     }
     const tags: Array<string> = [];
     for (const tag of request.query.getAll("t")) {
@@ -2924,8 +3644,8 @@ const make = Effect.gen(function* () {
         return {};
       }
     })();
-    query.set("labels", toJsonText(stampLabels(session, labels)));
-    const before = imageIdsNow(session);
+    query.set("labels", toJsonText(stampLabels(current, labels)));
+    const before = imageIdsNow(current);
     let imageId = "";
     let failed = false;
     const steps = classicBuildSteps();
@@ -2950,11 +3670,11 @@ const make = Effect.gen(function* () {
       if (quiet) extra.push(toJsonText({ stream: `${imageId}\n` }));
       const intermediates = before.has(imageId)
         ? []
-        : yield* parentsMade(session, imageId, steps.made);
-      yield* claimImage(session, imageId, before.has(imageId), [], intermediates);
+        : yield* parentsMade(current, imageId, steps.made);
+      yield* claimImage(current, imageId, before.has(imageId), [], intermediates);
       // Tags are applied by the proxy with the tag rule, so a build can't take one of yours.
       for (const tag of tags) {
-        const refusal = yield* applyTag(session, imageId, tag);
+        const refusal = yield* applyTag(current, imageId, tag);
         if (refusal !== null) {
           extra.push(toJsonText({ errorDetail: { message: refusal }, error: refusal }));
           break;
@@ -3036,7 +3756,13 @@ const make = Effect.gen(function* () {
     const checked = (found: Resolved, byId: boolean) => {
       const row = who === null ? null : ownerOf(who, "image", found);
       if (who !== null && (row === null || !inScope(who, row.owner))) {
-        return { row, refusal: notOwned(`image ${ref}`, row?.owner ?? null) } as const;
+        return {
+          row,
+          refusal:
+            row !== null && isActiveAncestor(who.lineage, row.owner)
+              ? ancestorWriteRefusal(`image ${ref}`, "remove")
+              : notOwned(`image ${ref}`, row?.owner ?? null),
+        } as const;
       }
       if (row !== null && row.keep !== null) {
         return { row, refusal: `Noli: image ${ref} is kept; ask the user.` } as const;
@@ -3172,8 +3898,8 @@ const make = Effect.gen(function* () {
 
   /**
    * The container a path names, when the thread may act on it: its own, the project's when
-   * granted, or one of yours it has access to, asking for access first unless it only reads.
-   * Else the refusal sent.
+   * granted, an active ancestor's (only when `allowAncestor` is set), or one of yours it has
+   * access to, asking for access first unless it only reads. Else the refusal sent.
    */
   const ownContainer = Effect.fnUntraced(function* (
     session: Session,
@@ -3181,50 +3907,102 @@ const make = Effect.gen(function* () {
     request: Request,
     ref: string,
     operation: string,
-    /** A read that needs no access to one of yours. */
-    read = false,
+    options: {
+      /** A read that needs no access to one of yours. */
+      readonly read?: boolean;
+      /** Whether an active ancestor's container is allowed for this operation. */
+      readonly allowAncestor?: boolean;
+      readonly composeHint?: boolean;
+    } = {},
   ) {
     const found = yield* lookup(session, "container", ref);
     if (found === null) return { missing: true } as const;
     const standing = standingOf(session, "container", found);
-    if (standing.kind === "other") {
-      return {
-        refused: yield* refuse(conn, request, notOwned(`container ${found.name}`, standing.owner)),
-      } as const;
+    switch (standing.kind) {
+      case "other":
+        return {
+          refused: yield* refuse(
+            conn,
+            request,
+            notOwned(`container ${found.name}`, standing.owner),
+          ),
+        } as const;
+      case "ancestor":
+        if (options.allowAncestor === true) {
+          return { found, standing, waited: false } as const;
+        }
+        return {
+          refused: yield* refuse(
+            conn,
+            request,
+            ancestorWriteRefusal(
+              `container ${found.name}`,
+              operation,
+              options.composeHint === true,
+            ),
+          ),
+        } as const;
+      case "yours":
+        if (options.read === true) return { found, standing, waited: false } as const;
+        {
+          const asked = yield* askAccess(
+            session,
+            conn,
+            request,
+            [targetOf("container", found)],
+            `${operation} your container ${found.name}`,
+          );
+          if ("refused" in asked) return { refused: asked.refused } as const;
+          const grant = accessOf(session, "container", found)!;
+          return {
+            found,
+            standing: { kind: "access", grant } satisfies Standing,
+            waited: true,
+          } as const;
+        }
+      case "own":
+      case "access":
+        return { found, standing, waited: false } as const;
     }
-    if (standing.kind === "yours" && !read) {
-      const asked = yield* askAccess(
-        session,
-        conn,
-        request,
-        [targetOf("container", found)],
-        `${operation} your container ${found.name}`,
-      );
-      if ("refused" in asked) return { refused: asked.refused } as const;
-      const grant = accessOf(session, "container", found)!;
-      return { found, standing: { kind: "access", grant } satisfies Standing } as const;
-    }
-    return { found, standing } as const;
   });
 
-  const usedWithoutAccess = (session: Session, container: Resolved) =>
-    yoursUsed(session.rows, session.view, container.json).filter(
-      (target) => accessOf(session, target.kind, target) === undefined,
-    );
-
   /**
-   * The thread's own container uses resources of yours (a volume, a network, a container's
-   * volumes or namespaces): exec, attach, archive, start and restart on it need that access too.
+   * The thread's own container uses resources of an ancestor or of yours: exec, attach, archive,
+   * start, restart and unpause check expired ancestor dependencies (exempting only an adopted
+   * subject container) and ask access for any user resource it touches.
    */
   const touchesCheck = Effect.fnUntraced(function* (
     session: Session,
     conn: ProxyConnection,
     request: Request,
     container: Resolved,
+    subjectAdopted: boolean,
     operation: string,
   ) {
-    const missing = usedWithoutAccess(session, container);
-    if (missing.length === 0) return null;
+    const deps = yield* inspectContainerDependencies(session, container.json, {
+      rootId: container.id,
+      strict: true,
+      collectVolumes: false,
+    });
+    if (!subjectAdopted) {
+      const expired = expiredAncestorOwnedUsed(session.lineage, session.bound.threadId, deps);
+      if (expired.kind === "unavailable") {
+        return { refused: yield* refuse(conn, request, LINEAGE_UNAVAILABLE) } as const;
+      }
+      if (expired.kind === "expired") {
+        return {
+          refused: yield* refuse(
+            conn,
+            request,
+            expiredAncestorRefusal(container.name, expired.resources),
+          ),
+        } as const;
+      }
+    }
+    const missing = deps.yours.filter(
+      (target) => accessOf(session, target.kind, target) === undefined,
+    );
+    if (missing.length === 0) return { waited: false } as const;
     const asked = yield* askAccess(
       session,
       conn,
@@ -3232,18 +4010,19 @@ const make = Effect.gen(function* () {
       missing,
       `${operation} ${container.name}, which uses ${listText(missing.map((target) => `your ${target.kind} ${target.name}`))}`,
     );
-    return "refused" in asked ? asked.refused : null;
+    return "refused" in asked ? ({ refused: asked.refused } as const) : ({ waited: true } as const);
   });
 
-  /** Holds the connection in the thread's open streams on a container while it runs, for Revoke. */
+  /** Holds the connection in the thread's open streams while it runs, for Revoke and expiry teardown. */
   const streaming = <A, E, R>(
     session: Session,
     conn: ProxyConnection,
     containerId: string,
+    readOnly: boolean,
     effect: Effect.Effect<A, E, R>,
   ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() => session.bound.streams.set(conn, containerId)),
+      Effect.sync(() => session.bound.streams.set(conn, { containerId, readOnly })),
       () => effect,
       () => Effect.sync(() => session.bound.streams.delete(conn)),
     );
@@ -3263,26 +4042,88 @@ const make = Effect.gen(function* () {
     ref: string,
     operation: string,
   ) {
-    const own = yield* ownContainer(session, conn, request, ref, operation);
+    let current = session;
+    const own = yield* ownContainer(current, conn, request, ref, operation, { composeHint: true });
     if ("missing" in own) return yield* noSuchContainer(conn, request, ref);
     if ("refused" in own) return own.refused;
-    if (own.standing.kind === "own") {
-      const refused = yield* touchesCheck(session, conn, request, own.found, operation);
-      if (refused !== null) return refused;
+    let waited = own.waited;
+    let standing: Standing = own.standing;
+    let container = own.found;
+    if (standing.kind === "own") {
+      const touched = yield* touchesCheck(
+        current,
+        conn,
+        request,
+        container,
+        standing.row.adopted,
+        operation,
+      );
+      if ("refused" in touched) return touched.refused;
+      if (touched.waited) waited = true;
+    }
+    if (waited) {
+      current = yield* refreshStandpoint(current);
+      const refreshed = yield* lookup(current, "container", container.id);
+      if (refreshed === null) return yield* noSuchContainer(conn, request, ref);
+      container = refreshed;
+      standing = standingOf(current, "container", container);
+      switch (standing.kind) {
+        case "other":
+          return yield* refuse(
+            conn,
+            request,
+            notOwned(`container ${container.name}`, standing.owner),
+          );
+        case "ancestor":
+          return yield* refuse(
+            conn,
+            request,
+            ancestorWriteRefusal(`container ${container.name}`, operation, true),
+          );
+        case "yours":
+          return yield* refuse(conn, request, accessChanged([targetOf("container", container)]));
+        case "own": {
+          const deps = yield* inspectContainerDependencies(current, container.json, {
+            rootId: container.id,
+            strict: true,
+            collectVolumes: false,
+          });
+          if (!standing.row.adopted) {
+            const expired = expiredAncestorOwnedUsed(current.lineage, current.bound.threadId, deps);
+            if (expired.kind === "unavailable") {
+              return yield* refuse(conn, request, LINEAGE_UNAVAILABLE);
+            }
+            if (expired.kind === "expired") {
+              return yield* refuse(
+                conn,
+                request,
+                expiredAncestorRefusal(container.name, expired.resources),
+              );
+            }
+          }
+          const lost = deps.yours.filter(
+            (target) => accessOf(current, target.kind, target) === undefined,
+          );
+          if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+          break;
+        }
+        case "access":
+          break;
+      }
     }
     // Docker resolves bind sources again on every start: one swapped for a symlink since create
     // could now lead outside.
-    const check = startCheckOf(session, own.standing);
+    const check = startCheckOf(current, standing);
     const outside =
-      check === null ? [] : yield* bindViolations(own.found.json, check, session.engineSocket);
+      check === null ? [] : yield* bindViolations(container.json, check, current.engineSocket);
     if (outside.length > 0) {
       return yield* refuse(
         conn,
         request,
-        `Noli: ${own.found.name} mounts ${outside.join(", ")}, which now leads outside what it may mount, so it wasn't started.`,
+        `Noli: ${container.name} mounts ${outside.join(", ")}, which now leads outside what it may mount, so it wasn't started.`,
       );
     }
-    return yield* passTo(conn, request, pathTo(request, "containers", own.found.id));
+    return yield* passTo(conn, request, pathTo(request, "containers", container.id));
   });
 
   const containerRemove = Effect.fnUntraced(function* (
@@ -3291,7 +4132,7 @@ const make = Effect.gen(function* () {
     request: Request,
     ref: string,
   ) {
-    const own = yield* ownContainer(session, conn, request, ref, "removing");
+    const own = yield* ownContainer(session, conn, request, ref, "removing", { composeHint: true });
     if ("missing" in own) return yield* noSuchContainer(conn, request, ref);
     if ("refused" in own) return own.refused;
     if (own.standing.kind === "own" && own.standing.row.keep !== null) {
@@ -3345,7 +4186,7 @@ const make = Effect.gen(function* () {
     request: Request,
     ref: string,
   ) {
-    const own = yield* ownContainer(session, conn, request, ref, "renaming");
+    const own = yield* ownContainer(session, conn, request, ref, "renaming", { composeHint: true });
     if ("missing" in own) return yield* noSuchContainer(conn, request, ref);
     if ("refused" in own) return own.refused;
     // A revoke from here on keeps it from opening a slot.
@@ -3374,7 +4215,12 @@ const make = Effect.gen(function* () {
     if (row !== undefined && !row.adopted) {
       yield* resources
         .update(session.engineId, "container", containerId, {
-          startChecked: ownStartChecked(session.rows, session.view, json),
+          startChecked: yield* ownStartChecked(
+            session,
+            json,
+            containerId,
+            row.owner.kind === "thread" ? row.owner.threadId : null,
+          ),
         })
         .pipe(Effect.ignore);
       return;
@@ -3393,7 +4239,7 @@ const make = Effect.gen(function* () {
     request: Request,
     ref: string,
   ) {
-    const own = yield* ownContainer(session, conn, request, ref, "updating");
+    const own = yield* ownContainer(session, conn, request, ref, "updating", { composeHint: true });
     if ("missing" in own) return yield* noSuchContainer(conn, request, ref);
     if ("refused" in own) return own.refused;
     const result = yield* forward(conn, request, {
@@ -3410,61 +4256,218 @@ const make = Effect.gen(function* () {
     request: Request,
     ref: string,
   ) {
-    const own = yield* ownContainer(session, conn, request, ref, "running a command in");
+    let current = session;
+    const own = yield* ownContainer(current, conn, request, ref, "running a command in", {
+      allowAncestor: true,
+    });
     if ("refused" in own) return own.refused;
     if ("missing" in own) return yield* noSuchContainer(conn, request, ref);
     const read = yield* readJson(conn, request, DockerPolicy.DOCKER_BODY_KEYS.execCreate);
     if ("refused" in read) return read.refused;
+    let container = own.found;
+    let ancestorApproved: ReadonlyArray<string> = [];
+    let waitedBeforeExecPolicy = own.waited;
     if (own.standing.kind === "own") {
-      const refused = yield* touchesCheck(
-        session,
+      const touched = yield* touchesCheck(
+        current,
         conn,
         request,
-        own.found,
+        container,
+        own.standing.row.adopted,
         "running a command in",
       );
-      if (refused !== null) return refused;
-    }
-    const settled = yield* settle(
-      session,
-      conn,
-      request,
-      policyFor(session.bound.projectId).pipe(
-        Effect.map(({ rules }) => DockerPolicy.evaluateExecCreate(read.body, rules)),
-      ),
-      `running a command in ${own.found.name}`,
-      `container ${own.found.name}`,
-      `${own.found.id}\u0000${toJsonText(read.body)}`,
-    );
-    if ("refused" in settled) return settled.refused;
-    // Questions may have waited: the container must still be the thread's to use, with what it uses.
-    const now = standingOf(session, "container", own.found);
-    if (now.kind === "other" || now.kind === "yours") {
-      return yield* refuse(
+      if ("refused" in touched) return touched.refused;
+      if (touched.waited) waitedBeforeExecPolicy = true;
+    } else if (own.standing.kind === "ancestor") {
+      let deps = yield* inspectContainerDependencies(current, container.json, {
+        rootId: container.id,
+        strict: true,
+        collectVolumes: true,
+      });
+      const foreignRefusal = ancestorForeignDepsRefusal(current, container.name, deps);
+      if (foreignRefusal !== null) return yield* refuse(conn, request, foreignRefusal);
+      const ancestorPolicy = yield* settle(
+        current,
         conn,
         request,
-        now.kind === "other"
-          ? notOwned(`container ${own.found.name}`, now.owner)
-          : accessChanged([targetOf("container", own.found)]),
+        evaluateExistingContainerTree(current, container, deps),
+        `running a command in ancestor container ${container.name}`,
+        `container ${container.name}`,
+        `${container.id}\u0000ancestor-exec`,
       );
+      if ("refused" in ancestorPolicy) return ancestorPolicy.refused;
+      ancestorApproved = ancestorPolicy.approved;
+      if (ancestorPolicy.waited) {
+        waitedBeforeExecPolicy = true;
+        current = yield* refreshStandpoint(current);
+        const refreshed = yield* lookup(current, "container", container.id);
+        if (refreshed === null) return yield* noSuchContainer(conn, request, ref);
+        container = refreshed;
+        const still = standingOf(current, "container", container);
+        if (still.kind === "other") {
+          return yield* refuse(conn, request, notOwned(`container ${container.name}`, still.owner));
+        }
+        if (still.kind === "yours") {
+          return yield* refuse(conn, request, accessChanged([targetOf("container", container)]));
+        }
+        if (still.kind === "ancestor") {
+          deps = yield* inspectContainerDependencies(current, container.json, {
+            rootId: container.id,
+            strict: true,
+            collectVolumes: true,
+          });
+          const stillForeign = ancestorForeignDepsRefusal(current, container.name, deps);
+          if (stillForeign !== null) return yield* refuse(conn, request, stillForeign);
+        }
+      }
+      const missing = deps.yours.filter(
+        (target) => accessOf(current, target.kind, target) === undefined,
+      );
+      if (missing.length > 0) {
+        const asked = yield* askAccess(
+          current,
+          conn,
+          request,
+          missing,
+          `running a command in ancestor container ${container.name}, which uses ${listText(missing.map((target) => `your ${target.kind} ${target.name}`))}`,
+          `${container.id}\u0000${toJsonText(read.body)}`,
+        );
+        if ("refused" in asked) return asked.refused;
+        waitedBeforeExecPolicy = true;
+      }
     }
-    const lost = now.kind === "own" ? usedWithoutAccess(session, own.found) : [];
-    if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+    if (waitedBeforeExecPolicy) {
+      current = yield* refreshStandpoint(current);
+      const refreshed = yield* lookup(current, "container", container.id);
+      if (refreshed === null) return yield* noSuchContainer(conn, request, ref);
+      container = refreshed;
+      const still = standingOf(current, "container", container);
+      if (still.kind === "other") {
+        return yield* refuse(conn, request, notOwned(`container ${container.name}`, still.owner));
+      }
+      if (still.kind === "yours") {
+        return yield* refuse(conn, request, accessChanged([targetOf("container", container)]));
+      }
+      if (still.kind === "own" && !still.row.adopted) {
+        const deps = yield* inspectContainerDependencies(current, container.json, {
+          rootId: container.id,
+          strict: true,
+          collectVolumes: false,
+        });
+        const expired = expiredAncestorOwnedUsed(current.lineage, current.bound.threadId, deps);
+        if (expired.kind === "unavailable") {
+          return yield* refuse(conn, request, LINEAGE_UNAVAILABLE);
+        }
+        if (expired.kind === "expired") {
+          return yield* refuse(
+            conn,
+            request,
+            expiredAncestorRefusal(container.name, expired.resources),
+          );
+        }
+      }
+      if (still.kind === "ancestor") {
+        const deps = yield* inspectContainerDependencies(current, container.json, {
+          rootId: container.id,
+          strict: true,
+          collectVolumes: false,
+        });
+        const stillForeign = ancestorForeignDepsRefusal(current, container.name, deps);
+        if (stillForeign !== null) return yield* refuse(conn, request, stillForeign);
+      }
+    }
+    const settled = yield* settle(
+      current,
+      conn,
+      request,
+      policyFor(current.bound.projectId).pipe(
+        Effect.map(({ rules }) => DockerPolicy.evaluateExecCreate(read.body, rules)),
+      ),
+      `running a command in ${container.name}`,
+      `container ${container.name}`,
+      `${container.id}\u0000${toJsonText(read.body)}`,
+    );
+    if ("refused" in settled) return settled.refused;
+    // Questions may have waited: refresh lineage and live container config before forwarding.
+    current = yield* refreshStandpoint(current);
+    if (waitedBeforeExecPolicy || settled.waited) {
+      const refreshed = yield* lookup(current, "container", container.id);
+      if (refreshed === null) return yield* noSuchContainer(conn, request, ref);
+      container = refreshed;
+    }
+    const now = standingOf(current, "container", container);
+    switch (now.kind) {
+      case "other":
+        return yield* refuse(conn, request, notOwned(`container ${container.name}`, now.owner));
+      case "yours":
+        return yield* refuse(conn, request, accessChanged([targetOf("container", container)]));
+      case "own": {
+        const deps = yield* inspectContainerDependencies(current, container.json, {
+          rootId: container.id,
+          strict: true,
+          collectVolumes: false,
+        });
+        if (!now.row.adopted) {
+          const expired = expiredAncestorOwnedUsed(current.lineage, current.bound.threadId, deps);
+          if (expired.kind === "unavailable") {
+            return yield* refuse(conn, request, LINEAGE_UNAVAILABLE);
+          }
+          if (expired.kind === "expired") {
+            return yield* refuse(
+              conn,
+              request,
+              expiredAncestorRefusal(container.name, expired.resources),
+            );
+          }
+        }
+        const lost = deps.yours.filter(
+          (target) => accessOf(current, target.kind, target) === undefined,
+        );
+        if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+        break;
+      }
+      case "ancestor": {
+        const deps = yield* inspectContainerDependencies(current, container.json, {
+          rootId: container.id,
+          strict: true,
+          collectVolumes: true,
+        });
+        const foreignRefusal = ancestorForeignDepsRefusal(current, container.name, deps);
+        if (foreignRefusal !== null) return yield* refuse(conn, request, foreignRefusal);
+        const lost = deps.yours.filter(
+          (target) => accessOf(current, target.kind, target) === undefined,
+        );
+        if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+        const againAncestor = yield* recheckPolicy(
+          current,
+          evaluateExistingContainerTree(current, container, deps),
+          ancestorApproved,
+          `running a command in ancestor container ${container.name}`,
+        );
+        if ("refusal" in againAncestor) return yield* refuse(conn, request, againAncestor.refusal);
+        break;
+      }
+      case "access":
+        break;
+    }
     const result = yield* forward(conn, request, {
-      path: pathTo(request, "containers", own.found.id),
+      path: pathTo(request, "containers", container.id),
       body: Buffer.from(toJsonText(read.body)),
       mode: { kind: "capture" },
     });
     const id = text(record(parseJson(result.body)).Id);
     if (id !== "") {
-      const { execs } = session.bound;
-      execs.set(id, own.found.id);
+      const { execs } = current.bound;
+      execs.set(id, { containerId: container.id, approved: ancestorApproved });
       // The oldest goes first; an exec not remembered is looked up from Docker instead.
       if (execs.size > EXECS_REMEMBERED) execs.delete(execs.keys().next().value!);
     }
     yield* release(conn);
     return outcomeOf(result);
   });
+
+  const ANCESTOR_EXEC_UNOWNED =
+    "Noli: exec instances on an ancestor container can only be accessed by the thread that created them.";
 
   /** An exec belongs to its container: the scope check is the container's. */
   const execCall = Effect.fnUntraced(function* (
@@ -3474,7 +4477,8 @@ const make = Effect.gen(function* () {
     execId: string,
     mode: ResponseMode,
   ) {
-    let containerId = session.bound.execs.get(execId);
+    const remembered = session.bound.execs.get(execId);
+    let containerId = remembered?.containerId;
     if (containerId === undefined) {
       const answer = yield* session.docker.send(
         "inspect exec",
@@ -3494,10 +4498,109 @@ const make = Effect.gen(function* () {
       }
       containerId = text(record(answer.body).ContainerID);
     }
-    const own = yield* ownContainer(session, conn, request, containerId, "running a command in");
-    if ("refused" in own) return own.refused;
-    if (mode.kind !== "hijack" || "missing" in own) return yield* pass(conn, request, mode);
-    return yield* streaming(session, conn, own.found.id, pass(conn, request, mode));
+    if (mode.kind !== "hijack") {
+      const own = yield* ownContainer(session, conn, request, containerId, "running a command in", {
+        allowAncestor: true,
+      });
+      if ("refused" in own) return own.refused;
+      if (!("missing" in own) && own.standing.kind === "ancestor" && remembered === undefined) {
+        return yield* refuse(conn, request, ANCESTOR_EXEC_UNOWNED);
+      }
+      return yield* pass(conn, request, mode);
+    }
+    const found = yield* lookup(session, "container", containerId);
+    if (found === null) return yield* pass(conn, request, mode);
+    // Register in bound.streams BEFORE refreshing lineage and forwarding so reactive teardown
+    // cannot miss an in-flight exec start if delegation expires concurrently.
+    return yield* streaming(
+      session,
+      conn,
+      found.id,
+      false,
+      Effect.gen(function* () {
+        let current = yield* refreshStandpoint(session);
+        const initial = standingOf(current, "container", found);
+        if (initial.kind === "ancestor" && remembered === undefined) {
+          return yield* refuse(conn, request, ANCESTOR_EXEC_UNOWNED);
+        }
+        const own = yield* ownContainer(current, conn, request, found.id, "running a command in", {
+          allowAncestor: true,
+        });
+        if ("refused" in own) return own.refused;
+        if ("missing" in own) return yield* pass(conn, request, mode);
+        let container = own.found;
+        if (own.waited) {
+          current = yield* refreshStandpoint(current);
+          const refreshed = yield* lookup(current, "container", container.id);
+          if (refreshed === null) return yield* pass(conn, request, mode);
+          container = refreshed;
+        }
+        const now = standingOf(current, "container", container);
+        switch (now.kind) {
+          case "other":
+            return yield* refuse(conn, request, notOwned(`container ${container.name}`, now.owner));
+          case "yours":
+            return yield* refuse(conn, request, accessChanged([targetOf("container", container)]));
+          case "own": {
+            const deps = yield* inspectContainerDependencies(current, container.json, {
+              rootId: container.id,
+              strict: true,
+              collectVolumes: false,
+            });
+            if (!now.row.adopted) {
+              const expired = expiredAncestorOwnedUsed(
+                current.lineage,
+                current.bound.threadId,
+                deps,
+              );
+              if (expired.kind === "unavailable") {
+                return yield* refuse(conn, request, LINEAGE_UNAVAILABLE);
+              }
+              if (expired.kind === "expired") {
+                return yield* refuse(
+                  conn,
+                  request,
+                  expiredAncestorRefusal(container.name, expired.resources),
+                );
+              }
+            }
+            const lost = deps.yours.filter(
+              (target) => accessOf(current, target.kind, target) === undefined,
+            );
+            if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+            break;
+          }
+          case "ancestor": {
+            if (remembered === undefined)
+              return yield* refuse(conn, request, ANCESTOR_EXEC_UNOWNED);
+            const deps = yield* inspectContainerDependencies(current, container.json, {
+              rootId: container.id,
+              strict: true,
+              collectVolumes: true,
+            });
+            const foreignRefusal = ancestorForeignDepsRefusal(current, container.name, deps);
+            if (foreignRefusal !== null) return yield* refuse(conn, request, foreignRefusal);
+            const lost = deps.yours.filter(
+              (target) => accessOf(current, target.kind, target) === undefined,
+            );
+            if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+            const againAncestor = yield* recheckPolicy(
+              current,
+              evaluateExistingContainerTree(current, container, deps),
+              remembered.approved,
+              `running a command in ancestor container ${container.name}`,
+            );
+            if ("refusal" in againAncestor) {
+              return yield* refuse(conn, request, againAncestor.refusal);
+            }
+            break;
+          }
+          case "access":
+            break;
+        }
+        return yield* pass(conn, request, mode);
+      }),
+    );
   });
 
   /** Inspect a network or volume: Docker's own 404 lets compose create it; another's is named. */
@@ -3528,32 +4631,53 @@ const make = Effect.gen(function* () {
         : yield* pass(conn, request);
     }
     const standing = standingOf(session, kind, found);
-    if (standing.kind === "other") {
-      return yield* refuse(conn, request, notOwned(`${kind} ${found.name}`, standing.owner));
-    }
     const removing = write && request.head.method === "DELETE";
-    if (removing && standing.kind === "own" && standing.row.keep !== null) {
-      return yield* refuse(conn, request, `Noli: ${kind} ${found.name} is kept; ask the user.`);
+    switch (standing.kind) {
+      case "other":
+        return yield* refuse(conn, request, notOwned(`${kind} ${found.name}`, standing.owner));
+      case "ancestor":
+        if (write) {
+          return yield* refuse(
+            conn,
+            request,
+            ancestorWriteRefusal(`${kind} ${found.name}`, "remove", true),
+          );
+        }
+        return yield* passOn();
+      case "own":
+        if (removing && standing.row.keep !== null) {
+          return yield* refuse(conn, request, `Noli: ${kind} ${found.name} is kept; ask the user.`);
+        }
+        if (removing && kind === "volume")
+          yield* volumeFiles.removeHelpers(session.docker, found.name);
+        return yield* passOn();
+      case "access":
+        if (removing && kind === "volume") {
+          const asked = yield* askRemoveVolume(session, conn, request, found);
+          if ("refused" in asked) return asked.refused;
+          yield* volumeFiles.removeHelpers(session.docker, found.name);
+        }
+        return yield* passOn();
+      case "yours":
+        if (removing && kind === "volume") {
+          const asked = yield* askRemoveVolume(session, conn, request, found);
+          if ("refused" in asked) return asked.refused;
+          yield* volumeFiles.removeHelpers(session.docker, found.name);
+          return yield* passOn();
+        }
+        // Inspecting one of yours needs no access; removing it does.
+        if (write) {
+          const asked = yield* askAccess(
+            session,
+            conn,
+            request,
+            [targetOf(kind, found)],
+            `removing your ${kind} ${found.name}`,
+          );
+          if ("refused" in asked) return asked.refused;
+        }
+        return yield* passOn();
     }
-    if (removing && kind === "volume" && standing.kind !== "own") {
-      const asked = yield* askRemoveVolume(session, conn, request, found);
-      if ("refused" in asked) return asked.refused;
-      yield* volumeFiles.removeHelpers(session.docker, found.name);
-      return yield* passOn();
-    }
-    if (removing && kind === "volume") yield* volumeFiles.removeHelpers(session.docker, found.name);
-    // Inspecting one of yours needs no access; removing it does.
-    if (standing.kind === "yours" && write) {
-      const asked = yield* askAccess(
-        session,
-        conn,
-        request,
-        [targetOf(kind, found)],
-        `removing your ${kind} ${found.name}`,
-      );
-      if ("refused" in asked) return asked.refused;
-    }
-    return yield* passOn();
   });
 
   const networkConnect = Effect.fnUntraced(function* (
@@ -3565,48 +4689,98 @@ const make = Effect.gen(function* () {
     const read = yield* readJson(conn, request, DockerPolicy.DOCKER_BODY_KEYS.networkConnect);
     if ("refused" in read) return read.refused;
     const connecting = request.path.endsWith("/connect");
+    const verb = connecting ? "connect" : "disconnect";
+    const prep = connecting ? "to" : "from";
     const network = yield* lookup(session, "network", ref);
     if (network === null) return yield* noSuch(conn, request, `network ${ref} not found`);
-    if (!isBuiltIn(network)) {
-      const standing = standingOf(session, "network", network);
-      if (standing.kind === "other") {
-        return yield* refuse(conn, request, notOwned(`network ${network.name}`, standing.owner));
+    const networkBuiltIn = isBuiltIn(network);
+    const containerRef = text(read.body.Container);
+    const containerFound =
+      containerRef === "" ? null : yield* lookup(session, "container", containerRef);
+
+    // Validate both network and container standings BEFORE any askAccess prompt so disallowed
+    // combinations are refused without asking or granting access.
+    const validatePair = (ctx: Session) => {
+      const netStanding = networkBuiltIn ? null : standingOf(ctx, "network", network);
+      const containerStanding =
+        containerFound === null ? null : standingOf(ctx, "container", containerFound);
+      if (netStanding?.kind === "other") {
+        return { refusal: notOwned(`network ${network.name}`, netStanding.owner) } as const;
       }
-      if (standing.kind === "yours") {
-        const asked = yield* askAccess(
-          session,
-          conn,
-          request,
-          [targetOf("network", network)],
-          `${connecting ? "connecting a container to" : "disconnecting a container from"} your network ${network.name}`,
-          toJsonText(read.body),
-        );
-        if ("refused" in asked) return asked.refused;
+      if (containerStanding?.kind === "other") {
+        return {
+          refusal: notOwned(`container ${containerFound!.name}`, containerStanding.owner),
+        } as const;
       }
-    }
-    const container = text(read.body.Container);
-    let containerId: string | null = null;
-    if (container !== "") {
-      const own = yield* ownContainer(
-        session,
+      if (containerStanding?.kind === "ancestor") {
+        return {
+          refusal: ancestorWriteRefusal(
+            `container ${containerFound!.name}`,
+            `${verb} a network ${prep}`,
+          ),
+        } as const;
+      }
+      if (netStanding?.kind === "ancestor") {
+        if (containerRef === "") {
+          return {
+            refusal: ancestorWriteRefusal(
+              `network ${network.name}`,
+              `${verb} an unnamed container ${prep}`,
+            ),
+          } as const;
+        }
+        if (containerFound === null) {
+          return { notFound: `No such container: ${containerRef}` } as const;
+        }
+        if (containerStanding!.kind !== "own") {
+          return {
+            refusal: ancestorWriteRefusal(
+              `network ${network.name}`,
+              `${verb} container ${containerFound.name} ${prep}`,
+            ),
+          } as const;
+        }
+      }
+      const targets: Array<AccessTarget> = [];
+      if (netStanding?.kind === "yours") targets.push(targetOf("network", network));
+      if (containerStanding?.kind === "yours") targets.push(targetOf("container", containerFound!));
+      return { targets } as const;
+    };
+
+    let current = session;
+    const initial = validatePair(current);
+    if ("notFound" in initial) return yield* noSuch(conn, request, initial.notFound);
+    if ("refusal" in initial) return yield* refuse(conn, request, initial.refusal);
+    if (initial.targets.length > 0) {
+      const asked = yield* askAccess(
+        current,
         conn,
         request,
-        container,
-        connecting ? "connecting a network to" : "disconnecting a network from",
+        initial.targets,
+        `${connecting ? "connecting" : "disconnecting"} ${listText(initial.targets.map((target) => `your ${target.kind} ${target.name}`))}`,
+        toJsonText(read.body),
       );
-      if ("refused" in own) return own.refused;
-      if (!("missing" in own)) containerId = own.found.id;
+      if ("refused" in asked) return asked.refused;
+      current = yield* refreshStandpoint(current);
+      const again = validatePair(current);
+      if ("notFound" in again) return yield* noSuch(conn, request, again.notFound);
+      if ("refusal" in again) return yield* refuse(conn, request, again.refusal);
+      if (again.targets.length > 0) {
+        return yield* refuse(conn, request, accessChanged(again.targets));
+      }
     }
-    // By ID: the names checked could name others by now. A force disconnect may name a gone one.
+    const containerId = containerFound?.id ?? null;
+    // By ID: the names checked could name others by now. A force disconnect on an own/user network
+    // may name a gone container; ancestor networks rejected missing containers above.
     const result = yield* forward(conn, request, {
       path: pathTo(request, "networks", network.id),
       body: Buffer.from(
         toJsonText(containerId === null ? read.body : { ...read.body, Container: containerId }),
       ),
     });
-    // Joining or leaving a network of yours changes whether its starts are checked.
+    // Joining or leaving a network of yours or an ancestor's changes whether its starts are checked.
     if (result.status === 200 && containerId !== null) {
-      yield* recheckStartChecked(session, containerId);
+      yield* recheckStartChecked(current, containerId);
     }
     return outcomeOf(result);
   });
@@ -3818,16 +4992,28 @@ const make = Effect.gen(function* () {
           });
     }
     if (is("GET", /^\/events$/)) {
-      const result = yield* forward(conn, request, {
-        mode: {
-          kind: "lines",
-          filter: (line) => (line.trim() !== "" && eventInScope(session, line) ? line : null),
-          streaming: !dockerEventsBounded(request.query),
-        },
-      });
-      // `--until` ends the stream: its end was held for lines the proxy adds, and it adds none.
-      if (result.linesOpen) yield* Effect.promise(() => conn.endLines([]));
-      return outcomeOf(result);
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() => session.bound.eventsStreams.set(conn, null)),
+        () =>
+          Effect.gen(function* () {
+            const current = yield* refreshStandpoint(session);
+            session.bound.eventsStreams.set(
+              conn,
+              current.lineage.kind === "known" ? new Set(current.lineage.active) : new Set(),
+            );
+            const result = yield* forward(conn, request, {
+              mode: {
+                kind: "lines",
+                filter: (line) => (line.trim() !== "" && eventInScope(current, line) ? line : null),
+                streaming: !dockerEventsBounded(request.query),
+              },
+            });
+            // `--until` ends the stream: its end was held for lines the proxy adds, and it adds none.
+            if (result.linesOpen) yield* Effect.promise(() => conn.endLines([]));
+            return outcomeOf(result);
+          }),
+        () => Effect.sync(() => session.bound.eventsStreams.delete(conn)),
+      );
     }
     if (is("POST", /^\/containers\/create$/)) return yield* containerCreate(session, conn, request);
     if (is("POST", /^\/volumes\/create$/)) return yield* volumeCreate(session, conn, request);
@@ -3891,39 +5077,236 @@ const make = Effect.gen(function* () {
                 ? CONTAINER_WRITES[action]
                 : undefined;
       if (operation !== undefined) {
-        const own = yield* ownContainer(
-          session,
-          conn,
-          request,
-          container,
-          operation,
-          method === "GET" && UNASKED_READS.has(action),
-        );
+        const isRead = method === "GET" && UNASKED_READS.has(action);
+        const allowAncestor =
+          (method === "GET" && CONTAINER_READS[action] !== undefined) ||
+          (method === "HEAD" && action === "archive") ||
+          (method === "POST" && action === "wait");
+        const composeHint =
+          action === "stop" || action === "kill" || action === "pause" || action === "unpause";
+        let current = session;
+        const own = yield* ownContainer(current, conn, request, container, operation, {
+          read: isRead,
+          allowAncestor,
+          composeHint,
+        });
         if ("refused" in own) return own.refused;
         if ("missing" in own) return yield* noSuchContainer(conn, request, container);
-        // Attach, archive and unpause on the thread's own container reach what it uses of yours.
+        let containerFound = own.found;
+        let waited = own.waited;
+        let ancestorApproved: ReadonlyArray<string> = [];
+        // Attach, archive and unpause on the thread's own container reach what it uses of yours or ancestors.
         if (
           own.standing.kind === "own" &&
           (action === "attach" || action === "archive" || action === "unpause")
         ) {
-          const refused = yield* touchesCheck(session, conn, request, own.found, operation);
-          if (refused !== null) return refused;
+          const touched = yield* touchesCheck(
+            current,
+            conn,
+            request,
+            containerFound,
+            own.standing.row.adopted,
+            operation,
+          );
+          if ("refused" in touched) return touched.refused;
+          if (touched.waited) waited = true;
+        } else if (
+          own.standing.kind === "ancestor" &&
+          (action === "archive" || action === "export")
+        ) {
+          let deps = yield* inspectContainerDependencies(current, containerFound.json, {
+            rootId: containerFound.id,
+            strict: true,
+            collectVolumes: true,
+          });
+          const foreignRefusal = ancestorForeignDepsRefusal(current, containerFound.name, deps);
+          if (foreignRefusal !== null) return yield* refuse(conn, request, foreignRefusal);
+          const ancestorPolicy = yield* settle(
+            current,
+            conn,
+            request,
+            evaluateExistingContainerTree(current, containerFound, deps),
+            `${operation} ancestor container ${containerFound.name}`,
+            `container ${containerFound.name}`,
+            `${containerFound.id}\u0000ancestor-${action}`,
+          );
+          if ("refused" in ancestorPolicy) return ancestorPolicy.refused;
+          ancestorApproved = ancestorPolicy.approved;
+          if (ancestorPolicy.waited) {
+            waited = true;
+            current = yield* refreshStandpoint(current);
+            const refreshed = yield* lookup(current, "container", containerFound.id);
+            if (refreshed === null) return yield* noSuchContainer(conn, request, container);
+            containerFound = refreshed;
+            const still = standingOf(current, "container", containerFound);
+            if (still.kind === "other") {
+              return yield* refuse(
+                conn,
+                request,
+                notOwned(`container ${containerFound.name}`, still.owner),
+              );
+            }
+            if (still.kind === "yours") {
+              return yield* refuse(
+                conn,
+                request,
+                accessChanged([targetOf("container", containerFound)]),
+              );
+            }
+            if (still.kind === "ancestor") {
+              deps = yield* inspectContainerDependencies(current, containerFound.json, {
+                rootId: containerFound.id,
+                strict: true,
+                collectVolumes: true,
+              });
+              const stillForeign = ancestorForeignDepsRefusal(current, containerFound.name, deps);
+              if (stillForeign !== null) return yield* refuse(conn, request, stillForeign);
+            }
+          }
+          const missing = deps.yours.filter(
+            (target) => accessOf(current, target.kind, target) === undefined,
+          );
+          if (missing.length > 0) {
+            const asked = yield* askAccess(
+              current,
+              conn,
+              request,
+              missing,
+              `${operation} ancestor container ${containerFound.name}, which uses ${listText(missing.map((target) => `your ${target.kind} ${target.name}`))}`,
+            );
+            if ("refused" in asked) return asked.refused;
+            waited = true;
+          }
         }
-        const following =
+        const tracked =
           action === "attach" ||
+          action === "wait" ||
           (action === "logs" && dockerQueryFlag(request.query, "follow")) ||
           (action === "stats" && dockerQueryFlag(request.query, "stream", true));
-        const passing = passTo(
-          conn,
-          request,
-          pathTo(request, "containers", own.found.id),
-          action === "attach"
-            ? { kind: "hijack" }
-            : following || action === "wait"
-              ? { kind: "pass", streaming: true }
-              : undefined,
-        );
-        return yield* following ? streaming(session, conn, own.found.id, passing) : passing;
+        const verifyAndPass = Effect.gen(function* () {
+          if (tracked || waited) {
+            current = yield* refreshStandpoint(current);
+            if (waited) {
+              const refreshed = yield* lookup(current, "container", containerFound.id);
+              if (refreshed === null) return yield* noSuchContainer(conn, request, container);
+              containerFound = refreshed;
+            }
+            const now = standingOf(current, "container", containerFound);
+            switch (now.kind) {
+              case "other":
+                return yield* refuse(
+                  conn,
+                  request,
+                  notOwned(`container ${containerFound.name}`, now.owner),
+                );
+              case "yours":
+                if (!isRead) {
+                  return yield* refuse(
+                    conn,
+                    request,
+                    accessChanged([targetOf("container", containerFound)]),
+                  );
+                }
+                break;
+              case "ancestor":
+                if (!allowAncestor) {
+                  return yield* refuse(
+                    conn,
+                    request,
+                    ancestorWriteRefusal(
+                      `container ${containerFound.name}`,
+                      operation,
+                      composeHint,
+                    ),
+                  );
+                }
+                if (action === "archive" || action === "export") {
+                  const deps = yield* inspectContainerDependencies(current, containerFound.json, {
+                    rootId: containerFound.id,
+                    strict: true,
+                    collectVolumes: true,
+                  });
+                  const foreignRefusal = ancestorForeignDepsRefusal(
+                    current,
+                    containerFound.name,
+                    deps,
+                  );
+                  if (foreignRefusal !== null) return yield* refuse(conn, request, foreignRefusal);
+                  const lost = deps.yours.filter(
+                    (target) => accessOf(current, target.kind, target) === undefined,
+                  );
+                  if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+                  const againAncestor = yield* recheckPolicy(
+                    current,
+                    evaluateExistingContainerTree(current, containerFound, deps),
+                    ancestorApproved,
+                    `${operation} ancestor container ${containerFound.name}`,
+                  );
+                  if ("refusal" in againAncestor) {
+                    return yield* refuse(conn, request, againAncestor.refusal);
+                  }
+                } else if (tracked) {
+                  const deps = yield* inspectContainerDependencies(current, containerFound.json, {
+                    rootId: containerFound.id,
+                    strict: true,
+                    collectVolumes: false,
+                  });
+                  const foreignRefusal = ancestorForeignDepsRefusal(
+                    current,
+                    containerFound.name,
+                    deps,
+                  );
+                  if (foreignRefusal !== null) return yield* refuse(conn, request, foreignRefusal);
+                }
+                break;
+              case "own":
+                if (action === "attach" || action === "archive" || action === "unpause") {
+                  const deps = yield* inspectContainerDependencies(current, containerFound.json, {
+                    rootId: containerFound.id,
+                    strict: true,
+                    collectVolumes: false,
+                  });
+                  if (!now.row.adopted) {
+                    const expired = expiredAncestorOwnedUsed(
+                      current.lineage,
+                      current.bound.threadId,
+                      deps,
+                    );
+                    if (expired.kind === "unavailable") {
+                      return yield* refuse(conn, request, LINEAGE_UNAVAILABLE);
+                    }
+                    if (expired.kind === "expired") {
+                      return yield* refuse(
+                        conn,
+                        request,
+                        expiredAncestorRefusal(containerFound.name, expired.resources),
+                      );
+                    }
+                  }
+                  const lost = deps.yours.filter(
+                    (target) => accessOf(current, target.kind, target) === undefined,
+                  );
+                  if (lost.length > 0) return yield* refuse(conn, request, accessChanged(lost));
+                }
+                break;
+              case "access":
+                break;
+            }
+          }
+          return yield* passTo(
+            conn,
+            request,
+            pathTo(request, "containers", containerFound.id),
+            action === "attach"
+              ? { kind: "hijack" }
+              : tracked
+                ? { kind: "pass", streaming: true }
+                : undefined,
+          );
+        });
+        return yield* tracked
+          ? streaming(session, conn, containerFound.id, action !== "attach", verifyAndPass)
+          : verifyAndPass;
       }
     }
 
@@ -3990,6 +5373,7 @@ const make = Effect.gen(function* () {
       );
     if (access === null) return ACCESS_UNREAD;
     const { agentProjectScope } = yield* policyFor(thread.projectId);
+    const lineage = yield* lineageFor(thread.threadId, thread.isSubagent);
     return {
       docker,
       engineId: status.engine.id,
@@ -4001,6 +5385,8 @@ const make = Effect.gen(function* () {
       helpers: yield* resources.helpers(status.engine.id),
       bound: thread,
       projectScope: agentProjectScope,
+      isSubagent: thread.isSubagent,
+      lineage,
       nowMs: yield* Clock.currentTimeMillis,
     } satisfies Session;
   });
@@ -4160,13 +5546,20 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const open = Effect.fnUntraced(function* (threadId: ThreadId, projectId: ProjectId) {
+  const open = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    projectId: ProjectId,
+    isSubagent: boolean,
+    rootThreadId: ThreadId | null,
+  ) {
     const scope = yield* Scope.make();
     // The engine is watched while any socket is bound.
     yield* inventory.acquire.pipe(Scope.provide(scope));
     return yield* listen({
       threadId,
       projectId,
+      isSubagent,
+      rootThreadId,
       scope,
       holders: new Set(),
       fibers: new Set(),
@@ -4175,6 +5568,7 @@ const make = Effect.gen(function* () {
       revoked: { count: 0, at: new Map() },
       bookkeeping: Semaphore.makeUnsafe(1),
       streams: new Map(),
+      eventsStreams: new Map(),
     }).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
   });
 
@@ -4224,7 +5618,9 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           // Read again under the lock: turning the setting off unbinds under it.
           if (!(yield* socketsOn)) return null;
-          const opened = bound.get(threadId) ?? (yield* open(threadId, thread.projectId));
+          const opened =
+            bound.get(threadId) ??
+            (yield* open(threadId, thread.projectId, thread.isSubagent, thread.rootThreadId));
           bound.set(threadId, opened);
           opened.holders.add(holder);
           return opened.endpoint;
@@ -4361,7 +5757,21 @@ const make = Effect.gen(function* () {
         };
       } else if (row.owner.kind === "thread") {
         const threadId = row.owner.threadId;
-        const missing = yoursUsed(rows, view, json).filter(
+        const deps = yield* inspectContainerDependencies({ docker, rows, view }, json, {
+          rootId: start.id,
+          strict: true,
+          collectVolumes: false,
+        }).pipe(
+          Effect.catchTags({
+            DockerLookupFailed: (error) =>
+              Effect.logWarning(
+                "Could not inspect a container's dependencies during start recheck; leaving it running.",
+                error,
+              ).pipe(Effect.as(null)),
+          }),
+        );
+        if (deps === null) return;
+        const missing = deps.yours.filter(
           (target) => accessIn(access, threadId, target.kind, target) === undefined,
         );
         if (missing.length > 0) {
@@ -4373,6 +5783,33 @@ const make = Effect.gen(function* () {
             containerName,
             resources: missing.map((target) => `${target.kind} ${target.name}`),
           };
+        } else if (
+          !row.adopted &&
+          deps.owned.some(
+            (dep) => dep.row.owner.kind === "thread" && dep.row.owner.threadId !== threadId,
+          )
+        ) {
+          const lineage = yield* projections.listDelegationAncestors(threadId).pipe(
+            Effect.map(ancestorsToLineage),
+            Effect.catch((cause) =>
+              Effect.logWarning(
+                "Could not read delegation lineage during start recheck; leaving container running.",
+                cause,
+              ).pipe(Effect.as(null)),
+            ),
+          );
+          if (lineage === null) return;
+          const expired = expiredAncestorOwnedUsed(lineage, threadId, deps);
+          if (expired.kind === "expired") {
+            reason = `it uses ${listText(expired.resources)} from an ancestor thread whose delegation is no longer active`;
+            notice = {
+              kind: "stoppedForAccess",
+              owner: row.owner,
+              containerId: start.id,
+              containerName,
+              resources: expired.resources,
+            };
+          }
         }
       }
     } else {
@@ -4427,10 +5864,18 @@ const make = Effect.gen(function* () {
         inspectOf(row.dockerId).pipe(
           Effect.flatMap((json) => {
             if (json === null) return Effect.void;
-            const startChecked = ownStartChecked(rows, view, json);
-            return startChecked === row.startChecked
-              ? Effect.void
-              : resources.update(engineId, "container", row.dockerId, { startChecked });
+            return ownStartChecked(
+              { docker, rows, view },
+              json,
+              row.dockerId,
+              row.owner.kind === "thread" ? row.owner.threadId : null,
+            ).pipe(
+              Effect.flatMap((startChecked) =>
+                startChecked === row.startChecked
+                  ? Effect.void
+                  : resources.update(engineId, "container", row.dockerId, { startChecked }),
+              ),
+            );
           }),
         ),
       { concurrency: 4, discard: true },
@@ -4699,6 +6144,14 @@ const make = Effect.gen(function* () {
           row.owner.projectId === actor.projectId)
       )
     ) {
+      if (isActiveAncestor(actor.lineage ?? NO_DELEGATION, row.owner)) {
+        return yield* new DockerActionRefused({
+          reason: ancestorWriteRefusal(
+            `${input.kind} ${entry.name}`,
+            input.keep ? "keep" : "unkeep",
+          ),
+        });
+      }
       return yield* new DockerNotOwned({
         resource: `${input.kind} ${entry.name}`,
         owner: row.owner,
@@ -4823,8 +6276,17 @@ const make = Effect.gen(function* () {
     if (inspect.status === 404) return null;
     if (inspect.status !== 200) return { id: entry.id, name: entry.name, checked: false } as const;
     const json = record(inspect.body);
-    const used = yoursUsed(state.rows, state.view, json);
-    if (!used.some((target) => keys.has(`${target.kind}:${target.id}`))) return null;
+    const deps = yield* inspectContainerDependencies(state, json, {
+      rootId: entry.id,
+      strict: true,
+      collectVolumes: false,
+    }).pipe(
+      Effect.catchTags({
+        DockerLookupFailed: () => Effect.succeed(null),
+      }),
+    );
+    if (deps === null) return { id: entry.id, name: entry.name, checked: false } as const;
+    if (!deps.yours.some((target) => keys.has(`${target.kind}:${target.id}`))) return null;
     const own = record(json.Config).StopTimeout;
     const stopSeconds = Math.min(typeof own === "number" && own >= 0 ? own : 10, 20);
     return { id: entry.id, name: entry.name, checked: true, stopSeconds } as const;
@@ -4911,8 +6373,8 @@ const make = Effect.gen(function* () {
       ...stops.map((stop) => stop.id),
     ]);
     if (thread !== undefined) {
-      for (const [conn, containerId] of thread.streams) {
-        if (closing.has(containerId)) conn.destroy();
+      for (const [conn, stream] of thread.streams) {
+        if (closing.has(stream.containerId)) conn.destroy();
       }
     }
     // The answer doesn't wait for the stops; the access already ended above.
@@ -4982,11 +6444,14 @@ const make = Effect.gen(function* () {
           "Noli: Docker is off for agents on this machine. The user can turn on Give agents a Docker socket in Settings › Agents › Docker.",
       });
     }
+    const lineage = yield* lineageFor(threadId, thread.isSubagent);
     return {
       kind: "agent",
       threadId,
       projectId: thread.projectId,
       projectScope: agentProjectScope,
+      isSubagent: thread.isSubagent,
+      lineage,
     } satisfies AgentActor;
   });
 
@@ -5000,6 +6465,8 @@ const make = Effect.gen(function* () {
     view: state.view,
     projectScope: actor.projectScope,
     bound: { threadId: actor.threadId, projectId: actor.projectId },
+    isSubagent: actor.isSubagent ?? false,
+    lineage: actor.lineage ?? NO_DELEGATION,
   });
 
   const resolveTarget = Effect.fnUntraced(function* (
@@ -5049,60 +6516,100 @@ const make = Effect.gen(function* () {
     tool: string,
   ) {
     const standing = standingOf(who, kind, found);
-    if (standing.kind === "other") {
-      return yield* new DockerNotOwned({
-        resource: `${kind} ${found.name}`,
-        owner: describeOwner(standing.owner),
-      });
+    switch (standing.kind) {
+      case "other":
+        return yield* new DockerNotOwned({
+          resource: `${kind} ${found.name}`,
+          owner: describeOwner(standing.owner),
+        });
+      case "ancestor":
+        return yield* new DockerActionRefused({
+          reason: ancestorWriteRefusal(`${kind} ${found.name}`, operation, true),
+        });
+      case "own":
+      case "access":
+        return { standing, waited: false } as const;
+      case "yours": {
+        const target = targetOf(kind, found);
+        let waited = false;
+        if (yield* threadAsks(who.bound.threadId)) {
+          yield* askAgent(
+            who,
+            yield* accessQuestion(
+              who,
+              [target],
+              `${operation} your ${kind} ${found.name}`,
+              `${who.bound.threadId}\u0000mcp ${tool} ${kind}:${found.id}`,
+            ),
+            `${kind} ${found.name}`,
+          );
+          waited = true;
+        } else {
+          yield* grantUnasked(who, [target]);
+        }
+        const grant = accessOf(who, kind, found);
+        if (grant === undefined) {
+          return yield* new DockerActionRefused({ reason: accessChanged([target]) });
+        }
+        return { standing: { kind: "access", grant } satisfies Standing, waited } as const;
+      }
     }
-    if (standing.kind !== "yours") return standing;
-    const target = targetOf(kind, found);
-    if (yield* threadAsks(who.bound.threadId)) {
-      yield* askAgent(
-        who,
-        yield* accessQuestion(
-          who,
-          [target],
-          `${operation} your ${kind} ${found.name}`,
-          `${who.bound.threadId}\u0000mcp ${tool} ${kind}:${found.id}`,
-        ),
-        `${kind} ${found.name}`,
-      );
-    } else {
-      yield* grantUnasked(who, [target]);
-    }
-    const grant = accessOf(who, kind, found);
-    if (grant === undefined) {
-      return yield* new DockerActionRefused({ reason: accessChanged([target]) });
-    }
-    return { kind: "access", grant } satisfies Standing;
   });
 
-  /** Reading one of yours needs no access; another thread's or project's is refused. */
+  /** Reading one of yours or an active ancestor's needs no access; another's is refused. */
   const agentRead = (who: Standpoint, kind: DockerResources.DockerAccessKind, found: Resolved) => {
     const standing = standingOf(who, kind, found);
-    return standing.kind === "other"
-      ? Effect.fail(
+    switch (standing.kind) {
+      case "other":
+        return Effect.fail(
           new DockerNotOwned({
             resource: `${kind} ${found.name}`,
             owner: describeOwner(standing.owner),
           }),
-        )
-      : Effect.void;
+        );
+      case "own":
+      case "ancestor":
+      case "access":
+      case "yours":
+        return Effect.void;
+    }
   };
 
-  /** The thread's own container uses resources of yours: starting it needs that access too. */
+  /** The thread's own container uses resources of ancestors or yours: starting it checks both. */
   const agentTouches = Effect.fnUntraced(function* (
     who: Standpoint,
     container: Resolved,
+    subjectAdopted: boolean,
     operation: string,
     tool: string,
   ) {
-    const missing = yoursUsed(who.rows, who.view, container.json).filter(
-      (target) => accessOf(who, target.kind, target) === undefined,
+    const deps = yield* inspectContainerDependencies(who, container.json, {
+      rootId: container.id,
+      strict: true,
+      collectVolumes: false,
+    }).pipe(
+      Effect.catchTags({
+        DockerLookupFailed: (error) =>
+          Effect.fail(new DockerActionRefused({ reason: error.message })),
+      }),
     );
-    if (missing.length === 0) return;
-    if (!(yield* threadAsks(who.bound.threadId))) return yield* grantUnasked(who, missing);
+    if (!subjectAdopted) {
+      const expired = expiredAncestorOwnedUsed(who.lineage, who.bound.threadId, deps);
+      if (expired.kind === "unavailable") {
+        return yield* new DockerActionRefused({ reason: LINEAGE_UNAVAILABLE });
+      }
+      if (expired.kind === "expired") {
+        return yield* new DockerActionRefused({
+          reason: expiredAncestorRefusal(container.name, expired.resources),
+        });
+      }
+    }
+    const missing = deps.yours.filter((target) => accessOf(who, target.kind, target) === undefined);
+    if (missing.length === 0) return { waited: false } as const;
+    if (!(yield* threadAsks(who.bound.threadId))) {
+      yield* grantUnasked(who, missing);
+      return { waited: false } as const;
+    }
     yield* askAgent(
       who,
       yield* accessQuestion(
@@ -5113,6 +6620,7 @@ const make = Effect.gen(function* () {
       ),
       `${missing[0]!.kind} ${missing[0]!.name}`,
     );
+    return { waited: true } as const;
   });
 
   const emptyKindCounts = (): Record<DockerResourceKind, number> => ({
@@ -5142,8 +6650,7 @@ const make = Effect.gen(function* () {
     for (const entry of state.view.entries.values()) {
       const { owner } = entry;
       const shown =
-        (owner.kind === "thread" && owner.threadId === actor.threadId) ||
-        (owner.kind === "project" && scope === "project" && owner.projectId === actor.projectId) ||
+        canAgentReadOwner(actor, owner, scope) ||
         (owner.kind === "user" && entry.access?.includes(actor.threadId) === true);
       if (shown) listed.push(entry);
       else hidden[owner.kind === "user" ? "user" : "other"][entry.kind] += 1;
@@ -5164,7 +6671,12 @@ const make = Effect.gen(function* () {
         kind: entry.kind,
         id: shortId(entry),
         name: entry.name,
-        owner: entry.owner.kind === "user" ? ("access" as const) : entry.owner.kind,
+        owner:
+          entry.owner.kind === "user"
+            ? ("access" as const)
+            : entry.owner.kind === "thread" && entry.owner.threadId !== actor.threadId
+              ? ("ancestor" as const)
+              : entry.owner.kind,
         ...(entry.state === undefined ? {} : { state: entry.state }),
         ...(entry.image === undefined ? {} : { image: entry.image }),
         ...(entry.ports === undefined || entry.ports.length === 0 ? {} : { ports: entry.ports }),
@@ -5264,35 +6776,91 @@ const make = Effect.gen(function* () {
   ) {
     const { verb, done, unchanged } = CONTAINER_ACTIONS[action];
     const state = yield* engineState();
-    const found = yield* resolveTarget(state, "container", ref);
+    let currentFound = yield* resolveTarget(state, "container", ref);
     let check: ReturnType<typeof startCheckOf> = null;
     if (actor.kind === "agent") {
-      const who = standpointOf(state, actor);
-      const standing = yield* agentReach(who, "container", found, verb, action);
+      let who = standpointOf(state, actor);
+      const reached = yield* agentReach(who, "container", currentFound, verb, action);
+      let standing: Standing = reached.standing;
+      let waited = reached.waited;
       if (action !== "stop" && standing.kind === "own") {
-        yield* agentTouches(who, found, verb, action);
+        const touched = yield* agentTouches(who, currentFound, standing.row.adopted, verb, action);
+        if (touched.waited) waited = true;
+      }
+      if (waited) {
+        who = yield* refreshStandpoint(who);
+        currentFound = yield* resolveTarget(state, "container", currentFound.id);
+        standing = standingOf(who, "container", currentFound);
+        switch (standing.kind) {
+          case "other":
+            return yield* new DockerNotOwned({
+              resource: `container ${currentFound.name}`,
+              owner: describeOwner(standing.owner),
+            });
+          case "ancestor":
+            return yield* new DockerActionRefused({
+              reason: ancestorWriteRefusal(`container ${currentFound.name}`, verb, true),
+            });
+          case "yours":
+            return yield* new DockerActionRefused({
+              reason: accessChanged([targetOf("container", currentFound)]),
+            });
+          case "own":
+            if (action !== "stop") {
+              const deps = yield* inspectContainerDependencies(who, currentFound.json, {
+                rootId: currentFound.id,
+                strict: true,
+                collectVolumes: false,
+              }).pipe(
+                Effect.catchTags({
+                  DockerLookupFailed: (error) =>
+                    Effect.fail(new DockerActionRefused({ reason: error.message })),
+                }),
+              );
+              if (!standing.row.adopted) {
+                const expired = expiredAncestorOwnedUsed(who.lineage, who.bound.threadId, deps);
+                if (expired.kind === "unavailable") {
+                  return yield* new DockerActionRefused({ reason: LINEAGE_UNAVAILABLE });
+                }
+                if (expired.kind === "expired") {
+                  return yield* new DockerActionRefused({
+                    reason: expiredAncestorRefusal(currentFound.name, expired.resources),
+                  });
+                }
+              }
+              const lost = deps.yours.filter(
+                (target) => accessOf(who, target.kind, target) === undefined,
+              );
+              if (lost.length > 0) {
+                return yield* new DockerActionRefused({ reason: accessChanged(lost) });
+              }
+            }
+            break;
+          case "access":
+            break;
+        }
       }
       check = startCheckOf(who, standing);
     } else {
-      const row = state.rows.get(DockerResources.dockerRowKey("container", found.id));
+      const row = state.rows.get(DockerResources.dockerRowKey("container", currentFound.id));
       check = row !== undefined && !row.adopted ? rowCheck(row) : null;
     }
     if (action !== "stop" && check !== null) {
-      const outside = yield* bindViolations(found.json, check, state.engineSocket);
+      const outside = yield* bindViolations(currentFound.json, check, state.engineSocket);
       if (outside.length > 0) {
         return yield* new DockerActionRefused({
-          reason: `Noli: ${found.name} mounts ${outside.join(", ")}, which now leads outside what it may mount, so it wasn't started.`,
+          reason: `Noli: ${currentFound.name} mounts ${outside.join(", ")}, which now leads outside what it may mount, so it wasn't started.`,
         });
       }
     }
     const answer = yield* state.docker.send(
       `${action} container`,
       "POST",
-      `/containers/${found.id}/${action}`,
+      `/containers/${currentFound.id}/${action}`,
     );
-    if (answer.status === 304) return `${found.name} ${unchanged}.`;
-    if (answer.status !== 204) return yield* dockerRefusal(`${verb} ${found.name}`, answer);
-    return `${done} ${found.name}.`;
+    if (answer.status === 304) return `${currentFound.name} ${unchanged}.`;
+    if (answer.status !== 204) return yield* dockerRefusal(`${verb} ${currentFound.name}`, answer);
+    return `${done} ${currentFound.name}.`;
   }, Effect.scoped);
 
   /**
@@ -5312,6 +6880,11 @@ const make = Effect.gen(function* () {
       if (who !== null && ownTagOnly(who, found, target.id) === null) {
         const row = ownerOf(who, "image", found);
         if (row === null || !inScope(who, row.owner)) {
+          if (row !== null && isActiveAncestor(who.lineage, row.owner)) {
+            return yield* new DockerActionRefused({
+              reason: ancestorWriteRefusal(label, "remove"),
+            });
+          }
           return yield* new DockerNotOwned({
             resource: label,
             owner: describeOwner(row?.owner ?? null),
@@ -5333,26 +6906,44 @@ const make = Effect.gen(function* () {
         return yield* new DockerNotOwned({ resource: label, owner: { kind: "user" } });
       }
       const standing = standingOf(who, target.kind, found);
-      if (standing.kind === "own" && standing.row.keep !== null) {
-        return yield* new DockerActionRefused({ reason: `Noli: ${label} is kept; ask the user.` });
-      }
-      if (target.kind === "volume" && (standing.kind === "yours" || standing.kind === "access")) {
-        if (yield* threadAsks(who.bound.threadId)) {
-          yield* askAgent(
-            who,
-            removeVolumeQuestion(
-              found,
-              `${who.bound.threadId}\u0000mcp remove volume:${found.id}:${found.createdAtMs}`,
-            ),
-            label,
-          );
-          const now = yield* resolve(state, "volume", found.name);
-          if (now === null || now.createdAtMs !== found.createdAtMs) {
-            return yield* new DockerActionRefused({ reason: volumeChanged(found) });
+      switch (standing.kind) {
+        case "other":
+          return yield* new DockerNotOwned({
+            resource: label,
+            owner: describeOwner(standing.owner),
+          });
+        case "ancestor":
+          return yield* new DockerActionRefused({
+            reason: ancestorWriteRefusal(label, "remove", true),
+          });
+        case "own":
+          if (standing.row.keep !== null) {
+            return yield* new DockerActionRefused({
+              reason: `Noli: ${label} is kept; ask the user.`,
+            });
           }
-        }
-      } else {
-        yield* agentReach(who, target.kind, found, "removing", "remove");
+          break;
+        case "yours":
+        case "access":
+          if (target.kind === "volume") {
+            if (yield* threadAsks(who.bound.threadId)) {
+              yield* askAgent(
+                who,
+                removeVolumeQuestion(
+                  found,
+                  `${who.bound.threadId}\u0000mcp remove volume:${found.id}:${found.createdAtMs}`,
+                ),
+                label,
+              );
+              const now = yield* resolve(state, "volume", found.name);
+              if (now === null || now.createdAtMs !== found.createdAtMs) {
+                return yield* new DockerActionRefused({ reason: volumeChanged(found) });
+              }
+            }
+          } else {
+            yield* agentReach(who, target.kind, found, "removing", "remove");
+          }
+          break;
       }
     }
     if (target.kind === "volume") yield* volumeFiles.removeHelpers(state.docker, found.name);
@@ -5692,6 +7283,225 @@ const make = Effect.gen(function* () {
       moreVolumes: Math.max(0, volumes.length - DOCKER_PROJECT_REMOVAL_VOLUMES_MAX),
     } satisfies DockerProjectRemovalPreview;
   }, Effect.scoped);
+
+  const boundSubagentsWithStreams = () =>
+    [...bound.values()].filter(
+      (thread) => thread.isSubagent && (thread.streams.size > 0 || thread.eventsStreams.size > 0),
+    );
+
+  /** Closes open proxy streams on containers or events this subagent can no longer reach. */
+  const teardownExpiredStreamsForThread = Effect.fnUntraced(function* (thread: BoundThread) {
+    if (thread.streams.size === 0 && thread.eventsStreams.size === 0) return;
+    const lineage = yield* lineageFor(thread.threadId, thread.isSubagent);
+    for (const [conn, activeAncestors] of Array.from(thread.eventsStreams.entries())) {
+      if (
+        activeAncestors === null ||
+        (activeAncestors.size > 0 &&
+          (lineage.kind !== "known" || [...activeAncestors].some((id) => !lineage.active.has(id))))
+      ) {
+        conn.destroy();
+      }
+    }
+    if (thread.streams.size === 0) return;
+    const view = yield* inventory.view;
+    const status = view.state.engine;
+    if (status?.status !== "connected") return;
+    const docker = yield* connectionFor(status).pipe(Effect.orElseSucceed(() => null));
+    const rows = yield* resources.rows(status.engine.id);
+    const access = yield* resources
+      .access(status.engine.id)
+      .pipe(Effect.orElseSucceed(() => new Map() as DockerResources.DockerAccessRows));
+    const helpers = yield* resources.helpers(status.engine.id);
+    const { agentProjectScope } = yield* policyFor(thread.projectId);
+    const standpoint: Standpoint = {
+      docker: docker as DockerEngine.DockerConnection,
+      engineId: status.engine.id,
+      engineSocket: status.endpoint.socketPath,
+      rows,
+      access,
+      helpers,
+      view,
+      bound: { threadId: thread.threadId, projectId: thread.projectId },
+      projectScope: agentProjectScope,
+      isSubagent: thread.isSubagent,
+      lineage,
+    };
+    const inspectFailClosed = Effect.fnUntraced(function* (containerId: string) {
+      if (docker === null) return { ok: false as const };
+      const found = yield* lookup(standpoint, "container", containerId).pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catchTags({ DockerLookupFailed: () => Effect.succeed({ ok: false as const }) }),
+        Effect.orElseSucceed(() => ({ ok: false as const })),
+      );
+      if (!found.ok) return { ok: false as const };
+      if (found.value === null) return { ok: true as const, deps: null };
+      const target = found.value;
+      return yield* inspectContainerDependencies(standpoint, target.json, {
+        rootId: containerId,
+        strict: true,
+        collectVolumes: false,
+      }).pipe(
+        Effect.map((deps) => ({ ok: true as const, deps, found: target })),
+        Effect.catchTags({ DockerLookupFailed: () => Effect.succeed({ ok: false as const }) }),
+        Effect.orElseSucceed(() => ({ ok: false as const })),
+      );
+    });
+
+    // Close streams that need no Docker inspect first so a slow inspect never delays teardown.
+    const toInspect: Array<{
+      readonly conn: ProxyConnection;
+      readonly stream: TrackedStream;
+      readonly kind: "ancestor" | "own";
+    }> = [];
+    for (const [conn, stream] of Array.from(thread.streams.entries())) {
+      const standing = standingOf(standpoint, "container", {
+        id: stream.containerId,
+        createdAtMs: 0,
+      });
+      if (standing.kind === "other") {
+        conn.destroy();
+      } else if (standing.kind === "ancestor") {
+        toInspect.push({ conn, stream, kind: "ancestor" });
+      } else if (standing.kind === "own" && !stream.readOnly && !standing.row.adopted) {
+        toInspect.push({ conn, stream, kind: "own" });
+      }
+    }
+    for (const { conn, stream, kind } of toInspect) {
+      const checked = yield* inspectFailClosed(stream.containerId);
+      if (!checked.ok) {
+        conn.destroy();
+        continue;
+      }
+      if (checked.deps === null) continue;
+      if (
+        kind === "ancestor"
+          ? ancestorForeignDepsRefusal(standpoint, checked.found.name, checked.deps) !== null
+          : expiredAncestorOwnedUsed(lineage, thread.threadId, checked.deps).kind !== "ok"
+      ) {
+        conn.destroy();
+      }
+    }
+  });
+
+  const handleDelegationEvent = Effect.fnUntraced(function* (
+    stored: Stream.Success<ReturnType<typeof eventSink.stream>>,
+  ) {
+    const { event } = stored;
+    if (event.type === "subagent.updated") {
+      const sub = event.payload;
+      if (sub.origin !== "app_owned" || sub.childThreadId === null) return;
+      const stillActive =
+        (sub.status === "pending" || sub.status === "running" || sub.status === "waiting") &&
+        sub.completedAt === null &&
+        sub.result === null &&
+        sub.cancelledRunId === undefined;
+      if (stillActive) return;
+      const candidates = boundSubagentsWithStreams();
+      if (candidates.length === 0) return;
+      let rootThreadId =
+        bound.get(sub.childThreadId)?.rootThreadId ?? bound.get(sub.threadId)?.rootThreadId ?? null;
+      if (rootThreadId === null) {
+        const thread = yield* projections
+          .findThread(sub.childThreadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        rootThreadId = thread?.lineage.rootThreadId ?? null;
+      }
+      for (const candidate of candidates) {
+        if (
+          candidate.threadId === sub.childThreadId ||
+          rootThreadId === null ||
+          candidate.rootThreadId === rootThreadId
+        ) {
+          yield* teardownExpiredStreamsForThread(candidate);
+        }
+      }
+      return;
+    }
+    if (event.type === "thread.archived" || event.type === "thread.deleted") {
+      const candidates = boundSubagentsWithStreams();
+      if (candidates.length === 0) return;
+      const rootThreadId = event.payload.lineage.rootThreadId;
+      for (const candidate of candidates) {
+        if (candidate.threadId === event.payload.id || candidate.rootThreadId === rootThreadId) {
+          yield* teardownExpiredStreamsForThread(candidate);
+        }
+      }
+      return;
+    }
+    if (
+      event.type === "run.updated" &&
+      event.payload.status === "rolled_back" &&
+      event.payload.delegatedTaskId !== undefined
+    ) {
+      const candidates = boundSubagentsWithStreams();
+      if (candidates.length === 0) return;
+      let rootThreadId = bound.get(event.payload.threadId)?.rootThreadId ?? null;
+      if (rootThreadId === null) {
+        const thread = yield* projections
+          .findThread(event.payload.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        rootThreadId = thread?.lineage.rootThreadId ?? null;
+      }
+      for (const candidate of candidates) {
+        if (
+          candidate.threadId === event.payload.threadId ||
+          rootThreadId === null ||
+          candidate.rootThreadId === rootThreadId
+        ) {
+          yield* teardownExpiredStreamsForThread(candidate);
+        }
+      }
+    }
+  });
+
+  // Event-driven stream teardown when a delegation settles, cancels, pauses to idle, rolls back,
+  // or an ancestor is archived/deleted. Zero work at rest; resubscribes with exponential backoff.
+  yield* Effect.gen(function* () {
+    let backoffMs = 1_000;
+    let lastWarnMs: number | null = null;
+    for (;;) {
+      const startedAt = yield* Clock.currentTimeMillis;
+      const exit = yield* Effect.exit(
+        Effect.gen(function* () {
+          const afterSequence = yield* eventSink.latestSequence();
+          // Re-verify all open subagent streams after capturing afterSequence so no event can
+          // slip between startup/resubscribe and stream delivery.
+          for (const candidate of boundSubagentsWithStreams()) {
+            yield* teardownExpiredStreamsForThread(candidate).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Could not re-verify Docker streams on resubscribe.", cause),
+              ),
+            );
+          }
+          yield* eventSink.stream({ afterSequence, reactor: "lifecycle" }).pipe(
+            Stream.runForEach((stored) =>
+              Effect.sync(() => {
+                backoffMs = 1_000;
+              }).pipe(
+                Effect.andThen(handleDelegationEvent(stored)),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Could not process Docker delegation teardown event.", cause),
+                ),
+              ),
+            ),
+          );
+        }),
+      );
+      if (Exit.isSuccess(exit)) return;
+      if (Cause.hasInterruptsOnly(exit.cause)) return;
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (nowMs - startedAt >= 30_000) backoffMs = 1_000;
+      if (lastWarnMs === null || nowMs - lastWarnMs >= LINEAGE_WARN_INTERVAL_MS) {
+        lastWarnMs = nowMs;
+        yield* Effect.logWarning(
+          "Docker delegation teardown stream failed; resubscribing.",
+          exit.cause,
+        );
+      }
+      yield* Effect.sleep(Duration.millis(backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 30_000);
+    }
+  }).pipe(Effect.forkScoped);
 
   yield* inventory.startsToCheck.pipe(
     Stream.runForEach((start) =>

@@ -674,8 +674,8 @@ export const DockerToolResource = Schema.Struct({
   /** Short ID; a volume's name. */
   id: Schema.String,
   name: Schema.String,
-  /** `access`: the user's, which this thread was given access to. */
-  owner: Schema.Literals(["thread", "project", "access"]),
+  /** `ancestor`: an active ancestor thread's, usable while the delegation is active. `access`: the user's, which this thread was given access to. */
+  owner: Schema.Literals(["thread", "project", "ancestor", "access"]),
   state: Schema.optional(DockerContainerState),
   image: Schema.optional(Schema.String),
   ports: Schema.optional(Schema.Array(Schema.String)),

@@ -522,10 +522,7 @@ const make = Effect.gen(function* () {
         ({ kind, state, owner }) =>
           kind === "container" &&
           state === "running" &&
-          ((owner.kind === "thread" && owner.threadId === actor.threadId) ||
-            (owner.kind === "project" &&
-              scope === "project" &&
-              owner.projectId === actor.projectId)),
+          DockerProxy.canAgentReadOwner(actor, owner, scope),
       )
       .toSorted(compareDockerEntries)
       .slice(0, DOCKER_TOOL_LIST_MAX);

@@ -890,6 +890,11 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+export interface DelegationAncestor {
+  readonly threadId: ThreadId;
+  readonly active: boolean;
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -945,6 +950,14 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly threadId: ThreadId; readonly parentThreadId: ThreadId }>,
     ProjectionStoreV2Error
   >;
+  /**
+   * Local `subagent` lineage ancestors nearest-first (capped at depth 16), each marked `active`
+   * only while every edge from `threadId` through that ancestor has an open parent-initiated
+   * `app_owned` delegation and neither endpoint is archived or deleted.
+   */
+  readonly listDelegationAncestors: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<DelegationAncestor>, ProjectionStoreV2Error>;
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -10463,6 +10476,120 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
         Effect.mapError(controlReadError(threadId)),
       );
+    const listDelegationAncestors: ProjectionStoreV2Shape["listDelegationAncestors"] = Effect.fn(
+      "ProjectionStore.listDelegationAncestors",
+    )((threadId) =>
+      sql<{ readonly thread_id: string; readonly active: number }>`
+        WITH RECURSIVE chain(
+          thread_id,
+          project_id,
+          root_thread_id,
+          origin_task_id,
+          parent_thread_id,
+          chain_active,
+          depth,
+          visited
+        ) AS (
+          SELECT
+            t.thread_id,
+            t.project_id,
+            CASE WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END,
+            CASE WHEN json_valid(t.payload_json) THEN
+              CASE WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'node'
+                THEN json_extract(t.payload_json, '$.forkedFrom.nodeId') END
+            END,
+            CASE WHEN json_valid(t.payload_json) THEN
+              CASE WHEN json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+                AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1
+                THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END
+            END,
+            CASE WHEN t.deleted_at IS NULL AND t.archived_at IS NULL THEN 1 ELSE 0 END,
+            0,
+            char(31) || t.thread_id || char(31)
+          FROM orchestration_v2_projection_threads t
+          WHERE t.thread_id = ${threadId}
+          UNION ALL
+          SELECT
+            p.thread_id,
+            p.project_id,
+            CASE WHEN json_valid(p.payload_json)
+              THEN json_extract(p.payload_json, '$.lineage.rootThreadId') END,
+            CASE WHEN json_valid(p.payload_json) THEN
+              CASE WHEN json_extract(p.payload_json, '$.forkedFrom.type') = 'node'
+                THEN json_extract(p.payload_json, '$.forkedFrom.nodeId') END
+            END,
+            CASE WHEN json_valid(p.payload_json) THEN
+              CASE WHEN json_extract(p.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                AND json_extract(p.payload_json, '$.lineage.sideChat') IS NOT 1
+                AND json_extract(p.payload_json, '$.lineage.workflowStep') IS NOT 1
+                THEN json_extract(p.payload_json, '$.lineage.parentThreadId') END
+            END,
+            CASE WHEN c.chain_active = 1
+              AND p.deleted_at IS NULL
+              AND p.archived_at IS NULL
+              AND p.project_id = c.project_id
+              AND c.root_thread_id IS NOT NULL
+              AND CASE WHEN json_valid(p.payload_json)
+                THEN json_extract(p.payload_json, '$.lineage.rootThreadId') END = c.root_thread_id
+              AND EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_subagents s
+                  INDEXED BY orchestration_v2_projection_subagents_child_thread_idx
+                WHERE s.child_thread_id = c.thread_id
+                  AND s.thread_id = p.thread_id
+                  AND s.origin = 'app_owned'
+                  AND s.status IN ('pending', 'running', 'waiting')
+                  AND s.completed_at IS NULL
+                  AND CASE WHEN json_valid(s.payload_json) THEN
+                    json_extract(s.payload_json, '$.result') IS NULL
+                    AND json_extract(s.payload_json, '$.cancelledRunId') IS NULL
+                  ELSE 0 END
+                  AND (
+                    (c.origin_task_id IS NOT NULL AND s.subagent_id = c.origin_task_id)
+                    OR EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_runs r
+                        INDEXED BY orchestration_v2_projection_runs_delegated_task_idx
+                      JOIN orchestration_v2_projection_messages m
+                        ON m.message_id = CASE WHEN json_valid(r.payload_json)
+                          THEN json_extract(r.payload_json, '$.userMessageId') END
+                      WHERE r.thread_id = c.thread_id
+                        AND json_valid(r.payload_json)
+                        AND json_extract(r.payload_json, '$.delegatedTaskId') IS NOT NULL
+                        AND json_extract(r.payload_json, '$.delegatedTaskId') = +s.subagent_id
+                        AND r.status <> 'rolled_back'
+                        AND CASE WHEN json_valid(m.payload_json)
+                          THEN json_extract(m.payload_json, '$.senderThreadId') END = p.thread_id
+                    )
+                  )
+              )
+              THEN 1 ELSE 0 END,
+            c.depth + 1,
+            c.visited || p.thread_id || char(31)
+          FROM chain c
+          JOIN orchestration_v2_projection_threads p
+            ON p.thread_id = c.parent_thread_id
+          WHERE c.parent_thread_id IS NOT NULL
+            AND c.depth < 16
+            AND p.thread_id != c.thread_id
+            AND instr(c.visited, char(31) || p.thread_id || char(31)) = 0
+        )
+        SELECT thread_id, chain_active AS active
+        FROM chain
+        WHERE depth > 0
+        ORDER BY depth ASC
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row): DelegationAncestor => ({
+            threadId: ThreadId.make(row.thread_id),
+            active: row.active === 1,
+          })),
+        ),
+        Effect.mapError(controlReadError(threadId)),
+      ),
+    );
     const hasPendingDelegatedCompletion: ProjectionStoreV2Shape["hasPendingDelegatedCompletion"] =
       Effect.fn("ProjectionStore.hasPendingDelegatedCompletion")((childThreadId) =>
         sql`SELECT 1 FROM orchestration_v2_projection_subagents AS task
@@ -15296,6 +15423,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listIdleAppOwnedChildThreadIds: readOnReader(listIdleAppOwnedChildThreadIds),
       findAppOwnedTaskThreadId: readOnReader(findAppOwnedTaskThreadId),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),
+      listDelegationAncestors: readOnReader(listDelegationAncestors),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),

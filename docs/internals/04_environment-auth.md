@@ -187,6 +187,18 @@ is root on the host, and an agent running as your user can open it directly.
   what exists, and the `docker_resources` rows the proxy writes are the record of who owns it.
   Labels are for people: no label alone decides ownership, removal or hiding, and a resource with
   no row is the user's.
+- **Delegated children use an active ancestor's resources without owning their lifecycle.** While
+  a local `app_owned` delegation chain (`delegate_task` or a parent-initiated `noli_thread_send`
+  follow-up) is active and unbroken, a child thread may inspect, read, join networks, mount
+  volumes, run images, and `exec` in an active ancestor thread's resources, but cannot stop,
+  restart, reconfigure, or remove them. Ancestor containers and volumes are re-evaluated under the
+  child's own `DockerPolicy`, per-thread `docker_access` to user resources is never inherited, and
+  newly created child resources stay owned by the child thread. When a delegation settles, cancels,
+  or an ancestor is archived or deleted, new requests and auto-restarting child containers are
+  refused and open proxy streams (`exec`, `logs -f`, `stats`, `wait`, `attach`, `/events`) are
+  closed reactively (closing an exec stream ends the client connection without killing an already
+  running in-container process; detached execs have no stream, and running non-restarting child
+  containers are left running).
 - **Never Docker's prune endpoints.** They remove everything unused, the user's resources
   included. Prune, Clean up and the deletion rules remove item by item from Noli's own rows, each
   rechecked against Docker first; the proxy refuses agents' prune calls too.

@@ -1,6 +1,6 @@
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 
-import { isBuiltInNetwork, isWithin } from "./DockerPolicy.ts";
+import { dockerNetworkModeTarget, isBuiltInNetwork, isWithin } from "./DockerPolicy.ts";
 import { windowsSource } from "./DockerWindowsPaths.ts";
 
 /**
@@ -74,11 +74,20 @@ export function dockerReplacementName(
   return match === null ? null : { idPrefix: match[1]!, original: match[2]! };
 }
 
-const NAMESPACE_MODES = ["NetworkMode", "PidMode", "IpcMode", "UTSMode", "CgroupnsMode"] as const;
+const NAMESPACE_MODES = [
+  "NetworkMode",
+  "PidMode",
+  "IpcMode",
+  "UsernsMode",
+  "UTSMode",
+  "CgroupnsMode",
+] as const;
 
 /**
  * What a container's inspect says it uses of other resources: volumes it mounts by name, the
- * networks it is on, and containers whose volumes or namespaces it shares.
+ * networks it is on (including name-only entries before first start, falling back to
+ * `HostConfig.NetworkMode` only when `NetworkSettings.Networks` is empty), and containers whose
+ * volumes, namespaces, or links it shares.
  */
 export function dockerContainerUses(inspect: unknown): {
   readonly volumes: ReadonlyArray<string>;
@@ -87,14 +96,22 @@ export function dockerContainerUses(inspect: unknown): {
 } {
   const json = record(inspect);
   const host = record(json.HostConfig);
+  const isWindows = json.Platform === "windows";
   const volumes = (Array.isArray(json.Mounts) ? json.Mounts.map(record) : [])
     .filter((mount) => mount.Type === "volume")
     .map((mount) => text(mount.Name))
     .filter((name) => name !== "");
-  const networks = Object.entries(record(record(json.NetworkSettings).Networks))
-    .filter(([name]) => !isBuiltInNetwork(name, json.Platform === "windows" ? name : ""))
+  const rawNetworks = record(record(json.NetworkSettings).Networks);
+  const networks = Object.entries(rawNetworks)
+    .filter(([name]) => !isBuiltInNetwork(name, isWindows ? name : ""))
     .map(([name, network]) => ({ id: text(record(network).NetworkID), name }))
-    .filter((network) => network.id !== "");
+    .filter((network) => network.id !== "" || network.name !== "");
+  if (Object.keys(rawNetworks).length === 0) {
+    const target = dockerNetworkModeTarget(text(host.NetworkMode));
+    if (target?.kind === "network" && !isBuiltInNetwork(target.ref, isWindows ? target.ref : "")) {
+      networks.push({ id: "", name: target.ref });
+    }
+  }
   const containers = new Set<string>();
   for (const field of NAMESPACE_MODES) {
     const mode = text(host[field]);
@@ -102,6 +119,10 @@ export function dockerContainerUses(inspect: unknown): {
   }
   for (const from of Array.isArray(host.VolumesFrom) ? host.VolumesFrom.map(text) : []) {
     const ref = from.split(":")[0] ?? "";
+    if (ref !== "") containers.add(ref);
+  }
+  for (const link of Array.isArray(host.Links) ? host.Links.map(text) : []) {
+    const ref = (link.split(":")[0] ?? "").replace(/^\//, "");
     if (ref !== "") containers.add(ref);
   }
   return { volumes: [...new Set(volumes)], networks, containers: [...containers] };

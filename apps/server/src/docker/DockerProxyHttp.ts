@@ -535,7 +535,12 @@ export class ProxyConnection {
   }
 
   async forward(head: RequestHead, body: RequestBody, mode: ResponseMode): Promise<ForwardResult> {
+    if (this.clientSocket.destroyed) throw protocolError("socket closed");
     const engine = await this.engine(mode);
+    if (this.clientSocket.destroyed) {
+      this.closeEngine();
+      throw protocolError("socket closed");
+    }
     const headers = [
       ...withoutHeaders(head.headers, ["content-length", "transfer-encoding"]),
       ...(body.kind === "buffer"
