@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
@@ -700,6 +701,57 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(Exit.isFailure(startExit)).toBe(true);
         expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
       }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "ContainerStore SQLite layer atomically refuses non-deleted transitions and upsert overwrites after desired_state=deleted",
+    () => {
+      const sqliteStoreLayer = ContainerStore.layer.pipe(
+        Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+      );
+      const threadId = ThreadId.make("t-sqlite-atomic-del");
+      const baseRecord: ContainerRecord = {
+        threadId,
+        projectId: ProjectId.make("p-1"),
+        executionTarget: "container",
+        workspaceMode: "bind_worktree",
+        worktreePath: "/repo/wt-sqlite-del",
+        projectRootPath: "/repo/main",
+        containerId: "cid-1",
+        engineId: "engine-1",
+        image: "buildpack-deps:noble-scm",
+        toolsVolume: "noli-tools-1",
+        gitdirVolume: "noli-gitdir-1",
+        homeVolume: "noli-home-1",
+        baseRef: "refs/noli/bases/t",
+        baseCommit: "a".repeat(40),
+        generation: 1,
+        desiredState: "running",
+        actualState: "running",
+        taintReason: null,
+        lastError: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      return Effect.gen(function* () {
+        const store = yield* ContainerStore.ContainerStore;
+        yield* store.upsert(baseRecord);
+
+        expect(yield* store.setDesiredState(threadId, "deleted", "2026-01-01T00:00:01.000Z")).toBe(
+          true,
+        );
+        // Stale concurrent caller attempting to revert deleted -> running must be rejected in SQL.
+        expect(yield* store.setDesiredState(threadId, "running", "2026-01-01T00:00:02.000Z")).toBe(
+          false,
+        );
+        expect(yield* store.setDesiredState(threadId, "stopped", "2026-01-01T00:00:02.000Z")).toBe(
+          false,
+        );
+        // Upsert on conflict must not resurrect a deleted row either.
+        yield* store.upsert({ ...baseRecord, desiredState: "running" });
+        expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
+      }).pipe(Effect.scoped, Effect.provide(sqliteStoreLayer));
     },
   );
 

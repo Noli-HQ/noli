@@ -687,7 +687,9 @@ const make = Effect.gen(function* () {
       // Sweep any crashed leftover git-inspect container so it cannot keep gitdirVolume mounted.
       yield* runtime.removeGitInspectOrphan(threadId);
       if (record.containerId !== null) {
-        yield* runtime.stopContainer(record.containerId);
+        if (!force) {
+          yield* runtime.stopContainer(record.containerId);
+        }
         yield* runtime.removeContainer(record.containerId);
       }
       const volumesToRemove = [record.homeVolume, record.gitdirVolume].filter(

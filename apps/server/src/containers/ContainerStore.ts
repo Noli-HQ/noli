@@ -256,6 +256,8 @@ const make = Effect.gen(function* () {
         taint_reason = excluded.taint_reason,
         last_error = excluded.last_error,
         updated_at = excluded.updated_at
+      WHERE thread_containers.desired_state != 'deleted'
+        AND thread_containers.actual_state != 'deleted'
     `.pipe(Effect.orDie);
     yield* trackWorktree(
       record.threadId,

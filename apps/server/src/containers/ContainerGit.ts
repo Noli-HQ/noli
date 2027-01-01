@@ -433,7 +433,7 @@ const make = Effect.gen(function* () {
     for (const prevSha of previousShas) {
       yield* runGitInProjectRoot("preserveImportedTip", input.projectRootPath, [
         "update-ref",
-        `${historyPrefix}/${prevSha.slice(0, 12)}`,
+        `${historyPrefix}/${prevSha}`,
         prevSha,
       ]);
     }
