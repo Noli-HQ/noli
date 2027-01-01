@@ -1,4 +1,5 @@
 import type { SDKAssistantMessageError, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
+import { CONTAINER_ENGINE_UNAVAILABLE_PREFIX } from "@noli/contracts/containers";
 import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -79,6 +80,8 @@ export function claudeFailureReason(input: {
   /** The CLI reported a rejected subscription window (rate_limit_info). */
   readonly usageLimited?: boolean;
 }): OrchestrationV2ProviderFailureReason | undefined {
+  // Container engine downtime never triggers account, model, or host fallback.
+  if (input.result.includes(CONTAINER_ENGINE_UNAVAILABLE_PREFIX)) return "other";
   if (input.usageLimited === true) return "usage_limit";
   const { status } = input;
   const error = claudeApiError(input.result);

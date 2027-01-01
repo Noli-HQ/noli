@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 
+import { isMcpToolAllowedForConfinement } from "../../../containers/ContainerConfinementPolicy.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
@@ -14,9 +15,16 @@ export const layer = McpToolAccess.toLayer(ToolSearchToolkit, {
         ),
       );
       const exposure = yield* McpToolExposure.McpToolExposure;
-      return yield* exposure.search(scope.thread.providerSessionId, query, {
+      const result = yield* exposure.search(scope.thread.providerSessionId, query, {
         mode: scope.toolExposure,
       });
+      if (scope.confinement !== "container") return result;
+      return {
+        ...result,
+        tools: result.tools.filter((tool) =>
+          isMcpToolAllowedForConfinement(scope.confinement, tool.name),
+        ),
+      };
     }),
   ),
 });

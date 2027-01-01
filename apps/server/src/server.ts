@@ -54,6 +54,7 @@ import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
 import * as MeshHttp from "./mesh/http.ts";
 import * as MeshIngress from "./mesh/MeshIngress.ts";
+import * as ContainerIngress from "./containers/ContainerIngress.ts";
 import * as NoliServerLayers from "./noliServerLayers.ts";
 import * as DockerService from "./docker/DockerService.ts";
 import * as ThreadThroughput from "./threadStats/ThreadThroughput.ts";
@@ -342,6 +343,7 @@ const layerHttpServer = Layer.unwrap(
     const config = yield* ServerConfig.ServerConfig;
     const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
     const meshIngress = yield* MeshIngress.MeshIngress;
+    const containerIngress = yield* ContainerIngress.ContainerIngress;
     yield* ManagedLimits.checkAuthPolicy(
       yield* ManagedPolicy.ManagedPolicy,
       EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
@@ -357,6 +359,7 @@ const layerHttpServer = Layer.unwrap(
         // The TCP listener below is loopback only. Another machine reaches this server solely
         // as a stream the Mesh helper authenticated and handed to the ingress.
         meshIngress.attach(server);
+        containerIngress.attach(server);
         return server;
       },
       {
@@ -373,13 +376,22 @@ const layerHttpServer = Layer.unwrap(
   }),
 ).pipe(
   Layer.provide(NoliServerLayers.layerMeshTransport),
+  Layer.provide(NoliServerLayers.layerContainerTransport),
   Layer.provide(ManagedPolicy.layer),
   // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
-  (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
+  (layer) =>
+    NoliServerLayers.layerContainerGuardedSpawner.pipe(
+      Layer.provideMerge(ProcessLauncher.layerServer),
+      Layer.provideMerge(layer),
+    ),
 );
 
 const layerPlatformServices = DocumentText.layer.pipe(
-  Layer.provideMerge(ProcessLauncher.layerServer),
+  Layer.provideMerge(
+    NoliServerLayers.layerContainerGuardedSpawner.pipe(
+      Layer.provideMerge(ProcessLauncher.layerServer),
+    ),
+  ),
   Layer.provideMerge(
     Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerSpawner, layerFileSystem),
   ),
@@ -709,6 +721,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ).pipe(Layer.provide(OrchestrationMilestones.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
   NoliServerLayers.layerServices,
+  NoliServerLayers.layerContainerReconcilerStartup,
   NoliServerLayers.layerUsageSettlementWorker.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
   ReplayMarkers.layer,
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
@@ -763,6 +776,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     ProviderInstanceRegistryHydration.layer.pipe(
       Layer.provide(SqlitePersistence.layerConfig),
       Layer.provide(layerNativeTelemetry),
+      Layer.provideMerge(NoliServerLayers.layerContainers),
       Layer.provideMerge(layerDocker),
     ),
   ),
@@ -1081,6 +1095,11 @@ const layerMakeServer = Layer.unwrap(
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.
   layerMakeServer.pipe(
-    Layer.provide(ProcessLauncher.layerServer.pipe(Layer.provide(layerSpawner))),
+    Layer.provide(
+      NoliServerLayers.layerContainerGuardedSpawner.pipe(
+        Layer.provide(ProcessLauncher.layerServer),
+        Layer.provide(layerSpawner),
+      ),
+    ),
   ),
 );

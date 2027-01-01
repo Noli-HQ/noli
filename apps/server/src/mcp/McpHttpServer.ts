@@ -42,6 +42,8 @@ import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
+import { isMcpToolAllowedForConfinement } from "../containers/ContainerConfinementPolicy.ts";
+import * as ContainerIngress from "../containers/ContainerIngress.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -318,6 +320,7 @@ const FORGE_LOOKUP_WAIT_NANOS = Duration.toNanosUnsafe(FORGE_LOOKUP_WAIT);
 const makeMcpAuthMiddleware = Effect.gen(function* () {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
+  const containerIngress = yield* Effect.serviceOption(ContainerIngress.ContainerIngress);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
   const linksDisabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
@@ -462,9 +465,35 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (limited.client?.linked === true && linksDisabled !== undefined) {
       return linkedEnvironmentsOff;
     }
+    // Unspoofable confinement: stamped by ContainerIngress (host broker preface) or propagated over Mesh.
+    const containerIdentity = Option.isSome(containerIngress)
+      ? containerIngress.value.identityOf(request)
+      : Option.none();
+    if (
+      Option.isSome(containerIdentity) &&
+      (limited.thread === undefined || limited.thread.threadId !== containerIdentity.value.threadId)
+    ) {
+      return HttpServerResponse.jsonUnsafe(
+        {
+          error: "container_thread_mismatch",
+          message: "MCP bearer credential does not belong to the calling container thread.",
+        },
+        { status: 403, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const confinement = Option.isSome(containerIdentity)
+      ? ("container" as const)
+      : limited.client?.linked === true &&
+          request.headers[McpInvocationContext.CONFINEMENT_HEADER] === "container"
+        ? ("container" as const)
+        : undefined;
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
-      limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+      confinement === "container"
+        ? false
+        : limited.thread === undefined
+          ? undefined
+          : yield* lookupForge(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -472,12 +501,13 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         limited.client?.linked === true
           ? request.headers[McpInvocationContext.QUESTION_CURSOR_HEADER]
           : undefined,
-      linkedEnvironments: linksDisabled === undefined,
-      workflows,
+      linkedEnvironments: confinement === "container" ? false : linksDisabled === undefined,
+      workflows: confinement === "container" ? false : workflows,
       threadGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
+      ...(confinement === undefined ? {} : { confinement }),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
@@ -1665,6 +1695,13 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             new McpSchema.InvalidParams({ message: `Cannot invoke '${name}' via tool_call.` }),
           );
         }
+        if (!isMcpToolAllowedForConfinement(invocation.confinement, name)) {
+          return Effect.fail(
+            new McpSchema.InvalidParams({
+              message: `Tool '${name}' is not permitted for confined container threads.`,
+            }),
+          );
+        }
         const rawArgs = record?.arguments;
         if (
           rawArgs !== undefined &&
@@ -1752,6 +1789,9 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (!isMcpToolAllowedForConfinement(Option.getOrUndefined(scope)?.confinement, target)) {
+        return false;
+      }
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&

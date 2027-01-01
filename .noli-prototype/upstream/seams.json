@@ -222,5 +222,70 @@
     "file": "apps/web/src/components/ChatView.tsx",
     "symbol": "FriendReview, ShareControl, shareWithFriend",
     "purpose": "Keep Friends sharing and review in the human client"
+  },
+  {
+    "file": "packages/contracts/package.json",
+    "symbol": "\"./containers\"",
+    "purpose": "Export the Noli Containers wire contracts from the contracts package"
+  },
+  {
+    "file": "apps/server/src/server.ts",
+    "symbol": "ContainerIngress.ContainerIngress, NoliServerLayers.layerContainerTransport, NoliServerLayers.layerContainerGuardedSpawner, NoliServerLayers.layerContainers, NoliServerLayers.layerContainerReconcilerStartup",
+    "purpose": "Attach ContainerIngress to HTTP, wrap host ChildProcessSpawner with ContainerSpawnGuard, and provide M1 container services and startup reconciliation"
+  },
+  {
+    "file": "apps/server/src/process/SpawnWorker.ts",
+    "symbol": "assertHostSpawnAllowedSync",
+    "purpose": "Refuse direct Windows/SpawnWorker host subprocesses targeting a confined container worktree"
+  },
+  {
+    "file": "apps/server/src/mcp/McpInvocationContext.ts",
+    "symbol": "CONFINEMENT_HEADER, confinement",
+    "purpose": "Carry unspoofable container confinement on McpInvocationScope and across Mesh peer links"
+  },
+  {
+    "file": "apps/server/src/mcp/McpToolAccess.ts",
+    "symbol": "assertMcpToolAllowedForConfinement",
+    "purpose": "Default-deny MCP tools outside the M1 container allowlist across every toolkit"
+  },
+  {
+    "file": "apps/server/src/mcp/McpHttpServer.ts",
+    "symbol": "ContainerIngress.ContainerIngress, isMcpToolAllowedForConfinement",
+    "purpose": "Stamp container confinement from ContainerIngress/Mesh header, verify thread token binding, and hide disallowed tools"
+  },
+  {
+    "file": "apps/server/src/mcp/toolkits/toolSearch/handlers.ts",
+    "symbol": "isMcpToolAllowedForConfinement",
+    "purpose": "Filter disallowed MCP tools out of tool_search results for confined container threads"
+  },
+  {
+    "file": "apps/server/src/peer/PeerForwarding.ts",
+    "symbol": "assertPeerSupportsConfinement, confinement",
+    "purpose": "Fail closed when a confined thread calls a peer without container support and propagate confinement"
+  },
+  {
+    "file": "apps/server/src/peer/PeerMcpClient.ts",
+    "symbol": "CONFINEMENT_HEADER, confinement",
+    "purpose": "Send Noli-Confinement header on forwarded Mesh MCP calls"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
+    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch",
+    "purpose": "Launch confined Claude Code threads through noli-container-broker exec-stdio with host-only credentials and no host stdio MCP"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Adapters/claudeFailureReason.ts",
+    "symbol": "CONTAINER_ENGINE_UNAVAILABLE_PREFIX",
+    "purpose": "Classify ContainerEngineUnavailable as non-fallback so confined threads never silently fall back to host or burn retries"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ResourceCleanupService.ts",
+    "symbol": "ContainerReconciler.ContainerReconciler",
+    "purpose": "Archive, unarchive, and delete thread containers alongside thread lifecycle transitions"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ThreadSettlementService.ts",
+    "symbol": "ContainerStore.ContainerStore, ContainerReconciler.ContainerReconciler",
+    "purpose": "Stop confined thread containers on settle and skip host settle scripts in M1"
   }
 ]

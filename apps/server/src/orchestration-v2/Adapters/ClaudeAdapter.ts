@@ -12,6 +12,7 @@ import {
 } from "@noli/provider-core/server/promptSuggestion";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import { claudeFailureReason } from "./claudeFailureReason.ts";
+import * as ContainerClaudeLaunch from "../../containers/ContainerClaudeLaunch.ts";
 import {
   CLAUDE_INGRESS_BUFFER,
   type ClaudeGeneration,
@@ -1928,6 +1929,9 @@ export const makeClaudeQueryRunner = (
     const path = yield* Path.Path;
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const gateway = Option.getOrUndefined(yield* Effect.serviceOption(McpGateway.McpGateway));
+    const containerClaudeLaunch = Option.getOrUndefined(
+      yield* Effect.serviceOption(ContainerClaudeLaunch.ContainerClaudeLaunch),
+    );
     const state = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig.ServerConfig));
     const settings = Option.getOrUndefined(
       yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
@@ -2217,10 +2221,48 @@ export const makeClaudeQueryRunner = (
       );
       // Send MCP credentials over stdin to keep them out of SDK argv and inherited command environments.
       const { mcpServers: originalServers, ...sdkOptions } = input.options;
+      // Confined container threads run Claude inside their container via `noli-container-broker exec-stdio`,
+      // keeping all real credentials on the host and skipping host resume workers, stdio MCP, and shell wrappers.
+      const rawLaunchEnv: NodeJS.ProcessEnv = {
+        ...(sdkOptions.env ?? hostEnvironment),
+        ...(input.threadEnvironment ?? { [PortScanner.AGENT_THREAD_ENV]: input.threadId }),
+        CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1",
+        // Claude keys task lists by session, so /clear would start an empty one.
+        CLAUDE_CODE_TASK_LIST_ID: claudeTaskListId(
+          sdkOptions.env ?? hostEnvironment,
+          input.threadId,
+        ),
+      };
+      const oauthToken = rawLaunchEnv.CLAUDE_CODE_OAUTH_TOKEN;
+      const apiKey = rawLaunchEnv.ANTHROPIC_API_KEY;
+      const preparedContainer =
+        containerClaudeLaunch === undefined
+          ? null
+          : yield* containerClaudeLaunch
+              .prepare({
+                threadId: input.threadId,
+                hostEnv: rawLaunchEnv,
+                credentialResolver:
+                  typeof oauthToken === "string" && oauthToken.length > 0
+                    ? {
+                        authMode: "oauth",
+                        resolveHeaders: async () => ({
+                          Authorization: `Bearer ${oauthToken}`,
+                        }),
+                      }
+                    : {
+                        authMode: "api_key",
+                        resolveHeaders: async () =>
+                          typeof apiKey === "string" && apiKey.length > 0
+                            ? { "x-api-key": apiKey }
+                            : null,
+                      },
+              })
+              .pipe(Effect.mapError((cause) => queryRunnerError(cause, "container")));
       // Jobs the agent starts inherit the thread, so port discovery can attribute their servers.
       let resumeSessionAt = sdkOptions.resumeSessionAt;
       let endsOnFailedRequest = false;
-      if (input.resume && sdkOptions.resume !== undefined) {
+      if (preparedContainer === null && input.resume && sdkOptions.resume !== undefined) {
         const messages = yield* runClaudeWorker({
           method: "getSessionMessages",
           sessionId: sdkOptions.resume,
@@ -2240,31 +2282,39 @@ export const makeClaudeQueryRunner = (
         endsOnFailedRequest = claudeHistoryEndsOnFailedRequest(history);
         resumeSessionAt = claudeResumeSessionAt(history) ?? resumeSessionAt;
       }
+      const baseQueryEnv: NodeJS.ProcessEnv = {
+        ...rawLaunchEnv,
+        // The CLI would re-run a failed request by itself, then run the resume prompt as a second turn.
+        ...(input.resume && !endsOnFailedRequest
+          ? {
+              CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1",
+              CLAUDE_CODE_RESUME_REASON: "user_resume",
+            }
+          : {}),
+      };
+      let containerMcpServers = originalServers;
+      if (preparedContainer !== null && originalServers !== undefined) {
+        const filtered: Record<string, (typeof originalServers)[string]> = {};
+        const noliServer = originalServers[CLAUDE_NOLI_MCP_SERVER];
+        if (noliServer !== undefined) {
+          filtered[CLAUDE_NOLI_MCP_SERVER] =
+            typeof noliServer === "object" && noliServer !== null && "url" in noliServer
+              ? { ...noliServer, url: preparedContainer.mcpServerUrl }
+              : noliServer;
+        }
+        containerMcpServers = filtered;
+      }
       const queryOptions = {
         ...sdkOptions,
         ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
-        env: {
-          ...(sdkOptions.env ?? hostEnvironment),
-          // The CLI would re-run a failed request by itself, then run the resume prompt as a second turn.
-          ...(input.resume && !endsOnFailedRequest
-            ? {
-                CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1",
-                CLAUDE_CODE_RESUME_REASON: "user_resume",
-              }
-            : {}),
-          ...(input.threadEnvironment ?? { [PortScanner.AGENT_THREAD_ENV]: input.threadId }),
-          CLAUDE_CODE_STARTUP_FAILURE_RESULTS: "1",
-          // Claude keys task lists by session, so /clear would start an empty one.
-          CLAUDE_CODE_TASK_LIST_ID: claudeTaskListId(
-            sdkOptions.env ?? hostEnvironment,
-            input.threadId,
-          ),
-        },
+        env: preparedContainer === null ? baseQueryEnv : preparedContainer.containerEnv,
       };
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
       const launch =
-        binaryPath === undefined || CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
+        preparedContainer !== null ||
+        binaryPath === undefined ||
+        CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
           ? undefined
           : yield* agentScope.wrap({
               command: binaryPath,
@@ -2310,64 +2360,84 @@ export const makeClaudeQueryRunner = (
       const cliId = NodeCrypto.randomUUID();
       const spawnProcess =
         options.spawnClaudeCodeProcess ??
-        ((spawnOptions: ClaudeSpawnOptions) => {
-          if (platform !== "win32") {
-            // Node can report "exit" before it has read the stderr the CLI wrote.
-            let stderrDone = () => {};
-            stderrClosed = new Promise((resolve) => (stderrDone = resolve));
-            const child = spawnClaudeProcessGroup(
-              unit === undefined
-                ? {
-                    ...spawnOptions,
-                    env: { ...spawnOptions.env, [CLAUDE_CLI_MARKER_ENV]: cliId },
-                  }
-                : spawnOptions,
-              stopScope,
-              appendStderr,
-              stderrDone,
-              providerProcesses.register,
-              launchChild,
-            );
-            if (unit === undefined) {
-              const marker = fdMarker ?? `${CLAUDE_CLI_MARKER_ENV}=${cliId}`;
-              const track = (pid: number) => {
-                const unregister = agentScope.processes?.register(
-                  pid,
-                  "claude",
-                  input.untracked ? undefined : input.threadId,
-                );
-                if (unregister) child.once("exit", unregister);
-                const tracker = trackDescendants(pid, marker);
-                child.once("exit", () => {
-                  const cleanup = runFork(tracker.stop.pipe(Effect.ensuring(releaseFdMarker)));
-                  exitCleanups.add(cleanup);
-                  cleanup.addObserver(() => exitCleanups.delete(cleanup));
-                });
-                descendants = tracker;
-              };
-              if (child.pid !== undefined) track(child.pid);
-              else child.once("spawn", () => child.pid !== undefined && track(child.pid));
-              // A CLI that never started has no exit to clean up after.
-              child.once("error", () => child.pid === undefined && runFork(releaseFdMarker));
+        (preparedContainer !== null
+          ? (spawnOptions: ClaudeSpawnOptions) => {
+              const child = NodeChildProcess.spawn(
+                preparedContainer.execStdioPrefix.command,
+                [...preparedContainer.execStdioPrefix.args, ...spawnOptions.args],
+                {
+                  cwd: state?.stateDir ?? process.cwd(),
+                  stdio: ["pipe", "pipe", "pipe"],
+                  signal: spawnOptions.signal,
+                  windowsHide: true,
+                },
+              );
+              child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+                appendStderr(chunk);
+                options.stderr?.(chunk);
+              });
+              return child as ClaudeSpawnedProcess;
             }
-            return child;
-          }
-          const child = SpawnWorker.spawnPiped(spawnOptions.command, spawnOptions.args, {
-            cwd: spawnOptions.cwd,
-            env: spawnOptions.env,
-            signal: spawnOptions.signal,
-            windowsHide: true,
-          });
-          if (unit !== undefined && stopScope !== undefined) {
-            // The job holds what the CLI starts, including work whose shell has exited.
-            const hold = (pid: number) => runFork(agentScope.hold(unit, pid));
-            if (child.pid !== undefined) hold(child.pid);
-            else child.once("spawn", () => child.pid !== undefined && hold(child.pid));
-            child.once("exit", () => stopScope(false));
-          }
-          child.stderr.setEncoding("utf8").on("data", (chunk: string) => options.stderr?.(chunk));
-          return child;
-        });
+          : (spawnOptions: ClaudeSpawnOptions) => {
+              if (platform !== "win32") {
+                // Node can report "exit" before it has read the stderr the CLI wrote.
+                let stderrDone = () => {};
+                stderrClosed = new Promise((resolve) => (stderrDone = resolve));
+                const child = spawnClaudeProcessGroup(
+                  unit === undefined
+                    ? {
+                        ...spawnOptions,
+                        env: { ...spawnOptions.env, [CLAUDE_CLI_MARKER_ENV]: cliId },
+                      }
+                    : spawnOptions,
+                  stopScope,
+                  appendStderr,
+                  stderrDone,
+                  providerProcesses.register,
+                  launchChild,
+                );
+                if (unit === undefined) {
+                  const marker = fdMarker ?? `${CLAUDE_CLI_MARKER_ENV}=${cliId}`;
+                  const track = (pid: number) => {
+                    const unregister = agentScope.processes?.register(
+                      pid,
+                      "claude",
+                      input.untracked ? undefined : input.threadId,
+                    );
+                    if (unregister) child.once("exit", unregister);
+                    const tracker = trackDescendants(pid, marker);
+                    child.once("exit", () => {
+                      const cleanup = runFork(tracker.stop.pipe(Effect.ensuring(releaseFdMarker)));
+                      exitCleanups.add(cleanup);
+                      cleanup.addObserver(() => exitCleanups.delete(cleanup));
+                    });
+                    descendants = tracker;
+                  };
+                  if (child.pid !== undefined) track(child.pid);
+                  else child.once("spawn", () => child.pid !== undefined && track(child.pid));
+                  // A CLI that never started has no exit to clean up after.
+                  child.once("error", () => child.pid === undefined && runFork(releaseFdMarker));
+                }
+                return child;
+              }
+              const child = SpawnWorker.spawnPiped(spawnOptions.command, spawnOptions.args, {
+                cwd: spawnOptions.cwd,
+                env: spawnOptions.env,
+                signal: spawnOptions.signal,
+                windowsHide: true,
+              });
+              if (unit !== undefined && stopScope !== undefined) {
+                // The job holds what the CLI starts, including work whose shell has exited.
+                const hold = (pid: number) => runFork(agentScope.hold(unit, pid));
+                if (child.pid !== undefined) hold(child.pid);
+                else child.once("spawn", () => child.pid !== undefined && hold(child.pid));
+                child.once("exit", () => stopScope(false));
+              }
+              child.stderr
+                .setEncoding("utf8")
+                .on("data", (chunk: string) => options.stderr?.(chunk));
+              return child;
+            });
       let spawnedProcess: ClaudeSpawnedProcess | undefined;
       let processExited = false;
       let processExit: Promise<void> | undefined;
@@ -2385,10 +2455,15 @@ export const makeClaudeQueryRunner = (
         settings &&
         (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => undefined)));
       const stdio =
-        routes && session && catalogDirectory && current && originalServers
+        preparedContainer === null &&
+        routes &&
+        session &&
+        catalogDirectory &&
+        current &&
+        containerMcpServers
           ? yield* prepareClaudeStdio({
               session,
-              options: { ...queryOptions, mcpServers: originalServers },
+              options: { ...queryOptions, mcpServers: containerMcpServers },
               cliMarker: platform !== "win32" ? cliId : undefined,
               routes,
               directory: catalogDirectory,
@@ -2420,7 +2495,7 @@ export const makeClaudeQueryRunner = (
               Effect.provideService(Path.Path, path),
             )
           : undefined;
-      const mcpServers = stdio?.servers ?? originalServers;
+      const mcpServers = stdio?.servers ?? containerMcpServers;
       // --sdk-url forces even initialize delivery onto argv, including credentials.
       const background =
         input.retryMcpInBackground &&
@@ -2473,7 +2548,10 @@ export const makeClaudeQueryRunner = (
       };
       // On macOS the marker's shell wrapper replaces Claude's shell; an inherited one never runs.
       const realShell =
-        platform === "darwin" && unit === undefined && options.spawnClaudeCodeProcess === undefined
+        preparedContainer === null &&
+        platform === "darwin" &&
+        unit === undefined &&
+        options.spawnClaudeCodeProcess === undefined
           ? claudeWrappableShell(claudeRealShell(options.env))
           : undefined;
       const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>

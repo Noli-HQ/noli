@@ -1,9 +1,12 @@
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as AccountRefresher from "./accounts/AccountRefresher.ts";
 import * as AccountSignIn from "./accounts/AccountSignIn.ts";
 import * as AccountStore from "./accounts/AccountStore.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import * as ContainerLayers from "./containers/ContainerLayers.ts";
+import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as FleetAccounts from "./fleet/FleetAccounts.ts";
 import * as FleetDatabase from "./fleet/FleetDatabase.ts";
 import * as FleetHttp from "./fleet/http.ts";
@@ -90,6 +93,20 @@ const layerFleetAccounts = FleetUsageReadings.layer.pipe(
 export const layerMeshTransport = Layer.mergeAll(MeshControl.layer, MeshIngress.layer).pipe(
   Layer.provideMerge(MeshPresence.layer),
   Layer.provideMerge(MeshPaths.layer),
+);
+
+export const layerContainerTransport = ContainerLayers.layerTransport;
+
+export const layerContainerGuardedSpawner = ContainerLayers.layerGuardedSpawner;
+
+export const layerContainers = ContainerLayers.layer;
+
+/** Reconciles any container rows left pending across a restart once at startup (idle at rest). */
+export const layerContainerReconcilerStartup = Layer.effectDiscard(
+  ContainerReconciler.ContainerReconciler.pipe(
+    Effect.flatMap((reconciler) => reconciler.reconcilePending()),
+    Effect.forkScoped,
+  ),
 );
 
 // Above the auth layer in every pipe: a controller's session is issued by the same session store.

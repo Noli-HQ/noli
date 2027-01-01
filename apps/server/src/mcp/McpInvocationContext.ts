@@ -1,5 +1,6 @@
 import type { AuthMcpClientAccess } from "@noli/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContainerConfinement } from "@noli/contracts/containers";
 import {
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegationModelRole,
@@ -20,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@noli/provider-core/server/mcpSession";
 import { formatThreadLink } from "@noli/shared/threadLinks";
+import { CONTAINER_CONFINEMENT_HEADER } from "../containers/ContainerConfinementPolicy.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -92,6 +94,9 @@ export const QUESTION_CURSOR_HEADER = "noli-question-cursor";
  * Read only from a linked client.
  */
 export const LINK_LABEL_HEADER = "noli-link-label";
+
+/** Monotonic confinement marker propagated across peer links (`noli-confinement: container`). */
+export const CONFINEMENT_HEADER = CONTAINER_CONFINEMENT_HEADER;
 
 export interface ClientModes {
   readonly runtimeMode: RuntimeMode;
@@ -182,6 +187,11 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `noli-tool-exposure` when an ACP client defers optional Noli MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /**
+   * Unspoofable confinement marker stamped by ContainerIngress or propagated over Mesh peer links.
+   * Default-denies host-affecting MCP tools even when `runtimeMode` is `full-access`.
+   */
+  readonly confinement?: ContainerConfinement | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
