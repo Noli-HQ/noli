@@ -283,7 +283,7 @@ describe("containers/stage-broker", () => {
       }),
     ).rejects.toThrow(/integrity mismatch/i);
 
-    // Reject tar archive containing a symlink member even if archive hash matches.
+    // Reject tar archive containing a symlink member even if lock metadata and archive hash match.
     const symlinkArchive = buildTarGz([
       { name: "noli-bridge", body: Buffer.alloc(0), typeflag: 50, linkname: "/etc/passwd" },
       { name: "LICENSE", body: licenseBytes },
@@ -292,22 +292,24 @@ describe("containers/stage-broker", () => {
     const symlinkLockPath = NodePath.join(root, "symlink-lock.json");
     await NodeFSP.writeFile(
       symlinkLockPath,
-      JSON.stringify(
-        makeFixtureLock(symlinkArchive, Buffer.alloc(0), licenseBytes, noticeBytes, pin),
-      ),
+      JSON.stringify(makeFixtureLock(symlinkArchive, exeBytes, licenseBytes, noticeBytes, pin)),
     );
+    let symlinkFetches = 0;
     await expect(
       stageBrokerBinary("noli-bridge", "linux-arm64", {
         pin,
         lockPath: symlinkLockPath,
         stagedDir,
-        fetchImpl: async () =>
-          new Response(new Uint8Array(symlinkArchive), {
+        fetchImpl: async () => {
+          symlinkFetches += 1;
+          return new Response(new Uint8Array(symlinkArchive), {
             status: 200,
             headers: { "content-length": String(symlinkArchive.byteLength) },
-          }),
+          });
+        },
       }),
-    ).rejects.toThrow(/file pin|non-regular/i);
+    ).rejects.toThrow(/non-regular member/i);
+    expect(symlinkFetches).toBe(1);
 
     // Happy path + verified cache reuse + fail closed on tampering.
     let fetches = 0;
@@ -369,15 +371,33 @@ describe("containers/stage-broker", () => {
     ).rejects.toThrow();
     expect(await NodeFSP.readFile(published, "utf8")).toBe("v1");
 
-    // EPERM symlink falls back cleanly to hardlink/copy and atomically swaps.
+    // EPERM symlink falls back cleanly to hardlink and atomically swaps without leaking .tmp files on repeat.
+    const denySymlink = async () => {
+      const err = new Error("symlink denied") as NodeJS.ErrnoException;
+      err.code = "EPERM";
+      throw err;
+    };
     await publishStagedLink(published, second, {
       platform: "linux",
-      symlinkImpl: async () => {
-        const err = new Error("symlink denied") as NodeJS.ErrnoException;
-        err.code = "EPERM";
+      symlinkImpl: denySymlink,
+    });
+    expect(await NodeFSP.readFile(published, "utf8")).toBe("v2");
+    await publishStagedLink(published, second, {
+      platform: "linux",
+      symlinkImpl: denySymlink,
+    });
+    expect((await NodeFSP.readdir(root)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    // Windows copyFile fallback succeeds when hardlink fails (e.g. cross-device EXDEV).
+    await publishStagedLink(published, first, {
+      platform: "win32",
+      linkImpl: async () => {
+        const err = new Error("cross-device") as NodeJS.ErrnoException;
+        err.code = "EXDEV";
         throw err;
       },
     });
-    expect(await NodeFSP.readFile(published, "utf8")).toBe("v2");
+    expect(await NodeFSP.readFile(published, "utf8")).toBe("v1");
+    expect((await NodeFSP.readdir(root)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 });

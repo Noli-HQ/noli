@@ -162,7 +162,6 @@ export function resolvePinnedBrokerArtifact(
     `${artifact.goos}-${artifact.goarch}` !== target ||
     (binary === "noli-bridge" && artifact.goos !== "linux") ||
     artifact.archive.filename !== `${expectedId}.tar.gz` ||
-    artifact.archive.filename.includes("/") ||
     artifact.executable.filename !== executable ||
     artifact.license.filename !== "LICENSE" ||
     !Array.isArray(artifact.notices) ||
@@ -544,22 +543,30 @@ export async function publishStagedLink(
       }
     }
     await NodeFSP.rename(tempPath, linkPath);
-  } catch (error) {
+  } finally {
+    // Also cleans up tempPath when POSIX rename(2) is a no-op between hardlinks to the same inode.
     await NodeFSP.rm(tempPath, { force: true }).catch(() => {});
-    throw error;
+  }
+}
+
+function tryHostBrokerTarget(): string | null {
+  try {
+    return hostBrokerTarget();
+  } catch {
+    return null;
   }
 }
 
 if (import.meta.main) {
   const requestedTarget = process.argv[2];
-  const hostTarget = hostBrokerTarget();
-  const target = requestedTarget ?? hostTarget;
+  const hostTarget = requestedTarget ? tryHostBrokerTarget() : hostBrokerTarget();
+  const target = requestedTarget ?? hostTarget!;
   const staged = await stageContainerBinaries(target);
   const bridgeArm64Link = NodePath.join(stagedDirectory, "noli-bridge-linux-arm64");
   const bridgeAmd64Link = NodePath.join(stagedDirectory, "noli-bridge-linux-amd64");
   await publishStagedLink(bridgeArm64Link, staged.bridgeLinuxArm64);
   await publishStagedLink(bridgeAmd64Link, staged.bridgeLinuxAmd64);
-  if (target === hostTarget) {
+  if (hostTarget !== null && target === hostTarget) {
     const brokerLink = NodePath.join(stagedDirectory, NodePath.basename(staged.broker));
     await publishStagedLink(brokerLink, staged.broker);
     console.log(brokerLink);
