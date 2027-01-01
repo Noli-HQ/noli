@@ -725,6 +725,7 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const env = yield* HostProcess.Environment;
   const home = yield* HostProcess.HomeDirectory;
+  const userId = yield* HostProcess.UserId;
   const windowsHost = platform === "win32";
   const darwinHost = platform === "darwin";
   const windowsFiles = yield* DockerWindowsPaths.WindowsFiles;
@@ -812,46 +813,78 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => true),
     );
 
-  const engineSockets = (engineSocket: string, extra: ReadonlyArray<string> = []) =>
-    DockerPolicy.dockerEngineSocketPaths({
-      home,
-      endpointSocket: engineSocket,
-      discovered: [
-        ...(env.XDG_RUNTIME_DIR
-          ? [
-              NodePath.join(env.XDG_RUNTIME_DIR, "docker.sock"),
-              NodePath.join(env.XDG_RUNTIME_DIR, "podman", "podman.sock"),
-            ]
-          : []),
-        ...extra,
-      ],
-    });
+  const isMissingPath = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR");
+  const pathMayExist = (path: string) =>
+    NodeFSP.lstat(path).then(
+      () => true,
+      (error: unknown) => !isMissingPath(error),
+    );
   const engineSocketSet = async (engineSocket: string) => {
     if (windowsHost) {
       // Every pipe is refused by its name; these are the engine's sockets that are files.
       const folders = DockerWindowsPaths.windowsEngineFolders(home, env.LOCALAPPDATA);
       return new Set([...folders, ...(await resolvePaths(folders)).values()]);
     }
-    // Podman Machine lives under `~/.local/share`; include it only when present so non-Podman
-    // hosts don't hard-refuse `~/.local` or `~/.local/share`.
     const podmanMachineDir =
       home === ""
         ? null
         : NodePath.join(home, ".local", "share", "containers", "podman", "machine");
-    const hasPodmanMachine =
-      podmanMachineDir !== null &&
-      (await NodeFSP.access(podmanMachineDir).then(
-        () => true,
-        () => false,
-      ));
-    const written = engineSockets(
-      engineSocket,
-      hasPodmanMachine && podmanMachineDir !== null
+    const darwinXdgDir = darwinHost ? DockerPolicy.normalizeRuntimeDir(env.XDG_RUNTIME_DIR) : null;
+    const darwinXdgDockerSock = darwinXdgDir === null ? null : `${darwinXdgDir}/docker.sock`;
+    const darwinXdgPodmanDir = darwinXdgDir === null ? null : `${darwinXdgDir}/podman`;
+    const darwinXdgPodmanSock =
+      darwinXdgPodmanDir === null ? null : `${darwinXdgPodmanDir}/podman.sock`;
+    const [resolvedEndpoint, hasPodmanMachine, hasDarwinXdgDocker, hasDarwinXdgPodman] =
+      await Promise.all([
+        engineSocket === "" ? Promise.resolve(null) : resolveNearest(engineSocket, darwinHost),
+        // Podman Machine lives under `~/.local/share`; include it only when present so non-Podman
+        // hosts don't hard-refuse `~/.local` or `~/.local/share`.
+        podmanMachineDir === null ? Promise.resolve(false) : pathMayExist(podmanMachineDir),
+        // On macOS, probe explicit `$XDG_RUNTIME_DIR` sockets only so unrelated `XDG_RUNTIME_DIR`
+        // values (such as `/tmp`) aren't hard-refused when no engine socket exists there.
+        darwinXdgDockerSock === null ? Promise.resolve(false) : pathMayExist(darwinXdgDockerSock),
+        darwinXdgPodmanSock === null ? Promise.resolve(false) : pathMayExist(darwinXdgPodmanSock),
+      ]);
+    const discovered: Array<string> = [
+      ...(resolvedEndpoint !== null && resolvedEndpoint !== engineSocket ? [resolvedEndpoint] : []),
+      ...(hasPodmanMachine && podmanMachineDir !== null
         ? [podmanMachineDir, NodePath.join(podmanMachineDir, "podman.sock")]
-        : [],
+        : []),
+      ...(hasDarwinXdgDocker && darwinXdgDockerSock !== null ? [darwinXdgDockerSock] : []),
+      ...(hasDarwinXdgPodman && darwinXdgPodmanDir !== null && darwinXdgPodmanSock !== null
+        ? [darwinXdgPodmanDir, darwinXdgPodmanSock]
+        : []),
+    ];
+    const runtimeDirs = darwinHost
+      ? []
+      : [
+          ...(env.XDG_RUNTIME_DIR ? [env.XDG_RUNTIME_DIR] : []),
+          ...(userId !== undefined && Number.isInteger(userId) && userId >= 0
+            ? [`/run/user/${userId}`]
+            : []),
+          ...[engineSocket, resolvedEndpoint]
+            .map((path) => DockerPolicy.runUserRuntimeDir(path))
+            .filter((dir): dir is string => dir !== null),
+        ];
+    const written = DockerPolicy.dockerEngineSocketPaths({
+      home,
+      endpointSocket: engineSocket,
+      discovered,
+      runtimeDirs,
+    });
+    const resolved = await resolveAll(
+      written.filter((path) => path !== engineSocket && path !== resolvedEndpoint),
+      darwinHost,
     );
-    const resolved = await resolveAll(written, darwinHost);
-    const all = [...written, ...resolved.values()];
+    const all = [
+      ...written,
+      ...(resolvedEndpoint === null ? [] : [resolvedEndpoint]),
+      ...resolved.values(),
+    ];
     return new Set([...all, ...all.map((path) => DockerPolicy.canonicalRunPath(path))]);
   };
 

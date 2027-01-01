@@ -161,67 +161,120 @@ function matchEngineSocket(
     candidates.add(canonicalRunPath(normalized));
   }
   if (candidates.size === 0) return "none";
-  let ancestor = false;
+  let matchedSocket = false;
   for (const socket of sockets) {
     if (socket === "") continue;
     const normalizedSocket = normalizePosixPath(socket);
     const canonicalSocket = canonicalRunPath(normalizedSocket);
     for (const candidate of candidates) {
-      if (isWithin(normalizedSocket, candidate) || isWithin(canonicalSocket, candidate)) {
-        return "socket";
+      // Check strict ancestry before containment so paired socket directories get folder wording
+      // regardless of set insertion order.
+      if (
+        (candidate !== normalizedSocket && isWithin(candidate, normalizedSocket)) ||
+        (candidate !== canonicalSocket && isWithin(candidate, canonicalSocket))
+      ) {
+        return "ancestor";
       }
-      if (isWithin(candidate, normalizedSocket) || isWithin(candidate, canonicalSocket)) {
-        ancestor = true;
+      if (isWithin(normalizedSocket, candidate) || isWithin(canonicalSocket, candidate)) {
+        matchedSocket = true;
       }
     }
   }
-  return ancestor ? "ancestor" : "none";
+  return matchedSocket ? "socket" : "none";
 }
 
 export const isEngineSocket = (sockets: ReadonlySet<string>, ...paths: ReadonlyArray<string>) =>
   matchEngineSocket(sockets, ...paths) !== "none";
 
+const RUN_USER_DIR = /^(\/run\/user\/\d+)(?:\/|$)/;
+
+/** A validated non-root absolute POSIX runtime directory, normalized, or null. */
+export function normalizeRuntimeDir(path: string | null | undefined): string | null {
+  if (path == null || !path.startsWith("/")) return null;
+  const normalized = normalizePosixPath(path);
+  return normalized === "/" ? null : normalized;
+}
+
+/** The `/run/user/<uid>` prefix of a Linux runtime path (after `/var/run` canonicalization). */
+export function runUserRuntimeDir(path: string | null | undefined): string | null {
+  if (path == null || !path.startsWith("/")) return null;
+  return RUN_USER_DIR.exec(canonicalRunPath(path))?.[1] ?? null;
+}
+
+function rootlessSocketPaths(runtimeDir: string): ReadonlyArray<string> {
+  return [
+    `${runtimeDir}/docker.sock`,
+    `${runtimeDir}/docker/containerd`,
+    `${runtimeDir}/docker/containerd/containerd.sock`,
+    `${runtimeDir}/dockerd-rootless`,
+    `${runtimeDir}/dockerd-rootless/api.sock`,
+    `${runtimeDir}/podman`,
+    `${runtimeDir}/podman/podman.sock`,
+    `${runtimeDir}/containerd`,
+    `${runtimeDir}/containerd/containerd.sock`,
+    `${runtimeDir}/containerd-rootless`,
+    `${runtimeDir}/containerd-rootless/api.sock`,
+  ];
+}
+
 /**
  * Engine sockets that are never a bind source: they hand the container the whole engine (or, for
- * containerd, everything under it). Mac paths cover Docker Desktop and OrbStack; the SSH agent
- * socket is the Mac's own.
+ * containerd, everything under it). Socket directories are paired with a known child socket so
+ * mounting the directory itself gets folder wording rather than claiming it is a socket file.
  */
 export function dockerEngineSocketPaths(input: {
   readonly home: string;
   readonly endpointSocket: string | null;
   readonly discovered: ReadonlyArray<string>;
+  readonly runtimeDirs?: ReadonlyArray<string> | undefined;
 }): ReadonlyArray<string> {
+  const runtimeDirs = new Set<string>();
+  for (const dir of input.runtimeDirs ?? []) {
+    const normalized = normalizeRuntimeDir(dir);
+    if (normalized !== null) runtimeDirs.add(normalized);
+  }
   return [
-    ...(input.endpointSocket === null || input.endpointSocket === "" ? [] : [input.endpointSocket]),
-    ...input.discovered.filter((path) => path !== ""),
-    "/var/run/docker.sock",
-    "/run/docker.sock",
-    "/run/docker.sock.real",
-    "/run/docker.raw.sock",
-    "/run/docker/containerd",
-    "/var/run/docker/containerd",
-    "/run/containerd",
-    "/var/run/containerd",
-    "/run/containerd/containerd.sock",
-    "/var/run/containerd/containerd.sock",
-    "/run/podman",
-    "/var/run/podman",
-    "/run/podman/podman.sock",
-    "/var/run/podman/podman.sock",
-    "/run/host-services",
-    "/run/host-services/ssh-auth.sock",
-    "/run/guest-services",
-    ...(input.home === ""
-      ? []
-      : [
-          `${input.home}/.docker/run/docker.sock`,
-          `${input.home}/.docker/run/docker-cli-api.sock`,
-          `${input.home}/.docker/run/docker-proxy.sock`,
-          `${input.home}/.docker/desktop/docker.sock`,
-          `${input.home}/.orbstack/run/docker.sock`,
-          `${input.home}/.colima/default/docker.sock`,
-          `${input.home}/.colima/docker.sock`,
-        ]),
+    ...new Set([
+      ...(input.endpointSocket === null || input.endpointSocket === ""
+        ? []
+        : [input.endpointSocket]),
+      ...input.discovered.filter((path) => path !== ""),
+      ...[...runtimeDirs].flatMap(rootlessSocketPaths),
+      "/var/run/docker.sock",
+      "/run/docker.sock",
+      "/run/docker.sock.real",
+      "/run/docker.raw.sock",
+      "/run/docker/containerd",
+      "/var/run/docker/containerd",
+      "/run/docker/containerd/containerd.sock",
+      "/var/run/docker/containerd/containerd.sock",
+      "/run/containerd",
+      "/var/run/containerd",
+      "/run/containerd/containerd.sock",
+      "/var/run/containerd/containerd.sock",
+      "/run/podman",
+      "/var/run/podman",
+      "/run/podman/podman.sock",
+      "/var/run/podman/podman.sock",
+      "/run/host-services",
+      "/run/host-services/ssh-auth.sock",
+      "/run/guest-services",
+      ...(input.home === ""
+        ? []
+        : [
+            `${input.home}/.docker/run/docker.sock`,
+            `${input.home}/.docker/run/docker-cli-api.sock`,
+            `${input.home}/.docker/run/docker-proxy.sock`,
+            `${input.home}/.docker/run/docker/containerd`,
+            `${input.home}/.docker/run/docker/containerd/containerd.sock`,
+            `${input.home}/.docker/run/dockerd-rootless`,
+            `${input.home}/.docker/run/dockerd-rootless/api.sock`,
+            `${input.home}/.docker/desktop/docker.sock`,
+            `${input.home}/.orbstack/run/docker.sock`,
+            `${input.home}/.colima/default/docker.sock`,
+            `${input.home}/.colima/docker.sock`,
+          ]),
+    ]),
   ];
 }
 
