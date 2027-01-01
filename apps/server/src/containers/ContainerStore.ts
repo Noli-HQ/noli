@@ -222,7 +222,11 @@ const make = Effect.gen(function* () {
   });
 
   const upsert = Effect.fn("ContainerStore.upsert")(function* (record: ContainerRecord) {
-    yield* sql`
+    const written = yield* sql<{
+      readonly execution_target: string;
+      readonly actual_state: string;
+      readonly worktree_path: string | null;
+    }>`
       INSERT INTO thread_containers (
         thread_id, project_id, execution_target, workspace_mode,
         worktree_path, project_root_path, container_id, engine_id, image,
@@ -258,13 +262,18 @@ const make = Effect.gen(function* () {
         updated_at = excluded.updated_at
       WHERE thread_containers.desired_state != 'deleted'
         AND thread_containers.actual_state != 'deleted'
+      RETURNING execution_target, actual_state, worktree_path
     `.pipe(Effect.orDie);
-    yield* trackWorktree(
-      record.threadId,
-      record.executionTarget,
-      record.actualState,
-      record.worktreePath,
-    );
+    // Only update in-memory confinement roots when SQL actually accepted the write.
+    const row = written[0];
+    if (row !== undefined) {
+      yield* trackWorktree(
+        record.threadId,
+        row.execution_target as ExecutionTarget,
+        row.actual_state as ContainerActualState,
+        row.worktree_path,
+      );
+    }
   });
 
   // Terminal deletion is enforced atomically in SQL so a concurrent stale caller cannot

@@ -748,9 +748,17 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(yield* store.setDesiredState(threadId, "stopped", "2026-01-01T00:00:02.000Z")).toBe(
           false,
         );
-        // Upsert on conflict must not resurrect a deleted row either.
-        yield* store.upsert({ ...baseRecord, desiredState: "running" });
+        // Mark actual_state = deleted (untracking worktree), then attempt a stale upsert:
+        // SQL must reject the update AND in-memory confinement roots must stay empty.
+        yield* store.updateState(threadId, {
+          actualState: "deleted",
+          updatedAt: "2026-01-01T00:00:03.000Z",
+        });
+        expect(store.confinedWorktreeRoots().size).toBe(0);
+        yield* store.upsert({ ...baseRecord, desiredState: "running", actualState: "running" });
         expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
+        expect((yield* store.get(threadId))?.actualState).toBe("deleted");
+        expect(store.confinedWorktreeRoots().size).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(sqliteStoreLayer));
     },
   );
