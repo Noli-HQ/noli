@@ -796,14 +796,7 @@ export function evaluateContainerCreate(
   return verdictOf(findings, binds.roots, binds.asked);
 }
 
-/**
- * What an existing container's config breaks under policy: it never passed the proxy, so Adopt
- * and a question about access list these first.
- */
-export function dockerContainerBreaks(
-  inspect: unknown,
-  context: DockerPolicyContext,
-): ReadonlyArray<string> {
+function existingContainerFindings(inspect: unknown, context: DockerPolicyContext) {
   const host = record(record(inspect).HostConfig);
   // Docker fills in its default masked paths at create; only emptied lists are unconfined.
   const emptied = (paths: unknown) => (Array.isArray(paths) && paths.length === 0 ? [] : null);
@@ -816,9 +809,38 @@ export function dockerContainerBreaks(
       },
     },
     context,
-  )
+  );
+}
+
+/** Evaluates an existing container's config under a thread's own policy rules and roots. */
+export function evaluateExistingContainer(
+  inspect: unknown,
+  context: DockerPolicyContext,
+): DockerPolicyVerdict {
+  const { findings, binds } = existingContainerFindings(inspect, context);
+  return verdictOf(findings, binds.roots, binds.asked);
+}
+
+/**
+ * What an existing container's config breaks under policy: it never passed the proxy, so Adopt
+ * and a question about access list these first.
+ */
+export function dockerContainerBreaks(
+  inspect: unknown,
+  context: DockerPolicyContext,
+): ReadonlyArray<string> {
+  return existingContainerFindings(inspect, context)
     .findings.filter((item) => item.mode !== "allow")
     .map((item) => item.detail);
+}
+
+/** Evaluates an existing volume's driver and options under a thread's own policy rules. */
+export function evaluateExistingVolume(
+  inspect: unknown,
+  rules: DockerPolicyRules,
+): DockerPolicyVerdict {
+  const json = record(inspect);
+  return evaluateVolumeCreate({ Driver: json.Driver, DriverOpts: json.Options }, rules);
 }
 
 /** What an existing volume's driver or options break under policy. */
@@ -826,9 +848,43 @@ export function dockerVolumeBreaks(
   inspect: unknown,
   rules: DockerPolicyRules,
 ): ReadonlyArray<string> {
-  const json = record(inspect);
-  const verdict = evaluateVolumeCreate({ Driver: json.Driver, DriverOpts: json.Options }, rules);
+  const verdict = evaluateExistingVolume(inspect, rules);
   return verdict.kind === "allow" ? [] : verdict.findings.map((item) => item.detail);
+}
+
+/** Combines verdicts from several resources into one: any refuse refuses, else any ask asks. */
+export function combinePolicyVerdicts(
+  verdicts: ReadonlyArray<DockerPolicyVerdict>,
+): DockerPolicyVerdict {
+  const refused = new Map<string, DockerPolicyFinding>();
+  const asked = new Map<string, DockerPolicyFinding>();
+  const bindRoots: Array<string> = [];
+  const askedBinds: Array<string> = [];
+  for (const verdict of verdicts) {
+    if (verdict.kind === "refuse") {
+      for (const item of verdict.findings) {
+        if (!refused.has(item.detail)) refused.set(item.detail, item);
+      }
+    } else if (verdict.kind === "ask") {
+      for (const item of verdict.findings) {
+        if (!asked.has(item.detail)) asked.set(item.detail, item);
+      }
+      bindRoots.push(...verdict.bindRoots);
+      askedBinds.push(...verdict.askedBinds);
+    } else {
+      bindRoots.push(...verdict.bindRoots);
+    }
+  }
+  if (refused.size > 0) return { kind: "refuse", findings: [...refused.values()] };
+  if (asked.size > 0) {
+    return {
+      kind: "ask",
+      findings: [...asked.values()],
+      bindRoots: [...new Set(bindRoots)],
+      askedBinds: [...new Set(askedBinds)],
+    };
+  }
+  return { kind: "allow", bindRoots: [...new Set(bindRoots)] };
 }
 
 function containerFindings(body: unknown, context: DockerPolicyContext) {

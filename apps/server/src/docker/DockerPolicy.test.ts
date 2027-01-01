@@ -764,6 +764,68 @@ describe("DockerPolicy.dockerContainerBreaks", () => {
     expect(masked(["/proc/kcore"])).toEqual([]);
     expect(masked([])).toEqual(["run it with systempaths=unconfined"]);
   });
+
+  it("evaluates existing containers and volumes into verdicts and combines them", () => {
+    const mixed = {
+      HostConfig: {
+        Privileged: true,
+        Binds: ["/var/run/docker.sock:/var/run/docker.sock"],
+      },
+    };
+    // dockerContainerBreaks keeps both ask and refuse findings; evaluateExistingContainer yields refuse.
+    expect(DockerPolicy.evaluateExistingContainer(mixed, context())).toMatchObject({
+      kind: "refuse",
+      findings: [{ rule: "engineSocket" }],
+    });
+    const askOnly = DockerPolicy.evaluateExistingContainer(
+      { HostConfig: { Privileged: true, Binds: ["/outside:/data"] } },
+      context(),
+    );
+    expect(askOnly).toMatchObject({
+      kind: "ask",
+      findings: [{ rule: "privileged" }, { rule: "bindMounts" }],
+    });
+    expect(
+      DockerPolicy.evaluateExistingContainer(
+        { HostConfig: { Binds: ["/work/tree/a:/a"] } },
+        context(),
+      ),
+    ).toEqual({ kind: "allow", bindRoots: ["/work/tree"] });
+
+    const volAsk = DockerPolicy.evaluateExistingVolume(
+      { Driver: "local", Options: { type: "none", o: "bind", device: "/etc" } },
+      rules,
+    );
+    expect(volAsk).toMatchObject({ kind: "ask", findings: [{ rule: "volumeDrivers" }] });
+    expect(DockerPolicy.evaluateExistingVolume({ Driver: "local", Options: null }, rules)).toEqual({
+      kind: "allow",
+      bindRoots: [],
+    });
+
+    expect(
+      DockerPolicy.combinePolicyVerdicts([
+        { kind: "allow", bindRoots: ["/a"] },
+        askOnly,
+        askOnly,
+        volAsk,
+      ]),
+    ).toMatchObject({
+      kind: "ask",
+      findings: [{ rule: "privileged" }, { rule: "bindMounts" }, { rule: "volumeDrivers" }],
+    });
+    expect(
+      DockerPolicy.combinePolicyVerdicts([
+        askOnly,
+        {
+          kind: "refuse",
+          findings: [{ rule: "engineSocket", mode: "refuse", detail: "mount engine socket" }],
+        },
+      ]),
+    ).toEqual({
+      kind: "refuse",
+      findings: [{ rule: "engineSocket", mode: "refuse", detail: "mount engine socket" }],
+    });
+  });
 });
 
 describe("DockerPolicy.dockerCreateFacts", () => {

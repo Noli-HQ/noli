@@ -1,6 +1,9 @@
+// oxlint-disable effecttsgo/node-builtin-import -- tests raw socket teardown on ProxyConnection.
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeNet from "node:net";
+import * as NodeStream from "node:stream";
 
-import { requestFraming, type Header } from "./DockerProxyHttp.ts";
+import { ProxyConnection, requestFraming, type Header } from "./DockerProxyHttp.ts";
 
 const head = (headers: ReadonlyArray<Header>) => ({
   method: "POST",
@@ -46,5 +49,50 @@ describe("DockerProxyHttp.requestFraming", () => {
     [[["Transfer-Encoding", "identity"]]],
   ] as const)("refuses %j", (headers) => {
     expect(requestFraming(head(headers))).toBeNull();
+  });
+});
+
+describe("ProxyConnection.forward closed-socket guards", () => {
+  it("refuses before connecting and before writing if clientSocket is destroyed before or during dial", async () => {
+    let dialed = 0;
+    const preClosed = new NodeNet.Socket();
+    preClosed.destroy();
+    const connPre = new ProxyConnection(preClosed, "/unused.sock", () => {
+      dialed += 1;
+      return new NodeStream.PassThrough();
+    });
+    await expect(
+      connPre.forward(
+        { method: "POST", target: "/exec/e1/start", version: "HTTP/1.1", headers: [] },
+        { kind: "none" },
+        { kind: "hijack" },
+      ),
+    ).rejects.toThrow("socket closed");
+    expect(dialed).toBe(0);
+
+    const written: Array<Buffer> = [];
+    const midClosed = new NodeNet.Socket();
+    const engineDuplex = new NodeStream.Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, callback) {
+        written.push(chunk);
+        callback();
+      },
+    });
+    const connMid = new ProxyConnection(midClosed, "/unused.sock", () => {
+      dialed += 1;
+      midClosed.destroy();
+      return engineDuplex;
+    });
+    await expect(
+      connMid.forward(
+        { method: "POST", target: "/exec/e1/start", version: "HTTP/1.1", headers: [] },
+        { kind: "none" },
+        { kind: "hijack" },
+      ),
+    ).rejects.toThrow("socket closed");
+    expect(dialed).toBe(1);
+    expect(written).toEqual([]);
+    expect(engineDuplex.destroyed).toBe(true);
   });
 });

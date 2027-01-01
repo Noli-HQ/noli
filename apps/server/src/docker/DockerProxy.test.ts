@@ -1,11 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { EnvironmentId, EventId, NodeId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import { DockerEngineId, DockerEngineUnavailable } from "@noli/contracts/docker";
+import type { OrchestrationV2StoredEvent } from "@noli/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import * as AgentThreadEnvironment from "@noli/provider-core/server/AgentThreadEnvironment";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -14,10 +17,12 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
@@ -29,6 +34,7 @@ import * as DockerEngine from "./DockerEngine.ts";
 import * as DockerInventory from "./DockerInventory.ts";
 import {
   DockerProxy,
+  canAgentReadOwner,
   classicBuildSteps,
   dockerAgentEnvironment,
   dockerEventsBounded,
@@ -170,11 +176,17 @@ describe("dockerLogText", () => {
 
 type EngineSend = DockerEngine.DockerConnection["send"];
 
-/** An engine listing only the containers given, which never emits an event; `send` answers what a test asks. */
+/** An engine listing only the resources given, which emits `events` if supplied; `send` answers what a test asks. */
 const fakeEngine = (
   send: EngineSend = () => Effect.die("unused"),
   socketPath = "/var/run/docker.sock",
   containers: ReadonlyArray<unknown> = [],
+  extra: {
+    readonly networks?: ReadonlyArray<unknown>;
+    readonly volumes?: ReadonlyArray<unknown>;
+    readonly events?: Stream.Stream<DockerEngine.DockerEvent>;
+    readonly read?: DockerEngine.DockerConnection["read"];
+  } = {},
 ) => {
   const endpoint = { socketPath, source: "known" as const };
   return DockerEngine.DockerEngine.of({
@@ -197,16 +209,18 @@ const fakeEngine = (
         get: (_operation, path) =>
           Effect.succeed(
             path.startsWith("/volumes")
-              ? { Volumes: [], Warnings: [] }
-              : path.startsWith("/containers")
-                ? containers
-                : [],
+              ? { Volumes: extra.volumes ?? [], Warnings: [] }
+              : path.startsWith("/networks")
+                ? (extra.networks ?? [])
+                : path.startsWith("/containers")
+                  ? containers
+                  : [],
           ),
         send,
         call: () => Effect.die("unused"),
-        read: () => Effect.die("unused"),
+        read: extra.read ?? (() => Effect.die("unused")),
         openStream: () => Effect.die("unused"),
-        openEvents: () => Effect.succeed(Stream.never),
+        openEvents: () => Effect.succeed(extra.events ?? Stream.never),
       }),
   });
 };
@@ -214,13 +228,63 @@ const fakeEngine = (
 const projectId = ProjectId.make("project-1");
 const knownThread = ThreadId.make("thread-1");
 
-/** Only the reads binding makes: the thread's project, its roots and its runtime mode. */
-const threadStores = (runtimeMode: RuntimeMode, worktreePath: string | null) =>
+interface StubThreadShell {
+  readonly projectId: ProjectId;
+  readonly worktreePath: string | null;
+  readonly runtimeMode: RuntimeMode;
+  readonly lineage?: {
+    readonly parentThreadId: ThreadId | null;
+    readonly rootThreadId: ThreadId;
+    readonly relationshipToParent: "subagent" | "fork" | null;
+    readonly sideChat?: boolean;
+    readonly workflowStep?: boolean;
+  };
+}
+
+/** Only the reads binding and delegation lineage make: project, roots, runtime mode, and ancestors. */
+const threadStores = (
+  runtimeMode: RuntimeMode,
+  worktreePath: string | null,
+  extra: {
+    readonly threads?: ReadonlyMap<ThreadId, StubThreadShell>;
+    readonly ancestors?: (
+      threadId: ThreadId,
+    ) => Effect.Effect<
+      ReadonlyArray<ProjectionStore.DelegationAncestor>,
+      ProjectionStore.ProjectionStoreV2Error
+    >;
+    readonly findThread?: (threadId: ThreadId) => Effect.Effect<{
+      readonly id: ThreadId;
+      readonly lineage: { readonly rootThreadId: ThreadId };
+      readonly deletedAt: null;
+    } | null>;
+  } = {},
+) =>
   Layer.mergeAll(
     Layer.succeed(ProjectionStore.ProjectionStoreV2, {
       getThreadShell: (threadId: ThreadId) =>
-        Effect.succeed(threadId === knownThread ? { projectId, worktreePath, runtimeMode } : null),
+        Effect.succeed(
+          extra.threads?.get(threadId) ??
+            (threadId === knownThread ? { projectId, worktreePath, runtimeMode } : null),
+        ),
       getThreadWorktreePaths: () => Effect.succeed([]),
+      listDelegationAncestors:
+        extra.ancestors ??
+        (() => Effect.succeed([] as ReadonlyArray<ProjectionStore.DelegationAncestor>)),
+      findThread:
+        extra.findThread ??
+        ((threadId: ThreadId) => {
+          const shell = extra.threads?.get(threadId);
+          return Effect.succeed(
+            shell?.lineage === undefined
+              ? null
+              : {
+                  id: threadId,
+                  lineage: { rootThreadId: shell.lineage.rootThreadId },
+                  deletedAt: null,
+                },
+          );
+        }),
     } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
     Layer.succeed(ProjectStore.ProjectStoreV2, {
       get: () => Effect.succeedNone,
@@ -242,11 +306,34 @@ const buildProxy = (
     readonly notice?: DockerApprovals.DockerApprovals["Service"]["notice"];
     /** Replaces the default test environment when provided. */
     readonly environment?: NodeJS.ProcessEnv;
+    readonly threads?: ReadonlyMap<ThreadId, StubThreadShell>;
+    readonly ancestors?: (
+      threadId: ThreadId,
+    ) => Effect.Effect<
+      ReadonlyArray<ProjectionStore.DelegationAncestor>,
+      ProjectionStore.ProjectionStoreV2Error
+    >;
+    readonly findThread?: (threadId: ThreadId) => Effect.Effect<{
+      readonly id: ThreadId;
+      readonly lineage: { readonly rootThreadId: ThreadId };
+      readonly deletedAt: null;
+    } | null>;
+    readonly events?: Stream.Stream<OrchestrationV2StoredEvent, EventSink.EventSinkV2Error>;
+    readonly eventStream?: () => Stream.Stream<
+      OrchestrationV2StoredEvent,
+      EventSink.EventSinkV2Error
+    >;
   } = {},
 ) =>
   Layer.build(
     layerAgentThreadEnvironment.pipe(
       Layer.provideMerge(layerDockerProxy),
+      Layer.provide(
+        Layer.succeed(EventSink.EventSinkV2, {
+          latestSequence: () => Effect.succeed(0),
+          stream: () => options.eventStream?.() ?? options.events ?? Stream.never,
+        } as unknown as EventSink.EventSinkV2["Service"]),
+      ),
       Layer.provide(
         Layer.succeed(
           DockerApprovals.DockerApprovals,
@@ -273,7 +360,11 @@ const buildProxy = (
       ),
       Layer.provide(Layer.succeed(DockerEngine.DockerEngine, options.engine ?? fakeEngine())),
       Layer.provide(
-        threadStores(options.runtimeMode ?? "approval-required", options.worktreePath ?? null),
+        threadStores(options.runtimeMode ?? "approval-required", options.worktreePath ?? null, {
+          ...(options.threads === undefined ? {} : { threads: options.threads }),
+          ...(options.ancestors === undefined ? {} : { ancestors: options.ancestors }),
+          ...(options.findThread === undefined ? {} : { findThread: options.findThread }),
+        }),
       ),
       Layer.provide(
         Layer.succeed(
@@ -2225,5 +2316,1516 @@ describe("DockerProxy on a Windows host", () => {
       }),
       null,
     ),
+  );
+});
+
+describe("canAgentReadOwner", () => {
+  const parent = ThreadId.make("thread-parent");
+  const child = ThreadId.make("thread-child");
+  const sibling = ThreadId.make("thread-sibling");
+  const expired = ThreadId.make("thread-expired");
+  const actor = {
+    threadId: child,
+    projectId,
+    lineage: {
+      kind: "known" as const,
+      active: new Set([parent]),
+      inactive: new Set([expired]),
+    },
+  };
+
+  it("includes own thread and active ancestors under thread scope, never inactive or siblings", () => {
+    expect(canAgentReadOwner(actor, { kind: "thread", threadId: child, projectId }, "thread")).toBe(
+      true,
+    );
+    expect(
+      canAgentReadOwner(actor, { kind: "thread", threadId: parent, projectId }, "thread"),
+    ).toBe(true);
+    expect(
+      canAgentReadOwner(actor, { kind: "thread", threadId: expired, projectId }, "thread"),
+    ).toBe(false);
+    expect(
+      canAgentReadOwner(actor, { kind: "thread", threadId: sibling, projectId }, "thread"),
+    ).toBe(false);
+    expect(canAgentReadOwner(actor, { kind: "project", projectId }, "thread")).toBe(false);
+    expect(canAgentReadOwner(actor, { kind: "project", projectId }, "project")).toBe(true);
+    expect(canAgentReadOwner(actor, { kind: "user" }, "project")).toBe(false);
+    expect(
+      canAgentReadOwner(
+        { threadId: child, projectId, lineage: { kind: "unavailable" } },
+        { kind: "thread", threadId: parent, projectId },
+        "thread",
+      ),
+    ).toBe(false);
+  });
+});
+
+it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
+  const gpThread = ThreadId.make("thread-gp");
+  const parentThread = ThreadId.make("thread-parent");
+  const childThread = ThreadId.make("thread-child");
+  const siblingThread = ThreadId.make("thread-sibling");
+
+  const makeRow = (
+    kind: DockerResources.DockerRowKind,
+    dockerId: string,
+    threadId: ThreadId,
+    extra: Partial<DockerResources.DockerResourceRow> = {},
+  ): DockerResources.DockerResourceRow => ({
+    engineId: "engine-1",
+    kind,
+    dockerId,
+    createdAtMs: 0,
+    owner: { kind: "thread", threadId, projectId },
+    origin: "agent",
+    adopted: false,
+    shared: false,
+    keep: null,
+    stoppedBy: null,
+    removeAfterMs: null,
+    tags: [],
+    startChecked: false,
+    bindRoots: [],
+    intermediates: [],
+    updatedAtMs: 0,
+    ...extra,
+  });
+
+  /** Sends one HTTP/1.1 request to a Unix socket and returns the response head + body. */
+  const sendUnixHttp = (
+    socketPath: string,
+    method: string,
+    target: string,
+    body?: unknown,
+  ): Effect.Effect<{ readonly status: number; readonly raw: string; readonly body: string }> =>
+    Effect.promise(
+      () =>
+        new Promise((resolve, reject) => {
+          const client = NodeNet.connect(socketPath);
+          let raw = "";
+          const payload = body === undefined ? "" : JSON.stringify(body);
+          client.on("error", reject);
+          client.on("data", (chunk: Buffer) => {
+            raw += chunk.toString("latin1");
+            const sep = raw.indexOf("\r\n\r\n");
+            if (sep < 0) return;
+            const head = raw.slice(0, sep);
+            const rest = raw.slice(sep + 4);
+            const len = /content-length:\s*(\d+)/i.exec(head);
+            const status = Number(/^HTTP\/1\.\d (\d{3})/.exec(head)?.[1] ?? 0);
+            if (len !== null && rest.length >= Number(len[1])) {
+              client.destroy();
+              resolve({ status, raw, body: rest.slice(0, Number(len[1])) });
+            } else if (/transfer-encoding:\s*chunked/i.test(head) && rest.includes("0\r\n\r\n")) {
+              client.destroy();
+              resolve({ status, raw, body: rest });
+            } else if (status === 204 || status === 101) {
+              client.destroy();
+              resolve({ status, raw, body: rest });
+            }
+          });
+          client.once("end", () => {
+            const sep = raw.indexOf("\r\n\r\n");
+            const head = sep < 0 ? raw : raw.slice(0, sep);
+            const rest = sep < 0 ? "" : raw.slice(sep + 4);
+            const status = Number(/^HTTP\/1\.\d (\d{3})/.exec(head)?.[1] ?? 0);
+            resolve({ status, raw, body: rest });
+          });
+          const headers = [
+            `${method} ${target} HTTP/1.1`,
+            "Host: docker",
+            "Connection: close",
+            ...(body === undefined
+              ? []
+              : [
+                  "Content-Type: application/json",
+                  `Content-Length: ${Buffer.byteLength(payload)}`,
+                ]),
+            "",
+            "",
+          ].join("\r\n");
+          client.write(headers + payload);
+        }),
+    );
+
+  const listenUnix = (enginePath: string, onSocket: (socket: NodeNet.Socket) => void) => {
+    const accepted = new Set<NodeNet.Socket>();
+    const server = NodeNet.createServer({ allowHalfOpen: true }, (socket) => {
+      accepted.add(socket);
+      socket.once("close", () => accepted.delete(socket));
+      onSocket(socket);
+    });
+    return Effect.acquireRelease(
+      Effect.promise(() => new Promise<void>((resolve) => server.listen(enginePath, resolve))),
+      () =>
+        Effect.sync(() => {
+          for (const socket of accepted) socket.destroy();
+          server.close();
+        }),
+    );
+  };
+
+  it.effect(
+    "non-subagent threads incur zero lineage queries and start unstarted name-only network containers without prompts or grants",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const ownNetId = "aa11".padEnd(64, "0");
+        const ownCtrId = "bb22".padEnd(64, "0");
+        let lineageCalls = 0;
+        const asked: Array<string> = [];
+        const started: Array<string> = [];
+
+        yield* listenUnix(enginePath, (socket) => {
+          socket.once("data", (chunk) => {
+            const req = chunk.toString("latin1");
+            started.push(req.split("\r\n")[0] ?? "");
+            socket.end("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+          });
+        });
+
+        const engine = fakeEngine(
+          (_op, method, path) =>
+            Effect.sync(() => {
+              if (method === "GET" && path === `/containers/${ownCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: ownCtrId,
+                    Name: "/app",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: { NetworkMode: "app_default" },
+                    NetworkSettings: { Networks: { app_default: { NetworkID: "" } } },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === "/networks/app_default") {
+                return {
+                  status: 200,
+                  body: { Id: ownNetId, Name: "app_default", Driver: "bridge" },
+                };
+              }
+              return { status: 404, body: { message: "not found" } };
+            }),
+          enginePath,
+        );
+
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          asked,
+          ancestors: () => {
+            lineageCalls += 1;
+            return Effect.succeed([]);
+          },
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        yield* resources.record(makeRow("network", ownNetId, knownThread));
+        yield* resources.record(makeRow("container", ownCtrId, knownThread));
+
+        const binding = yield* proxy.hold(knownThread, "session:a");
+        const res = yield* sendUnixHttp(
+          binding!.socketPath,
+          "POST",
+          `/v1.47/containers/${ownCtrId}/start`,
+        );
+        expect(res.status).toBe(204);
+        expect(started).toEqual([`POST /v1.47/containers/${ownCtrId}/start HTTP/1.1`]);
+        expect(asked).toEqual([]);
+        expect(lineageCalls).toBe(0);
+        expect((yield* resources.access("engine-1")).size).toBe(0);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "delegated child reads and uses active ancestor resources with HTTP/MCP parity, enforces child policy once on exec, and refuses lifecycle writes and disallowed modes",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const parentCtrId = "1111".padEnd(64, "0");
+        const parentPrivCtrId = "2222".padEnd(64, "0");
+        const parentNetId = "3333".padEnd(64, "0");
+        const parentVol = "parent-data";
+        const parentPrivVol = "parent-bind-vol";
+        const parentHopMidId = "4440".padEnd(64, "0");
+        const parentTwoHopCtrId = "4444".padEnd(64, "0");
+        const userNetId = "5555".padEnd(64, "0");
+        const userCtrId = "6666".padEnd(64, "0");
+        const childCtrId = "7777".padEnd(64, "0");
+        const createdChildId = "8888".padEnd(64, "0");
+        const siblingCtrId = "9999".padEnd(64, "0");
+        const execCreatedId = "exec-child-1";
+        const parentExecId = "exec-parent-1";
+
+        const threads = new Map<ThreadId, StubThreadShell>([
+          [
+            parentThread,
+            {
+              projectId,
+              worktreePath: "/work/parent",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: parentThread,
+                relationshipToParent: null,
+              },
+            },
+          ],
+          [
+            childThread,
+            {
+              projectId,
+              worktreePath: "/work/child-wt",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: parentThread,
+                rootThreadId: parentThread,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+        ]);
+
+        let activeAncestors: ReadonlyArray<ProjectionStore.DelegationAncestor> = [
+          { threadId: parentThread, active: true },
+        ];
+        const askPrompts: Array<string> = [];
+        let allowNextAsk = false;
+        const engineRequests: Array<string> = [];
+
+        yield* listenUnix(enginePath, (socket) => {
+          let buf = "";
+          socket.on("data", (chunk) => {
+            buf += chunk.toString("latin1");
+            const sep = buf.indexOf("\r\n\r\n");
+            if (sep < 0) return;
+            const head = buf.slice(0, sep);
+            const firstLine = head.split("\r\n")[0] ?? "";
+            const len = Number(/content-length:\s*(\d+)/i.exec(head)?.[1] ?? 0);
+            if (buf.length < sep + 4 + len) return;
+            engineRequests.push(firstLine);
+            if (firstLine.startsWith("POST /v1.47/containers/create")) {
+              const payload = JSON.stringify({ Id: createdChildId });
+              socket.end(
+                `HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\n\r\n${payload}`,
+              );
+            } else if (firstLine.includes("/exec HTTP/1.1")) {
+              const payload = JSON.stringify({ Id: execCreatedId });
+              socket.end(
+                `HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\n\r\n${payload}`,
+              );
+            } else if (firstLine.includes(`/exec/${execCreatedId}/start`)) {
+              socket.end("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nok");
+            } else {
+              socket.end(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+              );
+            }
+          });
+        });
+
+        const engine = fakeEngine(
+          (_op, method, path) =>
+            Effect.sync(() => {
+              if (method === "GET" && path === `/containers/${parentCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: parentCtrId,
+                    Name: "/parent-db",
+                    Created: "2026-12-20T00:00:00Z",
+                    Config: { Tty: false },
+                    HostConfig: { NetworkMode: "parent-net" },
+                    NetworkSettings: { Networks: { "parent-net": { NetworkID: parentNetId } } },
+                    Mounts: [{ Type: "volume", Name: parentVol }],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${parentPrivCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: parentPrivCtrId,
+                    Name: "/parent-priv",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: { Privileged: true },
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [{ Type: "volume", Name: parentPrivVol }],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${parentHopMidId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: parentHopMidId,
+                    Name: "/parent-mid",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: {},
+                    NetworkSettings: { Networks: { "user-net": { NetworkID: userNetId } } },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${parentTwoHopCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: parentTwoHopCtrId,
+                    Name: "/parent-hop",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: { NetworkMode: `container:${parentHopMidId}` },
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${userCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: userCtrId,
+                    Name: "/user-app",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: {},
+                    NetworkSettings: { Networks: { "user-net": { NetworkID: userNetId } } },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${childCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: childCtrId,
+                    Name: "/child-app",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: {},
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${createdChildId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: createdChildId,
+                    Name: "/child-worker",
+                    Created: "2026-12-20T00:00:01Z",
+                    HostConfig: { NetworkMode: "parent-net" },
+                    NetworkSettings: { Networks: { "parent-net": { NetworkID: parentNetId } } },
+                    Mounts: [{ Type: "volume", Name: parentVol }],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/networks/${parentNetId}`) {
+                return {
+                  status: 200,
+                  body: { Id: parentNetId, Name: "parent-net", Driver: "bridge" },
+                };
+              }
+              if (method === "GET" && path === "/networks/parent-net") {
+                return {
+                  status: 200,
+                  body: { Id: parentNetId, Name: "parent-net", Driver: "bridge" },
+                };
+              }
+              if (method === "GET" && path === `/networks/${userNetId}`) {
+                return { status: 200, body: { Id: userNetId, Name: "user-net", Driver: "bridge" } };
+              }
+              if (method === "GET" && path === `/volumes/${parentVol}`) {
+                return {
+                  status: 200,
+                  body: {
+                    Name: parentVol,
+                    CreatedAt: "1970-01-01T00:00:00Z",
+                    Driver: "local",
+                    Options: null,
+                  },
+                };
+              }
+              if (method === "GET" && path === `/volumes/${parentPrivVol}`) {
+                return {
+                  status: 200,
+                  body: {
+                    Name: parentPrivVol,
+                    CreatedAt: "1970-01-01T00:00:00Z",
+                    Driver: "local",
+                    Options: { type: "none", o: "bind", device: "/etc" },
+                  },
+                };
+              }
+              if (method === "GET" && path === `/exec/${parentExecId}/json`) {
+                return { status: 200, body: { ID: parentExecId, ContainerID: parentCtrId } };
+              }
+              return { status: 404, body: { message: "not found" } };
+            }),
+          enginePath,
+          [
+            {
+              Id: parentCtrId,
+              Names: ["/parent-db"],
+              State: "running",
+              Image: "postgres",
+              Created: 1,
+            },
+            { Id: childCtrId, Names: ["/child-app"], State: "running", Image: "node", Created: 2 },
+            { Id: siblingCtrId, Names: ["/sib-app"], State: "running", Image: "node", Created: 3 },
+          ],
+          {
+            networks: [
+              { Id: parentNetId, Name: "parent-net", Driver: "bridge" },
+              { Id: userNetId, Name: "user-net", Driver: "bridge" },
+            ],
+            volumes: [
+              { Name: parentVol, CreatedAt: "1970-01-01T00:00:00Z", Driver: "local" },
+              { Name: parentPrivVol, CreatedAt: "1970-01-01T00:00:00Z", Driver: "local" },
+            ],
+            read: (_op, path) =>
+              Effect.succeed(
+                path.startsWith(`/containers/${parentCtrId}/logs`)
+                  ? { status: 200, bytes: Buffer.from("\x01\x00\x00\x00\x00\x00\x00\x06ready\n") }
+                  : { status: 404, bytes: Buffer.alloc(0) },
+              ),
+          },
+        );
+
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          threads,
+          ancestors: (id) => Effect.succeed(id === childThread ? activeAncestors : []),
+          ask: (input) =>
+            Effect.sync(() => {
+              askPrompts.push(input.prompt ?? input.detail.operation);
+              return allowNextAsk
+                ? ({ kind: "allowed", answer: "allowOnce" } as const)
+                : ({ kind: "refused", message: "Noli: you declined." } as const);
+            }),
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        yield* resources.record(makeRow("container", parentCtrId, parentThread));
+        yield* resources.record(makeRow("container", parentPrivCtrId, parentThread));
+        yield* resources.record(makeRow("container", parentHopMidId, parentThread));
+        yield* resources.record(makeRow("container", parentTwoHopCtrId, parentThread));
+        yield* resources.record(makeRow("network", parentNetId, parentThread));
+        yield* resources.record(makeRow("volume", parentVol, parentThread));
+        yield* resources.record(makeRow("volume", parentPrivVol, parentThread));
+        yield* resources.record(makeRow("container", childCtrId, childThread));
+        yield* resources.record(makeRow("container", siblingCtrId, siblingThread));
+        // Parent has docker_access to userNetId; child must NOT inherit it (even 2 hops through parentHopMidId).
+        yield* resources.grantAccess([
+          {
+            engineId: "engine-1",
+            threadId: parentThread,
+            kind: "network",
+            dockerId: userNetId,
+            createdAtMs: 0,
+            grantedAtMs: 0,
+            startChecked: false,
+            bindRoots: [],
+            replacementOf: null,
+          },
+        ]);
+
+        // Wait for DockerInventory's async rowChanges fiber to reclassify the recorded rows.
+        yield* inventory.changes.pipe(
+          Stream.mapEffect(() => inventory.view),
+          Stream.filter(
+            (view) =>
+              view.entries.get(DockerInventory.dockerEntryKey("container", parentCtrId))?.owner
+                .kind === "thread" &&
+              view.entries.get(DockerInventory.dockerEntryKey("container", childCtrId))?.owner
+                .kind === "thread" &&
+              view.entries.get(DockerInventory.dockerEntryKey("container", siblingCtrId))?.owner
+                .kind === "thread",
+          ),
+          Stream.runHead,
+        );
+
+        // MCP parity: agentList shows active ancestor with owner="ancestor", hides sibling.
+        const childActor = yield* proxy.agentActor(childThread);
+        const listed = yield* proxy.agentList(childActor, "thread");
+        expect(listed.resources.find((r) => r.name === "parent-db")?.owner).toBe("ancestor");
+        expect(listed.resources.find((r) => r.name === "child-app")?.owner).toBe("thread");
+        expect(listed.resources.find((r) => r.name === "sib-app")).toBeUndefined();
+
+        // MCP inspect & logs succeed on ancestor; lifecycle writes and setKeep are refused.
+        expect(
+          (yield* proxy.inspect({ kind: "container", id: parentCtrId }, childActor)).truncated,
+        ).toBe(false);
+        expect((yield* proxy.logs({ container: parentCtrId }, childActor)).logs).toBe("ready\n");
+        expect(
+          yield* Effect.result(proxy.containerAction("stop", parentCtrId, childActor)),
+        ).toMatchObject({ _tag: "Failure" });
+        expect(
+          yield* Effect.result(proxy.remove({ kind: "container", id: parentCtrId }, childActor)),
+        ).toMatchObject({ _tag: "Failure" });
+        expect(
+          yield* Effect.result(
+            proxy.setKeep({ kind: "container", id: parentCtrId, keep: true }, childActor),
+          ),
+        ).toMatchObject({ _tag: "Failure" });
+
+        // HTTP socket parity.
+        const binding = yield* proxy.hold(childThread, "session:child");
+        const sock = binding!.socketPath;
+
+        // Allowed create using parent's network, volume, NetworkMode: container:<parent>, and Links;
+        // newly created container is attributed to childThread, never parentThread.
+        const okCreate = yield* sendUnixHttp(sock, "POST", "/v1.47/containers/create?name=worker", {
+          Image: "node",
+          HostConfig: {
+            NetworkMode: "parent-net",
+            Binds: [`${parentVol}:/data`],
+            Links: [`${parentCtrId}:db`],
+          },
+        });
+        expect(okCreate.status).toBe(201);
+        const rows = yield* resources.rows("engine-1");
+        expect(rows.get(`container:${createdChildId}`)?.owner).toEqual({
+          kind: "thread",
+          threadId: childThread,
+          projectId,
+        });
+        expect(rows.get(`container:${parentCtrId}`)?.owner).toEqual({
+          kind: "thread",
+          threadId: parentThread,
+          projectId,
+        });
+
+        // Disallowed namespace / VolumesFrom modes targeting ancestor container are refused.
+        for (const hostConfig of [
+          { VolumesFrom: [parentCtrId] },
+          { UsernsMode: `container:${parentCtrId}` },
+          { PidMode: `container:${parentCtrId}` },
+        ]) {
+          const bad = yield* sendUnixHttp(sock, "POST", "/v1.47/containers/create", {
+            Image: "node",
+            HostConfig: hostConfig,
+          });
+          expect(bad.status).toBe(403);
+        }
+
+        // Destructive HTTP calls on ancestor resources are refused with clean, non-garbled wording.
+        const stopRes = yield* sendUnixHttp(sock, "POST", `/v1.47/containers/${parentCtrId}/stop`);
+        expect(stopRes.status).toBe(403);
+        expect(stopRes.body).toContain("cannot stop it");
+        expect(stopRes.body).not.toContain("stopp");
+        const rmRes = yield* sendUnixHttp(sock, "DELETE", `/v1.47/containers/${parentCtrId}`);
+        expect(rmRes.status).toBe(403);
+        expect(rmRes.body).toContain("cannot remove it");
+        expect((yield* sendUnixHttp(sock, "DELETE", `/v1.47/networks/${parentNetId}`)).status).toBe(
+          403,
+        );
+        expect((yield* sendUnixHttp(sock, "DELETE", `/v1.47/volumes/${parentVol}`)).status).toBe(
+          403,
+        );
+
+        // Inherited approval & transitive volume policy gating on execCreate, with NO double prompt on exec/start.
+        allowNextAsk = true;
+        askPrompts.length = 0;
+        const execCreateRes = yield* sendUnixHttp(
+          sock,
+          "POST",
+          `/v1.47/containers/${parentPrivCtrId}/exec`,
+          { Cmd: ["id"] },
+        );
+        expect(execCreateRes.status).toBe(201);
+        expect(askPrompts).toHaveLength(1);
+        const execStartRes = yield* sendUnixHttp(
+          sock,
+          "POST",
+          `/v1.47/exec/${execCreatedId}/start`,
+          {
+            Detach: false,
+          },
+        );
+        expect(execStartRes.status).toBe(101);
+        // Single approval prompt total (recheckPolicy reuses approved findings on start).
+        expect(askPrompts).toHaveLength(1);
+
+        // Uncached parent exec ID on ancestor container is refused (no parent-exec hijack).
+        expect((yield* sendUnixHttp(sock, "GET", `/v1.47/exec/${parentExecId}/json`)).status).toBe(
+          403,
+        );
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/exec/${parentExecId}/start`, {})).status,
+        ).toBe(403);
+
+        // Transitive user-owned dependency on ancestor container does NOT inherit parent's docker_access.
+        allowNextAsk = false;
+        askPrompts.length = 0;
+        const hopExec = yield* sendUnixHttp(
+          sock,
+          "POST",
+          `/v1.47/containers/${parentTwoHopCtrId}/exec`,
+          { Cmd: ["env"] },
+        );
+        expect(hopExec.status).toBe(403);
+        expect(askPrompts).toHaveLength(1);
+
+        // networkConnect ordering: user container on ancestor network & ancestor container on user network
+        // refuse WITHOUT asking or granting docker_access; missing container returns 404.
+        askPrompts.length = 0;
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/networks/${parentNetId}/connect`, {
+            Container: userCtrId,
+          })).status,
+        ).toBe(403);
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/networks/${userNetId}/connect`, {
+            Container: parentCtrId,
+          })).status,
+        ).toBe(403);
+        expect(askPrompts).toEqual([]);
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/networks/${parentNetId}/disconnect`, {
+            Container: "missing-container",
+            Force: true,
+          })).status,
+        ).toBe(404);
+        // Child's own container connecting to ancestor network succeeds.
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/networks/${parentNetId}/connect`, {
+            Container: childCtrId,
+          })).status,
+        ).toBe(200);
+
+        // Once delegation expires, direct ancestor inspect is refused.
+        activeAncestors = [{ threadId: parentThread, active: false }];
+        expect(
+          (yield* sendUnixHttp(sock, "GET", `/v1.47/containers/${parentCtrId}/json`)).status,
+        ).toBe(403);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "enforces adopted-subject vs adopted-dependency expiry, fail-closed unavailable lineage on requests, and safe recheckStart handling",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const parentAdoptedVol = "parent-adopted-vol";
+        const childOnParentVolId = "aa01".padEnd(64, "0");
+        const childAdoptedCtrId = "aa02".padEnd(64, "0");
+        const stoppedIds: Array<string> = [];
+        const engineEvents = yield* Queue.unbounded<DockerEngine.DockerEvent>();
+
+        yield* listenUnix(enginePath, (socket) => {
+          socket.once("data", () => {
+            socket.end("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+          });
+        });
+
+        const threads = new Map<ThreadId, StubThreadShell>([
+          [
+            childThread,
+            {
+              projectId,
+              worktreePath: "/work/child",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: parentThread,
+                rootThreadId: parentThread,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+        ]);
+
+        let lineageMode: "inactive" | "error" = "inactive";
+        let recheckErrorSeen: Deferred.Deferred<void> | null = null;
+        const engine = fakeEngine(
+          (_op, method, path) =>
+            Effect.sync(() => {
+              if (method === "GET" && path === `/containers/${childOnParentVolId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: childOnParentVolId,
+                    Name: "/child-uses-parent-adopted-vol",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: { RestartPolicy: { Name: "always" } },
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [{ Type: "volume", Name: parentAdoptedVol }],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${childAdoptedCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: childAdoptedCtrId,
+                    Name: "/child-adopted-subject",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: {},
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [{ Type: "volume", Name: parentAdoptedVol }],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/volumes/${parentAdoptedVol}`) {
+                return {
+                  status: 200,
+                  body: {
+                    Name: parentAdoptedVol,
+                    CreatedAt: "1970-01-01T00:00:00Z",
+                    Driver: "local",
+                  },
+                };
+              }
+              if (method === "POST" && path.endsWith("/stop")) {
+                stoppedIds.push(path.split("/")[2]!);
+                return { status: 204, body: null };
+              }
+              return { status: 404, body: { message: "not found" } };
+            }),
+          enginePath,
+          [
+            {
+              Id: childOnParentVolId,
+              Names: ["/child-uses-parent-adopted-vol"],
+              State: "running",
+              Image: "alpine",
+              Created: 1,
+            },
+            {
+              Id: childAdoptedCtrId,
+              Names: ["/child-adopted-subject"],
+              State: "running",
+              Image: "alpine",
+              Created: 2,
+            },
+          ],
+          {
+            volumes: [
+              { Name: parentAdoptedVol, CreatedAt: "1970-01-01T00:00:00Z", Driver: "local" },
+            ],
+            events: Stream.fromQueue(engineEvents),
+          },
+        );
+
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          threads,
+          ancestors: (threadId) =>
+            lineageMode === "error"
+              ? Effect.gen(function* () {
+                  if (recheckErrorSeen !== null) {
+                    yield* Deferred.succeed(recheckErrorSeen, undefined);
+                  }
+                  return yield* new ProjectionStore.ProjectionStoreReadError({
+                    threadId,
+                    cause: new Error("sqlite busy"),
+                  });
+                })
+              : Effect.succeed([{ threadId: parentThread, active: false }]),
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        yield* resources.record(
+          makeRow("volume", parentAdoptedVol, parentThread, { adopted: true }),
+        );
+        yield* resources.record(
+          makeRow("container", childOnParentVolId, childThread, { startChecked: true }),
+        );
+        yield* resources.record(
+          makeRow("container", childAdoptedCtrId, childThread, { adopted: true }),
+        );
+
+        const binding = yield* proxy.hold(childThread, "session:child");
+        const sock = binding!.socketPath;
+
+        // Parent's adopted volume is NOT skipped: child's non-adopted container is refused after expiry.
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/containers/${childOnParentVolId}/start`))
+            .status,
+        ).toBe(403);
+        // Child's own adopted subject container remains usable.
+        expect(
+          (yield* sendUnixHttp(sock, "POST", `/v1.47/containers/${childAdoptedCtrId}/start`))
+            .status,
+        ).toBe(204);
+
+        // Unavailable lineage fails closed on requests (refuses foreign-thread dependency)...
+        lineageMode = "error";
+        const unavailableRes = yield* sendUnixHttp(
+          sock,
+          "POST",
+          `/v1.47/containers/${childOnParentVolId}/start`,
+        );
+        expect(unavailableRes.status).toBe(403);
+        expect(unavailableRes.body).toContain("could not verify delegation status");
+
+        // ...while recheckStart leaves the healthy container running on SQLite error, and stops it once expired is confirmed.
+        const noticeQueue = yield* Queue.unbounded<string>();
+        const noticeFiber = yield* proxy.notices.pipe(
+          Stream.runForEach((notice) =>
+            Queue.offer(noticeQueue, `${notice.kind}:${notice.containerId}`),
+          ),
+          Effect.forkScoped,
+        );
+        recheckErrorSeen = yield* Deferred.make<void>();
+        yield* Queue.offer(engineEvents, {
+          type: "container",
+          action: "start",
+          actorId: childOnParentVolId,
+          attributes: {},
+        });
+        yield* Deferred.await(recheckErrorSeen);
+
+        lineageMode = "inactive";
+        yield* Queue.offer(engineEvents, {
+          type: "container",
+          action: "start",
+          actorId: childOnParentVolId,
+          attributes: {},
+        });
+        expect(yield* Queue.take(noticeQueue)).toBe(`stoppedForAccess:${childOnParentVolId}`);
+        // Only the second (expired) event stopped the container; the earlier SQLite-error event did not.
+        expect(stoppedIds).toEqual([childOnParentVolId]);
+        yield* Fiber.interrupt(noticeFiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "reactively closes open streams across mixed-activity nested chains and pre-registration races on EventSink lifecycle events",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const gpCtrId = "cc01".padEnd(64, "0");
+        const parentCtrId = "cc02".padEnd(64, "0");
+        const lifecycleEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+        const now = DateTime.makeUnsafe("2026-12-20T12:00:00Z");
+
+        const threads = new Map<ThreadId, StubThreadShell>([
+          [
+            gpThread,
+            {
+              projectId,
+              worktreePath: "/work/gp",
+              runtimeMode: "approval-required",
+              lineage: { parentThreadId: null, rootThreadId: gpThread, relationshipToParent: null },
+            },
+          ],
+          [
+            parentThread,
+            {
+              projectId,
+              worktreePath: "/work/p",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: gpThread,
+                rootThreadId: gpThread,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+          [
+            childThread,
+            {
+              projectId,
+              worktreePath: "/work/c",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: parentThread,
+                rootThreadId: gpThread,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+        ]);
+
+        let currentAncestors: ReadonlyArray<ProjectionStore.DelegationAncestor> = [
+          { threadId: parentThread, active: true },
+          { threadId: gpThread, active: true },
+        ];
+        // Hold a stream open on the engine until the proxy tears it down.
+        let markStreamReady: () => void = () => undefined;
+        let markWaitReady: () => void = () => undefined;
+        const streamReady = new Promise<void>((resolve) => {
+          markStreamReady = resolve;
+        });
+        const waitReady = new Promise<void>((resolve) => {
+          markWaitReady = resolve;
+        });
+        yield* listenUnix(enginePath, (socket) => {
+          socket.once("data", (chunk) => {
+            const first = chunk.toString("latin1").split("\r\n")[0] ?? "";
+            if (first.includes("/wait")) {
+              socket.write(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+              );
+              markWaitReady();
+            } else if (first.includes("/logs")) {
+              socket.write(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+              );
+              markStreamReady();
+            } else {
+              socket.end(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+              );
+            }
+          });
+        });
+
+        const engine = fakeEngine(
+          (_op, method, path) =>
+            Effect.sync(() => {
+              if (method === "GET" && path === `/containers/${gpCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: gpCtrId,
+                    Name: "/gp-db",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: {},
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/containers/${parentCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: parentCtrId,
+                    Name: "/p-api",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: {},
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [],
+                  },
+                };
+              }
+              return { status: 404, body: { message: "not found" } };
+            }),
+          enginePath,
+        );
+
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          threads,
+          ancestors: () => Effect.succeed(currentAncestors),
+          events: Stream.fromQueue(lifecycleEvents),
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        yield* resources.record(makeRow("container", gpCtrId, gpThread));
+        yield* resources.record(makeRow("container", parentCtrId, parentThread));
+
+        const binding = yield* proxy.hold(childThread, "session:child");
+        const sock = binding!.socketPath;
+
+        // Open streaming `logs -f` on GP's container and `wait` on P's container.
+        // Call client.resume() so unread response headers cannot block Node from emitting `close`.
+        const openStreamClosed = (req: string) =>
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              const client = NodeNet.connect(sock);
+              let isClosed = false;
+              const closed = new Promise<void>((resolve) => {
+                const finish = () => {
+                  isClosed = true;
+                  resolve();
+                };
+                client.once("close", finish);
+                client.once("error", finish);
+              });
+              client.resume();
+              client.write(req);
+              return { client, closed, isClosed: () => isClosed };
+            }),
+            ({ client }) => Effect.sync(() => client.destroy()),
+          );
+
+        const gpLogs = yield* openStreamClosed(
+          `GET /v1.47/containers/${gpCtrId}/logs?follow=1 HTTP/1.1\r\nHost: docker\r\n\r\n`,
+        );
+        yield* Effect.promise(() => streamReady);
+
+        const pWait = yield* openStreamClosed(
+          `POST /v1.47/containers/${parentCtrId}/wait HTTP/1.1\r\nHost: docker\r\nContent-Length: 0\r\n\r\n`,
+        );
+        yield* Effect.promise(() => waitReady);
+
+        // GP -> P settles while P -> C stays active (and P is NOT bound): GP's stream closes, P's stays open!
+        currentAncestors = [
+          { threadId: parentThread, active: true },
+          { threadId: gpThread, active: false },
+        ];
+        yield* Queue.offer(lifecycleEvents, {
+          sequence: 1,
+          commandId: null,
+          event: {
+            id: EventId.make("ev:gp-settle"),
+            threadId: gpThread,
+            occurredAt: now,
+            type: "subagent.updated",
+            payload: {
+              id: NodeId.make("node:gp-p"),
+              threadId: gpThread,
+              runId: null,
+              parentNodeId: NodeId.make("node:gp-root"),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: null,
+              childThreadId: parentThread,
+              nativeTaskRef: null,
+              prompt: "p",
+              title: "p",
+              model: null,
+              status: "completed",
+              result: "done",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+        yield* Effect.promise(() => gpLogs.closed);
+        // Subsequent request to GP is refused while P remains accessible AND pWait stays open.
+        expect((yield* sendUnixHttp(sock, "GET", `/v1.47/containers/${gpCtrId}/json`)).status).toBe(
+          403,
+        );
+        expect(
+          (yield* sendUnixHttp(sock, "GET", `/v1.47/containers/${parentCtrId}/json`)).status,
+        ).toBe(200);
+        expect(pWait.isClosed()).toBe(false);
+
+        // Now P -> C transitions to `status: "idle"`: `wait` stream on P closes reactively!
+        currentAncestors = [
+          { threadId: parentThread, active: false },
+          { threadId: gpThread, active: false },
+        ];
+        yield* Queue.offer(lifecycleEvents, {
+          sequence: 2,
+          commandId: null,
+          event: {
+            id: EventId.make("ev:p-idle"),
+            threadId: parentThread,
+            occurredAt: now,
+            type: "subagent.updated",
+            payload: {
+              id: NodeId.make("node:p-c"),
+              threadId: parentThread,
+              runId: null,
+              parentNodeId: NodeId.make("node:p-root"),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: null,
+              childThreadId: childThread,
+              nativeTaskRef: null,
+              prompt: "c",
+              title: "c",
+              model: null,
+              status: "idle",
+              result: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          },
+        });
+        yield* Effect.promise(() => pWait.closed);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "closes pre-registered streams before forwarding on concurrent settlement and tears down /events on thread.archived",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const parentCtrId = "dd01".padEnd(64, "0");
+        const lifecycleEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+        const now = DateTime.makeUnsafe("2026-12-20T12:00:00Z");
+        const inRefresh = yield* Deferred.make<void>();
+        const releaseRefresh = yield* Deferred.make<void>();
+        const refreshDone = yield* Deferred.make<void>();
+        let markEventsReady: () => void = () => undefined;
+        const eventsReady = new Promise<void>((resolve) => {
+          markEventsReady = resolve;
+        });
+        let engineLogHits = 0;
+
+        yield* listenUnix(enginePath, (socket) => {
+          socket.once("data", (chunk) => {
+            const first = chunk.toString("latin1").split("\r\n")[0] ?? "";
+            if (first.includes("/logs")) engineLogHits += 1;
+            socket.write(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            if (first.includes("/events")) markEventsReady();
+          });
+        });
+
+        const threads = new Map<ThreadId, StubThreadShell>([
+          [
+            childThread,
+            {
+              projectId,
+              worktreePath: "/work/c",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: parentThread,
+                rootThreadId: parentThread,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+        ]);
+
+        // Call 1 (sessionFor) returns active; Call 2 (refreshStandpoint inside streaming) pauses
+        // after conn is registered in bound.streams and returns the stale active snapshot;
+        // Call 3+ (reactor teardown) observes inactive.
+        let calls = 0;
+        let mode: "race" | "events-active" | "inactive" = "race";
+        const engine = fakeEngine(
+          (_op, method, path) =>
+            Effect.sync(() =>
+              method === "GET" && path === `/containers/${parentCtrId}/json`
+                ? {
+                    status: 200,
+                    body: {
+                      Id: parentCtrId,
+                      Name: "/p-ctr",
+                      Created: "2026-12-20T00:00:00Z",
+                      HostConfig: {},
+                      NetworkSettings: { Networks: {} },
+                      Mounts: [],
+                    },
+                  }
+                : { status: 404, body: { message: "not found" } },
+            ),
+          enginePath,
+        );
+
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          threads,
+          ancestors: () =>
+            Effect.gen(function* () {
+              if (mode === "events-active") return [{ threadId: parentThread, active: true }];
+              if (mode === "inactive") return [{ threadId: parentThread, active: false }];
+              calls += 1;
+              if (calls === 1) return [{ threadId: parentThread, active: true }];
+              if (calls === 2) {
+                yield* Deferred.succeed(inRefresh, undefined);
+                yield* Deferred.await(releaseRefresh);
+                yield* Deferred.succeed(refreshDone, undefined);
+                return [{ threadId: parentThread, active: true }];
+              }
+              return [{ threadId: parentThread, active: false }];
+            }),
+          events: Stream.fromQueue(lifecycleEvents),
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        yield* resources.record(makeRow("container", parentCtrId, parentThread));
+
+        const binding = yield* proxy.hold(childThread, "session:child");
+        const sock = binding!.socketPath;
+
+        // Start logs -f; it registers in bound.streams, then pauses in refreshStandpoint.
+        const raceClient = NodeNet.connect(sock);
+        yield* Effect.addFinalizer(() => Effect.sync(() => raceClient.destroy()));
+        const raceClosed = new Promise<void>((resolve) => {
+          raceClient.once("close", resolve);
+          raceClient.once("error", () => resolve());
+        });
+        raceClient.resume();
+        raceClient.write(
+          `GET /v1.47/containers/${parentCtrId}/logs?follow=1 HTTP/1.1\r\nHost: docker\r\n\r\n`,
+        );
+        yield* Deferred.await(inRefresh);
+
+        // Settlement event arrives BEFORE refreshStandpoint finishes and before forward connects.
+        yield* Queue.offer(lifecycleEvents, {
+          sequence: 1,
+          commandId: null,
+          event: {
+            id: EventId.make("ev:race-settle"),
+            threadId: parentThread,
+            occurredAt: now,
+            type: "subagent.updated",
+            payload: {
+              id: NodeId.make("node:race"),
+              threadId: parentThread,
+              runId: null,
+              parentNodeId: NodeId.make("node:race-root"),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: null,
+              childThreadId: childThread,
+              nativeTaskRef: null,
+              prompt: "c",
+              title: "c",
+              model: null,
+              status: "completed",
+              result: "done",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+        yield* Effect.promise(() => raceClosed);
+        yield* Deferred.succeed(releaseRefresh, undefined);
+        yield* Deferred.await(refreshDone);
+        // Perform a synchronous round-trip after refreshDone so any scheduled forward attempt has run.
+        expect(
+          (yield* sendUnixHttp(sock, "GET", `/v1.47/containers/${parentCtrId}/json`)).status,
+        ).toBe(403);
+        // Pre-registered teardown destroyed the socket so zero bytes ever reached the engine.
+        expect(engineLogHits).toBe(0);
+
+        // Open `/events` while active, then emit `thread.archived` on parent -> `/events` closes.
+        mode = "events-active";
+        const eventsClient = NodeNet.connect(sock);
+        yield* Effect.addFinalizer(() => Effect.sync(() => eventsClient.destroy()));
+        const eventsClosed = new Promise<void>((resolve) => {
+          eventsClient.once("close", resolve);
+          eventsClient.once("error", () => resolve());
+        });
+        eventsClient.resume();
+        eventsClient.write("GET /v1.47/events HTTP/1.1\r\nHost: docker\r\n\r\n");
+        yield* Effect.promise(() => eventsReady);
+
+        mode = "inactive";
+        yield* Queue.offer(lifecycleEvents, {
+          sequence: 2,
+          commandId: null,
+          event: {
+            id: EventId.make("ev:parent-archived"),
+            threadId: parentThread,
+            occurredAt: now,
+            type: "thread.archived",
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: parentThread,
+              projectId,
+              title: "parent",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5.4",
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: parentThread,
+                relationshipToParent: null,
+              },
+              forkedFrom: null,
+              lastVisitedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              archivedAt: now,
+              pinnedAt: null,
+              pinOrderKey: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              autoSettleDisabledAt: null,
+              createdAt: now,
+              updatedAt: now,
+              deletedAt: null,
+            },
+          },
+        });
+        yield* Effect.promise(() => eventsClosed);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "re-inspects the root container by ID after an approval wait and catches newly attached networks",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const parentCtrId = "ee01".padEnd(64, "0");
+        const userNetId = "ee02".padEnd(64, "0");
+        let attachedUserNet = false;
+        let forwardedExec = 0;
+
+        yield* listenUnix(enginePath, (socket) => {
+          socket.once("data", () => {
+            forwardedExec += 1;
+            const payload = JSON.stringify({ Id: "exec-should-not-happen" });
+            socket.end(
+              `HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\n\r\n${payload}`,
+            );
+          });
+        });
+
+        const threads = new Map<ThreadId, StubThreadShell>([
+          [
+            childThread,
+            {
+              projectId,
+              worktreePath: "/work/c",
+              runtimeMode: "approval-required",
+              lineage: {
+                parentThreadId: parentThread,
+                rootThreadId: parentThread,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+        ]);
+
+        const engine = fakeEngine(
+          (_op, method, path) =>
+            Effect.sync(() => {
+              if (method === "GET" && path === `/containers/${parentCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: parentCtrId,
+                    Name: "/parent-priv-mutated",
+                    Created: "2026-12-20T00:00:00Z",
+                    HostConfig: { Privileged: true },
+                    NetworkSettings: {
+                      Networks: attachedUserNet ? { "user-net": { NetworkID: userNetId } } : {},
+                    },
+                    Mounts: [],
+                  },
+                };
+              }
+              return { status: 404, body: { message: "not found" } };
+            }),
+          enginePath,
+          [],
+          { networks: [{ Id: userNetId, Name: "user-net", Driver: "bridge" }] },
+        );
+
+        const asks: Array<string> = [];
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          threads,
+          ancestors: () => Effect.succeed([{ threadId: parentThread, active: true }]),
+          ask: (input) =>
+            Effect.sync(() => {
+              asks.push(input.detail.operation);
+              // While the first policy approval waits, the container joins a user-owned network.
+              if (asks.length === 1) {
+                attachedUserNet = true;
+                return { kind: "allowed", answer: "allowOnce" } as const;
+              }
+              return { kind: "refused", message: "Noli: you declined." } as const;
+            }),
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        yield* resources.record(makeRow("container", parentCtrId, parentThread));
+
+        const binding = yield* proxy.hold(childThread, "session:child");
+        const res = yield* sendUnixHttp(
+          binding!.socketPath,
+          "POST",
+          `/v1.47/containers/${parentCtrId}/exec`,
+          { Cmd: ["id"] },
+        );
+        expect(res.status).toBe(403);
+        // Second prompt proves post-wait re-inspection saw the newly attached user-net before forwarding.
+        expect(asks).toHaveLength(2);
+        expect(forwardedExec).toBe(0);
+      }).pipe(Effect.scoped),
+  );
+});
+
+it.layer(NodeServices.layer)("DockerProxy teardown backoff", (it) => {
+  it.effect(
+    "backs off exponentially when EventSink.stream fails repeatedly after latestSequence succeeds",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-docker-proxy-",
+        });
+        let attempts = 0;
+        const firstAttempt = yield* Deferred.make<void>();
+        const secondAttempt = yield* Deferred.make<void>();
+        const thirdAttempt = yield* Deferred.make<void>();
+
+        yield* buildProxy(runtimeDir, {
+          eventStream: () =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                attempts += 1;
+                if (attempts === 1) yield* Deferred.succeed(firstAttempt, undefined);
+                if (attempts === 2) yield* Deferred.succeed(secondAttempt, undefined);
+                if (attempts === 3) yield* Deferred.succeed(thirdAttempt, undefined);
+                return Stream.fail(
+                  new EventSink.EventSinkStreamError({ cause: new Error("stream dropped") }),
+                );
+              }),
+            ),
+        });
+
+        yield* Deferred.await(firstAttempt);
+        yield* Effect.yieldNow;
+        // First retry waits 1s.
+        yield* TestClock.adjust("999 millis");
+        expect(attempts).toBe(1);
+        yield* TestClock.adjust("1 millis");
+        yield* Deferred.await(secondAttempt);
+        yield* Effect.yieldNow;
+        expect(attempts).toBe(2);
+
+        // Second retry backs off to 2s (NOT reset to 1s after latestSequence succeeded).
+        yield* TestClock.adjust("1999 millis");
+        expect(attempts).toBe(2);
+        yield* TestClock.adjust("1 millis");
+        yield* Deferred.await(thirdAttempt);
+        expect(attempts).toBe(3);
+      }).pipe(Effect.scoped),
   );
 });

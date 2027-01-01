@@ -88,4 +88,51 @@ describe("dockerContainerUses", () => {
     expect(networks("windows")).toEqual([]);
     expect(networks("linux")).toEqual([{ id: "n0", name: "nat" }]);
   });
+
+  it("reads UsernsMode, HostConfig.Links, name-only networks, and NetworkMode only when Networks is empty", () => {
+    expect(
+      dockerContainerUses({
+        NetworkSettings: { Networks: { parent_net: { NetworkID: "" } } },
+        HostConfig: {
+          UsernsMode: "container:userns-owner",
+          Links: ["/db:database", "cache:redis"],
+        },
+      }),
+    ).toEqual({
+      volumes: [],
+      networks: [{ id: "", name: "parent_net" }],
+      containers: ["userns-owner", "db", "cache"],
+    });
+
+    // Empty Networks falls back to non-built-in HostConfig.NetworkMode.
+    expect(
+      dockerContainerUses({
+        NetworkSettings: { Networks: {} },
+        HostConfig: { NetworkMode: "custom_net" },
+      }).networks,
+    ).toEqual([{ id: "", name: "custom_net" }]);
+
+    // Once Networks is populated (even only with bridge after disconnect), NetworkMode is ignored.
+    expect(
+      dockerContainerUses({
+        NetworkSettings: { Networks: { bridge: { NetworkID: "b0" } } },
+        HostConfig: { NetworkMode: "disconnected_parent_net" },
+      }).networks,
+    ).toEqual([]);
+
+    // Built-in modes, container: targets, and Windows nat never appear as networks.
+    expect(
+      dockerContainerUses({
+        Platform: "windows",
+        NetworkSettings: {},
+        HostConfig: { NetworkMode: "nat" },
+      }).networks,
+    ).toEqual([]);
+    expect(
+      dockerContainerUses({
+        NetworkSettings: {},
+        HostConfig: { NetworkMode: "container:sidecar" },
+      }),
+    ).toEqual({ volumes: [], networks: [], containers: ["sidecar"] });
+  });
 });
