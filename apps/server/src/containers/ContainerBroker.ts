@@ -238,15 +238,17 @@ const make = Effect.gen(function* () {
 
     for (const candidate of candidates) {
       const ok = yield* Effect.promise(() =>
-        NodeFSP.access(candidate, accessMode)
-          .then(() => true)
+        NodeFSP.stat(candidate)
+          .then((st) =>
+            st.isFile() ? NodeFSP.access(candidate, accessMode).then(() => true) : false,
+          )
           .catch(() => false),
       );
       if (ok) return candidate;
     }
     return yield* new ContainerEngineUnavailable({
       reason:
-        "Executable noli-container-broker binary was not found. Build or stage noli-container-broker (or set NOLI_CONTAINER_BROKER_BIN).",
+        "Executable noli-container-broker binary was not found. Run `node containers/stage-broker.ts` (or set NOLI_CONTAINER_BROKER_BIN).",
     });
   });
 

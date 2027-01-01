@@ -200,14 +200,14 @@ const make = Effect.gen(function* () {
 
     for (const candidate of candidates) {
       const exists = yield* Effect.promise(() =>
-        NodeFSP.access(candidate)
-          .then(() => true)
+        NodeFSP.stat(candidate)
+          .then((st) => st.isFile())
           .catch(() => false),
       );
       if (exists) return candidate;
     }
     return yield* new ContainerEngineUnavailable({
-      reason: `Linux noli-bridge binary (${arch}) was not found. Build or stage noli-bridge-linux-${arch} (or set NOLI_CONTAINER_BRIDGE_BIN).`,
+      reason: `Linux noli-bridge binary (${arch}) was not found. Run \`node containers/stage-broker.ts\` (or set NOLI_CONTAINER_BRIDGE_BIN).`,
     });
   });
 
