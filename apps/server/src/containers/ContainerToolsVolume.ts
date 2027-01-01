@@ -186,13 +186,16 @@ const make = Effect.gen(function* () {
   });
 
   const resolveBridgeBinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
+    const bridgeFile = `noli-bridge-linux-${arch}`;
     const candidates = [
       env[`NOLI_CONTAINER_BRIDGE_BIN_${arch.toUpperCase()}`]?.trim(),
       env.NOLI_CONTAINER_BRIDGE_BIN?.trim(),
       config.meshHelperPath
-        ? NodePath.join(NodePath.dirname(config.meshHelperPath), `noli-bridge-linux-${arch}`)
+        ? NodePath.join(NodePath.dirname(config.meshHelperPath), bridgeFile)
         : undefined,
-      NodePath.join(config.stateDir, "bin", `noli-bridge-linux-${arch}`),
+      NodePath.join(config.stateDir, "bin", bridgeFile),
+      NodePath.resolve(import.meta.dirname, "../../../containers/staged", bridgeFile),
+      NodePath.resolve(import.meta.dirname, "../../../../containers/staged", bridgeFile),
     ].filter((value): value is string => Boolean(value));
 
     for (const candidate of candidates) {

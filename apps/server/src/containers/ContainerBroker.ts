@@ -232,6 +232,8 @@ const make = Effect.gen(function* () {
         ? NodePath.join(NodePath.dirname(config.meshHelperPath), exeName)
         : undefined,
       NodePath.join(config.stateDir, "bin", exeName),
+      NodePath.resolve(import.meta.dirname, "../../../containers/staged", exeName),
+      NodePath.resolve(import.meta.dirname, "../../../../containers/staged", exeName),
     ].filter((value): value is string => Boolean(value));
 
     for (const candidate of candidates) {
