@@ -9,6 +9,8 @@ import {
   type UsageTokenTotals,
 } from "@noli/contracts/usage";
 
+import { withoutContextSize } from "./modelFamilies.ts";
+
 export interface EnvironmentUsage {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -260,6 +262,13 @@ export function canonicalUsageBucketModel(
   bucket: Pick<UsageBucket, "provider" | "model">,
   summary?: Pick<UsageSummary, "antigravityModelsCanonical"> | null,
 ): string {
+  return withoutContextSize(reportedUsageModel(bucket, summary));
+}
+
+function reportedUsageModel(
+  bucket: Pick<UsageBucket, "provider" | "model">,
+  summary?: Pick<UsageSummary, "antigravityModelsCanonical"> | null,
+): string {
   return bucket.provider === "antigravity" && summary?.antigravityModelsCanonical !== true
     ? canonicalAntigravityUsageModel(bucket.model)
     : bucket.model;
@@ -273,7 +282,8 @@ function bucketKey(
     bucket.day,
     bucket.hourStart ?? null,
     bucket.provider,
-    canonicalUsageBucketModel(bucket, summary),
+    // With its context size: a scan that has one size of a model is still missing another.
+    reportedUsageModel(bucket, summary),
   ]);
 }
 

@@ -11,7 +11,11 @@ import {
   GoogleIcon,
   OpenAI,
 } from "../Icons";
-import { modelMakerIcon } from "./modelMakerIcon";
+import {
+  CLAUDE_ICON,
+  GENERIC_MODEL_ICON,
+  modelMakerIcon,
+} from "@noli/client-runtime/model-maker-icon";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 const mount = async (driver: string, model?: string) => {
@@ -41,10 +45,16 @@ describe("ProviderInstanceIcon", () => {
     await using _provider = provider.screen;
     expect(provider.paths).not.toContain(mark("mistral-5-nano"));
 
-    // A maker without a mark here keeps the provider's logo.
-    const other = await mount("opencode", "claude-opus-5-6");
-    await using _other = other.screen;
-    expect(other.paths).toEqual(provider.paths);
+    const closed = await mount("opencode", "claude-opus-5-6");
+    await using _closed = closed.screen;
+    expect(closed.paths).toEqual(CLAUDE_ICON.paths.map((path) => path.d));
+
+    // OpenCode's logo would pass for the maker's, whether the family is known or not.
+    for (const model of ["mythomax-l2-13b", "other-model-9"]) {
+      const other = await mount("opencode", model);
+      await using _other = other.screen;
+      expect(other.paths).toEqual(GENERIC_MODEL_ICON.paths.map((path) => path.d));
+    }
   });
 
   it("shows the agent's own icon, and the company's logo where it stands for an account", async () => {

@@ -167,11 +167,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       ? undefined
       : selectedInstanceOptions[0]);
   const triggerTitle = selectedModel
-    ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
+    ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind, { keepContextSize: true })
     : props.model === ANTIGRAVITY_DEFAULT_MODEL
       ? gt`Choose model`
       : props.model
-        ? formatModelSlugName(props.model)
+        ? formatModelSlugName(props.model, { keepContextSize: true })
         : gt`Choose model`;
   const withUnavailable = (model: string, isUnavailable: boolean | undefined) =>
     isUnavailable ? gt`${{ model }} (Unavailable)` : model;
@@ -261,11 +261,14 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       ...selection,
       entry,
       label: model
-        ? withUnavailable(getTriggerDisplayModelName(model, entry?.driverKind), model.isUnavailable)
-        : formatModelSlugName(selection.model),
+        ? withUnavailable(
+            getTriggerDisplayModelName(model, entry?.driverKind, { keepContextSize: true }),
+            model.isUnavailable,
+          )
+        : formatModelSlugName(selection.model, { keepContextSize: true }),
       fullLabel: model
         ? withUnavailable(getDisplayModelName(model), model.isUnavailable)
-        : formatModelSlugName(selection.model),
+        : formatModelSlugName(selection.model, { keepContextSize: true }),
     };
   });
   const multipleLabel = selectedEntries

@@ -2,6 +2,7 @@ import type { UsageModelPriceOverride } from "@noli/contracts/settings";
 import type { UsageCategoryCost, UsageCostSource, UsageTokenTotals } from "@noli/contracts/usage";
 
 import type { UsageRecord, UsageSpeed } from "@noli/provider-core/server/usage";
+import { withoutContextSize } from "@noli/shared/model";
 
 export interface TokenRates {
   readonly inputCostPerToken: number;
@@ -490,7 +491,7 @@ function resolveRate(table: RateTable, model: string): ModelRate | null {
   const key = stripVariantSuffix(normalizeRateKey(model));
   const bareName = bareModelName(key);
   if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) return null;
-  return table.get(key) ?? null;
+  return table.get(key) ?? table.get(withoutContextSize(key)) ?? null;
 }
 
 export type PricedRecord = Pick<
@@ -554,6 +555,7 @@ export function priceUsageWithCacheSavings(
   const { model, totals, reportedCostUsd } = record;
   const override =
     overrides?.get(model.trim()) ??
+    overrides?.get(withoutContextSize(model.trim())) ??
     (record.provider === "antigravity" && record.rateModel !== undefined
       ? overrides?.get(record.rateModel.trim())
       : undefined);

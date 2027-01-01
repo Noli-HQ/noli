@@ -107,7 +107,7 @@ export function ComposerPlanningModel({
   const label = selection
     ? model
       ? getDisplayModelName(model)
-      : formatModelSlugName(shown.model)
+      : formatModelSlugName(shown.model, { keepContextSize: true })
     : threadLabel;
   const detail = selection && entry ? [entry.displayName, label].join(" · ") : label;
   const triggerRef = useRef<HTMLButtonElement>(null);

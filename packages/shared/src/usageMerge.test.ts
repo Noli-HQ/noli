@@ -445,6 +445,61 @@ describe("mergeUsage", () => {
       ).toEqual([{ provider: "antigravity", model: "my-custom-high", costUsd: 42 }]);
     });
 
+    it("adds up an open model served at several context sizes, and keeps other makers' apart", () => {
+      const claude = { provider: "claude", model: "claude-opus-5-5[1m]", costUsd: 4 } as const;
+      const merged = mergeUsage(
+        [
+          environment(
+            "env-a",
+            summary(
+              [
+                bucket({ provider: "opencode", model: "mistral-5-nano", costUsd: 1 }),
+                bucket({ provider: "opencode", model: "mistral-5-nano-256k", costUsd: 2 }),
+                bucket(claude),
+              ],
+              [
+                { provider: "opencode", hostId: "a", homePath: "/opencode" },
+                { provider: "claude", hostId: "a", homePath: "/claude" },
+              ],
+            ),
+          ),
+        ],
+        USAGE_CONTRACT_VERSION,
+      );
+
+      expect(
+        merged.models.map(({ provider, model, costUsd }) => ({ provider, model, costUsd })),
+      ).toEqual([claude, { provider: "opencode", model: "mistral-5-nano", costUsd: 3 }]);
+    });
+
+    it("keeps a context size that only a newer partial scan has", () => {
+      const source = { provider: "opencode", hostId: "a", homePath: "/opencode" } as const;
+      const scan = (readAt: string, status: "ok" | "partial", models: readonly string[]) => {
+        const base = summary(
+          models.map((model) => bucket({ provider: "opencode", model, costUsd: 1 })),
+          [source],
+        );
+        return {
+          ...base,
+          readAt,
+          sources: base.sources.map((entry) => ({ ...entry, status })),
+        };
+      };
+      const merged = mergeUsage(
+        [
+          environment("full", scan("2026-08-07T00:00:00.000Z", "ok", ["mistral-5-nano"])),
+          environment(
+            "partial",
+            scan("2026-08-07T01:00:00.000Z", "partial", ["mistral-5-nano", "mistral-5-nano-256k"]),
+          ),
+        ],
+        USAGE_CONTRACT_VERSION,
+      );
+      expect(merged.models.map(({ model, costUsd }) => ({ model, costUsd }))).toEqual([
+        { model: "mistral-5-nano", costUsd: 2 },
+      ]);
+    });
+
     it("condenses Antigravity variants under their base model and keeps Antigravity Claude separate from Claude Code", () => {
       const merged = mergeUsage(
         [

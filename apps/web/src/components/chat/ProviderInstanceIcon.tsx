@@ -1,5 +1,6 @@
 import { type CSSProperties, memo } from "react";
 
+import { GENERIC_MODEL_ICON, INK, modelIcon } from "@noli/client-runtime/model-maker-icon";
 import {
   normalizeProviderAccentColor,
   providerAccentForegroundColor,
@@ -23,7 +24,6 @@ import {
 
 import { cn } from "~/lib/utils";
 import { providerClients } from "../settings/providerDriverMeta";
-import { modelMakerIcon } from "./modelMakerIcon";
 import { ProviderPackageIcon } from "./ProviderPackageIcon";
 import {
   AcpRegistryAgentIcon,
@@ -64,10 +64,12 @@ const BUNDLED_LOGO_COLOR_BY_PROVIDER: Partial<Record<ProviderDriverKind, string>
   [ProviderDriverKind.make("antigravity")]: "#5b87bf",
 };
 
-/** The logo's own color, or null for logos that swap between black and white per theme. */
+/** The logo's own color, or null for one without: black and white logos and the generic icon. */
 export function providerLogoColor(driverKind: ProviderDriverKind, model?: string): string | null {
-  const makerFill = modelMakerIcon(model)?.fill;
-  if (makerFill) return makerFill.light;
+  const makerFill = modelIcon(model, driverKind)?.fill;
+  if (makerFill) {
+    return makerFill === INK || makerFill === GENERIC_MODEL_ICON.fill ? null : makerFill.light;
+  }
   const fill = providerClients.get(driverKind)?.icon?.fill;
   if (fill) return fill.light === fill.dark ? fill.light : null;
   return BUNDLED_LOGO_COLOR_BY_PROVIDER[driverKind] ?? null;
@@ -80,7 +82,7 @@ export function providerTextColor(
   readonly className?: string;
   readonly style?: CSSProperties;
 } {
-  const icon = modelMakerIcon(model) ?? providerClients.get(driverKind)?.icon;
+  const icon = modelIcon(model, driverKind) ?? providerClients.get(driverKind)?.icon;
   if (icon) {
     return {
       className: "text-(--icon-light) dark:text-(--icon-dark)",
@@ -113,8 +115,8 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
    */
   standsFor?: "agent" | "account";
   /**
-   * The id of the model this icon stands for. Its maker's logo replaces the provider's, where the
-   * maker has one here. Leave it out where the icon stands for the provider itself.
+   * The id of the model this icon stands for. Its maker's logo replaces the provider's. Without one
+   * here, a generic icon replaces a provider that runs any maker's models. Leave it out where the icon stands for the provider itself.
    */
   model?: string | undefined;
   accentColor?: string | undefined;
@@ -139,7 +141,8 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     (props.standsFor === "account" ? COMPANY_ICON_BY_PROVIDER[props.driverKind] : undefined) ??
     PROVIDER_ICON_BY_PROVIDER[props.driverKind] ??
     null;
-  const makerIcon = props.standsFor === "account" ? undefined : modelMakerIcon(props.model);
+  const makerIcon =
+    props.standsFor === "account" ? undefined : modelIcon(props.model, props.driverKind);
   const packageIcon = makerIcon ?? providerClients.get(props.driverKind)?.icon;
   const indicatorBackground = props.indicatorBackground ?? "var(--card)";
   const accentColor = normalizeProviderAccentColor(props.accentColor);

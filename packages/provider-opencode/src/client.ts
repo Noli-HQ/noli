@@ -12,7 +12,11 @@ export const openCodeClient = defineProviderClient({
     viewBox: "0 0 32 40",
     fill: { light: "#211E1E", dark: "#F1ECEC" },
     paths: [
-      { d: "M24 32H8V16H24V32Z", fill: { light: "#CFCECD", dark: "#4B4646" } },
+      {
+        d: "M24 32H8V16H24V32Z",
+        fill: { light: "#CFCECD", dark: "#4B4646" },
+        hiddenInOneColor: true,
+      },
       { d: "M24 8H8V32H24V8ZM32 40H0V0H32V40Z" },
     ],
   },
