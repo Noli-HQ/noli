@@ -7,9 +7,9 @@ name: checks
 
 on:
   push:
-    branches: [staging]
+    branches: [staging, containers]
   pull_request:
-    branches: [staging]
+    branches: [staging, containers]
 
 permissions:
   contents: read
