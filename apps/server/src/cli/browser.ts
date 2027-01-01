@@ -80,10 +80,14 @@ export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
       )
       .pipe(Effect.orElseSucceed(() => ""));
     const fields = entry.trim().split(":");
-    const parsed = fields.length >= 6 && fields[0] === env.SUDO_USER ? fields[5] : undefined;
-    if (parsed && path.isAbsolute(parsed)) sudoHome = parsed;
-    if (identity.isCanary && sudoHome === undefined) {
-      return yield* new CanarySudoUserHomeLookupError({ sudoUser: env.SUDO_USER });
+    if (identity.isCanary) {
+      const parsed = fields.length >= 6 && fields[0] === env.SUDO_USER ? fields[5] : undefined;
+      if (parsed && path.isAbsolute(parsed)) sudoHome = parsed;
+      if (sudoHome === undefined) {
+        return yield* new CanarySudoUserHomeLookupError({ sudoUser: env.SUDO_USER });
+      }
+    } else if (fields[5]) {
+      sudoHome = fields[5];
     }
   }
   if (raw !== undefined) {

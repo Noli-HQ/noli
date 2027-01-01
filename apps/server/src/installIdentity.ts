@@ -5,10 +5,9 @@ import {
   resolveInstallIdentity,
 } from "@noli/shared/installIdentity";
 import * as HostProcess from "@noli/shared/HostProcess";
+import { resolveCanonicalPathEffect } from "@noli/shared/symlink";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as CliError from "effect/cli/CliError";
@@ -26,6 +25,7 @@ export class CanaryDefaultHomeCollisionError extends Schema.TaggedError<CanaryDe
   {
     baseDir: Schema.String,
     defaultStandardHome: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
@@ -36,27 +36,6 @@ export class CanaryDefaultHomeCollisionError extends Schema.TaggedError<CanaryDe
     return this.message;
   }
 }
-
-const resolveCanonicalPathEffect = Effect.fn("installIdentity.resolveCanonicalPath")(function* (
-  targetPath: string,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  let current = path.resolve(targetPath);
-  const tail: Array<string> = [];
-  for (;;) {
-    const resolved = yield* fs.realPath(current).pipe(Effect.option);
-    if (Option.isSome(resolved)) {
-      return tail.length === 0 ? resolved.value : path.join(resolved.value, ...tail.reverse());
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return tail.length === 0 ? current : path.join(current, ...tail.reverse());
-    }
-    tail.push(path.basename(current));
-    current = parent;
-  }
-});
 
 /** Refuses Canary opening or writing inside Stable's default `~/.noli` home. */
 export const ensureCanaryNotUsingStandardHome = Effect.fn(
@@ -71,10 +50,20 @@ export const ensureCanaryNotUsingStandardHome = Effect.fn(
   const home = standardHomeOwner ?? (yield* HostProcess.HomeDirectory);
   const platform = yield* HostProcess.Platform;
   const defaultStandardHome = path.join(home, ".noli");
-  const [resolvedBase, resolvedStandard] = yield* Effect.all(
+  const resolved = yield* Effect.all(
     [resolveCanonicalPathEffect(baseDir), resolveCanonicalPathEffect(defaultStandardHome)],
     { concurrency: "unbounded" },
+  ).pipe(
+    Effect.mapError(
+      (cause) =>
+        new CanaryDefaultHomeCollisionError({
+          baseDir: path.resolve(baseDir),
+          defaultStandardHome,
+          cause,
+        }),
+    ),
   );
+  const [resolvedBase, resolvedStandard] = resolved;
   if (isPathWithinDirectory(resolvedBase, resolvedStandard, platform)) {
     return yield* new CanaryDefaultHomeCollisionError({
       baseDir: resolvedBase,

@@ -121,6 +121,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("headless insta
         encoding: "utf8",
       });
       expect(run.stdout.trim()).toBe("noli v1.2.0-canary.20261221.3");
+
+      // Malformed Canary-like versions do not route into Canary's isolated directories.
+      expect(install(await makePackage(root, "1.2-canary.20261221.1"), home).status).toBe(0);
+      expect(await NodeFSP.readlink(NodePath.join(canaryLib, "current"))).toBe(
+        "1.2.0-canary.20261221.3",
+      );
+      expect(await NodeFSP.readlink(NodePath.join(stableLib, "current"))).toBe(
+        "1.2-canary.20261221.1",
+      );
     } finally {
       await NodeFSP.rm(root, { recursive: true, force: true });
     }

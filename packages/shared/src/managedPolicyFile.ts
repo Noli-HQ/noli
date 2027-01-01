@@ -15,7 +15,6 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as Jwk from "effect/jose/Jwk";
 import * as Jwt from "effect/jose/Jwt";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Runtime from "effect/Runtime";
@@ -28,6 +27,7 @@ import { writeFileStringAtomically } from "./atomicWrite.ts";
 import * as HostProcess from "./HostProcess.ts";
 import { redactConfiguredUrl, redactingEveryUrlParam } from "./httpObservability.ts";
 import { isPathWithinDirectory } from "./installIdentity.ts";
+import { resolveCanonicalPathEffect } from "./symlink.ts";
 
 export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFileError>()(
   "ManagedPolicyFileError",
@@ -131,27 +131,6 @@ type RemotePolicyCheck = (
   document: ManagedPolicyDocument,
 ) => Effect.Effect<unknown, ManagedPolicyFileError>;
 
-const resolveCanonicalPathEffect = Effect.fn("managedPolicyFile.resolveCanonicalPath")(function* (
-  targetPath: string,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  let current = path.resolve(targetPath);
-  const tail: Array<string> = [];
-  for (;;) {
-    const resolved = yield* fs.realPath(current).pipe(Effect.option);
-    if (Option.isSome(resolved)) {
-      return tail.length === 0 ? resolved.value : path.join(resolved.value, ...tail.reverse());
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return tail.length === 0 ? current : path.join(current, ...tail.reverse());
-    }
-    tail.push(path.basename(current));
-    current = parent;
-  }
-});
-
 /** Prevents Canary remote-policy caching from reading or overwriting Stable's `~/.noli` cache. */
 const isCanaryCachePathSafe = Effect.fn("managedPolicyFile.isCanaryCachePathSafe")(function* (
   savedPath: string,
@@ -162,11 +141,16 @@ const isCanaryCachePathSafe = Effect.fn("managedPolicyFile.isCanaryCachePathSafe
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const standardHome = path.join(homeDir, ".noli");
-  const [resolvedSaved, resolvedStandard] = yield* Effect.all(
+  return yield* Effect.all(
     [resolveCanonicalPathEffect(savedPath), resolveCanonicalPathEffect(standardHome)],
     { concurrency: "unbounded" },
+  ).pipe(
+    Effect.map(
+      ([resolvedSaved, resolvedStandard]) =>
+        !isPathWithinDirectory(resolvedSaved, resolvedStandard, platform),
+    ),
+    Effect.orElseSucceed(() => false),
   );
-  return !isPathWithinDirectory(resolvedSaved, resolvedStandard, platform);
 });
 
 /**
@@ -254,6 +238,10 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
         installed
           ? Effect.gen(function* () {
               if (!(yield* isCanaryCachePathSafe(savedPath, homeDir, homeDirName))) {
+                yield* Effect.logWarning(
+                  "Refusing to read Canary managed policy cache because its path resolves inside ~/.noli.",
+                  { path: savedPath },
+                );
                 return yield* unusable(
                   "the Canary managed policy cache path resolves inside ~/.noli",
                 )(error.cause);

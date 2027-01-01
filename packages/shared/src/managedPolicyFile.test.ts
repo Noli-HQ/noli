@@ -554,6 +554,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("resolveRemotePol
 
         // Offline fallback refuses reading Stable's ~/.noli cache through the symlink.
         assert.equal(yield* runCanary(undefined), "refused");
+
+        // Even when ~/.noli-canary is a real directory, a dangling file symlink inside it
+        // pointing into ~/.noli must not create or overwrite a file in ~/.noli.
+        yield* fs.remove(canaryHome);
+        yield* fs.makeDirectory(canaryHome, { recursive: true });
+        const nonexistentStableCache = path.join(standardHome, "dangling-target.jwt");
+        yield* fs.symlink(nonexistentStableCache, path.join(canaryHome, "managed-policy.jwt"));
+        assert.deepEqual(yield* runCanary(updatedToken), updatedDoc);
+        assert.isFalse(yield* fs.exists(nonexistentStableCache));
+        assert.equal(yield* runCanary(undefined), "refused");
       }).pipe(Effect.scoped),
   );
 });

@@ -283,18 +283,21 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
       ".noli-canary",
     );
     expect(installScript).toContain("$HOME/.noli-canary/wsl-runtime");
+    expect(installScript).toContain('noli_refuse_standard_home "$runtime_lock"');
     expect(installScript).toContain('noli_refuse_standard_home "$runtime_root"');
     expect(installScript).toContain('noli_refuse_standard_home "$runtime_root/noli"');
     expect(installScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
 
     const pruneScript = buildWslRuntimePruneScript("sha256-canary", null, ".noli-canary");
     expect(pruneScript).toContain("$HOME/.noli-canary/wsl-runtime");
+    expect(pruneScript).toContain('noli_refuse_standard_home "$prune_lock"');
     expect(pruneScript).toContain('noli_refuse_standard_home "$candidate"');
+    expect(pruneScript).toContain('noli_refuse_standard_home "$candidate_lock"');
     expect(pruneScript).toContain('noli_refuse_standard_home "$scratch"');
     expect(pruneScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
 
-    // Executed test: a symlinked version directory or executable pointing into ~/.noli is refused
-    // before running `noli --version` or touching the selection marker.
+    // Executed test: symlinked runtime dirs, binaries, prune candidates, and lock files pointing
+    // into ~/.noli all fail closed with the Canary refusal message without running or truncating Stable data.
     const symlinkDirCheck = runShell(
       [
         "set -eu",
@@ -303,23 +306,50 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
         'home="$work/home"',
         'export HOME="$home"',
         'mkdir -p "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime"',
+        "printf 'STABLE_SENTINEL' > \"$home/.noli/sentinel\"",
         'printf \'#!/bin/sh\\ntouch "$HOME/.noli/RAN_STABLE"\\necho "noli v1.0.0"\\n\' > "$home/.noli/wsl-runtime/sha256-stable/noli"',
         'chmod +x "$home/.noli/wsl-runtime/sha256-stable/noli"',
         'sha256sum "$home/.noli/wsl-runtime/sha256-stable/noli" | cut -d " " -f 1 > "$home/.noli/wsl-runtime/sha256-stable/.noli-wsl-runtime-ready"',
+        "assert_refused() {",
+        '  case "$1" in *"Noli (Canary) refuses to touch the standard Noli home"*) ;; *) echo "missing refusal: $1" >&2; exit 40 ;; esac',
+        "}",
+        // 1. Symlinked install lock file must not truncate Stable's sentinel file.
+        'ln -s "$home/.noli/sentinel" "$home/.noli-canary/wsl-runtime/.sha256-canary.install.lock"',
+        `if err=$( (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>&1 ); then exit 30; fi`,
+        'assert_refused "$err"',
+        'test "$(cat "$home/.noli/sentinel")" = "STABLE_SENTINEL"',
+        'rm -f "$home/.noli-canary/wsl-runtime/.sha256-canary.install.lock"',
+        // 2. Symlinked runtime_root must fail before running `noli --version` or touching markers.
         'ln -s "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime/sha256-canary"',
-        `if (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>/dev/null; then exit 30; fi`,
+        `if err=$( (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>&1 ); then exit 31; fi`,
+        'assert_refused "$err"',
         'test ! -e "$home/.noli/RAN_STABLE"',
         'test ! -e "$home/.noli/wsl-runtime/sha256-stable/.noli-wsl-runtime-selected"',
-        // Also refuse when runtime_root is a real folder whose `noli` binary symlinks into ~/.noli.
+        // 3. Real runtime_root whose `noli` binary symlinks into ~/.noli fails before execution.
         'rm -f "$home/.noli-canary/wsl-runtime/sha256-canary"',
         'mkdir -p "$home/.noli-canary/wsl-runtime/sha256-canary"',
         'ln -s "$home/.noli/wsl-runtime/sha256-stable/noli" "$home/.noli-canary/wsl-runtime/sha256-canary/noli"',
         'cp "$home/.noli/wsl-runtime/sha256-stable/.noli-wsl-runtime-ready" "$home/.noli-canary/wsl-runtime/sha256-canary/.noli-wsl-runtime-ready"',
-        `if (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>/dev/null; then exit 31; fi`,
+        `if err=$( (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>&1 ); then exit 32; fi`,
+        'assert_refused "$err"',
         'test ! -e "$home/.noli/RAN_STABLE"',
-        // Also refuse pruning if a candidate symlink points into ~/.noli.
+        // 4. Symlinked prune lock file must not truncate Stable's sentinel file.
+        'ln -s "$home/.noli/sentinel" "$home/.noli-canary/wsl-runtime/.prune.lock"',
+        `if err=$( (${buildWslRuntimePruneScript("sha256-current", null, ".noli-canary")}) 2>&1 ); then exit 33; fi`,
+        'assert_refused "$err"',
+        'test "$(cat "$home/.noli/sentinel")" = "STABLE_SENTINEL"',
+        'rm -f "$home/.noli-canary/wsl-runtime/.prune.lock"',
+        // 5. Symlinked candidate lock file must not truncate Stable's sentinel file.
+        'mkdir -p "$home/.noli-canary/wsl-runtime/sha256-old"',
+        'ln -s "$home/.noli/sentinel" "$home/.noli-canary/wsl-runtime/.sha256-old.install.lock"',
+        `if err=$( (${buildWslRuntimePruneScript("sha256-current", null, ".noli-canary")}) 2>&1 ); then exit 34; fi`,
+        'assert_refused "$err"',
+        'test "$(cat "$home/.noli/sentinel")" = "STABLE_SENTINEL"',
+        'rm -rf "$home/.noli-canary/wsl-runtime/sha256-old" "$home/.noli-canary/wsl-runtime/.sha256-old.install.lock"',
+        // 6. Symlinked prune candidate pointing into ~/.noli fails without deleting ~/.noli.
         'ln -s "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime/sha256-linked-old"',
-        `if (${buildWslRuntimePruneScript("sha256-current", null, ".noli-canary")}) 2>/dev/null; then exit 32; fi`,
+        `if err=$( (${buildWslRuntimePruneScript("sha256-current", null, ".noli-canary")}) 2>&1 ); then exit 35; fi`,
+        'assert_refused "$err"',
         'test -d "$home/.noli/wsl-runtime/sha256-stable"',
       ].join("\n"),
     );

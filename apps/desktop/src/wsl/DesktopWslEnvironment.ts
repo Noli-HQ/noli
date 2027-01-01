@@ -423,6 +423,7 @@ export const buildWslRuntimeInstallScript = (
     'mkdir -p "$runtime_parent"',
     `runtime_lock="$runtime_parent/.${safeRuntimeId}.install.lock"`,
     "trap 'exit 1' HUP INT TERM",
+    ...(isCanary ? ['noli_refuse_standard_home "$runtime_lock"'] : []),
     'exec 9> "$runtime_lock"',
     "flock -x 9",
     ...(isCanary
@@ -519,6 +520,7 @@ export const buildWslRuntimePruneScript = (
     '[ -d "$runtime_parent" ] || exit 0',
     // Serialize pruning so backends cannot select and delete different previous caches.
     'prune_lock="$runtime_parent/.prune.lock"',
+    ...(isCanary ? ['noli_refuse_standard_home "$prune_lock"'] : []),
     'exec 8> "$prune_lock"',
     "flock -x 8",
     // Without /proc, retention cannot distinguish caches used by live backends.
@@ -544,6 +546,7 @@ export const buildWslRuntimePruneScript = (
     '  ! runtime_in_use "$candidate" || continue',
     "  candidate_name=${candidate##*/}",
     '  candidate_lock="$runtime_parent/.${candidate_name}.install.lock"',
+    ...(isCanary ? ['  noli_refuse_standard_home "$candidate_lock"'] : []),
     '  exec 9> "$candidate_lock"',
     "  flock -n 9 || continue",
     `  selected_marker="$candidate/${WSL_RUNTIME_SELECTED_MARKER}"`,
