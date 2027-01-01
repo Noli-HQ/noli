@@ -1078,7 +1078,116 @@ it.layer(NodeServices.layer)("DockerProxy sockets", (it) => {
       // A folder that doesn't exist yet is still inside the project.
       expect(yield* leads(`${project}/new/data`)).toBe(`${project}/new/data`);
       expect(yield* leads(`${project}/loop`)).toBe(`${project}/loop`);
+      // On macOS, Docker Desktop's `/host_mnt` prefix strips before symlink resolution.
+      const darwinLeads = (path: string) => Effect.promise(() => resolveNearest(path, true));
+      expect(yield* darwinLeads(`/host_mnt${project}/link`)).toBe(`${closed}/secret`);
+      expect(yield* darwinLeads(`/host_mnt${project}/new/data`)).toBe(`${project}/new/data`);
+      expect(yield* darwinLeads("/host_mnt")).toBe("/");
+      expect(yield* leads(`/host_mnt${project}/new/data`)).toBe(`/host_mnt${project}/new/data`);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "on macOS, a start recheck accepts Docker Desktop /host_mnt binds inside the worktree and still blocks escapes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-docker-darwin-" }),
+        );
+        const worktree = `${base}/worktree`;
+        const outside = `${base}/outside`;
+        const runtimeDir = `${base}/runtime`;
+        yield* fs.makeDirectory(`${worktree}/src`, { recursive: true });
+        yield* fs.makeDirectory(outside, { recursive: true });
+        yield* fs.makeDirectory(runtimeDir, { recursive: true });
+        yield* fs.symlink(outside, `${worktree}/escape`);
+
+        const goodId = "1111".padEnd(64, "0");
+        const goodMountId = "4444".padEnd(64, "0");
+        const escapeId = "2222".padEnd(64, "0");
+        const socketId = "3333".padEnd(64, "0");
+        const hostConfigsById: Readonly<Record<string, Record<string, unknown>>> = {
+          [goodId]: { Binds: [`/host_mnt${worktree}/src:/src:ro`] },
+          [goodMountId]: {
+            Mounts: [{ Type: "bind", Source: `/host_mnt${worktree}/src`, Target: "/src" }],
+          },
+          [escapeId]: { Binds: [`/host_mnt${worktree}/escape:/x`] },
+          [socketId]: { Binds: ["/host_mnt/var/run/docker.sock:/d.sock"] },
+        };
+        const sent: Array<string> = [];
+        const engine = fakeEngine((_operation, method, path) =>
+          Effect.sync(() => {
+            sent.push(`${method} ${path}`);
+            const inspect = /^\/containers\/([^/?]+)\/json$/.exec(path);
+            if (method === "GET" && inspect !== null) {
+              const id = inspect[1]!;
+              const hostConfig = hostConfigsById[id];
+              if (hostConfig !== undefined) {
+                return {
+                  status: 200,
+                  body: { Id: id, Name: `/${id.slice(0, 4)}`, HostConfig: hostConfig },
+                };
+              }
+            }
+            return { status: method === "POST" ? 204 : 404, body: null };
+          }),
+        );
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          worktreePath: worktree,
+          runtimeMode: "full-access",
+        });
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+        const resources = Context.get(context, DockerResources.DockerResources);
+        // Listed first, so inventory reconciliation doesn't drop the synthetic rows below.
+        yield* inventory.acquire;
+        yield* inventory.ready;
+        for (const [dockerId, bindRoots] of [
+          [goodId, []],
+          [goodMountId, []],
+          [escapeId, []],
+          // Grant `/` so only `/host_mnt` stripping + `isEngineSocket` can refuse `socketId`.
+          [socketId, ["/"]],
+        ] as const) {
+          yield* resources.record({
+            engineId: "engine-1",
+            kind: "container",
+            dockerId,
+            createdAtMs: 0,
+            owner: { kind: "thread", threadId: knownThread, projectId },
+            origin: "agent",
+            adopted: false,
+            shared: false,
+            keep: null,
+            stoppedBy: null,
+            removeAfterMs: null,
+            tags: [],
+            startChecked: false,
+            bindRoots: [...bindRoots],
+            intermediates: [],
+            updatedAtMs: 0,
+          });
+        }
+
+        expect(yield* proxy.containerAction("start", goodId, agent)).toBe("Started 1111.");
+        expect(yield* proxy.containerAction("start", goodMountId, agent)).toBe("Started 4444.");
+        expect(sent).toContain(`POST /containers/${goodId}/start`);
+        expect(sent).toContain(`POST /containers/${goodMountId}/start`);
+        expect((yield* Effect.exit(proxy.containerAction("start", escapeId, agent)))._tag).toBe(
+          "Failure",
+        );
+        expect((yield* Effect.exit(proxy.containerAction("start", socketId, agent)))._tag).toBe(
+          "Failure",
+        );
+        expect(sent).not.toContain(`POST /containers/${escapeId}/start`);
+        expect(sent).not.toContain(`POST /containers/${socketId}/start`);
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.HomeDirectory, "/Users/test-user"),
+        Effect.scoped,
+      ),
   );
 
   it.effect("a thread worktree replaced by a symlink is no bind root", () =>
