@@ -242,7 +242,7 @@ const startLocalBackend = Effect.gen(function* () {
     if (forwarded !== null) {
       if (!forwarded)
         yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
-          "Noli",
+          environment.identity.displayName,
           m(msg("Open Noli and paste the invite in Friends.")),
         );
       yield* (yield* ElectronApp.ElectronApp).quit;

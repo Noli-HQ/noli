@@ -385,12 +385,16 @@ export const buildWslRuntimeInstallScript = (
   homeDirName: ".noli" | ".noli-canary" = ".noli",
 ): string => {
   const safeRuntimeId = sanitizeWslRuntimeId(runtimeId);
+  const isCanary = homeDirName === ".noli-canary";
   const readyCheck = [
     "set -eu",
     runtimeParentAssignment(noliHome, homeDirName),
     `runtime_root="$runtime_parent/${safeRuntimeId}"`,
     `ready_marker="$runtime_root/${WSL_RUNTIME_READY_MARKER}"`,
     "runtime_entry_runs() {",
+    ...(isCanary
+      ? ['  noli_refuse_standard_home "$1"', '  noli_refuse_standard_home "$1/noli"']
+      : []),
     '  [ -x "$1/noli" ] && "$1/noli" --version >/dev/null',
     "}",
     // Hash the entry to detect a swapped or partially written executable, even if it still runs.
@@ -405,6 +409,12 @@ export const buildWslRuntimeInstallScript = (
     '    [ "$recorded_entry_digest" = "$(runtime_server_entry_digest "$runtime_root")" ]',
     "}",
     "select_runtime() {",
+    ...(isCanary
+      ? [
+          '  noli_refuse_standard_home "$runtime_root"',
+          `  noli_refuse_standard_home "$runtime_root/${WSL_RUNTIME_SELECTED_MARKER}"`,
+        ]
+      : []),
     `  touch "$runtime_root/${WSL_RUNTIME_SELECTED_MARKER}"`,
     // A failed link only leaves the noli command on the runtime before; startup goes on.
     `  ln -sfn ${shellQuote(safeRuntimeId)} "$runtime_parent/.current.tmp.$$" &&`,
@@ -415,6 +425,12 @@ export const buildWslRuntimeInstallScript = (
     "trap 'exit 1' HUP INT TERM",
     'exec 9> "$runtime_lock"',
     "flock -x 9",
+    ...(isCanary
+      ? [
+          'noli_refuse_standard_home "$runtime_root"',
+          'noli_refuse_standard_home "$runtime_root/noli"',
+        ]
+      : []),
     "if runtime_is_ready; then",
     "  select_runtime",
     `  printf 'runtimeRoot:%s\\n' "$runtime_root"`,
@@ -495,6 +511,7 @@ export const buildWslRuntimePruneScript = (
   homeDirName: ".noli" | ".noli-canary" = ".noli",
 ): string => {
   const safeRuntimeId = sanitizeWslRuntimeId(runtimeId);
+  const isCanary = homeDirName === ".noli-canary";
   return [
     "set -eu",
     runtimeParentAssignment(noliHome, homeDirName),
@@ -512,6 +529,7 @@ export const buildWslRuntimePruneScript = (
     'previous_runtime=""',
     'for candidate in "$runtime_parent"/sha256-*; do',
     '  [ -d "$candidate" ] || continue',
+    ...(isCanary ? ['  noli_refuse_standard_home "$candidate"'] : []),
     '  [ "$candidate" != "$current_runtime" ] || continue',
     `  [ -f "$candidate/${WSL_RUNTIME_READY_MARKER}" ] || continue`,
     '  if [ -z "$previous_runtime" ] || [ "$candidate" -nt "$previous_runtime" ]; then',
@@ -520,6 +538,7 @@ export const buildWslRuntimePruneScript = (
     "done",
     'for candidate in "$runtime_parent"/sha256-*; do',
     '  [ -d "$candidate" ] || continue',
+    ...(isCanary ? ['  noli_refuse_standard_home "$candidate"'] : []),
     '  [ "$candidate" != "$current_runtime" ] || continue',
     '  [ "$candidate" != "$previous_runtime" ] || continue',
     '  ! runtime_in_use "$candidate" || continue',
@@ -537,6 +556,7 @@ export const buildWslRuntimePruneScript = (
     "done",
     'for scratch in "$runtime_parent"/.*.tmp.* "$runtime_parent"/.*.stale.*; do',
     '  [ -d "$scratch" ] || continue',
+    ...(isCanary ? ['  noli_refuse_standard_home "$scratch"'] : []),
     `  find "$scratch" -maxdepth 0 -mmin +${String(ORPHANED_RUNTIME_SCRATCH_MAX_AGE_MINUTES)} -print -quit | grep -q . || continue`,
     '  rm -rf -- "$scratch"',
     "done",

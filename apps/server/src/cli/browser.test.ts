@@ -314,6 +314,10 @@ it.effect(
       });
       expect(Exit.isSuccess(valid) && valid.value).toBe(sudoCanaryHome);
 
+      // Whitespace-only --base-dir falls back to SUDO_USER's ~/.noli-canary cleanly.
+      const whitespace = yield* resolveWith(Option.some("   "), { SUDO_USER: "me" });
+      expect(Exit.isSuccess(whitespace) && whitespace.value).toBe(sudoCanaryHome);
+
       // Explicit --base-dir targeting SUDO_USER's ~/.noli is refused.
       const explicitCollision = yield* resolveWith(Option.some(sudoStandardHome), {
         SUDO_USER: "me",
@@ -331,5 +335,43 @@ it.effect(
       yield* fs.symlink(sudoStandardHome, sudoCanaryHome);
       const symlinkCollision = yield* resolveWith(Option.none(), { SUDO_USER: "me" });
       expect(Exit.isFailure(symlinkCollision)).toBe(true);
+
+      // Failed or malformed getent lookup under SUDO_USER fails closed for Canary (even with explicit --base-dir).
+      for (const [label, output, exitCode] of [
+        ["missing user", "", 2],
+        ["malformed entry", "me:x:1000", 0],
+        ["relative home", "me:x:1000:1000:Me:relative/home:/bin/bash\n", 0],
+        ["wrong user", `other:x:1000:1000:Other:${sudoHome}:/bin/bash\n`, 0],
+      ] as const) {
+        const brokenSpawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+              exitStatus: Effect.succeed({
+                _tag: "Exited",
+                code: ChildProcessSpawner.ExitCode(exitCode),
+              }),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.make(new TextEncoder().encode(output)),
+              stderr: Stream.empty,
+              all: Stream.make(new TextEncoder().encode(output)),
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          ),
+        );
+        const failedLookup = yield* setupBaseDir(Option.some(sudoStandardHome), canary).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, rootHome),
+          Effect.provideService(HostProcess.Environment, { SUDO_USER: "me" }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, brokenSpawner),
+          Effect.exit,
+        );
+        expect(Exit.isFailure(failedLookup), label).toBe(true);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

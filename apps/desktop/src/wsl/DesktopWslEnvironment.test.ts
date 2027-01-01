@@ -283,11 +283,47 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
       ".noli-canary",
     );
     expect(installScript).toContain("$HOME/.noli-canary/wsl-runtime");
+    expect(installScript).toContain('noli_refuse_standard_home "$runtime_root"');
+    expect(installScript).toContain('noli_refuse_standard_home "$runtime_root/noli"');
     expect(installScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
 
     const pruneScript = buildWslRuntimePruneScript("sha256-canary", null, ".noli-canary");
     expect(pruneScript).toContain("$HOME/.noli-canary/wsl-runtime");
+    expect(pruneScript).toContain('noli_refuse_standard_home "$candidate"');
+    expect(pruneScript).toContain('noli_refuse_standard_home "$scratch"');
     expect(pruneScript).toContain("Noli (Canary) refuses to touch the standard Noli home");
+
+    // Executed test: a symlinked version directory or executable pointing into ~/.noli is refused
+    // before running `noli --version` or touching the selection marker.
+    const symlinkDirCheck = runShell(
+      [
+        "set -eu",
+        "work=$(mktemp -d)",
+        "trap 'rm -rf \"$work\"' EXIT",
+        'home="$work/home"',
+        'export HOME="$home"',
+        'mkdir -p "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime"',
+        'printf \'#!/bin/sh\\ntouch "$HOME/.noli/RAN_STABLE"\\necho "noli v1.0.0"\\n\' > "$home/.noli/wsl-runtime/sha256-stable/noli"',
+        'chmod +x "$home/.noli/wsl-runtime/sha256-stable/noli"',
+        'sha256sum "$home/.noli/wsl-runtime/sha256-stable/noli" | cut -d " " -f 1 > "$home/.noli/wsl-runtime/sha256-stable/.noli-wsl-runtime-ready"',
+        'ln -s "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime/sha256-canary"',
+        `if (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>/dev/null; then exit 30; fi`,
+        'test ! -e "$home/.noli/RAN_STABLE"',
+        'test ! -e "$home/.noli/wsl-runtime/sha256-stable/.noli-wsl-runtime-selected"',
+        // Also refuse when runtime_root is a real folder whose `noli` binary symlinks into ~/.noli.
+        'rm -f "$home/.noli-canary/wsl-runtime/sha256-canary"',
+        'mkdir -p "$home/.noli-canary/wsl-runtime/sha256-canary"',
+        'ln -s "$home/.noli/wsl-runtime/sha256-stable/noli" "$home/.noli-canary/wsl-runtime/sha256-canary/noli"',
+        'cp "$home/.noli/wsl-runtime/sha256-stable/.noli-wsl-runtime-ready" "$home/.noli-canary/wsl-runtime/sha256-canary/.noli-wsl-runtime-ready"',
+        `if (${buildWslRuntimeInstallScript(null, "sha256-canary", "a".repeat(64), null, ".noli-canary")}) 2>/dev/null; then exit 31; fi`,
+        'test ! -e "$home/.noli/RAN_STABLE"',
+        // Also refuse pruning if a candidate symlink points into ~/.noli.
+        'ln -s "$home/.noli/wsl-runtime/sha256-stable" "$home/.noli-canary/wsl-runtime/sha256-linked-old"',
+        `if (${buildWslRuntimePruneScript("sha256-current", null, ".noli-canary")}) 2>/dev/null; then exit 32; fi`,
+        'test -d "$home/.noli/wsl-runtime/sha256-stable"',
+      ].join("\n"),
+    );
+    expect(symlinkDirCheck.status, `${symlinkDirCheck.stdout}\n${symlinkDirCheck.stderr}`).toBe(0);
   });
 });
 

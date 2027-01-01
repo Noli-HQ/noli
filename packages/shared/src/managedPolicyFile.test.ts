@@ -490,4 +490,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("resolveRemotePol
       assert.equal(yield* resolveWith(true, "not a key"), "refused");
     }).pipe(Effect.scoped),
   );
+
+  it.effect(
+    "refuses reading or overwriting Stable's ~/.noli policy cache when ~/.noli-canary is symlinked to ~/.noli",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "noli-canary-policy-cache-" });
+        const standardHome = path.join(home, ".noli");
+        const canaryHome = path.join(home, ".noli-canary");
+        const stableCache = path.join(standardHome, "managed-policy.jwt");
+        yield* fs.makeDirectory(standardHome, { recursive: true });
+
+        const pair = yield* Jwk.generateKeyPair({ algorithm: "EdDSA" });
+        const publicKey = yield* Jwk.importPublic(pair.publicKey, "EdDSA").pipe(
+          Effect.flatMap((key) => Jwk.exportSpki(key, { format: "pem" })),
+        );
+        const privateKey = yield* Jwk.importPrivate(pair.privateKey, "EdDSA").pipe(
+          Effect.flatMap((key) => Jwk.exportPkcs8(key, { format: "pem" })),
+        );
+        const stableToken = Redacted.value(
+          yield* signRemotePolicy({ document: strict, url, privateKey }),
+        );
+        const updatedDoc: ManagedPolicyDocument = { ...strict, limits: { telemetry: true } };
+        const updatedToken = Redacted.value(
+          yield* signRemotePolicy({ document: updatedDoc, url, privateKey }),
+        );
+        yield* fs.writeFileString(stableCache, stableToken);
+        yield* fs.symlink(standardHome, canaryHome);
+
+        const pointer: ManagedPolicyDocument = {
+          schemaVersion: 1,
+          organization: "Example Corp",
+          remote: { url, publicKeys: [publicKey] },
+        };
+        const runCanary = (body: string | undefined) =>
+          resolveRemotePolicy(
+            { source: "profile", document: pointer },
+            () => Effect.void,
+            true,
+            ".noli-canary",
+          ).pipe(
+            Effect.map((found) => found.document),
+            Effect.catchTags({ ManagedPolicyFileError: () => Effect.succeed("refused" as const) }),
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provideService(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response(body ?? "", { status: body === undefined ? 503 : 200 }),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+        // Live download succeeds without overwriting Stable's cache in ~/.noli.
+        assert.deepEqual(yield* runCanary(updatedToken), updatedDoc);
+        assert.equal(yield* fs.readFileString(stableCache), stableToken);
+
+        // Offline fallback refuses reading Stable's ~/.noli cache through the symlink.
+        assert.equal(yield* runCanary(undefined), "refused");
+      }).pipe(Effect.scoped),
+  );
 });

@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
+import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -40,6 +41,19 @@ import { resolveRootCliCommand } from "./invocation.ts";
 import { serverClient } from "./runningServer.ts";
 import { ThreadServerNotRunningError } from "./thread.ts";
 
+class CanarySudoUserHomeLookupError extends Schema.TaggedError<CanarySudoUserHomeLookupError>()(
+  "CanarySudoUserHomeLookupError",
+  { sudoUser: Schema.String },
+) {
+  override get message(): string {
+    return `Noli (Canary) could not determine the home directory for SUDO_USER=${this.sudoUser}; refusing to run browser setup without verifying it does not touch ~/.noli.`;
+  }
+
+  override get [CliError.userMessage]() {
+    return this.message;
+  }
+}
+
 /** Under sudo, an unspecified home uses the invoking user's default Noli home. */
 export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
   explicit: Option.Option<string>,
@@ -49,7 +63,11 @@ export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
   > = serverInstallIdentity,
 ) {
   const env = yield* HostProcess.Environment;
-  const raw = Option.getOrUndefined(explicit) ?? readConfiguredHome(env, identity);
+  const path = yield* Path.Path;
+  const explicitTrimmed = Option.getOrUndefined(explicit)?.trim();
+  const raw =
+    (explicitTrimmed && explicitTrimmed.length > 0 ? explicitTrimmed : undefined) ??
+    readConfiguredHome(env, identity);
   let sudoHome: string | undefined;
   if (env.SUDO_USER !== undefined && (raw === undefined || identity.isCanary)) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -61,8 +79,12 @@ export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
         }),
       )
       .pipe(Effect.orElseSucceed(() => ""));
-    const parsed = entry.trim().split(":")[5];
-    if (parsed) sudoHome = parsed;
+    const fields = entry.trim().split(":");
+    const parsed = fields.length >= 6 && fields[0] === env.SUDO_USER ? fields[5] : undefined;
+    if (parsed && path.isAbsolute(parsed)) sudoHome = parsed;
+    if (identity.isCanary && sudoHome === undefined) {
+      return yield* new CanarySudoUserHomeLookupError({ sudoUser: env.SUDO_USER });
+    }
   }
   if (raw !== undefined) {
     const resolved = yield* resolveBaseDir(raw, identity);
@@ -72,7 +94,6 @@ export const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (
     return resolved;
   }
   if (sudoHome === undefined) return yield* resolveBaseDir(undefined, identity);
-  const path = yield* Path.Path;
   const candidate = path.join(sudoHome, identity.homeDirName);
   yield* ensureCanaryNotUsingStandardHome(candidate, identity, sudoHome);
   yield* ensureCanaryNotUsingStandardHome(candidate, identity);

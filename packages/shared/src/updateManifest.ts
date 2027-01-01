@@ -1199,27 +1199,46 @@ export function createPayloadVerifier(
   };
 }
 
-const keyLine = (value: string) => {
+const keyMaterial = (value: string): Uint8Array | undefined => {
   const text = unwrapText(value);
-  return text === null ? undefined : rustLines(text)[1]?.trim();
+  if (text === null) return undefined;
+  const line = rustLines(text)[1]?.trim();
+  if (line === undefined) return undefined;
+  const bytes = decodeBase64(line);
+  if (
+    bytes === null ||
+    bytes.length !== 42 ||
+    bytes[0] !== 0x45 ||
+    (bytes[1] !== 0x64 && bytes[1] !== 0x44)
+  ) {
+    return undefined;
+  }
+  return bytes.subarray(2, 42);
 };
 
-/** Whether a wrapped key is the production key, compared by its key line. */
+const matchesPinnedKey = (wrapped: string, pinned: string): boolean => {
+  const candidate = keyMaterial(wrapped);
+  const expected = keyMaterial(pinned);
+  return (
+    candidate !== undefined &&
+    expected !== undefined &&
+    Buffer.from(candidate).equals(Buffer.from(expected))
+  );
+};
+
+/** Whether a wrapped key has the production key material (key ID + Ed25519 key). */
 export function isProductionPublicKey(wrapped: string): boolean {
-  const candidate = keyLine(wrapped);
-  return candidate !== undefined && candidate === keyLine(PRODUCTION_PUBLIC_KEY);
+  return matchesPinnedKey(wrapped, PRODUCTION_PUBLIC_KEY);
 }
 
-/** Whether a wrapped key is the nightly key, compared by its key line. */
+/** Whether a wrapped key has the nightly key material (key ID + Ed25519 key). */
 export function isNightlyPublicKey(wrapped: string): boolean {
-  const candidate = keyLine(wrapped);
-  return candidate !== undefined && candidate === keyLine(NIGHTLY_PUBLIC_KEY);
+  return matchesPinnedKey(wrapped, NIGHTLY_PUBLIC_KEY);
 }
 
-/** Whether a wrapped key is the canary key, compared by its key line. */
+/** Whether a wrapped key has the canary key material (key ID + Ed25519 key). */
 export function isCanaryPublicKey(wrapped: string): boolean {
-  const candidate = keyLine(wrapped);
-  return candidate !== undefined && candidate === keyLine(CANARY_PUBLIC_KEY);
+  return matchesPinnedKey(wrapped, CANARY_PUBLIC_KEY);
 }
 
 /** Validates a wrapped minisign public key, throwing `public_key` when it is not one. */

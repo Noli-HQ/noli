@@ -181,14 +181,21 @@ describe("configuredFeed", () => {
   });
 
   it("refuses any pinned release public key in qualification mode across all channels", () => {
+    const canaryKeyLine = Buffer.from(CANARY_PUBLIC_KEY, "base64").toString("utf8").split("\n")[1]!;
     const rewrappedCanary = Buffer.from(
-      `untrusted comment: rewrapped\n${Buffer.from(CANARY_PUBLIC_KEY, "base64").toString("utf8").split("\n")[1]}\n`,
+      `untrusted comment: rewrapped\n${canaryKeyLine}\n`,
+    ).toString("base64");
+    const retaggedBytes = Buffer.from(canaryKeyLine, "base64");
+    retaggedBytes[1] = 0x44; // ED instead of Ed, same key ID + Ed25519 key material
+    const retaggedCanary = Buffer.from(
+      `untrusted comment: retagged\n${retaggedBytes.toString("base64")}\n`,
     ).toString("base64");
     for (const pinnedKey of [
       PRODUCTION_PUBLIC_KEY,
       NIGHTLY_PUBLIC_KEY,
       CANARY_PUBLIC_KEY,
       rewrappedCanary,
+      retaggedCanary,
     ]) {
       expect(() =>
         qualificationFeed(

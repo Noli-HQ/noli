@@ -48,6 +48,15 @@ describe("canary-releases helper", () => {
     expect(() => parseSlurpedReleasePages("   \n")).toThrow(/Empty GitHub releases response/);
     expect(() => parseSlurpedReleasePages("{}")).toThrow(/Expected a JSON array/);
     expect(() => parseSlurpedReleasePages("not-json")).toThrow(/Invalid GitHub releases JSON/);
+    expect(() => parseSlurpedReleasePages("[[null]]")).toThrow(/Unexpected entry/);
+    expect(() => parseSlurpedReleasePages('[["bad"]]')).toThrow(/Unexpected entry/);
+    expect(
+      isCanonicalSignedCanaryRelease({
+        tag_name: "canary-0.2.6-canary.20261221.1",
+        prerelease: true,
+        assets: [{ name: "noli-updater.json" }],
+      }),
+    ).toBe(false);
   });
 
   it("enforces strictly monotonic Canary versions across paginated pages", () => {
@@ -153,5 +162,15 @@ describe("canary-releases helper", () => {
     expect(workflow).not.toContain("darwin-x86_64");
     expect(workflow).not.toContain("linux-aarch64");
     expect(workflow).not.toContain("windows-aarch64");
+
+    // Any job that runs actions/setup-node without pnpm/action-setup must disable
+    // package-manager-cache so setup-node@v5 does not fail trying to invoke pnpm.
+    const jobsSection = workflow.split(/^jobs:\n/m)[1] ?? "";
+    const jobBlocks = jobsSection.split(/\n(?=  [a-z0-9_-]+:\n)/);
+    for (const block of jobBlocks) {
+      if (!block.includes("uses: actions/setup-node@")) continue;
+      if (block.includes("uses: pnpm/action-setup@")) continue;
+      expect(block).toContain("package-manager-cache: false");
+    }
   });
 });

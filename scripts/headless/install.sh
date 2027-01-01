@@ -29,19 +29,29 @@ case $version in
   '' | .* | *[!0-9A-Za-z.+-]*) fail "Unexpected version: $version" ;;
 esac
 
+is_semver_part() {
+  case $1 in
+    0) return 0 ;;
+    '' | 0* | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 is_canary_version() {
   case $1 in
     *-canary.[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*)
       core=${1%-canary.*}
-      case $core in
-        '' | *[!0-9.]*) return 1 ;;
-      esac
       build=${1##*-canary.[1-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].}
-      case $build in
-        0) return 0 ;;
-        '' | 0* | *[!0-9]*) return 1 ;;
-        *) return 0 ;;
+      case $core in
+        *.*.*.*) return 1 ;;
+        *.*.*) ;;
+        *) return 1 ;;
       esac
+      major=${core%%.*}
+      rest=${core#*.}
+      minor=${rest%%.*}
+      patch=${rest#*.}
+      is_semver_part "$major" && is_semver_part "$minor" && is_semver_part "$patch" && is_semver_part "$build"
       ;;
     *) return 1 ;;
   esac

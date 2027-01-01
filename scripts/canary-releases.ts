@@ -56,9 +56,10 @@ export function parseSlurpedReleasePages(raw: string): ReadonlyArray<GithubRelea
   for (const entry of parsed) {
     if (Array.isArray(entry)) {
       for (const item of entry) {
-        if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-          flattened.push(item as GithubReleaseSummary);
+        if (item === null || typeof item !== "object" || Array.isArray(item)) {
+          throw new Error("Unexpected entry in GitHub releases payload.");
         }
+        flattened.push(item as GithubReleaseSummary);
       }
     } else if (entry !== null && typeof entry === "object") {
       flattened.push(entry as GithubReleaseSummary);
@@ -77,7 +78,7 @@ export function parseSlurpedReleasePages(raw: string): ReadonlyArray<GithubRelea
 export function isCanonicalSignedCanaryRelease(
   release: GithubReleaseSummary,
 ): release is GithubReleaseSummary & { readonly tag_name: string } {
-  if (release.draft === true || release.prerelease !== true) return false;
+  if (release.draft !== false || release.prerelease !== true) return false;
   if (typeof release.tag_name !== "string" || !release.tag_name.startsWith("canary-")) return false;
   const version = release.tag_name.slice("canary-".length);
   if (parseCanaryVersion(version) === null) return false;

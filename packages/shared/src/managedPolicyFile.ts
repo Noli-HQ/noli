@@ -15,6 +15,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as Jwk from "effect/jose/Jwk";
 import * as Jwt from "effect/jose/Jwt";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Runtime from "effect/Runtime";
@@ -26,6 +27,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { writeFileStringAtomically } from "./atomicWrite.ts";
 import * as HostProcess from "./HostProcess.ts";
 import { redactConfiguredUrl, redactingEveryUrlParam } from "./httpObservability.ts";
+import { isPathWithinDirectory } from "./installIdentity.ts";
 
 export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFileError>()(
   "ManagedPolicyFileError",
@@ -129,6 +131,44 @@ type RemotePolicyCheck = (
   document: ManagedPolicyDocument,
 ) => Effect.Effect<unknown, ManagedPolicyFileError>;
 
+const resolveCanonicalPathEffect = Effect.fn("managedPolicyFile.resolveCanonicalPath")(function* (
+  targetPath: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let current = path.resolve(targetPath);
+  const tail: Array<string> = [];
+  for (;;) {
+    const resolved = yield* fs.realPath(current).pipe(Effect.option);
+    if (Option.isSome(resolved)) {
+      return tail.length === 0 ? resolved.value : path.join(resolved.value, ...tail.reverse());
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return tail.length === 0 ? current : path.join(current, ...tail.reverse());
+    }
+    tail.push(path.basename(current));
+    current = parent;
+  }
+});
+
+/** Prevents Canary remote-policy caching from reading or overwriting Stable's `~/.noli` cache. */
+const isCanaryCachePathSafe = Effect.fn("managedPolicyFile.isCanaryCachePathSafe")(function* (
+  savedPath: string,
+  homeDir: string,
+  homeDirName: ".noli" | ".noli-canary",
+) {
+  if (homeDirName !== ".noli-canary") return true;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const standardHome = path.join(homeDir, ".noli");
+  const [resolvedSaved, resolvedStandard] = yield* Effect.all(
+    [resolveCanonicalPathEffect(savedPath), resolveCanonicalPathEffect(standardHome)],
+    { concurrency: "unbounded" },
+  );
+  return !isPathWithinDirectory(resolvedSaved, resolvedStandard, platform);
+});
+
 /**
  * Download the policy `remote` points at, or use the last copy that verified. The user owns that
  * copy, so the signature stops edits and `aud` stops another URL's policy being swapped in.
@@ -144,9 +184,10 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
     new ManagedPolicyFileError({ path: redactConfiguredUrl(url), reason, cause });
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const homeDir = yield* HostProcess.HomeDirectory;
   // The desktop app keeps its own: it cannot run the server's `check`, and may run without a server.
   const savedPath = path.join(
-    yield* HostProcess.HomeDirectory,
+    homeDir,
     homeDirName,
     `${check === undefined ? "desktop-" : ""}managed-policy.jwt`,
   );
@@ -190,11 +231,20 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
       verify(token).pipe(
         Effect.tap(() =>
           installed
-            ? writeFileStringAtomically({ filePath: savedPath, contents: token }).pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning("Could not save the managed policy.", cause),
-                ),
-              )
+            ? Effect.gen(function* () {
+                if (!(yield* isCanaryCachePathSafe(savedPath, homeDir, homeDirName))) {
+                  yield* Effect.logWarning(
+                    "Refusing to save Canary managed policy cache inside the standard ~/.noli home.",
+                    { path: savedPath },
+                  );
+                  return;
+                }
+                yield* writeFileStringAtomically({ filePath: savedPath, contents: token }).pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Could not save the managed policy.", cause),
+                  ),
+                );
+              })
             : Effect.void,
         ),
       ),
@@ -202,14 +252,23 @@ const readRemotePolicy = Effect.fn("readRemotePolicy")(function* (
     Effect.catchTags({
       ManagedPolicyFileError: (error) =>
         installed
-          ? fs.readFileString(savedPath).pipe(
-              Effect.flatMap(verify),
-              Effect.tap(() =>
-                Effect.logWarning("Using the saved managed policy; the current one is unusable.", {
+          ? Effect.gen(function* () {
+              if (!(yield* isCanaryCachePathSafe(savedPath, homeDir, homeDirName))) {
+                return yield* unusable(
+                  "the Canary managed policy cache path resolves inside ~/.noli",
+                )(error.cause);
+              }
+              const saved = yield* fs.readFileString(savedPath);
+              const document = yield* verify(saved);
+              yield* Effect.logWarning(
+                "Using the saved managed policy; the current one is unusable.",
+                {
                   url: redactConfiguredUrl(url),
                   reason: error.reason,
-                }),
-              ),
+                },
+              );
+              return document;
+            }).pipe(
               Effect.mapError(() =>
                 unusable(`${error.reason}, and no usable earlier copy is saved`)(error.cause),
               ),
