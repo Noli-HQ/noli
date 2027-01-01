@@ -153,6 +153,12 @@ describe("model switch change", () => {
     expect(
       resolveModelSwitchChange({ from: selection("gpt"), to: selection("mini") }, providers),
     ).toEqual({ modelChanged: true, effort: null });
+    expect(
+      resolveModelSwitchChange(
+        { from: selection("mistral-5-nano"), to: selection("mistral-5-nano-256k") },
+        providers,
+      ),
+    ).toBeNull();
   });
 
   it("labels the default variant sentinel when the catalog lacks the model", () => {

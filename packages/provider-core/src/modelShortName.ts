@@ -38,11 +38,16 @@ const VERSION = /^v?\d+(?:\.\d+)*[a-z]?$/i;
 
 const VENDOR_PREFIX = /^[A-Z][\w.&\- ]{0,24}: (?=\S)/;
 
+/** "MoonshotAI: Kimi K3" is "Kimi K3". */
+export function withoutVendorPrefix(name: string): string {
+  return name.replace(VENDOR_PREFIX, "");
+}
+
 export function modelShortName(
   name: string,
   nativeFamilies: ReadonlyArray<string>,
 ): string | undefined {
-  const unprefixed = name.replace(VENDOR_PREFIX, "");
+  const unprefixed = withoutVendorPrefix(name);
   const short =
     withoutFamily(unprefixed, nativeFamilies) ?? (namesModel(unprefixed) ? unprefixed : name);
   return short === name ? undefined : short;

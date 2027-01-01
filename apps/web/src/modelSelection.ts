@@ -100,7 +100,12 @@ function appendUnavailableDynamicModelSelection(
 
   return [
     ...options,
-    { slug, name: formatModelSlugName(slug), isCustom: false, isUnavailable: true },
+    {
+      slug,
+      name: formatModelSlugName(slug, { keepContextSize: true }),
+      isCustom: false,
+      isUnavailable: true,
+    },
   ];
 }
 

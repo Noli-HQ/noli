@@ -13,6 +13,8 @@ import {
   DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentValue,
+  modelNameWithoutContextSize,
+  withoutContextSize,
 } from "@noli/shared/model";
 
 import { isReasoningSelect } from "./modelTraits.ts";
@@ -205,7 +207,8 @@ export function resolveModelSwitchChange(
     providers.find((provider) => provider.instanceId === selection.instanceId)?.models;
   const fromEffort = resolveEffort(from, modelsOf(from));
   const toEffort = resolveEffort(to, modelsOf(to));
-  const modelChanged = from.model !== to.model;
+  // Names here leave an open model's context size out, so a change of size alone has nothing to show.
+  const modelChanged = withoutContextSize(from.model) !== withoutContextSize(to.model);
   const effort =
     fromEffort && toEffort && fromEffort.value !== toEffort.value
       ? { from: fromEffort.label, to: toEffort.label }
@@ -223,14 +226,17 @@ export function resolveModelSwitchLabel(
   displayModelName: (model: ServerProviderModel, provider: ServerProvider | undefined) => string = (
     model,
     provider,
-  ) => resolveModelShortName(model, provider?.driver) ?? model.name,
+  ) => {
+    const name = modelNameWithoutContextSize(model);
+    return resolveModelShortName({ ...model, name }, provider?.driver) ?? name;
+  },
 ): string | null {
   const change = resolveModelSwitchChange(modelSwitch, providers);
   if (change === null) return null;
   const nameOf = (selection: ModelSelection) => {
     const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
     const model = provider?.models.find((candidate) => candidate.slug === selection.model);
-    return model ? displayModelName(model, provider) : selection.model;
+    return model ? displayModelName(model, provider) : withoutContextSize(selection.model);
   };
   const describe = (selection: ModelSelection, effort: string | undefined) =>
     [change.modelChanged ? nameOf(selection) : null, effort].filter(Boolean).join(" ");

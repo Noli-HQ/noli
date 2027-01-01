@@ -10,6 +10,7 @@ import type {
 } from "@noli/contracts/usage";
 
 import { EMPTY_TOTALS, type UsageRecord } from "@noli/provider-core/server/usage";
+import { withoutContextSize } from "@noli/shared/model";
 import { canonicalAntigravityUsageModel } from "@noli/shared/usageMerge";
 import { formatUsageDay } from "@noli/shared/usageFormat";
 import { lookupRate, priceUsageWithCacheSavings, type RateTable } from "./usagePricing.ts";
@@ -250,7 +251,8 @@ function resolveBucketedRecord(
     input.provider === "antigravity" ? canonicalAntigravityUsageModel(input.model) : input.model;
   const aliasedModel =
     options.modelAliases?.get(input.model) ??
-    (canonical !== input.model ? options.modelAliases?.get(canonical) : undefined);
+    (canonical !== input.model ? options.modelAliases?.get(canonical) : undefined) ??
+    options.modelAliases?.get(withoutContextSize(input.model));
   if (aliasedModel !== undefined) {
     const { rateModel: _rateModel, ...rest } = input;
     const rateModel =

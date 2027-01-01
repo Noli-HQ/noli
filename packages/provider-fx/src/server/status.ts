@@ -96,7 +96,9 @@ const fxModels = (
       {
         slug: FX_DEFAULT_MODEL_SLUG,
         name:
-          defaultModel === undefined ? "Default" : `Default (${formatModelSlugName(defaultModel)})`,
+          defaultModel === undefined
+            ? "Default"
+            : `Default (${formatModelSlugName(defaultModel, { keepContextSize: true })})`,
         isCustom: false,
         isDefault: true,
         capabilities: FX_MODEL_CAPABILITIES,

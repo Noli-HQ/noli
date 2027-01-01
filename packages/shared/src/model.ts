@@ -10,6 +10,15 @@ import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/provider
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { copySorted } from "./Array.ts";
+import { closedBrand, formatFamilyModel, formatUnknownModel, modelMaker } from "./modelFamilies.ts";
+
+export {
+  type ClosedBrand,
+  closedBrand,
+  modelMaker,
+  type ModelMaker,
+  withoutContextSize,
+} from "./modelFamilies.ts";
 
 const DEFAULT_PROVIDER_DRIVER_KIND = ProviderDriverKind.make("codex");
 
@@ -397,92 +406,26 @@ const MODEL_BRANDS: Readonly<Record<string, string>> = {
   claude: "Claude",
   composer: "Composer",
   gemini: "Gemini",
-  glm: "GLM",
   gpt: "GPT",
   grok: "Grok",
-  kimi: "Kimi",
   muse: "Muse",
 };
-const MODEL_MAKER_PREFIX = /^(?:anthropic|openai|google|x-?ai|moonshotai|z-?ai)\/$/i;
-
-export type ModelMaker = "mistral" | "qwen" | "deepseek";
-
-/** Families of makers whose models run through other providers, so an id is all that names them. */
-const MAKER_FAMILIES: Readonly<
-  Record<string, { readonly maker: ModelMaker; readonly name: string }>
-> = {
-  mistral: { maker: "mistral", name: "Mistral" },
-  ministral: { maker: "mistral", name: "Ministral" },
-  magistral: { maker: "mistral", name: "Magistral" },
-  devstral: { maker: "mistral", name: "Devstral" },
-  codestral: { maker: "mistral", name: "Codestral" },
-  mixtral: { maker: "mistral", name: "Mixtral" },
-  pixtral: { maker: "mistral", name: "Pixtral" },
-  voxtral: { maker: "mistral", name: "Voxtral" },
-  qwen: { maker: "qwen", name: "Qwen" },
-  codeqwen: { maker: "qwen", name: "CodeQwen" },
-  qwq: { maker: "qwen", name: "QwQ" },
-  qvq: { maker: "qwen", name: "QVQ" },
-  deepseek: { maker: "deepseek", name: "DeepSeek" },
-};
-// A family ends at a digit or a separator, so `qwenish` and `mistralproxy` are nobody's.
-const MAKER_MODEL = new RegExp(
-  `^((?:open|labs)-)?(${Object.keys(MAKER_FAMILIES).join("|")})(?=[\\d.:-]|$)`,
-  "i",
-);
-const MAKER_PREFIX = /(?:^|\/)(?:mistralai|mistral|qwen|alibaba|deepseek-ai|deepseek)\/$/i;
-const MODEL_DATE = /\d{4}-\d{2}-\d{2}/;
-
-function parseMakerModel(id: string) {
-  const match = MAKER_MODEL.exec(id);
-  const family = match && MAKER_FAMILIES[match[2]!.toLowerCase()];
-  // `open-` and `labs-` are Mistral's own; elsewhere they are part of another model's name.
-  if (!family || (match[1] && family.maker !== "mistral")) return null;
-  return { ...family, lead: match[1] ?? "", rest: id.slice(match[0].length) };
-}
-
-/** The maker of the model an id names, however many provider names come before it. */
-export function modelMaker(id: string | null | undefined): ModelMaker | null {
-  // ACP agents write `["provider","model"]`, Bedrock `qwen.qwen3-...` or `us.deepseek.r1-...`.
-  const last = id?.split(/[/",[\]\s]+/).findLast(Boolean);
-  return last
-    ? (parseMakerModel(last.replace(/^(?:us-gov|us|eu|apac|jp|au|ca|global)\./i, ""))?.maker ??
-        null)
-    : null;
-}
-
-function makerModelWord(word: string): string {
-  if (/^(?:vl|ocr)$/i.test(word)) return word.toUpperCase();
-  // Sizes: 480b, 0.5b, a35b, 8x22b, 1m.
-  if (/^(?:a|\d+x)?\d+(?:\.\d+)?[bm]$/i.test(word)) return word.toUpperCase().replace("X", "x");
-  return word.charAt(0).toUpperCase() + word.slice(1);
-}
-
-function formatMakerModel(prefix: string, model: string): string | null {
-  const parsed = parseMakerModel(model);
-  // Bedrock's `mistral.mistral-large-2402-v1:0` holds no readable name.
-  if (!parsed || /^\.[a-z]/i.test(parsed.rest)) return null;
-  // Qwen writes its version onto its name: Qwen3, Qwen2.5.
-  const version = /^\d+(?:\.\d+)*/.exec(parsed.rest)?.[0] ?? "";
-  const rest = parsed.rest.slice(version.length);
-  // A date is one word: without it `qwen-plus-2025-07-28` would read like `qwen-plus`.
-  const date = MODEL_DATE.exec(rest)?.[0];
-  const words = (date ? rest.replace(date, "@") : rest).split(/[-:]+/).filter(Boolean);
-  return [
-    `${prefix.replace(MAKER_PREFIX, (match) => (match.startsWith("/") ? "/" : ""))}${parsed.lead ? makerModelWord(parsed.lead.slice(0, -1)) + " " : ""}${parsed.name}${version}`,
-    ...words.map((word) => (date ? word.replace("@", date) : word)).map(makerModelWord),
-  ].join(" ");
-}
+const MODEL_MAKER_PREFIX = /^(?:anthropic|openai|google|x-?ai)\/$/i;
 
 /**
  * Labels a model id by its family's naming, so a model released after this build reads like the
  * ones it lists: `claude-opus-5-6` is "Claude Opus 5.6". Other text, spaced names included, is kept.
  */
-export function formatModelSlugName(slug: string): string {
+export function formatModelSlugName(
+  slug: string,
+  options?: { readonly keepContextSize?: boolean },
+): string {
   const separator = slug.lastIndexOf("/") + 1;
   const prefix = slug.slice(0, separator);
-  const byMaker = /\s/.test(slug) ? null : formatMakerModel(prefix, slug.slice(separator));
-  if (byMaker !== null) return byMaker;
+  const byFamily = /\s/.test(slug)
+    ? null
+    : formatFamilyModel(prefix, slug.slice(separator), options?.keepContextSize);
+  if (byFamily !== null) return byFamily;
   const [family = "", ...words] = slug
     .slice(separator)
     .replace(/[-@](?:\d{8}|\d{4}-\d{2}-\d{2})(?=\[|$)/, "")
@@ -492,9 +435,33 @@ export function formatModelSlugName(slug: string): string {
   const hasVersion = (family.toLowerCase() === "gpt" ? words.slice(0, 1) : words).some((word) =>
     /^[a-z]?\d/i.test(word),
   );
-  if (!brand || !hasVersion || /\s/.test(slug)) return slug;
+  if (/\s/.test(slug)) return slug;
+  if (!brand) {
+    return formatUnknownModel(prefix, slug.slice(separator)) ?? slug;
+  }
+  if (!hasVersion) return slug;
   const label = words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
   return `${MODEL_MAKER_PREFIX.test(prefix) ? "" : prefix}${brand}${brand === "GPT" ? "-" : " "}${label}`;
+}
+
+/** A catalog model's name where it ran rather than where it is picked. A name the user typed stays. */
+export function modelNameWithoutContextSize(model: {
+  readonly slug: string;
+  readonly name: string;
+  readonly isCustom?: boolean | undefined;
+}): string {
+  const id = model.slug
+    .replace(/\[(\d+[km])\](?="?\]?$)/i, "-$1")
+    .split(/[/",[\]\s]+/)
+    .findLast(Boolean);
+  if (model.isCustom || !id) return model.name;
+  const sized = formatModelSlugName(id, { keepContextSize: true });
+  const short = formatModelSlugName(id);
+  // Older servers label the same size `256k`. Without a size there is nothing to take out.
+  if (short === sized || !model.name.toLowerCase().endsWith(sized.toLowerCase())) return model.name;
+  // Only a provider may stand in front: `tencent/GLM 5.1 128K`, `MoonshotAI: Kimi K3 128K`.
+  const provider = model.name.slice(0, -sized.length);
+  return /^$|\/$|: $/.test(provider) ? provider + short : model.name;
 }
 
 /** Labels a level or program a harness added after this build: `ultra-long` is "Ultra Long". */
@@ -507,12 +474,21 @@ export function formatOptionIdLabel(id: string): string {
     .join(" ");
 }
 
+/** Whether a link or thread that uses a reported name still finds its model once a label replaces it. */
+function foundWithoutName({ slug, name }: { readonly slug?: string; readonly name: string }) {
+  if (slug === undefined || modelMaker(name) !== null || closedBrand(name) !== null) return true;
+  const id = slug.toLowerCase();
+  const used = name.toLowerCase();
+  return id === used || (!used.includes("/") && id.endsWith(`/${used}`));
+}
+
 /**
  * Labels the raw ids harnesses report as names, except where two models would then read alike, or
- * like one the user named (`reserved`).
+ * like one the user named (`reserved`). A context size stays, as these are the models to pick from.
  */
 export function withModelLabels<
   M extends {
+    readonly slug?: string;
     readonly name: string;
     readonly subProvider?: string | undefined;
     readonly isCustom: boolean;
@@ -520,10 +496,13 @@ export function withModelLabels<
 >(models: ReadonlyArray<M>, reserved: ReadonlyArray<string> = []): ReadonlyArray<M> {
   const taken = new Set(reserved.map((name) => name.trim().toLowerCase()));
   const labels = models.map((model) =>
-    model.isCustom ? model.name : formatModelSlugName(model.name),
+    model.isCustom || !foundWithoutName(model)
+      ? model.name
+      : formatModelSlugName(model.name, { keepContextSize: true }),
   );
   if (models.every((model, index) => model.name === labels[index])) return models;
-  const keyOf = (model: M, label: string) => `${model.subProvider ?? ""}\n${label}`;
+  // Names are looked up in any case.
+  const keyOf = (model: M, label: string) => `${model.subProvider ?? ""}\n${label.toLowerCase()}`;
   const uses = new Map<string, number>();
   models.forEach((model, index) => {
     const key = keyOf(model, labels[index]!);
@@ -641,7 +620,7 @@ export function resolveSelectableModel(
   // offer picks none: list order would choose the account and its bill.
   if (!trimmed.includes("/")) {
     const suffix = `/${trimmed.toLowerCase()}`;
-    const byBareId = options.filter((option) => option.slug.toLowerCase().endsWith(suffix));
+    const byBareId = options.filter((option) => `/${option.slug.toLowerCase()}`.endsWith(suffix));
     if (byBareId.length > 0) return byBareId.length === 1 ? byBareId[0]!.slug : null;
   }
 

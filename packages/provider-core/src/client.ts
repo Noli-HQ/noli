@@ -25,6 +25,8 @@ export interface ProviderIcon {
     readonly fillRule?: "evenodd" | "nonzero";
     readonly fill?: { readonly light: string; readonly dark: string };
     readonly gradient?: ProviderIconGradient;
+    /** Left out when the whole icon takes one color, where it would fill a hole the others leave. */
+    readonly hiddenInOneColor?: true;
   }>;
 }
 

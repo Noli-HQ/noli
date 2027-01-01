@@ -7,7 +7,12 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@noli/contracts/orchestrationV2";
 import type { ServerProvider } from "@noli/contracts/server";
-import { formatModelSlugName, modelMaker, resolveSelectableModel } from "@noli/shared/model";
+import {
+  formatModelSlugName,
+  modelMaker,
+  modelNameWithoutContextSize,
+  resolveSelectableModel,
+} from "@noli/shared/model";
 import { fileDisplayName } from "@noli/shared/path";
 import { graphemeCutIndex, trimCutPrefix } from "@noli/shared/String";
 import { resolveModelShortName } from "../providerClients.ts";
@@ -149,13 +154,17 @@ export function resolveSubagentMetadata(
         input.provider.models,
       ))
     : model;
-  const catalogModel = input.provider?.models.find((candidate) => candidate.slug === slug);
+  const listedModel = input.provider?.models.find((candidate) => candidate.slug === slug);
+  const catalogModel = listedModel && {
+    ...listedModel,
+    name: modelNameWithoutContextSize(listedModel),
+  };
   const reportedLabel = catalogModel
     ? (resolveModelShortName(catalogModel, input.provider?.driver) ?? catalogModel.name)
     : model
       ? formatModelSlugName(model)
       : resolve(msg("Not reported"));
-  const qualifier = catalogModel?.subProvider?.trim();
+  const qualifier = catalogModel?.isCustom ? undefined : catalogModel?.subProvider?.trim();
   const modelLabel = qualifier
     ? reportedLabel
         .replace(

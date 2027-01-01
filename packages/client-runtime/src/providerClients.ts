@@ -3,7 +3,7 @@ import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@noli/contra
 import { modelMaker } from "@noli/shared/model";
 import { acpRegistryClient } from "@noli/provider-acp-registry/client";
 import type { ProviderIcon } from "@noli/provider-core/client";
-import { modelShortName } from "@noli/provider-core/modelShortName";
+import { modelShortName, withoutVendorPrefix } from "@noli/provider-core/modelShortName";
 import { copilotClient } from "@noli/provider-copilot/client";
 import { cursorClient } from "@noli/provider-cursor/client";
 import { fxClient } from "@noli/provider-fx/client";
@@ -88,11 +88,20 @@ export function resolveModelShortName(
     readonly slug: string;
     readonly name: string;
     readonly shortName?: string | undefined;
+    readonly isCustom?: boolean | undefined;
   },
   driverKind: ProviderDriverKind | null | undefined,
 ): string | undefined {
+  // A name the user typed stays whole.
+  if (model.isCustom) return model.shortName;
   // These run under another provider's name, so only the whole name says what they are.
-  if (modelMaker(model.slug) !== null) return undefined;
+  if (modelMaker(model.slug) !== null) {
+    const whole = withoutVendorPrefix(model.name);
+    // "Mistral: Large 3" names no family without its maker, so it stays as it is.
+    return whole !== model.name && modelMaker(whole.replace(/\s+/g, "-")) !== null
+      ? whole
+      : undefined;
+  }
   if (model.shortName) return model.shortName;
   const families = driverKind ? providerClients.get(driverKind)?.modelFamilies : undefined;
   return modelShortName(model.name, families ?? []);

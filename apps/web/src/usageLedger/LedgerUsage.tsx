@@ -48,6 +48,7 @@ import {
 import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { Skeleton } from "../components/ui/skeleton";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
+import { withoutContextSize } from "@noli/shared/model";
 import { UsageModelName, UsageRowName } from "../components/usage/UsageRowName";
 import { modelsNamedAlike } from "../components/usage/usageBreakdown";
 import { useClientSettings, usePrimarySettings } from "../hooks/useSettings";
@@ -897,6 +898,7 @@ function useLedgerNames(groupBy: FleetUsageGroupBy, machines: ReadonlyArray<Ledg
       case "thread":
         return threadKey({ environmentId, threadId: ThreadId.make(key) });
       case "model":
+        return withoutContextSize(key);
       case "account":
       case "provider":
         return key;
@@ -1003,7 +1005,9 @@ function FleetLedgerPanel({
     ),
   );
   const clashingModels = modelsNamedAlike(
-    groupBy === "model" ? groups.flatMap((group) => group.sourceKey ?? []) : [],
+    groupBy === "model"
+      ? groups.flatMap((group) => (group.sourceKey ? withoutContextSize(group.sourceKey) : []))
+      : [],
   );
   const nameOf = (group: FleetLedgerGroup): ReactNode => {
     const { sourceKey, environmentIds } = group;
@@ -1032,13 +1036,11 @@ function FleetLedgerPanel({
             detail={names.whereabouts(group)}
           />
         );
-      case "model":
-        return (
-          <UsageModelName
-            model={sourceKey}
-            detail={clashingModels.has(sourceKey) ? sourceKey : null}
-          />
-        );
+      case "model": {
+        // The first row's id, whose context size the group added up with the others'.
+        const model = withoutContextSize(sourceKey);
+        return <UsageModelName model={model} detail={clashingModels.has(model) ? model : null} />;
+      }
       case "account":
         return <AccountName {...names.accountOf(sourceKey)} />;
       case "provider": {

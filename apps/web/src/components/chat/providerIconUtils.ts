@@ -1,4 +1,4 @@
-import { modelMaker } from "@noli/shared/model";
+import { modelMaker, modelNameWithoutContextSize } from "@noli/shared/model";
 import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { resolveModelShortName } from "@noli/client-runtime/provider-clients";
 
@@ -13,6 +13,8 @@ export type ModelEsque = {
   isLegacy?: boolean | undefined;
   notice?: string | undefined;
   isUnavailable?: boolean | undefined;
+  /** Named by the user, so its name is shown as typed. */
+  isCustom?: boolean | undefined;
 };
 
 function escapeRegExp(value: string): string {
@@ -66,13 +68,16 @@ export function getDisplayModelName(
   options?: { preferShortName?: boolean },
 ): string {
   const name = options?.preferShortName && model.shortName ? model.shortName : model.name;
-  return stripLeadingQualifier(name, model.subProvider, model.slug);
+  return model.isCustom ? name : stripLeadingQualifier(name, model.subProvider, model.slug);
 }
 
+/** The short name of a model that ran. Where one is picked, `keepContextSize` tells sizes apart. */
 export function getTriggerDisplayModelName(
   model: ModelEsque,
   driverKind: ProviderDriverKind | null | undefined,
+  options?: { readonly keepContextSize?: boolean },
 ): string {
-  const shortName = resolveModelShortName(model, driverKind);
-  return getDisplayModelName({ ...model, shortName }, { preferShortName: true });
+  const name = options?.keepContextSize ? model.name : modelNameWithoutContextSize(model);
+  const shortName = resolveModelShortName({ ...model, name }, driverKind);
+  return getDisplayModelName({ ...model, name, shortName }, { preferShortName: true });
 }

@@ -52,6 +52,7 @@ export function ProviderPackageIcon({
           fillRule={path.fillRule}
           fill={path.gradient ? `url(#${gradientId}-${index})` : undefined}
           data-icon-detail={path.fill ? true : undefined}
+          data-icon-layer={path.hiddenInOneColor}
           className={path.fill ? "fill-(--path-light) dark:fill-(--path-dark)" : undefined}
           style={
             path.fill

@@ -214,6 +214,15 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.unpricedRecords).toBe(0);
   });
 
+  it("maps an open model's context sizes with the model", () => {
+    const { buckets } = preAggregateFileRecords([record({ model: "mistral-5-nano-256k" })], {
+      rates,
+      timeZone: "UTC",
+      modelAliases: resolveModelAliases({ "mistral-5-nano": "claude-fable-5" }),
+    });
+    expect(buckets.map((b) => b.model)).toEqual(["claude-fable-5"]);
+  });
+
   it("keeps sessions when a file switches model and then returns", () => {
     const rows = [
       record(),

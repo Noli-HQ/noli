@@ -85,6 +85,17 @@ describe("usage pricing", () => {
     ).toBe(1.5);
   });
 
+  it("prices an open model's context sizes at the model's own price", () => {
+    const listed = parseRateTable({ "mistral-5-nano": rate(1e-6) });
+    expect(lookupRate(listed, "mistral-5-nano-256k")).toEqual(lookupRate(listed, "mistral-5-nano"));
+    const overrides = createOverrideRateTable({
+      "mistral-5-nano": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 2 },
+    });
+    expect(
+      priceUsageWithCacheSavings(new Map(), record("mistral-5-nano-256k"), overrides).costSource,
+    ).toBe("modelPriced");
+  });
+
   it("falls back to estimates for negative costs but respects a reported zero", () => {
     const table = parseRateTable({ "example-model": rate(1e-6) });
     expect(priceUsageWithCacheSavings(table, record("example-model", -1))).toEqual(
