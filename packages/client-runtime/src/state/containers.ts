@@ -20,7 +20,9 @@ import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { WS_METHODS } from "@noli/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { mSource, msg } from "gt-i18n";
@@ -40,6 +42,8 @@ export const SNAPSHOT_OP_STALE_MS = 60_000;
 export const NOTIFIED_OP_IDS_MAX = 64;
 /** Initial blocked-row ceiling before explicit cursor pagination loads older pages. */
 export const CONTAINER_BLOCKED_BASE_LIMIT = 10;
+/** Hard memory ceiling for live blocked-row accumulation before tail eviction resets pagination. */
+export const CONTAINER_BLOCKED_MAX_ROWS = 200;
 /** Bounded recent-operations ring size mirrored from the server snapshot. */
 export const CONTAINER_RECENT_OPERATIONS_MAX = 32;
 /** Max thread op histories kept in memory across unmounts; active pending entries are preserved. */
@@ -123,13 +127,17 @@ function mergeBlockedEntries(
   previous: ReadonlyArray<ContainerBlockedEntry>,
   incoming: ReadonlyArray<ContainerBlockedEntry>,
   maxRows: number,
-): ReadonlyArray<ContainerBlockedEntry> {
-  if (incoming.length === 0) return previous;
+): { readonly entries: ReadonlyArray<ContainerBlockedEntry>; readonly evicted: boolean } {
+  if (incoming.length === 0) return { entries: previous, evicted: false };
   const byId = new Map<string, ContainerBlockedEntry>(previous.map((entry) => [entry.id, entry]));
   for (const entry of incoming) {
     byId.set(entry.id, entry);
   }
-  return [...byId.values()].sort(compareBlockedEntriesNewestFirst).slice(0, maxRows);
+  const sorted = [...byId.values()].sort(compareBlockedEntriesNewestFirst);
+  if (sorted.length <= maxRows) {
+    return { entries: sorted, evicted: false };
+  }
+  return { entries: sorted.slice(0, maxRows), evicted: true };
 }
 
 function mergeRecentOperations(
@@ -150,7 +158,7 @@ function mergeRecentOperations(
     .filter((entry) => entry.status !== "pending")
     .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
   const keepSettled = Math.max(0, CONTAINER_RECENT_OPERATIONS_MAX - pending.length);
-  return [...settled.slice(-keepSettled), ...pending];
+  return [...(keepSettled <= 0 ? [] : settled.slice(-keepSettled)), ...pending];
 }
 
 /**
@@ -169,11 +177,11 @@ export function applyContainerStateEvent(
     return null;
   }
   const blockedLimit =
-    maxBlockedRows ?? Math.max(CONTAINER_BLOCKED_BASE_LIMIT, previous.blocked.length);
-  const blocked =
+    maxBlockedRows ?? Math.max(CONTAINER_BLOCKED_MAX_ROWS, previous.blocked.length);
+  const mergedBlocked =
     event.blockedAddedOrUpdated !== undefined && event.blockedAddedOrUpdated.length > 0
       ? mergeBlockedEntries(previous.blocked, event.blockedAddedOrUpdated, blockedLimit)
-      : previous.blocked;
+      : { entries: previous.blocked, evicted: false };
   const recentOperations =
     event.settledOperations !== undefined && event.settledOperations.length > 0
       ? mergeRecentOperations(previous.recentOperations, event.settledOperations)
@@ -186,9 +194,10 @@ export function applyContainerStateEvent(
     grants: event.grants ?? previous.grants,
     accounts: event.accounts ?? previous.accounts,
     ports: event.ports ?? previous.ports,
-    blocked,
+    blocked: mergedBlocked.entries,
     blockedTotal: event.blockedTotal ?? previous.blockedTotal,
-    blockedNextCursor: previous.blockedNextCursor,
+    // Tail eviction invalidates the keyset cursor; clear it so pagination never skips evicted rows.
+    blockedNextCursor: mergedBlocked.evicted ? null : previous.blockedNextCursor,
     unimportedCommits:
       event.unimportedCommits !== undefined ? event.unimportedCommits : previous.unimportedCommits,
     uncommittedFiles:
@@ -244,15 +253,18 @@ export interface ContainerOpFailureNotice {
 export interface ContainerThreadOpsState {
   readonly pendingOps: ReadonlyMap<CommandId, ContainerPendingOp>;
   readonly notifiedOpIds: ReadonlyArray<CommandId>;
+  readonly settledErrors: ReadonlyMap<CommandId, string>;
 }
 
 export const EMPTY_CONTAINER_THREAD_OPS: ContainerThreadOpsState = {
   pendingOps: new Map(),
   notifiedOpIds: [],
+  settledErrors: new Map(),
 };
 
 export interface ReconcileOperationsResult extends ContainerThreadOpsState {
   readonly failureNotices: ReadonlyArray<ContainerOpFailureNotice>;
+  readonly settledOps: ReadonlyArray<ContainerOperationRecord>;
 }
 
 function appendNotifiedOpId(
@@ -274,11 +286,14 @@ export function reconcileOperations(
   ops: ReadonlyArray<ContainerOperationRecord>,
   mode: "snapshot" | "delta",
   nowMs: number,
+  settledErrors: ReadonlyMap<CommandId, string> = EMPTY_CONTAINER_THREAD_OPS.settledErrors,
 ): ReconcileOperationsResult {
   const nextPending = new Map<CommandId, ContainerPendingOp>(pendingOps);
   let nextNotified = notifiedOpIds;
   const notifiedSet = new Set<CommandId>(notifiedOpIds);
+  const nextSettledErrors = new Map<CommandId, string>(settledErrors);
   const failureNotices: ContainerOpFailureNotice[] = [];
+  const settledOps: ContainerOperationRecord[] = [];
   const seenIds = new Set<CommandId>();
 
   for (const op of ops) {
@@ -298,41 +313,57 @@ export function reconcileOperations(
       continue;
     }
 
-    nextPending.delete(op.commandId);
+    const wasPending = nextPending.delete(op.commandId);
     if (op.status === "succeeded") {
+      nextSettledErrors.delete(op.commandId);
       if (!notifiedSet.has(op.commandId)) {
         notifiedSet.add(op.commandId);
         nextNotified = appendNotifiedOpId(nextNotified, op.commandId);
+        settledOps.push(op);
+      } else if (wasPending) {
+        settledOps.push(op);
       }
       continue;
     }
 
     // status === "failed"
+    const errorMessage = op.error ?? mSource(msg("Container operation failed."));
     if (!notifiedSet.has(op.commandId)) {
       notifiedSet.add(op.commandId);
       nextNotified = appendNotifiedOpId(nextNotified, op.commandId);
+      nextSettledErrors.set(op.commandId, errorMessage);
+      settledOps.push(op);
       failureNotices.push({
         commandId: op.commandId,
         kind: op.kind,
-        error: op.error ?? mSource(msg("Container operation failed.")),
+        error: errorMessage,
         ...(op.grantId !== undefined ? { grantId: op.grantId } : {}),
       });
+    } else if (wasPending) {
+      nextSettledErrors.set(op.commandId, errorMessage);
+      settledOps.push(op);
     }
   }
 
   if (mode === "snapshot") {
+    let settledCount = 0;
     let oldestSettledMs: number | null = null;
     for (const op of ops) {
       if (op.status === "pending") continue;
+      settledCount += 1;
       const timestamp = Date.parse(op.updatedAt);
       if (!Number.isFinite(timestamp)) continue;
       if (oldestSettledMs === null || timestamp < oldestSettledMs) {
         oldestSettledMs = timestamp;
       }
     }
+    // Only treat the ring as having evicted older ops once it is full; otherwise rely on the
+    // staleness TTL so cross-machine clock skew never drops a newly accepted op on first snapshot.
+    const ringFull = settledCount >= CONTAINER_RECENT_OPERATIONS_MAX;
     for (const [commandId, entry] of nextPending) {
       if (seenIds.has(commandId) || !entry.accepted) continue;
-      const olderThanRing = oldestSettledMs !== null && entry.createdAtMs < oldestSettledMs;
+      const olderThanRing =
+        ringFull && oldestSettledMs !== null && entry.createdAtMs < oldestSettledMs;
       const expired = nowMs - entry.createdAtMs >= SNAPSHOT_OP_STALE_MS;
       if (olderThanRing || expired) {
         nextPending.delete(commandId);
@@ -340,10 +371,22 @@ export function reconcileOperations(
     }
   }
 
+  // Keep settledErrors bounded to the retained FIFO notifiedOpIds window.
+  if (nextSettledErrors.size > NOTIFIED_OP_IDS_MAX) {
+    const retainedIds = new Set<CommandId>(nextNotified);
+    for (const commandId of nextSettledErrors.keys()) {
+      if (!retainedIds.has(commandId)) {
+        nextSettledErrors.delete(commandId);
+      }
+    }
+  }
+
   return {
     pendingOps: nextPending,
     notifiedOpIds: nextNotified,
+    settledErrors: nextSettledErrors,
     failureNotices,
+    settledOps,
   };
 }
 
@@ -452,6 +495,12 @@ export interface ContainerThreadOpFailureEvent extends ContainerOpFailureNotice 
   readonly threadId: ThreadId;
 }
 
+export interface ContainerThreadOpSettledEvent {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly operation: ContainerOperationRecord;
+}
+
 export interface ContainerOpsTracker {
   readonly get: (key: string) => ContainerThreadOpsState;
   readonly registerPending: (
@@ -470,6 +519,7 @@ export interface ContainerOpsTracker {
   ) => ReadonlyArray<ContainerOpFailureNotice>;
   readonly subscribe: (key: string, listener: () => void) => () => void;
   readonly onFailure: (listener: (event: ContainerThreadOpFailureEvent) => void) => () => void;
+  readonly onSettled: (listener: (event: ContainerThreadOpSettledEvent) => void) => () => void;
 }
 
 function defaultNowMs(): number {
@@ -488,6 +538,7 @@ export function createContainerOpsTracker(options?: {
   const states = new Map<string, ContainerThreadOpsState>();
   const keyListeners = new Map<string, Set<() => void>>();
   const failureListeners = new Set<(event: ContainerThreadOpFailureEvent) => void>();
+  const settledListeners = new Set<(event: ContainerThreadOpSettledEvent) => void>();
 
   const pruneTrackedThreads = () => {
     if (states.size <= TRACKED_THREADS_MAX) return;
@@ -551,13 +602,26 @@ export function createContainerOpsTracker(options?: {
         ops,
         event.type === "snapshot" ? "snapshot" : "delta",
         nowMs,
+        current.settledErrors,
       );
       writeState(key, {
         pendingOps: reconciled.pendingOps,
         notifiedOpIds: reconciled.notifiedOpIds,
+        settledErrors: reconciled.settledErrors,
       });
-      if (reconciled.failureNotices.length > 0 && failureListeners.size > 0) {
+      if (
+        (reconciled.failureNotices.length > 0 && failureListeners.size > 0) ||
+        (reconciled.settledOps.length > 0 && settledListeners.size > 0)
+      ) {
         const ref = parseThreadKey(key);
+        for (const operation of reconciled.settledOps) {
+          const settledEvent: ContainerThreadOpSettledEvent = {
+            environmentId: ref.environmentId,
+            threadId: ref.threadId,
+            operation,
+          };
+          for (const listener of settledListeners) listener(settledEvent);
+        }
         for (const notice of reconciled.failureNotices) {
           const failureEvent: ContainerThreadOpFailureEvent = {
             ...notice,
@@ -587,6 +651,12 @@ export function createContainerOpsTracker(options?: {
       failureListeners.add(listener);
       return () => {
         failureListeners.delete(listener);
+      };
+    },
+    onSettled: (listener) => {
+      settledListeners.add(listener);
+      return () => {
+        settledListeners.delete(listener);
       };
     },
   };
@@ -668,11 +738,56 @@ export function createContainerEnvironmentAtoms<R, E>(
         : Effect.void,
   });
 
+  const engineStatusLive = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:containers:engine-status-live",
+    tag: WS_METHODS.subscribeContainerEngineStatus,
+    idleTtlMs: 0,
+  });
+
+  const cleanupSettledByEnvironment = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      let count = 0;
+      const unsubscribe = opsTracker.onSettled((event) => {
+        if (event.environmentId === environmentId && event.operation.kind === "import_commits") {
+          count += 1;
+          get.setSelf(count);
+        }
+      });
+      get.addFinalizer(unsubscribe);
+      return count;
+    }),
+  );
+
+  // Refreshes `pendingCleanups` when `engineStatusLive` changes status/retainedDeletes or an
+  // import/discard operation settles, while dropping `engineStatusLive` immediately when hidden.
+  const pendingCleanupsRefreshTrigger = Atom.family((environmentId: EnvironmentId) => {
+    let lastLiveKey: string | null = null;
+    let liveChanges = 0;
+    return Atom.make((get) => {
+      get.addFinalizer(() => {
+        lastLiveKey = null;
+      });
+      const manual = get(pendingCleanupsChanged(environmentId));
+      const settled = get(cleanupSettledByEnvironment(environmentId));
+      const live = Option.getOrNull(
+        AsyncResult.value(get(engineStatusLive({ environmentId, input: {} }))),
+      );
+      if (live !== null) {
+        const key = `${live.status}:${live.retainedDeletes}`;
+        if (lastLiveKey !== null && lastLiveKey !== key) {
+          liveChanges += 1;
+        }
+        lastLiveKey = key;
+      }
+      return `${manual}:${settled}:${liveChanges}`;
+    });
+  });
+
   return {
     engineStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:containers:engine-status",
       tag: WS_METHODS.containerGetEngineStatus,
-      idleTtlMs: 0,
+      idleTtlMs: 10_000,
       staleTimeMs: 10_000,
       refreshTrigger: ({ environmentId }) => engineChanged(environmentId),
     }),
@@ -681,14 +796,10 @@ export function createContainerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.containerListPendingCleanups,
       idleTtlMs: 0,
       staleTimeMs: 0,
-      refreshTrigger: ({ environmentId }) => pendingCleanupsChanged(environmentId),
+      refreshTrigger: ({ environmentId }) => pendingCleanupsRefreshTrigger(environmentId),
     }),
     /** Event-driven machine engine readiness; subscribed only while an active container surface shows. */
-    engineStatusLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:containers:engine-status-live",
-      tag: WS_METHODS.subscribeContainerEngineStatus,
-      idleTtlMs: 0,
-    }),
+    engineStatusLive,
     /** Live thread container state + grants; drops immediately when hidden (`idleTtlMs: 0`). */
     state: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:containers:state",
@@ -803,8 +914,15 @@ export function createContainerEnvironmentAtoms<R, E>(
     importAndPurgeDeleted: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:containers:import-and-purge-deleted",
       tag: WS_METHODS.containerImportAndPurgeDeleted,
+      ...trackOpHooks(() => ({ kind: "import_commits" })),
       onSuccess: (target, registry) =>
-        refreshPendingCleanups(target, registry).pipe(
+        Effect.sync(() => {
+          opsTracker.markAccepted(
+            threadKey({ environmentId: target.environmentId, threadId: target.input.threadId }),
+            target.input.commandId,
+          );
+        }).pipe(
+          Effect.andThen(refreshPendingCleanups(target, registry)),
           Effect.andThen(refreshEngine(target, registry)),
         ),
     }),

@@ -415,7 +415,7 @@ it("keeps a recording another tab's saved draft names", async () => {
         draftThreadsByThreadKey: {},
         logicalProjectDraftThreadKeyByLogicalProjectKey: {},
       },
-      version: 9,
+      version: 10,
     }),
   );
   expect(

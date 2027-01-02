@@ -10,6 +10,7 @@ import type {
 
 import {
   applyContainerStateEvent,
+  CONTAINER_RECENT_OPERATIONS_MAX,
   createContainerOpsTracker,
   mergeContainerBlockedPage,
   NOTIFIED_OP_IDS_MAX,
@@ -380,6 +381,108 @@ describe("reconcileOperations and ContainerOpsTracker (v3 §5.3 regressions)", (
     expect(notified[0]).toBe(CommandId.make("cmd-10"));
     expect(notified.at(-1)).toBe(CommandId.make(`cmd-${NOTIFIED_OP_IDS_MAX + 9}`));
   });
+
+  it("does not prune a fresh accepted op on a sparse snapshot with clock skew, but prunes once the ring is full", () => {
+    const clientNowMs = Date.parse("2027-01-01T12:00:00.000Z");
+    const freshCmd = CommandId.make("cmd-fresh-accepted");
+    const pending = new Map<CommandId, ContainerPendingOp>([
+      [
+        freshCmd,
+        {
+          commandId: freshCmd,
+          kind: "import_commits",
+          createdAtMs: clientNowMs,
+          accepted: true,
+        },
+      ],
+    ]);
+
+    // Server clock is 10s ahead of client clock, with only 1 settled op (ring not full).
+    const sparseSnapshot = reconcileOperations(
+      pending,
+      [],
+      [
+        {
+          commandId: CommandId.make("cmd-prior"),
+          kind: "restart",
+          status: "succeeded",
+          updatedAt: "2027-01-01T12:00:10.000Z",
+        },
+      ],
+      "snapshot",
+      clientNowMs + 500,
+    );
+    expect(sparseSnapshot.pendingOps.has(freshCmd)).toBe(true);
+
+    // Once the ring holds CONTAINER_RECENT_OPERATIONS_MAX settled entries all newer than the
+    // accepted op, snapshot reconciliation safely prunes the evicted op.
+    const fullRingOps: ContainerOperationRecord[] = Array.from(
+      { length: CONTAINER_RECENT_OPERATIONS_MAX },
+      (_, index) => ({
+        commandId: CommandId.make(`cmd-ring-${index}`),
+        kind: "restart",
+        status: "succeeded",
+        updatedAt: `2027-01-01T12:00:${String(5 + index).padStart(2, "0")}.000Z`,
+      }),
+    );
+    const fullRingSnapshot = reconcileOperations(
+      pending,
+      [],
+      fullRingOps,
+      "snapshot",
+      clientNowMs + 10_000,
+    );
+    expect(fullRingSnapshot.pendingOps.has(freshCmd)).toBe(false);
+  });
+
+  it("retains settledErrors for failed operations and drops pending ops when ring is full of pending items", () => {
+    const baseMs = Date.parse("2027-01-01T12:00:00.000Z");
+    const tracker = createContainerOpsTracker({ now: () => baseMs });
+    const cmdFail = CommandId.make("cmd-cleanup-fail");
+    tracker.registerPending(THREAD_KEY, { commandId: cmdFail, kind: "import_commits" });
+    tracker.markAccepted(THREAD_KEY, cmdFail);
+
+    tracker.reconcileFromEvent(THREAD_KEY, {
+      type: "update",
+      settledOperations: [
+        {
+          commandId: cmdFail,
+          kind: "import_commits",
+          status: "failed",
+          updatedAt: "2027-01-01T12:00:02.000Z",
+          error: "merge conflict in worktree",
+        },
+      ],
+    });
+    expect(tracker.get(THREAD_KEY).pendingOps.has(cmdFail)).toBe(false);
+    expect(tracker.get(THREAD_KEY).settledErrors.get(cmdFail)).toBe("merge conflict in worktree");
+
+    // When pending entries already fill CONTAINER_RECENT_OPERATIONS_MAX, settled entries must
+    // drop completely (never `settled.slice(-0)` keeping every settled op).
+    const fullPending: ContainerOperationRecord[] = Array.from(
+      { length: CONTAINER_RECENT_OPERATIONS_MAX },
+      (_, index) => ({
+        commandId: CommandId.make(`pending-${index}`),
+        kind: "restart",
+        status: "pending",
+        updatedAt: `2027-01-01T12:00:${String(index).padStart(2, "0")}.000Z`,
+      }),
+    );
+    const snapshot = makeSnapshot({ recentOperations: fullPending });
+    const updated = applyContainerStateEvent(snapshot, {
+      type: "update",
+      settledOperations: [
+        {
+          commandId: CommandId.make("settled-overflow"),
+          kind: "restart",
+          status: "succeeded",
+          updatedAt: "2027-01-01T12:01:00.000Z",
+        },
+      ],
+    })!;
+    expect(updated.recentOperations).toHaveLength(CONTAINER_RECENT_OPERATIONS_MAX);
+    expect(updated.recentOperations.every((op) => op.status === "pending")).toBe(true);
+  });
 });
 
 describe("applyContainerStateEvent and mergeContainerBlockedPage", () => {
@@ -420,6 +523,45 @@ describe("applyContainerStateEvent and mergeContainerBlockedPage", () => {
     expect(afterPage.blocked.map((entry) => entry.id)).toEqual(["b1", "b3", "b2", "b0"]);
     expect(afterPage.blockedTotal).toBe(4);
     expect(afterPage.blockedNextCursor).toBeNull();
+  });
+
+  it("keeps blockedNextCursor intact across live arrivals and clears it when tail rows are evicted", () => {
+    const initialTen = Array.from({ length: 10 }, (_, index) =>
+      makeBlocked(
+        `b${10 - index}`,
+        `h${10 - index}.example:443`,
+        `2027-01-01T12:00:${String(10 - index).padStart(2, "0")}.000Z`,
+      ),
+    );
+    const snapshot = makeSnapshot({
+      blocked: initialTen,
+      blockedTotal: 15,
+      blockedNextCursor: "cursor-after-b1",
+    });
+
+    // Normal live arrival grows past 10 without evicting b1, keeping the pagination cursor valid.
+    const withEleventh = applyContainerStateEvent(snapshot, {
+      type: "update",
+      blockedAddedOrUpdated: [makeBlocked("b11", "h11.example:443", "2027-01-01T12:00:11.000Z")],
+      blockedTotal: 16,
+    })!;
+    expect(withEleventh.blocked).toHaveLength(11);
+    expect(withEleventh.blocked.at(-1)?.id).toBe("b1");
+    expect(withEleventh.blockedNextCursor).toBe("cursor-after-b1");
+
+    // When a cap actually evicts older tail rows, clear blockedNextCursor so pagination cannot skip them.
+    const evicted = applyContainerStateEvent(
+      snapshot,
+      {
+        type: "update",
+        blockedAddedOrUpdated: [makeBlocked("b11", "h11.example:443", "2027-01-01T12:00:11.000Z")],
+        blockedTotal: 16,
+      },
+      10,
+    )!;
+    expect(evicted.blocked).toHaveLength(10);
+    expect(evicted.blocked.at(-1)?.id).toBe("b2");
+    expect(evicted.blockedNextCursor).toBeNull();
   });
 });
 

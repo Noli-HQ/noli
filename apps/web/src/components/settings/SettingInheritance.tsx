@@ -58,10 +58,17 @@ const BACKGROUND_ACTIVITY_PROFILE_LABELS: Record<string, string | Msg> = {
   custom: msg({ context: "background activity power profile" })`Advanced`,
 };
 
+const CONTAINER_ARCHIVED_RETENTION_LABELS: Record<string, string | Msg> = {
+  keep: msg({ context: "storage retention, never automatically delete" })`Keep`,
+  "30d": msg("Delete after 30 days"),
+  "90d": msg("Delete after 90 days"),
+};
+
 function formatValue(
   key: keyof ServerSettings,
   value: unknown,
   resolve: MessageResolver = mSource,
+  field?: SettingField,
 ): string {
   if (value === null || value === undefined) {
     return key === "pullRequestMergeMethod"
@@ -84,19 +91,50 @@ function formatValue(
       : resolve(msg({ context: "setting value" })`Off`);
   }
   if (typeof value === "number") {
-    return key === "sidebarAutoSettleAfterDays"
-      ? resolve(
+    if (key === "sidebarAutoSettleAfterDays") {
+      return resolve(
+        msg`${plural(
+          { count: value },
+          {
+            one: part`${{ count: value }} day`,
+            other: part`${{ count: value }} days`,
+          },
+        )}`,
+      );
+    }
+    if (key === "containerPreferences") {
+      if (field === "limits.cpuCores") {
+        return resolve(
           msg`${plural(
             { count: value },
             {
-              one: part`${{ count: value }} day`,
-              other: part`${{ count: value }} days`,
+              one: part`${{ count: value }} core`,
+              other: part`${{ count: value }} cores`,
             },
           )}`,
-        )
-      : String(value);
+        );
+      }
+      if (field === "limits.memoryGb") {
+        return resolve(msg`${{ count: value }} GB`);
+      }
+      if (field === "limits.pidsLimit") {
+        return resolve(
+          msg`${plural(
+            { count: value },
+            {
+              one: part`${{ count: value }} process`,
+              other: part`${{ count: value }} processes`,
+            },
+          )}`,
+        );
+      }
+    }
+    return String(value);
   }
   if (typeof value === "string") {
+    if (key === "containerPreferences" && value in CONTAINER_ARCHIVED_RETENTION_LABELS) {
+      return resolve(CONTAINER_ARCHIVED_RETENTION_LABELS[value]!);
+    }
     if (key === "defaultThreadEnvMode" && (value === "local" || value === "worktree")) {
       return resolveEnvModeLabel(value, resolve);
     }
@@ -195,7 +233,7 @@ export function settingInheritanceLayers(
       label: resolve(msg("Project")),
       value:
         source === "project"
-          ? formatValue(key, pick(target.settings[key]), resolve)
+          ? formatValue(key, pick(target.settings[key]), resolve, field)
           : resolve(msg("Inherits")),
       effective: source === "project",
       set: source === "project",
@@ -204,7 +242,9 @@ export function settingInheritanceLayers(
   layers.push({
     key: "environment",
     label: target.label,
-    value: environmentSet ? formatValue(key, environmentValue, resolve) : resolve(msg("Inherits")),
+    value: environmentSet
+      ? formatValue(key, environmentValue, resolve, field)
+      : resolve(msg("Inherits")),
     effective: source === "environment" && environmentSet,
     set: environmentSet,
   });
@@ -214,7 +254,7 @@ export function settingInheritanceLayers(
       label: "noli.json",
       value:
         source === "noli.json"
-          ? formatValue(key, pick(target.settings[key]), resolve)
+          ? formatValue(key, pick(target.settings[key]), resolve, field)
           : resolve(msg("Inherits")),
       effective: source === "noli.json",
       set: source === "noli.json",
@@ -225,7 +265,7 @@ export function settingInheritanceLayers(
   layers.push({
     key: "built-in",
     label: resolve(msg({ context: "built-in default value" })`Default`),
-    value: formatValue(key, builtIn, resolve),
+    value: formatValue(key, builtIn, resolve, field),
     effective: source === "environment" && !environmentSet,
     set: true,
   });
@@ -594,6 +634,7 @@ export function SettingInheritance({
                                     field,
                                   ),
                                   messages,
+                                  field,
                                 )
                               : null}
                           </span>

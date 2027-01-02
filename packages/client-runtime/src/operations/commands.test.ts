@@ -1428,4 +1428,103 @@ describe("V2 environment commands", () => {
         expect(launches[1]?.reuseExistingThread).toBe(true);
       }).pipe(Effect.provide(layerTestRandom)),
   );
+
+  it.effect(
+    "rejects container launch without prepareWorktree before uploading attachments or calling onSent, and routes explicit host target through launchThread",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        let uploaded = 0;
+        let sent = 0;
+        const supervisor = yield* makeSupervisor({ commands, projects: [], launches });
+        const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+        yield* SubscriptionRef.set(
+          supervisor.session,
+          Option.some({
+            ...session,
+            client: {
+              ...session.client,
+              [WS_METHODS.assetsPersistChatAttachments]: () => {
+                uploaded += 1;
+                return Effect.succeed({ attachments: [] });
+              },
+            } as unknown as WsRpcProtocolClient,
+          }),
+        );
+
+        const rejected = yield* startThreadTurn({
+          commandId: CommandId.make("container-no-worktree"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("msg-container-no-wt"),
+            role: "user",
+            text: "Run in container",
+            attachments: [
+              {
+                type: "image",
+                name: "shot.png",
+                mimeType: "image/png",
+                sizeBytes: 4,
+                dataUrl: "data:image/png;base64,AAAA",
+              },
+            ],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          onSent: () => {
+            sent += 1;
+          },
+          bootstrap: {
+            existingThread: {
+              projectId: v2Projection.thread.projectId,
+              title: v2Projection.thread.title,
+            },
+            executionTarget: "container",
+          },
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.exit,
+        );
+
+        assert(Exit.isFailure(rejected));
+        expect(Cause.squash(rejected.cause)).toMatchObject({
+          _tag: "ContainerConfinementError",
+          code: "local_workspace_unsupported",
+        });
+        expect(uploaded).toBe(0);
+        expect(sent).toBe(0);
+        expect(commands).toEqual([]);
+        expect(launches).toEqual([]);
+
+        yield* startThreadTurn({
+          commandId: CommandId.make("host-existing-thread"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("msg-host-existing"),
+            role: "user",
+            text: "Run on host",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          modelSelection: v2Projection.thread.modelSelection,
+          bootstrap: {
+            existingThread: {
+              projectId: v2Projection.thread.projectId,
+              title: v2Projection.thread.title,
+            },
+            executionTarget: "host",
+          },
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(commands).toEqual([]);
+        expect(launches).toHaveLength(1);
+        expect(launches[0]).toMatchObject({
+          reuseExistingThread: true,
+          executionTarget: "host",
+          workspaceStrategy: { type: "root" },
+        });
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
 });

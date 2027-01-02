@@ -6,6 +6,7 @@ import {
   moveSidebarRowToken,
   newestAgentSidebarRowLayout,
   resolveSidebarRowLayout,
+  resolveSidebarRowLines,
   setSidebarRowLineKept,
   setSidebarRowTokenForm,
   SIDEBAR_ROW_ITEMS,
@@ -62,6 +63,39 @@ describe("stored thread row layouts", () => {
     expect(resolved.bottom[0]?.form).toBe("compact");
     expect(ids(resolved.hidden)).toEqual(["terminals", "subagents"]);
     expect(resolved.keepLines).toEqual(["middle", "bottom"]);
+  });
+
+  it("places unmentioned runIn in hidden when a custom layout leaves bottom empty", () => {
+    const titleOnlyFixedHeight = {
+      top: [],
+      middle: ["title"],
+      bottom: [],
+      hidden: [
+        "projectIcon",
+        "projectName",
+        "branch",
+        "agents",
+        "environment",
+        "terminals",
+        "subagents",
+        "pullRequest",
+        "issues",
+      ],
+      keep: ["middle", "bottom"],
+    };
+
+    const resolved = resolveSidebarRowLayout(titleOnlyFixedHeight);
+    expect(ids(resolved.bottom)).toEqual([]);
+    expect(ids(resolved.hidden)).toContain("runIn");
+
+    const lines = resolveSidebarRowLines({
+      lines: { top: resolved.top, middle: resolved.middle, bottom: resolved.bottom },
+      titleLine: "middle",
+      keepLines: resolved.keepLines,
+      hasContent: (token) => token.id === "title" || token.id === "time",
+    });
+    expect(lines.bottom).toBeNull();
+    expect(resolveSidebarRowLayout(storedSidebarRowLayout(resolved))).toEqual(resolved);
   });
 });
 

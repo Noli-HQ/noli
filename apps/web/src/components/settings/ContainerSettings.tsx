@@ -7,6 +7,7 @@ import { AuthAccessWriteScope } from "@noli/contracts/auth";
 import { CommandId, type EnvironmentId, type ProjectId } from "@noli/contracts/baseSchemas";
 import type {
   ContainerArchivedRetention,
+  ContainerDeleteConfirmation,
   ContainerEngineStatus,
   ContainerPendingCleanupEntry,
   ContainerPolicy,
@@ -29,6 +30,7 @@ import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { randomUUID } from "../../lib/utils";
 import { containerEnvironment } from "../../state/containers";
 import { useServerConfigs } from "../../state/entities";
+import { useEnvironments } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
@@ -768,12 +770,34 @@ function ContainerDefaultsSection({
   );
 }
 
-function ContainerLimitsSection() {
+function ContainerLimitsSection({
+  eligibleEnvironmentIds,
+}: {
+  readonly eligibleEnvironmentIds: readonly EnvironmentId[];
+}) {
   const gt = useGT();
-  const { targets } = useSettingsScope();
+  const { targets, connectedEnvironments } = useSettingsScope();
   const scopedSettings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const limits = scopedSettings.containerPreferences.limits;
+
+  if (
+    connectedEnvironments.some(
+      (environment) => environment.serverConfig?.environment.capabilities.containers !== true,
+    )
+  ) {
+    return (
+      <SettingsSection id="container-limits" title={gt`Limits`} variant="plain">
+        <SettingsScopeNotice
+          inline
+          target="environment"
+          eligibleEnvironmentIds={eligibleEnvironmentIds}
+        >
+          {gt`Update the selected machines or select one that supports containers to edit container limits.`}
+        </SettingsScopeNotice>
+      </SettingsSection>
+    );
+  }
 
   const cpuMixed = targets.some(
     (entry) => entry.settings.containerPreferences.limits.cpuCores !== limits.cpuCores,
@@ -907,7 +931,17 @@ function PendingCleanupRow({
   readonly entry: ContainerPendingCleanupEntry;
 }) {
   const gt = useGT();
-  const [busyMode, setBusyMode] = useState<"import" | "discard" | null>(null);
+  const m = useMessages();
+  const visible = useDocumentVisible();
+  const [activeOp, setActiveOp] = useState<{
+    readonly commandId: CommandId;
+    readonly mode: "import" | "discard";
+  } | null>(null);
+  const [previewingDiscard, setPreviewingDiscard] = useState(false);
+  const [discardPreview, setDiscardPreview] = useState<{
+    readonly totalUnimportedCommits: number;
+    readonly confirmation: ContainerDeleteConfirmation;
+  } | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
   const importAndPurge = useAtomCommand(containerEnvironment.importAndPurgeDeleted, {
     reportFailure: false,
@@ -930,37 +964,62 @@ function PendingCleanupRow({
     containerEnvironment.previewThreadDeletion.permissionAtom(environmentId),
   );
 
+  const opsState = useAtomValue(
+    containerEnvironment.pendingOps({ environmentId, threadId: entry.threadId }),
+  );
+  const isTrackingActiveOp = activeOp !== null && opsState.pendingOps.has(activeOp.commandId);
+  const isBusy = isTrackingActiveOp || opsState.pendingOps.size > 0;
+  const busyMode: "import" | "discard" | null = isBusy ? (activeOp?.mode ?? "import") : null;
+
+  // Subscribes only while a cleanup op is pending and visible so background settlement reconciles
+  // `opsTracker` and surfaces async failures on this row.
+  const stateQuery = useEnvironmentQuery(
+    visible && isBusy
+      ? containerEnvironment.state({ environmentId, input: { threadId: entry.threadId } })
+      : null,
+    m,
+  );
+  const asyncError =
+    activeOp !== null ? (opsState.settledErrors.get(activeOp.commandId) ?? null) : null;
+  const displayedError = rowError ?? asyncError ?? (isBusy ? stateQuery.error : null);
+
   const handleImport = async () => {
-    setBusyMode("import");
+    const commandId = CommandId.make(randomUUID());
+    setDiscardPreview(null);
     setRowError(null);
+    setActiveOp({ commandId, mode: "import" });
     const result = await importAndPurge({
       environmentId,
       input: {
-        commandId: CommandId.make(randomUUID()),
+        commandId,
         threadId: entry.threadId,
         mode: "import",
       },
     });
-    setBusyMode(null);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const failure = squashAtomCommandFailure(result);
-      setRowError(
-        failure instanceof Error
-          ? failure.message
-          : gt`Could not import commits from this container.`,
-      );
+    if (result._tag === "Failure") {
+      setActiveOp((current) => (current?.commandId === commandId ? null : current));
+      if (!isAtomCommandInterrupted(result)) {
+        const failure = squashAtomCommandFailure(result);
+        setRowError(
+          failure instanceof Error
+            ? failure.message
+            : gt`Could not import commits from this container.`,
+        );
+      }
     }
   };
 
-  const handleDiscard = async () => {
-    setBusyMode("discard");
+  const handleRequestDiscardPreview = async () => {
+    setPreviewingDiscard(true);
+    setDiscardPreview(null);
+    setActiveOp(null);
     setRowError(null);
     const previewResult = await previewDeletion({
       environmentId,
       input: { threadId: entry.threadId },
     });
+    setPreviewingDiscard(false);
     if (previewResult._tag === "Failure") {
-      setBusyMode(null);
       if (!isAtomCommandInterrupted(previewResult)) {
         const failure = squashAtomCommandFailure(previewResult);
         setRowError(
@@ -973,25 +1032,41 @@ function PendingCleanupRow({
     }
     const confirmation = previewResult.value.confirmation;
     if (confirmation === null || previewResult.value.unavailableCount > 0) {
-      setBusyMode(null);
-      setRowError(gt`Can't discard volumes while Docker is unavailable.`);
+      setRowError(
+        gt`Can't check for unimported commits while Docker is unavailable. Try again once Docker is running.`,
+      );
       return;
     }
+    setDiscardPreview({
+      totalUnimportedCommits: previewResult.value.totalUnimportedCommits,
+      confirmation,
+    });
+  };
+
+  const handleConfirmDiscard = async () => {
+    if (discardPreview === null) return;
+    const { confirmation } = discardPreview;
+    const commandId = CommandId.make(randomUUID());
+    setDiscardPreview(null);
+    setRowError(null);
+    setActiveOp({ commandId, mode: "discard" });
     const discardResult = await importAndPurge({
       environmentId,
       input: {
-        commandId: CommandId.make(randomUUID()),
+        commandId,
         threadId: entry.threadId,
         mode: "discard",
         confirmation,
       },
     });
-    setBusyMode(null);
-    if (discardResult._tag === "Failure" && !isAtomCommandInterrupted(discardResult)) {
-      const failure = squashAtomCommandFailure(discardResult);
-      setRowError(
-        failure instanceof Error ? failure.message : gt`Could not discard container volumes.`,
-      );
+    if (discardResult._tag === "Failure") {
+      setActiveOp((current) => (current?.commandId === commandId ? null : current));
+      if (!isAtomCommandInterrupted(discardResult)) {
+        const failure = squashAtomCommandFailure(discardResult);
+        setRowError(
+          failure instanceof Error ? failure.message : gt`Could not discard container volumes.`,
+        );
+      }
     }
   };
 
@@ -1012,7 +1087,7 @@ function PendingCleanupRow({
           <Button
             size="xs"
             variant="outline"
-            disabled={!canImportAndPurge || busyMode !== null}
+            disabled={!canImportAndPurge || isBusy || previewingDiscard}
             onClick={() => void handleImport()}
           >
             {busyMode === "import" ? gt`Importing…` : gt`Import commits and purge`}
@@ -1020,16 +1095,57 @@ function PendingCleanupRow({
           <Button
             size="xs"
             variant="ghost"
-            disabled={!canDiscard || !canPreviewDeletion || busyMode !== null}
-            onClick={() => void handleDiscard()}
+            disabled={!canDiscard || !canPreviewDeletion || isBusy || previewingDiscard}
+            onClick={() => void handleRequestDiscardPreview()}
           >
-            {busyMode === "discard" ? gt`Discarding…` : gt`Discard volumes`}
+            {busyMode === "discard"
+              ? gt`Discarding…`
+              : previewingDiscard
+                ? gt`Checking…`
+                : gt`Discard volumes`}
           </Button>
         </div>
       </div>
-      {rowError !== null ? (
+      {discardPreview !== null ? (
+        <div
+          role="region"
+          aria-label={gt`Confirm discarding container volumes`}
+          className="flex flex-wrap items-center justify-between gap-2 border-s-2 border-destructive ps-3 py-1"
+        >
+          <p className="min-w-0 flex-1 text-xs text-foreground">
+            {discardPreview.totalUnimportedCommits > 0
+              ? gt`Discard container volumes and permanently lose ${plural(
+                  { count: discardPreview.totalUnimportedCommits },
+                  {
+                    one: part`${{ count: discardPreview.totalUnimportedCommits }} unimported commit`,
+                    other: part`${{ count: discardPreview.totalUnimportedCommits }} unimported commits`,
+                  },
+                )}?`
+              : gt`Discard container volumes? No unimported commits were found, but container home files will be removed.`}
+          </p>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={isBusy}
+              onClick={() => setDiscardPreview(null)}
+            >
+              <T>Cancel</T>
+            </Button>
+            <Button
+              size="xs"
+              variant="destructive"
+              disabled={!canDiscard || isBusy}
+              onClick={() => void handleConfirmDiscard()}
+            >
+              <T>Discard volumes</T>
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      {displayedError !== null ? (
         <p role="alert" className="text-xs text-destructive-foreground">
-          {rowError}
+          {displayedError}
         </p>
       ) : null}
     </li>
@@ -1072,7 +1188,11 @@ function PendingCleanupsForEnvironment({
   );
 }
 
-function ContainerStorageSection() {
+function ContainerStorageSection({
+  eligibleEnvironmentIds,
+}: {
+  readonly eligibleEnvironmentIds: readonly EnvironmentId[];
+}) {
   const gt = useGT();
   const m = useMessages();
   const { targets, connectedEnvironments } = useSettingsScope();
@@ -1085,41 +1205,56 @@ function ContainerStorageSection() {
   const containerEnvironments = connectedEnvironments.filter(
     (entry) => entry.serverConfig?.environment.capabilities.containers === true,
   );
+  const hasUnsupportedMachine = connectedEnvironments.some(
+    (entry) => entry.serverConfig?.environment.capabilities.containers !== true,
+  );
 
   return (
     <SettingsSection id="container-storage" title={gt`Storage`}>
-      <SettingsRow
-        id="container-archived-retention"
-        title={gt`Archived container data`}
-        description={gt`Archived containers keep their home folder and private Git history. Data is deleted only after unimported commits are imported or none remain.`}
-        serverScoped
-        settingKeys={["containerPreferences"]}
-        settingField="archivedRetention"
-        mixed={retentionMixed}
-        control={
-          <Select
-            value={retentionMixed ? null : retention}
-            onValueChange={(next) => {
-              const value = ARCHIVED_RETENTIONS.find((candidate) => candidate === next);
-              if (value === undefined || (!retentionMixed && value === retention)) return;
-              updateSettings({ containerPreferences: { archivedRetention: value } });
-            }}
+      {hasUnsupportedMachine ? (
+        <div className="py-2">
+          <SettingsScopeNotice
+            inline
+            target="environment"
+            eligibleEnvironmentIds={eligibleEnvironmentIds}
           >
-            <SelectTrigger size="sm" aria-label={gt`Archived container data`}>
-              <SelectValue>
-                {retentionMixed ? gt`Mixed` : m(ARCHIVED_RETENTION_LABELS[retention])}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectPopup align="end" alignItemWithTrigger={false}>
-              {ARCHIVED_RETENTIONS.map((option) => (
-                <SelectItem key={option} value={option}>
-                  {m(ARCHIVED_RETENTION_LABELS[option])}
-                </SelectItem>
-              ))}
-            </SelectPopup>
-          </Select>
-        }
-      />
+            {gt`Update the selected machines or select one that supports containers to edit archived container retention.`}
+          </SettingsScopeNotice>
+        </div>
+      ) : (
+        <SettingsRow
+          id="container-archived-retention"
+          title={gt`Archived container data`}
+          description={gt`Archived containers keep their home folder and private Git history. Data is deleted only after unimported commits are imported or none remain.`}
+          serverScoped
+          settingKeys={["containerPreferences"]}
+          settingField="archivedRetention"
+          mixed={retentionMixed}
+          control={
+            <Select
+              value={retentionMixed ? null : retention}
+              onValueChange={(next) => {
+                const value = ARCHIVED_RETENTIONS.find((candidate) => candidate === next);
+                if (value === undefined || (!retentionMixed && value === retention)) return;
+                updateSettings({ containerPreferences: { archivedRetention: value } });
+              }}
+            >
+              <SelectTrigger size="sm" aria-label={gt`Archived container data`}>
+                <SelectValue>
+                  {retentionMixed ? gt`Mixed` : m(ARCHIVED_RETENTION_LABELS[retention])}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {ARCHIVED_RETENTIONS.map((option) => (
+                  <SelectItem key={option} value={option}>
+                    {m(ARCHIVED_RETENTION_LABELS[option])}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          }
+        />
+      )}
       {containerEnvironments.map((environment) => (
         <PendingCleanupsForEnvironment
           key={environment.environmentId}
@@ -1140,14 +1275,19 @@ function ContainerStorageSection() {
 export function ContainerSettingsPanel() {
   const gt = useGT();
   const { scope, connectedEnvironments, groups } = useSettingsScope();
+  const { environments: allEnvironments } = useEnvironments();
   const configs = useServerConfigs();
   const target = containerPolicyTarget(scope);
   const targetEnvironment =
     target === null ? undefined : configs.get(target.environmentId)?.environment;
 
-  const hasAnySupportedMachine = connectedEnvironments.some(
-    (entry) => entry.serverConfig?.environment.capabilities.containers === true,
-  );
+  const eligibleAllEnvironmentIds = allEnvironments
+    .filter((entry) => entry.serverConfig?.environment.capabilities.containers === true)
+    .map((entry) => entry.environmentId);
+  const eligibleSelectedEnvironmentIds = connectedEnvironments
+    .filter((entry) => entry.serverConfig?.environment.capabilities.containers === true)
+    .map((entry) => entry.environmentId);
+  const hasAnySupportedMachine = eligibleSelectedEnvironmentIds.length > 0;
 
   if (scope.kind === "unavailable") return null;
 
@@ -1155,7 +1295,11 @@ export function ContainerSettingsPanel() {
     return (
       <SettingsPageContainer>
         <SettingsSection id="container-defaults" title={gt`Defaults`} variant="plain">
-          <SettingsScopeNotice inline target="environment">
+          <SettingsScopeNotice
+            inline
+            target="environment"
+            eligibleEnvironmentIds={eligibleAllEnvironmentIds}
+          >
             {gt`Update or select a machine that supports containers to edit container settings.`}
           </SettingsScopeNotice>
         </SettingsSection>
@@ -1200,13 +1344,17 @@ export function ContainerSettingsPanel() {
         />
       ) : (
         <SettingsSection id="container-defaults" title={gt`Defaults`} variant="plain">
-          <p className="px-3 text-sm text-muted-foreground sm:px-4">
-            <T>Choose one machine to edit container defaults.</T>
-          </p>
+          <SettingsScopeNotice
+            inline
+            target="environment"
+            eligibleEnvironmentIds={eligibleSelectedEnvironmentIds}
+          >
+            {gt`Choose one machine to edit container defaults.`}
+          </SettingsScopeNotice>
         </SettingsSection>
       )}
-      <ContainerLimitsSection />
-      <ContainerStorageSection />
+      <ContainerLimitsSection eligibleEnvironmentIds={eligibleSelectedEnvironmentIds} />
+      <ContainerStorageSection eligibleEnvironmentIds={eligibleSelectedEnvironmentIds} />
     </SettingsPageContainer>
   );
 }

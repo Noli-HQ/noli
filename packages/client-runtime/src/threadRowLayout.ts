@@ -131,11 +131,18 @@ export function resolveSidebarRowLayout(
       if (token) place(line, token);
     }
   }
-  // Items a saved layout never mentions, such as ones added later, take their default line.
+  // Items a saved layout never mentions, such as ones added later, take their default line;
+  // unmentioned `runIn` stays hidden when its default line is empty so folded rows stay collapsed.
   for (const line of SIDEBAR_ROW_LINES) {
     for (const value of defaults[line]) {
       const token = parseToken(value);
-      if (token && token.id !== "spacer") place(line, token);
+      if (token && token.id !== "spacer") {
+        const targetLine =
+          hasStored && line !== "hidden" && token.id === "runIn" && layout[line].length === 0
+            ? "hidden"
+            : line;
+        place(targetLine, token);
+      }
     }
   }
   return layout;

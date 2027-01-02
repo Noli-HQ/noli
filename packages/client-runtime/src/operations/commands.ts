@@ -914,6 +914,16 @@ const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
+  const bootstrap = input.bootstrap?.createThread;
+  const existingThread = input.bootstrap?.existingThread;
+  const prepareWorktree = input.bootstrap?.prepareWorktree;
+  const executionTarget = bootstrap?.executionTarget ?? input.bootstrap?.executionTarget;
+  if (executionTarget === "container" && prepareWorktree === undefined) {
+    return yield* new ContainerConfinementError({
+      code: "local_workspace_unsupported",
+      reason: "Containers require a dedicated worktree.",
+    });
+  }
   if (input.waitForSession) yield* awaitSession();
   const commandId = yield* allocateCommandId(input);
   const attachments = yield* persistAttachments(
@@ -928,10 +938,11 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   );
   const resend = input.resendAfterSocketLoss ?? true;
   input.onSent?.();
-  const bootstrap = input.bootstrap?.createThread;
-  const existingThread = input.bootstrap?.existingThread;
-  const prepareWorktree = input.bootstrap?.prepareWorktree;
-  if (bootstrap !== undefined || prepareWorktree !== undefined) {
+  if (
+    bootstrap !== undefined ||
+    prepareWorktree !== undefined ||
+    input.bootstrap?.executionTarget !== undefined
+  ) {
     const thread =
       bootstrap ??
       (existingThread !== undefined && input.modelSelection !== undefined
@@ -967,13 +978,6 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
-    const executionTarget = bootstrap?.executionTarget ?? input.bootstrap?.executionTarget;
-    if (executionTarget === "container" && workspaceStrategy.type !== "worktree") {
-      return yield* new ContainerConfinementError({
-        code: "local_workspace_unsupported",
-        reason: "Containers require a dedicated worktree.",
-      });
-    }
     const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
       commandId,
       creationSource: input.creationSource ?? "web",

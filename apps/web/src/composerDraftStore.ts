@@ -1944,7 +1944,6 @@ function resolveDraftExecutionTargetState(input: {
 
   const baseEnvMode: DraftThreadEnvMode =
     options?.envMode ?? (resolvedWorktreePath ? "worktree" : (existing?.envMode ?? "local"));
-  const workspaceExplicit = options?.workspaceExplicit ?? existing?.workspaceExplicit;
 
   if (executionTarget === "container") {
     const enteringContainer = existing?.executionTarget !== "container";
@@ -1958,7 +1957,7 @@ function resolveDraftExecutionTargetState(input: {
       ...(executionTargetExplicit ? { executionTargetExplicit } : {}),
       ...(previousHostEnvMode !== undefined ? { previousHostEnvMode } : {}),
       envMode: "worktree",
-      worktreePath: options?.worktreePath === undefined ? null : resolvedWorktreePath,
+      worktreePath: null,
     };
   }
 
@@ -1966,7 +1965,7 @@ function resolveDraftExecutionTargetState(input: {
   const restoredEnvMode =
     leavingContainer &&
     options?.envMode === undefined &&
-    !workspaceExplicit &&
+    !options?.workspaceExplicit &&
     resolvedWorktreePath === null &&
     existing?.previousHostEnvMode !== undefined
       ? existing.previousHostEnvMode
@@ -2294,6 +2293,11 @@ function normalizePersistedDraftThreads(
         continue;
       }
       const normalizedEnvironmentId = environmentId as EnvironmentId;
+      const normalizedExecutionTarget = isExecutionTarget(candidateDraftThread.executionTarget)
+        ? candidateDraftThread.executionTarget
+        : undefined;
+      const effectiveWorktreePath =
+        normalizedExecutionTarget === "container" ? null : normalizedWorktreePath;
       draftThreadsByThreadKey[threadKey] = {
         threadId,
         environmentId: normalizedEnvironmentId,
@@ -2319,19 +2323,20 @@ function normalizePersistedDraftThreads(
             : DEFAULT_INTERACTION_MODE,
         branch: typeof branch === "string" ? branch : null,
         ...(candidateDraftThread.branchAutomatic === true ? { branchAutomatic: true } : {}),
-        worktreePath: normalizedWorktreePath,
+        worktreePath: effectiveWorktreePath,
         envMode:
-          isExecutionTarget(candidateDraftThread.executionTarget) &&
-          candidateDraftThread.executionTarget === "container"
+          normalizedExecutionTarget === "container"
             ? "worktree"
-            : normalizeDraftThreadEnvMode(candidateDraftThread.envMode, normalizedWorktreePath),
+            : normalizeDraftThreadEnvMode(candidateDraftThread.envMode, effectiveWorktreePath),
         startFromOrigin,
         ...(candidateDraftThread.workspaceExplicit === true ? { workspaceExplicit: true } : {}),
-        ...(isExecutionTarget(candidateDraftThread.executionTarget)
-          ? { executionTarget: candidateDraftThread.executionTarget }
-          : {}),
-        ...(candidateDraftThread.executionTargetExplicit === true
-          ? { executionTargetExplicit: true }
+        ...(normalizedExecutionTarget !== undefined
+          ? {
+              executionTarget: normalizedExecutionTarget,
+              ...(candidateDraftThread.executionTargetExplicit === true
+                ? { executionTargetExplicit: true }
+                : {}),
+            }
           : {}),
         ...(candidateDraftThread.environmentSelection === "manual" ||
         candidateDraftThread.environmentSelection === "auto"
