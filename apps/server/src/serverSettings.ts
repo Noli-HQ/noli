@@ -12,6 +12,7 @@ import { RoutingPolicy } from "@noli/contracts/accountRouting";
 import type { AccountId, AccountRecord, AccountScope } from "@noli/contracts/accounts";
 import type { McpServerName, McpServerProjectOverride } from "@noli/contracts/agentTools";
 import { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ContainerPolicy } from "@noli/contracts/containers";
 import type { DockerPolicy } from "@noli/contracts/docker";
 import type { ManagedPolicySummary } from "@noli/contracts/managedPolicy";
 import { PROVIDER_DISPLAY_NAMES } from "@noli/contracts/model";
@@ -214,6 +215,8 @@ export interface SettingsClient {
   readonly dockerApprovals?: boolean;
   /** Reads a Docker approval's `asks`; without it they are left off. */
   readonly dockerApprovalAsks?: boolean;
+  /** Reads Container approvals; without it a socket sees them as notices (`containerApprovalsWire`). */
+  readonly containerApprovals?: boolean;
 }
 
 export function redactServerSettingsForClient(
@@ -461,6 +464,22 @@ function routingStillExpected(current: ServerSettings, patch: ServerSettingsPatc
       );
 }
 
+/**
+ * Refuses a `containerPolicy` patch whose `containerPolicyExpectedRevision` no longer matches
+ * the current revision. Run under the write lock, before anything of it is applied.
+ */
+function containerPolicyStillExpected(current: ServerSettings, patch: ServerSettingsPatch) {
+  return patch.containerPolicyExpectedRevision === undefined ||
+    current.containerPolicy.revision === patch.containerPolicyExpectedRevision
+    ? Effect.void
+    : Effect.fail(
+        new ServerSettingsError({
+          settingsPath: "containerPolicy",
+          operation: "container-policy-changed",
+        }),
+      );
+}
+
 function applySettingsEdit(
   current: ServerSettings,
   patch: ServerSettingsPatch,
@@ -470,6 +489,7 @@ function applySettingsEdit(
 ) {
   const accounts = patch.allowUsageFor?.length ? options?.usageAccounts : undefined;
   return routingStillExpected(seen, patch).pipe(
+    Effect.andThen(containerPolicyStillExpected(current, patch)),
     Effect.andThen(accounts ?? Effect.undefined),
     Effect.map((list) => applyServerSettingsPatch(current, patch, list)),
   );
@@ -532,6 +552,11 @@ export class ServerSettingsService extends Context.Service<
     /** `dockerPolicy` changed from the latest settings, under the write lock, so no write is lost. */
     readonly updateDockerPolicy: (
       update: (policy: DockerPolicy) => DockerPolicy,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+    /** `containerPolicy` changed atomically under the write lock with revision bump + optional CAS. */
+    readonly updateContainerPolicy: (
+      update: (policy: ContainerPolicy) => ContainerPolicy,
+      options?: { readonly expectedRevision?: number },
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
     /** Updates one project's overrides on the latest settings so no other change is lost. */
     readonly updateProjectSettingsOverrides: (
@@ -738,6 +763,7 @@ export const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           yield* routingStillExpected(currentSettings, patch);
+          yield* containerPolicyStillExpected(currentSettings, patch);
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
@@ -750,6 +776,28 @@ export const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings((currentSettings) =>
         Effect.succeed({ ...currentSettings, dockerPolicy: update(currentSettings.dockerPolicy) }),
       ),
+    updateContainerPolicy: (update, options) =>
+      updateTestSettings((currentSettings) => {
+        if (
+          options?.expectedRevision !== undefined &&
+          currentSettings.containerPolicy.revision !== options.expectedRevision
+        ) {
+          return Effect.fail(
+            new ServerSettingsError({
+              settingsPath: "containerPolicy",
+              operation: "container-policy-changed",
+            }),
+          );
+        }
+        const nextPolicy = update(currentSettings.containerPolicy);
+        return Effect.succeed({
+          ...currentSettings,
+          containerPolicy: {
+            ...nextPolicy,
+            revision: currentSettings.containerPolicy.revision + 1,
+          },
+        });
+      }),
     updateProjectSettingsOverrides: (projectId, update) =>
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyProjectSettingsOverridesUpdate(currentSettings, projectId, update)),
@@ -2468,6 +2516,7 @@ const make = Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           yield* routingStillExpected(seen, patch);
+          yield* containerPolicyStillExpected(current, patch);
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
@@ -2480,6 +2529,28 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings({}, (current) =>
         Effect.succeed({ ...current, dockerPolicy: update(current.dockerPolicy) }),
       ),
+    updateContainerPolicy: (update, options) =>
+      updateAndPersistSettings({}, (current) => {
+        if (
+          options?.expectedRevision !== undefined &&
+          current.containerPolicy.revision !== options.expectedRevision
+        ) {
+          return Effect.fail(
+            new ServerSettingsError({
+              settingsPath: "containerPolicy",
+              operation: "container-policy-changed",
+            }),
+          );
+        }
+        const nextPolicy = update(current.containerPolicy);
+        return Effect.succeed({
+          ...current,
+          containerPolicy: {
+            ...nextPolicy,
+            revision: current.containerPolicy.revision + 1,
+          },
+        });
+      }),
     updateProjectSettingsOverrides: (projectId, update, patch) =>
       updateAndPersistSettings(
         patch === undefined ? {} : { projectSettingsOverrides: { [projectId]: patch } },

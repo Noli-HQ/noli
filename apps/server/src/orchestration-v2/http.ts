@@ -43,6 +43,7 @@ import {
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
+import * as ContainerApprovalsWire from "./containerApprovalsWire.ts";
 import * as DockerApprovalsWire from "./dockerApprovalsWire.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
@@ -58,6 +59,11 @@ const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
 // Not in the endpoints' query schemas, which older servers decode: they ignore the extra key.
 const dockerApprovalsSupport = (request: { readonly url: string }) =>
   DockerApprovalsWire.dockerApprovalsSupport(
+    new URLSearchParams(request.url.split("?", 2)[1] ?? ""),
+  );
+
+const containerApprovalsSupport = (request: { readonly url: string }) =>
+  ContainerApprovalsWire.containerApprovalsSupport(
     new URLSearchParams(request.url.split("?", 2)[1] ?? ""),
   );
 
@@ -224,11 +230,15 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           const support = dockerApprovalsSupport(args.request);
+          const containerSupport = containerApprovalsSupport(args.request);
           return yield* answerShellSnapshot(args.query).pipe(
             Effect.map((answer) =>
               "resumable" in answer
                 ? answer
-                : DockerApprovalsWire.hideDockerApprovalsInShells(answer, support),
+                : ContainerApprovalsWire.hideContainerApprovalsInShells(
+                    DockerApprovalsWire.hideDockerApprovalsInShells(answer, support),
+                    containerSupport,
+                  ),
             ),
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
@@ -242,6 +252,7 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           const support = dockerApprovalsSupport(args.request);
+          const containerSupport = containerApprovalsSupport(args.request);
           const body = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
@@ -249,9 +260,9 @@ export const layer = HttpApiBuilder.group(
             Effect.flatMap((snapshot) =>
               encodeThreadSnapshotBody({
                 snapshotSequence: snapshot.snapshotSequence,
-                projection: DockerApprovalsWire.hideDockerApprovalsInProjection(
-                  snapshot.projection,
-                  support,
+                projection: ContainerApprovalsWire.hideContainerApprovalsInProjection(
+                  DockerApprovalsWire.hideDockerApprovalsInProjection(snapshot.projection, support),
+                  containerSupport,
                 ),
               }).pipe(
                 // The same defect, and the same empty 500, as a failed response encoding.
@@ -270,10 +281,14 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           const support = dockerApprovalsSupport(args.request);
+          const containerSupport = containerApprovalsSupport(args.request);
           return yield* threadManagement.getThreadTranscript(args.params.threadId).pipe(
             Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment),
             Effect.map((transcript) =>
-              DockerApprovalsWire.hideDockerApprovalsInItems(transcript, support),
+              ContainerApprovalsWire.hideContainerApprovalsInItems(
+                DockerApprovalsWire.hideDockerApprovalsInItems(transcript, support),
+                containerSupport,
+              ),
             ),
             Effect.catch(
               Effect.fnUntraced(function* (error) {
@@ -312,9 +327,12 @@ export const layer = HttpApiBuilder.group(
             args.query.historyGap === "1",
           );
           const bounded = buildBoundedThreadProjection({
-            projection: DockerApprovalsWire.hideDockerApprovalsInProjection(
-              snapshot.projection,
-              dockerApprovalsSupport(args.request),
+            projection: ContainerApprovalsWire.hideContainerApprovalsInProjection(
+              DockerApprovalsWire.hideDockerApprovalsInProjection(
+                snapshot.projection,
+                dockerApprovalsSupport(args.request),
+              ),
+              containerApprovalsSupport(args.request),
             ),
             snapshotSequence: snapshot.snapshotSequence,
             pruneOffWindowMessages,
@@ -394,9 +412,12 @@ export const layer = HttpApiBuilder.group(
             )
             .pipe(
               Effect.map((loaded) => {
-                const page = DockerApprovalsWire.hideDockerApprovalsInItems(
-                  loaded,
-                  dockerApprovalsSupport(args.request),
+                const page = ContainerApprovalsWire.hideContainerApprovalsInItems(
+                  DockerApprovalsWire.hideDockerApprovalsInItems(
+                    loaded,
+                    dockerApprovalsSupport(args.request),
+                  ),
+                  containerApprovalsSupport(args.request),
                 );
                 const compacted =
                   args.query.compactItemBodies === "1" ? compactHistoryPageForWire(page) : page;

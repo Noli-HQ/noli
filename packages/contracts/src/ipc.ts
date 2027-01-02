@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { DockerEngineProduct } from "./docker.ts";
 import type { DatabaseMigrationProgress } from "./server.ts";
 import type { DesktopUpdatesBridge } from "./desktopUpdate.ts";
 import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
@@ -907,6 +908,17 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access", "local-network"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+export const DesktopOpenDockerAppInput = Schema.Struct({
+  product: Schema.optionalKey(DockerEngineProduct),
+});
+export type DesktopOpenDockerAppInput = typeof DesktopOpenDockerAppInput.Type;
+
+export const DesktopOpenDockerAppResult = Schema.Struct({
+  supported: Schema.Boolean,
+  opened: Schema.Boolean,
+});
+export type DesktopOpenDockerAppResult = typeof DesktopOpenDockerAppResult.Type;
+
 export interface DesktopBridge {
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
@@ -991,6 +1003,7 @@ export interface DesktopBridge {
   ) => Promise<T | null>;
   startFileDrag: (input: { environmentId: EnvironmentId; path: string }) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
+  openDockerApp?: (input?: DesktopOpenDockerAppInput) => Promise<DesktopOpenDockerAppResult>;
   /** Reads http(s) media in the main process, outside renderer CORS and CSP; null on network failure. */
   readMedia: (url: string) => Promise<DesktopMediaRead | null>;
   /** Writes a PNG from the main process; the renderer's clipboard rejects writes while the window is unfocused. */
@@ -1235,6 +1248,7 @@ export interface LocalApi {
   shell: {
     openExternal: (url: string) => Promise<void>;
     openSystemSettings: (pane: SystemSettingsPane) => Promise<void>;
+    openDockerApp: (input?: DesktopOpenDockerAppInput) => Promise<DesktopOpenDockerAppResult>;
   };
   contextMenu: {
     show: <T extends string>(

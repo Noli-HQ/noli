@@ -16,7 +16,9 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as AccountStore from "./accounts/AccountStore.ts";
 import { accountsViewChanges } from "./accounts/accountsView.ts";
 import type * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as DockerService from "./docker/DockerService.ts";
+import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as FleetJournal from "./fleet/FleetJournal.ts";
 import * as FleetPolicy from "./fleet/FleetPolicy.ts";
 import { FleetSecretSync } from "./fleet/FleetSecretSync.ts";
@@ -68,6 +70,12 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
   const threadStats = yield* ThreadStats.ThreadStats;
   const hostMetrics = yield* HostMetrics.HostMetrics;
   const docker = yield* DockerService.DockerService;
+  const containers = yield* ContainerReconciler.ContainerReconciler;
+  const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+  const machineLabel = serverEnvironment.getDescriptor.pipe(
+    Effect.map((descriptor) => descriptor.label),
+    Effect.orElseSucceed(() => "this machine"),
+  );
   // A grant names the controller that asked for it, so re-pairing that controller revokes it.
   const controllerId = ThreadReferences.controllerIdOfSubject(session.subject);
   return {
@@ -222,6 +230,37 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
     [WS_METHODS.subscribeDockerResources]: (input) => docker.subscribeResources(input),
     [WS_METHODS.subscribeDockerLogs]: (input) => docker.subscribeLogs(input),
     [WS_METHODS.subscribeDockerStats]: (input) => docker.subscribeStats(input),
+    [WS_METHODS.containerGetEngineStatus]: (_input) => containers.getEngineStatus(),
+    [WS_METHODS.containerRetryEngine]: (_input) => containers.retryEngine(),
+    [WS_METHODS.subscribeContainerEngineStatus]: (_input) => containers.subscribeEngineStatus(),
+    [WS_METHODS.subscribeContainerState]: ({ threadId }) => containers.subscribeState(threadId),
+    [WS_METHODS.subscribeContainerStats]: ({ threadId }) => containers.subscribeStats(threadId),
+    [WS_METHODS.subscribeContainerLogs]: (input) => containers.subscribeLogs(input),
+    [WS_METHODS.containerListBlocked]: (input) => containers.listBlocked(input),
+    [WS_METHODS.containerRestart]: (input) => containers.requestRestart(input),
+    [WS_METHODS.containerRebuild]: (input) => containers.requestRebuild(input),
+    [WS_METHODS.containerImportCommits]: (input) => containers.requestImportCommits(input),
+    [WS_METHODS.containerGrantSite]: (input) => containers.requestGrantSite(input),
+    [WS_METHODS.containerRevokeGrant]: (input) => containers.requestRevokeGrant(input),
+    [WS_METHODS.containerAnswerApproval]: (input) => containers.answerApproval(input),
+    [WS_METHODS.containerPreviewThreadDeletion]: ({ threadId }) =>
+      machineLabel.pipe(
+        Effect.flatMap((label) =>
+          containers.previewThreadDeletion({ threadId, machineLabel: label }),
+        ),
+      ),
+    [WS_METHODS.containerPreviewProjectDeletion]: ({ projectId }) =>
+      machineLabel.pipe(
+        Effect.flatMap((label) =>
+          containers.previewProjectDeletion({ projectId, machineLabel: label }),
+        ),
+      ),
+    [WS_METHODS.containerListPendingCleanups]: (_input) => containers.listPendingCleanups(),
+    [WS_METHODS.containerImportAndPurgeDeleted]: (input) => containers.importAndPurgeDeleted(input),
+    [WS_METHODS.containerForkToContainer]: (input) => containers.forkToContainer(input),
+    [WS_METHODS.containerPrepareHostFork]: (input) => containers.prepareHostFork(input),
+    [WS_METHODS.containerForkToHost]: (input) => containers.forkToHost(input),
+    [WS_METHODS.containerReleaseHeldFiles]: (input) => containers.releaseHeldFiles(input),
     [WS_METHODS.subscribeMeshStatus]: (_input) => mesh.statusChanges,
     [WS_METHODS.subscribeMeshPresence]: (_input) =>
       MeshPresence.snapshots(meshPresence, mesh.statusChanges),

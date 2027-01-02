@@ -3,8 +3,10 @@ import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   ContainerEngineUnavailable,
   ContainerOperationError,
+  type ContainerGrant,
   type ContainerRecord,
 } from "@noli/contracts/containers";
+import * as HostProcess from "@noli/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -12,8 +14,11 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { CommandId } from "@noli/contracts/baseSchemas";
+import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
@@ -21,9 +26,11 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 
 interface HarnessState {
   readonly records: Map<string, ContainerRecord>;
+  readonly grants: Map<string, ContainerGrant>;
   readonly stopped: Array<string>;
   readonly removedContainers: Array<string>;
   readonly removedVolumes: Array<string>;
@@ -50,6 +57,7 @@ interface HarnessState {
 const makeHarness = () => {
   const state: HarnessState = {
     records: new Map(),
+    grants: new Map(),
     stopped: [],
     removedContainers: [],
     removedVolumes: [],
@@ -88,31 +96,112 @@ const makeHarness = () => {
       listPendingReconcile: Effect.fn("TestStore.listPendingReconcile")(() =>
         Effect.succeed([...state.records.values()].filter((r) => r.desiredState !== r.actualState)),
       ),
+      listByProject: Effect.fn("TestStore.listByProject")((projectId) =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) => r.projectId === projectId && r.actualState !== "deleted",
+          ),
+        ),
+      ),
+      listRunning: Effect.fn("TestStore.listRunning")((projectId) =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.actualState === "running" && (projectId === undefined || r.projectId === projectId),
+          ),
+        ),
+      ),
+      listPendingCleanups: Effect.fn("TestStore.listPendingCleanups")(() =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) => r.desiredState === "deleted" && r.actualState !== "deleted",
+          ),
+        ),
+      ),
+      countRetainedDeletes: Effect.fn("TestStore.countRetainedDeletes")(() =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.desiredState === "deleted" &&
+              r.actualState !== "deleted" &&
+              r.deleteBlockedReason !== null,
+          ).length,
+        ),
+      ),
       upsert: Effect.fn("TestStore.upsert")((record) =>
         Effect.sync(() => {
           state.records.set(record.threadId, record);
         }),
       ),
-      setDesiredState: Effect.fn("TestStore.setDesiredState")((threadId, desiredState, updatedAt) =>
+      setDesiredState: Effect.fn("TestStore.setDesiredState")(
+        (threadId, desiredState, updatedAt, options) =>
+          Effect.sync(() => {
+            const cur = state.records.get(threadId);
+            if (cur === undefined) return false;
+            if (
+              options?.expectedRevision !== undefined &&
+              cur.revision !== options.expectedRevision
+            ) {
+              return false;
+            }
+            if (
+              desiredState !== "deleted" &&
+              (cur.desiredState === "deleted" || cur.actualState === "deleted")
+            ) {
+              return false;
+            }
+            const nextForce = options?.forceDelete === true ? true : cur.forceDelete;
+            if (cur.desiredState === desiredState && cur.forceDelete === nextForce) return false;
+            state.records.set(threadId, {
+              ...cur,
+              desiredState,
+              forceDelete: nextForce,
+              revision: cur.revision + 1,
+              updatedAt,
+            });
+            return true;
+          }),
+      ),
+      markForceDelete: Effect.fn("TestStore.markForceDelete")((threadId, updatedAt) =>
         Effect.sync(() => {
           const cur = state.records.get(threadId);
-          if (cur === undefined || cur.desiredState === desiredState) return false;
-          if (
-            desiredState !== "deleted" &&
-            (cur.desiredState === "deleted" || cur.actualState === "deleted")
-          ) {
-            return false;
-          }
-          state.records.set(threadId, { ...cur, desiredState, updatedAt });
+          if (cur === undefined) return false;
+          state.records.set(threadId, {
+            ...cur,
+            desiredState: "deleted",
+            forceDelete: true,
+            revision: cur.revision + 1,
+            updatedAt,
+          });
           return true;
+        }),
+      ),
+      markWorktreeRemoved: Effect.fn("TestStore.markWorktreeRemoved")((threadId, removedAt) =>
+        Effect.sync(() => {
+          const cur = state.records.get(threadId);
+          if (cur === undefined) return;
+          state.records.set(threadId, { ...cur, worktreeRemovedAt: removedAt });
         }),
       ),
       updateState: Effect.fn("TestStore.updateState")((threadId, patch) =>
         Effect.sync(() => {
           const cur = state.records.get(threadId);
           if (cur === undefined) return;
+          const nextBlocked =
+            patch.deleteBlockedReason !== undefined
+              ? patch.deleteBlockedReason
+              : cur.deleteBlockedReason;
+          const rawActual = patch.actualState !== undefined ? patch.actualState : cur.actualState;
+          const projectedActual =
+            cur.desiredState === "deleted" && rawActual !== "deleted" && nextBlocked !== null
+              ? "delete_pending_import"
+              : rawActual;
           state.records.set(threadId, {
             ...cur,
+            worktreePath: patch.worktreePath !== undefined ? patch.worktreePath : cur.worktreePath,
+            projectRootPath:
+              patch.projectRootPath !== undefined ? patch.projectRootPath : cur.projectRootPath,
+            image: patch.image !== undefined ? patch.image : cur.image,
             containerId: patch.containerId !== undefined ? patch.containerId : cur.containerId,
             engineId: patch.engineId !== undefined ? patch.engineId : cur.engineId,
             toolsVolume: patch.toolsVolume !== undefined ? patch.toolsVolume : cur.toolsVolume,
@@ -121,22 +210,69 @@ const makeHarness = () => {
             baseRef: patch.baseRef !== undefined ? patch.baseRef : cur.baseRef,
             baseCommit: patch.baseCommit !== undefined ? patch.baseCommit : cur.baseCommit,
             generation: patch.generation !== undefined ? patch.generation : cur.generation,
-            actualState: patch.actualState !== undefined ? patch.actualState : cur.actualState,
+            forceDelete: patch.forceDelete !== undefined ? patch.forceDelete : cur.forceDelete,
+            deleteBlockedReason: nextBlocked,
+            worktreeRemovedAt:
+              patch.worktreeRemovedAt !== undefined
+                ? patch.worktreeRemovedAt
+                : cur.worktreeRemovedAt,
+            actualState: projectedActual,
             taintReason: patch.taintReason !== undefined ? patch.taintReason : cur.taintReason,
             lastError: patch.lastError !== undefined ? patch.lastError : cur.lastError,
+            revision: cur.revision + 1,
             updatedAt: patch.updatedAt,
           });
         }),
       ),
-      listActiveGrants: Effect.fn("TestStore.listActiveGrants")(() => Effect.succeed([])),
-      insertGrant: Effect.fn("TestStore.insertGrant")(() => Effect.void),
-      revokeGrant: Effect.fn("TestStore.revokeGrant")(() => Effect.void),
+      getGrant: Effect.fn("TestStore.getGrant")((grantId) =>
+        Effect.succeed(state.grants.get(grantId) ?? null),
+      ),
+      listActiveGrants: Effect.fn("TestStore.listActiveGrants")((threadId, projectId, kind) =>
+        Effect.succeed(
+          [...state.grants.values()].filter(
+            (g) =>
+              g.revokedAt === null &&
+              (kind === undefined || g.kind === kind) &&
+              ((g.scope === "thread" && g.threadId === threadId) ||
+                (g.scope === "project" && g.projectId === projectId)),
+          ),
+        ),
+      ),
+      listActiveThreadGrants: Effect.fn("TestStore.listActiveThreadGrants")((threadId, kind) =>
+        Effect.succeed(
+          [...state.grants.values()].filter(
+            (g) =>
+              g.revokedAt === null &&
+              g.scope === "thread" &&
+              g.threadId === threadId &&
+              (kind === undefined || g.kind === kind),
+          ),
+        ),
+      ),
+      insertGrant: Effect.fn("TestStore.insertGrant")((grant) =>
+        Effect.sync(() => {
+          state.grants.set(grant.id, grant);
+        }),
+      ),
+      revokeGrant: Effect.fn("TestStore.revokeGrant")((grantId, revokedAt) =>
+        Effect.sync(() => {
+          const cur = state.grants.get(grantId);
+          if (cur !== undefined) state.grants.set(grantId, { ...cur, revokedAt });
+        }),
+      ),
       pruneOldDeleted: Effect.fn("TestStore.pruneOldDeleted")((cutoff) =>
         Effect.sync(() => {
           state.prunedCutoffs.push(cutoff);
         }),
       ),
       confinedWorktreeRoots: () => new Set(),
+      registerRuntimeResource: Effect.fn("TestStore.registerRuntimeResource")(() => Effect.void),
+      setRuntimeResourceDockerId: Effect.fn("TestStore.setRuntimeResourceDockerId")(
+        () => Effect.void,
+      ),
+      removeRuntimeResource: Effect.fn("TestStore.removeRuntimeResource")(() => Effect.void),
+      listRuntimeResources: Effect.fn("TestStore.listRuntimeResources")(() => Effect.succeed([])),
+      isRuntimeResource: () => false,
     }),
   );
 
@@ -222,6 +358,16 @@ const makeHarness = () => {
           identity,
         };
       }),
+      probeEngineStatus: (retainedDeletes = 0) =>
+        Effect.succeed({
+          status: state.engineUnavailable ? ("docker_stopped" as const) : ("ready" as const),
+          product: "desktop" as const,
+          endpoint: "/var/run/docker.sock",
+          canLaunchEngine: true,
+          detail: state.engineUnavailable ? "Docker daemon is stopped." : null,
+          retainedDeletes,
+          checkedAt: "2026-12-01T00:00:00.000Z",
+        }),
       writeCABundle: Effect.fn("TestRuntime.writeCABundle")((id) =>
         Effect.succeed(`/tmp/noli-test-ctr/ca/${id}`),
       ),
@@ -281,6 +427,8 @@ const makeHarness = () => {
         yield* requireEngine();
         state.removedVolumes.push(...vols);
       }),
+      inspectContainerMetadata: () =>
+        Effect.succeed({ startedAt: "2026-12-01T00:00:00.000Z", imageDigest: "sha256:test" }),
     }),
   );
 
@@ -345,7 +493,15 @@ const makeHarness = () => {
 
   const layer = ContainerReconciler.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(pathsLayer, storeLayer, gitLayer, runtimeLayer, brokerLayer, ingressLayer),
+      Layer.mergeAll(
+        pathsLayer,
+        storeLayer,
+        gitLayer,
+        runtimeLayer,
+        brokerLayer,
+        ingressLayer,
+        Layer.succeed(HostProcess.Environment, {}),
+      ),
     ),
     Layer.merge(storeLayer),
   );
@@ -727,6 +883,10 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         baseRef: "refs/noli/bases/t",
         baseCommit: "a".repeat(40),
         generation: 1,
+        revision: 1,
+        forceDelete: false,
+        deleteBlockedReason: null,
+        worktreeRemovedAt: null,
         desiredState: "running",
         actualState: "running",
         taintReason: null,
@@ -869,4 +1029,281 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       }).pipe(Effect.provide(layer));
     },
   );
+
+  it.effect(
+    "issues opaque force-delete confirmations bound to cascade/revision and refuses unavailable previews or active runs",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-confirm");
+      state.unimportedCommits = 2;
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-confirm"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-confirm",
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        const preview = yield* reconciler.previewThreadDeletion({
+          threadId,
+          cascadeIds: [],
+          titlesById: new Map([[threadId, "Confirm Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(preview.totalUnimportedCommits).toBe(2);
+        expect(preview.unavailableCount).toBe(0);
+        expect(preview.confirmation).not.toBeNull();
+
+        // Active run must fail validation.
+        const activeRunExit = yield* Effect.exit(
+          reconciler.validateDeleteConfirmation({
+            scope: "thread",
+            targetId: threadId,
+            affectedThreadIds: [threadId],
+            confirmation: preview.confirmation ?? undefined,
+            activeRunThreadIds: new Set([threadId]),
+          }),
+        );
+        expect(Exit.isFailure(activeRunExit)).toBe(true);
+
+        // Matching cascade + revision succeeds.
+        yield* reconciler.validateDeleteConfirmation({
+          scope: "thread",
+          targetId: threadId,
+          affectedThreadIds: [threadId],
+          confirmation: preview.confirmation ?? undefined,
+          activeRunThreadIds: new Set(),
+        });
+
+        // Stale revision fails validation.
+        const cur = state.records.get(threadId)!;
+        state.records.set(threadId, { ...cur, revision: cur.revision + 1 });
+        const staleExit = yield* Effect.exit(
+          reconciler.validateDeleteConfirmation({
+            scope: "thread",
+            targetId: threadId,
+            affectedThreadIds: [threadId],
+            confirmation: preview.confirmation ?? undefined,
+            activeRunThreadIds: new Set(),
+          }),
+        );
+        expect(Exit.isFailure(staleExit)).toBe(true);
+
+        // Unavailable engine omits confirmation entirely.
+        state.engineUnavailable = true;
+        const unavailablePreview = yield* reconciler.previewThreadDeletion({
+          threadId,
+          cascadeIds: [],
+          titlesById: new Map([[threadId, "Confirm Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(unavailablePreview.unavailableCount).toBe(1);
+        expect(unavailablePreview.confirmation).toBeNull();
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "projects delete_pending_import when auto-import fails and discards cleanly via importAndPurgeDeleted",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-pending-import");
+      state.unimportedCommits = 1;
+      state.importFails = true;
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-del"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-del",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        const delExit = yield* Effect.exit(reconciler.deleteThread(threadId));
+        expect(Exit.isFailure(delExit)).toBe(true);
+        expect(state.records.get(threadId)?.actualState).toBe("delete_pending_import");
+
+        const pending = yield* reconciler.listPendingCleanups();
+        expect(pending.entries.map((entry) => entry.threadId)).toEqual([threadId]);
+
+        yield* reconciler.importAndPurgeDeleted({
+          commandId: CommandId.make("cmd:discard-del"),
+          threadId,
+          mode: "discard",
+        });
+        // Wait for background operation to complete and check forceDelete persisted.
+        yield* Effect.yieldNow;
+        expect(state.records.get(threadId)?.forceDelete).toBe(true);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "rebuilds container immediately when a thread-scoped folder grant is revoked (Addendum #5)",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-revoke-folder");
+      const grantId = "grant-folder-1";
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-folder"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-folder",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        const beforeGen = state.records.get(threadId)!.generation;
+        state.grants.set(grantId, {
+          id: grantId,
+          scope: "thread",
+          threadId,
+          projectId: ProjectId.make("p-folder"),
+          kind: "folder",
+          target: "/srv/fixtures",
+          mode: "ro",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          revokedAt: null,
+        });
+
+        const rebuilt = yield* Deferred.make<void>();
+        state.createStarted = rebuilt;
+        const accepted = yield* reconciler.requestRevokeGrant({
+          commandId: CommandId.make("cmd:revoke-folder"),
+          threadId,
+          grantId,
+        });
+        expect(accepted.commandId).toBe("cmd:revoke-folder");
+        yield* Deferred.await(rebuilt);
+        expect(state.grants.get(grantId)?.revokedAt).not.toBeNull();
+        expect(state.records.get(threadId)?.generation).toBeGreaterThanOrEqual(beforeGen);
+        expect(reconciler.recentOperations(threadId).length).toBeLessThanOrEqual(
+          ContainerReconciler.RECENT_OPERATIONS_MAX,
+        );
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "preserves F5 worktree guard across deletion until worktree_removed_at, F7 runtime resource mirror, and F14 grant upsert",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ContainerStore.ContainerStore;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("t-sql-m2");
+        const projectId = ProjectId.make("p-sql-m2");
+        const wtPath = "/tmp/noli-f5-guarded-worktree";
+
+        yield* store.upsert({
+          threadId,
+          projectId,
+          executionTarget: "container",
+          workspaceMode: "bind_worktree",
+          worktreePath: wtPath,
+          projectRootPath: "/tmp/noli-f5-repo",
+          containerId: "cid-f5",
+          engineId: "eng-1",
+          image: "buildpack-deps:noble-scm",
+          toolsVolume: null,
+          gitdirVolume: null,
+          homeVolume: null,
+          baseRef: null,
+          baseCommit: null,
+          generation: 1,
+          revision: 1,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "deleted",
+          actualState: "deleted",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2025-01-01T00:00:00.000Z",
+          updatedAt: "2025-01-01T00:00:00.000Z",
+        });
+
+        // F5: deleted row without worktree_removed_at remains guarded and unpruned.
+        expect(isInsideConfinedWorktree(`${wtPath}/src`)).toBe(true);
+        yield* store.pruneOldDeleted("2026-01-01T00:00:00.000Z");
+        expect(yield* store.get(threadId)).not.toBeNull();
+
+        yield* store.markWorktreeRemoved(threadId, "2026-01-01T00:00:00.000Z");
+        expect(isInsideConfinedWorktree(`${wtPath}/src`)).toBe(false);
+        yield* store.pruneOldDeleted("2026-01-02T00:00:00.000Z");
+        expect(yield* store.get(threadId)).toBeNull();
+
+        // F7: runtime resources register and query in O(1) by both name and dockerId.
+        yield* store.registerRuntimeResource({
+          engineId: "eng-1",
+          kind: "container",
+          name: "noli-ctr-test-g1",
+          role: "thread-container",
+          threadId,
+          dockerId: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        });
+        expect(store.isRuntimeResource("eng-1", "container", "noli-ctr-test-g1")).toBe(true);
+        yield* store.setRuntimeResourceDockerId({
+          engineId: "eng-1",
+          kind: "container",
+          name: "noli-ctr-test-g1",
+          dockerId: "sha256-container-id",
+        });
+        expect(store.isRuntimeResource("eng-1", "container", "sha256-container-id")).toBe(true);
+
+        // F14: upserting active grant preserves original row ID instead of INSERT OR REPLACE.
+        yield* store.insertGrant({
+          id: "grant-original",
+          scope: "thread",
+          threadId,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          revokedAt: null,
+        });
+        yield* store.insertGrant({
+          id: "grant-duplicate-attempt",
+          scope: "thread",
+          threadId,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: "2026-12-01T00:01:00.000Z",
+          revokedAt: null,
+        });
+        const active = yield* store.listActiveThreadGrants(threadId, "site");
+        expect(active).toHaveLength(1);
+        expect(active[0]?.id).toBe("grant-original");
+        const countRows = yield* sql<{ readonly c: number }>`
+          SELECT COUNT(*) AS c FROM container_grants WHERE thread_id = ${threadId}
+        `;
+        expect(countRows[0]?.c).toBe(1);
+      }).pipe(
+        Effect.provide(
+          ContainerStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
+  );
+
+  it("changes tools volume digest when layout version or executable modes change (F15)", () => {
+    const a = ContainerToolsVolume.computeToolsVolumeDigest({
+      claudeSha: "a".repeat(64),
+      bridgeSha: "b".repeat(64),
+      bridgeModeOctal: "0000755",
+      claudeModeOctal: "0000755",
+    });
+    const b = ContainerToolsVolume.computeToolsVolumeDigest({
+      claudeSha: "a".repeat(64),
+      bridgeSha: "b".repeat(64),
+      bridgeModeOctal: ContainerToolsVolume.CONTAINER_BRIDGE_MODE_OCTAL,
+      claudeModeOctal: ContainerToolsVolume.CONTAINER_CLAUDE_MODE_OCTAL,
+    });
+    expect(a).not.toBe(b);
+    expect(ContainerToolsVolume.CONTAINER_BRIDGE_MODE_OCTAL).toBe("0000711");
+  });
 });

@@ -6,6 +6,7 @@ import type {
   McpServers,
 } from "@noli/contracts/agentTools";
 import type { ProjectId } from "@noli/contracts/baseSchemas";
+import type { ContainerPreferences, ContainerPreferencesPatch } from "@noli/contracts/containers";
 import {
   DEFAULT_DOCKER_CLEANUP_RULES,
   DOCKER_CLEANUP_OFF,
@@ -167,6 +168,14 @@ function resolveProjectOverrides(
       sources[key] = "project";
       continue;
     }
+    if (key === "containerPreferences") {
+      effective[key] = mergeProjectContainerPreferences(
+        settings.containerPreferences,
+        overrides.containerPreferences,
+      );
+      sources[key] = "project";
+      continue;
+    }
     if (
       (key === "textGenerationModelSelection" ||
         key === "sourceControlWriterModelSelection" ||
@@ -250,6 +259,22 @@ export function mergeProjectDisabledSkills(
     else disabled.delete(name.toLowerCase());
   }
   return [...disabled.values()].sort();
+}
+
+/** Merges sparse container preferences per field, keeping inherited nested limit values intact. */
+export function mergeProjectContainerPreferences(
+  environment: ContainerPreferences,
+  project: ContainerPreferencesPatch | undefined,
+): ContainerPreferences {
+  if (project === undefined) return environment;
+  return {
+    limits: {
+      cpuCores: project.limits?.cpuCores ?? environment.limits.cpuCores,
+      memoryGb: project.limits?.memoryGb ?? environment.limits.memoryGb,
+      pidsLimit: project.limits?.pidsLimit ?? environment.limits.pidsLimit,
+    },
+    archivedRetention: project.archivedRetention ?? environment.archivedRetention,
+  };
 }
 
 /** New name-only projects use their checkout until the first thread, even when the default is worktree. */

@@ -18,6 +18,12 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import {
+  CONTAINER_APPROVAL_ANSWERED_NOTICE,
+  CONTAINER_APPROVAL_WAITING_NOTICE,
+  hideContainerApprovalsInShellStreamItem,
+  hideContainerApprovalsInThreadStreamItem,
+} from "./containerApprovalsWire.ts";
+import {
   DOCKER_APPROVAL_ANSWERED_NOTICE,
   DOCKER_APPROVAL_WAITING_NOTICE,
   hideDockerApprovalsInShellStreamItem,
@@ -198,5 +204,136 @@ describe("Docker approval asks for clients without their capability", () => {
   it("sends a client that reads them the frame unchanged", () => {
     const item = frame(withAsks);
     expect(hideDockerApprovalsInThreadStreamItem(item, "asks")).toBe(item);
+  });
+});
+
+describe("Container approvals wire filtering and Docker isolation", () => {
+  const containerRequestId = RuntimeRequestId.make("request-container");
+  const containerApproval = decodeTurnItem({
+    id: TurnItemId.make("item-container"),
+    type: "approval_request",
+    threadId,
+    runId: null,
+    nodeId,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 9,
+    status: "waiting",
+    title: "Container",
+    startedAt: at,
+    completedAt: null,
+    updatedAt: at,
+    requestId: containerRequestId,
+    requestKind: "container",
+    fullAccessOverride: "container_boundary",
+    container: {
+      kind: "site",
+      target: "api.stripe.com",
+      answers: ["allowOnce", "allowProject", "decline"],
+      fullAccessOverride: "container_boundary",
+    },
+  });
+  const containerRequest = {
+    id: containerRequestId,
+    nodeId,
+    providerTurnId: null,
+    nativeRequestRef: null,
+    kind: "container",
+    status: "pending",
+    responseCapability: { type: "server" },
+    createdAt: at,
+    resolvedAt: null,
+  } as unknown as OrchestrationV2RuntimeRequest;
+
+  const eventFrame = (payload: unknown, type: string): OrchestrationV2ThreadStreamItem =>
+    ({
+      kind: "event",
+      sequence: 11,
+      event: { id: EventId.make("event-container"), threadId, occurredAt: at, type, payload },
+    }) as OrchestrationV2ThreadStreamItem;
+
+  it("keeps container approvals untouched in DockerApprovalsWire", () => {
+    const containerItemFrame = eventFrame(containerApproval, "turn-item.updated");
+    const containerReqFrame = eventFrame(containerRequest, "runtime-request.updated");
+    expect(hideDockerApprovalsInThreadStreamItem(containerItemFrame, "notices")).toBe(
+      containerItemFrame,
+    );
+    expect(hideDockerApprovalsInThreadStreamItem(containerReqFrame, "notices")).toBe(
+      containerReqFrame,
+    );
+  });
+
+  it("hides container approvals and maps container_boundary override for legacy clients", () => {
+    const hiddenItem = hideContainerApprovalsInThreadStreamItem(
+      eventFrame(containerApproval, "turn-item.updated"),
+      "notices",
+    );
+    expect(hiddenItem).toMatchObject({
+      event: {
+        payload: {
+          type: "system_notice",
+          status: "waiting",
+          message: CONTAINER_APPROVAL_WAITING_NOTICE,
+        },
+      },
+    });
+    expect(
+      hideContainerApprovalsInThreadStreamItem(
+        eventFrame(containerRequest, "runtime-request.updated"),
+        "notices",
+      ),
+    ).toBeUndefined();
+
+    const answered = hideContainerApprovalsInThreadStreamItem(
+      eventFrame(
+        { ...containerApproval, status: "completed", completedAt: at },
+        "turn-item.updated",
+      ),
+      "notices",
+    );
+    expect(answered).toMatchObject({
+      event: {
+        payload: {
+          type: "system_notice",
+          status: "completed",
+          message: CONTAINER_APPROVAL_ANSWERED_NOTICE,
+        },
+      },
+    });
+
+    const overrideOnly = decodeTurnItem({
+      ...providerApproval,
+      fullAccessOverride: "container_boundary",
+    });
+    const downgraded = hideContainerApprovalsInThreadStreamItem(
+      eventFrame(overrideOnly, "turn-item.updated"),
+      "notices",
+    );
+    expect(downgraded).toMatchObject({
+      event: {
+        payload: {
+          type: "approval_request",
+          fullAccessOverride: "provider_check",
+        },
+      },
+    });
+
+    const shellItem: OrchestrationV2ShellStreamItem = {
+      kind: "thread.updated",
+      sequence: 12,
+      location: "active",
+      thread: {
+        id: threadId,
+        pendingRuntimeRequest: { id: containerRequestId, kind: "container", createdAt: at },
+      } as unknown as OrchestrationV2ThreadShell,
+    };
+    expect(hideContainerApprovalsInShellStreamItem(shellItem)).toMatchObject({
+      thread: { id: threadId, pendingRuntimeRequest: null },
+    });
+
+    const capableFrame = eventFrame(containerApproval, "turn-item.updated");
+    expect(hideContainerApprovalsInThreadStreamItem(capableFrame, "rows")).toBe(capableFrame);
   });
 });

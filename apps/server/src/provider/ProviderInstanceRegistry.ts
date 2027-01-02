@@ -8,6 +8,7 @@ import {
 import type { SecretReference } from "@noli/contracts/secretReference";
 import type { ServerProvider } from "@noli/contracts/server";
 import { providerInstanceConfigEnabledFlag } from "@noli/contracts/settings";
+import { evaluateProviderContainerSupport } from "@noli/shared/containerPolicy";
 import {
   secretReferencesInSettings,
   withSettingsSecrets,
@@ -109,9 +110,14 @@ const withLivePresentation = (
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
+    const containerSupport = evaluateProviderContainerSupport(created.driver);
     const next: { -readonly [K in keyof S]: S[K] } = {
       ...snapshot,
       investigatesCheckout: instance.investigatesCheckout === true,
+      containerSupport,
+      ...(containerSupport === "unsupported"
+        ? { containerUnsupportedReason: "Not supported in containers yet." }
+        : {}),
     };
     for (const key of ["displayName", "accentColor"] as const) {
       const value = current[key];

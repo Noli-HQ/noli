@@ -283,6 +283,15 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       request: { type: "docker.cleanup", rules: input.dockerCleanup },
     });
   }
+  // Container cleanup runs on its own lane regardless of dockerCleanup rules (F12).
+  if (projection.thread.executionTarget === "container") {
+    effects.push({
+      id: `effect:${command.commandId}:container.cleanup`,
+      commandId: command.commandId,
+      threadId: command.threadId,
+      request: { type: "container.cleanup", force: command.forceContainerDelete === true },
+    });
+  }
   effects.push({
     id: `effect:${command.commandId}:preview.cleanup`,
     commandId: command.commandId,

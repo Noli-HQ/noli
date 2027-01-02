@@ -308,6 +308,9 @@ export const ServerProvider = Schema.Struct({
   supportsTextGeneration: Schema.optional(Schema.Boolean),
   /** Its text generation can read a checkout, which review guides need. */
   investigatesCheckout: Schema.optional(Schema.Boolean),
+  /** Server-authoritative container support decision for this provider instance. */
+  containerSupport: Schema.optionalKey(Schema.Literals(["supported", "unsupported"])),
+  containerUnsupportedReason: Schema.optionalKey(TrimmedNonEmptyString),
   setup: Schema.optional(
     Schema.Struct({
       canAuthenticate: Schema.Boolean,

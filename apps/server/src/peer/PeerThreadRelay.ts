@@ -1,5 +1,6 @@
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
+  CONTAINER_APPROVALS_CAPABILITY,
   DOCKER_APPROVAL_ASKS_CAPABILITY,
   DOCKER_APPROVALS_CAPABILITY,
 } from "@noli/contracts/environment";
@@ -183,10 +184,10 @@ const make = Effect.gen(function* () {
       return yield* fromStatus(404, undefined, label);
     }
     const timeout = PeerLinks.probeTimeout(resolved.url);
-    // This server decodes Docker approvals and hides from a client what it cannot read.
+    // This server decodes Docker and Container approvals and hides from a client what it cannot read.
     const query = new URLSearchParams({
       thread: input.threadId,
-      [CLIENT_CAPABILITIES_QUERY_PARAM]: `${DOCKER_APPROVALS_CAPABILITY},${DOCKER_APPROVAL_ASKS_CAPABILITY}`,
+      [CLIENT_CAPABILITIES_QUERY_PARAM]: `${DOCKER_APPROVALS_CAPABILITY},${DOCKER_APPROVAL_ASKS_CAPABILITY},${CONTAINER_APPROVALS_CAPABILITY}`,
       ...params,
     });
     const response = yield* HttpClient.withScope(httpClient)

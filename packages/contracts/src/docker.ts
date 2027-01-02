@@ -408,6 +408,7 @@ export const DockerDiskUse = Schema.Struct({
   countedAt: Schema.DateTimeUtc,
   totalBytes: NonNegativeInt,
   threadBytes: NonNegativeInt,
+  threadContainerBytes: Schema.optional(NonNegativeInt),
   projectBytes: NonNegativeInt,
   userBytes: NonNegativeInt,
   /** Not attributable to a thread, so counted and left alone. */

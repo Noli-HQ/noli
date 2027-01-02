@@ -57,6 +57,12 @@ export function createLocalApi(): LocalApi {
           throw new Error(m(msg("Unable to open System Settings.")));
         }
       },
+      openDockerApp: async (input) => {
+        if (!window.desktopBridge?.openDockerApp) {
+          return { supported: false, opened: false };
+        }
+        return window.desktopBridge.openDockerApp(input);
+      },
     },
     contextMenu: {
       show: async <T extends string>(

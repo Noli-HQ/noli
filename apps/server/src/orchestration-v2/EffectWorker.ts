@@ -39,6 +39,7 @@ import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
@@ -130,6 +131,7 @@ export const layerExecutor: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectionMaintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
@@ -741,6 +743,35 @@ export const layerExecutor: Layer.Layer<
             return resourceCleanup.resumeDocker(effect.threadId);
           case "docker.cleanup":
             return resourceCleanup.cleanupDocker(effect.threadId, effect.request.rules);
+          case "container.reconcile": {
+            const { desired, revision } = effect.request;
+            return Option.isSome(containers)
+              ? containers.value.reconcileDesiredState(
+                  effect.threadId,
+                  desired,
+                  revision === undefined ? undefined : { expectedRevision: revision },
+                )
+              : Effect.void;
+          }
+          case "container.cleanup": {
+            const { force, revision } = effect.request;
+            return Option.isSome(containers)
+              ? containers.value
+                  .deleteThread(
+                    effect.threadId,
+                    revision === undefined ? { force } : { force, expectedRevision: revision },
+                  )
+                  .pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("container cleanup pending for deleted thread", {
+                        threadId: effect.threadId,
+                        force,
+                        reason: error.message,
+                      }),
+                    ),
+                  )
+              : Effect.void;
+          }
           case "preview.cleanup":
             return resourceCleanup.cleanupPreviews(effect.threadId).pipe(
               Effect.mapError(
@@ -1216,6 +1247,7 @@ const DEFAULT_EFFECT_LANE_OPTIONS: Record<EffectOutbox.EffectLane, Orchestration
     // Equal caps keep at most three generations running even after their slots time out.
     titles: { concurrency: 3, hardCap: 3, slotWait: Duration.seconds(30) },
     housekeeping: { concurrency: 4, hardCap: 8, slotWait: Duration.seconds(30) },
+    containers: { concurrency: 4, hardCap: 8, slotWait: Duration.seconds(30) },
   };
 const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 

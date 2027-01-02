@@ -27,6 +27,7 @@ const APPROVAL_PRESENTATION = {
   permission: { label: msg("App permission approval"), detailLabel: msg("Permission request") },
   "mcp-elicitation": { label: msg("App access approval"), detailLabel: msg("App access request") },
   docker: { label: msg("Docker approval"), detailLabel: msg("Docker request") },
+  container: { label: msg("Container approval"), detailLabel: msg("Container request") },
 } satisfies Record<PendingApproval["requestKind"], { label: string; detailLabel: string | Msg }>;
 
 /** A pending approval as one card: what is asked, the request itself, then the answers. */

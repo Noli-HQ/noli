@@ -89,6 +89,8 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@noli/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
+import * as ContainerGit from "../containers/ContainerGit.ts";
+import * as ContainerRuntime from "../containers/ContainerRuntime.ts";
 import * as UsageSettlementQueue from "../usageLedger/UsageSettlementQueue.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { unsentManualContinuationSource } from "@noli/shared/orchestrationV2ManualContinuation";
@@ -3028,6 +3030,9 @@ function shellFromState(input: {
     interactionMode: input.state.thread.interactionMode,
     branch: input.state.thread.branch,
     worktreePath: input.state.thread.worktreePath,
+    ...(input.state.thread.executionTarget === undefined
+      ? {}
+      : { executionTarget: input.state.thread.executionTarget }),
     pullRequests: threadPullRequestsOf(input.state.thread),
     ...(input.state.thread.linkedPullRequest === undefined
       ? {}
@@ -3675,6 +3680,44 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 deleted_at = excluded.deleted_at,
                 payload_json = excluded.payload_json
             `);
+              // Insert placeholder thread_containers row inside the thread.created transaction
+              // so there is zero crash window between thread creation and container tracking.
+              if (
+                event.type === "thread.created" &&
+                event.payload.executionTarget === "container"
+              ) {
+                writes.push(sql`
+                  INSERT OR IGNORE INTO thread_containers (
+                    thread_id, project_id, execution_target, workspace_mode,
+                    worktree_path, project_root_path, container_id, engine_id, image,
+                    tools_volume, gitdir_volume, home_volume, base_ref, base_commit,
+                    generation, desired_state, actual_state, taint_reason, last_error,
+                    created_at, updated_at
+                  ) VALUES (
+                    ${event.payload.id},
+                    ${event.payload.projectId},
+                    'container',
+                    'bind_worktree',
+                    ${event.payload.worktreePath},
+                    NULL,
+                    NULL,
+                    NULL,
+                    ${ContainerRuntime.DEFAULT_CONTAINER_IMAGE},
+                    NULL,
+                    ${ContainerRuntime.gitdirVolumeName(event.payload.id)},
+                    ${ContainerRuntime.homeVolumeName(event.payload.id)},
+                    ${ContainerGit.hostBaseKeepRef(event.payload.id)},
+                    NULL,
+                    1,
+                    'running',
+                    'absent',
+                    NULL,
+                    NULL,
+                    ${stringField(payload, "createdAt")},
+                    ${stringField(payload, "updatedAt")}
+                  )
+                `);
+              }
               // EventSink applies committed events serially; retries retain the original membership.
               if (event.type === "thread.created" && event.payload.forkedFrom?.type === "run") {
                 const fork = event.payload.forkedFrom;

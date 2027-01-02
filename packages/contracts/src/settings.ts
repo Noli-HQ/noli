@@ -20,6 +20,7 @@ import {
   ForwardCompatibleNullable,
   CliArgsString,
   ForwardCompatibleOptional,
+  NonNegativeInt,
   OmittedWhenNull,
   ProjectId,
   ThreadId,
@@ -39,6 +40,7 @@ import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { EnvironmentName, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { MachineBadgeSetting, MachineIconId } from "./machineIcons.ts";
+import { ContainerPolicy, ContainerPreferences, ContainerPreferencesPatch } from "./containers.ts";
 import { DockerCleanup, DockerPolicy, DockerRemovalDelayDays } from "./docker.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
 import {
@@ -1282,6 +1284,7 @@ export type WorktreeCleanup = typeof WorktreeCleanup.Type;
 export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "worktreeCleanup",
   "dockerCleanup",
+  "containerPreferences",
   "defaultModelSelection",
   "defaultRuntimeMode",
   "defaultThreadEnvMode",
@@ -1323,6 +1326,7 @@ export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOver
 export const ProjectSettingsOverrides = Schema.Struct({
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   dockerCleanup: Schema.optionalKey(DockerCleanup),
+  containerPreferences: Schema.optionalKey(ContainerPreferencesPatch),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
@@ -1557,8 +1561,12 @@ export const ServerSettings = Schema.Struct({
   /** The Docker engine's Unix socket, one of the discovered ones; empty finds it automatically. */
   dockerEngine: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   dockerPolicy: DockerPolicy.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Security-boundary policy for Noli Containers; writing requires access:write. */
+  containerPolicy: ContainerPolicy.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Docker deletion rules: null keeps the defaults; a project may override them. */
   dockerCleanup: DockerCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /** Non-boundary container limits and archived retention; projects may override sparsely. */
+  containerPreferences: ContainerPreferences.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
     Schema.withDecodingDefault(
       Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "" }),
@@ -1898,6 +1906,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "cloudSpeechCredentials",
   "observability",
   "sourceControlWritingStyle",
+  "containerPreferences",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2329,6 +2338,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "use-disallowed-provider",
   "write-fleet-setting",
   "routing-changed",
+  "container-policy-changed",
 ]);
 export type ServerSettingsOperation = typeof ServerSettingsOperation.Type;
 
@@ -2356,6 +2366,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     }
     if (this.operation === "routing-changed") {
       return "The routing settings changed since this client read them, so this change was not saved.";
+    }
+    if (this.operation === "container-policy-changed") {
+      return "The container policy changed since this client read it, so this change was not saved.";
     }
     if (this.operation === "use-disallowed-provider") {
       return disallowedProviderMessage(
@@ -2459,6 +2472,12 @@ export const ServerSettingsPatch = Schema.Struct({
   dockerEngine: Schema.optionalKey(TrimmedString),
   /** Replaced whole. */
   dockerPolicy: Schema.optionalKey(DockerPolicy),
+  /** Replaced whole; gated on AuthAccessWriteScope. */
+  containerPolicy: Schema.optionalKey(ContainerPolicy),
+  /** Expected revision for optimistic concurrency on containerPolicy writes. */
+  containerPolicyExpectedRevision: Schema.optionalKey(NonNegativeInt),
+  /** Merged sparsely including nested limits. */
+  containerPreferences: Schema.optionalKey(ContainerPreferencesPatch),
   /** Custom rules are merged over the current ones. */
   dockerCleanup: Schema.optionalKey(
     Schema.NullOr(
@@ -2713,7 +2732,12 @@ export function requiredScopesForServerSettingsPatch(
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
-    if (key === "enablePreviewTunnel" || key === "dockerPolicy") {
+    if (
+      key === "enablePreviewTunnel" ||
+      key === "dockerPolicy" ||
+      key === "containerPolicy" ||
+      key === "containerPolicyExpectedRevision"
+    ) {
       changesAccess = true;
     } else if (
       key === "providers" ||
@@ -2758,9 +2782,9 @@ export function requiredScopesForServerSettingsPatch(
 export function requiredScopesForProjectMutation(
   mutation: ProjectMutation,
 ): ReadonlyArray<AuthEnvironmentScope> {
-  // Removing the project's Docker volumes is a removal, which takes the terminal scope.
+  // Removing the project's Docker or forced container volumes is a removal, which takes the terminal scope.
   if (mutation.type === "project.delete") {
-    return mutation.dockerVolumes !== undefined
+    return mutation.dockerVolumes !== undefined || mutation.forceContainerDelete === true
       ? [AuthOrchestrationOperateScope, AuthTerminalOperateScope]
       : [AuthOrchestrationOperateScope];
   }

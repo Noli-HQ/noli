@@ -71,6 +71,17 @@ export const DOCKER_KEYBINDING_COMMANDS = [
   "docker.openSettings",
 ] as const;
 
+/** Container palette and panel commands, bindable with no default keys. */
+export const CONTAINER_KEYBINDING_COMMANDS = [
+  "container.togglePanel",
+  "container.show",
+  "container.restart",
+  "container.rebuild",
+  "container.importCommits",
+  "container.newHostThread",
+  "container.openSettings",
+] as const;
+
 export const STATIC_KEYBINDING_COMMANDS = [
   "workspace.focusNext",
   "workspace.focusPrevious",
@@ -115,6 +126,7 @@ export const STATIC_KEYBINDING_COMMANDS = [
   "composer.dictation",
   "composer.host",
   "composer.cycleHost",
+  "composer.runIn",
   "composer.effort",
   "composer.increaseEffort",
   "composer.decreaseEffort",
@@ -136,6 +148,7 @@ export const STATIC_KEYBINDING_COMMANDS = [
   "usage.period.month",
   "usage.period.quarter",
   ...DOCKER_KEYBINDING_COMMANDS,
+  ...CONTAINER_KEYBINDING_COMMANDS,
   ...MODEL_PICKER_KEYBINDING_COMMANDS,
   ...THREAD_KEYBINDING_COMMANDS,
 ] as const;

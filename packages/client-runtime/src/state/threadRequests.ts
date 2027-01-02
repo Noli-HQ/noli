@@ -1,4 +1,5 @@
 import type { EnvironmentId, ThreadId, RuntimeRequestId } from "@noli/contracts/baseSchemas";
+import type { ContainerApprovalDetail } from "@noli/contracts/containers";
 import type { DockerApprovalDetail } from "@noli/contracts/docker";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
@@ -72,6 +73,8 @@ export interface ThreadPendingApproval {
   readonly options?: ReadonlyArray<ProviderApprovalOption>;
   /** Set on a Docker approval, which the server holds and answers through `docker.answerApproval`. */
   readonly docker?: DockerApprovalDetail;
+  /** Set on a Container approval, which the server holds and answers through `containers.answerApproval`. */
+  readonly container?: ContainerApprovalDetail;
   readonly responseCapability: "live" | "server" | "not_resumable";
   readonly supportsFeedback?: boolean;
 }
@@ -327,17 +330,24 @@ export function fullAccessOverrideExplanation(
   override: ProviderApprovalFullAccessOverride,
   resolve: M = mSource,
 ): string {
-  return override === "ask_rule"
-    ? resolve(
+  switch (override) {
+    case "ask_rule":
+      return resolve(
         msg(
           "Full access skips approvals, but an ask rule in the agent's own settings matches this action, so it still asks. Remove or narrow that rule to stop these prompts.",
         ),
-      )
-    : resolve(
+      );
+    case "container_boundary":
+      return resolve(
+        msg("Full access covers work inside the container. This would let it reach more."),
+      );
+    case "provider_check":
+      return resolve(
         msg(
           "Full access skips approvals, but the agent still stops for a few safety checks of its own that no setting can skip, such as a delete whose path it can't verify. Noli can't turn these off, so check the request and approve it if it's what you expect.",
         ),
       );
+  }
 }
 
 export interface ThreadUserInputQuestion extends Omit<
@@ -598,6 +608,7 @@ export function derivePendingThreadRequests(
         ? { options: item.options }
         : {}),
       ...(item?.type === "approval_request" && item.docker ? { docker: item.docker } : {}),
+      ...(item?.type === "approval_request" && item.container ? { container: item.container } : {}),
       responseCapability:
         responseCapability === "live" || responseCapability === "server"
           ? responseCapability

@@ -1,4 +1,5 @@
 import { CommandId, ProjectId, type ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContainerDeleteConfirmation } from "@noli/contracts/containers";
 import type { DockerProjectVolumesRemoval } from "@noli/contracts/docker";
 import type { OrchestrationProjectShell } from "@noli/contracts/orchestrationProject";
 import { isListedThreadLineage } from "@noli/contracts/orchestrationV2";
@@ -40,6 +41,7 @@ import {
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
+import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DockerService from "../docker/DockerService.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
@@ -79,6 +81,8 @@ export interface ProjectDeleteInput {
   readonly projectId: ProjectId;
   readonly force?: boolean;
   readonly dockerVolumes?: DockerProjectVolumesRemoval;
+  readonly forceContainerDelete?: boolean;
+  readonly containerDeleteConfirmation?: ContainerDeleteConfirmation;
   readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
   readonly snapshotSequence?: number;
 }
@@ -901,10 +905,33 @@ export const make = Effect.gen(function* () {
     if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
       return;
     }
+    const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
+    if (
+      input.forceContainerDelete === true &&
+      projection.thread.executionTarget === "container" &&
+      Option.isSome(containers)
+    ) {
+      const hasActiveRun = projection.runs.some((run) =>
+        ["preparing", "queued", "starting", "running", "waiting"].includes(run.status),
+      );
+      yield* containers.value.revalidateChildForceDelete({
+        threadId,
+        confirmation: input.containerDeleteConfirmation,
+        hasActiveRun,
+      });
+    }
     const command = {
       type: "thread.delete" as const,
       commandId: CommandId.make(`${input.commandId}:delete-thread:${threadId}`),
       threadId,
+      ...(input.forceContainerDelete === true
+        ? {
+            forceContainerDelete: true,
+            ...(input.containerDeleteConfirmation === undefined
+              ? {}
+              : { containerDeleteConfirmation: input.containerDeleteConfirmation }),
+          }
+        : {}),
     };
     const now = yield* DateTime.now;
     const plan = yield* planThreadDeletion({
@@ -977,6 +1004,30 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
+    if (input.forceContainerDelete === true && Option.isSome(containers)) {
+      const containerChildren = projectThreads.filter(
+        (thread) => thread.executionTarget === "container",
+      );
+      if (containerChildren.length > 0) {
+        const activeRunThreadIds = new Set(
+          containerChildren
+            .filter((thread) => thread.activeRunId !== null)
+            .map((thread) => thread.id),
+        );
+        yield* containers.value
+          .validateDeleteConfirmation({
+            scope: "project",
+            targetId: projectId,
+            affectedThreadIds: containerChildren.map((thread) => thread.id),
+            confirmation: input.containerDeleteConfirmation,
+            activeRunThreadIds,
+          })
+          .pipe(
+            Effect.mapError((err) => new ProjectInvalidError({ projectId, detail: err.message })),
+          );
+      }
+    }
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(
       projectThreads,
@@ -996,14 +1047,14 @@ export const make = Effect.gen(function* () {
   // Best-effort cleanup releases disabled instances kept alive by overrides; crashes have no replay to revisit deletion.
   const clearProjectSettingsOverrides = (projectId: ProjectId) =>
     serverSettings.getSettings.pipe(
-      Effect.flatMap(({ projectSettingsOverrides, sourceControlProfileIds }) => {
+      Effect.flatMap(({ projectSettingsOverrides, sourceControlProfileIds, containerPolicy }) => {
         const pins = Object.keys(sourceControlProfileIds).filter(
           (key) =>
             !key.startsWith("forgejo@") &&
             key.includes(":") &&
             key.slice(key.indexOf(":") + 1) === projectId,
         );
-        return serverSettings.updateSettings({
+        const clearOverrides = serverSettings.updateSettings({
           ...(pins.length
             ? { sourceControlProfileIds: Object.fromEntries(pins.map((key) => [key, null])) }
             : {}),
@@ -1011,6 +1062,13 @@ export const make = Effect.gen(function* () {
             [projectId]: deletedProjectOverridePatch(projectSettingsOverrides[projectId]),
           },
         });
+        const pruneContainerPolicy = Object.hasOwn(containerPolicy.projects, projectId)
+          ? serverSettings.updateContainerPolicy((current) => {
+              const { [projectId]: _removed, ...rest } = current.projects;
+              return { ...current, projects: rest };
+            })
+          : Effect.void;
+        return clearOverrides.pipe(Effect.andThen(pruneContainerPolicy));
       }),
       Effect.asVoid,
       Effect.catchCause((cause) =>

@@ -27,6 +27,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -385,6 +386,7 @@ const make = Effect.gen(function* () {
   );
   // Optional only so tests can build the inventory without threads; the server provides it.
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const starts = yield* PubSub.unbounded<{ readonly engineId: string; readonly id: string }>();
   const reconciles = yield* PubSub.unbounded<string>();
 
@@ -392,11 +394,38 @@ const make = Effect.gen(function* () {
   let engineId: string | null = null;
   let rows: ReadonlyMap<string, DockerResources.DockerResourceRow> = new Map();
   let access: DockerResources.DockerAccessRows = new Map();
-  // Volume helpers and their image are Noli's own: no view lists them.
+  // Volume helpers and Noli Container runtime resources are Noli's own: no view lists them (F7).
   let helpers: DockerResources.DockerHelpers = { rows: new Map(), ids: new Set(), imageId: null };
-  const shownContainer = (item: unknown) => !DockerResources.isDockerHelperContainer(helpers, item);
-  const shownImage = (item: unknown) =>
-    helpers.imageId === null || record(item).Id !== helpers.imageId;
+  const isContainerRuntimeResource = (
+    kind: ContainerStore.ContainerRuntimeResourceKind,
+    id: string,
+    name = "",
+  ) =>
+    engineId !== null &&
+    Option.isSome(containerStore) &&
+    (containerStore.value.isRuntimeResource(engineId, kind, id) ||
+      (name !== "" && containerStore.value.isRuntimeResource(engineId, kind, name)));
+  const shownContainer = (item: unknown) => {
+    if (DockerResources.isDockerHelperContainer(helpers, item)) return false;
+    const json = record(item);
+    const id = text(json.Id);
+    const name = (Array.isArray(json.Names) ? text(json.Names[0]) : text(json.Name)).replace(
+      /^\//,
+      "",
+    );
+    return !isContainerRuntimeResource("container", id, name);
+  };
+  const shownImage = (item: unknown) => {
+    const id = text(record(item).Id);
+    return (
+      (helpers.imageId === null || id !== helpers.imageId) &&
+      !isContainerRuntimeResource("image", id)
+    );
+  };
+  const shownVolume = (item: unknown) => {
+    const name = text(record(item).Name);
+    return !isContainerRuntimeResource("volume", name, name);
+  };
   const rowOf = (kind: DockerResourceKind, id: string) =>
     rows.get(DockerResources.dockerRowKey(kind, id));
   // Inference: each thread's worktree, read on reconcile and when a container made around Noli
@@ -663,9 +692,9 @@ const make = Effect.gen(function* () {
       ...(Array.isArray(images) ? images : [])
         .filter(shownImage)
         .map((item) => imageEntry(item, classify)),
-      ...(Array.isArray(record(volumes).Volumes) ? (record(volumes).Volumes as unknown[]) : []).map(
-        (item) => volumeEntry(item, classify),
-      ),
+      ...(Array.isArray(record(volumes).Volumes) ? (record(volumes).Volumes as unknown[]) : [])
+        .filter(shownVolume)
+        .map((item) => volumeEntry(item, classify)),
       ...(Array.isArray(networks) ? networks : []).map((item) => networkEntry(item, classify)),
     ].filter((entry) => entry !== null);
     const present = new Set(listed.map((entry) => dockerEntryKey(entry.kind, entry.id)));
@@ -797,7 +826,11 @@ const make = Effect.gen(function* () {
     );
     inferStacks();
     for (const { kind, id, json } of inspected) {
-      if (json === null || (kind === "image" && !shownImage(json))) {
+      if (
+        json === null ||
+        (kind === "image" && !shownImage(json)) ||
+        (kind === "volume" && !shownVolume(json))
+      ) {
         // A pull's event names a reference, not an image ID, so only an ID is dropped.
         if (kind !== "image" || id.startsWith("sha256:") || json !== null) remove(kind, id);
         continue;

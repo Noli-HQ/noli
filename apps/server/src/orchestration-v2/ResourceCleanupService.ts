@@ -14,7 +14,6 @@ import {
   resolveAttachmentPathById,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as DockerProxy from "../docker/DockerProxy.ts";
 import * as DockerService from "../docker/DockerService.ts";
@@ -75,7 +74,6 @@ export const layer = Layer.effect(
     // Optional only so tests can build cleanup without Docker; the server always provides it.
     const docker = yield* Effect.serviceOption(DockerProxy.DockerProxy);
     const dockerService = yield* Effect.serviceOption(DockerService.DockerService);
-    const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
     return {
       cleanupScheduledTasks: Effect.fn("ResourceCleanupService.cleanupScheduledTasks")(function (
         threadId: ThreadId,
@@ -135,13 +133,11 @@ export const layer = Layer.effect(
         threadId: ThreadId,
       ) {
         if (Option.isSome(dockerService)) yield* dockerService.value.suspendForArchive(threadId);
-        if (Option.isSome(containers)) yield* containers.value.archiveThread(threadId);
       }),
       resumeDocker: Effect.fn("ResourceCleanupService.resumeDocker")(function* (
         threadId: ThreadId,
       ) {
         if (Option.isSome(dockerService)) yield* dockerService.value.resumeForUnarchive(threadId);
-        if (Option.isSome(containers)) yield* containers.value.unarchiveThread(threadId);
       }),
       cleanupDocker: Effect.fn("ResourceCleanupService.cleanupDocker")(function* (
         threadId: ThreadId,
@@ -149,16 +145,6 @@ export const layer = Layer.effect(
       ) {
         if (Option.isSome(dockerService)) {
           yield* dockerService.value.cleanupForThread(threadId, rules);
-        }
-        if (Option.isSome(containers)) {
-          yield* containers.value.deleteThread(threadId).pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("container cleanup failed for deleted thread", {
-                threadId,
-                reason: error.message,
-              }),
-            ),
-          );
         }
       }),
       cleanupAttachments: Effect.fn("ResourceCleanupService.cleanupAttachments")(function (

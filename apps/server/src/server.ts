@@ -399,9 +399,18 @@ const layerPlatformServices = DocumentText.layer.pipe(
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
+const layerProjectionStoreV2 = ProjectionStoreV2.layer.pipe(Layer.provideMerge(layerPersistence));
+
+// Memoized container services share the same persistence, settings, and projection layers with
+// Docker (which hides container runtime resources via ContainerStore) and provider hydration.
+const layerContainers = NoliServerLayers.layerContainers.pipe(
+  Layer.provide(Layer.merge(layerProjectionStoreV2, layerServerSettings)),
+);
+
 // Below the terminals and provider hydration: their agents and terminals reach a thread's Docker
 // socket through it. What it reads from above them comes from the same, memoized, layers.
 const layerDocker = DockerService.layer.pipe(
+  Layer.provide(layerContainers),
   Layer.provide(
     Layer.mergeAll(
       RuntimeLayer.layerEventSink,
@@ -776,7 +785,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     ProviderInstanceRegistryHydration.layer.pipe(
       Layer.provide(SqlitePersistence.layerConfig),
       Layer.provide(layerNativeTelemetry),
-      Layer.provideMerge(NoliServerLayers.layerContainers),
+      Layer.provideMerge(layerContainers),
       Layer.provideMerge(layerDocker),
     ),
   ),

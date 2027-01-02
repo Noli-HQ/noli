@@ -62,6 +62,12 @@ export const projectMutationOperation = Effect.fn("projectMutationOperation")(fu
         projectId: mutation.projectId,
         ...(mutation.force === undefined ? {} : { force: mutation.force }),
         ...(mutation.dockerVolumes === undefined ? {} : { dockerVolumes: mutation.dockerVolumes }),
+        ...(mutation.forceContainerDelete === undefined
+          ? {}
+          : { forceContainerDelete: mutation.forceContainerDelete }),
+        ...(mutation.containerDeleteConfirmation === undefined
+          ? {}
+          : { containerDeleteConfirmation: mutation.containerDeleteConfirmation }),
         ...(mutation.expectedThreadIds === undefined
           ? {}
           : { expectedThreadIds: mutation.expectedThreadIds }),

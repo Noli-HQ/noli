@@ -1,12 +1,17 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
+  CommandId,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
+  RuntimeRequestId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { DockerEngineProduct } from "./docker.ts";
 
 /** Where a thread executes. Fixed at thread creation; never silently downgraded to `host`. */
 export const ExecutionTarget = Schema.Literals(["host", "container"]);
@@ -30,6 +35,7 @@ export const ContainerActualState = Schema.Literals([
   "absent",
   "failed",
   "needs_rebuild",
+  "delete_pending_import",
   "deleted",
 ]);
 export type ContainerActualState = typeof ContainerActualState.Type;
@@ -50,6 +56,135 @@ export type ContainerGrantScope = typeof ContainerGrantScope.Type;
 export const ContainerGrantMode = Schema.Literals(["ro", "rw"]);
 export type ContainerGrantMode = typeof ContainerGrantMode.Type;
 
+export const ContainerEngineIssueKind = Schema.Literals([
+  "docker_stopped",
+  "rootless_docker",
+  "windows_containers",
+  "docker_missing",
+  "broker_error",
+]);
+export type ContainerEngineIssueKind = typeof ContainerEngineIssueKind.Type;
+
+export const ContainerEngineStatus = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("ready"),
+    product: DockerEngineProduct,
+    endpoint: Schema.String,
+    retainedDeletes: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+    checkedAt: IsoDateTime,
+  }),
+  Schema.Struct({
+    status: ContainerEngineIssueKind,
+    product: Schema.NullOr(DockerEngineProduct),
+    endpoint: Schema.NullOr(Schema.String),
+    canLaunchEngine: Schema.Boolean,
+    detail: Schema.NullOr(Schema.String),
+    retainedDeletes: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+    checkedAt: IsoDateTime,
+  }),
+]);
+export type ContainerEngineStatus = typeof ContainerEngineStatus.Type;
+
+export const ContainerShellStatus = Schema.Struct({
+  actualState: ContainerActualState,
+  engineIssue: Schema.NullOr(ContainerEngineIssueKind),
+  taintReason: Schema.NullOr(ContainerTaintReason),
+});
+export type ContainerShellStatus = typeof ContainerShellStatus.Type;
+
+export const ContainerSitesPreset = Schema.Literals(["provider_and_git", "package_registries"]);
+export type ContainerSitesPreset = typeof ContainerSitesPreset.Type;
+
+export const ContainerSharedFolderRule = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  mode: ContainerGrantMode,
+});
+export type ContainerSharedFolderRule = typeof ContainerSharedFolderRule.Type;
+
+export const ContainerProjectPolicy = Schema.Struct({
+  defaultExecutionTarget: Schema.optionalKey(ExecutionTarget),
+  sitesPreset: Schema.optionalKey(ContainerSitesPreset),
+  allowedSites: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  sharedFolders: Schema.Array(ContainerSharedFolderRule).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  image: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type ContainerProjectPolicy = typeof ContainerProjectPolicy.Type;
+
+/**
+ * Security-boundary container policy (`ServerSettings.containerPolicy`, mirrors `dockerPolicy`).
+ * Writing it requires `AuthAccessWriteScope`, which Mesh controllers never hold.
+ */
+export const ContainerPolicy = Schema.Struct({
+  defaultExecutionTarget: ExecutionTarget.pipe(
+    Schema.withDecodingDefault(Effect.succeed("host" as const)),
+  ),
+  sitesPreset: ContainerSitesPreset.pipe(
+    Schema.withDecodingDefault(Effect.succeed("provider_and_git" as const)),
+  ),
+  allowedSites: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  sharedFolders: Schema.Array(ContainerSharedFolderRule).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  image: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  projects: Schema.Record(ProjectId, ContainerProjectPolicy).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  revision: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+});
+export type ContainerPolicy = typeof ContainerPolicy.Type;
+
+export const DEFAULT_CONTAINER_POLICY: ContainerPolicy = Schema.decodeSync(ContainerPolicy)({});
+
+export const ContainerArchivedRetention = Schema.Literals(["keep", "30d", "90d"]);
+export type ContainerArchivedRetention = typeof ContainerArchivedRetention.Type;
+
+export const ContainerLimits = Schema.Struct({
+  cpuCores: PositiveInt,
+  memoryGb: PositiveInt,
+  pidsLimit: PositiveInt,
+});
+export type ContainerLimits = typeof ContainerLimits.Type;
+
+export const DEFAULT_CONTAINER_LIMITS: ContainerLimits = {
+  cpuCores: 4,
+  memoryGb: 4,
+  pidsLimit: 512,
+};
+
+export const ContainerLimitsPatch = Schema.Struct({
+  cpuCores: Schema.optionalKey(PositiveInt),
+  memoryGb: Schema.optionalKey(PositiveInt),
+  pidsLimit: Schema.optionalKey(PositiveInt),
+});
+export type ContainerLimitsPatch = typeof ContainerLimitsPatch.Type;
+
+/** Non-boundary resource and storage preferences (project-overridable under `AuthSettingsWriteScope`). */
+export const ContainerPreferences = Schema.Struct({
+  limits: ContainerLimits.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_CONTAINER_LIMITS)),
+  ),
+  archivedRetention: ContainerArchivedRetention.pipe(
+    Schema.withDecodingDefault(Effect.succeed("30d" as const)),
+  ),
+});
+export type ContainerPreferences = typeof ContainerPreferences.Type;
+
+export const DEFAULT_CONTAINER_PREFERENCES: ContainerPreferences = Schema.decodeSync(
+  ContainerPreferences,
+)({});
+
+export const ContainerPreferencesPatch = Schema.Struct({
+  limits: Schema.optionalKey(ContainerLimitsPatch),
+  archivedRetention: Schema.optionalKey(ContainerArchivedRetention),
+});
+export type ContainerPreferencesPatch = typeof ContainerPreferencesPatch.Type;
+
 export const ContainerRecord = Schema.Struct({
   threadId: ThreadId,
   projectId: ProjectId,
@@ -66,6 +201,14 @@ export const ContainerRecord = Schema.Struct({
   baseRef: Schema.NullOr(Schema.String),
   baseCommit: Schema.NullOr(Schema.String),
   generation: NonNegativeInt,
+  revision: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
+  forceDelete: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  deleteBlockedReason: Schema.NullOr(Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  worktreeRemovedAt: Schema.NullOr(IsoDateTime).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   desiredState: ContainerDesiredState,
   actualState: ContainerActualState,
   taintReason: Schema.NullOr(ContainerTaintReason),
@@ -87,6 +230,405 @@ export const ContainerGrant = Schema.Struct({
   revokedAt: Schema.NullOr(IsoDateTime),
 });
 export type ContainerGrant = typeof ContainerGrant.Type;
+
+export const ContainerGrantOrigin = Schema.Literals(["preset", "project", "thread"]);
+export type ContainerGrantOrigin = typeof ContainerGrantOrigin.Type;
+
+export const ContainerEffectiveGrant = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  origin: ContainerGrantOrigin,
+  grantId: Schema.NullOr(TrimmedNonEmptyString),
+  kind: ContainerGrantKind,
+  target: TrimmedNonEmptyString,
+  mode: Schema.NullOr(ContainerGrantMode),
+  createdAt: Schema.NullOr(IsoDateTime),
+});
+export type ContainerEffectiveGrant = typeof ContainerEffectiveGrant.Type;
+
+export const ContainerAccountBinding = Schema.Struct({
+  kind: Schema.Literals(["provider", "git"]),
+  label: TrimmedNonEmptyString,
+  providerName: Schema.NullOr(TrimmedNonEmptyString),
+  authTier: Schema.Literal("host_gateway"),
+});
+export type ContainerAccountBinding = typeof ContainerAccountBinding.Type;
+
+export const ContainerExposedPort = Schema.Struct({
+  port: PositiveInt,
+  previewUrl: TrimmedNonEmptyString,
+});
+export type ContainerExposedPort = typeof ContainerExposedPort.Type;
+
+export const ContainerBlockedEntry = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  hostPort: TrimmedNonEmptyString,
+  count: PositiveInt,
+  lastSeenAt: IsoDateTime,
+  allowable: Schema.Boolean,
+  denyReason: Schema.NullOr(Schema.Literals(["gateway_only", "policy_private_ip"])),
+});
+export type ContainerBlockedEntry = typeof ContainerBlockedEntry.Type;
+
+export const ContainerBlockedHit = ContainerBlockedEntry;
+export type ContainerBlockedHit = ContainerBlockedEntry;
+
+export const ContainerOperationKind = Schema.Literals([
+  "restart",
+  "rebuild",
+  "import_commits",
+  "grant_site",
+  "revoke_grant",
+  "fork_to_host",
+  "fork_to_container",
+  "release_held_files",
+]);
+export type ContainerOperationKind = typeof ContainerOperationKind.Type;
+
+export const ContainerOperationStatus = Schema.Literals(["pending", "succeeded", "failed"]);
+export type ContainerOperationStatus = typeof ContainerOperationStatus.Type;
+
+export const ContainerOperationRecord = Schema.Struct({
+  commandId: CommandId,
+  kind: ContainerOperationKind,
+  status: ContainerOperationStatus,
+  updatedAt: IsoDateTime,
+  error: Schema.optionalKey(Schema.String),
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ContainerOperationRecord = typeof ContainerOperationRecord.Type;
+
+export const ContainerOmittedItem = Schema.Struct({
+  kind: Schema.Literals(["mcp_server", "setting", "skill", "plugin"]),
+  name: TrimmedNonEmptyString,
+  reason: TrimmedNonEmptyString,
+});
+export type ContainerOmittedItem = typeof ContainerOmittedItem.Type;
+
+export const ContainerApprovalAnswer = Schema.Literals([
+  "decline",
+  "allowThread",
+  "allowProject",
+  "allowRo",
+  "allowRw",
+]);
+export type ContainerApprovalAnswer = typeof ContainerApprovalAnswer.Type;
+
+export const ContainerApprovalDetail = Schema.Union([
+  Schema.TaggedStruct("site", {
+    host: TrimmedNonEmptyString,
+    port: PositiveInt,
+    answers: Schema.Array(ContainerApprovalAnswer),
+  }),
+  Schema.TaggedStruct("folder", {
+    path: TrimmedNonEmptyString,
+    resolvedPath: Schema.optionalKey(TrimmedNonEmptyString),
+    requestedMode: ContainerGrantMode,
+    answers: Schema.Array(ContainerApprovalAnswer),
+  }),
+]);
+export type ContainerApprovalDetail = typeof ContainerApprovalDetail.Type;
+
+export const ContainerPendingApproval = Schema.Struct({
+  requestId: RuntimeRequestId,
+  threadId: ThreadId,
+  detail: ContainerApprovalDetail,
+  prompt: Schema.optional(Schema.String),
+  reason: Schema.optional(Schema.String),
+  fullAccessOverride: Schema.optional(Schema.Literal("container_boundary")),
+});
+export type ContainerPendingApproval = typeof ContainerPendingApproval.Type;
+
+export const ContainerHostForkHeldEntry = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  change: Schema.Literals(["added", "modified", "deleted"]),
+  reason: TrimmedNonEmptyString,
+});
+export type ContainerHostForkHeldEntry = typeof ContainerHostForkHeldEntry.Type;
+
+export const ContainerHostForkReview = Schema.Struct({
+  operationId: TrimmedNonEmptyString,
+  baseCommit: TrimmedNonEmptyString,
+  commitSha: TrimmedNonEmptyString,
+  commits: NonNegativeInt,
+  uncommittedFiles: Schema.NullOr(NonNegativeInt),
+  held: Schema.Array(ContainerHostForkHeldEntry),
+  heldMore: NonNegativeInt,
+  digest: TrimmedNonEmptyString,
+});
+export type ContainerHostForkReview = typeof ContainerHostForkReview.Type;
+
+export const ContainerHostForkSummary = Schema.Struct({
+  operationId: TrimmedNonEmptyString,
+  sourceThreadId: ThreadId,
+  commitSha: TrimmedNonEmptyString,
+  digest: TrimmedNonEmptyString,
+  heldCount: NonNegativeInt,
+  releasedAt: Schema.NullOr(IsoDateTime),
+});
+export type ContainerHostForkSummary = typeof ContainerHostForkSummary.Type;
+
+export const ContainerDeleteConfirmationEntry = Schema.Struct({
+  threadId: ThreadId,
+  generation: NonNegativeInt,
+  revision: NonNegativeInt,
+});
+export type ContainerDeleteConfirmationEntry = typeof ContainerDeleteConfirmationEntry.Type;
+
+/** Opaque server-issued token bound to exact affected container threads and `(generation, revision)`. */
+export const ContainerDeleteConfirmation = Schema.Struct({
+  token: TrimmedNonEmptyString,
+  previewedAt: IsoDateTime,
+  entries: Schema.Array(ContainerDeleteConfirmationEntry),
+});
+export type ContainerDeleteConfirmation = typeof ContainerDeleteConfirmation.Type;
+
+export const ContainerThreadDeletionPreviewEntry = Schema.Union([
+  Schema.TaggedStruct("ready", {
+    threadId: ThreadId,
+    title: Schema.String,
+    unimportedCommits: NonNegativeInt,
+    uncommittedFilesInVolume: NonNegativeInt,
+    workspaceMode: ContainerWorkspaceMode,
+    machineLabel: TrimmedNonEmptyString,
+    checkedAt: IsoDateTime,
+  }),
+  Schema.TaggedStruct("unavailable", {
+    threadId: ThreadId,
+    title: Schema.String,
+    reason: Schema.Literals(["docker_stopped", "inspect_failed", "tainted_unreadable"]),
+    detail: Schema.String,
+    machineLabel: TrimmedNonEmptyString,
+  }),
+]);
+export type ContainerThreadDeletionPreviewEntry = typeof ContainerThreadDeletionPreviewEntry.Type;
+
+export const ContainerThreadDeletionPreviewResult = Schema.Struct({
+  affected: Schema.Array(ContainerThreadDeletionPreviewEntry),
+  totalUnimportedCommits: NonNegativeInt,
+  unavailableCount: NonNegativeInt,
+  confirmation: Schema.NullOr(ContainerDeleteConfirmation),
+});
+export type ContainerThreadDeletionPreviewResult = typeof ContainerThreadDeletionPreviewResult.Type;
+
+export const ContainerProjectDeletionPreviewResult = Schema.Struct({
+  projectId: ProjectId,
+  affected: Schema.Array(ContainerThreadDeletionPreviewEntry),
+  totalUnimportedCommits: NonNegativeInt,
+  unavailableCount: NonNegativeInt,
+  confirmation: Schema.NullOr(ContainerDeleteConfirmation),
+});
+export type ContainerProjectDeletionPreviewResult =
+  typeof ContainerProjectDeletionPreviewResult.Type;
+
+export const ContainerPendingCleanupEntry = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  worktreePath: Schema.NullOr(Schema.String),
+  baseCommit: Schema.NullOr(Schema.String),
+  generation: NonNegativeInt,
+  revision: NonNegativeInt,
+  deleteBlockedReason: Schema.NullOr(Schema.String),
+  lastError: Schema.NullOr(Schema.String),
+  updatedAt: IsoDateTime,
+});
+export type ContainerPendingCleanupEntry = typeof ContainerPendingCleanupEntry.Type;
+
+export const ContainerPendingCleanupsResult = Schema.Struct({
+  entries: Schema.Array(ContainerPendingCleanupEntry),
+});
+export type ContainerPendingCleanupsResult = typeof ContainerPendingCleanupsResult.Type;
+
+export const ContainerThreadSnapshot = Schema.Struct({
+  record: ContainerRecord,
+  engineStatus: ContainerEngineStatus,
+  startedAt: Schema.NullOr(IsoDateTime),
+  imageDigest: Schema.NullOr(Schema.String),
+  grants: Schema.Array(ContainerEffectiveGrant),
+  accounts: Schema.Array(ContainerAccountBinding),
+  ports: Schema.Array(ContainerExposedPort),
+  blocked: Schema.Array(ContainerBlockedEntry),
+  blockedTotal: NonNegativeInt,
+  blockedNextCursor: Schema.NullOr(TrimmedNonEmptyString),
+  unimportedCommits: Schema.NullOr(NonNegativeInt),
+  uncommittedFiles: Schema.NullOr(NonNegativeInt),
+  recentOperations: Schema.Array(ContainerOperationRecord),
+  omitted: Schema.Array(ContainerOmittedItem),
+  pendingRestart: Schema.Boolean,
+  hostFork: Schema.NullOr(ContainerHostForkSummary),
+});
+export type ContainerThreadSnapshot = typeof ContainerThreadSnapshot.Type;
+
+export const ContainerStateEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("snapshot"),
+    snapshot: ContainerThreadSnapshot,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("update"),
+    record: Schema.optionalKey(ContainerRecord),
+    engineStatus: Schema.optionalKey(ContainerEngineStatus),
+    startedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+    imageDigest: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    grants: Schema.optionalKey(Schema.Array(ContainerEffectiveGrant)),
+    accounts: Schema.optionalKey(Schema.Array(ContainerAccountBinding)),
+    ports: Schema.optionalKey(Schema.Array(ContainerExposedPort)),
+    blockedAddedOrUpdated: Schema.optionalKey(Schema.Array(ContainerBlockedEntry)),
+    blockedTotal: Schema.optionalKey(NonNegativeInt),
+    unimportedCommits: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    uncommittedFiles: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    settledOperations: Schema.optionalKey(Schema.Array(ContainerOperationRecord)),
+    omitted: Schema.optionalKey(Schema.Array(ContainerOmittedItem)),
+    pendingRestart: Schema.optionalKey(Schema.Boolean),
+    hostFork: Schema.optionalKey(Schema.NullOr(ContainerHostForkSummary)),
+  }),
+]);
+export type ContainerStateEvent = typeof ContainerStateEvent.Type;
+
+export const ContainerStatsEvent = Schema.Struct({
+  cpuPercent: Schema.Number,
+  memoryBytes: NonNegativeInt,
+  memoryLimitBytes: NonNegativeInt,
+});
+export type ContainerStatsEvent = typeof ContainerStatsEvent.Type;
+
+export const ContainerLogEvent = Schema.Struct({
+  text: Schema.String,
+  truncated: Schema.Boolean,
+});
+export type ContainerLogEvent = typeof ContainerLogEvent.Type;
+export const ContainerLogChunk = ContainerLogEvent;
+export type ContainerLogChunk = ContainerLogEvent;
+
+// RPC request / response schemas
+
+export const ContainerEmptyInput = Schema.Struct({});
+export type ContainerEmptyInput = typeof ContainerEmptyInput.Type;
+
+export const ContainerThreadInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type ContainerThreadInput = typeof ContainerThreadInput.Type;
+
+export const ContainerSubscribeLogsInput = Schema.Struct({
+  threadId: ThreadId,
+  follow: Schema.optionalKey(Schema.Boolean),
+  tail: Schema.optionalKey(PositiveInt),
+});
+export type ContainerSubscribeLogsInput = typeof ContainerSubscribeLogsInput.Type;
+
+export const ContainerListBlockedInput = Schema.Struct({
+  threadId: ThreadId,
+  cursor: Schema.NullOr(TrimmedNonEmptyString),
+  limit: PositiveInt,
+});
+export type ContainerListBlockedInput = typeof ContainerListBlockedInput.Type;
+
+export const ContainerListBlockedResult = Schema.Struct({
+  entries: Schema.Array(ContainerBlockedEntry),
+  total: NonNegativeInt,
+  nextCursor: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type ContainerListBlockedResult = typeof ContainerListBlockedResult.Type;
+
+export const ContainerOperationAccepted = Schema.Struct({
+  commandId: CommandId,
+});
+export type ContainerOperationAccepted = typeof ContainerOperationAccepted.Type;
+
+export const ContainerForkAccepted = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+});
+export type ContainerForkAccepted = typeof ContainerForkAccepted.Type;
+
+export const ContainerRestartInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+});
+export type ContainerRestartInput = typeof ContainerRestartInput.Type;
+
+export const ContainerRebuildInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  clearHome: Schema.Boolean,
+});
+export type ContainerRebuildInput = typeof ContainerRebuildInput.Type;
+
+export const ContainerImportCommitsInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+});
+export type ContainerImportCommitsInput = typeof ContainerImportCommitsInput.Type;
+
+export const ContainerGrantSiteInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  host: TrimmedNonEmptyString,
+  scope: ContainerGrantScope,
+});
+export type ContainerGrantSiteInput = typeof ContainerGrantSiteInput.Type;
+
+export const ContainerRevokeGrantInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  grantId: TrimmedNonEmptyString,
+});
+export type ContainerRevokeGrantInput = typeof ContainerRevokeGrantInput.Type;
+
+export const ContainerAnswerApprovalInput = Schema.Struct({
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+  answer: ContainerApprovalAnswer,
+});
+export type ContainerAnswerApprovalInput = typeof ContainerAnswerApprovalInput.Type;
+
+export const ContainerPreviewThreadDeletionInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type ContainerPreviewThreadDeletionInput = typeof ContainerPreviewThreadDeletionInput.Type;
+
+export const ContainerPreviewProjectDeletionInput = Schema.Struct({
+  projectId: ProjectId,
+});
+export type ContainerPreviewProjectDeletionInput = typeof ContainerPreviewProjectDeletionInput.Type;
+
+export const ContainerImportAndPurgeDeletedInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  mode: Schema.Literals(["import", "discard"]),
+  confirmation: Schema.optionalKey(ContainerDeleteConfirmation),
+});
+export type ContainerImportAndPurgeDeletedInput = typeof ContainerImportAndPurgeDeletedInput.Type;
+
+export const ContainerForkToContainerInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+});
+export type ContainerForkToContainerInput = typeof ContainerForkToContainerInput.Type;
+
+export const ContainerPrepareHostForkInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+});
+export type ContainerPrepareHostForkInput = typeof ContainerPrepareHostForkInput.Type;
+
+export const ContainerForkToHostInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  operationId: TrimmedNonEmptyString,
+  confirmedCommit: TrimmedNonEmptyString,
+  confirmedDigest: TrimmedNonEmptyString,
+});
+export type ContainerForkToHostInput = typeof ContainerForkToHostInput.Type;
+
+export const ContainerReleaseHeldFilesInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  operationId: TrimmedNonEmptyString,
+  confirmedCommit: TrimmedNonEmptyString,
+  confirmedDigest: TrimmedNonEmptyString,
+});
+export type ContainerReleaseHeldFilesInput = typeof ContainerReleaseHeldFilesInput.Type;
 
 /**
  * The Docker engine or container broker is unavailable for a confined thread.
@@ -111,6 +653,15 @@ export const ContainerConfinementErrorCode = Schema.Literals([
   "unimported_commits",
   "container_tainted",
   "unsupported_driver",
+  "launch_required",
+  "execution_target_immutable",
+  "non_git_project",
+  "task_folder_unsupported",
+  "confined_path",
+  "container_still_present",
+  "container_source_unsupported",
+  "host_fork_stale",
+  "delete_confirmation_stale",
 ]);
 export type ContainerConfinementErrorCode = typeof ContainerConfinementErrorCode.Type;
 
@@ -118,6 +669,17 @@ export class ContainerConfinementError extends Schema.TaggedError<ContainerConfi
   "ContainerConfinementError",
   {
     code: ContainerConfinementErrorCode,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+export class ContainerDeleteConfirmationStaleError extends Schema.TaggedError<ContainerDeleteConfirmationStaleError>()(
+  "ContainerDeleteConfirmationStaleError",
+  {
     reason: Schema.String,
   },
 ) {
@@ -141,6 +703,7 @@ export class ContainerOperationError extends Schema.TaggedError<ContainerOperati
 export const ContainerError = Schema.Union([
   ContainerEngineUnavailable,
   ContainerConfinementError,
+  ContainerDeleteConfirmationStaleError,
   ContainerOperationError,
 ]);
 export type ContainerError = typeof ContainerError.Type;

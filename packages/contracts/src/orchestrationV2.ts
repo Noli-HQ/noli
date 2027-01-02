@@ -63,6 +63,13 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import {
+  ContainerApprovalDetail,
+  ContainerDeleteConfirmation,
+  ContainerEngineIssueKind,
+  ContainerShellStatus,
+  ExecutionTarget,
+} from "./containers.ts";
 import { DockerApprovalDetail } from "./docker.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
@@ -637,6 +644,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(GitRefName),
   worktreePath: Schema.NullOr(NonBlankString),
+  /** Immutable execution target set at thread creation (defaults to "host" on legacy threads). */
+  executionTarget: Schema.optional(ExecutionTarget),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -1777,10 +1786,11 @@ export function isQueuedProviderThreadPlaceholder(
   );
 }
 
-/** What an approval asks about: a provider's request, or a Docker call Noli holds itself. */
+/** What an approval asks about: a provider's request, or a Docker/Container call Noli holds itself. */
 export const OrchestrationV2ApprovalRequestKind = Schema.Union([
   ProviderRequestKind,
   Schema.Literal("docker"),
+  Schema.Literal("container"),
 ]);
 export type OrchestrationV2ApprovalRequestKind = typeof OrchestrationV2ApprovalRequestKind.Type;
 
@@ -2589,6 +2599,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       requestId: RuntimeRequestId,
       requestKind: OrchestrationV2ApprovalRequestKind,
       docker: Schema.optional(DockerApprovalDetail),
+      container: Schema.optional(ContainerApprovalDetail),
       prompt: Schema.optional(Schema.String),
       reason: Schema.optional(Schema.String),
       fullAccessOverride: Schema.optional(ProviderApprovalFullAccessOverride),
@@ -3029,6 +3040,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(GitRefName),
   worktreePath: Schema.NullOr(NonBlankString),
+  executionTarget: Schema.optional(ExecutionTarget),
+  containerStatus: Schema.optional(Schema.NullOr(ContainerShellStatus)),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -3129,6 +3142,8 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   interactionMode: Schema.optionalKey(OrchestrationV2ThreadShell.fields.interactionMode),
   branch: Schema.optionalKey(OrchestrationV2ThreadShell.fields.branch),
   worktreePath: Schema.optionalKey(OrchestrationV2ThreadShell.fields.worktreePath),
+  executionTarget: OrchestrationV2ThreadShell.fields.executionTarget,
+  containerStatus: OrchestrationV2ThreadShell.fields.containerStatus,
   linkedPullRequest: OrchestrationV2ThreadShell.fields.linkedPullRequest,
   pullRequests: OrchestrationV2ThreadShell.fields.pullRequests,
   branchPullRequest: OrchestrationV2ThreadShell.fields.branchPullRequest,
@@ -3881,6 +3896,9 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(GitRefName),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    executionTarget: Schema.optional(ExecutionTarget),
+    /** Only ThreadLaunchService sets this; withCreationProvenance strips it from clients. */
+    containerLaunchAuthorized: Schema.optional(Schema.Literal(true)),
     toolOverrides: Schema.optional(ThreadToolOverrides),
     reviewPullRequest: Schema.optional(
       Schema.Struct({
@@ -3944,6 +3962,9 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     /** Delete only a thread with no runs and no messages; otherwise succeed without a change. */
     onlyIfUnused: Schema.optional(Schema.Boolean),
+    /** Discard unimported container commits; requires AuthTerminalOperateScope and a valid token. */
+    forceContainerDelete: Schema.optional(Schema.Boolean),
+    containerDeleteConfirmation: Schema.optional(ContainerDeleteConfirmation),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.settle"),
@@ -4257,7 +4278,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
-    phase: Schema.Literals(["worktree", "setup"]),
+    phase: Schema.Literals(["worktree", "container", "setup"]),
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.fail"),
@@ -4783,6 +4804,39 @@ const OrchestrationV2InternalCommand = Schema.Union([
       }),
     ),
   }),
+  // Server-only container lifecycle and Host-fork internal commands (never accepted from clients).
+  Schema.Struct({
+    type: Schema.Literal("prepared-run.wait"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    waitReason: ContainerEngineIssueKind,
+    waitStage: Schema.Literals(["container", "setup", "turn", "resume"]),
+    waitGeneration: NonNegativeInt,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.execution-target.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    executionTarget: ExecutionTarget,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.host-fork.create"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    sourceThreadId: ThreadId,
+    operationId: TrimmedNonEmptyString,
+    commitSha: TrimmedNonEmptyString,
+    digest: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.host-fork.release"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    operationId: TrimmedNonEmptyString,
+    confirmedCommit: TrimmedNonEmptyString,
+    confirmedDigest: TrimmedNonEmptyString,
+  }),
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
 
@@ -4888,6 +4942,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  executionTarget: Schema.optional(ExecutionTarget),
   workspaceStrategy: Schema.Union([
     ...ExistingWorkspaceLaunchStrategies,
     WorktreeLaunchStrategy.mapFields((fields) => ({

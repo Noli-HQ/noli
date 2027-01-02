@@ -8,12 +8,14 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerTarget from "./ContainerTarget.ts";
 
 const CLAUDE_PLACEHOLDER_OAUTH_TOKEN = "noli-container-oauth-placeholder";
 const CLAUDE_PLACEHOLDER_API_KEY = "sk-ant-noli-container-placeholder";
@@ -194,6 +196,7 @@ export class ContainerClaudeLaunch extends Context.Service<
 
 const make = Effect.gen(function* () {
   const store = yield* ContainerStore.ContainerStore;
+  const targetResolver = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const reconciler = yield* ContainerReconciler.ContainerReconciler;
   const ingress = yield* ContainerIngress.ContainerIngress;
   const broker = yield* ContainerBroker.ContainerBroker;
@@ -204,10 +207,23 @@ const make = Effect.gen(function* () {
     readonly hostEnv: Readonly<Record<string, string | undefined>>;
     readonly credentialResolver: ClaudeHostCredentialResolver;
   }) {
-    const confined = yield* store.isConfinedThread(input.threadId);
-    if (!confined) return null;
+    let ownerThreadId = input.threadId;
+    if (Option.isSome(targetResolver)) {
+      const resolved = yield* targetResolver.value.resolveThread(input.threadId);
+      if (resolved.target === "host") return null;
+      if (resolved.target === "unknown") {
+        return yield* new ContainerConfinementError({
+          code: "confinement_escalation",
+          reason: `Cannot launch thread ${input.threadId}: container target state is unknown (${resolved.reason}).`,
+        });
+      }
+      ownerThreadId = resolved.ownerThreadId;
+    } else {
+      const confined = yield* store.isConfinedThread(input.threadId);
+      if (!confined) return null;
+    }
 
-    const handle = yield* reconciler.ensureRunning(input.threadId).pipe(
+    const handle = yield* reconciler.ensureRunning(ownerThreadId).pipe(
       Effect.mapError((err) =>
         err._tag === "ContainerEngineUnavailable"
           ? new ContainerEngineUnavailable({
@@ -222,7 +238,7 @@ const make = Effect.gen(function* () {
     // token refreshes rotate strictly on the host gateway and never enter container stdin.
     let refreshedHeadersOverride: Readonly<Record<string, string>> | null = null;
 
-    yield* ingress.registerProviderBinding(input.threadId, {
+    yield* ingress.registerProviderBinding(ownerThreadId, {
       generation: handle.record.generation,
       allowedHosts: CLAUDE_ALLOWED_GATEWAY_HOSTS,
       authorize: async ({ host, method, path }) => {
@@ -256,7 +272,7 @@ const make = Effect.gen(function* () {
     const baseEnv = buildContainerClaudeEnv(input.hostEnv, input.credentialResolver.authMode);
     const execStdioPrefix = yield* broker
       .execStdioSpec({
-        threadId: input.threadId,
+        threadId: ownerThreadId,
         user: handle.harnessUser,
         workingDir: "/workspace",
         env: Object.entries(baseEnv).map(([k, v]) => `${k}=${v}`),
@@ -283,7 +299,7 @@ const make = Effect.gen(function* () {
       return ContainerBroker.buildExecStdioSpec({
         brokerBin: execStdioPrefix.command,
         controlSocketPath: paths.controlSocketPath,
-        threadId: input.threadId,
+        threadId: ownerThreadId,
         user: handle.harnessUser,
         workingDir: "/workspace",
         env: Object.entries(merged).map(([k, v]) => `${k}=${v}`),
@@ -302,7 +318,7 @@ const make = Effect.gen(function* () {
     };
 
     return {
-      threadId: input.threadId,
+      threadId: ownerThreadId,
       mcpServerUrl: CONTAINER_MCP_SERVER_URL,
       containerEnv: baseEnv,
       execStdioPrefix,
@@ -312,7 +328,7 @@ const make = Effect.gen(function* () {
         const merged = mergeSafeContainerClaudeEnv(baseEnv, extraEnv);
         const envPairs = Object.entries(merged).map(([k, v]) => `${k}=${v}`);
         return broker.execStdioSpec({
-          threadId: input.threadId,
+          threadId: ownerThreadId,
           user: handle.harnessUser,
           workingDir: "/workspace",
           env: envPairs,

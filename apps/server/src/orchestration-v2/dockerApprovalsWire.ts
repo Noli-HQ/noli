@@ -40,8 +40,7 @@ export function dockerApprovalsSupportOf(
   return capabilities.includes(DOCKER_APPROVAL_ASKS_CAPABILITY) ? "asks" : "rows";
 }
 
-const isDockerRequest = (request: OrchestrationV2RuntimeRequest) =>
-  request.kind === "docker" || request.responseCapability.type === "server";
+const isDockerRequest = (request: OrchestrationV2RuntimeRequest) => request.kind === "docker";
 
 function withoutAsks(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   if (item.type !== "approval_request" || item.docker?.asks === undefined) return item;

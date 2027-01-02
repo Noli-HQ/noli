@@ -362,6 +362,7 @@ function layerTest(input: {
               input.openedExternalUrls?.push(url);
               return true;
             }),
+          openPath: () => Effect.succeed(true),
           openSystemSettings: () => Effect.succeed(true),
           copyText: input.onCopyText ?? (() => Effect.void),
           showItemInFolder: () => Effect.void,

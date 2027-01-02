@@ -181,6 +181,28 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.dockerListVolumeFiles]: AuthTerminalOperateScope,
   [WS_METHODS.dockerReadVolumeFile]: AuthTerminalOperateScope,
   [WS_METHODS.dockerCloseVolumeFiles]: AuthTerminalOperateScope,
+  // Containers: query-backed reads (`containerGetEngineStatus`, `containerListPendingCleanups`) stay
+  // out of CLIENT_GUARDED_RPC_SCOPES so createEnvironmentRpcQueryAtomFamily compiles; they are
+  // declared directly in RPC_REQUIRED_SCOPES on the server.
+  [WS_METHODS.subscribeContainerEngineStatus]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeContainerState]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeContainerStats]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerListBlocked]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerPreviewThreadDeletion]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerPreviewProjectDeletion]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerRetryEngine]: AuthTerminalOperateScope,
+  [WS_METHODS.subscribeContainerLogs]: AuthTerminalOperateScope,
+  [WS_METHODS.containerRestart]: AuthTerminalOperateScope,
+  [WS_METHODS.containerRebuild]: AuthTerminalOperateScope,
+  [WS_METHODS.containerRevokeGrant]: AuthTerminalOperateScope,
+  [WS_METHODS.containerGrantSite]: AuthTerminalOperateScope,
+  [WS_METHODS.containerAnswerApproval]: AuthTerminalOperateScope,
+  [WS_METHODS.containerImportCommits]: AuthSourceControlWriteScope,
+  [WS_METHODS.containerImportAndPurgeDeleted]: AuthTerminalOperateScope,
+  [WS_METHODS.containerForkToContainer]: AuthOrchestrationOperateScope,
+  [WS_METHODS.containerPrepareHostFork]: AuthOrchestrationOperateScope,
+  [WS_METHODS.containerForkToHost]: AuthOrchestrationOperateScope,
+  [WS_METHODS.containerReleaseHeldFiles]: AuthTerminalOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
@@ -189,6 +211,11 @@ const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 
 const dockerAnswer = (input: unknown): unknown =>
   typeof input === "object" && input !== null && "answer" in input ? input.answer : undefined;
+
+const containerField = (input: unknown, key: string): unknown =>
+  typeof input === "object" && input !== null && key in input
+    ? (input as Record<string, unknown>)[key]
+    : undefined;
 
 const namesPairedServer = (input: unknown): boolean =>
   typeof input === "object" &&
@@ -233,6 +260,38 @@ export function clientRpcRequiredScopes(
   // Always for this project widens the project's Docker policy.
   if (method === WS_METHODS.dockerAnswerApproval && dockerAnswer(input) === "allowProject") {
     return [AuthTerminalOperateScope, AuthAccessWriteScope];
+  }
+  // Container compound scopes: project policy widening needs access:write; imports write host Git refs;
+  // forced container deletion and Host forks need terminal authority.
+  if (method === WS_METHODS.containerGrantSite && containerField(input, "scope") === "project") {
+    return [AuthTerminalOperateScope, AuthAccessWriteScope];
+  }
+  if (
+    method === WS_METHODS.containerAnswerApproval &&
+    containerField(input, "answer") === "allowProject"
+  ) {
+    return [AuthTerminalOperateScope, AuthAccessWriteScope];
+  }
+  if (method === WS_METHODS.containerImportCommits) {
+    return [AuthSourceControlWriteScope, AuthOrchestrationOperateScope];
+  }
+  if (method === WS_METHODS.containerImportAndPurgeDeleted) {
+    return containerField(input, "mode") === "discard"
+      ? [AuthTerminalOperateScope]
+      : [AuthSourceControlWriteScope, AuthTerminalOperateScope];
+  }
+  if (method === WS_METHODS.containerForkToContainer) {
+    return [AuthOrchestrationOperateScope, AuthSourceControlWriteScope];
+  }
+  if (method === WS_METHODS.containerPrepareHostFork || method === WS_METHODS.containerForkToHost) {
+    return [AuthOrchestrationOperateScope, AuthSourceControlWriteScope, AuthTerminalOperateScope];
+  }
+  if (
+    method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
+    containerField(input, "type") === "thread.delete" &&
+    containerField(input, "forceContainerDelete") === true
+  ) {
+    return [AuthOrchestrationOperateScope, AuthTerminalOperateScope];
   }
   // Checking a secret source resolves a caller-named reference and applies it to providers.
   if (method === WS_METHODS.serverCheckSecretSource) {

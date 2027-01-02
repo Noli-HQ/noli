@@ -60,6 +60,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -818,6 +819,16 @@ const make = Effect.gen(function* () {
   const resources = yield* DockerResources.DockerResources;
   const volumeFiles = yield* DockerVolumeFiles.DockerVolumeFiles;
   const approvals = yield* DockerApprovals.DockerApprovals;
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const isRuntimeResource = (
+    engineId: string,
+    kind: ContainerStore.ContainerRuntimeResourceKind,
+    id: string,
+    name = "",
+  ) =>
+    Option.isSome(containerStore) &&
+    (containerStore.value.isRuntimeResource(engineId, kind, id) ||
+      (name !== "" && containerStore.value.isRuntimeResource(engineId, kind, name)));
   const settings = yield* ServerSettings.ServerSettingsService;
   const maxRuntimeMode = settings.managedPolicy?.limits?.maxRuntimeMode;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -1988,10 +1999,16 @@ const make = Effect.gen(function* () {
   const standingOf = (
     session: Standpoint,
     kind: "container" | "volume" | "network",
-    resolved: Pick<Resolved, "id" | "createdAtMs">,
+    resolved: Pick<Resolved, "id" | "createdAtMs"> & { readonly name?: string },
   ): Standing => {
-    // A volume helper is Noli's: refused outright, never offered as yours.
+    // A volume helper or Noli Container runtime resource is Noli's: refused outright (F7).
     if (kind === "container" && session.helpers.ids.has(resolved.id)) {
+      return { kind: "other", owner: null };
+    }
+    if (
+      (kind === "container" || kind === "volume") &&
+      isRuntimeResource(session.engineId, kind, resolved.id, resolved.name ?? "")
+    ) {
       return { kind: "other", owner: null };
     }
     const row = ownerOf(session, kind, resolved);
@@ -2457,12 +2474,24 @@ const make = Effect.gen(function* () {
       return Buffer.from(
         toJsonText({
           ...list,
-          Volumes: Array.isArray(list.Volumes) ? list.Volumes.map(reduce) : list.Volumes,
+          Volumes: Array.isArray(list.Volumes)
+            ? list.Volumes.filter(
+                (item) => !isRuntimeResource(session.engineId, "volume", text(record(item).Name)),
+              ).map(reduce)
+            : list.Volumes,
         }),
       );
     }
-    const shown = (item: unknown) =>
-      kind !== "container" || !DockerResources.isDockerHelperContainer(session.helpers, item);
+    const shown = (item: unknown) => {
+      if (kind !== "container") return true;
+      if (DockerResources.isDockerHelperContainer(session.helpers, item)) return false;
+      const json = record(item);
+      const name = (Array.isArray(json.Names) ? text(json.Names[0]) : text(json.Name)).replace(
+        /^\//,
+        "",
+      );
+      return !isRuntimeResource(session.engineId, "container", text(json.Id), name);
+    };
     return Buffer.from(
       toJsonText(Array.isArray(parsed) ? parsed.filter(shown).map(reduce) : parsed),
     );
@@ -2491,6 +2520,9 @@ const make = Effect.gen(function* () {
     const labelThread = text(attributes["codes.noli.thread"]);
     switch (text(event.Type)) {
       case "container":
+        if (isRuntimeResource(session.engineId, "container", id, text(attributes.name))) {
+          return false;
+        }
         return (
           containerInScope(id) ||
           (attributes["codes.noli.environment"] === environmentId &&
@@ -2507,6 +2539,9 @@ const make = Effect.gen(function* () {
             containerInScope(text(attributes.container)))
         );
       case "volume":
+        if (isRuntimeResource(session.engineId, "volume", id, text(attributes.name))) {
+          return false;
+        }
         return (
           visibleOwner(rowOf(session, "volume", id)?.owner) ||
           accessRowOf(session, "volume", id) !== undefined ||
@@ -4979,17 +5014,22 @@ const make = Effect.gen(function* () {
     }
     if (is("GET", /^\/images\/json$/)) {
       const helperImage = session.helpers.imageId;
-      return helperImage === null
-        ? yield* pass(conn, request)
-        : yield* pass(conn, request, {
-            kind: "rewrite",
-            transform: (body) => {
-              const parsed = parseJson(body);
-              return Array.isArray(parsed)
-                ? Buffer.from(toJsonText(parsed.filter((item) => record(item).Id !== helperImage)))
-                : body;
-            },
-          });
+      return yield* pass(conn, request, {
+        kind: "rewrite",
+        transform: (body) => {
+          const parsed = parseJson(body);
+          return Array.isArray(parsed)
+            ? Buffer.from(
+                toJsonText(
+                  parsed.filter((item) => {
+                    const id = text(record(item).Id);
+                    return id !== helperImage && !isRuntimeResource(session.engineId, "image", id);
+                  }),
+                ),
+              )
+            : body;
+        },
+      });
     }
     if (is("GET", /^\/events$/)) {
       return yield* Effect.acquireUseRelease(
