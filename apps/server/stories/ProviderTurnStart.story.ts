@@ -8,7 +8,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ServerConfig from "../src/config.ts";
 import * as ContainerEngineWatch from "../src/containers/ContainerEngineWatch.ts";
+import * as ContainerHostFork from "../src/containers/ContainerHostFork.ts";
+import * as VcsProcess from "../src/vcs/VcsProcess.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Provider turn startup", () => {
@@ -395,6 +398,177 @@ describe("Spec: Container turns without Docker", () => {
       yield* story(Story.when(Thread.create(thread)), Story.advance("1 hour"));
       assert.equal(looks(), 0);
     }),
+  );
+});
+
+describe("Spec: Host-fork worktree setup deferral", () => {
+  const layerStoredHostFork = (thread: ThreadId, cwd: string, home: string) => {
+    const heldJson = `{"projectRootPath":${JSON.stringify(cwd)},"projectCommands":[],"projectPatterns":null,"reviewed":{"commits":1,"uncommittedFiles":null,"held":[],"heldMore":0,"entries":[],"extraPaths":[]}}`;
+    return ContainerHostFork.layer.pipe(
+      Layer.provide(
+        Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO container_host_forks (
+                operation_id, source_thread_id, target_thread_id, base_commit, commit_sha, digest,
+                held_json, held_count, status, created_at, updated_at, released_at
+              ) VALUES (
+                'host-fork:story', 'container', ${thread}, 'base', 'tip', 'digest',
+                ${heldJson}, 0, 'done', '2027-01-01', '2027-01-01', NULL
+              )
+            `;
+          }),
+        ),
+      ),
+      Layer.provide(
+        Layer.succeed(
+          ContainerHostFork.ContainerHostForkPorts,
+          ContainerHostFork.ContainerHostForkPorts.of({
+            source: Effect.fn("story.hostFork.source")(() =>
+              Effect.succeed({ projectRootPath: cwd, baseCommit: "base", projectCommands: [] }),
+            ),
+            importCommits: Effect.fn("story.hostFork.importCommits")(() =>
+              Effect.succeed({ commitSha: "tip", uncommittedFiles: 0 }),
+            ),
+            hasNewerCommits: Effect.fn("story.hostFork.hasNewerCommits")(() =>
+              Effect.succeed(false),
+            ),
+            isBusy: Effect.fn("story.hostFork.isBusy")(() => Effect.succeed(false)),
+            createHostThread: Effect.fn("story.hostFork.createHostThread")(() => Effect.void),
+          }),
+        ),
+      ),
+      Layer.provide(ServerConfig.layerTest(cwd, home)),
+      Layer.provide(VcsProcess.layer),
+      Layer.provide(NodeServices.layer),
+      Layer.orDie,
+    );
+  };
+
+  it.effect(
+    "skips pending worktree setup while a real Host fork holds files, without looping",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "noli-host-fork-setup-real-" });
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "noli-host-fork-home-" });
+        const thread = Thread.ref("host-fork-held");
+        let setupAttempts = 0;
+
+        const story = Story.make({
+          name: "host-fork-setup-deferral-real",
+          providers: { codex: {} },
+          worktreeSetup: {
+            pending: (candidate) =>
+              Effect.succeed({
+                project: {
+                  id: candidate.projectId,
+                  workspaceRoot: cwd,
+                  scripts: [],
+                } as never,
+                worktreePath: cwd,
+              }),
+            run: () =>
+              Effect.sync(() => {
+                setupAttempts += 1;
+                return { status: "skipped-for-held-files" as const };
+              }),
+          },
+          layerServices: layerStoredHostFork(thread, cwd, home),
+        });
+
+        yield* story(
+          Story.when(Thread.create(thread, { worktreePath: cwd })),
+          Story.when(Thread.send(thread, "Turn while files are held")),
+          Story.call(Provider.startTurn, {
+            threadId: thread,
+            text: "Turn while files are held",
+            cwd,
+          }),
+          Story.succeed(Provider.startTurn),
+          Story.emit(Provider.turnRunning(thread)),
+          Story.emit(Provider.turnCompleted(thread)),
+          Story.runs(thread, ["completed"]),
+        );
+        assert.equal(setupAttempts, 0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "defers setup cleanly on skipped-for-held-files without looping, then runs setup after release",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "noli-host-fork-setup-race-" });
+        const thread = Thread.ref("host-fork-recreated");
+        let holding = true;
+        let setupPending = true;
+        let setupAttempts = 0;
+        let setupCompleted = 0;
+
+        const story = Story.make({
+          name: "host-fork-setup-deferral-race",
+          providers: { codex: {} },
+          worktreeSetup: {
+            pending: (candidate) =>
+              Effect.succeed(
+                setupPending
+                  ? {
+                      project: {
+                        id: candidate.projectId,
+                        workspaceRoot: cwd,
+                        scripts: [],
+                      } as never,
+                      worktreePath: cwd,
+                    }
+                  : undefined,
+              ),
+            run: () =>
+              Effect.sync(() => {
+                setupAttempts += 1;
+                if (holding) {
+                  return { status: "skipped-for-held-files" as const };
+                }
+                setupCompleted += 1;
+                setupPending = false;
+                return { status: "no-script" as const };
+              }),
+          },
+        });
+
+        yield* story(
+          Story.when(Thread.create(thread, { worktreePath: cwd })),
+          Story.when(Thread.send(thread, "Turn while files are held")),
+          Story.call(Provider.startTurn, {
+            threadId: thread,
+            text: "Turn while files are held",
+            cwd,
+          }),
+          Story.succeed(Provider.startTurn),
+          Story.emit(Provider.turnRunning(thread)),
+          Story.emit(Provider.turnCompleted(thread)),
+          Story.runs(thread, ["completed"]),
+          Story.projection(thread, () => {
+            assert.equal(setupAttempts, 1);
+            assert.equal(setupCompleted, 0);
+            assert.isTrue(setupPending);
+            holding = false;
+          }),
+          Story.when(Thread.send(thread, "Turn after release")),
+          Story.call(Provider.startTurn, {
+            threadId: thread,
+            text: "Turn after release",
+            cwd,
+          }),
+          Story.succeed(Provider.startTurn),
+          Story.emit(Provider.turnRunning(thread)),
+          Story.emit(Provider.turnCompleted(thread)),
+          Story.runs(thread, ["completed", "completed"]),
+        );
+        assert.equal(setupCompleted, 1);
+        assert.isFalse(setupPending);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 

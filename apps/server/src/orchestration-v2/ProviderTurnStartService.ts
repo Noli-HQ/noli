@@ -1203,6 +1203,7 @@ export const layer: Layer.Layer<
       cwd: string | undefined,
       admissionValid: Effect.Effect<boolean> | undefined,
       sharedPaths: ReadonlySet<string> | undefined,
+      setupDeferredForHeldFiles = false,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -1694,13 +1695,19 @@ export const layer: Layer.Layer<
       }
       if (recreateResult.success !== undefined)
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
-      if (recreated !== undefined) {
+      const recreated = setupDeferredForHeldFiles
+        ? undefined
+        : (recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread)));
+      const skipSetupForHeldFiles =
+        recreated !== undefined &&
+        Option.isSome(hostForks) &&
+        (yield* hostForks.value.holdsCommands(projection.thread));
+      if (recreated !== undefined && !skipSetupForHeldFiles) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
         return {
           worktreeSetup: Effect.gen(function* () {
+            let deferredForHeldFiles = false;
             const setupResult = yield* Effect.result(
               worktreeRestore.runSetupOnce(
                 worktreePath,
@@ -1714,7 +1721,10 @@ export const layer: Layer.Layer<
                     observeCompletion: {},
                   });
                   // Still pending, so it runs on the first turn after the files are released.
-                  if (setup.status === "skipped-for-held-files") return;
+                  if (setup.status === "skipped-for-held-files") {
+                    deferredForHeldFiles = true;
+                    return;
+                  }
                   if (setup.status === "started" && setup.completion) {
                     if (setup.async) {
                       // A composer may have scanned the worktree before the script linked its skills.
@@ -1750,9 +1760,9 @@ export const layer: Layer.Layer<
                 error: setupResult.failure,
                 message: setupResult.failure.message,
               });
-              return false;
+              return "failed" as const;
             }
-            return true;
+            return deferredForHeldFiles ? ("deferred-for-held-files" as const) : ("done" as const);
           }),
         };
       }
@@ -4172,6 +4182,7 @@ export const layer: Layer.Layer<
           }
           const admissionValid = admission?.valid;
           let policyPaths: ReadonlyArray<string> = [];
+          let setupDeferredForHeldFiles = false;
           const withLease = Effect.gen(function* () {
             const project =
               thread.worktreePath === null
@@ -4189,6 +4200,7 @@ export const layer: Layer.Layer<
               cwd,
               admissionValid,
               shared?.paths,
+              setupDeferredForHeldFiles,
             );
             const startSettled = startAttempt.pipe(
               Effect.filterOrElse(
@@ -4224,7 +4236,11 @@ export const layer: Layer.Layer<
               // A policy override can name a cwd outside the project. Lease it on retry, but
               // resolve grants again under the new leases in case a folder was removed.
               policyPaths = providerTurn.retryCheckout.policyPaths;
-            } else if (!(yield* providerTurn.worktreeSetup)) return;
+            } else {
+              const setupOutcome = yield* providerTurn.worktreeSetup;
+              if (setupOutcome === "failed") return;
+              if (setupOutcome === "deferred-for-held-files") setupDeferredForHeldFiles = true;
+            }
             providerTurn = yield* withLease;
           }
           if (providerTurn !== undefined) {

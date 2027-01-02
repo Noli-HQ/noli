@@ -46,6 +46,7 @@ import {
   heldSparsePatterns,
   pathPrefixes,
   symlinkTargetInRepository,
+  symlinkTargetReversesNamedSegment,
 } from "./hostForkHeldPaths.ts";
 
 /** The review lists this many held files and counts the rest (`heldMore`). */
@@ -475,7 +476,14 @@ const make = Effect.gen(function* () {
             env,
           });
           // A backslash is part of a name here and a separator on Windows; either may be meant.
-          const found = [...new Set([blob.stdout, blob.stdout.replaceAll("\\", "/")])].flatMap(
+          const rawTargets = [...new Set([blob.stdout, blob.stdout.replaceAll("\\", "/")])];
+          if (rawTargets.some(symlinkTargetReversesNamedSegment)) {
+            return yield* new ContainerConfinementError({
+              code: "confinement_escalation",
+              reason: `${entry.path} links through ".." after a folder name, so Noli cannot be sure which file it resolves to. Simplify or remove the link in the container, then try again.`,
+            });
+          }
+          const found = rawTargets.flatMap(
             (target) => symlinkTargetInRepository(entry.path, target) ?? [],
           );
           if (found.includes("") || blob.stdout.includes("\uFFFD")) {

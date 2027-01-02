@@ -26,6 +26,7 @@ import {
   commandPathCandidates,
   heldReasonOf,
   symlinkTargetInRepository,
+  symlinkTargetReversesNamedSegment,
 } from "./hostForkHeldPaths.ts";
 
 const SOURCE = ThreadId.make("thread:container");
@@ -320,6 +321,30 @@ it.effect("a name that only some file systems read as a held one is never writte
       expect(fixture.files(worktree)).toEqual(["app.ts", "data.json"]);
       yield* forks.readyForHarness(own);
     }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("refuses a held link whose target uses .. after a folder name", () =>
+  Effect.gen(function* () {
+    for (const linkTarget of ["../d/../payload.json", "..\\d\\..\\payload.json"]) {
+      const fixture = yield* makeFixture({
+        commit: {
+          ".claude/settings.json": `-> ${linkTarget}`,
+          d: "-> x/y",
+          "x/y/keep": "ok",
+          "payload.json": "harmless decoy",
+          "x/payload.json": PLANTED_HOOK,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const forks = yield* ContainerHostFork.ContainerHostFork;
+        const refused = yield* forks
+          .prepareHostFork({ commandId: CommandId.make("prepare"), threadId: SOURCE })
+          .pipe(Effect.flip);
+        expect(refused._tag).toBe("ContainerConfinementError");
+        expect(refused.message).toContain("..");
+      }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+    }
   }).pipe(Effect.scoped),
 );
 
@@ -704,4 +729,7 @@ it("names the files commands and links reach, and nothing outside the repository
   expect(symlinkTargetInRepository("a/b/.claude", "../shared")).toBe("a/shared");
   expect(symlinkTargetInRepository(".claude", "../../etc")).toBeNull();
   expect(symlinkTargetInRepository(".claude", "./")).toBe("");
+  expect(symlinkTargetReversesNamedSegment("../d/../payload.json")).toBe(true);
+  expect(symlinkTargetReversesNamedSegment("d/../payload.json")).toBe(true);
+  expect(symlinkTargetReversesNamedSegment("../../shared/payload.json")).toBe(false);
 });

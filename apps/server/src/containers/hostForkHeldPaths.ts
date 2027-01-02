@@ -82,6 +82,23 @@ export const pathPrefixes = (path: string): ReadonlyArray<string> => {
 };
 
 /**
+ * True when `..` follows a named segment, where lexical collapse can disagree with a symlinked
+ * parent directory inside the repository (e.g. `../d/../payload.json` when `d -> x/y`).
+ */
+export const symlinkTargetReversesNamedSegment = (target: string): boolean => {
+  let sawNamed = false;
+  for (const part of target.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (sawNamed) return true;
+    } else {
+      sawNamed = true;
+    }
+  }
+  return false;
+};
+
+/**
  * Where a symlink at `linkPath` points inside the repository. Null when it leaves the repository,
  * and "" when it names the repository's root.
  */
