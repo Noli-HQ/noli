@@ -99,6 +99,7 @@ interface HarnessState {
 
 const makeHarness = (options?: {
   readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly settingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly extraLayers?: Layer.Layer<
     ProjectionStore.ProjectionStoreV2 | EventSink.EventSinkV2 | IdAllocator.IdAllocatorV2
   >;
@@ -727,7 +728,8 @@ const makeHarness = (options?: {
     }),
   );
 
-  const settingsLayer = ServerSettings.layerTest(options?.settingsOverrides);
+  const settingsLayer =
+    options?.settingsLayer ?? ServerSettings.layerTest(options?.settingsOverrides);
   const baseDeps = Layer.mergeAll(
     pathsLayer,
     storeLayer,
@@ -2454,6 +2456,213 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           yield* Deferred.succeed(projectAValidationRelease, undefined);
           yield* Fiber.join(slowFiber);
           expect(settledRequestIds).toContain(projectAReqId);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "releases per-project approval lock before settings persistence while rejecting overlapping in-flight folders",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-fsync-lock-" }),
+        );
+        const parentDir = pathSvc.join(tmpRoot, "shared-parent");
+        const childDir = pathSvc.join(parentDir, "nested");
+        const siblingDir = pathSvc.join(tmpRoot, "sibling-decline");
+        yield* fs.makeDirectory(childDir, { recursive: true });
+        yield* fs.makeDirectory(siblingDir, { recursive: true });
+
+        const threadId = ThreadId.make("thread-fsync-1");
+        const projectId = ProjectId.make("project-fsync-1");
+        const parentReqId = RuntimeRequestId.make("req:fsync-parent");
+        const overlapReqId = RuntimeRequestId.make("req:fsync-overlap");
+        const declineReqId = RuntimeRequestId.make("req:fsync-decline");
+        const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+        const pendingRequests = new Map<
+          RuntimeRequestId,
+          {
+            readonly request: OrchestrationV2RuntimeRequest;
+            readonly node: OrchestrationV2ExecutionNode;
+            readonly item: OrchestrationV2TurnItem;
+          }
+        >();
+        const addPendingFolder = (requestId: RuntimeRequestId, folderPath: string) => {
+          const nodeId = NodeId.make(`node:${requestId}`);
+          pendingRequests.set(requestId, {
+            request: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "container",
+              status: "pending",
+              responseCapability: { type: "server" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+            node: {
+              id: nodeId,
+              threadId,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "approval_request",
+              status: "waiting",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: requestId,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+            item: {
+              id: TurnItemId.make(`item:${requestId}`),
+              threadId,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              status: "waiting",
+              title: "Container folder",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "approval_request",
+              requestId,
+              requestKind: "container",
+              container: {
+                _tag: "folder",
+                path: folderPath,
+                requestedMode: "ro",
+                answers: ["allowRo", "allowProject", "decline"],
+              },
+            },
+          });
+        };
+        addPendingFolder(parentReqId, parentDir);
+        addPendingFolder(overlapReqId, childDir);
+        addPendingFolder(declineReqId, siblingDir);
+
+        const settledRequestIds: Array<RuntimeRequestId> = [];
+        const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid) ?? {}),
+          getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid)?.request),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+        const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+          write: (input: { readonly events: ReadonlyArray<unknown> }) =>
+            Effect.sync(() => {
+              for (const ev of input.events) {
+                const typed = ev as {
+                  readonly type?: string;
+                  readonly payload?: { readonly id?: RuntimeRequestId };
+                };
+                if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                  settledRequestIds.push(typed.payload.id);
+                  const cur = pendingRequests.get(typed.payload.id);
+                  if (cur !== undefined) {
+                    pendingRequests.set(typed.payload.id, {
+                      ...cur,
+                      request: { ...cur.request, status: "resolved", resolvedAt: now },
+                    });
+                  }
+                }
+              }
+              return input.events;
+            }),
+        } as unknown as EventSink.EventSinkV2["Service"]);
+        let nextEventSeq = 1;
+        const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+          allocate: {
+            event: () => Effect.sync(() => EventId.make(`evt:fsync:${nextEventSeq++}`)),
+          },
+        } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+
+        const persistStarted = yield* Deferred.make<void>();
+        const persistRelease = yield* Deferred.make<void>();
+        let gatedFirstPersist = false;
+        const gatedSettingsLayer = Layer.effect(
+          ServerSettings.ServerSettingsService,
+          Effect.gen(function* () {
+            const base = yield* ServerSettings.ServerSettingsService;
+            return ServerSettings.ServerSettingsService.of({
+              ...base,
+              updateContainerPolicy: (update, options) =>
+                Effect.gen(function* () {
+                  if (!gatedFirstPersist) {
+                    gatedFirstPersist = true;
+                    yield* Deferred.succeed(persistStarted, undefined);
+                    yield* Deferred.await(persistRelease);
+                  }
+                  return yield* base.updateContainerPolicy(update, options);
+                }),
+            });
+          }),
+        ).pipe(Layer.provide(ServerSettings.layerTest()));
+
+        const { layer } = makeHarness({
+          settingsLayer: gatedSettingsLayer,
+          extraLayers: Layer.mergeAll(mockProjectionLayer, mockEventSinkLayer, mockIdLayer),
+        });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId,
+            projectRootPath: "/repo/fsync",
+            worktreePath: "/repo/wt-fsync",
+          });
+          yield* reconciler.ensureRunning(threadId);
+
+          // 1. Start allowProject on parentDir and pause inside updateContainerPolicy (fsync).
+          const persistFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId,
+              requestId: parentReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(persistStarted);
+
+          // 2. Same-project unrelated decline completes immediately without waiting on fsync.
+          yield* reconciler.answerApproval({
+            threadId,
+            requestId: declineReqId,
+            answer: "decline",
+          });
+          expect(settledRequestIds).toContain(declineReqId);
+
+          // 3. Same-project overlapping child folder is rejected immediately against in-flight
+          // reservation even though the lock was released before fsync.
+          const overlapExit = yield* Effect.exit(
+            reconciler.answerApproval({
+              threadId,
+              requestId: overlapReqId,
+              answer: "allowRo",
+            }),
+          );
+          expect(Exit.isFailure(overlapExit)).toBe(true);
+          expect(settledRequestIds).not.toContain(overlapReqId);
+
+          // 4. Release fsync -> allowProject finishes and settles cleanly.
+          yield* Deferred.succeed(persistRelease, undefined);
+          yield* Fiber.join(persistFiber);
+          expect(settledRequestIds).toContain(parentReqId);
+          expect(
+            (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+          ).toEqual([{ path: parentDir, mode: "ro" }]);
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
