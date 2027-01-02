@@ -29,8 +29,6 @@ const INSPECT_CONCURRENCY_LIMIT = 6;
 
 export const HARDENED_CONTAINER_GIT_CONFIG_ARGS = ContainerGit.HARDENED_CONTAINER_GIT_CONFIG_ARGS;
 export const HARDENED_CONTAINER_GIT_ENV = ContainerGit.HARDENED_CONTAINER_GIT_ENV;
-export type ContainerExecCommandOutput = ContainerBroker.ContainerExecCommandOutput;
-export const runFramedExecOnSocket = ContainerBroker.runFramedExecOnSocket;
 
 export type InspectClass = "C" | "W";
 export type ContainerExecClass = "C" | "W" | "R";

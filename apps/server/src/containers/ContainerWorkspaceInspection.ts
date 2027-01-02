@@ -14,6 +14,7 @@ import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import { runFramedExecOnSocket } from "./framedExec.ts";
 
 /** Hard output ceiling per Git inspection command (4 MiB). Exceeding it fails closed as `unknown`. */
 export const INSPECTION_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -789,7 +790,7 @@ const make = Effect.gen(function* () {
               env: [...ContainerGit.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
               cmd,
             });
-            return yield* ContainerBroker.runFramedExecOnSocket({
+            return yield* runFramedExecOnSocket({
               socket,
               stdin,
               timeoutMs: INSPECTION_TIMEOUT_MS,

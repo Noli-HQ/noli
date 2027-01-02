@@ -28,6 +28,7 @@ import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerVolumeInit from "./ContainerVolumeInit.ts";
+import { runFramedExecOnSocket } from "./framedExec.ts";
 
 /** Default maximum Git pack size streamed during a single Inside Docker workspace seed (512 MiB). */
 export const DEFAULT_WORKSPACE_SEED_MAX_PACK_BYTES = 512 * 1024 * 1024;
@@ -607,7 +608,7 @@ const make = Effect.gen(function* () {
       env: [...ContainerGit.HARDENED_CONTAINER_GIT_ENV, ...(input.env ?? [])],
       cmd: input.cmd,
     });
-    const res = yield* ContainerBroker.runFramedExecOnSocket({
+    const res = yield* runFramedExecOnSocket({
       socket,
       stdin: input.stdin,
       timeoutMs: input.timeoutMs,
