@@ -673,7 +673,10 @@ const make = Effect.gen(function* () {
     { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
   >();
   const closedSessions = new Set<string>();
-  const containerWatchers = new Map<ThreadId, Scope.Closeable>();
+  const containerWatchers = new Map<
+    ThreadId,
+    { readonly scope: Scope.Closeable; readonly isClosed: () => boolean }
+  >();
   let hostConnectionId: string | null = null;
   let viewerResizeOrder = 0;
 
@@ -752,16 +755,24 @@ const make = Effect.gen(function* () {
   });
 
   const ensureContainerCloseWatcher = Effect.fnUntraced(function* (ownerThreadId: ThreadId) {
-    if (Option.isNone(containerPreviews) || containerWatchers.has(ownerThreadId)) return;
+    if (Option.isNone(containerPreviews)) return null;
+    const existing = containerWatchers.get(ownerThreadId);
+    if (existing !== undefined && !existing.isClosed()) return existing;
     const watchScope = yield* Scope.fork(serviceScope);
-    containerWatchers.set(ownerThreadId, watchScope);
+    let closedFlag = false;
+    const handle = {
+      scope: watchScope,
+      isClosed: () => closedFlag,
+    };
+    containerWatchers.set(ownerThreadId, handle);
     const closed = yield* containerPreviews.value
       .watchClosed(ownerThreadId)
       .pipe(Scope.provide(watchScope));
     yield* closed.pipe(
       Effect.andThen(
         Effect.promise(async () => {
-          if (containerWatchers.get(ownerThreadId) === watchScope) {
+          closedFlag = true;
+          if (containerWatchers.get(ownerThreadId) === handle) {
             containerWatchers.delete(ownerThreadId);
           }
           for (const tab of tabs.values()) {
@@ -774,6 +785,7 @@ const make = Effect.gen(function* () {
       Effect.ignoreCause,
       Effect.forkIn(watchScope),
     );
+    return handle;
   });
 
   const contextsProvider = yield* ServerBrowserContextsProvider;
@@ -1399,10 +1411,23 @@ const make = Effect.gen(function* () {
     const containerOwnerThreadId = await runPromise(
       resolveContainerPreviewThread(ThreadId.make(snapshot.threadId)),
     );
-    if (containerOwnerThreadId !== null) {
-      // Subscribe before opening the container context so a stop/rebuild race is never missed.
-      await runPromise(ensureContainerCloseWatcher(containerOwnerThreadId));
-    }
+    const containerWatcher =
+      containerOwnerThreadId !== null
+        ? await runPromise(ensureContainerCloseWatcher(containerOwnerThreadId))
+        : null;
+    const assertContainerStillOpen = async () => {
+      if (containerOwnerThreadId === null || containerWatcher === null) return;
+      if (
+        containerWatcher.isClosed() ||
+        containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope
+      ) {
+        await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "Container preview closed while opening tab.",
+        });
+      }
+    };
     const desktop =
       containerOwnerThreadId === null && adopted === undefined && (await desktopRenders(snapshot))
         ? await connectDesktop(snapshot)
@@ -1439,6 +1464,7 @@ const make = Effect.gen(function* () {
             isolatedContext ? tabKey(snapshot.threadId, snapshot.tabId) : undefined,
           ));
     if (isolatedContext) opened.push(() => context.close());
+    await assertContainerStillOpen();
     if (adopted?.page.isClosed()) throw new Error("The popup closed before it opened.");
     const page = adopted?.page ?? desktop?.page ?? (await context.newPage());
     if (!desktop) opened.push(() => page.close());
@@ -1747,6 +1773,19 @@ const make = Effect.gen(function* () {
       await control.close().catch(Function.constVoid);
       throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
     }
+    if (
+      containerOwnerThreadId !== null &&
+      containerWatcher !== null &&
+      (containerWatcher.isClosed() ||
+        containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope)
+    ) {
+      await control.close().catch(Function.constVoid);
+      await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+      throw new ServerBrowserPage.ServerBrowserOperationError({
+        tag: "PreviewAutomationExecutionError",
+        message: "Container preview closed while opening tab.",
+      });
+    }
     page.on("close", () => dropTab(tab, true));
     page.on("crash", () => reopenCrashedTab(tab));
     tabs.set(key, tab);
@@ -1766,6 +1805,19 @@ const make = Effect.gen(function* () {
               resolveContainerPreviewUrl(containerOwnerThreadId, snapshot.navStatus.url),
             )
           : snapshot.navStatus.url;
+      if (
+        containerOwnerThreadId !== null &&
+        containerWatcher !== null &&
+        (containerWatcher.isClosed() ||
+          containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope)
+      ) {
+        dropTab(tab, true);
+        await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "Container preview closed while opening tab.",
+        });
+      }
       const initialUrl = URL.parse(resolvedUrl);
       if (initialUrl) initialUrl.hash = "";
       tab.pendingInitialRequestUrl = initialUrl?.href ?? null;

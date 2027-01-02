@@ -24,9 +24,14 @@ import { resolveSpellCheckerLanguages } from "../window/SpellCheckerLanguages.ts
 const PREVIEW_PARTITION_PREFIX = "persist:noli-preview-";
 /** Ephemeral partitions omit persist: but retain a product prefix so the webview gate recognizes them. */
 const PREVIEW_EPHEMERAL_PARTITION_PREFIX = "noli-preview-ephemeral-";
+/** Container preview partitions are always ephemeral and denied loopback/host-privileged permissions. */
+const PREVIEW_CONTAINER_PARTITION_PREFIX = "noli-container-preview-";
 const PROFILE_PARTITION_MARKER = "profile-";
 
-export type BrowserSessionPartitionNamespace = "profile";
+export type BrowserSessionPartitionNamespace = "profile" | "container";
+
+export const isContainerPreviewPartition = (partition: string): boolean =>
+  partition.startsWith(PREVIEW_CONTAINER_PARTITION_PREFIX);
 
 // Electron's clipboard API uses clipboard-sanitized-write and checks both permission handlers.
 const ALLOWED_PREVIEW_PERMISSIONS: ReadonlySet<string> = new Set([
@@ -38,6 +43,14 @@ const ALLOWED_PREVIEW_PERMISSIONS: ReadonlySet<string> = new Set([
   "loopback-network",
   // Deny local-fonts to untrusted previews: it exposes installed-font fingerprints and file bytes.
   // Deny notifications: pages could impersonate Noli; app notifications use the default session.
+]);
+
+// Container previews match Web Playwright container contexts: no loopback-network and no
+// host-privileged permission prompts (openExternal, media, geolocation, clipboard-read).
+const ALLOWED_CONTAINER_PREVIEW_PERMISSIONS: ReadonlySet<string> = new Set([
+  "clipboard-sanitized-write",
+  "fullscreen",
+  "pointerLock",
 ]);
 
 const NEVER_EXTERNAL_PROTOCOLS: ReadonlySet<string> = new Set([
@@ -690,6 +703,9 @@ ${{ url: truncateForPrompt(url) }}`),
           }),
       ),
     );
+    if (namespace === "container") {
+      return `${PREVIEW_CONTAINER_PARTITION_PREFIX}${Hex.encode(digest).slice(0, 20)}`;
+    }
     const prefix = persistent ? PREVIEW_PARTITION_PREFIX : PREVIEW_EPHEMERAL_PARTITION_PREFIX;
     return `${prefix}${namespace === "profile" ? PROFILE_PARTITION_MARKER : ""}${Hex.encode(digest).slice(0, 20)}`;
   });
@@ -868,8 +884,13 @@ ${{ url: truncateForPrompt(url) }}`),
               },
             );
           };
+          const isContainerSession = isContainerPreviewPartition(partition);
           browserSession.setPermissionRequestHandler(
             (webContents, permission, callback, details) => {
+              if (isContainerSession) {
+                callback(ALLOWED_CONTAINER_PREVIEW_PERMISSIONS.has(permission));
+                return;
+              }
               if (permission === "openExternal") {
                 confirmOpenExternal(
                   webContents,
@@ -902,6 +923,9 @@ ${{ url: truncateForPrompt(url) }}`),
           );
           browserSession.setPermissionCheckHandler(
             (_webContents, permission, requestingOrigin, details) => {
+              if (isContainerSession) {
+                return ALLOWED_CONTAINER_PREVIEW_PERMISSIONS.has(permission);
+              }
               if (permission === "clipboard-read" || permission === "geolocation") {
                 return (
                   permissionDecisions[permission].get(permissionOrigin(requestingOrigin) ?? "") ===
@@ -970,7 +994,8 @@ ${{ url: truncateForPrompt(url) }}`),
     getPartition,
     isPartition: (partition) =>
       partition.startsWith(PREVIEW_PARTITION_PREFIX) ||
-      partition.startsWith(PREVIEW_EPHEMERAL_PARTITION_PREFIX),
+      partition.startsWith(PREVIEW_EPHEMERAL_PARTITION_PREFIX) ||
+      partition.startsWith(PREVIEW_CONTAINER_PARTITION_PREFIX),
     getSession,
     clearCookies: Effect.fn("BrowserSession.clearCookies")(function* (partitions?) {
       const sessions = yield* SynchronizedRef.get(sessionsRef);

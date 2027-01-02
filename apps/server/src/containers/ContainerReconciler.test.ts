@@ -3762,7 +3762,8 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
     () =>
       Effect.gen(function* () {
         let probeNowCalls = 0;
-        const probeSignal = yield* Deferred.make<void>();
+        const firstProbeSignal = yield* Deferred.make<void>();
+        const secondProbeSignal = yield* Deferred.make<void>();
         const closedPreviews: Array<ThreadId> = [];
         let failNextClose = true;
 
@@ -3775,8 +3776,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             onReady: () => Effect.void,
             probeNow: Effect.sync(() => {
               probeNowCalls += 1;
+              if (probeNowCalls >= 1) {
+                Deferred.doneUnsafe(firstProbeSignal, Exit.void);
+              }
               if (probeNowCalls >= 2) {
-                Deferred.doneUnsafe(probeSignal, Exit.void);
+                Deferred.doneUnsafe(secondProbeSignal, Exit.void);
               }
             }),
             waits: Effect.succeed([]),
@@ -3830,15 +3834,16 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           yield* settings.updateSettings({ enablePreviewTunnel: false });
           expect(probeNowCalls).toBe(0);
 
-          // retryEngine() wakes ContainerEngineWatch immediately.
+          // retryEngine() wakes ContainerEngineWatch asynchronously (Rule #1/#3).
           yield* reconciler.retryEngine();
+          yield* Deferred.await(firstProbeSignal);
           expect(probeNowCalls).toBe(1);
 
           // Changing dockerEngine setting wakes ContainerEngineWatch.
           yield* settings.updateSettings({
             dockerEngine: "unix:///var/run/custom-docker.sock",
           });
-          yield* Deferred.await(probeSignal);
+          yield* Deferred.await(secondProbeSignal);
           expect(probeNowCalls).toBe(2);
 
           // Previews close on stop/settle, rebuild, archive, delete, and taint even when closeThread fails.
@@ -3913,16 +3918,27 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           heldCount: 1,
           releasedAt: null,
         };
+        let forked = false;
         let released = false;
+        const currentSummary = () =>
+          forked
+            ? {
+                ...summary,
+                releasedAt: released ? "2026-12-01T00:05:00.000Z" : null,
+              }
+            : null;
 
         const hostForkLayer = Layer.succeed(
           ContainerHostFork.ContainerHostFork,
           ContainerHostFork.ContainerHostFork.of({
             prepareHostFork: () => Effect.succeed(review),
             forkToHost: ({ commandId }) =>
-              Effect.succeed({
-                commandId,
-                threadId: forkedThreadId,
+              Effect.sync(() => {
+                forked = true;
+                return {
+                  commandId,
+                  threadId: forkedThreadId,
+                };
               }),
             awaitSettled: () => Effect.void,
             releaseHeldFiles: ({ commandId }) =>
@@ -3932,16 +3948,10 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
               }),
             readyForHarness: () => Effect.void,
             recreateWorktree: () => Effect.succeed(false),
-            holdsCommands: () => Effect.succeed(!released),
-            summary: (id) =>
-              Effect.succeed(
-                id === threadId || id === forkedThreadId
-                  ? {
-                      ...summary,
-                      releasedAt: released ? "2026-12-01T00:05:00.000Z" : null,
-                    }
-                  : null,
-              ),
+            holdsCommands: () => Effect.succeed(forked && !released),
+            // Enforces real target_thread_id vs source_thread_id lookup semantics.
+            summary: (id) => Effect.succeed(id === forkedThreadId ? currentSummary() : null),
+            summaryForSource: (id) => Effect.succeed(id === threadId ? currentSummary() : null),
           }),
         );
         const dispatcherLayer = Layer.succeed(
@@ -3984,13 +3994,32 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           });
           expect(accepted).toEqual({ commandId: confirmCmd, threadId: forkedThreadId });
 
-          const firstSnapshot = yield* reconciler
-            .subscribeState(threadId)
-            .pipe(Stream.take(1), Stream.runHead);
-          expect(Option.isSome(firstSnapshot)).toBe(true);
-          if (Option.isSome(firstSnapshot) && firstSnapshot.value.type === "snapshot") {
-            expect(firstSnapshot.value.snapshot.hostFork).toEqual(summary);
-          }
+          // Both the source container thread and the forked Host thread serve hostFork snapshots
+          // and receive live updates on releaseHeldFiles.
+          const sourceSnapshotReady = yield* Deferred.make<void>();
+          const hostSnapshotReady = yield* Deferred.make<void>();
+          const sourceEvents = yield* reconciler.subscribeState(threadId).pipe(
+            Stream.tap((event) =>
+              event.type === "snapshot"
+                ? Deferred.succeed(sourceSnapshotReady, undefined)
+                : Effect.void,
+            ),
+            Stream.take(2),
+            Stream.runCollect,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const hostEvents = yield* reconciler.subscribeState(forkedThreadId).pipe(
+            Stream.tap((event) =>
+              event.type === "snapshot"
+                ? Deferred.succeed(hostSnapshotReady, undefined)
+                : Effect.void,
+            ),
+            Stream.take(2),
+            Stream.runCollect,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.await(sourceSnapshotReady);
+          yield* Deferred.await(hostSnapshotReady);
 
           const releaseCmd = CommandId.make("cmd-hf-release");
           const releaseResp = yield* reconciler.releaseHeldFiles({
@@ -4012,6 +4041,34 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
               confirmedDigest: review.digest,
             },
           ]);
+
+          const [sourceCollected, hostCollected] = yield* Effect.all([
+            Fiber.join(sourceEvents),
+            Fiber.join(hostEvents),
+          ]);
+          const expectedReleasedSummary = {
+            ...summary,
+            releasedAt: "2026-12-01T00:05:00.000Z",
+          };
+          expect(sourceCollected[0]).toMatchObject({
+            type: "snapshot",
+            snapshot: { hostFork: summary },
+          });
+          expect(sourceCollected[1]).toEqual({
+            type: "update",
+            hostFork: expectedReleasedSummary,
+          });
+          expect(hostCollected[0]).toMatchObject({
+            type: "snapshot",
+            snapshot: {
+              record: { threadId: forkedThreadId, executionTarget: "host" },
+              hostFork: summary,
+            },
+          });
+          expect(hostCollected[1]).toEqual({
+            type: "update",
+            hostFork: expectedReleasedSummary,
+          });
         }).pipe(Effect.provide(layer));
       }),
   );

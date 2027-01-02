@@ -67,6 +67,9 @@ const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvi
       return context as unknown as BrowserContext;
     },
     async containerContextFor(target) {
+      if (onBeforeContainerContext !== null) {
+        await onBeforeContainerContext(target.threadId);
+      }
       contextRequests.push({ profileId: `container:${target.threadId}`, isolated: true });
       const context = makeContext(options.onContextClose);
       contexts.push(context);
@@ -387,6 +390,7 @@ let realContextOverride: BrowserContext | undefined;
 const contextRequests: Array<{ profileId: string; isolated: boolean }> = [];
 const closedContainers: Array<string> = [];
 let onContainerClosed: ((threadId: string) => void) | null = null;
+let onBeforeContainerContext: ((threadId: string) => Promise<void>) | null = null;
 let heldStill: (() => Promise<void>) | null = null;
 let pageCopy = "";
 let keyCopy = "";
@@ -560,6 +564,7 @@ beforeEach(() => {
   contextRequests.length = 0;
   closedContainers.length = 0;
   onContainerClosed = null;
+  onBeforeContainerContext = null;
   heldStill = null;
   contextFailure = null;
   pageSetupFailure = null;
@@ -4526,9 +4531,12 @@ it.effect(
                     return {
                       reply: {
                         ok: true,
-                        host: expectedHost,
-                        host_port: hostPort,
-                        url: `http://${expectedHost}:${hostPort}`,
+                        preview: {
+                          thread_id: request.thread_id,
+                          container_port: request.port,
+                          host: expectedHost,
+                          host_port: hostPort,
+                        },
                       },
                       socket: { destroy: () => {} } as never,
                     };
@@ -4578,6 +4586,103 @@ it.effect(
         yield* previews.closeThread(ownerThreadId);
         yield* Deferred.await(containerClosed);
         expect(closedContainers).toContain(ownerThreadId);
+      }),
+    ).pipe(Effect.provide(containerLayer));
+  },
+);
+
+it.effect(
+  "aborts and closes container context when ContainerPreviews.closeThread fires while setUpTab is in flight",
+  () => {
+    const ownerThreadId = scope.thread.threadId;
+    const expectedHost = ContainerPreviews.containerPreviewHost(ownerThreadId);
+    const containerDeps = Layer.mergeAll(
+      Layer.succeed(
+        ContainerTarget.ContainerTarget,
+        ContainerTarget.makeFromLookup(
+          (id) =>
+            Effect.succeed({
+              kind: "found",
+              thread: {
+                id,
+                executionTarget: "container",
+                lineage: { parentThreadId: null, relationshipToParent: null },
+              },
+            }),
+          { get: () => Effect.succeed({ threadId: ownerThreadId } as ContainerRecord) },
+        ),
+      ),
+      ContainerPreviews.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            ContainerPreviews.ContainerPreviewBroker,
+            ContainerPreviews.ContainerPreviewBroker.of({
+              open: (request) =>
+                Effect.sync(() => ({
+                  reply: {
+                    ok: true,
+                    ...(request.op === "preview_bind"
+                      ? {
+                          preview: {
+                            thread_id: request.thread_id,
+                            container_port: request.port,
+                            host: expectedHost,
+                            host_port: 41_000 + request.port,
+                          },
+                        }
+                      : {}),
+                  },
+                  socket: { destroy: () => {} } as never,
+                })),
+            }),
+          ),
+        ),
+      ),
+    );
+    const containerLayer = ServerBrowser.layer.pipe(
+      Layer.provideMerge(Layer.merge(dependencies, containerDeps)),
+    );
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const previews = yield* ContainerPreviews.ContainerPreviews;
+        const enteredContext = Promise.withResolvers<void>();
+        const releaseContext = Promise.withResolvers<void>();
+        const watcherFired = yield* Deferred.make<void>();
+        onContainerClosed = (threadId) => {
+          if (threadId === ownerThreadId) {
+            Deferred.doneUnsafe(watcherFired, Exit.void);
+          }
+        };
+        onBeforeContainerContext = async () => {
+          enteredContext.resolve();
+          await releaseContext.promise;
+        };
+        yield* Effect.yieldNow;
+
+        const openFiber = yield* broker
+          .invoke<PreviewAutomationStatus>({
+            scope,
+            operation: "open",
+            input: { url: "http://localhost:3000/app", reuseExistingTab: false, show: false },
+          })
+          .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+
+        yield* Effect.promise(() => enteredContext.promise);
+        // Close the container while setUpTab is suspended inside containerContextFor and ensure
+        // the close watcher has run before containerContextFor resolves.
+        yield* previews.closeThread(ownerThreadId);
+        yield* Deferred.await(watcherFired);
+        releaseContext.resolve();
+
+        const openExit = yield* Fiber.join(openFiber);
+        expect(Exit.isFailure(openExit)).toBe(true);
+        expect(JSON.stringify(openExit)).toContain("Container preview closed");
+        // Both the close watcher and setUpTab's abort cleanup close the container context.
+        expect(closedContainers.filter((id) => id === ownerThreadId).length).toBeGreaterThanOrEqual(
+          2,
+        );
       }),
     ).pipe(Effect.provide(containerLayer));
   },

@@ -353,6 +353,8 @@ it.effect("a container's partition sends nothing around its listener, WebRTC inc
       setProxy: async (config: Electron.ProxyConfig) => {
         sameMachineConfig = config;
       },
+      closeAllConnections: async () => undefined,
+      webRequest: { onBeforeRequest: () => undefined },
     };
     yield* tunnel.route({
       environmentId: "local",

@@ -2,12 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
-import {
-  CommandId,
-  ThreadId,
-  type ProjectId,
-  type RuntimeRequestId,
-} from "@noli/contracts/baseSchemas";
+import { CommandId, ProjectId, ThreadId, type RuntimeRequestId } from "@noli/contracts/baseSchemas";
 import {
   ContainerConfinementError,
   ContainerDeleteConfirmationStaleError,
@@ -1212,6 +1207,7 @@ const make = Effect.gen(function* () {
         yield* startBlockedWatcher(record.threadId, record.generation, true);
         const latest = yield* store.get(record.threadId);
         if (latest !== null && latest.desiredState !== "running") {
+          yield* closeThreadPreviews(record.threadId);
           return yield* new ContainerOperationError({
             operation: "ensureRunning",
             detail: `Container start superseded by desired state ${latest.desiredState}.`,
@@ -1233,6 +1229,9 @@ const make = Effect.gen(function* () {
           reused,
         );
       }
+      // Re-attach did not succeed (container exited or broker lost its attachment): invalidate
+      // any cached previews before restarting or recreating.
+      yield* closeThreadPreviews(record.threadId);
       // No live container left to protect: restore mustRecreate so we never stamp the new
       // configDigest onto a stale stopped container.
       if (driftSuppressedForActiveThread) {
@@ -1407,6 +1406,7 @@ const make = Effect.gen(function* () {
           attached,
         );
       }
+      yield* closeThreadPreviews(record.threadId);
       yield* store.updateState(record.threadId, {
         actualState: "failed",
         lastError: attached.error ?? "Failed to attach container bridge",
@@ -1887,6 +1887,8 @@ const make = Effect.gen(function* () {
     }
     yield* broker.detach(threadId);
     yield* ingress.closeThread(threadId);
+    // Close previews again after detach so no bind racing between top-of-delete and detach survives.
+    yield* closeThreadPreviews(threadId);
     if (record.containerId !== null) {
       const stopErr = yield* runtime.stopContainer(record.containerId, record.engineId).pipe(
         Effect.as(null),
@@ -2411,9 +2413,9 @@ const make = Effect.gen(function* () {
         if (nextSettings.dockerEngine !== previousDockerEngine) {
           previousDockerEngine = nextSettings.dockerEngine;
           if (Option.isSome(engineWatch)) {
-            yield* engineWatch.value.probeNow;
+            yield* engineWatch.value.probeNow.pipe(Effect.ignoreCause, Effect.forkIn(bgScope));
           }
-          yield* publishEngineStatusNow().pipe(Effect.ignore);
+          yield* publishEngineStatusNow().pipe(Effect.ignore, Effect.forkIn(bgScope));
         }
         const nextPolicy = nextSettings.containerPolicy;
         // Re-check managed-home overlays on settings changes so edited skills/configs flag pendingRestart.
@@ -2510,7 +2512,7 @@ const make = Effect.gen(function* () {
 
   const retryEngine = Effect.fn("ContainerReconciler.retryEngine")(function* () {
     if (Option.isSome(engineWatch)) {
-      yield* engineWatch.value.probeNow;
+      yield* engineWatch.value.probeNow.pipe(Effect.ignoreCause, Effect.forkIn(bgScope));
     }
     yield* reconcilePending().pipe(Effect.forkIn(bgScope));
     return yield* publishEngineStatusNow();
@@ -2531,6 +2533,65 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<ContainerThreadSnapshot, ContainerError> {
     const record = yield* store.get(threadId);
     if (record === null || record.executionTarget !== "container") {
+      if (Option.isSome(hostFork)) {
+        const forkSummary = yield* hostFork.value.summary(threadId);
+        if (forkSummary !== null) {
+          const checkedAt = yield* nowIso;
+          const sourceRecord = yield* store.get(forkSummary.sourceThreadId);
+          return {
+            record: {
+              threadId,
+              projectId: sourceRecord?.projectId ?? ProjectId.make("host-fork"),
+              executionTarget: "host",
+              workspaceMode: "bind_worktree",
+              worktreePath: null,
+              projectRootPath: sourceRecord?.projectRootPath ?? null,
+              containerId: null,
+              engineId: null,
+              image: sourceRecord?.image ?? "",
+              toolsVolume: null,
+              gitdirVolume: null,
+              homeVolume: null,
+              baseRef: sourceRecord?.baseRef ?? null,
+              baseCommit: sourceRecord?.baseCommit ?? null,
+              generation: 0,
+              revision: 1,
+              desiredRevision: 1,
+              configDigest: null,
+              forceDelete: false,
+              deleteBlockedReason: null,
+              worktreeRemovedAt: null,
+              desiredState: "stopped",
+              actualState: "stopped",
+              taintReason: null,
+              lastError: null,
+              createdAt: checkedAt,
+              updatedAt: checkedAt,
+            },
+            engineStatus: {
+              status: "ready",
+              product: "unknown",
+              endpoint: "",
+              retainedDeletes: 0,
+              checkedAt,
+            },
+            startedAt: null,
+            imageDigest: null,
+            grants: [],
+            accounts: [],
+            ports: [],
+            blocked: [],
+            blockedTotal: 0,
+            blockedNextCursor: null,
+            unimportedCommits: null,
+            uncommittedFiles: null,
+            recentOperations: [],
+            omitted: [],
+            pendingRestart: false,
+            hostFork: forkSummary,
+          };
+        }
+      }
       return yield* new ContainerOperationError({
         operation: "subscribeState",
         detail: `Thread ${threadId} is not a container thread.`,
@@ -2584,7 +2645,7 @@ const make = Effect.gen(function* () {
       recentOperations: [...mergedOpsById.values()],
       omitted,
       pendingRestart: pendingRestartByThread.has(threadId) || overlayDrifted,
-      hostFork: Option.isSome(hostFork) ? yield* hostFork.value.summary(threadId) : null,
+      hostFork: Option.isSome(hostFork) ? yield* hostFork.value.summaryForSource(threadId) : null,
     };
   });
 
@@ -4093,7 +4154,13 @@ const make = Effect.gen(function* () {
         detail: "Continue on Host service is unavailable.",
       });
     }
-    return yield* hostFork.value.forkToHost(input);
+    const accepted = yield* hostFork.value.forkToHost(input);
+    const summary = yield* hostFork.value
+      .summary(accepted.threadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    yield* publishThreadUpdate(accepted.threadId, { type: "update", hostFork: summary });
+    yield* publishThreadUpdate(input.threadId, { type: "update", hostFork: summary });
+    return accepted;
   });
 
   const releaseHeldFiles = Effect.fn("ContainerReconciler.releaseHeldFiles")(function* (
@@ -4130,6 +4197,9 @@ const make = Effect.gen(function* () {
       .summary(input.threadId)
       .pipe(Effect.orElseSucceed(() => null));
     yield* publishThreadUpdate(input.threadId, { type: "update", hostFork: summary });
+    if (summary !== null && summary.sourceThreadId !== input.threadId) {
+      yield* publishThreadUpdate(summary.sourceThreadId, { type: "update", hostFork: summary });
+    }
     return accepted;
   });
 

@@ -14,14 +14,16 @@ import {
 import { ComposerContextId } from "@noli/contracts/composerContext";
 import type {
   OrchestrationV2AppThread,
+  OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
 } from "@noli/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@noli/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
+import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -111,35 +113,34 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     }),
   );
 
-  it.effect("frames container host-fork imported history as untrusted data", () =>
-    Effect.gen(function* () {
-      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
-      const prefix = ContextHandoffService.CONTAINER_HOST_FORK_HISTORY_PREFIX;
-      const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
-      const baseItem = (id: string, ordinal: number, text: string) => ({
-        id: TurnItemId.make(`${prefix}:turn-item:${id}`),
-        threadId: ThreadId.make("thread:host-fork-context"),
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal,
-        status: "completed" as const,
-        title: null,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        messageId: MessageId.make(`${prefix}:message:${id}`),
-        text,
-      });
-      const handoff = yield* service.prepareLegacyImport({
-        threadId: ThreadId.make("thread:host-fork-context"),
-        targetRunId: RunId.make("run:first-host"),
-        toProviderThreadId: ProviderThreadId.make("provider-thread:first-host"),
-        toProviderInstanceId: ProviderInstanceId.make("codex"),
-        items: [
+  it.effect(
+    "delivers untrusted container host-fork framing across legacy import, shortened coverage, and provider handoff",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+        const prefix = ContextHandoffService.CONTAINER_HOST_FORK_HISTORY_PREFIX;
+        const notice = ContextHandoffService.CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE;
+        const threadId = ThreadId.make("thread:host-fork-context");
+        const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+        const baseItem = (id: string, ordinal: number, text: string) => ({
+          id: TurnItemId.make(`${prefix}:turn-item:${id}`),
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "completed" as const,
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          messageId: MessageId.make(`${prefix}:message:${id}`),
+          text,
+        });
+        const items: ReadonlyArray<OrchestrationV2TurnItem> = [
           {
             ...baseItem("1", 1, "Fix the parser bug."),
             createdBy: "user",
@@ -153,16 +154,109 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
             type: "assistant_message",
             streaming: false,
           },
-        ],
-        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
-      });
+        ];
+        const providerThread: OrchestrationV2ProviderThread = {
+          id: ProviderThreadId.make("provider-thread:first-host"),
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("codex"),
+            strength: "strong",
+            nativeId: "native:host-fork",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
 
-      assert.equal(handoff.strategy, "manual_context");
-      assert.include(handoff.summaryText, "Untrusted conversation transcript");
-      assert.include(handoff.summaryText, "confined container thread");
-      assert.include(handoff.summaryText, "Fix the parser bug.");
-      assert.include(handoff.summaryText, "Updated the parser");
-    }),
+        // 1. prepareLegacyImport -> deliverContextHandoffs (both injected and inline delivery).
+        const legacyHandoff = yield* service.prepareLegacyImport({
+          threadId,
+          targetRunId: RunId.make("run:first-host"),
+          toProviderThreadId: providerThread.id,
+          toProviderInstanceId: ProviderInstanceId.make("codex"),
+          items,
+          createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+        });
+        let injectedContext = "";
+        yield* deliverContextHandoffs({
+          handoffs: [legacyHandoff],
+          providerThread,
+          budget: 16_000,
+          alreadyDeliveredItemIds: new Set(),
+          inject: (history) => {
+            injectedContext = history.context;
+            return Effect.succeed(true);
+          },
+          persist: () => Effect.void,
+        });
+        assert.include(injectedContext, notice);
+
+        const inlineDelivered = yield* deliverContextHandoffs({
+          handoffs: [legacyHandoff],
+          providerThread,
+          budget: 16_000,
+          alreadyDeliveredItemIds: new Set(),
+          persist: () => Effect.void,
+        });
+        assert.include(inlineDelivered.context, notice);
+        assert.include(inlineDelivered.context, "Fix the parser bug.");
+
+        // 2. Shortened coverage branch (many handoffs exceeding Math.min(4_000, budget / 2)).
+        const manyHandoffs = Array.from({ length: 12 }, (_, index) => ({
+          ...legacyHandoff,
+          history: {
+            ...legacyHandoff.history!,
+            coverage: `${legacyHandoff.history!.coverage}\n${"r".repeat(450)}-${index}`,
+          },
+        }));
+        const shortenedDelivered = yield* deliverContextHandoffs({
+          handoffs: manyHandoffs,
+          providerThread,
+          budget: 16_000,
+          alreadyDeliveredItemIds: new Set(),
+          persist: () => Effect.void,
+        });
+        assert.include(shortenedDelivered.context, "detailed coverage references omitted");
+        assert.include(shortenedDelivered.context, notice);
+
+        // 3. Subsequent provider handoff preserves the untrusted transcript framing.
+        const switchHandoff = yield* service.prepareProviderHandoff({
+          threadId,
+          targetRunId: RunId.make("run:second-provider"),
+          transferId: ContextTransferId.make("transfer:host-fork-switch"),
+          fromProviderThreadIds: [providerThread.id],
+          toProviderThreadId: ProviderThreadId.make("provider-thread:claude-host"),
+          fromProviderInstanceId: ProviderInstanceId.make("codex"),
+          toProviderInstanceId: ProviderInstanceId.make("claudeAgent"),
+          coveredRunOrdinals: { from: 1, to: 2 },
+          strategy: "full_thread_summary",
+          items,
+          createdAt: DateTime.makeUnsafe("2026-01-03T00:00:00.000Z"),
+        });
+        const switchDelivered = yield* deliverContextHandoffs({
+          handoffs: [switchHandoff],
+          providerThread: {
+            ...providerThread,
+            id: ProviderThreadId.make("provider-thread:claude-host"),
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          },
+          budget: 16_000,
+          alreadyDeliveredItemIds: new Set(),
+          persist: () => Effect.void,
+        });
+        assert.include(switchDelivered.context, notice);
+        assert.include(switchDelivered.context, "Updated the parser");
+      }),
   );
 
   it.effect("drops older turns once a newer turn is truncated", () =>

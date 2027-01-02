@@ -535,5 +535,10 @@
     "file": "apps/desktop/src/ipc/methods/preview.ts",
     "symbol": "closeContainerPreview",
     "purpose": "Force isolated ephemeral partitions and tunnelled SOCKS routing for container previews on both same-machine and remote desktop, and tear them down on container close"
+  },
+  {
+    "file": "apps/desktop/src/preview/BrowserSession.ts",
+    "symbol": "isContainerPreviewPartition",
+    "purpose": "Deny loopback-network and host-privileged permission prompts (openExternal, media, geolocation, clipboard-read) on desktop container preview partitions"
   }
 ]

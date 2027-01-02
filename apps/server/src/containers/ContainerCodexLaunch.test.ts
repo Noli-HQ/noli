@@ -232,5 +232,5 @@ it("starts without a host secret, and the gateway reads the sign-in for each req
       path: "/v1/responses",
       upgrade: "websocket",
     }),
-  ).toMatchObject({ allowed: false, statusCode: 426 });
+  ).toMatchObject({ allowed: false, denyStatus: 426 });
 });

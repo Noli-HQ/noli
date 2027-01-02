@@ -20943,7 +20943,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             existing.deletedAt === null &&
             existing.executionTarget === "host" &&
-            existing.worktreePath === worktreePath
+            existing.worktreePath === worktreePath &&
+            existing.branch === (command.branch ?? null)
           ) {
             break;
           }
@@ -21652,6 +21653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.guest-share.open" ||
           command.type === "thread.group.set" ||
           command.type === "thread.execution-target.record" ||
+          command.type === "thread.host-fork.create" ||
           command.type === "prepared-run.wait" ||
           (command.type === "thread.delete" && command.onlyIfUnused === true),
         (_planned) =>

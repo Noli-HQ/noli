@@ -4,6 +4,7 @@ import { NOLI_PROJECT_FILE_NAME } from "@noli/contracts/noliProjectFile";
 import { ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES } from "@noli/contracts/orchestrationV2";
 import { parseNoliProjectFile } from "@noli/shared/noliProjectFile";
 import { resolveProjectScripts } from "@noli/shared/projectScripts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -94,6 +95,7 @@ export const layerHostForkPorts = Layer.effect(
     const vcsProcess = yield* VcsProcess.VcsProcess;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const random = yield* SecureRandom.SecureRandom;
     const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
     const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
     const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -156,10 +158,26 @@ export const layerHostForkPorts = Layer.effect(
       const commands = new Set<string>();
       if (Option.isSome(projectStore) && Option.isSome(serverSettings)) {
         const [project, settings] = yield* Effect.all([
-          projectStore.value.get(projectId).pipe(Effect.orElseSucceed(() => Option.none())),
-          serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => null)),
+          projectStore.value.get(projectId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ContainerOperationError({
+                  operation: "prepareHostFork",
+                  detail: `Failed to read project scripts for held-file inspection: ${cause.message}`,
+                }),
+            ),
+          ),
+          serverSettings.value.getSettings.pipe(
+            Effect.mapError(
+              (cause) =>
+                new ContainerOperationError({
+                  operation: "prepareHostFork",
+                  detail: `Failed to read server settings for held-file inspection: ${cause.message}`,
+                }),
+            ),
+          ),
         ]);
-        if (Option.isSome(project) && settings !== null) {
+        if (Option.isSome(project)) {
           for (const script of resolveProjectScripts(settings, {
             id: project.value.projectId,
             scripts: project.value.scripts,
@@ -168,20 +186,42 @@ export const layerHostForkPorts = Layer.effect(
           }
         }
       }
-      const rawProjectFile = yield* fileSystem
-        .readFileString(path.join(projectRootPath, NOLI_PROJECT_FILE_NAME))
-        .pipe(Effect.orElseSucceed(() => null));
+      const projectFilePath = path.join(projectRootPath, NOLI_PROJECT_FILE_NAME);
+      const rawProjectFile = yield* fileSystem.readFileString(projectFilePath).pipe(
+        Effect.catch((error) =>
+          error._tag === "PlatformError" && error.reason._tag === "NotFound"
+            ? Effect.succeed(null)
+            : Effect.fail(
+                new ContainerOperationError({
+                  operation: "prepareHostFork",
+                  detail: `Failed to read ${NOLI_PROJECT_FILE_NAME} for held-file inspection: ${error.message}`,
+                }),
+              ),
+        ),
+      );
       if (rawProjectFile !== null) {
         const parsed = parseNoliProjectFile(rawProjectFile);
-        if (parsed !== null) {
-          if (parsed.worktreeLayout?.create) commands.add(parsed.worktreeLayout.create);
-          if (parsed.worktreeLayout?.remove) commands.add(parsed.worktreeLayout.remove);
-          for (const script of parsed.scripts ?? []) {
-            if (script.command.trim().length > 0) commands.add(script.command);
-          }
+        if (parsed === null) {
+          return yield* new ContainerOperationError({
+            operation: "prepareHostFork",
+            detail: `Could not parse ${NOLI_PROJECT_FILE_NAME} while inspecting Continue on Host project commands.`,
+          });
+        }
+        if (parsed.worktreeLayout?.create) commands.add(parsed.worktreeLayout.create);
+        if (parsed.worktreeLayout?.remove) commands.add(parsed.worktreeLayout.remove);
+        for (const script of parsed.scripts ?? []) {
+          if (script.command.trim().length > 0) commands.add(script.command);
         }
       }
       return [...commands];
+    });
+
+    const uniqueInspectTag = Effect.fnUntraced(function* (prefix: string, threadId: ThreadId) {
+      const rand = (yield* random.uuidV4()).replaceAll("-", "").slice(0, 8);
+      return {
+        containerNameOverride: `${prefix}-${ContainerPaths.containerThreadSlug(threadId)}-${rand}`,
+        execThreadId: ThreadId.make(`${threadId}:${prefix}:${rand}`),
+      };
     });
 
     const countUncommittedFilesBestEffort = Effect.fnUntraced(function* (
@@ -214,6 +254,10 @@ export const layerHostForkPorts = Layer.effect(
           return result.exitCode === 0 ? countPorcelainZEntries(result.stdout) : null;
         }
         const hostGitPointerFile = yield* git.ensureGitPointerFile(record.threadId);
+        const { containerNameOverride, execThreadId: inspectThreadId } = yield* uniqueInspectTag(
+          "noli-hf-ws",
+          record.threadId,
+        );
         const inspect = yield* runtime.createAndStartWorkspaceInspectContainer({
           threadId: record.threadId,
           image: record.image,
@@ -222,8 +266,8 @@ export const layerHostForkPorts = Layer.effect(
           worktreePath: record.worktreePath!,
           hostGitPointerFile,
           expectedEngineId: record.engineId,
+          containerNameOverride,
         });
-        const inspectThreadId = ThreadId.make(`${record.threadId}:host-fork-status`);
         return yield* Effect.ensuring(
           Effect.gen(function* () {
             yield* broker.ensureRunning(inspect.dockerEndpoint);
@@ -303,14 +347,18 @@ export const layerHostForkPorts = Layer.effect(
         });
       }
       const hostObjectsDir = yield* git.resolveHostObjectsDir(record.projectRootPath);
+      const { containerNameOverride, execThreadId } = yield* uniqueInspectTag(
+        "noli-hf-git",
+        threadId,
+      );
       const inspectContainer = yield* runtime.createAndStartGitInspectContainer({
         threadId,
         image: record.image,
         gitdirVolume: record.gitdirVolume,
         hostObjectsDir,
         expectedEngineId: record.engineId,
+        containerNameOverride,
       });
-      const execThreadId = ThreadId.make(`${threadId}:host-fork-import`);
       const imported = yield* Effect.ensuring(
         Effect.gen(function* () {
           const brokerBin = yield* broker.ensureRunning(inspectContainer.dockerEndpoint);
@@ -365,14 +413,18 @@ export const layerHostForkPorts = Layer.effect(
       const record = yield* requireContainerRecord(input.threadId, "forkToHost");
       if (record.gitdirVolume === null) return false;
       const hostObjectsDir = yield* git.resolveHostObjectsDir(record.projectRootPath);
+      const { containerNameOverride, execThreadId } = yield* uniqueInspectTag(
+        "noli-hf-chk",
+        input.threadId,
+      );
       const inspectContainer = yield* runtime.createAndStartGitInspectContainer({
         threadId: input.threadId,
         image: record.image,
         gitdirVolume: record.gitdirVolume,
         hostObjectsDir,
         expectedEngineId: record.engineId,
+        containerNameOverride,
       });
-      const execThreadId = ThreadId.make(`${input.threadId}:host-fork-check`);
       const containerHead = yield* Effect.ensuring(
         Effect.gen(function* () {
           yield* broker.ensureRunning(inspectContainer.dockerEndpoint);
@@ -503,9 +555,12 @@ export const layer = (() => {
     ContainerInputs.layer,
     LinuxHarnesses.layer,
     ContainerBroker.layer,
-    ContainerPreviews.layer.pipe(Layer.provide(ContainerPreviews.layerBrokerSocket)),
   ).pipe(Layer.provideMerge(stage0));
-  const stage1b = ContainerToolsVolume.layer.pipe(Layer.provideMerge(stage1));
+  const stage1b = Layer.mergeAll(
+    ContainerToolsVolume.layer,
+    // Placed after ContainerBroker so layerBrokerSocket subscribes to onBrokerReset invalidation.
+    ContainerPreviews.layer.pipe(Layer.provide(ContainerPreviews.layerBrokerSocket)),
+  ).pipe(Layer.provideMerge(stage1));
   const stage2 = Layer.mergeAll(ContainerGitAuthz.layer, ContainerRuntime.layer).pipe(
     Layer.provideMerge(stage1b),
   );

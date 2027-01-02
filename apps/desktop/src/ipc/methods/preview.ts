@@ -339,14 +339,14 @@ export function resolvePartitionScope(
 ): {
   readonly scope: string;
   readonly persistent: boolean;
-  readonly namespace?: "profile";
+  readonly namespace?: "profile" | "container";
 } {
   if (container !== undefined) {
     // Container previews always get an isolated ephemeral per-thread partition, never a user profile.
     return {
       scope: JSON.stringify(["container", environmentId, container.threadId]),
       persistent: false,
-      namespace: "profile" as const,
+      namespace: "container" as const,
     };
   }
   if (profileId === undefined || profileId === DEFAULT_BROWSER_PROFILE_ID) {

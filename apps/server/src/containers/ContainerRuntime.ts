@@ -1409,7 +1409,8 @@ const make = Effect.gen(function* () {
       identity.gid,
     );
 
-    const inspectName = workspaceInspectContainerName(input.threadId);
+    const inspectName =
+      input.containerNameOverride ?? workspaceInspectContainerName(input.threadId);
     yield* removeConflictingOrphan(connection, inspectName, input.threadId, "workspace-inspect");
     yield* recordRuntimeResource({
       engineId: connection.info.id,

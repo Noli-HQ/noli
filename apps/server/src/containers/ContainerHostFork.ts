@@ -261,7 +261,12 @@ export class ContainerHostFork extends Context.Service<
     }) => Effect.Effect<boolean, ContainerConfinementError | ContainerOperationError>;
     /** Whether setup, settle and layout commands stay off in the thread's folder. */
     readonly holdsCommands: (thread: HostForkThreadFolder) => Effect.Effect<boolean>;
+    /** Fork summary for a forked Host thread (keyed by target_thread_id). */
     readonly summary: (threadId: ThreadId) => Effect.Effect<ContainerHostForkSummary | null>;
+    /** Latest fork summary for a source container thread (keyed by source_thread_id). */
+    readonly summaryForSource: (
+      sourceThreadId: ThreadId,
+    ) => Effect.Effect<ContainerHostForkSummary | null>;
   }
 >()("noli/containers/ContainerHostFork") {}
 
@@ -891,6 +896,18 @@ const make = Effect.gen(function* () {
     return row === undefined ? null : yield* decodeOperation(row);
   });
 
+  const readLatestForkForSource = Effect.fnUntraced(function* (sourceThreadId: ThreadId) {
+    const [row] = yield* sql<OperationRow>`
+      SELECT * FROM container_host_forks
+      WHERE source_thread_id = ${sourceThreadId}
+        AND target_thread_id IS NOT NULL
+        AND status NOT IN ('failed', 'cancelled')
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    return row === undefined ? null : yield* decodeOperation(row);
+  });
+
   const writeStatus = Effect.fnUntraced(function* (operationId: string, status: OperationStatus) {
     yield* sql`
       UPDATE container_host_forks SET status = ${status}, updated_at = ${yield* nowIso}
@@ -1328,21 +1345,29 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const toSummary = (operation: Operation | null): ContainerHostForkSummary | null =>
+    operation === null
+      ? null
+      : {
+          operationId: operation.operationId,
+          sourceThreadId: operation.sourceThreadId,
+          commitSha: operation.commitSha,
+          digest: operation.digest,
+          heldCount: operation.heldCount,
+          releasedAt: operation.releasedAt,
+        };
+
   const summary: ContainerHostFork["Service"]["summary"] = Effect.fn("ContainerHostFork.summary")(
     function* (threadId) {
-      const operation = yield* readFork(threadId);
-      return operation === null
-        ? null
-        : {
-            operationId: operation.operationId,
-            sourceThreadId: operation.sourceThreadId,
-            commitSha: operation.commitSha,
-            digest: operation.digest,
-            heldCount: operation.heldCount,
-            releasedAt: operation.releasedAt,
-          };
+      return toSummary(yield* readFork(threadId));
     },
   );
+
+  const summaryForSource: ContainerHostFork["Service"]["summaryForSource"] = Effect.fn(
+    "ContainerHostFork.summaryForSource",
+  )(function* (sourceThreadId) {
+    return toSummary(yield* readLatestForkForSource(sourceThreadId));
+  });
 
   const startedAt = yield* DateTime.now;
   const settledBefore = DateTime.formatIso(DateTime.subtractDuration(startedAt, SETTLED_RETENTION));
@@ -1382,6 +1407,7 @@ const make = Effect.gen(function* () {
     recreateWorktree,
     holdsCommands,
     summary,
+    summaryForSource,
   });
 });
 

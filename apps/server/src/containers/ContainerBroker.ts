@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -721,6 +722,11 @@ export class ContainerBroker extends Context.Service<
       readonly threadId: ThreadId;
       readonly generation: number;
     }) => Stream.Stream<BrokerBlockedWatchFrame, ContainerOperationError>;
+    /**
+     * Subscribes to broker process exit/replacement notifications so cached broker-owned
+     * resources (such as preview host-port bindings) are invalidated immediately.
+     */
+    readonly onBrokerReset?: (listener: () => void) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("noli/containers/ContainerBroker") {}
 
@@ -768,6 +774,16 @@ const make = Effect.gen(function* () {
   const isExecutable = yield* HostProcess.IsExecutable;
   const executablePath = yield* HostProcess.ExecutablePath;
   const startupLock = Semaphore.makeUnsafe(1);
+  const resetListeners = new Set<() => void>();
+  const notifyBrokerReset = () => {
+    for (const listener of resetListeners) {
+      try {
+        listener();
+      } catch {
+        // Reset listeners are best-effort invalidation hooks.
+      }
+    }
+  };
 
   let child: NodeChildProcess.ChildProcess | null = null;
   let childExit: Promise<void> | null = null;
@@ -782,6 +798,7 @@ const make = Effect.gen(function* () {
     childExit = null;
     activeDockerEndpoint = null;
     if (current === null) return;
+    notifyBrokerReset();
     if (current.exitCode === null && current.signalCode === null) {
       current.stdin?.end();
       yield* signalChild(current, "SIGTERM");
@@ -1014,6 +1031,7 @@ const make = Effect.gen(function* () {
             child = null;
             childExit = null;
             activeDockerEndpoint = null;
+            notifyBrokerReset();
           }
           resolveExit();
         });
@@ -1022,6 +1040,7 @@ const make = Effect.gen(function* () {
             child = null;
             childExit = null;
             activeDockerEndpoint = null;
+            notifyBrokerReset();
           }
           resolveExit();
         });
@@ -1486,6 +1505,20 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const onBrokerReset = Effect.fn("ContainerBroker.onBrokerReset")(function* (
+    listener: () => void,
+  ) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        resetListeners.add(listener);
+      }),
+      () =>
+        Effect.sync(() => {
+          resetListeners.delete(listener);
+        }),
+    );
+  });
+
   return ContainerBroker.of({
     ensureRunning,
     ping,
@@ -1509,6 +1542,7 @@ const make = Effect.gen(function* () {
     previewList,
     blockedSnapshot,
     watchBlocked,
+    onBrokerReset,
   });
 });
 

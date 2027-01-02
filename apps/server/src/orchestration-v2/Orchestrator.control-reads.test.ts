@@ -5296,6 +5296,7 @@ it.effect(
         branch: "container/work",
         worktreePath: confinedWorktree,
         executionTarget: "container",
+        containerLaunchAuthorized: true,
         createdBy: "user",
         creationSource: "web",
       });
@@ -5421,6 +5422,21 @@ it.effect(
       yield* orchestrator.dispatch(createCmd);
       // Idempotent replay by commandId succeeds without duplicating events.
       yield* orchestrator.dispatch(createCmd);
+      // Idempotent retry with a distinct commandId for the same Host target/worktree/branch also
+      // succeeds with zero new events (permitted by the zero-event allowlist).
+      yield* orchestrator.dispatch({
+        ...createCmd,
+        commandId: CommandId.make("cmd:hf:create-retry-distinct"),
+      });
+      // Re-dispatching with a mismatched branch refuses with thread-already-exists.
+      const mismatchedBranchExit = yield* Effect.exit(
+        orchestrator.dispatch({
+          ...createCmd,
+          commandId: CommandId.make("cmd:hf:create-bad-branch"),
+          branch: "host/different-branch",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(mismatchedBranchExit));
 
       const hostProjection = yield* projections.getThreadProjection(hostThreadId);
       assert.equal(hostProjection.thread.executionTarget, "host");
@@ -5429,7 +5445,7 @@ it.effect(
       assert.equal(hostProjection.thread.worktreePath, hostWorktree);
       assert.equal(hostProjection.thread.branch, "host/continue-parser");
       assert.isNull(hostProjection.thread.lineage.parentThreadId);
-      assert.isUndefined(hostProjection.thread.forkedFrom);
+      assert.isNull(hostProjection.thread.forkedFrom);
       assert.deepStrictEqual(hostProjection.providerThreads, []);
 
       const copiedItems = hostProjection.turnItems;

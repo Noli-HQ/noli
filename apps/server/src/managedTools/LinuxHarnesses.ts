@@ -123,13 +123,13 @@ export const make = Effect.fn("LinuxHarnesses.make")(function* (options: {
   // never leaves an unresolved flight stuck in `flights`.
   const update: LinuxHarnesses["Service"]["update"] = (harness, arch) =>
     Effect.uninterruptibleMask((restore) =>
-      Effect.suspend(() => {
+      Effect.gen(function* () {
         const tool = linuxHarnessKey(harness, arch);
         const running = flights.get(tool);
-        if (running !== undefined) return restore(Deferred.await(running));
+        if (running !== undefined) return yield* restore(Deferred.await(running));
         const flight = Deferred.makeUnsafe<void, LinuxHarnessError>();
         flights.set(tool, flight);
-        return fetchNewest(harness, arch).pipe(
+        const fiber = yield* fetchNewest(harness, arch).pipe(
           Effect.onExit((exit) =>
             Effect.suspend(() => {
               if (flights.get(tool) === flight) flights.delete(tool);
@@ -137,8 +137,15 @@ export const make = Effect.fn("LinuxHarnesses.make")(function* (options: {
             }),
           ),
           Effect.forkIn(scope),
-          Effect.andThen(restore(Deferred.await(flight))),
         );
+        // If `scope` was already closed, forkIn returns an interrupted fiber without running its
+        // onExit finalizer; settle and evict `flight` immediately so waiters never hang.
+        const immediateExit = fiber.pollUnsafe();
+        if (immediateExit !== undefined) {
+          if (flights.get(tool) === flight) flights.delete(tool);
+          Deferred.doneUnsafe(flight, immediateExit);
+        }
+        return yield* restore(Deferred.await(flight));
       }),
     );
 

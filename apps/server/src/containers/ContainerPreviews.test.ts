@@ -289,3 +289,71 @@ it.live("closing a thread ends its previews and viewers at once, and no other th
     }).pipe(Effect.provide(broker.layer));
   }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "invalidates all cached bindings and wakes all watchers on broker reset without unbinding the dead broker",
+  () =>
+    Effect.gen(function* () {
+      const resetListeners = new Set<() => void>();
+      const ops: Array<string> = [];
+      let nextHostPort = 42_000;
+      const broker = Layer.succeed(
+        ContainerPreviews.ContainerPreviewBroker,
+        ContainerPreviews.ContainerPreviewBroker.of({
+          open: ({ op, thread_id, port }) =>
+            Effect.sync(() => {
+              ops.push(`${op}:${thread_id}:${port}`);
+              return {
+                reply: {
+                  ok: true,
+                  preview: {
+                    thread_id,
+                    container_port: port,
+                    host: ContainerPreviews.containerPreviewHost(thread_id),
+                    host_port: nextHostPort++,
+                  },
+                },
+                socket: new NodeNet.Socket(),
+              };
+            }),
+          onBrokerReset: (listener) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                resetListeners.add(listener);
+              }),
+              () =>
+                Effect.sync(() => {
+                  resetListeners.delete(listener);
+                }),
+            ),
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const previews = yield* ContainerPreviews.ContainerPreviews;
+        const first = yield* previews.bind({ threadId: thread, port: 3000 });
+        const second = yield* previews.bind({ threadId: other, port: 5173 });
+        const viewerA = yield* Effect.flatten(previews.watchClosed(thread)).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const viewerB = yield* Effect.flatten(previews.watchClosed(other)).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        expect(previews.isOwnOrigin(thread, first.host, first.hostPort)).toBe(true);
+        expect(previews.isOwnOrigin(other, second.host, second.hostPort)).toBe(true);
+
+        // Simulate broker process exit/restart.
+        for (const listener of resetListeners) listener();
+        yield* Fiber.join(viewerA);
+        yield* Fiber.join(viewerB);
+
+        expect(previews.list(thread)).toEqual([]);
+        expect(previews.list(other)).toEqual([]);
+        expect(previews.isOwnOrigin(thread, first.host, first.hostPort)).toBe(false);
+        expect(previews.isOwnOrigin(other, second.host, second.hostPort)).toBe(false);
+        // Never calls preview_unbind on the dead broker.
+        expect(ops).toEqual([`preview_bind:${thread}:3000`, `preview_bind:${other}:5173`]);
+      }).pipe(Effect.provide(ContainerPreviews.layer.pipe(Layer.provide(broker))));
+    }).pipe(Effect.scoped),
+);

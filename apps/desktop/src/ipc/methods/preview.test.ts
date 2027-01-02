@@ -129,7 +129,7 @@ describe("preview IPC methods", () => {
     ).toEqual({
       scope: '["container","environment::legacy","thread:1"]',
       persistent: false,
-      namespace: "profile",
+      namespace: "container",
     });
   });
 
