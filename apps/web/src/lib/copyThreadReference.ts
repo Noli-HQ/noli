@@ -320,6 +320,7 @@ export function resolveActiveReferenceCopyTarget(
       case "pull-requests":
       case "subagents":
       case "docker":
+      case "container":
       case "device":
       case "terminal":
       case "workflow-run":

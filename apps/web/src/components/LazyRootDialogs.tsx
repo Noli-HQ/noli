@@ -2,6 +2,10 @@ import { useAtomValue } from "@effect/atom-react";
 import { lazy, Suspense, useEffect } from "react";
 
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
+import {
+  finishContainerDelete,
+  useContainerDeleteDialogStore,
+} from "./containers/containerDeleteDialogStore";
 import { DialogWindow } from "./DialogWindow";
 import { closeDockerCleanup, dockerCleanupRequestAtom } from "./docker/dockerCleanupDialogStore";
 import { mcpAppDialogRequestAtom } from "./mcp/useInAnotherAppDialogStore";
@@ -12,6 +16,11 @@ const LazyCustomSnoozeDialog = lazy(() =>
 const LazyDockerCleanupDialog = lazy(() =>
   import("./settings/DockerCleanupDialog").then((module) => ({
     default: module.DockerCleanupDialog,
+  })),
+);
+const LazyContainerDeleteDialog = lazy(() =>
+  import("./containers/ContainerDeleteDialog").then((module) => ({
+    default: module.ContainerDeleteDialog,
   })),
 );
 const LazyUseInAnotherAppDialog = lazy(() =>
@@ -53,6 +62,21 @@ export function DockerCleanupDialogHost() {
     <DialogWindow onWindowClosed={closeDockerCleanup}>
       <Suspense fallback={null}>
         <LazyDockerCleanupDialog key={JSON.stringify(request)} request={request} />
+      </Suspense>
+    </DialogWindow>
+  );
+}
+
+/** Reconciled 3-action deletion confirmation for container threads, bulk deletes, and projects. */
+export function ContainerDeleteDialogHost() {
+  const pending = useContainerDeleteDialogStore((state) => state.pending);
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- cancels any pending container delete confirmation promise when the dialog host unmounts
+  useEffect(() => () => finishContainerDelete({ action: "cancel" }), []);
+  if (pending === null) return null;
+  return (
+    <DialogWindow onWindowClosed={() => finishContainerDelete({ action: "cancel" })}>
+      <Suspense fallback={null}>
+        <LazyContainerDeleteDialog key={pending.id} request={pending.request} />
       </Suspense>
     </DialogWindow>
   );

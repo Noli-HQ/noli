@@ -179,6 +179,9 @@ function reopenPanelTab(
     case "docker":
       panels.openDocker(ref, surface.scope);
       break;
+    case "container":
+      panels.openContainer(ref);
+      break;
     default:
       panels.open(ref, surface.kind);
   }

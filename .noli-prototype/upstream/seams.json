@@ -485,5 +485,25 @@
     "file": "apps/server/src/scheduledTasks/ScheduledTaskService.ts",
     "symbol": "ContainerTarget.ContainerTarget, ContainerInspector.ContainerInspector",
     "purpose": "Run gate scripts for confined container threads inside the container (Class R) instead of the host"
+  },
+  {
+    "file": "apps/web/src/appInit.tsx",
+    "symbol": "advertiseContainerApprovals, startContainerOperationToasts",
+    "purpose": "Advertise container approval capability alongside approval rendering and surface async container operation failure notices"
+  },
+  {
+    "file": "apps/web/src/components/ChatView.tsx",
+    "symbol": "containerEnvironment, addContainerSurfaceStable",
+    "purpose": "Expose the Container right-panel tab when the environment supports containers and the viewer may inspect them"
+  },
+  {
+    "file": "apps/web/src/components/chat/TimelinePendingApprovalRow.tsx",
+    "symbol": "ContainerApprovalQuestion, ContainerApprovalActions, ContainerApprovalReadOnlyNotice",
+    "purpose": "Render server-held container site and folder approval cards and guest read-only notices in the timeline"
+  },
+  {
+    "file": "apps/web/src/components/chat/ChildThreadApprovals.tsx",
+    "symbol": "ContainerApprovalQuestion, ContainerApprovalActions",
+    "purpose": "Handle server-held container approvals from child threads before the live-provider check"
   }
 ]

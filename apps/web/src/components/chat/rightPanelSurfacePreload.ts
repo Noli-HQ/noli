@@ -22,6 +22,15 @@ export const loadDockerSurface = () =>
     default: module.DockerSurface,
   }));
 
+export const loadContainerSurface = () =>
+  import("../containers/ContainerSurface").then((module) => ({
+    default: module.ContainerSurface,
+  }));
+
+export function preloadContainerSurface(): void {
+  preloadChunk(loadContainerSurface);
+}
+
 export function preloadPullRequestDetailPanel(): void {
   preloadChunk(loadPullRequestDetailPanel);
 }
@@ -49,6 +58,9 @@ export function preloadRightPanelSurface(kind: RightPanelSurface["kind"]): void 
       return;
     case "docker":
       preloadChunk(loadDockerSurface);
+      return;
+    case "container":
+      preloadContainerSurface();
       return;
     default:
       return;

@@ -21,6 +21,7 @@ import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPalette";
 import {
+  ContainerDeleteDialogHost,
   CustomSnoozeDialogHost,
   DockerCleanupDialogHost,
   UseInAnotherAppDialogHost,
@@ -164,6 +165,7 @@ function RootRouteBranch() {
       <AddProjectToMachineDialogHost />
       <UseInAnotherAppDialogHost />
       <DockerCleanupDialogHost />
+      <ContainerDeleteDialogHost />
       <MeshPairingPromptHost />
       {import.meta.env.DEV ? <DevReplayHost /> : null}
     </>

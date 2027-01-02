@@ -36,6 +36,7 @@ import { PullRequestDetailGhost } from "../pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "../pullRequest/PullRequestsUnavailableState";
 import { isOfficeDocumentSurface, keptDocumentSurfaceIds } from "./rightPanelKeptDocuments.logic";
 import {
+  loadContainerSurface,
   loadDockerSurface,
   IssueDetailPanel,
   loadPullRequestDetailPanel,
@@ -52,6 +53,7 @@ const DevicePanel = lazyPanel(async () => ({
 const FilePreviewPanel = lazyPanel(() => import("../files/FilePreviewPanel"));
 const PullRequestDetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
 const DockerSurface = lazy(() => trackRequiredChunkLoad(loadDockerSurface));
+const ContainerSurface = lazy(() => trackRequiredChunkLoad(loadContainerSurface));
 
 type RightPanelTerminalProps = Omit<
   PersistentThreadTerminalPanelProps,
@@ -418,6 +420,16 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
             key={scopedThreadKey(threadRef)}
             threadRef={threadRef}
             scope={surface.scope ?? "thread"}
+            visible={visible}
+          />
+        </Suspense>
+      );
+    case "container":
+      return (
+        <Suspense fallback={null}>
+          <ContainerSurface
+            key={scopedThreadKey(threadRef)}
+            threadRef={threadRef}
             visible={visible}
           />
         </Suspense>

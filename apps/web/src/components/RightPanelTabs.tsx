@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import {
+  preloadContainerSurface,
   preloadPullRequestDetailPanel,
   preloadRightPanelSurface,
   preloadThreadPullRequestsPanel,
@@ -57,6 +58,7 @@ import {
   WorkflowIcon,
 } from "lucide-react";
 import { GhostIcon } from "./brand/GhostIcon";
+import { RunInGlyph } from "./motion/BrailleGlyph";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -185,6 +187,8 @@ export interface RightPanelTabsProps {
   onAddSideChat?: (() => void) | undefined;
   /** Absent where Docker is not offered (non-thread pages). */
   onAddDocker?: (() => void) | undefined;
+  /** Absent where Container inspection is not offered (older servers or non-thread pages). */
+  onAddContainer?: (() => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -195,6 +199,9 @@ export interface RightPanelTabsProps {
   subagentsAvailable?: boolean;
   subagentsStatus?: "approval" | "user_input" | "running" | null | undefined;
   dockerAvailable?: boolean;
+  containerAvailable?: boolean;
+  /** Overrides the default reason while the Container tab is offered but disabled. */
+  containerDisabledReason?: string | null;
   sideChatAvailable?: boolean;
   /** Overrides the default reason while side chats are available but cannot start. */
   sideChatDisabledReason?: string | null;
@@ -227,6 +234,7 @@ const SURFACE_DISABLED_REASONS = {
   subagents: msg("This thread has no subagents yet."),
   sideChat: msg("Side chats start after the first message."),
   docker: msg("This thread's machine does not serve Docker, or this connection may not read it."),
+  container: msg("This thread runs on the host."),
 } as const;
 
 // Closed keepMounted popups must stop blocking shortcuts once their exit transition ends.
@@ -256,7 +264,16 @@ const SURFACE_UNAVAILABLE_HINTS = {
   subagents: msg("No subagents in this thread yet."),
   sideChat: msg("Available after the first message."),
   docker: msg("Available where the thread's machine serves Docker."),
+  container: msg("This thread runs on the host."),
 } as const;
+
+function ContainerLauncherIcon({ className }: { className?: string }) {
+  return (
+    <span className={cn("inline-flex shrink-0 items-center justify-center", className)}>
+      <RunInGlyph state="container" className="h-3.5 w-auto" />
+    </span>
+  );
+}
 
 type TabContextMenuAction =
   | "open-in-main-view"
@@ -385,6 +402,8 @@ function RightPanelEmptyState(props: {
   onAddSideChat?: (() => void) | undefined;
   /** Absent where Docker is not offered. */
   onAddDocker?: (() => void) | undefined;
+  /** Absent where Container inspection is not offered. */
+  onAddContainer?: (() => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -396,6 +415,8 @@ function RightPanelEmptyState(props: {
   sideChatAvailable: boolean;
   sideChatDisabledReason: string | null;
   dockerAvailable: boolean;
+  containerAvailable: boolean;
+  containerDisabledReason: string | null;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -501,6 +522,21 @@ function RightPanelEmptyState(props: {
           },
         ]
       : []),
+    ...(props.onAddContainer
+      ? [
+          {
+            label: msg({ context: "right panel tab, thread container runtime" })`Container`,
+            description: msg("Inspect this thread's container, allowed sites, and folders."),
+            icon: ContainerLauncherIcon,
+            shortcut: "R",
+            available: props.containerAvailable,
+            disabledReason:
+              props.containerDisabledReason ?? messages(SURFACE_UNAVAILABLE_HINTS.container),
+            onPreload: preloadContainerSurface,
+            onClick: props.onAddContainer,
+          },
+        ]
+      : []),
   ] as const;
 
   type SurfaceAction = (typeof actions)[number];
@@ -590,7 +626,7 @@ function RightPanelEmptyState(props: {
           {actions.map((action) =>
             action.available ? (
               <div
-                key={action.label}
+                key={action.shortcut}
                 className="group relative"
                 onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
                 onMouseLeave={() =>
@@ -652,7 +688,7 @@ function RightPanelEmptyState(props: {
               </div>
             ) : (
               <DisabledReasonTooltip
-                key={action.label}
+                key={action.shortcut}
                 reason={action.disabledReason}
                 trigger={
                   <div
@@ -703,6 +739,8 @@ function surfaceTitle(
       return resolve(msg("Subagents"));
     case "docker":
       return resolve(msg("Docker"));
+    case "container":
+      return resolve(msg({ context: "right panel tab, thread container runtime" })`Container`);
     case "issue":
       // A git host numbers its issues; a tracker with keys of its own, such as Linear, names them.
       return /^\d+$/.test(surface.key) ? `#${surface.key}` : surface.key;
@@ -818,6 +856,8 @@ function SurfaceIcon({
       );
     case "docker":
       return <ContainerIcon className="size-3 shrink-0" />;
+    case "container":
+      return <RunInGlyph state="container" className="h-3 w-auto shrink-0" />;
     case "issue":
       return <IssueSurfaceIcon surface={surface} environmentId={environmentId} />;
     case "thread":
@@ -1482,6 +1522,20 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
           },
         ]
       : []),
+    ...(props.onAddContainer
+      ? [
+          {
+            label: msg({ context: "right panel tab, thread container runtime" })`Container`,
+            icon: ContainerLauncherIcon,
+            shortcut: "R",
+            available: props.containerAvailable === true,
+            disabledReason:
+              props.containerDisabledReason ?? messages(SURFACE_DISABLED_REASONS.container),
+            onPreload: preloadContainerSurface,
+            onClick: props.onAddContainer,
+          },
+        ]
+      : []),
   ] as const;
   const canAddSurface = addSurfaceActions.some((action) => action.available);
 
@@ -1895,7 +1949,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                       const Icon = action.icon;
                       if (action.label === "Browser" && action.available) {
                         return (
-                          <MenuSub key={action.label}>
+                          <MenuSub key={action.shortcut}>
                             <MenuSubTrigger
                               className="[&>svg:last-child]:ms-0"
                               aria-keyshortcuts={action.shortcut}
@@ -1935,7 +1989,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                       }
                       return (
                         <SurfaceMenuItem
-                          key={action.label}
+                          key={action.shortcut}
                           available={action.available}
                           disabledReason={action.disabledReason}
                           shortcut={action.shortcut}
@@ -2029,6 +2083,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             onAddSubagents={props.onAddSubagents}
             onAddSideChat={props.onAddSideChat}
             onAddDocker={props.onAddDocker}
+            onAddContainer={props.onAddContainer}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
             diffAvailable={props.diffAvailable}
@@ -2040,6 +2095,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             sideChatAvailable={props.sideChatAvailable === true}
             sideChatDisabledReason={props.sideChatDisabledReason ?? null}
             dockerAvailable={props.dockerAvailable === true}
+            containerAvailable={props.containerAvailable === true}
+            containerDisabledReason={props.containerDisabledReason ?? null}
           />
         ) : (
           props.children

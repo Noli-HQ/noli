@@ -13,6 +13,11 @@ import { InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ApprovalText } from "./ApprovalText";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
+import {
+  ContainerApprovalActions,
+  ContainerApprovalQuestion,
+  ContainerApprovalReadOnlyNotice,
+} from "./ContainerApproval";
 import { DockerApprovalActions, DockerApprovalQuestion } from "./DockerApproval";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 import { TimelineRowCtx } from "./timelineRowContext";
@@ -46,7 +51,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
   const m = useMessages();
   const presentation = APPROVAL_PRESENTATION[approval.requestKind];
   // Noli's own question reads as the app asking: a plain sentence, then what it names.
-  const { pushHooks, docker } = approval;
+  const { pushHooks, docker, container } = approval;
   const label = pushHooks ? PUSH_HOOKS_APPROVAL_LABEL : presentation.label;
   const canRespond = approval.responseCapability === "live";
   return (
@@ -94,6 +99,8 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
       </div>
       {docker ? (
         <DockerApprovalQuestion detail={docker} prompt={approval.detail} thread={threadRef} />
+      ) : container ? (
+        <ContainerApprovalQuestion detail={container} prompt={approval.detail} thread={threadRef} />
       ) : (
         <div className="flex min-w-0 flex-col gap-2 rounded-sm border border-border bg-background px-2.5 py-2 font-chrome">
           {pushHooks ? (
@@ -118,8 +125,19 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         <p className="text-muted-foreground select-text wrap-anywhere">{approval.reason}</p>
       ) : null}
       {approval.responseCapability === "server" ? (
-        // A view without a responder (the guest page) answers nothing, Docker included.
-        docker && threadRef !== null && onRespondToApproval ? (
+        // A view without a responder (the guest page) answers nothing, Docker and Container included.
+        container && threadRef !== null ? (
+          onRespondToApproval ? (
+            <ContainerApprovalActions
+              thread={threadRef}
+              requestId={approval.requestId}
+              detail={container}
+              className="flex min-w-0 flex-wrap items-center justify-end gap-2"
+            />
+          ) : (
+            <ContainerApprovalReadOnlyNotice />
+          )
+        ) : docker && threadRef !== null && onRespondToApproval ? (
           <DockerApprovalActions
             thread={threadRef}
             requestId={approval.requestId}

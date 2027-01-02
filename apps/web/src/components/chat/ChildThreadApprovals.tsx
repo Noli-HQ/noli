@@ -19,6 +19,8 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { ApprovalText } from "./ApprovalText";
 import { InlineButton } from "../ui/button";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
+import { ContainerApprovalActions, ContainerApprovalQuestion } from "./ContainerApproval";
+import { DockerApprovalActions, DockerApprovalQuestion } from "./DockerApproval";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 
 function ChildApproval({
@@ -35,6 +37,9 @@ function ChildApproval({
   const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { approval } = entry;
+  const isServerContainer =
+    approval.container !== undefined && approval.responseCapability === "server";
+  const isServerDocker = approval.docker !== undefined && approval.responseCapability === "server";
   const childLink = (
     <InlineButton onClick={() => onOpenThread(entry.thread.threadId, entry.thread.environmentId)}>
       {entry.title}
@@ -50,7 +55,19 @@ function ChildApproval({
           Approval needed from <Var>{childLink}</Var>
         </T>
       </p>
-      {approval.pushHooks ? (
+      {approval.container ? (
+        <ContainerApprovalQuestion
+          detail={approval.container}
+          prompt={approval.detail}
+          thread={entry.thread}
+        />
+      ) : approval.docker ? (
+        <DockerApprovalQuestion
+          detail={approval.docker}
+          prompt={approval.detail}
+          thread={entry.thread}
+        />
+      ) : approval.pushHooks ? (
         <>
           <p className="mb-1">{messages(PUSH_HOOKS_APPROVAL_QUESTION)}</p>
           <PushHooksApprovalDetails pushHooks={approval.pushHooks} />
@@ -59,7 +76,7 @@ function ChildApproval({
         <ApprovalText text={approval.detail || approval.requestKind} />
       )}
       {approval.appName ? <p className="mt-2 text-muted-foreground">{approval.appName}</p> : null}
-      {approval.responseCapability !== "live" ? (
+      {!isServerContainer && !isServerDocker && approval.responseCapability !== "live" ? (
         <p className="mt-2 text-warning">
           <T>Provider process is gone. Interrupt or restart the child thread to respond.</T>
         </p>
@@ -70,35 +87,55 @@ function ChildApproval({
           {fullAccessOverrideExplanation(approval.fullAccessOverride, messages)}
         </p>
       ) : null}
-      <div className="mt-2 flex flex-wrap gap-2">
-        <ComposerPendingApprovalActions
-          environmentId={entry.thread.environmentId}
-          requestId={approval.requestId}
-          isResponding={responding}
-          canRespond={approval.responseCapability === "live"}
-          disabled={!canRespond}
-          options={approval.options}
-          onRespondToApproval={async (requestId, decision) => {
-            if (!canRespond || responding) return;
-            setResponding(true);
-            setError(null);
-            const result = await respond({
-              environmentId: entry.thread.environmentId,
-              input: { threadId: entry.thread.threadId, requestId, decision },
-            });
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-              const failure = squashAtomCommandFailure(result);
-              setError(
-                failure instanceof Error
-                  ? failure.message
-                  : gt`Failed to submit approval decision.`,
-              );
-            }
-            setResponding(false);
-            return result;
-          }}
-        />
-      </div>
+      {isServerContainer && approval.container ? (
+        <div className="mt-2 flex flex-col gap-2">
+          <ContainerApprovalActions
+            thread={entry.thread}
+            requestId={approval.requestId}
+            detail={approval.container}
+            className="flex min-w-0 flex-wrap items-center justify-end gap-2"
+          />
+        </div>
+      ) : isServerDocker && approval.docker ? (
+        <div className="mt-2 flex flex-col gap-2">
+          <DockerApprovalActions
+            thread={entry.thread}
+            requestId={approval.requestId}
+            detail={approval.docker}
+            className="flex min-w-0 flex-wrap items-center justify-end gap-2"
+          />
+        </div>
+      ) : (
+        <div className="mt-2 flex flex-wrap gap-2">
+          <ComposerPendingApprovalActions
+            environmentId={entry.thread.environmentId}
+            requestId={approval.requestId}
+            isResponding={responding}
+            canRespond={approval.responseCapability === "live"}
+            disabled={!canRespond}
+            options={approval.options}
+            onRespondToApproval={async (requestId, decision) => {
+              if (!canRespond || responding) return;
+              setResponding(true);
+              setError(null);
+              const result = await respond({
+                environmentId: entry.thread.environmentId,
+                input: { threadId: entry.thread.threadId, requestId, decision },
+              });
+              if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+                const failure = squashAtomCommandFailure(result);
+                setError(
+                  failure instanceof Error
+                    ? failure.message
+                    : gt`Failed to submit approval decision.`,
+                );
+              }
+              setResponding(false);
+              return result;
+            }}
+          />
+        </div>
+      )}
       {error !== null ? (
         <p role="alert" className="mt-2 text-destructive">
           {error}
