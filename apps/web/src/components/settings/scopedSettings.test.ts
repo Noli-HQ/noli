@@ -1039,3 +1039,58 @@ describe("model selection patches at project scope", () => {
     });
   });
 });
+
+describe("containerPreferences sparse nested overrides", () => {
+  it("merges partial limits without clobbering sibling fields and resets individual nested fields", () => {
+    const customized = environment("Server", {
+      settings: {
+        projectSettingsOverrides: {
+          [projectId]: {
+            containerPreferences: {
+              limits: { cpuCores: 8 },
+              archivedRetention: "90d",
+            },
+          },
+        },
+      },
+    });
+
+    const addMemory = planScopedSettingsPatch(checkout, [laptop, customized], {
+      containerPreferences: { limits: { memoryGb: 16 } },
+    });
+    expect(addMemory.serverWrites[0]?.patch).toEqual({
+      projectSettingsOverrides: {
+        [projectId]: {
+          containerPreferences: {
+            archivedRetention: "90d",
+            limits: { cpuCores: 8, memoryGb: 16 },
+          },
+        },
+      },
+    });
+
+    // Sparse override only reports changed fields for listProjectOverrides.
+    expect(listProjectOverrides([customized], ["containerPreferences"], "limits.cpuCores")).toEqual(
+      [{ environmentId: server.environmentId, projectId }],
+    );
+    expect(listProjectOverrides([customized], ["containerPreferences"], "limits.memoryGb")).toEqual(
+      [],
+    );
+
+    // Resetting one nested limit keeps archivedRetention and removes empty limits object.
+    expect(
+      planScopedSettingsClear(
+        checkout,
+        [laptop, customized],
+        ["containerPreferences"],
+        "limits.cpuCores",
+      ).serverWrites[0]?.patch,
+    ).toEqual({
+      projectSettingsOverrides: {
+        [projectId]: {
+          containerPreferences: { archivedRetention: "90d" },
+        },
+      },
+    });
+  });
+});

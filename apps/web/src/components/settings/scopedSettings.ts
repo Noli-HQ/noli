@@ -1,5 +1,6 @@
 import { errorDisplayMessage } from "@noli/client-runtime/errors";
 import type { EnvironmentId, ProjectId } from "@noli/contracts/baseSchemas";
+import type { ContainerPreferencesPatch } from "@noli/contracts/containers";
 import {
   FLEET_POLICY_DOMAIN,
   FLEET_PORTABLE_SETTINGS,
@@ -468,6 +469,30 @@ export function planScopedSettingsPatch(
                       : { mode: "off" };
                   continue;
                 }
+                if (
+                  key === "containerPreferences" &&
+                  serverPatch.containerPreferences !== undefined
+                ) {
+                  const existingOverride = current.containerPreferences;
+                  const patchLimits = serverPatch.containerPreferences.limits;
+                  const mergedLimits =
+                    patchLimits === undefined
+                      ? existingOverride?.limits
+                      : { ...existingOverride?.limits, ...patchLimits };
+                  const merged: ContainerPreferencesPatch = {
+                    ...(existingOverride?.archivedRetention !== undefined
+                      ? { archivedRetention: existingOverride.archivedRetention }
+                      : {}),
+                    ...(serverPatch.containerPreferences.archivedRetention !== undefined
+                      ? { archivedRetention: serverPatch.containerPreferences.archivedRetention }
+                      : {}),
+                    ...(mergedLimits !== undefined && Object.keys(mergedLimits).length > 0
+                      ? { limits: mergedLimits }
+                      : {}),
+                  };
+                  next[key] = merged;
+                  continue;
+                }
                 // Inherit sends null; remove overrides whose keys cannot store null.
                 if (
                   value === null &&
@@ -588,13 +613,79 @@ export function planScopedSettingsPatch(
 /** The fields of an object setting a row edits: one, or several (the rest belong to other rows). */
 export type SettingField = string | readonly string[];
 
+function readNestedField(
+  value: unknown,
+  path: string,
+): { readonly present: boolean; readonly value: unknown } {
+  if (!isPlainObject(value)) return { present: false, value: undefined };
+  if (!path.includes(".")) {
+    return Object.hasOwn(value, path)
+      ? { present: true, value: value[path] }
+      : { present: false, value: undefined };
+  }
+  let current: unknown = value;
+  for (const segment of path.split(".")) {
+    if (!isPlainObject(current) || !Object.hasOwn(current, segment)) {
+      return { present: false, value: undefined };
+    }
+    current = current[segment];
+  }
+  return { present: true, value: current };
+}
+
+function assignNestedField(target: Record<string, unknown>, path: string, value: unknown): void {
+  const segments = path.split(".");
+  let cursor = target;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index]!;
+    const existing = cursor[segment];
+    if (isPlainObject(existing)) {
+      cursor[segment] = { ...existing };
+    } else {
+      cursor[segment] = {};
+    }
+    cursor = cursor[segment] as Record<string, unknown>;
+  }
+  cursor[segments.at(-1)!] = value;
+}
+
 /** A row's part of an object setting value; any other value comes back as is. */
 export function pickSettingField(value: unknown, field: SettingField | undefined): unknown {
   if (field === undefined || typeof value !== "object" || value === null) return value;
-  const record = value as Record<string, unknown>;
-  return typeof field === "string"
-    ? record[field]
-    : Object.fromEntries(field.map((name) => [name, record[name]]));
+  if (typeof field === "string") {
+    return readNestedField(value, field).value;
+  }
+  const picked: Record<string, unknown> = {};
+  for (const name of field) {
+    assignNestedField(picked, name, readNestedField(value, name).value);
+  }
+  return picked;
+}
+
+function clearContainerPreferencesField(
+  override: ContainerPreferencesPatch,
+  names: readonly string[],
+): ContainerPreferencesPatch | undefined {
+  let archivedRetention = override.archivedRetention;
+  let limits = override.limits === undefined ? undefined : { ...override.limits };
+  for (const name of names) {
+    if (name === "archivedRetention") {
+      archivedRetention = undefined;
+    } else if (name === "limits") {
+      limits = undefined;
+    } else if (name.startsWith("limits.") && limits !== undefined) {
+      const subkey = name.slice("limits.".length) as keyof NonNullable<
+        ContainerPreferencesPatch["limits"]
+      >;
+      const { [subkey]: _removed, ...rest } = limits;
+      limits = Object.keys(rest).length > 0 ? rest : undefined;
+    }
+  }
+  const next: ContainerPreferencesPatch = {
+    ...(archivedRetention !== undefined ? { archivedRetention } : {}),
+    ...(limits !== undefined ? { limits } : {}),
+  };
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 /** A row that edits fields of an object setting resets only those fields, keeping the rest of the override. */
@@ -612,13 +703,22 @@ function clearProjectOverrideField(
   const next: Record<string, unknown> = { ...current };
   for (const key of keys) {
     const override = next[key];
+    if (key === "containerPreferences" && isPlainObject(override)) {
+      const remaining = clearContainerPreferencesField(
+        override as ContainerPreferencesPatch,
+        names,
+      );
+      if (remaining !== undefined) next[key] = remaining;
+      else delete next[key];
+      continue;
+    }
     const inherited: unknown = settings[key];
     if (
       typeof override === "object" &&
       override !== null &&
       typeof inherited === "object" &&
       inherited !== null &&
-      names.every((name) => Object.hasOwn(inherited, name))
+      names.every((name) => readNestedField(inherited, name).present)
     ) {
       const kept = { ...override, ...(pickSettingField(inherited, names) as object) };
       if (!Equal.equals(kept, inherited)) {
@@ -671,6 +771,15 @@ export function overrideChangesField(
   field: SettingField | undefined,
 ): boolean {
   if (field === undefined) return true;
+  if (isPlainObject(override)) {
+    const names = typeof field === "string" ? [field] : field;
+    return names.some((name) => {
+      const candidate = readNestedField(override, name);
+      return (
+        candidate.present && !Equal.equals(candidate.value, readNestedField(inherited, name).value)
+      );
+    });
+  }
   return !Equal.equals(pickSettingField(override, field), pickSettingField(inherited, field));
 }
 

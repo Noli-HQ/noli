@@ -10,6 +10,8 @@ import {
   ATTENTION_MOTION_MS,
   LIVE_TOOL_SCAN,
   STREAM_CURSOR,
+  WALL_OPEN_MS,
+  WALL_OPEN_STEPS,
 } from "@noli/shared/brand/glyphs";
 import {
   COST_SETTLING_DIM_DELAY_MS,
@@ -253,5 +255,22 @@ describe("live tool scan", () => {
       `live-tool-shine ${seconds(LIVE_TOOL_SCAN.durationMs)} steps(${LIVE_TOOL_SCAN.steps}) infinite`,
     );
     expect(declarations["animation-play-state"]).toBe(visiblePlayState);
+  });
+});
+
+describe("container wall bridge open", () => {
+  it("opens in WALL_OPEN_STEPS discrete steps over WALL_OPEN_MS and stills under reduced motion", () => {
+    expect(all['[data-wall-bridge="opening"]']).toEqual({
+      animation: `wall-open ${WALL_OPEN_MS}ms steps(${WALL_OPEN_STEPS}, end) both`,
+      "animation-play-state": visiblePlayState,
+    });
+    expect(keyframes("wall-open")).toEqual([
+      { offset: 0, "clip-path": "inset(0 50% 0 50%)" },
+      { offset: 1, "clip-path": "inset(0 0% 0 0%)" },
+    ]);
+    expect(reduced['[data-wall-bridge="opening"]']).toEqual({
+      animation: "none",
+      "clip-path": "none",
+    });
   });
 });

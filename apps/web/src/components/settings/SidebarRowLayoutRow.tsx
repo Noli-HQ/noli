@@ -23,7 +23,9 @@ import {
   TypeIcon,
 } from "lucide-react";
 import { GhostIcon } from "../brand/GhostIcon";
+import { RunInGlyph } from "../motion/BrailleGlyph";
 import {
+  type ComponentType,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
@@ -848,11 +850,19 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
   );
 }
 
-const ITEM_ICONS: Record<Exclude<SidebarRowItemId, "spacer">, typeof TypeIcon> = {
+function RunInItemIcon({ className }: { className?: string }) {
+  return <RunInGlyph state="host" className={className} />;
+}
+
+const ITEM_ICONS: Record<
+  Exclude<SidebarRowItemId, "spacer">,
+  ComponentType<{ className?: string; "aria-hidden"?: boolean }>
+> = {
   title: TypeIcon,
   projectIcon: SquareDashedIcon,
   projectName: FolderIcon,
   environment: LaptopIcon,
+  runIn: RunInItemIcon,
   branch: GitBranchIcon,
   terminals: TerminalIcon,
   subagents: GhostIcon,

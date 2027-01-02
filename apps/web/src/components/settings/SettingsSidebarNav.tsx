@@ -40,6 +40,7 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { MeshIcon } from "../MeshIcon";
+import { RunInGlyph } from "../motion/BrailleGlyph";
 import { Button } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { PickerRowContent } from "../ui/picker-row-content";
@@ -65,6 +66,7 @@ import {
 } from "./settingsSearch";
 import {
   useAvailableSettingsSearchItems,
+  useHasContainersEnvironment,
   useHasDockerEnvironment,
   useHasMcpGatewayEnvironment,
   useHasSecretProvidersEnvironment,
@@ -83,6 +85,10 @@ const SnapShotIcon = createLucideIcon("snap-shot", [
   ["rect", { width: "10", height: "8", x: "7", y: "8", rx: "2", key: "window" }],
   ["circle", { cx: "12", cy: "12", r: "1.5", key: "lens" }],
 ]);
+
+function ContainersNavIcon({ className }: { className?: string }) {
+  return <RunInGlyph state="container" className={className} />;
+}
 
 const SETTINGS_SECTION_ICONS: Readonly<
   Record<SettingsPath, ComponentType<{ className?: string }>>
@@ -103,6 +109,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/browser": GlobeIcon,
   "/settings/devices": SmartphoneIcon,
   "/settings/docker": ContainerIcon,
+  "/settings/containers": ContainersNavIcon,
   "/settings/scheduled-tasks": CalendarClockIcon,
   "/settings/source-control": GitBranchIcon,
   "/settings/worktrees": FolderTreeIcon,
@@ -156,6 +163,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     useHasMcpGatewayEnvironment(),
     useHasDockerEnvironment(),
     friendsEnabled,
+    useHasContainersEnvironment(),
   );
   const results = searchSettings(query, searchableItems, m);
   const hasResults = results.length > 0;

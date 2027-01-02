@@ -124,6 +124,29 @@ describe("searchSettings", () => {
     }
   });
 
+  it("shows the Containers page, nav, and keybindings only when a connected machine supports containers", () => {
+    for (const enabled of [false, true]) {
+      const navPaths = settingsNavGroups(false, false, false, false, enabled).flatMap(
+        (group) => group.paths,
+      );
+      const searchItems = searchSettings(
+        "container",
+        filterAvailableSettingsSearchItems({
+          hasEnvironment: true,
+          hasProviderSettingsEnvironment: true,
+          canManageLocalBackend: false,
+          isWslSettingsRowVisible: false,
+          hasThreadAutoSettlement: false,
+          hasContainersEnvironment: enabled,
+        }),
+      );
+      const searchPaths = searchItems.map((item) => item.to);
+      expect(navPaths.includes("/settings/containers")).toBe(enabled);
+      expect(searchPaths.includes("/settings/containers")).toBe(enabled);
+      expect(searchItems.some((item) => item.id === "keybinding-container.restart")).toBe(enabled);
+    }
+  });
+
   it("shows Friends in nav, search, and keybindings only when toggled on in Labs", () => {
     for (const enabled of [false, true]) {
       const navPaths = settingsNavGroups(false, false, false, enabled).flatMap(

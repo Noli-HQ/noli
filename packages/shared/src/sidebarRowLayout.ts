@@ -7,6 +7,7 @@ const SIDEBAR_ROW_ITEM_IDS = [
   "projectIcon",
   "projectName",
   "environment",
+  "runIn",
   "branch",
   "terminals",
   "pullRequest",
@@ -51,6 +52,7 @@ export const DEFAULT_STORED_SIDEBAR_ROW_LAYOUT: DefaultStoredSidebarRowLayout = 
   middle: ["title"],
   bottom: [
     "environment:wide",
+    "runIn",
     "spacer",
     "terminals",
     "subagents",
@@ -106,16 +108,21 @@ export function sidebarRowLayoutProblem(layout: StoredSidebarRowLayout): string 
       placed.add(id);
     }
   }
-  const missing = SIDEBAR_ROW_ITEM_IDS.filter((id) => id !== "spacer" && !placed.has(id));
+  // `runIn` stays optional in agent validation until PR UI-3 activates container rendering.
+  const missing = SIDEBAR_ROW_ITEM_IDS.filter(
+    (id) => id !== "spacer" && id !== "runIn" && !placed.has(id),
+  );
   return missing.length > 0
     ? `Place every item. Missing: ${missing.join(", ")}. Put ones to hide in "hidden".`
     : null;
 }
 
+const GUIDE_SIDEBAR_ROW_ITEM_IDS = SIDEBAR_ROW_ITEM_IDS.filter((id) => id !== "runIn");
+
 /** What an agent needs to arrange sidebar thread rows. `noli_theme_read` returns it. */
 export const SIDEBAR_ROW_LAYOUT_GUIDE = [
   "Sidebar rows: `sidebarRowLayout` arranges each thread row in the sidebar and the mobile thread list. `noli_theme_read` returns the layout last set here, or the stock layout; a device's own edits may differ.",
-  `Lines: top, middle, bottom, and hidden. List each line's items left to right. Items: ${SIDEBAR_ROW_ITEM_IDS.join(", ")}.`,
+  `Lines: top, middle, bottom, and hidden. List each line's items left to right. Items: ${GUIDE_SIDEBAR_ROW_ITEM_IDS.join(", ")}.`,
   "Place every item once, except spacer, which may repeat and fills free space. The title cannot be hidden.",
   'Forms: write "id:form". environment and branch take wide (icon and name) or compact (icon only). title takes truncate (one line) or wrap.',
   '`keep: ["middle", "bottom"]` gives every row the same height. Without it, a line with nothing to show for a thread folds away.',

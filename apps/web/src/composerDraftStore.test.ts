@@ -816,7 +816,7 @@ describe("composerDraftStore context persistence", () => {
       const key = scopedThreadKey(threadRef);
       const otherRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("no-picture"));
       const older = JSON.stringify({
-        version: 9,
+        version: 10,
         state: {
           draftsByThreadKey: { [key]: { prompt: "older", attachments: [image] } },
           draftThreadsByThreadKey: {},
@@ -2330,5 +2330,218 @@ describe("composerDraftStore checkout pull request", () => {
     liveBranchSync("main");
 
     expect(toLink()).toBeNull();
+  });
+});
+
+describe("composerDraftStore executionTarget and machine-switch guard", () => {
+  const projectA = scopeProjectRef(TEST_ENVIRONMENT_ID, ProjectId.make("project-container-a"));
+  const projectB = scopeProjectRef(
+    EnvironmentId.make("env-remote-no-containers"),
+    ProjectId.make("project-container-b"),
+  );
+  const threadId = ThreadId.make("thread-container-draft");
+  const draftId = DraftId.make("draft-container");
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  const store = () => useComposerDraftStore.getState();
+
+  it("coerces Container drafts to worktree mode and restores previous Host mode on toggle back", () => {
+    store().setProjectDraftThreadId(projectA, draftId, { threadId, envMode: "local" });
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "container",
+      executionTargetExplicit: true,
+    });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+      worktreePath: null,
+    });
+
+    // Attempting to switch back to local while in container stays coerced to worktree.
+    store().setDraftThreadContext(draftId, { envMode: "local" });
+    expect(store().getDraftSession(draftId)?.envMode).toBe("worktree");
+
+    // Switching back to Host restores the previous local mode.
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "host",
+      executionTargetExplicit: true,
+    });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      executionTarget: "host",
+      executionTargetExplicit: true,
+      envMode: "local",
+    });
+  });
+
+  it("preserves explicit Container choice across machine switches while resetting inherited ones", () => {
+    // Explicit Container choice survives switching to another machine.
+    store().setProjectDraftThreadId(projectA, draftId, {
+      threadId,
+      executionTarget: "container",
+      executionTargetExplicit: true,
+    });
+    store().setDraftThreadContext(draftId, { projectRef: projectB });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      environmentId: projectB.environmentId,
+      projectId: projectB.projectId,
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+    });
+
+    // Inherited (non-explicit) Container clears on machine switch so the new machine default applies.
+    const inheritedDraft = DraftId.make("draft-container-inherited");
+    store().setProjectDraftThreadId(projectA, inheritedDraft, {
+      threadId: ThreadId.make("thread-container-inherited"),
+      executionTarget: "container",
+      executionTargetExplicit: false,
+    });
+    store().setDraftThreadContext(inheritedDraft, { projectRef: projectB });
+    expect(store().getDraftSession(inheritedDraft)?.executionTarget).toBeUndefined();
+    expect(store().getDraftSession(inheritedDraft)?.executionTargetExplicit).toBeUndefined();
+  });
+
+  it("omits in-memory previousHostEnvMode from persisted storage while preserving executionTarget", () => {
+    store().setProjectDraftThreadId(projectA, draftId, { threadId, envMode: "local" });
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "container",
+      executionTargetExplicit: true,
+    });
+    const persisted = partializeComposerDraftStoreState(store());
+    const saved = persisted.draftThreadsByThreadKey[draftId];
+    expect(saved).toMatchObject({
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+    });
+    expect(saved && "previousHostEnvMode" in saved).toBe(false);
+  });
+
+  it("coerces container worktreePath to null and restores explicit-Local Host mode on toggle back", () => {
+    store().setProjectDraftThreadId(projectA, draftId, {
+      threadId,
+      envMode: "local",
+      workspaceExplicit: true,
+    });
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      worktreePath: "/tmp/existing-worktree",
+    });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      executionTarget: "container",
+      envMode: "worktree",
+      worktreePath: null,
+    });
+
+    // Toggling back to Host restores explicit Local mode from previousHostEnvMode.
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "host",
+      executionTargetExplicit: true,
+    });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      executionTarget: "host",
+      envMode: "local",
+    });
+  });
+
+  it("migrates v9 persisted drafts cleanly to v10 and normalizes container worktreePath & explicit flag", () => {
+    const migrate = useComposerDraftStore.persist.getOptions().migrate!;
+    const merge = useComposerDraftStore.persist.getOptions().merge!;
+    const v9DraftId = DraftId.make("draft-v9-local");
+    const v9State = {
+      draftsByThreadKey: {
+        [v9DraftId]: {
+          prompt: "hello from v9",
+          attachments: [],
+        },
+      },
+      draftThreadsByThreadKey: {
+        [v9DraftId]: {
+          threadId: ThreadId.make("thread-v9-local"),
+          environmentId: TEST_ENVIRONMENT_ID,
+          projectId: projectA.projectId,
+          logicalProjectKey: scopedProjectKey(projectA),
+          createdAt: "2026-12-01T00:00:00.000Z",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "main",
+          worktreePath: null,
+          envMode: "local",
+          startFromOrigin: false,
+          workspaceExplicit: true,
+        },
+      },
+      logicalProjectDraftThreadKeyByLogicalProjectKey: {
+        [scopedProjectKey(projectA)]: v9DraftId,
+      },
+    };
+
+    const migrated = migrate(v9State, 9);
+    const hydrated = merge(migrated, useComposerDraftStore.getInitialState());
+    expect(hydrated.draftsByThreadKey[v9DraftId]?.prompt).toBe("hello from v9");
+    expect(hydrated.draftThreadsByThreadKey[v9DraftId]).toMatchObject({
+      envMode: "local",
+      worktreePath: null,
+      workspaceExplicit: true,
+    });
+    expect(hydrated.draftThreadsByThreadKey[v9DraftId]?.executionTarget).toBeUndefined();
+    expect(hydrated.draftThreadsByThreadKey[v9DraftId]?.executionTargetExplicit).toBeUndefined();
+
+    // Persisted container drafts with a non-null worktreePath coerce to null, and invalid
+    // executionTarget strips executionTargetExplicit.
+    const containerDraftId = DraftId.make("draft-v10-container");
+    const invalidDraftId = DraftId.make("draft-v10-invalid");
+    const normalized = merge(
+      {
+        draftsByThreadKey: {},
+        draftThreadsByThreadKey: {
+          [containerDraftId]: {
+            threadId: ThreadId.make("thread-v10-container"),
+            environmentId: TEST_ENVIRONMENT_ID,
+            projectId: projectA.projectId,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: "/stale/existing-worktree",
+            envMode: "local",
+            startFromOrigin: false,
+            executionTarget: "container",
+            executionTargetExplicit: true,
+          },
+          [invalidDraftId]: {
+            threadId: ThreadId.make("thread-v10-invalid"),
+            environmentId: TEST_ENVIRONMENT_ID,
+            projectId: projectA.projectId,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            envMode: "local",
+            startFromOrigin: false,
+            executionTarget: "bogus",
+            executionTargetExplicit: true,
+          },
+        },
+        logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+      },
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(normalized.draftThreadsByThreadKey[containerDraftId]).toMatchObject({
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+      worktreePath: null,
+    });
+    expect(normalized.draftThreadsByThreadKey[invalidDraftId]?.executionTarget).toBeUndefined();
+    expect(
+      normalized.draftThreadsByThreadKey[invalidDraftId]?.executionTargetExplicit,
+    ).toBeUndefined();
   });
 });

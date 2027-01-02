@@ -6,6 +6,7 @@ import {
   moveSidebarRowToken,
   newestAgentSidebarRowLayout,
   resolveSidebarRowLayout,
+  resolveSidebarRowLines,
   setSidebarRowLineKept,
   setSidebarRowTokenForm,
   SIDEBAR_ROW_ITEMS,
@@ -35,6 +36,66 @@ describe("stored thread row layouts", () => {
     expect(layout.hidden.map((token) => token.id)).not.toContain("title");
     expect(layout.keepLines).toEqual([]);
     expect(resolveSidebarRowLayout(storedSidebarRowLayout(layout))).toEqual(layout);
+  });
+
+  it("preserves pre-runIn custom stored layouts while appending runIn onto its default line", () => {
+    const customPreRunIn = {
+      top: ["title:wrap", "spacer", "time"],
+      middle: ["projectIcon", "projectName", "branch:compact"],
+      bottom: ["environment:compact", "spacer", "pullRequest", "issues", "agents"],
+      hidden: ["terminals", "subagents"],
+      keep: ["middle", "bottom"],
+    };
+
+    const resolved = resolveSidebarRowLayout(customPreRunIn);
+    expect(ids(resolved.top)).toEqual(["title", "spacer", "time"]);
+    expect(resolved.top[0]?.form).toBe("wrap");
+    expect(ids(resolved.middle)).toEqual(["projectIcon", "projectName", "branch"]);
+    expect(resolved.middle[2]?.form).toBe("compact");
+    expect(ids(resolved.bottom)).toEqual([
+      "environment",
+      "spacer",
+      "pullRequest",
+      "issues",
+      "agents",
+      "runIn",
+    ]);
+    expect(resolved.bottom[0]?.form).toBe("compact");
+    expect(ids(resolved.hidden)).toEqual(["terminals", "subagents"]);
+    expect(resolved.keepLines).toEqual(["middle", "bottom"]);
+  });
+
+  it("places unmentioned runIn in hidden when a custom layout leaves bottom empty", () => {
+    const titleOnlyFixedHeight = {
+      top: [],
+      middle: ["title"],
+      bottom: [],
+      hidden: [
+        "projectIcon",
+        "projectName",
+        "branch",
+        "agents",
+        "environment",
+        "terminals",
+        "subagents",
+        "pullRequest",
+        "issues",
+      ],
+      keep: ["middle", "bottom"],
+    };
+
+    const resolved = resolveSidebarRowLayout(titleOnlyFixedHeight);
+    expect(ids(resolved.bottom)).toEqual([]);
+    expect(ids(resolved.hidden)).toContain("runIn");
+
+    const lines = resolveSidebarRowLines({
+      lines: { top: resolved.top, middle: resolved.middle, bottom: resolved.bottom },
+      titleLine: "middle",
+      keepLines: resolved.keepLines,
+      hasContent: (token) => token.id === "title" || token.id === "time",
+    });
+    expect(lines.bottom).toBeNull();
+    expect(resolveSidebarRowLayout(storedSidebarRowLayout(resolved))).toEqual(resolved);
   });
 });
 

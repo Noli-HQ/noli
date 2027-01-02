@@ -128,4 +128,72 @@ describe("settingInheritanceLayers", () => {
       ["built-in", true],
     ]);
   });
+
+  it("formats containerPreferences archivedRetention and limits fields with localized labels", () => {
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      containerPreferences: {
+        limits: { cpuCores: 8, memoryGb: 16, pidsLimit: 1024 },
+        archivedRetention: "keep" as const,
+      },
+    };
+    const target = {
+      environmentId,
+      label: "Laptop",
+      projectId: null,
+      ...resolveProjectSettings(settings, null),
+    };
+
+    expect(
+      settingInheritanceLayers(
+        target,
+        settings,
+        "containerPreferences",
+        undefined,
+        "archivedRetention",
+      ).map((layer) => [layer.key, layer.value]),
+    ).toEqual([
+      ["environment", "Keep"],
+      ["built-in", "Delete after 30 days"],
+    ]);
+
+    expect(
+      settingInheritanceLayers(
+        target,
+        settings,
+        "containerPreferences",
+        undefined,
+        "limits.cpuCores",
+      ).map((layer) => [layer.key, layer.value]),
+    ).toEqual([
+      ["environment", "8 cores"],
+      ["built-in", "4 cores"],
+    ]);
+
+    expect(
+      settingInheritanceLayers(
+        target,
+        settings,
+        "containerPreferences",
+        undefined,
+        "limits.memoryGb",
+      ).map((layer) => [layer.key, layer.value]),
+    ).toEqual([
+      ["environment", "16 GB"],
+      ["built-in", "4 GB"],
+    ]);
+
+    expect(
+      settingInheritanceLayers(
+        target,
+        settings,
+        "containerPreferences",
+        undefined,
+        "limits.pidsLimit",
+      ).map((layer) => [layer.key, layer.value]),
+    ).toEqual([
+      ["environment", "1024 processes"],
+      ["built-in", "512 processes"],
+    ]);
+  });
 });

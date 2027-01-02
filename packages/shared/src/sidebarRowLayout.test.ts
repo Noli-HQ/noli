@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { DEFAULT_STORED_SIDEBAR_ROW_LAYOUT, sidebarRowLayoutProblem } from "./sidebarRowLayout.ts";
+import {
+  DEFAULT_STORED_SIDEBAR_ROW_LAYOUT,
+  SIDEBAR_ROW_LAYOUT_GUIDE,
+  sidebarRowLayoutProblem,
+} from "./sidebarRowLayout.ts";
 
 describe("sidebarRowLayoutProblem", () => {
   it.each([
@@ -13,5 +17,28 @@ describe("sidebarRowLayoutProblem", () => {
     [{ ...DEFAULT_STORED_SIDEBAR_ROW_LAYOUT, middle: Array(7).fill("spacer") }, "at most 6"],
   ])("refuses %j", (layout, problem) => {
     expect(sidebarRowLayoutProblem(layout)).toContain(problem);
+  });
+
+  it("accepts pre-runIn layouts with an empty bottom line and omits runIn from the guide", () => {
+    expect(
+      sidebarRowLayoutProblem({
+        top: ["time"],
+        middle: ["title"],
+        bottom: [],
+        hidden: [
+          "projectIcon",
+          "projectName",
+          "branch",
+          "agents",
+          "environment",
+          "terminals",
+          "subagents",
+          "pullRequest",
+          "issues",
+        ],
+        keep: ["middle", "bottom"],
+      }),
+    ).toBeNull();
+    expect(SIDEBAR_ROW_LAYOUT_GUIDE).not.toContain("runIn");
   });
 });

@@ -4,10 +4,13 @@ import "~/brand/motion.css";
 import {
   BRAILLE_CELL,
   BRAILLE_DOTS,
+  BRAILLE_PAIR_CELL,
+  BRAILLE_PAIR_UNLIT_DOTS,
   ICON_DOT_RADIUS,
   brailleDots,
+  brailleMultiCellDots,
 } from "@noli/shared/brand/braille";
-import { IDLE_PAIR } from "@noli/shared/brand/glyphs";
+import { IDLE_PAIR, RUN_IN_GLYPHS, type RunInGlyphName } from "@noli/shared/brand/glyphs";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 
 type SvgProps = Omit<React.ComponentPropsWithoutRef<"svg">, "children">;
@@ -81,6 +84,63 @@ export function IdlePair({
         const { cx, cy } = BRAILLE_DOTS.find((entry) => entry.dot === dot)!;
         return <circle key={dot} cx={cx} cy={cy} r={dotRadius * scale} opacity={opacity} />;
       })}
+    </svg>
+  );
+}
+
+/** Two-cell 20×18 execution-target glyph (`container`, `host`, or `needsRebuild`). */
+export function RunInGlyph({
+  state,
+  dotRadius = ICON_DOT_RADIUS,
+  unlit = false,
+  halo = false,
+  ...props
+}: SvgProps & {
+  state: RunInGlyphName;
+  dotRadius?: number;
+  unlit?: boolean;
+  halo?: boolean;
+}) {
+  const lit = brailleMultiCellDots(RUN_IN_GLYPHS[state]);
+  const litKeys = new Set(lit.map(({ cell, dot }) => `${cell}:${dot}`));
+  return (
+    <svg
+      viewBox={BRAILLE_PAIR_CELL.viewBox}
+      width={BRAILLE_PAIR_CELL.width}
+      height={BRAILLE_PAIR_CELL.height}
+      fill="currentColor"
+      overflow="visible"
+      aria-hidden
+      data-run-in-glyph={state}
+      {...props}
+    >
+      {unlit
+        ? BRAILLE_PAIR_UNLIT_DOTS.filter(({ cell, dot }) => !litKeys.has(`${cell}:${dot}`)).map(
+            ({ cell, dot, cx, cy }) => (
+              <circle
+                key={`u${cell}:${dot}`}
+                cx={cx}
+                cy={cy}
+                r={dotRadius}
+                fill="var(--instrument-unlit)"
+              />
+            ),
+          )
+        : null}
+      {halo
+        ? lit.map(({ cell, dot, cx, cy }) => (
+            <circle
+              key={`h${cell}:${dot}`}
+              cx={cx}
+              cy={cy}
+              r={dotRadius * 1.9}
+              data-braille-halo=""
+            />
+          ))
+        : null}
+      {lit.map(({ cell, dot, cx, cy }) => (
+        <circle key={`${cell}:${dot}`} cx={cx} cy={cy} r={dotRadius} />
+      ))}
     </svg>
   );
 }

@@ -13,6 +13,14 @@ export const BRAILLE_CELL = {
   radius: 1.35,
 } as const;
 
+/** Two side-by-side braille cells on a 20×18 box, used by `RUN_IN_GLYPHS`. */
+export const BRAILLE_PAIR_CELL = {
+  viewBox: "0 0 20 18",
+  width: 20,
+  height: 18,
+  cells: 2,
+} as const;
+
 /** Dot radius for glyphs drawn 15px tall and up, where `BRAILLE_CELL.radius` reads as dust. */
 export const ICON_DOT_RADIUS = 1.75;
 
@@ -22,6 +30,11 @@ export interface BrailleDot {
   readonly cx: number;
   readonly cy: number;
   readonly r: number;
+}
+
+export interface BrailleCellDot extends BrailleDot {
+  /** Zero-based cell index within a multi-cell braille pattern. */
+  readonly cell: number;
 }
 
 /** Dot number for each slot of the cell, left column then right column, top to bottom. */
@@ -35,12 +48,36 @@ export const BRAILLE_DOTS: readonly BrailleDot[] = DOT_BY_SLOT.map((dot, slot) =
   r: BRAILLE_CELL.radius,
 }));
 
+/** All sixteen dots of a two-cell braille pair, in cell then slot order. */
+export const BRAILLE_PAIR_UNLIT_DOTS: readonly BrailleCellDot[] = [0, 1].flatMap((cell) =>
+  BRAILLE_DOTS.map((dot) => ({
+    ...dot,
+    cell,
+    cx: dot.cx + cell * BRAILLE_CELL.width,
+  })),
+);
+
 /** The raised dots of a Unicode braille pattern (U+2800-U+28FF), in slot order. */
 export function brailleDots(pattern: string): BrailleDot[] {
   const bits = (pattern.codePointAt(0) ?? 0) - 0x2800;
   if (pattern.length !== 1 || bits < 0 || bits > 0xff)
     throw new RangeError(`not a braille pattern: ${JSON.stringify(pattern)}`);
   return BRAILLE_DOTS.filter(({ dot }) => bits & (1 << (dot - 1)));
+}
+
+/** The raised dots of a one-or-more-cell Unicode braille pattern, shifted horizontally per cell. */
+export function brailleMultiCellDots(pattern: string): BrailleCellDot[] {
+  const cells = [...pattern];
+  if (cells.length === 0) {
+    throw new RangeError(`not a braille pattern: ${JSON.stringify(pattern)}`);
+  }
+  return cells.flatMap((ch, cell) =>
+    brailleDots(ch).map((dot) => ({
+      ...dot,
+      cell,
+      cx: dot.cx + cell * BRAILLE_CELL.width,
+    })),
+  );
 }
 
 /** A standalone `<svg>` drawing one braille pattern, as used for the spinner's CSS mask frames. */
