@@ -458,7 +458,7 @@ const make = Effect.gen(function* () {
           launchArgs: input.launchArgs,
         }),
       })
-      .pipe(Effect.mapError(markedUnavailable));
+      .pipe(Effect.catchTags({ ContainerEngineUnavailable: (error) => markedUnavailable(error) }));
     return {
       threadId: target.ownerThreadId,
       generation,
