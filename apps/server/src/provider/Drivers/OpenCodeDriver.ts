@@ -4,10 +4,14 @@
  * 1.x path, external servers and npm, curl and mise updates are not reachable from here.
  */
 import { accountIdOfInstance } from "@noli/contracts/accounts";
+import { ContainerConfinementError } from "@noli/contracts/containers";
 import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { ProviderDriverError } from "@noli/provider-core/server/errors";
+import { makeProviderFailure } from "@noli/provider-core/server/failure";
 import type * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import type * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
+import * as ProviderContinuationRequests from "@noli/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
 import {
   defaultProviderContinuationIdentity,
@@ -61,6 +65,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -69,6 +74,12 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 
 import * as ServerConfig from "../../config.ts";
+import { isContainerWorkspaceRef } from "../../containers/confinedWorktreeRegistry.ts";
+import * as ContainerExit from "../../containers/ContainerExit.ts";
+import { CONTAINER_WORKSPACE } from "../../containers/containerHarnessEnv.ts";
+import * as ContainerOpenCodeLaunch from "../../containers/ContainerOpenCodeLaunch.ts";
+import { isInsideConfinedWorktree } from "../../containers/ContainerSpawnGuard.ts";
+import * as ContainerTarget from "../../containers/ContainerTarget.ts";
 import {
   currentExecutablePath,
   type ManagedToolNotInstalledError,
@@ -81,7 +92,11 @@ import { readAccountApiKey } from "../accountApiKey.ts";
 import { opencodeManagedHome } from "../managedHomes.ts";
 import { renderOpenCodeInstanceSkills } from "../../skills/SkillRender.ts";
 import { OPENCODE_API_KEY_NAMESPACE } from "../ProviderCredentialStore.ts";
-import { openCodeLaunchEnvironment, withEndpointFailures } from "./OpenCodeLaunch.ts";
+import {
+  endpointFailureEvent,
+  openCodeLaunchEnvironment,
+  withEndpointFailures,
+} from "./OpenCodeLaunch.ts";
 import { OpenCodeManagedSettings } from "./OpenCodeSettings.ts";
 import { managedOpenCodeUsageReader } from "./opencodeUsage.ts";
 
@@ -142,6 +157,10 @@ export const OpenCodeDriver: ProviderDriver<
     const stateRef = yield* ManagedToolsStateRef;
     const host = yield* ProviderHost.ProviderHost;
     const { stateDir } = yield* ServerConfig.ServerConfig;
+    const containerOpenCodeLaunch = yield* Effect.serviceOption(
+      ContainerOpenCodeLaunch.ContainerOpenCodeLaunch,
+    );
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
     const driverError = (detail: string, cause?: unknown) =>
       new ProviderDriverError({
         driver: DRIVER_KIND,
@@ -229,11 +248,166 @@ export const OpenCodeDriver: ProviderDriver<
         yield* OpenCode2Client.make.pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
       ),
     );
-    const orchestrationAdapter = withEndpointFailures(
+    const hostOrchestrationAdapter = withEndpointFailures(
       yield* OpenCode2Adapter.make(instanceId).pipe(
         Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
       ),
     );
+    const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    const platform = yield* HostProcess.Platform;
+    const adapterEnv = yield* Effect.context<
+      | Digest.Digest
+      | FileSystem.FileSystem
+      | IdAllocator.IdAllocatorV2
+      | McpProviderSessions.McpProviderSessions
+      | Path.Path
+      | ProviderHost.ProviderHost
+    >();
+    const mapContainerExitEvent = (
+      classify: (text?: string) => Effect.Effect<ContainerExit.ContainerExitReason | null>,
+      event: ProviderAdapter.ProviderAdapterEvent,
+    ): Effect.Effect<ProviderAdapter.ProviderAdapterEvent> => {
+      if (event.type === "turn.terminal" && event.status === "failed") {
+        return classify(event.failure.message).pipe(
+          Effect.map((reason): ProviderAdapter.ProviderAdapterEvent =>
+            reason === null
+              ? event
+              : {
+                  ...event,
+                  failure: makeProviderFailure({
+                    class: "provider_error",
+                    reason: "other",
+                    code: event.failure.code ?? null,
+                    message: ContainerExit.containerExitMessage(reason),
+                    retryable: false,
+                  }),
+                },
+          ),
+        );
+      }
+      if (event.type === "turn_item.updated" && event.turnItem.type === "error") {
+        const errorItem = event.turnItem;
+        return classify(errorItem.failure.message).pipe(
+          Effect.map((reason): ProviderAdapter.ProviderAdapterEvent =>
+            reason === null
+              ? event
+              : {
+                  ...event,
+                  turnItem: {
+                    ...errorItem,
+                    failure: makeProviderFailure({
+                      class: "provider_error",
+                      reason: "other",
+                      code: errorItem.failure.code ?? null,
+                      message: ContainerExit.containerExitMessage(reason),
+                      retryable: false,
+                    }),
+                  },
+                },
+          ),
+        );
+      }
+      return Effect.succeed(event);
+    };
+
+    const orchestrationAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+      ...hostOrchestrationAdapter,
+      openSession: Effect.fn("OpenCodeDriver.openSession")(function* (input) {
+        if (Option.isNone(containerOpenCodeLaunch)) {
+          if (Option.isSome(containerTarget)) {
+            const resolved = yield* containerTarget.value.resolveThread(input.threadId);
+            if (resolved.target !== "host") {
+              return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: DRIVER_KIND,
+                providerSessionId: input.providerSessionId,
+                cause: new ContainerConfinementError({
+                  code: "confinement_escalation",
+                  reason: `Cannot open OpenCode session for confined thread ${input.threadId}: container runtime is unavailable.`,
+                }),
+              });
+            }
+          }
+          return yield* hostOrchestrationAdapter.openSession(input);
+        }
+        const prepared = yield* containerOpenCodeLaunch.value
+          .prepare({
+            threadId: input.threadId,
+            providerInstanceId: instanceId,
+            providerSessionId: input.providerSessionId,
+            accountId,
+            label: displayName ?? endpoint.baseUrl,
+            endpoint,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver: DRIVER_KIND,
+                  providerSessionId: input.providerSessionId,
+                  cause,
+                }),
+            ),
+          );
+        if (prepared === null) {
+          return yield* hostOrchestrationAdapter.openSession(input);
+        }
+        yield* Effect.addFinalizer(() => prepared.retire);
+        // Per-thread confined OpenCode 2 adapter bound strictly to this thread's container server
+        // (never sharing the Host OpenCode server or Host sessions across threads).
+        const confinedAdapter = yield* OpenCode2Adapter.make(instanceId, {
+          confined: true,
+          defaultCwd: CONTAINER_WORKSPACE,
+          mcpEndpointOverride: prepared.mcpEndpoint,
+          filterUserMcpServers: (_threadId, servers) =>
+            Effect.succeed(ContainerOpenCodeLaunch.filterContainerOpenCodeMcpServers(servers)),
+          stageAttachmentPath: (_threadId, hostPath) => prepared.stageAttachmentPath(hostPath),
+        }).pipe(
+          Effect.provide(adapterEnv),
+          Effect.provideService(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            continuationRequests,
+          ),
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(OpenCode2Server.OpenCode2Server, prepared.server),
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver: DRIVER_KIND,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        );
+        const runtime = yield* confinedAdapter.openSession({
+          ...input,
+          runtimePolicy: {
+            ...input.runtimePolicy,
+            cwd: CONTAINER_WORKSPACE,
+          },
+        });
+        const transformEvent = (event: ProviderAdapter.ProviderAdapterEvent) =>
+          mapContainerExitEvent(prepared.classifyExitFailure, event).pipe(
+            Effect.map(endpointFailureEvent),
+          );
+        const subscribeEvents = runtime.subscribeEvents;
+        return {
+          ...runtime,
+          get providerSession() {
+            return runtime.providerSession;
+          },
+          events: Stream.mapEffect(runtime.events, transformEvent),
+          ...(subscribeEvents === undefined
+            ? {}
+            : {
+                subscribeEvents: (accept) =>
+                  Effect.map(subscribeEvents(accept), (subscription) => ({
+                    ...subscription,
+                    events: Stream.mapEffect(subscription.events, transformEvent),
+                  })),
+              }),
+        };
+      }),
+    };
 
     const catalogWatch = yield* makeOpenCode2CatalogWatch(processEnv);
     const followMachineCatalog = (connection: OpenCode2Server.OpenCode2Connection) =>
@@ -453,7 +627,7 @@ export const OpenCodeDriver: ProviderDriver<
       enabled,
       snapshot,
       snapshotForCwd: (cwd) =>
-        !enabled
+        !enabled || isContainerWorkspaceRef(cwd) || isInsideConfinedWorktree(cwd)
           ? snapshot.getSnapshot
           : Effect.all(
               [

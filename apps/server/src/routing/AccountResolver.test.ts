@@ -1,6 +1,9 @@
 import { AccountId, accountInstanceId, type AccountRecord } from "@noli/contracts/accounts";
+import { ProjectId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_CONTAINER_POLICY } from "@noli/contracts/containers";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ServerProvider } from "@noli/contracts/server";
+import { computeModelEndpointFingerprint } from "@noli/shared/containerPolicy";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -402,6 +405,167 @@ it.layer(
         projectId: null,
       });
       expect(routed.selection.instanceId).toBe(accountInstanceId(other));
+    }),
+  );
+});
+
+const ocProject = ProjectId.make("project:oc-resolver");
+const ocHostedId = AccountId.make("00000000-0000-4000-8000-000000000011");
+const ocApprovedLocalId = AccountId.make("00000000-0000-4000-8000-000000000012");
+const ocUnapprovedLocalId = AccountId.make("00000000-0000-4000-8000-000000000013");
+const ocPrivateIpId = AccountId.make("00000000-0000-4000-8000-000000000014");
+const ocDriftedLocalId = AccountId.make("00000000-0000-4000-8000-000000000015");
+const opencodeDriver = ProviderDriverKind.make("opencode");
+
+const ocAccount = (id: AccountId, baseUrl: string, order: number): AccountRecord => ({
+  id,
+  kind: "opencode-api-key",
+  label: `OpenCode ${order}`,
+  identity: {},
+  state: "ready",
+  scope: "this_machine",
+  enabled: true,
+  order,
+  weight: 1,
+  credentialGeneration: 1,
+  endpoint: {
+    api: "openaiCompatible",
+    baseUrl,
+    models: ["qwen2.5-coder:32b"],
+  },
+});
+
+const ocSnapshot = (id: AccountId) =>
+  ({
+    instanceId: accountInstanceId(id),
+    driver: opencodeDriver,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2027-01-01T00:00:00.000Z",
+    models: [{ slug: "qwen2.5-coder:32b", name: "Qwen 2.5 Coder 32B" }],
+    slashCommands: [],
+    skills: [],
+  }) as unknown as ServerProvider;
+
+it.layer(
+  layerWith(
+    [
+      ocAccount(ocUnapprovedLocalId, "http://127.0.0.1:11435/v1", 0),
+      ocAccount(ocHostedId, "https://api.example.com/v1", 1),
+      ocAccount(ocApprovedLocalId, "http://127.0.0.1:11434/v1", 2),
+      ocAccount(ocPrivateIpId, "https://172.16.0.50:8080/v1", 3),
+      ocAccount(ocDriftedLocalId, "http://127.0.0.1:11439/v1", 4),
+    ],
+    [
+      ocSnapshot(ocUnapprovedLocalId),
+      ocSnapshot(ocHostedId),
+      ocSnapshot(ocApprovedLocalId),
+      ocSnapshot(ocPrivateIpId),
+      ocSnapshot(ocDriftedLocalId),
+    ],
+    {
+      containerPolicy: {
+        ...DEFAULT_CONTAINER_POLICY,
+        projects: {
+          [ocProject]: {
+            allowedSites: [],
+            sharedFolders: [],
+            modelAccounts: [
+              {
+                accountId: ocApprovedLocalId,
+                endpointFingerprint: computeModelEndpointFingerprint("http://127.0.0.1:11434/v1")!,
+                approvedAt: "2027-01-01T00:00:00.000Z",
+              },
+              {
+                accountId: ocDriftedLocalId,
+                // Approved for port 11436, but account now points at 11439.
+                endpointFingerprint: computeModelEndpointFingerprint("http://127.0.0.1:11436/v1")!,
+                approvedAt: "2027-01-01T00:00:00.000Z",
+              },
+            ],
+          },
+        },
+      },
+    },
+  ),
+)("AccountResolver OpenCode container policy", (it) => {
+  it.effect(
+    "routes hosted HTTPS and approved loopback accounts in containers, rejects unapproved/private/drifted pins, and never withholds valid OpenCode API keys",
+    () =>
+      Effect.gen(function* () {
+        const resolver = yield* AccountResolver.AccountResolver;
+
+        // 1. Pinned hosted HTTPS OpenCode account succeeds for container target.
+        const hosted = yield* resolver.resolve({
+          selection: {
+            instanceId: accountInstanceId(ocHostedId),
+            model: "qwen2.5-coder:32b",
+          },
+          projectId: ocProject,
+          target: "container",
+        });
+        expect(hosted.selection.instanceId).toBe(accountInstanceId(ocHostedId));
+
+        // 2. Pinned approved local loopback OpenCode account succeeds for container target.
+        const approvedLocal = yield* resolver.resolve({
+          selection: {
+            instanceId: accountInstanceId(ocApprovedLocalId),
+            model: "qwen2.5-coder:32b",
+          },
+          projectId: ocProject,
+          target: "container",
+        });
+        expect(approvedLocal.selection.instanceId).toBe(accountInstanceId(ocApprovedLocalId));
+
+        // 3. Pinned unapproved loopback, private LAN IP, and drifted fingerprint fail closed
+        // without misreporting chatGpt: true.
+        for (const blockedId of [ocUnapprovedLocalId, ocPrivateIpId, ocDriftedLocalId]) {
+          const err = yield* resolver
+            .resolve({
+              selection: {
+                instanceId: accountInstanceId(blockedId),
+                model: "qwen2.5-coder:32b",
+              },
+              projectId: ocProject,
+              target: "container",
+            })
+            .pipe(Effect.flip);
+          expect(err._tag).toBe("AccountTargetUnsupportedError");
+          if (err._tag === "AccountTargetUnsupportedError") {
+            expect(err.chatGpt).toBeUndefined();
+          }
+        }
+      }),
+  );
+});
+
+it.layer(
+  layerWith(
+    [ocAccount(ocUnapprovedLocalId, "http://127.0.0.1:11435/v1", 0)],
+    [ocSnapshot(ocUnapprovedLocalId)],
+    { containerPolicy: DEFAULT_CONTAINER_POLICY },
+  ),
+)("AccountResolver OpenCode all-unapproved container error", (it) => {
+  it.effect("does not set chatGpt: true when an OpenCode account cannot run in containers", () =>
+    Effect.gen(function* () {
+      const resolver = yield* AccountResolver.AccountResolver;
+      const err = yield* resolver
+        .resolve({
+          selection: {
+            instanceId: accountInstanceId(ocUnapprovedLocalId),
+            model: "qwen2.5-coder:32b",
+          },
+          projectId: ocProject,
+          target: "container",
+        })
+        .pipe(Effect.flip);
+      expect(err._tag).toBe("AccountTargetUnsupportedError");
+      if (err._tag === "AccountTargetUnsupportedError") {
+        expect(err.chatGpt).toBeUndefined();
+      }
     }),
   );
 });

@@ -447,6 +447,7 @@ export const buildImmutableOverlaySnapshot = async (input: {
   readonly overlaysThreadDir: string;
   readonly claudeManagedHomeDir: string;
   readonly codexManagedHomeDir: string;
+  readonly opencodeSkillsDir?: string | undefined;
 }): Promise<BuiltContainerOverlay> => {
   await NodeFSP.mkdir(input.overlaysThreadDir, { recursive: true, mode: 0o700 });
   const stagingDir = NodePath.join(
@@ -455,16 +456,46 @@ export const buildImmutableOverlaySnapshot = async (input: {
   );
   const omitted: Array<ContainerOmittedItem> = [];
   const budget = { remaining: MAX_OVERLAY_TOTAL_BYTES };
+  // Give OpenCode skills its own byte budget so shared skills are never double-charged against Claude/Codex.
+  const opencodeBudget = { remaining: MAX_OVERLAY_TOTAL_BYTES };
 
   try {
     await NodeFSP.mkdir(NodePath.join(stagingDir, "claude"), { recursive: true, mode: 0o755 });
     await NodeFSP.mkdir(NodePath.join(stagingDir, "codex"), { recursive: true, mode: 0o755 });
+    await NodeFSP.mkdir(NodePath.join(stagingDir, "opencode"), { recursive: true, mode: 0o755 });
 
     for (const target of CONTAINER_OVERLAY_TARGETS) {
+      const dstPath = NodePath.join(stagingDir, target.snapshotRelativePath);
+
+      if (target.harness === "opencode") {
+        if (target.kind === "directory") {
+          await NodeFSP.mkdir(dstPath, { recursive: true, mode: 0o755 });
+          if (target.relativePath === "skills") {
+            const opencodeSkillsSource =
+              input.opencodeSkillsDir ?? NodePath.join(input.claudeManagedHomeDir, "skills");
+            await copyDirectorySanitized({
+              sourceDir: opencodeSkillsSource,
+              destDir: dstPath,
+              kind: "skill",
+              labelPrefix: "opencode/skills",
+              omitted,
+              budget: opencodeBudget,
+              depth: 0,
+            });
+          }
+          continue;
+        }
+        // Immutable stubs preserve OPENCODE_CONFIG_CONTENT precedence and prevent planting global
+        // opencode.json, opencode.jsonc, or AGENTS.md files inside opencode_volume.
+        const stubContent = target.relativePath.endsWith(".md") ? "" : "{}\n";
+        await NodeFSP.writeFile(dstPath, stubContent, { mode: 0o444 });
+        await NodeFSP.chmod(dstPath, 0o444);
+        continue;
+      }
+
       const sourceRoot =
         target.harness === "claude" ? input.claudeManagedHomeDir : input.codexManagedHomeDir;
       const srcPath = NodePath.join(sourceRoot, target.relativePath);
-      const dstPath = NodePath.join(stagingDir, target.snapshotRelativePath);
 
       if (target.kind === "directory") {
         await NodeFSP.mkdir(dstPath, { recursive: true, mode: 0o755 });

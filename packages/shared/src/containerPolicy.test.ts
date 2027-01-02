@@ -9,7 +9,10 @@ import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 
 import {
+  classifyOpenCodeContainerEndpoint,
+  computeModelEndpointFingerprint,
   evaluateProviderContainerSupport,
+  isModelAccountApprovedForProject,
   normalizeContainerSiteHost,
   resolveEffectiveContainerPolicy,
   resolveProjectContainerPolicy,
@@ -208,5 +211,110 @@ describe("containerPolicy helpers", () => {
     expect(patched.containerPolicy.defaultExecutionTarget).toBe("container");
     expect(patched.containerPolicy.allowedSites).toEqual(["docs.rs"]);
     expect(patched.containerPolicy.revision).toBe(DEFAULT_CONTAINER_POLICY.revision + 1);
+  });
+
+  it("resolves M3 containerPolicy fields, classifies OpenCode endpoints, and verifies project modelAccounts fingerprints", () => {
+    const localFp = computeModelEndpointFingerprint("http://127.0.0.1:11434/");
+    expect(localFp).toBe("http://127.0.0.1:11434");
+    expect(computeModelEndpointFingerprint("https://Proxy.Example.COM/openai/v1/")).toBe(
+      "https://proxy.example.com:443/openai/v1",
+    );
+    expect(classifyOpenCodeContainerEndpoint("http://[::1]:8080/v1")).toMatchObject({
+      kind: "local_loopback",
+      dialIp: "::1",
+      port: 8080,
+      pathPrefix: "/v1",
+    });
+
+    // Reject insecure non-loopback HTTP, DNS localhost, embedded creds, queries, raw/encoded traversal,
+    // non-canonical IPv4 literals (octal/hex/integer), and private LAN IPs.
+    for (const bad of [
+      "http://api.example.com/v1",
+      "http://localhost:11434/v1",
+      "https://user:pass@api.example.com/v1",
+      "https://api.example.com/v1?key=secret",
+      "https://api.example.com/v1#frag",
+      "https://api.example.com/v1/../admin",
+      "https://api.example.com/v1/./admin",
+      "https://api.example.com/v1//admin",
+      "https://api.example.com/v1/%2e%2e/admin",
+      "http://0177.0.0.1:11434/v1",
+      "http://2130706433:11434/v1",
+      "http://0x7f000001:11434/v1",
+      "http://127.1:11434/v1",
+      "http://10.0.0.5:11434/v1",
+      "https://172.16.0.50:8080/v1",
+    ]) {
+      expect(classifyOpenCodeContainerEndpoint(bad).kind).toBe("unsupported");
+      expect(computeModelEndpointFingerprint(bad)).toBeNull();
+    }
+
+    const policy: ContainerPolicy = {
+      ...DEFAULT_CONTAINER_POLICY,
+      isolateProviderAuth: true,
+      defaultWorkspaceMode: "bind_worktree",
+      projects: {
+        [projectA]: {
+          allowedSites: [],
+          sharedFolders: [],
+          workspaceMode: "volume",
+          modelAccounts: [
+            {
+              accountId: "acct-ollama",
+              endpointFingerprint: localFp!,
+              approvedAt: "2027-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+      },
+    };
+    const resolved = resolveProjectContainerPolicy(policy, projectA);
+    expect(resolved.isolateProviderAuth).toBe(true);
+    expect(resolved.workspaceMode).toBe("volume");
+    expect(resolved.modelAccounts).toHaveLength(1);
+    expect(resolveProjectContainerPolicy(policy, null).workspaceMode).toBe("bind_worktree");
+    expect(resolveProjectContainerPolicy(policy, null).modelAccounts).toEqual([]);
+
+    // Local loopback requires exact project approval + matching fingerprint.
+    expect(
+      isModelAccountApprovedForProject({
+        policy,
+        projectId: projectA,
+        accountId: "acct-ollama",
+        baseUrl: "http://127.0.0.1:11434",
+      }).allowed,
+    ).toBe(true);
+    expect(
+      isModelAccountApprovedForProject({
+        policy,
+        projectId: projectA,
+        accountId: "acct-unapproved",
+        baseUrl: "http://127.0.0.1:11434",
+      }),
+    ).toMatchObject({ allowed: false, code: "model_account_not_approved" });
+    // Port or URL drift fails closed immediately.
+    expect(
+      isModelAccountApprovedForProject({
+        policy,
+        projectId: projectA,
+        accountId: "acct-ollama",
+        baseUrl: "http://127.0.0.1:11435",
+      }),
+    ).toMatchObject({ allowed: false, code: "endpoint_fingerprint_mismatch" });
+
+    // Hosted HTTPS OpenCode accounts are supported when backed by a qualifying endpoint.
+    expect(
+      isModelAccountApprovedForProject({
+        policy,
+        projectId: projectA,
+        accountId: "acct-hosted",
+        baseUrl: "https://api.example.com/openai/v1",
+      }),
+    ).toMatchObject({ allowed: true });
+    const opencode = ProviderDriverKind.make("opencode");
+    expect(evaluateProviderContainerSupport(opencode)).toBe("unsupported");
+    expect(evaluateProviderContainerSupport(opencode, { openCodeEndpointSupported: true })).toBe(
+      "supported",
+    );
   });
 });

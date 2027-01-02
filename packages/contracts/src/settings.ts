@@ -2339,6 +2339,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "write-fleet-setting",
   "routing-changed",
   "container-policy-changed",
+  "engine-switch-blocked",
 ]);
 export type ServerSettingsOperation = typeof ServerSettingsOperation.Type;
 
@@ -2369,6 +2370,11 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     }
     if (this.operation === "container-policy-changed") {
       return "The container policy changed since this client read it, so this change was not saved.";
+    }
+    if (this.operation === "engine-switch-blocked") {
+      return this.cause instanceof Error && this.cause.message.length > 0
+        ? this.cause.message
+        : "Cannot switch the container engine while containers or engine operations are active.";
     }
     if (this.operation === "use-disallowed-provider") {
       return disallowedProviderMessage(

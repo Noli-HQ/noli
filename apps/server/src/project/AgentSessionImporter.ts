@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ImportedHistory from "../orchestration-v2/importedHistory.ts";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -161,6 +162,7 @@ const make = Effect.gen(function* () {
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
   const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -599,6 +601,27 @@ const make = Effect.gen(function* () {
     );
     const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
     if (providerThread === undefined || nativeThreadId == null) return 0;
+    if (thread.executionTarget === "container") {
+      return yield* new NativeHistoryUnsupportedError({ threadId: input.threadId });
+    }
+    let resolvedHostCwd = thread.worktreePath ?? input.workspaceRoot;
+    if (Option.isSome(containerTarget)) {
+      const workspace = yield* containerTarget.value
+        .resolveThreadWorkspace({ threadId: input.threadId, allowPending: true })
+        .pipe(
+          Effect.tapError((cause) =>
+            Effect.logDebug("AgentSessionImporter.resolveThreadWorkspace.refused", {
+              threadId: input.threadId,
+              cause,
+            }),
+          ),
+          Effect.mapError(() => new NativeHistoryUnsupportedError({ threadId: input.threadId })),
+        );
+      if (workspace.kind === "container") {
+        return yield* new NativeHistoryUnsupportedError({ threadId: input.threadId });
+      }
+      resolvedHostCwd = workspace.path;
+    }
     const providerSessionId = yield* idAllocator.allocate.providerSession({
       providerInstanceId: providerThread.providerInstanceId,
       threadId: input.threadId,
@@ -613,7 +636,7 @@ const make = Effect.gen(function* () {
         runtimePolicy: {
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
-          cwd: thread.worktreePath ?? input.workspaceRoot,
+          cwd: resolvedHostCwd,
         },
         initialNativeThreadId: nativeThreadId,
         requireExistingSession: true,

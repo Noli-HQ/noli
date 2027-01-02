@@ -26,6 +26,7 @@ import {
 } from "../attachmentStore.ts";
 import { guestHostImageType, matchesImageSignature } from "../guest/guestAttachments.ts";
 import * as ServerConfig from "../config.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { failure } from "./FriendStore.ts";
@@ -122,8 +123,32 @@ export const readAsset = Effect.fn("Friends.readAsset")(function* (
       item.threadId === thread.id
         ? thread
         : (yield* orchestrator.getThreadRecords(item.threadId, [])).thread;
-    const project = yield* (yield* ProjectService.ProjectService).getById(origin.projectId);
-    const cwd = origin.worktreePath ?? Option.getOrNull(project)?.workspaceRoot;
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+    let cwd: string | null | undefined;
+    if (Option.isSome(containerTarget)) {
+      const workspace = yield* containerTarget.value
+        .resolveThreadWorkspace({
+          threadId: origin.id,
+          allowPending: true,
+          initialThread: {
+            id: origin.id,
+            projectId: origin.projectId,
+            worktreePath: origin.worktreePath,
+            deletedAt: origin.deletedAt,
+            executionTarget: origin.executionTarget,
+            lineage: origin.lineage,
+          },
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(workspace) || workspace.value.kind !== "host") {
+        return yield* failure("invalid");
+      }
+      cwd = workspace.value.path;
+    } else {
+      if (origin.executionTarget === "container") return yield* failure("invalid");
+      const project = yield* (yield* ProjectService.ProjectService).getById(origin.projectId);
+      cwd = origin.worktreePath ?? Option.getOrNull(project)?.workspaceRoot;
+    }
     if (!cwd || isNetworkPath(cwd)) return yield* failure("invalid");
     root = cwd;
     file = path.resolve(root, source);

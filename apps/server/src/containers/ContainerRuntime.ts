@@ -7,9 +7,11 @@ import * as NodeTls from "node:tls";
 
 import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
+  ContainerConfinementError,
   ContainerEngineUnavailable,
   ContainerOperationError,
   DEFAULT_CONTAINER_LIMITS,
+  type ContainerEngineIdentity,
   type ContainerEngineIssueKind,
   type ContainerEngineStatus,
   type ContainerGrantMode,
@@ -22,6 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as DockerEngine from "../docker/DockerEngine.ts";
@@ -40,6 +43,7 @@ import {
   CONTAINER_CLAUDE_MOUNT_ROOT,
   CONTAINER_CODEX_MOUNT_ROOT,
   CONTAINER_INPUTS_DIR,
+  CONTAINER_OPENCODE_MOUNT_ROOT,
 } from "./overlayTargets.ts";
 
 /** Official Ubuntu 24.04 glibc base image with git, git-upload-pack, curl, and ca-certificates. */
@@ -76,6 +80,9 @@ export const claudeVolumeName = (threadId: ThreadId): string =>
 export const codexVolumeName = (threadId: ThreadId): string =>
   `noli-codex-${ContainerPaths.containerThreadSlug(threadId)}`;
 
+export const opencodeVolumeName = (threadId: ThreadId): string =>
+  `noli-opencode-${ContainerPaths.containerThreadSlug(threadId)}`;
+
 export const gitdirVolumeName = (threadId: ThreadId): string =>
   `noli-gitdir-${ContainerPaths.containerThreadSlug(threadId)}`;
 
@@ -111,6 +118,22 @@ export interface ValidatedSharedFolderMount {
   readonly ino: number;
 }
 
+export type ExpectedContainerEngine = ContainerEngineIdentity | string | null | undefined;
+
+export const normalizeExpectedEngineIdentity = (
+  expected: ExpectedContainerEngine,
+): ContainerEngineIdentity | null => {
+  if (expected === null || expected === undefined) return null;
+  if (typeof expected === "string") {
+    const trimmed = expected.trim();
+    if (trimmed.length === 0) return null;
+    return { family: "docker", engineId: trimmed as ContainerEngineIdentity["engineId"] };
+  }
+  const trimmed = expected.engineId.trim();
+  if (trimmed.length === 0) return null;
+  return { family: expected.family, engineId: trimmed as ContainerEngineIdentity["engineId"] };
+};
+
 export interface CreateThreadContainerInput {
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
@@ -118,7 +141,7 @@ export interface CreateThreadContainerInput {
   readonly image: string;
   readonly worktreePath: string;
   readonly projectRootPath?: string | undefined;
-  readonly expectedEngineId?: string | null | undefined;
+  readonly expectedEngineId?: ExpectedContainerEngine;
   readonly hostGitPointerFile: string;
   readonly hostObjectsDir: string;
   readonly baseCommit: string;
@@ -143,6 +166,7 @@ export interface CreatedThreadContainer {
   readonly homeVolume: string;
   readonly claudeVolume: string;
   readonly codexVolume: string;
+  readonly opencodeVolume: string;
   readonly gitdirVolume: string;
   readonly volumeLayout: number;
   readonly gitdirSeededAt: string | null;
@@ -151,6 +175,7 @@ export interface CreatedThreadContainer {
 
 export interface ConnectedContainerEngine {
   readonly connection: DockerEngine.DockerConnection;
+  readonly engineIdentity?: ContainerEngineIdentity;
   readonly identity: ContainerIdentityConfig;
 }
 
@@ -167,7 +192,7 @@ export interface CreateGitInspectContainerInput {
   readonly image: string;
   readonly gitdirVolume: string;
   readonly hostObjectsDir: string;
-  readonly expectedEngineId?: string | null | undefined;
+  readonly expectedEngineId?: ExpectedContainerEngine;
   readonly containerNameOverride?: string | undefined;
 }
 
@@ -401,8 +426,17 @@ export class ContainerRuntime extends Context.Service<
   ContainerRuntime,
   {
     readonly connectEngine: (
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
+      options?: { readonly requireExpected?: boolean },
     ) => Effect.Effect<ConnectedContainerEngine, ContainerEngineUnavailable>;
+    readonly hasActiveEngineOperations?: () => Effect.Effect<boolean>;
+    readonly assertEngineSwitchAllowed?: (
+      nextDockerEngineSetting: string,
+    ) => Effect.Effect<void, ContainerConfinementError>;
+    readonly withEngineSwitchGuard?: <A, E, R>(
+      nextDockerEngineSetting: string,
+      persist: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | ContainerConfinementError, R>;
     readonly probeEngineStatus: (retainedDeletes?: number) => Effect.Effect<ContainerEngineStatus>;
     readonly writeCABundle: (
       threadId: ThreadId,
@@ -439,48 +473,48 @@ export class ContainerRuntime extends Context.Service<
     /** Removes any leftover read-only git-inspect container left by a server crash during Delete. */
     readonly removeGitInspectOrphan: (
       threadId: ThreadId,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly removeWorkspaceInspectOrphan: (
       threadId: ThreadId,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly removeRegisteredInspectOrphan: (input: {
       readonly threadId: ThreadId;
       readonly containerName: string;
       readonly role: ContainerInspectOrphanRole;
-      readonly expectedEngineId?: string | null | undefined;
+      readonly expectedEngineId?: ExpectedContainerEngine;
     }) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly currentToolsVolumeName: (
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<string, ContainerEngineUnavailable | ContainerOperationError>;
     readonly startExistingContainer: (
       containerId: string,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<
       StartExistingContainerResult,
       ContainerEngineUnavailable | ContainerOperationError
     >;
     readonly stopContainer: (
       containerId: string,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly removeContainer: (
       containerId: string,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly removeVolumes: (
       volumeNames: ReadonlyArray<string>,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     /** Confirms a container is absent on its owning Docker engine before worktree removal (F5). */
     readonly verifyContainerAbsent: (
       containerId: string,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<boolean, ContainerEngineUnavailable>;
     readonly inspectContainerMetadata: (
       containerId: string,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ) => Effect.Effect<ContainerInspectMetadata>;
     /** Validates shared folder mounts against broad roots, sockets, credentials, projects, and confined worktrees. */
     readonly validateSharedFolders: (input: {
@@ -696,10 +730,103 @@ const make = Effect.gen(function* () {
     };
   };
 
+  const engineSwitchSemaphore = yield* Semaphore.make(1);
+  let activeEngineOps = 0;
+  const trackEngineOperation = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        yield* engineSwitchSemaphore.withPermits(1)(
+          Effect.sync(() => {
+            activeEngineOps += 1;
+          }),
+        );
+        return yield* restore(effect).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              activeEngineOps = Math.max(0, activeEngineOps - 1);
+            }),
+          ),
+        );
+      }),
+    );
+
+  const hasActiveEngineOperations = (): Effect.Effect<boolean> =>
+    Effect.sync(() => activeEngineOps > 0);
+
+  const assertEngineSwitchAllowed = Effect.fn("ContainerRuntime.assertEngineSwitchAllowed")(
+    function* (nextDockerEngineSetting: string): Effect.fn.Return<void, ContainerConfinementError> {
+      const currentSetting =
+        (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null)))?.dockerEngine ?? "";
+      if (currentSetting.trim() === nextDockerEngineSetting.trim()) {
+        return;
+      }
+      if (activeEngineOps > 0) {
+        return yield* new ContainerConfinementError({
+          code: "engine_switch_blocked",
+          reason:
+            "Cannot switch the container engine while container lifecycle, inspection, or cleanup operations are in progress.",
+        });
+      }
+      if (Option.isSome(containerStore)) {
+        const records = yield* containerStore.value.listAllActiveContainers().pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Failed to inspect active containers before switching engine.", {
+              cause,
+            }),
+          ),
+          Effect.mapError(
+            () =>
+              new ContainerConfinementError({
+                code: "engine_switch_blocked",
+                reason:
+                  "Could not verify container thread states before switching the configured container engine.",
+              }),
+          ),
+        );
+        const hasLiveContainer = records.some(
+          (row) =>
+            row.executionTarget === "container" &&
+            (row.actualState === "running" ||
+              row.actualState === "creating" ||
+              row.actualState === "stopping" ||
+              row.desiredState === "running" ||
+              (row.desiredState === "deleted" && row.actualState !== "deleted")),
+        );
+        if (hasLiveContainer) {
+          return yield* new ContainerConfinementError({
+            code: "engine_switch_blocked",
+            reason:
+              "Stop all running or pending-cleanup container threads before switching the configured container engine.",
+          });
+        }
+      }
+    },
+  );
+
+  const withEngineSwitchGuard = <A, E, R>(
+    nextDockerEngineSetting: string,
+    persist: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E | ContainerConfinementError, R> =>
+    engineSwitchSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        yield* assertEngineSwitchAllowed(nextDockerEngineSetting);
+        return yield* persist;
+      }),
+    );
+
   /** Connects directly to the local Docker engine (never through agent-facing DockerProxy). */
   const connectEngine = Effect.fn("ContainerRuntime.connectEngine")(function* (
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
+    options?: { readonly requireExpected?: boolean },
   ) {
+    const normalizedExpected = normalizeExpectedEngineIdentity(expectedEngineId);
+    if (options?.requireExpected === true && normalizedExpected === null) {
+      return yield* new ContainerEngineUnavailable({
+        engineKind: "docker_stopped",
+        reason:
+          "Cannot perform engine-facing container lifecycle operation without a verified owning engine identity.",
+      });
+    }
     const dockerEngineSetting =
       (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null)))?.dockerEngine ?? "";
     const discovery = yield* engine.discover(dockerEngineSetting);
@@ -731,18 +858,21 @@ const make = Effect.gen(function* () {
         reason: "Switch Docker to Linux containers to run Noli Container threads.",
       });
     }
+    const connectedIdentity: ContainerEngineIdentity = {
+      family: "docker",
+      engineId: connection.info.id,
+    };
     if (
-      expectedEngineId !== undefined &&
-      expectedEngineId !== null &&
-      expectedEngineId.length > 0 &&
-      connection.info.id !== expectedEngineId
+      normalizedExpected !== null &&
+      (connectedIdentity.family !== normalizedExpected.family ||
+        connectedIdentity.engineId !== normalizedExpected.engineId)
     ) {
       return yield* new ContainerEngineUnavailable({
         engineKind: "docker_stopped",
-        reason: `Connected Docker engine ${connection.info.id} does not match container's owning engine ${expectedEngineId}.`,
+        reason: `Connected ${connectedIdentity.family} engine ${connectedIdentity.engineId} does not match container's owning ${normalizedExpected.family} engine ${normalizedExpected.engineId}.`,
       });
     }
-    return { connection, identity: resolveIdentity() };
+    return { connection, engineIdentity: connectedIdentity, identity: resolveIdentity() };
   });
 
   const probeEngineStatus = Effect.fn("ContainerRuntime.probeEngineStatus")(function* (
@@ -968,526 +1098,134 @@ const make = Effect.gen(function* () {
   const createAndStartContainer = Effect.fn("ContainerRuntime.createAndStartContainer")(function* (
     input: CreateThreadContainerInput,
   ) {
-    const { connection, identity } = yield* connectEngine(input.expectedEngineId);
-    const effectiveLimits = input.limits ?? DEFAULT_CONTAINER_LIMITS;
-    const validatedFolders = yield* validateSharedFolders({
-      folders: input.sharedFolders ?? [],
-      projectRootPath: input.projectRootPath,
-      worktreePath: input.worktreePath,
-      endpointSocket: connection.endpoint.socketPath,
-    });
-
-    // Always pull Noli's pinned image for root/volume init (Server v2 §16.1), plus any user override image.
-    yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
-    if (input.image !== DEFAULT_CONTAINER_IMAGE) {
-      yield* ensureImage(connection, input.image);
-    }
-    const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
-    const homeVolume = homeVolumeName(input.threadId);
-    const claudeVolume = claudeVolumeName(input.threadId);
-    const codexVolume = codexVolumeName(input.threadId);
-    const gitdirVolume = gitdirVolumeName(input.threadId);
-
-    const caDir = yield* writeCABundle(input.threadId, input.caPem);
-    const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
-      paths,
-      input.threadId,
-      identity.uid,
-      identity.gid,
-    );
-
-    // Unconditional root stub normalization in pinned image + one-time harness-user Git seeding.
-    const initResult = yield* ContainerVolumeInit.prepareThreadVolumes({
-      conn: connection,
-      threadId: input.threadId,
-      projectId: input.projectId,
-      pinnedImage: DEFAULT_CONTAINER_IMAGE,
-      homeVolume,
-      claudeVolume,
-      codexVolume,
-      gitdirVolume,
-      hostObjectsDir: input.hostObjectsDir,
-      passwdPath,
-      groupPath,
-      baseCommit: input.baseCommit,
-      threadBranch: input.threadBranch ?? null,
-      sanitizedRemotes: input.sanitizedRemotes ?? [],
-      identity,
-      existingVolumeLayout: input.existingVolumeLayout ?? 0,
-      gitdirSeededAt: input.gitdirSeededAt ?? null,
-      hooks: {
-        runtimeLabels,
-        recordRuntimeResource,
-        updateRuntimeResourceId,
-        forgetRuntimeResource,
-      },
-    });
-
-    // Re-verify shared folder realpath + (dev, ino) immediately before container create (Server v2 §11.1).
-    for (const folder of validatedFolders) {
-      const rechecked = yield* Effect.tryPromise({
-        try: async () => {
-          const real = await NodeFSP.realpath(folder.source);
-          const st = await NodeFSP.stat(real);
-          return { real, isDirectory: st.isDirectory(), dev: st.dev, ino: st.ino };
-        },
-        catch: () =>
-          new ContainerOperationError({
-            operation: "recheckSharedFolder",
-            detail: `Shared folder ${folder.source} disappeared before container create.`,
-          }),
-      });
-      if (
-        !rechecked.isDirectory ||
-        rechecked.real !== folder.source ||
-        rechecked.dev !== folder.dev ||
-        rechecked.ino !== folder.ino
-      ) {
-        return yield* new ContainerOperationError({
-          operation: "recheckSharedFolder",
-          detail: `Shared folder ${folder.source} changed identity (dev/ino) before container create.`,
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection, identity } = yield* connectEngine(input.expectedEngineId);
+        const effectiveLimits = input.limits ?? DEFAULT_CONTAINER_LIMITS;
+        const validatedFolders = yield* validateSharedFolders({
+          folders: input.sharedFolders ?? [],
+          projectRootPath: input.projectRootPath,
+          worktreePath: input.worktreePath,
+          endpointSocket: connection.endpoint.socketPath,
         });
-      }
-    }
 
-    const containerName = threadContainerName(input.threadId, input.generation);
-    yield* recordRuntimeResource({
-      engineId: connection.info.id,
-      kind: "container",
-      name: containerName,
-      role: "thread-container",
-      threadId: input.threadId,
-      dockerId: null,
-    });
+        // Always pull Noli's pinned image for root/volume init (Server v2 §16.1), plus any user override image.
+        yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
+        if (input.image !== DEFAULT_CONTAINER_IMAGE) {
+          yield* ensureImage(connection, input.image);
+        }
+        const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
+        const homeVolume = homeVolumeName(input.threadId);
+        const claudeVolume = claudeVolumeName(input.threadId);
+        const codexVolume = codexVolumeName(input.threadId);
+        const opencodeVolume = opencodeVolumeName(input.threadId);
+        const gitdirVolume = gitdirVolumeName(input.threadId);
 
-    const createBody = {
-      Image: input.image,
-      User: "0:0",
-      WorkingDir: "/workspace",
-      Entrypoint: ["/noli/bin/noli-bridge", "init"],
-      Labels: runtimeLabels("thread-container", input.threadId, {
-        "noli.project_id": input.projectId,
-        "noli.generation": String(input.generation),
-      }),
-      HostConfig: {
-        NetworkMode: "none",
-        CapDrop: ["ALL"],
-        CapAdd: ["KILL"],
-        SecurityOpt: ["no-new-privileges:true"],
-        ReadonlyRootfs: true,
-        PidsLimit: effectiveLimits.pidsLimit,
-        Memory: effectiveLimits.memoryGb * BYTES_PER_GIB,
-        NanoCpus: effectiveLimits.cpuCores * NANO_CPUS_PER_CORE,
-        Tmpfs: {
-          "/tmp": "rw,nosuid,nodev,size=512m",
-          "/run": "rw,nosuid,nodev,size=32m",
-        },
-        Mounts: [
-          {
-            Type: "bind",
-            Source: input.worktreePath,
-            Target: "/workspace",
-            ReadOnly: false,
-          },
-          {
-            // Noli-owned read-only pointer file outside the worktree prevents `/workspace/.git`
-            // replacement attacks against host Git / IDEs (Council A1).
-            Type: "bind",
-            Source: input.hostGitPointerFile,
-            Target: "/workspace/.git",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: input.hostObjectsDir,
-            Target: "/noli/git-objects",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: caDir,
-            Target: "/noli/ca",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: passwdPath,
-            Target: "/etc/passwd",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: groupPath,
-            Target: "/etc/group",
-            ReadOnly: true,
-          },
-          ...validatedFolders.map((folder) => ({
-            Type: "bind",
-            Source: folder.source,
-            Target: folder.target,
-            ReadOnly: folder.mode === "ro",
-          })),
-          ...(input.inputsDir === undefined
-            ? []
-            : [
-                {
-                  Type: "bind",
-                  Source: input.inputsDir,
-                  Target: CONTAINER_INPUTS_DIR,
-                  ReadOnly: true,
-                },
-              ]),
-          {
-            Type: "volume",
-            Source: toolsVolume,
-            Target: "/noli/bin",
-            ReadOnly: true,
-          },
-          {
-            Type: "volume",
-            Source: homeVolume,
-            Target: "/noli/home",
-            ReadOnly: false,
-            VolumeOptions: { NoCopy: true },
-          },
-          {
-            // Dedicated mountpoint volume defeats rename(`.claude`) overlay bypasses (Server v2 §0.1).
-            Type: "volume",
-            Source: claudeVolume,
-            Target: CONTAINER_CLAUDE_MOUNT_ROOT,
-            ReadOnly: false,
-            VolumeOptions: { NoCopy: true },
-          },
-          {
-            Type: "volume",
-            Source: codexVolume,
-            Target: CONTAINER_CODEX_MOUNT_ROOT,
-            ReadOnly: false,
-            VolumeOptions: { NoCopy: true },
-          },
-          ...(input.overlayMounts ?? []).map((overlay) => ({
-            Type: "bind",
-            Source: overlay.source,
-            Target: overlay.target,
-            ReadOnly: true,
-          })),
-          {
-            Type: "volume",
-            Source: gitdirVolume,
-            Target: "/noli/gitdir",
-            ReadOnly: false,
-            VolumeOptions: { NoCopy: true },
-          },
-        ],
-      },
-    };
-
-    const sendCreate = () =>
-      connection
-        .send(
-          "createThreadContainer",
-          "POST",
-          `/containers/create?name=${encodeURIComponent(containerName)}`,
-          createBody,
-        )
-        .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-
-    let createResp = yield* sendCreate();
-    if (createResp.status === 409) {
-      const cleaned = yield* removeConflictingOrphan(
-        connection,
-        containerName,
-        input.threadId,
-        "thread-container",
-      );
-      if (cleaned) {
-        createResp = yield* sendCreate();
-      }
-    }
-
-    const containerId =
-      typeof record(createResp.body).Id === "string"
-        ? (record(createResp.body).Id as string)
-        : null;
-    if (createResp.status >= 300 || containerId === null) {
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: containerName,
-      });
-      const apiMessage =
-        typeof record(createResp.body).message === "string"
-          ? (record(createResp.body).message as string)
-          : "unexpected response body";
-      return yield* new ContainerOperationError({
-        operation: "createThreadContainer",
-        detail: `Docker returned HTTP ${createResp.status}: ${apiMessage}`,
-      });
-    }
-    yield* updateRuntimeResourceId({
-      engineId: connection.info.id,
-      kind: "container",
-      name: containerName,
-      dockerId: containerId,
-    });
-
-    const startResp = yield* connection
-      .send("startThreadContainer", "POST", `/containers/${encodeURIComponent(containerId)}/start`)
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-    if (startResp.status >= 300 && startResp.status !== 304) {
-      yield* connection
-        .send(
-          "cleanupFailedCreate",
-          "DELETE",
-          `/containers/${encodeURIComponent(containerId)}?force=true`,
-        )
-        .pipe(Effect.ignore);
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: containerName,
-      });
-      return yield* new ContainerOperationError({
-        operation: "startThreadContainer",
-        detail: `Failed to start thread container (HTTP ${startResp.status}).`,
-      });
-    }
-
-    return {
-      containerId,
-      engineId: connection.info.id,
-      dockerEndpoint: connection.endpoint.socketPath,
-      toolsVolume,
-      homeVolume,
-      claudeVolume,
-      codexVolume,
-      gitdirVolume,
-      volumeLayout: initResult.volumeLayout,
-      gitdirSeededAt: initResult.gitdirSeededAt,
-      identity,
-    } satisfies CreatedThreadContainer;
-  });
-
-  const createAndStartGitInspectContainer = Effect.fn(
-    "ContainerRuntime.createAndStartGitInspectContainer",
-  )(function* (input: CreateGitInspectContainerInput) {
-    const { connection, identity } = yield* connectEngine(input.expectedEngineId);
-    // Inspection always uses Noli's pinned image, never user overrides (Server v2 §16.1).
-    yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
-    const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
-    const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
-      paths,
-      input.threadId,
-      identity.uid,
-      identity.gid,
-    );
-
-    const inspectName = input.containerNameOverride ?? gitInspectContainerName(input.threadId);
-    const role = input.containerNameOverride !== undefined ? "pool-c-inspect" : "git-inspect";
-    yield* removeConflictingOrphan(connection, inspectName, input.threadId, role);
-    yield* recordRuntimeResource({
-      engineId: connection.info.id,
-      kind: "container",
-      name: inspectName,
-      role,
-      threadId: input.threadId,
-      dockerId: null,
-    });
-
-    const createResp = yield* connection
-      .send(
-        "createGitInspectContainer",
-        "POST",
-        `/containers/create?name=${encodeURIComponent(inspectName)}`,
-        {
-          Image: DEFAULT_CONTAINER_IMAGE,
-          User: "0:0",
-          WorkingDir: "/tmp",
-          Entrypoint: ["/noli/bin/noli-bridge", "init"],
-          Labels: runtimeLabels(role, input.threadId),
-          HostConfig: {
-            NetworkMode: "none",
-            CapDrop: ["ALL"],
-            CapAdd: ["KILL"],
-            SecurityOpt: ["no-new-privileges:true"],
-            ReadonlyRootfs: true,
-            PidsLimit: 128,
-            Memory: 512 * 1024 * 1024,
-            Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
-            Mounts: [
-              {
-                Type: "bind",
-                Source: input.hostObjectsDir,
-                Target: "/noli/git-objects",
-                ReadOnly: true,
-              },
-              {
-                Type: "bind",
-                Source: passwdPath,
-                Target: "/etc/passwd",
-                ReadOnly: true,
-              },
-              {
-                Type: "bind",
-                Source: groupPath,
-                Target: "/etc/group",
-                ReadOnly: true,
-              },
-              {
-                Type: "volume",
-                Source: toolsVolume,
-                Target: "/noli/bin",
-                ReadOnly: true,
-              },
-              {
-                Type: "volume",
-                Source: input.gitdirVolume,
-                Target: "/noli/gitdir",
-                ReadOnly: true,
-                VolumeOptions: { NoCopy: true },
-              },
-            ],
-          },
-        },
-      )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-
-    const containerId =
-      typeof record(createResp.body).Id === "string"
-        ? (record(createResp.body).Id as string)
-        : null;
-    if (createResp.status >= 300 || containerId === null) {
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: inspectName,
-      });
-      return yield* new ContainerOperationError({
-        operation: "createGitInspectContainer",
-        detail: `Docker returned HTTP ${createResp.status} creating read-only git-inspect container.`,
-      });
-    }
-    yield* updateRuntimeResourceId({
-      engineId: connection.info.id,
-      kind: "container",
-      name: inspectName,
-      dockerId: containerId,
-    });
-
-    const startResp = yield* connection
-      .send(
-        "startGitInspectContainer",
-        "POST",
-        `/containers/${encodeURIComponent(containerId)}/start`,
-      )
-      .pipe(
-        Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-        Effect.onInterrupt(() =>
-          connection
-            .send(
-              "cleanupInterruptedGitInspect",
-              "DELETE",
-              `/containers/${encodeURIComponent(containerId)}?force=true`,
-            )
-            .pipe(
-              Effect.flatMap((r) =>
-                r.status < 300 || r.status === 404
-                  ? forgetRuntimeResource({
-                      engineId: connection.info.id,
-                      kind: "container",
-                      name: inspectName,
-                    })
-                  : Effect.void,
-              ),
-              Effect.ignore,
-            ),
-        ),
-      );
-    if (startResp.status >= 300 && startResp.status !== 304) {
-      const cleaned = yield* connection
-        .send(
-          "cleanupFailedGitInspect",
-          "DELETE",
-          `/containers/${encodeURIComponent(containerId)}?force=true`,
-        )
-        .pipe(
-          Effect.map((r) => r.status < 300 || r.status === 404),
-          Effect.orElseSucceed(() => false),
+        const caDir = yield* writeCABundle(input.threadId, input.caPem);
+        const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
+          paths,
+          input.threadId,
+          identity.uid,
+          identity.gid,
         );
-      if (cleaned) {
-        yield* forgetRuntimeResource({
+
+        // Unconditional root stub normalization in pinned image + one-time harness-user Git seeding.
+        const initResult = yield* ContainerVolumeInit.prepareThreadVolumes({
+          conn: connection,
+          threadId: input.threadId,
+          projectId: input.projectId,
+          pinnedImage: DEFAULT_CONTAINER_IMAGE,
+          homeVolume,
+          claudeVolume,
+          codexVolume,
+          opencodeVolume,
+          gitdirVolume,
+          hostObjectsDir: input.hostObjectsDir,
+          passwdPath,
+          groupPath,
+          baseCommit: input.baseCommit,
+          threadBranch: input.threadBranch ?? null,
+          sanitizedRemotes: input.sanitizedRemotes ?? [],
+          identity,
+          existingVolumeLayout: input.existingVolumeLayout ?? 0,
+          gitdirSeededAt: input.gitdirSeededAt ?? null,
+          hooks: {
+            runtimeLabels,
+            recordRuntimeResource,
+            updateRuntimeResourceId,
+            forgetRuntimeResource,
+          },
+        });
+
+        // Re-verify shared folder realpath + (dev, ino) immediately before container create (Server v2 §11.1).
+        for (const folder of validatedFolders) {
+          const rechecked = yield* Effect.tryPromise({
+            try: async () => {
+              const real = await NodeFSP.realpath(folder.source);
+              const st = await NodeFSP.stat(real);
+              return { real, isDirectory: st.isDirectory(), dev: st.dev, ino: st.ino };
+            },
+            catch: () =>
+              new ContainerOperationError({
+                operation: "recheckSharedFolder",
+                detail: `Shared folder ${folder.source} disappeared before container create.`,
+              }),
+          });
+          if (
+            !rechecked.isDirectory ||
+            rechecked.real !== folder.source ||
+            rechecked.dev !== folder.dev ||
+            rechecked.ino !== folder.ino
+          ) {
+            return yield* new ContainerOperationError({
+              operation: "recheckSharedFolder",
+              detail: `Shared folder ${folder.source} changed identity (dev/ino) before container create.`,
+            });
+          }
+        }
+
+        const containerName = threadContainerName(input.threadId, input.generation);
+        yield* recordRuntimeResource({
           engineId: connection.info.id,
           kind: "container",
-          name: inspectName,
+          name: containerName,
+          role: "thread-container",
+          threadId: input.threadId,
+          dockerId: null,
         });
-      }
-      return yield* new ContainerOperationError({
-        operation: "startGitInspectContainer",
-        detail: `Failed to start git-inspect container (HTTP ${startResp.status}).`,
-      });
-    }
 
-    return {
-      containerId,
-      dockerEndpoint: connection.endpoint.socketPath,
-      identity,
-    } satisfies CreatedGitInspectContainer;
-  });
-
-  const createAndStartWorkspaceInspectContainer = Effect.fn(
-    "ContainerRuntime.createAndStartWorkspaceInspectContainer",
-  )(function* (input: CreateWorkspaceInspectContainerInput) {
-    const { connection, identity } = yield* connectEngine(input.expectedEngineId);
-    yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
-    const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
-    const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
-      paths,
-      input.threadId,
-      identity.uid,
-      identity.gid,
-    );
-
-    const inspectName =
-      input.containerNameOverride ?? workspaceInspectContainerName(input.threadId);
-    yield* removeConflictingOrphan(connection, inspectName, input.threadId, "workspace-inspect");
-    yield* recordRuntimeResource({
-      engineId: connection.info.id,
-      kind: "container",
-      name: inspectName,
-      role: "workspace-inspect",
-      threadId: input.threadId,
-      dockerId: null,
-    });
-
-    const createResp = yield* connection
-      .send(
-        "createWorkspaceInspectContainer",
-        "POST",
-        `/containers/create?name=${encodeURIComponent(inspectName)}`,
-        {
-          Image: DEFAULT_CONTAINER_IMAGE,
+        const createBody = {
+          Image: input.image,
           User: "0:0",
           WorkingDir: "/workspace",
-          Env: ["GIT_OPTIONAL_LOCKS=0"],
           Entrypoint: ["/noli/bin/noli-bridge", "init"],
-          Labels: runtimeLabels("workspace-inspect", input.threadId),
+          Labels: runtimeLabels("thread-container", input.threadId, {
+            "noli.project_id": input.projectId,
+            "noli.generation": String(input.generation),
+          }),
           HostConfig: {
             NetworkMode: "none",
             CapDrop: ["ALL"],
             CapAdd: ["KILL"],
             SecurityOpt: ["no-new-privileges:true"],
             ReadonlyRootfs: true,
-            PidsLimit: 128,
-            Memory: 512 * 1024 * 1024,
-            Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+            PidsLimit: effectiveLimits.pidsLimit,
+            Memory: effectiveLimits.memoryGb * BYTES_PER_GIB,
+            NanoCpus: effectiveLimits.cpuCores * NANO_CPUS_PER_CORE,
+            Tmpfs: {
+              "/tmp": "rw,nosuid,nodev,size=512m",
+              "/run": "rw,nosuid,nodev,size=32m",
+            },
             Mounts: [
               {
                 Type: "bind",
                 Source: input.worktreePath,
                 Target: "/workspace",
-                ReadOnly: true,
+                ReadOnly: false,
               },
               {
+                // Noli-owned read-only pointer file outside the worktree prevents `/workspace/.git`
+                // replacement attacks against host Git / IDEs (Council A1).
                 Type: "bind",
                 Source: input.hostGitPointerFile,
                 Target: "/workspace/.git",
@@ -1501,6 +1239,12 @@ const make = Effect.gen(function* () {
               },
               {
                 Type: "bind",
+                Source: caDir,
+                Target: "/noli/ca",
+                ReadOnly: true,
+              },
+              {
+                Type: "bind",
                 Source: passwdPath,
                 Target: "/etc/passwd",
                 ReadOnly: true,
@@ -1511,6 +1255,22 @@ const make = Effect.gen(function* () {
                 Target: "/etc/group",
                 ReadOnly: true,
               },
+              ...validatedFolders.map((folder) => ({
+                Type: "bind",
+                Source: folder.source,
+                Target: folder.target,
+                ReadOnly: folder.mode === "ro",
+              })),
+              ...(input.inputsDir === undefined
+                ? []
+                : [
+                    {
+                      Type: "bind",
+                      Source: input.inputsDir,
+                      Target: CONTAINER_INPUTS_DIR,
+                      ReadOnly: true,
+                    },
+                  ]),
               {
                 Type: "volume",
                 Source: toolsVolume,
@@ -1519,155 +1279,575 @@ const make = Effect.gen(function* () {
               },
               {
                 Type: "volume",
-                Source: input.gitdirVolume,
-                Target: "/noli/gitdir",
+                Source: homeVolume,
+                Target: "/noli/home",
+                ReadOnly: false,
+                VolumeOptions: { NoCopy: true },
+              },
+              {
+                // Dedicated mountpoint volume defeats rename(`.claude`) overlay bypasses (Server v2 §0.1).
+                Type: "volume",
+                Source: claudeVolume,
+                Target: CONTAINER_CLAUDE_MOUNT_ROOT,
+                ReadOnly: false,
+                VolumeOptions: { NoCopy: true },
+              },
+              {
+                Type: "volume",
+                Source: codexVolume,
+                Target: CONTAINER_CODEX_MOUNT_ROOT,
+                ReadOnly: false,
+                VolumeOptions: { NoCopy: true },
+              },
+              {
+                // Dedicated OpenCode config volume defeats rename(`.config/opencode`) overlay bypasses (M2 Invariant #3).
+                Type: "volume",
+                Source: opencodeVolume,
+                Target: CONTAINER_OPENCODE_MOUNT_ROOT,
+                ReadOnly: false,
+                VolumeOptions: { NoCopy: true },
+              },
+              ...(input.overlayMounts ?? []).map((overlay) => ({
+                Type: "bind",
+                Source: overlay.source,
+                Target: overlay.target,
                 ReadOnly: true,
+              })),
+              {
+                Type: "volume",
+                Source: gitdirVolume,
+                Target: "/noli/gitdir",
+                ReadOnly: false,
                 VolumeOptions: { NoCopy: true },
               },
             ],
           },
-        },
-      )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        };
 
-    const containerId =
-      typeof record(createResp.body).Id === "string"
-        ? (record(createResp.body).Id as string)
-        : null;
-    if (createResp.status >= 300 || containerId === null) {
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: inspectName,
-      });
-      return yield* new ContainerOperationError({
-        operation: "createWorkspaceInspectContainer",
-        detail: `Docker returned HTTP ${createResp.status} creating workspace-inspect container.`,
-      });
-    }
-    yield* updateRuntimeResourceId({
-      engineId: connection.info.id,
-      kind: "container",
-      name: inspectName,
-      dockerId: containerId,
-    });
-
-    const startResp = yield* connection
-      .send(
-        "startWorkspaceInspectContainer",
-        "POST",
-        `/containers/${encodeURIComponent(containerId)}/start`,
-      )
-      .pipe(
-        Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-        Effect.onInterrupt(() =>
+        const sendCreate = () =>
           connection
             .send(
-              "cleanupInterruptedWorkspaceInspect",
+              "createThreadContainer",
+              "POST",
+              `/containers/create?name=${encodeURIComponent(containerName)}`,
+              createBody,
+            )
+            .pipe(
+              Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+            );
+
+        let createResp = yield* sendCreate();
+        if (createResp.status === 409) {
+          const cleaned = yield* removeConflictingOrphan(
+            connection,
+            containerName,
+            input.threadId,
+            "thread-container",
+          );
+          if (cleaned) {
+            createResp = yield* sendCreate();
+          }
+        }
+
+        const containerId =
+          typeof record(createResp.body).Id === "string"
+            ? (record(createResp.body).Id as string)
+            : null;
+        if (createResp.status >= 300 || containerId === null) {
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "container",
+            name: containerName,
+          });
+          const apiMessage =
+            typeof record(createResp.body).message === "string"
+              ? (record(createResp.body).message as string)
+              : "unexpected response body";
+          return yield* new ContainerOperationError({
+            operation: "createThreadContainer",
+            detail: `Docker returned HTTP ${createResp.status}: ${apiMessage}`,
+          });
+        }
+        yield* updateRuntimeResourceId({
+          engineId: connection.info.id,
+          kind: "container",
+          name: containerName,
+          dockerId: containerId,
+        });
+
+        const startResp = yield* connection
+          .send(
+            "startThreadContainer",
+            "POST",
+            `/containers/${encodeURIComponent(containerId)}/start`,
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        if (startResp.status >= 300 && startResp.status !== 304) {
+          yield* connection
+            .send(
+              "cleanupFailedCreate",
+              "DELETE",
+              `/containers/${encodeURIComponent(containerId)}?force=true`,
+            )
+            .pipe(Effect.ignore);
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "container",
+            name: containerName,
+          });
+          return yield* new ContainerOperationError({
+            operation: "startThreadContainer",
+            detail: `Failed to start thread container (HTTP ${startResp.status}).`,
+          });
+        }
+
+        return {
+          containerId,
+          engineId: connection.info.id,
+          dockerEndpoint: connection.endpoint.socketPath,
+          toolsVolume,
+          homeVolume,
+          claudeVolume,
+          codexVolume,
+          opencodeVolume,
+          gitdirVolume,
+          volumeLayout: initResult.volumeLayout,
+          gitdirSeededAt: initResult.gitdirSeededAt,
+          identity,
+        } satisfies CreatedThreadContainer;
+      }),
+    );
+  });
+
+  const createAndStartGitInspectContainer = Effect.fn(
+    "ContainerRuntime.createAndStartGitInspectContainer",
+  )(function* (input: CreateGitInspectContainerInput) {
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection, identity } = yield* connectEngine(input.expectedEngineId, {
+          requireExpected: true,
+        });
+        // Inspection always uses Noli's pinned image, never user overrides (Server v2 §16.1).
+        yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
+        const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
+        const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
+          paths,
+          input.threadId,
+          identity.uid,
+          identity.gid,
+        );
+
+        const inspectName = input.containerNameOverride ?? gitInspectContainerName(input.threadId);
+        const role = input.containerNameOverride !== undefined ? "pool-c-inspect" : "git-inspect";
+        yield* removeConflictingOrphan(connection, inspectName, input.threadId, role);
+        yield* recordRuntimeResource({
+          engineId: connection.info.id,
+          kind: "container",
+          name: inspectName,
+          role,
+          threadId: input.threadId,
+          dockerId: null,
+        });
+
+        const createResp = yield* connection
+          .send(
+            "createGitInspectContainer",
+            "POST",
+            `/containers/create?name=${encodeURIComponent(inspectName)}`,
+            {
+              Image: DEFAULT_CONTAINER_IMAGE,
+              User: "0:0",
+              WorkingDir: "/tmp",
+              Entrypoint: ["/noli/bin/noli-bridge", "init"],
+              Labels: runtimeLabels(role, input.threadId),
+              HostConfig: {
+                NetworkMode: "none",
+                CapDrop: ["ALL"],
+                CapAdd: ["KILL"],
+                SecurityOpt: ["no-new-privileges:true"],
+                ReadonlyRootfs: true,
+                PidsLimit: 128,
+                Memory: 512 * 1024 * 1024,
+                Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+                Mounts: [
+                  {
+                    Type: "bind",
+                    Source: input.hostObjectsDir,
+                    Target: "/noli/git-objects",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "bind",
+                    Source: passwdPath,
+                    Target: "/etc/passwd",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "bind",
+                    Source: groupPath,
+                    Target: "/etc/group",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "volume",
+                    Source: toolsVolume,
+                    Target: "/noli/bin",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "volume",
+                    Source: input.gitdirVolume,
+                    Target: "/noli/gitdir",
+                    ReadOnly: true,
+                    VolumeOptions: { NoCopy: true },
+                  },
+                ],
+              },
+            },
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+
+        const containerId =
+          typeof record(createResp.body).Id === "string"
+            ? (record(createResp.body).Id as string)
+            : null;
+        if (createResp.status >= 300 || containerId === null) {
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "container",
+            name: inspectName,
+          });
+          return yield* new ContainerOperationError({
+            operation: "createGitInspectContainer",
+            detail: `Docker returned HTTP ${createResp.status} creating read-only git-inspect container.`,
+          });
+        }
+        yield* updateRuntimeResourceId({
+          engineId: connection.info.id,
+          kind: "container",
+          name: inspectName,
+          dockerId: containerId,
+        });
+
+        const startResp = yield* connection
+          .send(
+            "startGitInspectContainer",
+            "POST",
+            `/containers/${encodeURIComponent(containerId)}/start`,
+          )
+          .pipe(
+            Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+            Effect.onInterrupt(() =>
+              connection
+                .send(
+                  "cleanupInterruptedGitInspect",
+                  "DELETE",
+                  `/containers/${encodeURIComponent(containerId)}?force=true`,
+                )
+                .pipe(
+                  Effect.flatMap((r) =>
+                    r.status < 300 || r.status === 404
+                      ? forgetRuntimeResource({
+                          engineId: connection.info.id,
+                          kind: "container",
+                          name: inspectName,
+                        })
+                      : Effect.void,
+                  ),
+                  Effect.ignore,
+                ),
+            ),
+          );
+        if (startResp.status >= 300 && startResp.status !== 304) {
+          const cleaned = yield* connection
+            .send(
+              "cleanupFailedGitInspect",
               "DELETE",
               `/containers/${encodeURIComponent(containerId)}?force=true`,
             )
             .pipe(
-              Effect.flatMap((r) =>
-                r.status < 300 || r.status === 404
-                  ? forgetRuntimeResource({
-                      engineId: connection.info.id,
-                      kind: "container",
-                      name: inspectName,
-                    })
-                  : Effect.void,
-              ),
-              Effect.ignore,
-            ),
-        ),
-      );
-    if (startResp.status >= 300 && startResp.status !== 304) {
-      const cleaned = yield* connection
-        .send(
-          "cleanupFailedWorkspaceInspect",
-          "DELETE",
-          `/containers/${encodeURIComponent(containerId)}?force=true`,
-        )
-        .pipe(
-          Effect.map((r) => r.status < 300 || r.status === 404),
-          Effect.orElseSucceed(() => false),
+              Effect.map((r) => r.status < 300 || r.status === 404),
+              Effect.orElseSucceed(() => false),
+            );
+          if (cleaned) {
+            yield* forgetRuntimeResource({
+              engineId: connection.info.id,
+              kind: "container",
+              name: inspectName,
+            });
+          }
+          return yield* new ContainerOperationError({
+            operation: "startGitInspectContainer",
+            detail: `Failed to start git-inspect container (HTTP ${startResp.status}).`,
+          });
+        }
+
+        return {
+          containerId,
+          dockerEndpoint: connection.endpoint.socketPath,
+          identity,
+        } satisfies CreatedGitInspectContainer;
+      }),
+    );
+  });
+
+  const createAndStartWorkspaceInspectContainer = Effect.fn(
+    "ContainerRuntime.createAndStartWorkspaceInspectContainer",
+  )(function* (input: CreateWorkspaceInspectContainerInput) {
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection, identity } = yield* connectEngine(input.expectedEngineId, {
+          requireExpected: true,
+        });
+        yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
+        const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
+        const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
+          paths,
+          input.threadId,
+          identity.uid,
+          identity.gid,
         );
-      if (cleaned) {
+
+        const inspectName =
+          input.containerNameOverride ?? workspaceInspectContainerName(input.threadId);
+        yield* removeConflictingOrphan(
+          connection,
+          inspectName,
+          input.threadId,
+          "workspace-inspect",
+        );
+        yield* recordRuntimeResource({
+          engineId: connection.info.id,
+          kind: "container",
+          name: inspectName,
+          role: "workspace-inspect",
+          threadId: input.threadId,
+          dockerId: null,
+        });
+
+        const createResp = yield* connection
+          .send(
+            "createWorkspaceInspectContainer",
+            "POST",
+            `/containers/create?name=${encodeURIComponent(inspectName)}`,
+            {
+              Image: DEFAULT_CONTAINER_IMAGE,
+              User: "0:0",
+              WorkingDir: "/workspace",
+              Env: ["GIT_OPTIONAL_LOCKS=0"],
+              Entrypoint: ["/noli/bin/noli-bridge", "init"],
+              Labels: runtimeLabels("workspace-inspect", input.threadId),
+              HostConfig: {
+                NetworkMode: "none",
+                CapDrop: ["ALL"],
+                CapAdd: ["KILL"],
+                SecurityOpt: ["no-new-privileges:true"],
+                ReadonlyRootfs: true,
+                PidsLimit: 128,
+                Memory: 512 * 1024 * 1024,
+                Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+                Mounts: [
+                  {
+                    Type: "bind",
+                    Source: input.worktreePath,
+                    Target: "/workspace",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "bind",
+                    Source: input.hostGitPointerFile,
+                    Target: "/workspace/.git",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "bind",
+                    Source: input.hostObjectsDir,
+                    Target: "/noli/git-objects",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "bind",
+                    Source: passwdPath,
+                    Target: "/etc/passwd",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "bind",
+                    Source: groupPath,
+                    Target: "/etc/group",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "volume",
+                    Source: toolsVolume,
+                    Target: "/noli/bin",
+                    ReadOnly: true,
+                  },
+                  {
+                    Type: "volume",
+                    Source: input.gitdirVolume,
+                    Target: "/noli/gitdir",
+                    ReadOnly: true,
+                    VolumeOptions: { NoCopy: true },
+                  },
+                ],
+              },
+            },
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+
+        const containerId =
+          typeof record(createResp.body).Id === "string"
+            ? (record(createResp.body).Id as string)
+            : null;
+        if (createResp.status >= 300 || containerId === null) {
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "container",
+            name: inspectName,
+          });
+          return yield* new ContainerOperationError({
+            operation: "createWorkspaceInspectContainer",
+            detail: `Docker returned HTTP ${createResp.status} creating workspace-inspect container.`,
+          });
+        }
+        yield* updateRuntimeResourceId({
+          engineId: connection.info.id,
+          kind: "container",
+          name: inspectName,
+          dockerId: containerId,
+        });
+
+        const startResp = yield* connection
+          .send(
+            "startWorkspaceInspectContainer",
+            "POST",
+            `/containers/${encodeURIComponent(containerId)}/start`,
+          )
+          .pipe(
+            Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+            Effect.onInterrupt(() =>
+              connection
+                .send(
+                  "cleanupInterruptedWorkspaceInspect",
+                  "DELETE",
+                  `/containers/${encodeURIComponent(containerId)}?force=true`,
+                )
+                .pipe(
+                  Effect.flatMap((r) =>
+                    r.status < 300 || r.status === 404
+                      ? forgetRuntimeResource({
+                          engineId: connection.info.id,
+                          kind: "container",
+                          name: inspectName,
+                        })
+                      : Effect.void,
+                  ),
+                  Effect.ignore,
+                ),
+            ),
+          );
+        if (startResp.status >= 300 && startResp.status !== 304) {
+          const cleaned = yield* connection
+            .send(
+              "cleanupFailedWorkspaceInspect",
+              "DELETE",
+              `/containers/${encodeURIComponent(containerId)}?force=true`,
+            )
+            .pipe(
+              Effect.map((r) => r.status < 300 || r.status === 404),
+              Effect.orElseSucceed(() => false),
+            );
+          if (cleaned) {
+            yield* forgetRuntimeResource({
+              engineId: connection.info.id,
+              kind: "container",
+              name: inspectName,
+            });
+          }
+          return yield* new ContainerOperationError({
+            operation: "startWorkspaceInspectContainer",
+            detail: `Failed to start workspace-inspect container (HTTP ${startResp.status}).`,
+          });
+        }
+
+        return {
+          containerId,
+          dockerEndpoint: connection.endpoint.socketPath,
+          identity,
+        } satisfies CreatedGitInspectContainer;
+      }),
+    );
+  });
+
+  const removeGitInspectOrphan = Effect.fn("ContainerRuntime.removeGitInspectOrphan")(function* (
+    threadId: ThreadId,
+    expectedEngineId?: ExpectedContainerEngine,
+  ) {
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
+        const inspectName = gitInspectContainerName(threadId);
+        const ok = yield* removeConflictingOrphan(connection, inspectName, threadId, "git-inspect");
+        if (!ok) {
+          return yield* new ContainerOperationError({
+            operation: "removeGitInspectOrphan",
+            detail: `Could not remove leftover git-inspect container for thread ${threadId}.`,
+          });
+        }
         yield* forgetRuntimeResource({
           engineId: connection.info.id,
           kind: "container",
           name: inspectName,
         });
-      }
-      return yield* new ContainerOperationError({
-        operation: "startWorkspaceInspectContainer",
-        detail: `Failed to start workspace-inspect container (HTTP ${startResp.status}).`,
-      });
-    }
-
-    return {
-      containerId,
-      dockerEndpoint: connection.endpoint.socketPath,
-      identity,
-    } satisfies CreatedGitInspectContainer;
-  });
-
-  const removeGitInspectOrphan = Effect.fn("ContainerRuntime.removeGitInspectOrphan")(function* (
-    threadId: ThreadId,
-    expectedEngineId?: string | null,
-  ) {
-    const { connection } = yield* connectEngine(expectedEngineId);
-    const inspectName = gitInspectContainerName(threadId);
-    const ok = yield* removeConflictingOrphan(connection, inspectName, threadId, "git-inspect");
-    if (!ok) {
-      return yield* new ContainerOperationError({
-        operation: "removeGitInspectOrphan",
-        detail: `Could not remove leftover git-inspect container for thread ${threadId}.`,
-      });
-    }
-    yield* forgetRuntimeResource({
-      engineId: connection.info.id,
-      kind: "container",
-      name: inspectName,
-    });
-    const pooledName = pooledClassCInspectContainerName(threadId);
-    yield* removeConflictingOrphan(connection, pooledName, threadId, "pool-c-inspect");
-    yield* forgetRuntimeResource({
-      engineId: connection.info.id,
-      kind: "container",
-      name: pooledName,
-    });
+        const pooledName = pooledClassCInspectContainerName(threadId);
+        yield* removeConflictingOrphan(connection, pooledName, threadId, "pool-c-inspect");
+        yield* forgetRuntimeResource({
+          engineId: connection.info.id,
+          kind: "container",
+          name: pooledName,
+        });
+      }),
+    );
   });
 
   const currentToolsVolumeName = Effect.fn("ContainerRuntime.currentToolsVolumeName")(function* (
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
   ) {
-    const { connection } = yield* connectEngine(expectedEngineId);
-    const { volumeName } = yield* tools.ensureToolsVolume(connection);
-    return volumeName;
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId);
+        const { volumeName } = yield* tools.ensureToolsVolume(connection);
+        return volumeName;
+      }),
+    );
   });
 
   const removeWorkspaceInspectOrphan = Effect.fn("ContainerRuntime.removeWorkspaceInspectOrphan")(
-    function* (threadId: ThreadId, expectedEngineId?: string | null) {
-      const { connection } = yield* connectEngine(expectedEngineId);
-      const inspectName = workspaceInspectContainerName(threadId);
-      const ok = yield* removeConflictingOrphan(
-        connection,
-        inspectName,
-        threadId,
-        "workspace-inspect",
+    function* (threadId: ThreadId, expectedEngineId?: ExpectedContainerEngine) {
+      return yield* trackEngineOperation(
+        Effect.gen(function* () {
+          const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
+          const inspectName = workspaceInspectContainerName(threadId);
+          const ok = yield* removeConflictingOrphan(
+            connection,
+            inspectName,
+            threadId,
+            "workspace-inspect",
+          );
+          if (!ok) {
+            return yield* new ContainerOperationError({
+              operation: "removeWorkspaceInspectOrphan",
+              detail: `Could not remove leftover workspace-inspect container for thread ${threadId}.`,
+            });
+          }
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "container",
+            name: inspectName,
+          });
+        }),
       );
-      if (!ok) {
-        return yield* new ContainerOperationError({
-          operation: "removeWorkspaceInspectOrphan",
-          detail: `Could not remove leftover workspace-inspect container for thread ${threadId}.`,
-        });
-      }
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: inspectName,
-      });
     },
   );
 
@@ -1676,163 +1856,212 @@ const make = Effect.gen(function* () {
       readonly threadId: ThreadId;
       readonly containerName: string;
       readonly role: ContainerInspectOrphanRole;
-      readonly expectedEngineId?: string | null | undefined;
+      readonly expectedEngineId?: ExpectedContainerEngine;
     }) {
-      const { connection } = yield* connectEngine(input.expectedEngineId);
-      const ok = yield* removeConflictingOrphan(
-        connection,
-        input.containerName,
-        input.threadId,
-        input.role,
+      return yield* trackEngineOperation(
+        Effect.gen(function* () {
+          const { connection } = yield* connectEngine(input.expectedEngineId, {
+            requireExpected: true,
+          });
+          const ok = yield* removeConflictingOrphan(
+            connection,
+            input.containerName,
+            input.threadId,
+            input.role,
+          );
+          if (!ok) {
+            return yield* new ContainerOperationError({
+              operation: "removeRegisteredInspectOrphan",
+              detail: `Could not remove leftover ${input.role} container ${input.containerName} for thread ${input.threadId}.`,
+            });
+          }
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "container",
+            name: input.containerName,
+          });
+        }),
       );
-      if (!ok) {
-        return yield* new ContainerOperationError({
-          operation: "removeRegisteredInspectOrphan",
-          detail: `Could not remove leftover ${input.role} container ${input.containerName} for thread ${input.threadId}.`,
-        });
-      }
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: input.containerName,
-      });
     },
   );
 
   const startExistingContainer = Effect.fn("ContainerRuntime.startExistingContainer")(function* (
     containerId: string,
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
   ): Effect.fn.Return<
     StartExistingContainerResult,
     ContainerEngineUnavailable | ContainerOperationError
   > {
-    const { connection, identity } = yield* connectEngine(expectedEngineId);
-    const startResp = yield* connection
-      .send("startThreadContainer", "POST", `/containers/${encodeURIComponent(containerId)}/start`)
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-    if (startResp.status === 404) {
-      return { status: "not_found" };
-    }
-    if (startResp.status >= 300 && startResp.status !== 304) {
-      return yield* new ContainerOperationError({
-        operation: "startExistingContainer",
-        detail: `Failed to start container (HTTP ${startResp.status}).`,
-      });
-    }
-    return { status: "started", dockerEndpoint: connection.endpoint.socketPath, identity };
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection, identity } = yield* connectEngine(expectedEngineId, {
+          requireExpected: true,
+        });
+        const startResp = yield* connection
+          .send(
+            "startThreadContainer",
+            "POST",
+            `/containers/${encodeURIComponent(containerId)}/start`,
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        if (startResp.status === 404) {
+          return { status: "not_found" } as const;
+        }
+        if (startResp.status >= 300 && startResp.status !== 304) {
+          return yield* new ContainerOperationError({
+            operation: "startExistingContainer",
+            detail: `Failed to start container (HTTP ${startResp.status}).`,
+          });
+        }
+        return {
+          status: "started",
+          dockerEndpoint: connection.endpoint.socketPath,
+          identity,
+        } as const;
+      }),
+    );
   });
 
   const stopContainer = Effect.fn("ContainerRuntime.stopContainer")(function* (
     containerId: string,
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
   ) {
-    const { connection } = yield* connectEngine(expectedEngineId);
-    const resp = yield* connection
-      .send(
-        "stopThreadContainer",
-        "POST",
-        `/containers/${encodeURIComponent(containerId)}/stop?t=5`,
-      )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-    if (resp.status >= 300 && resp.status !== 304 && resp.status !== 404) {
-      return yield* new ContainerOperationError({
-        operation: "stopContainer",
-        detail: `Docker returned HTTP ${resp.status} stopping container ${containerId}.`,
-      });
-    }
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
+        const resp = yield* connection
+          .send(
+            "stopThreadContainer",
+            "POST",
+            `/containers/${encodeURIComponent(containerId)}/stop?t=5`,
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        if (resp.status >= 300 && resp.status !== 304 && resp.status !== 404) {
+          return yield* new ContainerOperationError({
+            operation: "stopContainer",
+            detail: `Docker returned HTTP ${resp.status} stopping container ${containerId}.`,
+          });
+        }
+      }),
+    );
   });
 
   const removeContainer = Effect.fn("ContainerRuntime.removeContainer")(function* (
     containerId: string,
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
   ) {
-    const { connection } = yield* connectEngine(expectedEngineId);
-    const resp = yield* connection
-      .send(
-        "removeThreadContainer",
-        "DELETE",
-        `/containers/${encodeURIComponent(containerId)}?force=true`,
-      )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-    if (resp.status >= 300 && resp.status !== 404) {
-      return yield* new ContainerOperationError({
-        operation: "removeContainer",
-        detail: `Docker returned HTTP ${resp.status} removing container ${containerId}.`,
-      });
-    }
-    if (Option.isSome(containerStore)) {
-      yield* containerStore.value.removeRuntimeResourceByDockerId({
-        engineId: connection.info.id,
-        kind: "container",
-        dockerIdOrName: containerId,
-      });
-    }
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
+        const resp = yield* connection
+          .send(
+            "removeThreadContainer",
+            "DELETE",
+            `/containers/${encodeURIComponent(containerId)}?force=true`,
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        if (resp.status >= 300 && resp.status !== 404) {
+          return yield* new ContainerOperationError({
+            operation: "removeContainer",
+            detail: `Docker returned HTTP ${resp.status} removing container ${containerId}.`,
+          });
+        }
+        if (Option.isSome(containerStore)) {
+          yield* containerStore.value.removeRuntimeResourceByDockerId({
+            engineId: connection.info.id,
+            kind: "container",
+            dockerIdOrName: containerId,
+          });
+        }
+      }),
+    );
   });
 
   const removeVolumes = Effect.fn("ContainerRuntime.removeVolumes")(function* (
     volumeNames: ReadonlyArray<string>,
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
   ) {
     if (volumeNames.length === 0) return;
-    const { connection } = yield* connectEngine(expectedEngineId);
-    for (const name of volumeNames) {
-      const resp = yield* connection
-        .send("removeThreadVolume", "DELETE", `/volumes/${encodeURIComponent(name)}?force=true`)
-        .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-      if (resp.status >= 300 && resp.status !== 404) {
-        return yield* new ContainerOperationError({
-          operation: "removeVolumes",
-          detail: `Docker returned HTTP ${resp.status} removing volume ${name}.`,
-        });
-      }
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "volume",
-        name,
-      });
-    }
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
+        for (const name of volumeNames) {
+          const resp = yield* connection
+            .send("removeThreadVolume", "DELETE", `/volumes/${encodeURIComponent(name)}?force=true`)
+            .pipe(
+              Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+            );
+          if (resp.status >= 300 && resp.status !== 404) {
+            return yield* new ContainerOperationError({
+              operation: "removeVolumes",
+              detail: `Docker returned HTTP ${resp.status} removing volume ${name}.`,
+            });
+          }
+          yield* forgetRuntimeResource({
+            engineId: connection.info.id,
+            kind: "volume",
+            name,
+          });
+        }
+      }),
+    );
   });
 
   const verifyContainerAbsent = Effect.fn("ContainerRuntime.verifyContainerAbsent")(function* (
     containerId: string,
-    expectedEngineId?: string | null,
+    expectedEngineId?: ExpectedContainerEngine,
   ) {
-    const { connection } = yield* connectEngine(expectedEngineId);
-    const resp = yield* connection
-      .send("verifyContainerAbsent", "GET", `/containers/${encodeURIComponent(containerId)}/json`)
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-    return resp.status === 404;
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
+        const resp = yield* connection
+          .send(
+            "verifyContainerAbsent",
+            "GET",
+            `/containers/${encodeURIComponent(containerId)}/json`,
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        return resp.status === 404;
+      }),
+    );
   });
 
   const inspectContainerMetadata = Effect.fn("ContainerRuntime.inspectContainerMetadata")(
     function* (
       containerId: string,
-      expectedEngineId?: string | null,
+      expectedEngineId?: ExpectedContainerEngine,
     ): Effect.fn.Return<ContainerInspectMetadata> {
-      const connected = yield* connectEngine(expectedEngineId).pipe(
-        Effect.orElseSucceed(() => null),
+      return yield* trackEngineOperation(
+        Effect.gen(function* () {
+          const connected = yield* connectEngine(expectedEngineId, { requireExpected: true }).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (connected === null) return { startedAt: null, imageDigest: null };
+          const resp = yield* connected.connection
+            .send(
+              "inspectContainerMetadata",
+              "GET",
+              `/containers/${encodeURIComponent(containerId)}/json`,
+            )
+            .pipe(Effect.orElseSucceed(() => null));
+          if (resp === null || resp.status !== 200) return { startedAt: null, imageDigest: null };
+          const body = record(resp.body);
+          const state = record(body.State);
+          const rawStartedAt = typeof state.StartedAt === "string" ? state.StartedAt : null;
+          const startedAt =
+            rawStartedAt !== null && !rawStartedAt.startsWith("0001-01-01") ? rawStartedAt : null;
+          const imageDigest = typeof body.Image === "string" ? body.Image : null;
+          return { startedAt, imageDigest };
+        }),
       );
-      if (connected === null) return { startedAt: null, imageDigest: null };
-      const resp = yield* connected.connection
-        .send(
-          "inspectContainerMetadata",
-          "GET",
-          `/containers/${encodeURIComponent(containerId)}/json`,
-        )
-        .pipe(Effect.orElseSucceed(() => null));
-      if (resp === null || resp.status !== 200) return { startedAt: null, imageDigest: null };
-      const body = record(resp.body);
-      const state = record(body.State);
-      const rawStartedAt = typeof state.StartedAt === "string" ? state.StartedAt : null;
-      const startedAt =
-        rawStartedAt !== null && !rawStartedAt.startsWith("0001-01-01") ? rawStartedAt : null;
-      const imageDigest = typeof body.Image === "string" ? body.Image : null;
-      return { startedAt, imageDigest };
     },
   );
 
   return ContainerRuntime.of({
     connectEngine,
+    hasActiveEngineOperations,
+    assertEngineSwitchAllowed,
+    withEngineSwitchGuard,
     probeEngineStatus,
     writeCABundle,
     createAndStartContainer,

@@ -115,7 +115,12 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                   // targets when a driver is not supported inside Noli Containers, and refuse
                   // Host provider sessions targeting paths inside a confined container worktree.
                   const isSupportedForContainers =
-                    evaluateProviderContainerSupport(adapter.driver) === "supported";
+                    evaluateProviderContainerSupport(adapter.driver, {
+                      openCodeEndpointSupported:
+                        adapter.driver === "opencode"
+                          ? (yield* instance.snapshot.getSnapshot).containerSupport === "supported"
+                          : undefined,
+                    }) === "supported";
                   let resolvedTarget: "host" | "container" | "unknown" = "host";
                   let unknownReason = "unknown target";
                   if (Option.isSome(containerTarget)) {
@@ -172,7 +177,8 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                     }
                   }
                   // A harness reads its hooks and instructions as it starts, in any mode.
-                  if (Option.isSome(hostForks)) {
+                  // Only host threads can be Host forks holding back files on the host filesystem.
+                  if (resolvedTarget === "host" && Option.isSome(hostForks)) {
                     yield* Effect.forEach(
                       new Set([input.runtimePolicy.cwd, ...candidatePaths]),
                       (worktreePath) =>

@@ -20,6 +20,7 @@ import {
 } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -78,10 +79,40 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const realPath = (folder: string) =>
     fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
 
   const fail = (reason: string) => (cause: unknown) => new ThreadWorkspaceError({ reason, cause });
+
+  const resolveHostWorkspaceOrRefuse = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    executionTarget: string | undefined,
+  ) {
+    if (executionTarget === "container") {
+      return yield* new ThreadWorkspaceError({
+        reason: "Container threads cannot change or promote host workspaces.",
+      });
+    }
+    if (Option.isNone(containerTarget)) return null;
+    const workspace = yield* containerTarget.value
+      .resolveThreadWorkspace({ threadId, allowPending: true })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadWorkspaceError({
+              reason: "Container or unresolved thread workspace cannot change host workspaces.",
+              cause,
+            }),
+        ),
+      );
+    if (workspace.kind === "container") {
+      return yield* new ThreadWorkspaceError({
+        reason: "Container threads cannot change or promote host workspaces.",
+      });
+    }
+    return workspace.path;
+  });
 
   const promote: ThreadWorkspaceService["Service"]["promote"] = Effect.fn(
     "ThreadWorkspaceService.promote",
@@ -96,10 +127,15 @@ const make = Effect.gen(function* () {
     if (thread.lineage.sideChat) {
       return yield* new ThreadWorkspaceError({ reason: "Side chats cannot change projects." });
     }
+    const resolvedHostFolder = yield* resolveHostWorkspaceOrRefuse(
+      input.threadId,
+      thread.executionTarget,
+    );
     const project = yield* projects
       .getById(thread.projectId)
       .pipe(Effect.mapError(fail("Could not read the thread's project.")));
-    const folder = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
+    const folder =
+      resolvedHostFolder ?? thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
     const scratchRoot = Option.getOrUndefined(yield* managedFolders.scratchRoot);
     const isScratch = yield* managedFolders.isScratchProject(thread.projectId);
     // A thread already rooted at its folder is a partial earlier promotion; finish it.
@@ -210,6 +246,7 @@ const make = Effect.gen(function* () {
       if (thread.lineage.sideChat && (target.type === "project" || target.type === "scratch")) {
         return yield* new ThreadWorkspaceError({ reason: "Side chats cannot change projects." });
       }
+      yield* resolveHostWorkspaceOrRefuse(threadId, thread.executionTarget);
       const blocker = yield* threads
         .getThreadRecords(threadId, ["runs", "runtimeRequests"], UNFINISHED_WORK_RECORD_FILTER)
         .pipe(

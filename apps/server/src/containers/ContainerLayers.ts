@@ -31,6 +31,8 @@ import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerInputs from "./ContainerInputs.ts";
 import * as ContainerInspector from "./ContainerInspector.ts";
+import * as ContainerModelGateway from "./ContainerModelGateway.ts";
+import * as ContainerOpenCodeLaunch from "./ContainerOpenCodeLaunch.ts";
 import * as ContainerOverlays from "./ContainerOverlays.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerPreviews from "./ContainerPreviews.ts";
@@ -575,15 +577,18 @@ export const layer = (() => {
     ContainerApprovals.layer,
     ContainerHostFork.layer.pipe(Layer.provide(layerHostForkPorts)),
   ).pipe(Layer.provideMerge(stage2));
-  const stage3b = Layer.mergeAll(ContainerEngineWatch.layer, ContainerExit.layer).pipe(
-    Layer.provideMerge(stage3),
-  );
+  const stage3b = Layer.mergeAll(
+    ContainerEngineWatch.layer,
+    ContainerExit.layer,
+    ContainerModelGateway.layer,
+  ).pipe(Layer.provideMerge(stage3));
   const stage4 = ContainerReconciler.layer.pipe(Layer.provideMerge(stage3b));
   const stage5 = Layer.mergeAll(
     ContainerInspector.layer,
     ContainerPtyAdapter.layer,
     ContainerClaudeLaunch.layer,
     ContainerCodexLaunch.layer,
+    ContainerOpenCodeLaunch.layer,
   ).pipe(Layer.provideMerge(stage4));
   const stage6 = ContainerFiles.layer.pipe(Layer.provideMerge(stage5));
   return ContainerTranscripts.layer.pipe(Layer.provideMerge(stage6));

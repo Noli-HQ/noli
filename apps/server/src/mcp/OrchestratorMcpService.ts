@@ -125,6 +125,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -2070,18 +2071,32 @@ const make = Effect.gen(function* () {
     return { parent, target, shell, runCount } as const;
   });
 
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+
   const loadProviders = providerRegistry.getProviders;
 
-  /** The folder the composer's model picker scans for this thread. */
-  const parentWorkspaceCwd = (parent: Pick<OrchestrationV2ThreadProjection, "thread">) =>
-    parent.thread.worktreePath
-      ? Effect.succeed(parent.thread.worktreePath)
-      : projects.getById(parent.thread.projectId).pipe(
+  /** The folder the composer's model picker scans for this thread (never host root for containers). */
+  const parentWorkspaceCwd = Effect.fn("OrchestratorMcpService.parentWorkspaceCwd")(function* (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread">,
+  ) {
+    if (Option.isSome(containerTarget)) {
+      const resolved = yield* containerTarget.value
+        .resolveThreadWorkspace({ threadId: parent.thread.id, allowPending: true })
+        .pipe(Effect.option);
+      return Option.isSome(resolved) && resolved.value.kind === "host"
+        ? resolved.value.path
+        : undefined;
+    }
+    if (parent.thread.executionTarget === "container") return undefined;
+    return parent.thread.worktreePath
+      ? parent.thread.worktreePath
+      : yield* projects.getById(parent.thread.projectId).pipe(
           Effect.map((project) =>
             Option.getOrUndefined(Option.map(project, ({ workspaceRoot }) => workspaceRoot)),
           ),
           Effect.orElseSucceed(() => undefined),
         );
+  });
 
   const scanWorkspace = (
     instanceId: ServerProvider["instanceId"],
@@ -3674,12 +3689,30 @@ const make = Effect.gen(function* () {
           ? { repositories, discoveredOptional: true }
           : { repositories };
       });
+      let isConfinedParent = parent.thread.executionTarget === "container";
+      let resolvedParentBaseCwd: string | null = null;
+      if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+        if (Option.isSome(containerTarget)) {
+          const resolvedParent = yield* containerTarget.value
+            .resolveThreadWorkspace({ threadId: parent.thread.id, allowPending: true })
+            .pipe(Effect.mapError((cause) => failure("invalid_request", cause.message)));
+          if (resolvedParent.kind === "container") {
+            isConfinedParent = true;
+            resolvedParentBaseCwd = ContainerTarget.containerWorkspaceRef(resolvedParent.threadId);
+          } else {
+            isConfinedParent = false;
+            resolvedParentBaseCwd = resolvedParent.path;
+          }
+        } else if (isConfinedParent) {
+          resolvedParentBaseCwd = ContainerTarget.containerWorkspaceRef(parent.thread.id);
+        }
+      }
       if (
         input.isolation === "worktree" &&
         !isRetryOfAcceptedDelegation &&
         (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
       ) {
-        const repositories = yield* childRepositories();
+        const repositories = isConfinedParent ? {} : yield* childRepositories();
         // A plain project folder has no commit of its own: each repository starts from the
         // parent's branch where it has it, and `HEAD` leaves it on its default branch.
         workspaceStrategy = {
@@ -3689,9 +3722,11 @@ const make = Effect.gen(function* () {
         };
       } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
         const project = yield* requireProject(parent.thread.projectId);
+        const baseCwd =
+          resolvedParentBaseCwd ?? parent.thread.worktreePath ?? project.workspaceRoot;
         const base = yield* gitDriver
           .resolveCommit({
-            cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+            cwd: baseCwd,
             revision: "HEAD",
           })
           .pipe(
@@ -3702,7 +3737,7 @@ const make = Effect.gen(function* () {
         // Launch preparation creates the worktree from the project root, so a
         // parent checkout in another repository (such as a Git folder inside
         // Scratch) would hand it a commit it cannot find.
-        if (parent.thread.worktreePath !== null) {
+        if (parent.thread.worktreePath !== null || isConfinedParent) {
           yield* gitDriver
             .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
             .pipe(
@@ -3731,7 +3766,10 @@ const make = Effect.gen(function* () {
           startFromOrigin: false,
           // Past its cap the launch's default selection takes no nested repository. A parent in a
           // worktree keeps the launch default: its saved selection may name untracked folders.
-          ...(parent.thread.worktreePath === null ? yield* childRepositories() : {}),
+          // Confined parents never scan host child repositories.
+          ...(!isConfinedParent && parent.thread.worktreePath === null
+            ? yield* childRepositories()
+            : {}),
         };
       }
       const parentNodeId = parentRun.rootNodeId;

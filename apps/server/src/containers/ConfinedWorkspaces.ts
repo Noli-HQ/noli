@@ -1,4 +1,4 @@
-import type { ThreadId } from "@noli/contracts/baseSchemas";
+import { ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerRecord } from "@noli/contracts/containers";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -8,20 +8,44 @@ import * as Layer from "effect/Layer";
 import { resolveNearestRealpathAsync, resolveNearestRealpathSync } from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import {
+  CONTAINER_WORKSPACE_REF_PREFIX,
+  containerWorkspaceRef,
   currentConfinedWorktreeRoots,
+  isContainerWorkspaceRef,
   matchConfinedWorktreeOverlap,
   matchConfinedWorktreeRoot,
+  parseContainerWorkspaceRef,
   type ConfinedRootMatch,
 } from "./confinedWorktreeRegistry.ts";
 
 const isCaseInsensitivePlatform = (platform: NodeJS.Platform): boolean =>
   platform === "darwin" || platform === "win32";
 
+const matchContainerWorkspaceRef = (targetPath: string): ConfinedRootMatch | null => {
+  if (!isContainerWorkspaceRef(targetPath)) return null;
+  const parsed = parseContainerWorkspaceRef(targetPath);
+  if (parsed === null) {
+    // Malformed container workspace ref must still fail closed (never classified as Host).
+    return {
+      threadId: "",
+      matchedRoot: CONTAINER_WORKSPACE_REF_PREFIX,
+      relativePath: "",
+    };
+  }
+  return {
+    threadId: parsed.threadId,
+    matchedRoot: containerWorkspaceRef(parsed.threadId as ThreadId),
+    relativePath: parsed.relativePath,
+  };
+};
+
 /**
  * Synchronous O(1)-when-empty matcher mapping any host path (including symlinks pointing into a
- * confined worktree) to its owning confined container thread.
+ * confined worktree) or container workspace ref to its owning confined container thread.
  */
 export const matchConfinedPathSync = (targetPath: string): ConfinedRootMatch | null => {
+  const refMatch = matchContainerWorkspaceRef(targetPath);
+  if (refMatch !== null) return refMatch;
   if (currentConfinedWorktreeRoots().size === 0) return null;
   const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
   const direct = matchConfinedWorktreeRoot(targetPath, caseInsensitive);
@@ -35,6 +59,8 @@ export const matchConfinedPathAsync = async (
   targetPath: string,
   platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
 ): Promise<ConfinedRootMatch | null> => {
+  const refMatch = matchContainerWorkspaceRef(targetPath);
+  if (refMatch !== null) return refMatch;
   if (currentConfinedWorktreeRoots().size === 0) return null;
   const caseInsensitive = isCaseInsensitivePlatform(platform);
   const direct = matchConfinedWorktreeRoot(targetPath, caseInsensitive);
@@ -48,6 +74,8 @@ export const matchConfinedOverlapAsync = async (
   targetPath: string,
   platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
 ): Promise<ConfinedRootMatch | null> => {
+  const refMatch = matchContainerWorkspaceRef(targetPath);
+  if (refMatch !== null) return refMatch;
   if (currentConfinedWorktreeRoots().size === 0) return null;
   const caseInsensitive = isCaseInsensitivePlatform(platform);
   const direct = matchConfinedWorktreeOverlap(targetPath, caseInsensitive);
@@ -94,6 +122,37 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
 
   const resolvePath = Effect.fn("ConfinedWorkspaces.resolvePath")(function* (targetPath: string) {
+    if (isContainerWorkspaceRef(targetPath)) {
+      const parsedRef = parseContainerWorkspaceRef(targetPath);
+      if (parsedRef === null) {
+        return {
+          kind: "unknown",
+          threadId: ThreadId.make(""),
+          worktreeRoot: CONTAINER_WORKSPACE_REF_PREFIX,
+          relativePath: "",
+          reason: "malformed_workspace_ref",
+        } satisfies ResolvedConfinedPath;
+      }
+      const threadId = parsedRef.threadId as ThreadId;
+      const worktreeRoot = containerWorkspaceRef(threadId);
+      const record = yield* store.get(threadId).pipe(Effect.orElseSucceed(() => null));
+      if (record === null || record.executionTarget !== "container") {
+        return {
+          kind: "unknown",
+          threadId,
+          worktreeRoot,
+          relativePath: parsedRef.relativePath,
+          reason: record === null ? "record_missing" : "inconsistent_target",
+        } satisfies ResolvedConfinedPath;
+      }
+      return {
+        kind: "container",
+        threadId,
+        worktreeRoot,
+        relativePath: parsedRef.relativePath,
+        record,
+      } satisfies ResolvedConfinedPath;
+    }
     if (currentConfinedWorktreeRoots().size === 0) {
       return { kind: "host" } satisfies ResolvedConfinedPath;
     }

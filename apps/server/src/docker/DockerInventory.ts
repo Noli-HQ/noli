@@ -246,7 +246,7 @@ export function classifyDockerEntry(
   };
 }
 
-const NOLI_LABEL = /^codes\.noli\./;
+const NOLI_LABEL = /^(?:codes\.)?noli\./;
 const hasNoliLabels = (labels: Readonly<Record<string, string>>) =>
   Object.keys(labels).some((key) => NOLI_LABEL.test(key));
 /** Inference reads only resources no Noli ever labelled. */
@@ -416,10 +416,18 @@ const make = Effect.gen(function* () {
     return !isContainerRuntimeResource("container", id, name);
   };
   const shownImage = (item: unknown) => {
-    const id = text(record(item).Id);
-    return (
-      (helpers.imageId === null || id !== helpers.imageId) &&
-      !isContainerRuntimeResource("image", id)
+    const json = record(item);
+    const id = text(json.Id);
+    if (
+      (helpers.imageId !== null && id === helpers.imageId) ||
+      isContainerRuntimeResource("image", id)
+    ) {
+      return false;
+    }
+    const tags = Array.isArray(json.RepoTags) ? json.RepoTags.map(text) : [];
+    return !tags.some(
+      (tag) =>
+        tag !== "" && tag !== "<none>:<none>" && isContainerRuntimeResource("image", id, tag),
     );
   };
   const shownVolume = (item: unknown) => {

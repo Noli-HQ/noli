@@ -4,6 +4,37 @@
 // circular layer dependencies.
 import * as NodePath from "node:path";
 
+export const CONTAINER_WORKSPACE_REF_PREFIX = "noli-container-workspace://";
+
+export const containerWorkspaceRef = (threadId: string, relativePath = ""): string => {
+  const encodedId = encodeURIComponent(threadId);
+  const cleaned = relativePath.replace(/^\/+/, "");
+  return cleaned.length === 0
+    ? `${CONTAINER_WORKSPACE_REF_PREFIX}${encodedId}`
+    : `${CONTAINER_WORKSPACE_REF_PREFIX}${encodedId}/${cleaned}`;
+};
+
+export const isContainerWorkspaceRef = (value: string): boolean =>
+  value.startsWith(CONTAINER_WORKSPACE_REF_PREFIX);
+
+export const parseContainerWorkspaceRef = (
+  value: string,
+): { readonly threadId: string; readonly relativePath: string } | null => {
+  if (!value.startsWith(CONTAINER_WORKSPACE_REF_PREFIX)) return null;
+  const rest = value.slice(CONTAINER_WORKSPACE_REF_PREFIX.length);
+  if (rest.length === 0) return null;
+  const slash = rest.indexOf("/");
+  const rawId = slash < 0 ? rest : rest.slice(0, slash);
+  const relativePath = slash < 0 ? "" : rest.slice(slash + 1).replace(/^\/+/, "");
+  if (rawId.length === 0) return null;
+  try {
+    const threadId = decodeURIComponent(rawId);
+    return threadId.length === 0 ? null : { threadId, relativePath };
+  } catch {
+    return null;
+  }
+};
+
 const confinedRootsByThread = new Map<string, ReadonlyArray<string>>();
 const confinedRootSet = new Set<string>();
 const activeContainerTerminalsByThread = new Map<string, number>();

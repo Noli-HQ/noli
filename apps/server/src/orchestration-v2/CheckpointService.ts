@@ -35,6 +35,8 @@ import * as Semaphore from "effect/Semaphore";
 import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Diffs.ts";
 import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import { isContainerWorkspaceRef } from "../containers/confinedWorktreeRegistry.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import { CHECKPOINT_REFS_PREFIX } from "../vcs/VcsDriver.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
@@ -393,6 +395,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const checkpointStore = yield* CheckpointStore.CheckpointStore;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const crypto = yield* Digest.Digest;
@@ -1127,6 +1130,22 @@ export const layer: Layer.Layer<
     const repositoryScopesIfReadable: CheckpointServiceV2Shape["repositoryScopesIfReadable"] =
       Effect.fn("CheckpointService.repositoryScopes")(
         function* (input) {
+          // Gate W1: confined threads (including volume mode with worktreePath: null) never read
+          // host workspace folders or run host Git baseline/checkpoint ops against project root.
+          if (isContainerWorkspaceRef(input.rootScope.cwd)) {
+            return [];
+          }
+          if (Option.isSome(containerTarget)) {
+            const resolved = yield* containerTarget.value
+              .resolveThreadWorkspace({
+                threadId: input.rootScope.threadId,
+                allowPending: true,
+              })
+              .pipe(Effect.option);
+            if (Option.isNone(resolved) || resolved.value.kind !== "host") {
+              return [];
+            }
+          }
           const workspace = yield* workspaceFolders.forThread(input);
           const submodules = yield* workspaceFolders.submodules({
             ...input,

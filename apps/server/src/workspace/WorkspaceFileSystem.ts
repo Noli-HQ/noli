@@ -31,6 +31,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import { isContainerWorkspaceRef } from "../containers/confinedWorktreeRegistry.ts";
 import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
@@ -320,7 +321,10 @@ export const make = Effect.gen(function* () {
     );
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
-    if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) {
+    if (
+      (!path.isAbsolute(expandedPath) && !isContainerWorkspaceRef(expandedPath)) ||
+      isNetworkPath(expandedPath)
+    ) {
       return null;
     }
     const confined = yield* resolveConfinedPath(expandedPath);

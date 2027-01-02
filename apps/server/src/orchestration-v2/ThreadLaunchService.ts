@@ -63,7 +63,10 @@ import {
 } from "@noli/shared/git";
 
 import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
-import { resolveProjectContainerPolicy } from "@noli/shared/containerPolicy";
+import {
+  isModelAccountApprovedForProject,
+  resolveProjectContainerPolicy,
+} from "@noli/shared/containerPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
@@ -80,6 +83,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { accountIdOfInstance } from "@noli/contracts/accounts";
+import * as AccountStore from "../accounts/AccountStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -383,6 +388,7 @@ const make = Effect.gen(function* () {
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const accountStore = yield* Effect.serviceOption(AccountStore.AccountStore);
   const textGeneration = yield* TextGeneration.TextGeneration;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
@@ -922,16 +928,26 @@ const make = Effect.gen(function* () {
       let containerBranchSettled = false;
 
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
+      const branchNameCwd = isContainerTarget
+        ? Option.isSome(containerTarget)
+          ? (yield* containerTarget.value.resolveHostPurpose({
+              purpose: "branch_name",
+              folderPath: project.workspaceRoot,
+            })).target === "host"
+            ? project.workspaceRoot
+            : null
+          : project.workspaceRoot
+        : (worktreePath ?? project.workspaceRoot);
       const branchName =
         reused === undefined &&
         initialMessage !== undefined &&
+        branchNameCwd !== null &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
         branch !== null &&
         (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
-          ? yield* generateBranchNameFor(
-              worktreePath ?? project.workspaceRoot,
-              initialMessage,
-            ).pipe(Effect.forkIn(preparationScope))
+          ? yield* generateBranchNameFor(branchNameCwd, initialMessage).pipe(
+              Effect.forkIn(preparationScope),
+            )
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
       // Container threads settle generated branch names BEFORE worktree creation so no host
@@ -1945,6 +1961,66 @@ const make = Effect.gen(function* () {
               reason: `Provider ${input.modelSelection.instanceId} is not supported inside Noli Containers.`,
             }),
           );
+        }
+        if (selectedProvider.driver === "opencode") {
+          if (Option.isNone(accountStore)) {
+            return yield* mapError(
+              input,
+              "create-thread",
+            )(
+              new ContainerConfinementError({
+                code: "unsupported_model_endpoint",
+                reason:
+                  "AccountStore is unavailable; cannot verify OpenCode model endpoint for container confinement.",
+              }),
+            );
+          }
+          const accountId = accountIdOfInstance(input.modelSelection.instanceId);
+          const allAccounts = yield* accountStore.value.list;
+          const matchedAccount =
+            accountId === undefined ? undefined : allAccounts.find((a) => a.id === accountId);
+          const baseUrl = matchedAccount?.endpoint?.baseUrl;
+          if (accountId === undefined || matchedAccount === undefined || baseUrl === undefined) {
+            return yield* mapError(
+              input,
+              "create-thread",
+            )(
+              new ContainerConfinementError({
+                code: "unsupported_model_endpoint",
+                reason: `OpenCode provider ${input.modelSelection.instanceId} is missing a configured model endpoint.`,
+              }),
+            );
+          }
+          const currentSettings = yield* serverSettings.getSettings.pipe(
+            Effect.mapError((cause) =>
+              mapError(
+                input,
+                "create-thread",
+              )(
+                new ContainerConfinementError({
+                  code: "unsupported_model_endpoint",
+                  reason: `Could not read container policy to authorize OpenCode model endpoint: ${String(cause)}`,
+                }),
+              ),
+            ),
+          );
+          const approved = isModelAccountApprovedForProject({
+            policy: currentSettings.containerPolicy,
+            projectId: input.projectId,
+            accountId,
+            baseUrl,
+          });
+          if (!approved.allowed) {
+            return yield* mapError(
+              input,
+              "create-thread",
+            )(
+              new ContainerConfinementError({
+                code: approved.code,
+                reason: approved.reason,
+              }),
+            );
+          }
         }
       }
       yield* ProjectCloneTracker.rejectCommandsDuringClone(cloneTracker, {

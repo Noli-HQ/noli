@@ -108,6 +108,8 @@ import { pullRequestWatchWillWake } from "./pullRequestWatch.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadThroughput from "../threadStats/ThreadThroughput.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
+import { CONTAINER_WORKSPACE } from "../containers/containerHarnessEnv.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
@@ -436,6 +438,7 @@ export class ProviderSessionManagerV2 extends Context.Service<
 
 interface LiveSessionEntry {
   readonly openedCwd: string | null;
+  readonly openedContainerGeneration?: number | undefined;
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly lastDetachedThreadId?: ThreadId;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
@@ -603,6 +606,7 @@ export const layerWithOptions = (
     Effect.gen(function* () {
       const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
       const fileSystem = yield* FileSystem.FileSystem;
+      const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
       const prepareTextCache = yield* DocumentText.makeAttachmentTextPreparer();
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -4260,7 +4264,32 @@ export const layerWithOptions = (
                   () => Effect.sync(() => openScopes.delete(openScope)),
                 );
               const cwd = input.runtimePolicy.cwd;
-              if (cwd !== null) {
+              let containerWorkspaceGeneration: number | undefined;
+              let isContainerWorkspace = false;
+              if (Option.isSome(containerTarget)) {
+                const resolvedWorkspace = yield* containerTarget.value
+                  .resolveThreadWorkspace({ threadId: input.threadId, allowPending: true })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
+                    ),
+                  );
+                if (resolvedWorkspace.kind === "container") {
+                  isContainerWorkspace = true;
+                  containerWorkspaceGeneration = resolvedWorkspace.generation;
+                }
+              } else if (
+                cwd === CONTAINER_WORKSPACE ||
+                (cwd !== null && ContainerTarget.isContainerWorkspaceRef(cwd))
+              ) {
+                isContainerWorkspace = true;
+              }
+              if (cwd !== null && !isContainerWorkspace) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
                   Effect.map((stat) => stat.type === "Directory"),
                   Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
@@ -4338,7 +4367,10 @@ export const layerWithOptions = (
                 existing !== undefined &&
                 !existing.supportsMultipleProviderThreads &&
                 existing.attachedThreadIds.has(input.threadId) &&
-                existing.openedCwd !== cwd;
+                (existing.openedCwd !== cwd ||
+                  (containerWorkspaceGeneration !== undefined &&
+                    existing.openedContainerGeneration !== undefined &&
+                    existing.openedContainerGeneration !== containerWorkspaceGeneration));
               if (
                 existing &&
                 (workspaceChanged ||
@@ -4507,6 +4539,9 @@ export const layerWithOptions = (
                   .supportsMultipleProviderThreadsPerSession;
               const entry: LiveSessionEntry = {
                 openedCwd: cwd,
+                ...(containerWorkspaceGeneration === undefined
+                  ? {}
+                  : { openedContainerGeneration: containerWorkspaceGeneration }),
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 mcpCredentialIdByThread:

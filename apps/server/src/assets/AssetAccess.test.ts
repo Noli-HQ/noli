@@ -9,13 +9,16 @@ import {
   SOURCE_CONTROL_MEDIA_ASSET,
 } from "@noli/contracts/assets";
 import { CommandId, EventId, ProjectId, ThreadId, TurnItemId } from "@noli/contracts/baseSchemas";
+import type { ContainerRecord } from "@noli/contracts/containers";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import { PROJECT_FAVICON_FALLBACK_MARKER } from "@noli/shared/projectFavicon";
 import { MCP_APP_MAX_HTML_BYTES } from "@noli/shared/mcpApp";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -57,6 +60,13 @@ import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { sourceControlMediaResponse } from "./sourceControlMediaResponse.ts";
 import * as HostProcess from "@noli/shared/HostProcess";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
+import {
+  containerWorkspaceRef,
+  setConfinedWorktreeRoots,
+} from "../containers/confinedWorktreeRegistry.ts";
 
 const decodeCreateUrlInput = Schema.decodeEffect(AssetCreateUrlInput);
 const decodeCreateUrlResult = Schema.decodeEffect(AssetCreateUrlResult);
@@ -2114,6 +2124,189 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
           );
           expect(updatedByMtime.status).toBe(200);
           expect(yield* Effect.promise(() => updatedByMtime.text())).toBe("body{color:tan}");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "maps absolute bind_worktree and /workspace paths for container workspace refs, rejects cross-thread refs, and joins draft media refs cleanly",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmpRoot = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "noli-asset-container-ref-" }),
+          );
+          const wtA = path.join(tmpRoot, "wt-a");
+          const wtB = path.join(tmpRoot, "wt-b");
+          yield* fs.makeDirectory(wtA, { recursive: true });
+          yield* fs.makeDirectory(wtB, { recursive: true });
+
+          const threadA = ThreadId.make("thread-asset-a");
+          const threadB = ThreadId.make("thread-asset-b");
+          const threadVol = ThreadId.make("thread-asset-vol");
+          const makeContainerRecord = (
+            threadId: ThreadId,
+            worktreePath: string | null,
+          ): ContainerRecord => ({
+            threadId,
+            projectId: ProjectId.make("project-asset"),
+            executionTarget: "container",
+            workspaceMode: worktreePath === null ? "volume" : "bind_worktree",
+            worktreePath,
+            projectRootPath: tmpRoot,
+            containerId: `cid-${threadId}`,
+            engineId: "engine-1",
+            image: "buildpack-deps:noble-scm",
+            toolsVolume: null,
+            gitdirVolume: null,
+            homeVolume: null,
+            baseRef: null,
+            baseCommit: null,
+            generation: 1,
+            revision: 1,
+            desiredRevision: 1,
+            configDigest: null,
+            forceDelete: false,
+            deleteBlockedReason: null,
+            worktreeRemovedAt: null,
+            desiredState: "running",
+            actualState: "running",
+            taintReason: null,
+            lastError: null,
+            createdAt: "2027-01-01T00:00:00.000Z",
+            updatedAt: "2027-01-01T00:00:00.000Z",
+          });
+          const records = new Map<ThreadId, ContainerRecord>([
+            [threadA, makeContainerRecord(threadA, wtA)],
+            [threadB, makeContainerRecord(threadB, wtB)],
+            [threadVol, makeContainerRecord(threadVol, null)],
+          ]);
+
+          setConfinedWorktreeRoots(threadA, [wtA]);
+          setConfinedWorktreeRoots(threadB, [wtB]);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              setConfinedWorktreeRoots(threadA, []);
+              setConfinedWorktreeRoots(threadB, []);
+            }),
+          );
+
+          const statCalls: Array<{ readonly threadId: ThreadId; readonly relativePath: string }> =
+            [];
+          const containerStoreLayer = Layer.succeed(ContainerStore.ContainerStore, {
+            get: (id: ThreadId) => Effect.succeed(records.get(id) ?? null),
+            listAllActiveContainers: () => Effect.succeed([...records.values()]),
+          } as unknown as ContainerStore.ContainerStore["Service"]);
+          const confinedLayer = ConfinedWorkspaces.layer.pipe(
+            Layer.provide(containerStoreLayer),
+            Layer.provide(NodeServices.layer),
+          );
+          const containerFilesLayer = Layer.succeed(ContainerFiles.ContainerFiles, {
+            workspace: {
+              stat: (threadId: ThreadId, relativePath: string) =>
+                Effect.sync(() => {
+                  statCalls.push({ threadId, relativePath });
+                  return {
+                    exists: true,
+                    kind: "file" as const,
+                    size: 32,
+                    mtimeMs: 1_700_000_000_000,
+                    dev: 1,
+                    ino: 2,
+                  };
+                }),
+              readChunk: () => Effect.succeed({ data: new Uint8Array(), eof: true }),
+            },
+          } as unknown as ContainerFiles.ContainerFiles["Service"]);
+
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const shared = yield* Layer.build(
+            Layer.mergeAll(
+              layerTest,
+              confinedLayer,
+              containerFilesLayer,
+              Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+            ),
+          );
+
+          // 1. Absolute bind_worktree path resolves to the owning container thread's relativePath.
+          const fromBindPath = yield* issueAssetUrl({
+            resource: {
+              _tag: "workspace-file",
+              threadId: threadA,
+              path: path.join(wtA, "docs", "report.html"),
+            },
+            workspaceRoot: containerWorkspaceRef(threadA),
+          }).pipe(Effect.provide(shared));
+          expect(fromBindPath.relativeUrl).toContain("/report.html");
+          expect(statCalls.at(-1)).toEqual({
+            threadId: threadA,
+            relativePath: "docs/report.html",
+          });
+
+          // 2. Container-internal /workspace/... path resolves cleanly.
+          const fromContainerPath = yield* issueAssetUrl({
+            resource: {
+              _tag: "workspace-file",
+              threadId: threadA,
+              path: "/workspace/docs/report.html",
+            },
+            workspaceRoot: containerWorkspaceRef(threadA),
+          }).pipe(Effect.provide(shared));
+          expect(fromContainerPath.relativeUrl).toContain("/report.html");
+
+          // 3. Cross-thread container workspace ref fails closed.
+          const crossThreadRefExit = yield* Effect.exit(
+            issueAssetUrl({
+              resource: {
+                _tag: "workspace-file",
+                threadId: threadA,
+                path: containerWorkspaceRef(threadB, "docs/report.html"),
+              },
+              workspaceRoot: containerWorkspaceRef(threadA),
+            }).pipe(Effect.provide(shared)),
+          );
+          expect(Exit.isFailure(crossThreadRefExit)).toBe(true);
+          if (Exit.isFailure(crossThreadRefExit)) {
+            expect(Cause.squash(crossThreadRefExit.cause)).toMatchObject({
+              _tag: "AssetWorkspacePathValidationError",
+            });
+          }
+
+          // 4. Another container thread's absolute bind_worktree path fails closed.
+          const crossThreadBindExit = yield* Effect.exit(
+            issueAssetUrl({
+              resource: {
+                _tag: "workspace-file",
+                threadId: threadA,
+                path: path.join(wtB, "docs", "report.html"),
+              },
+              workspaceRoot: containerWorkspaceRef(threadA),
+            }).pipe(Effect.provide(shared)),
+          );
+          expect(Exit.isFailure(crossThreadBindExit)).toBe(true);
+          if (Exit.isFailure(crossThreadBindExit)) {
+            expect(Cause.squash(crossThreadBindExit.cause)).toMatchObject({
+              _tag: "AssetWorkspacePathValidationError",
+            });
+          }
+
+          // 5. draft-workspace-file media on a volume-mode container preserves noli-container-workspace://.
+          const draftMedia = yield* issueAssetUrl({
+            resource: {
+              _tag: "draft-workspace-file",
+              cwd: containerWorkspaceRef(threadVol),
+              path: "clips/demo.mp4",
+            },
+            workspaceRoot: containerWorkspaceRef(threadVol),
+          }).pipe(Effect.provide(shared));
+          expect(draftMedia.relativeUrl).toContain("/demo.mp4");
+          expect(statCalls.at(-1)).toEqual({
+            threadId: threadVol,
+            relativePath: "clips/demo.mp4",
+          });
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -45,6 +45,7 @@ import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import { importedThreadId } from "../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import * as ContainerTarget from "../../containers/ContainerTarget.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
@@ -244,6 +245,39 @@ const make = Effect.gen(function* () {
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+
+  const resolveHostHandoffCwd = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    thread: { readonly executionTarget?: string | undefined },
+  ): Effect.fn.Return<
+    | { readonly kind: "host"; readonly cwd: string | undefined }
+    | { readonly kind: "refused"; readonly message: string }
+  > {
+    if (thread.executionTarget === "container") {
+      return {
+        kind: "refused",
+        message: "Container threads cannot be moved between machines yet.",
+      };
+    }
+    if (Option.isNone(containerTarget)) return { kind: "host", cwd: undefined };
+    const resolved = yield* containerTarget.value
+      .resolveThreadWorkspace({ threadId, allowPending: true })
+      .pipe(Effect.result);
+    if (resolved._tag === "Failure") {
+      return {
+        kind: "refused",
+        message: "Cannot move this thread because its workspace target is unavailable.",
+      };
+    }
+    if (resolved.success.kind === "container") {
+      return {
+        kind: "refused",
+        message: "Container threads cannot be moved between machines yet.",
+      };
+    }
+    return { kind: "host", cwd: resolved.success.path };
+  });
 
   /** The thread's agent, acting on its own behalf there through the link. */
   const scopeFor = (thread: {
@@ -681,6 +715,13 @@ const make = Effect.gen(function* () {
     const scope = scopeFor(thread);
     let replaceBundle = false;
     const attempt = Effect.gen(function* () {
+      const hostWorkspace = yield* resolveHostHandoffCwd(threadId, thread);
+      if (hostWorkspace.kind === "refused") {
+        return yield* new ThreadHandoffError({
+          reason: "refused",
+          message: hostWorkspace.message,
+        });
+      }
       const projectId =
         handoff.sentScratch !== undefined
           ? undefined
@@ -690,7 +731,7 @@ const make = Effect.gen(function* () {
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
       );
-      const cwd = thread.worktreePath ?? project?.workspaceRoot;
+      const cwd = hostWorkspace.cwd ?? thread.worktreePath ?? project?.workspaceRoot;
       // The other repositories the thread works in: its task folder's worktrees, or the
       // project's folders when it runs in the project folder itself. A retry confirming an
       // import skips them: the attempt that sent it already found them clean.
@@ -1115,7 +1156,20 @@ const make = Effect.gen(function* () {
           (cause) => new ThreadHandoffError({ reason: "failed", message: cause.message, cause }),
         ),
       );
+      const hostWorkspace = yield* resolveHostHandoffCwd(threadId, records.thread);
+      if (hostWorkspace.kind === "refused") {
+        return {
+          options: listed.map((link) => ({
+            environmentId: link.environmentId,
+            label: link.label,
+            projectId: null,
+            reason: hostWorkspace.message,
+          })),
+          scratch: false,
+        };
+      }
       const cwd =
+        hostWorkspace.cwd ??
         records.thread.worktreePath ??
         (yield* projects.getById(records.thread.projectId).pipe(
           Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),

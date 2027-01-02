@@ -1034,7 +1034,70 @@ const stepTokenUsage = (step: Tokens, maxTokens: number | undefined, updatedAt: 
   updatedAt: DateTime.formatIso(updatedAt),
 });
 
-export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: ProviderInstanceId) {
+export interface OpenCode2AdapterOptions {
+  /** When true, serves a single confined container thread (never pools across threads). */
+  readonly confined?: boolean | undefined;
+  /** Default workspace directory when `runtimePolicy.cwd` is absent (e.g. `/workspace` in containers). */
+  readonly defaultCwd?: string | undefined;
+  /** Overrides Noli's MCP endpoint URL inside containers (`http://127.0.0.1:18081/mcp`). */
+  readonly mcpEndpointOverride?: string | undefined;
+  /** Filters user MCP servers before registering them with OpenCode inside containers. */
+  readonly filterUserMcpServers?: (
+    threadId: ThreadId,
+    servers: NonNullable<McpProviderSession.McpProviderSessionConfig["tools"]>["servers"],
+  ) => Effect.Effect<NonNullable<McpProviderSession.McpProviderSessionConfig["tools"]>["servers"]>;
+  /**
+   * Stages a host attachment path into the container (e.g. `/noli/inputs/...`) so raw Host paths
+   * and Host `file://` URIs never enter confined container prompts.
+   */
+  readonly stageAttachmentPath?: (
+    threadId: ThreadId,
+    hostPath: string,
+  ) => Effect.Effect<string | null>;
+}
+
+export const readImageReportPreview = Effect.fn("OpenCode2Adapter.readImageReportPreview")(
+  function* (input: {
+    readonly confined: boolean;
+    readonly external: boolean;
+    readonly previewPath: string;
+    readonly directory: string;
+    readonly readImage: OpenCode2Server.OpenCode2Connection["readImage"];
+  }) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const paths = yield* Path.Path;
+    if (input.external) {
+      return yield* input.readImage(input.previewPath, input.directory);
+    }
+    if (input.confined) {
+      return yield* new OpenCode2Client.OpenCode2ImageError({
+        cause: "Host filesystem image reads are disabled in container mode",
+      });
+    }
+    const mime = OpenCode2Client.imagePreviewMime(paths.extname(input.previewPath));
+    const info = yield* fileSystem.stat(input.previewPath);
+    if (mime === undefined || info.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+      return yield* new OpenCode2Client.OpenCode2ImageError({
+        cause: "Unsupported image preview",
+      });
+    }
+    const bytes = yield* fileSystem.readFile(input.previewPath);
+    if (bytes.byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+      return yield* new OpenCode2Client.OpenCode2ImageError({
+        cause: "Image exceeds preview limit",
+      });
+    }
+    return {
+      uri: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
+      mime,
+    };
+  },
+);
+
+export const make = Effect.fn("OpenCode2Adapter.make")(function* (
+  instanceId: ProviderInstanceId,
+  options?: OpenCode2AdapterOptions,
+) {
   const server = yield* OpenCode2Server.OpenCode2Server;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const host = yield* ProviderHost.ProviderHost;
@@ -1044,6 +1107,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const crypto = yield* Digest.Digest;
   const driver = OPENCODE_PROVIDER;
+  const confined = options?.confined === true;
+  const defaultCwd = options?.defaultCwd ?? host.paths.cwd;
   let nativeGoalSupport: boolean | undefined;
   /** Shared by this server's provider sessions: when each stored thread was last loaded. */
   const latestLoads = new Map<string, DateTime.Utc>();
@@ -1102,7 +1167,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     // Project config changes model limits; key by directory because this runtime serves all instance threads.
     const contextWindows = new Map<string, Map<string, number>>();
     const modelVariants = new Map<string, Map<string, ReadonlySet<string>>>();
-    const directoryOf = (cwd: string | null | undefined) => cwd ?? host.paths.cwd;
+    const directoryOf = (cwd: string | null | undefined) => cwd ?? defaultCwd;
     const windowOf = (cwd: string | null | undefined, model: string) =>
       contextWindows.get(directoryKey(directoryOf(cwd)))?.get(model);
     const listedModelRef = (selection: ModelSelection, cwd: string | null | undefined) =>
@@ -1113,10 +1178,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       driver,
       providerInstanceId: instanceId,
       status: "ready",
-      cwd: input.runtimePolicy.cwd ?? host.paths.cwd,
+      cwd: input.runtimePolicy.cwd ?? defaultCwd,
       model: input.modelSelection.model,
       capabilities: {
         ...OpenCode2ProviderCapabilities,
+        sessions: {
+          ...OpenCode2ProviderCapabilities.sessions,
+          ...(confined ? { supportsMultipleProviderThreadsPerSession: false } : {}),
+        },
         turns: {
           ...OpenCode2ProviderCapabilities.turns,
           supportsNativeGoals: supportsNativeGoals(),
@@ -3963,27 +4032,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const files: Array<{ uri: string; mime: string }> = [];
       yield* Effect.gen(function* () {
         if (outcome !== "completed" || previewPath === undefined) return;
-        const image = yield* (
-          connection.external
-            ? connection.readImage(previewPath, state.directory)
-            : Effect.gen(function* () {
-                const mime = OpenCode2Client.imagePreviewMime(paths.extname(previewPath));
-                const info = yield* fileSystem.stat(previewPath);
-                if (mime === undefined || info.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
-                  return yield* new OpenCode2Client.OpenCode2ImageError({
-                    cause: "Unsupported image preview",
-                  });
-                const bytes = yield* fileSystem.readFile(previewPath);
-                if (bytes.byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
-                  return yield* new OpenCode2Client.OpenCode2ImageError({
-                    cause: "Image exceeds preview limit",
-                  });
-                return {
-                  uri: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
-                  mime,
-                };
-              })
-        ).pipe(Effect.timeout(INVENTORY_TIMEOUT), Effect.option);
+        const image = yield* readImageReportPreview({
+          confined,
+          external: connection.external,
+          previewPath,
+          directory: state.directory,
+          readImage: connection.readImage,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, paths),
+          Effect.timeout(INVENTORY_TIMEOUT),
+          Effect.option,
+        );
         if (Option.isSome(image)) files.push(image.value);
       }).pipe(
         Effect.ensuring(
@@ -5670,20 +5730,77 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return seen;
     };
 
-    const promptText = Effect.fnUntraced(function* (
-      turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+    const renderPromptMessage = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      text: string,
+      attachments: ReadonlyArray<ChatAttachment>,
     ) {
+      if (!confined) {
+        return trimMessageText(
+          yield* providerMessageTextWithAttachmentPaths({
+            text,
+            attachments,
+            resolveAttachmentPath: host.resolveAttachmentPath,
+            resolveExtractedTextPath: host.resolveExtractedTextPath,
+          }),
+        );
+      }
+      const stagedAttachments = new Map<string, string | null>();
+      const hostPathByContainerPath = new Map<string, string>();
+      const stage = options?.stageAttachmentPath;
+      if (stage !== undefined) {
+        for (const attachment of attachments) {
+          const hostPath = host.resolveAttachmentPath(attachment);
+          if (hostPath !== null && !stagedAttachments.has(hostPath)) {
+            const staged = yield* stage(threadId, hostPath);
+            stagedAttachments.set(hostPath, staged);
+            if (staged !== null) hostPathByContainerPath.set(staged, hostPath);
+          }
+        }
+      }
+      const resolveHostExtracted = host.resolveExtractedTextPath;
       return trimMessageText(
         yield* providerMessageTextWithAttachmentPaths({
-          text: turnInput.message.text,
-          attachments: turnInput.message.attachments,
-          resolveAttachmentPath: host.resolveAttachmentPath,
-          resolveExtractedTextPath: host.resolveExtractedTextPath,
+          text,
+          attachments,
+          resolveAttachmentPath: (attachment) => {
+            const hostPath = host.resolveAttachmentPath(attachment);
+            return hostPath === null ? null : (stagedAttachments.get(hostPath) ?? null);
+          },
+          resolveExtractedTextPath:
+            resolveHostExtracted === undefined || stage === undefined
+              ? undefined
+              : (containerPath) => {
+                  const origHostPath = hostPathByContainerPath.get(containerPath);
+                  if (origHostPath === undefined) return Effect.undefined;
+                  return resolveHostExtracted(origHostPath).pipe(
+                    Effect.flatMap((extractedHostPath) =>
+                      extractedHostPath === undefined
+                        ? Effect.undefined
+                        : stage(threadId, extractedHostPath).pipe(
+                            Effect.map((staged) => staged ?? undefined),
+                          ),
+                    ),
+                  );
+                },
         }),
       );
     });
 
-    const promptFiles = Effect.fnUntraced(function* (attachments: ReadonlyArray<ChatAttachment>) {
+    const promptText = Effect.fnUntraced(function* (
+      turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+    ) {
+      return yield* renderPromptMessage(
+        turnInput.threadId,
+        turnInput.message.text,
+        turnInput.message.attachments,
+      );
+    });
+
+    const promptFiles = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      attachments: ReadonlyArray<ChatAttachment>,
+    ) {
       const files: Array<{ uri: string; name: string }> = [];
       // An external server may not share Noli's attachment directory.
       if (connection.external) return files;
@@ -5691,6 +5808,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (!isProviderNativeImageAttachment(attachment)) continue;
         const path = host.resolveAttachmentPath(attachment);
         if (path === null) continue;
+        if (confined) {
+          if (options?.stageAttachmentPath === undefined) continue;
+          const stagedContainerPath = yield* options.stageAttachmentPath(threadId, path);
+          if (stagedContainerPath !== null) {
+            files.push({
+              uri: NodeURL.pathToFileURL(stagedContainerPath).href,
+              name: attachment.name,
+            });
+          }
+          continue;
+        }
         // OpenCode rejects the whole prompt if an attached file is missing.
         const exists = yield* fileSystem.exists(path).pipe(Effect.orElseSucceed(() => false));
         if (exists) files.push({ uri: NodeURL.pathToFileURL(path).href, name: attachment.name });
@@ -5750,7 +5878,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     ) {
       // Unlike Noli's own endpoint, the user's servers do not depend on reaching
       // Noli, so an external OpenCode server gets them too.
-      const servers = mcpSession?.tools?.servers ?? [];
+      const rawServers = mcpSession?.tools?.servers ?? [];
+      const servers =
+        options?.filterUserMcpServers !== undefined
+          ? yield* options.filterUserMcpServers(threadId, rawServers)
+          : confined
+            ? []
+            : rawServers;
       if (servers.length === 0 && state.userMcp.length === 0) return;
       const prefix = yield* userMcpPrefixFor(threadId);
       const wanted = new Set(servers.map((server) => `${prefix}-${server.name}`));
@@ -5930,9 +6064,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       let mcpAvailable = false;
       if (wanted !== undefined) {
         const mcp: NonNullable<ThreadState["mcp"]> = (state.mcp ??= wanted);
+        const mcpEndpoint = options?.mcpEndpointOverride ?? mcpSession!.endpoint;
         if (mcp.start === undefined || mcp.start.fiber.pollUnsafe() !== undefined) {
           mcp.start = {
-            fiber: yield* startNoliMcp(mcp, mcpSession!.endpoint).pipe(
+            fiber: yield* startNoliMcp(mcp, mcpEndpoint).pipe(
               // Longer than OpenCode tries, so that it is not cut short.
               Effect.timeout("1 minute"),
               Effect.catchCause((cause) =>
@@ -6265,7 +6400,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (!sending()) return;
         return yield* client.session.compact({ sessionID, id }).pipe(Effect.asVoid);
       }
-      const location = { directory: turnInput.runtimePolicy.cwd ?? host.paths.cwd };
+      const location = { directory: turnInput.runtimePolicy.cwd ?? defaultCwd };
       const command = bare ? commandOf(text) : undefined;
       if (command !== undefined) {
         const commands = yield* client.command.list({ location }).pipe(
@@ -6393,7 +6528,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         location,
         turnInput.message.text.slice(turnInput.inlineContextLength),
       );
-      const files = yield* promptFiles(turnInput.message.attachments);
+      const files = yield* promptFiles(turnInput.threadId, turnInput.message.attachments);
       const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
       yield* turnInput.onPromptOffer ?? Effect.void;
       if (!sending()) return;
@@ -6453,7 +6588,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               detail: malformedModel(threadInput.modelSelection.model),
             });
           }
-          const directory = threadInput.runtimePolicy.cwd ?? host.paths.cwd;
+          const directory = threadInput.runtimePolicy.cwd ?? defaultCwd;
           const policy = threadInput.runtimePolicy;
           const permissions = yield* rulesFor(
             { directory, agent: "build", grants: [] },
@@ -6784,14 +6919,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             }
           };
           const { files, messageText, skills } = yield* Effect.gen(function* () {
-            const files = yield* promptFiles(steerInput.message.attachments);
-            const messageText = trimMessageText(
-              yield* providerMessageTextWithAttachmentPaths({
-                text: steerInput.message.text,
-                attachments: steerInput.message.attachments,
-                resolveAttachmentPath: host.resolveAttachmentPath,
-                resolveExtractedTextPath: host.resolveExtractedTextPath,
-              }),
+            const files = yield* promptFiles(turn.input.threadId, steerInput.message.attachments);
+            const messageText = yield* renderPromptMessage(
+              turn.input.threadId,
+              steerInput.message.text,
+              steerInput.message.attachments,
             );
             const skills = yield* skillsMentioned(
               { directory: directoryOf(turn.input.runtimePolicy.cwd) },
@@ -7315,6 +7447,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed({
         ...OpenCode2ProviderCapabilities,
+        sessions: {
+          ...OpenCode2ProviderCapabilities.sessions,
+          ...(confined ? { supportsMultipleProviderThreadsPerSession: false } : {}),
+        },
         turns: {
           ...OpenCode2ProviderCapabilities.turns,
           ...(nativeGoalSupport === undefined ? {} : { supportsNativeGoals: nativeGoalSupport }),

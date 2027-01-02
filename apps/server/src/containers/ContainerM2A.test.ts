@@ -6,18 +6,32 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
 import { CheckpointRef, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
-import type { ContainerRecord } from "@noli/contracts/containers";
+import {
+  ContainerConfinementError,
+  ContainerEngineUnavailable,
+  ContainerOperationError,
+  type ContainerRecord,
+} from "@noli/contracts/containers";
+import { DockerEngineId } from "@noli/contracts/docker";
+import * as HostProcess from "@noli/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 
+import * as DockerEngine from "../docker/DockerEngine.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerCheckpoints from "./ContainerCheckpoints.ts";
@@ -33,6 +47,7 @@ import * as ContainerPtyAdapter from "./ContainerPtyAdapter.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import * as ContainerTranscripts from "./ContainerTranscripts.ts";
 import * as ContainerVcsDriver from "./ContainerVcsDriver.ts";
 import * as ContainerVolumeInit from "./ContainerVolumeInit.ts";
@@ -1019,13 +1034,20 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
               threadId,
               claudeVolume: null,
               codexVolume: null,
-              volumeLayout: 2,
+              opencodeVolume: null,
+              antigravityVolume: null,
+              workspaceVolume: null,
+              workspaceSeededAt: null,
+              volumeLayout: 3,
               gitdirSeededAt: now,
               threadBranch: "feat/demo",
               overlayDesired: null,
               overlayMounted: null,
               clearHomePending: false,
               blockedOverflow: 0,
+              uncommittedFiles: null,
+              purgeAfter: null,
+              retentionBlockedReason: null,
             }),
           hasConfirmedPushRef: () => Effect.succeed(false),
           recordConfirmedPushRefs: (input: {
@@ -1156,5 +1178,317 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
           }),
         ).toBe(true);
       }),
+  );
+});
+
+describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resource Backfill", () => {
+  it.effect(
+    "refuses 404 confirmation on mismatched or unverified engine identity and blocks engine switching during active ops",
+    () =>
+      Effect.gen(function* () {
+        const sendCalls: Array<string> = [];
+        const slowOpStarted = yield* Deferred.make<void>();
+        const slowOpRelease = yield* Deferred.make<void>();
+        const endpoint = { socketPath: "/var/run/docker-b.sock", source: "known" as const };
+        const fakeEngineLayer = Layer.succeed(
+          DockerEngine.DockerEngine,
+          DockerEngine.DockerEngine.of({
+            discover: () => Effect.succeed({ candidates: [endpoint], selected: endpoint }),
+            connect: () =>
+              Effect.succeed({
+                endpoint,
+                info: {
+                  id: DockerEngineId.make("engine-b"),
+                  name: "engine-b",
+                  product: "linux",
+                  version: "27.0.0",
+                  os: "linux",
+                  architecture: "arm64",
+                  rootless: false,
+                  windowsContainers: false,
+                },
+                rootless: false,
+                windowsContainers: false,
+                send: (op: string, _method: string, path: string) =>
+                  Effect.gen(function* () {
+                    sendCalls.push(`${op}:${path}`);
+                    if (op === "verifyContainerAbsent" && path.includes("cid-slow")) {
+                      yield* Deferred.succeed(slowOpStarted, undefined);
+                      yield* Deferred.await(slowOpRelease);
+                    }
+                    // Always return 404 to prove a wrong/unverified engine NEVER confirms absence or cleanup.
+                    return { status: 404, body: { message: "not found" } };
+                  }),
+                call: () => Effect.succeed({ status: 404, bytes: Buffer.alloc(0) }),
+                read: () => Effect.die("unused"),
+                events: () => Stream.empty,
+              } as unknown as DockerEngine.DockerConnection),
+          }),
+        );
+
+        const pathsLayer = Layer.succeed(
+          ContainerPaths.ContainerPaths,
+          ContainerPaths.ContainerPaths.of({
+            stateDir: "/tmp/noli-e1-test",
+            controlSocketPath: "/tmp/noli-e1-test/b.sock",
+            ingressSocketPath: "/tmp/noli-e1-test/i.sock",
+            caRootDir: "/tmp/noli-e1-test/ca",
+            gitPointersDir: "/tmp/noli-e1-test/gp",
+            identitiesDir: "/tmp/noli-e1-test/id",
+            caDirFor: (id) => `/tmp/noli-e1-test/ca/${id}`,
+            gitPointerPathFor: (id) => `/tmp/noli-e1-test/gp/${id}.gitfile`,
+            passwdPathFor: (id) => `/tmp/noli-e1-test/id/${id}.passwd`,
+            groupPathFor: (id) => `/tmp/noli-e1-test/id/${id}.group`,
+          }),
+        );
+        const toolsLayer = Layer.succeed(
+          ContainerToolsVolume.ContainerToolsVolume,
+          ContainerToolsVolume.ContainerToolsVolume.of({
+            ensureToolsVolume: () =>
+              Effect.succeed({ volumeName: "noli-tools-test", arch: "arm64" as const }),
+          }),
+        );
+        let storeListFails = false;
+        let activeStoreRecords: Array<ContainerRecord> = [];
+        const fakeStoreLayer = Layer.succeed(ContainerStore.ContainerStore, {
+          listAllActiveContainers: () =>
+            storeListFails
+              ? Effect.fail(
+                  new ContainerOperationError({
+                    operation: "listAllActiveContainers",
+                    detail: "sqlite busy",
+                  }),
+                )
+              : Effect.succeed(activeStoreRecords),
+          registerRuntimeResource: () => Effect.void,
+          setRuntimeResourceDockerId: () => Effect.void,
+          removeRuntimeResource: () => Effect.void,
+          removeRuntimeResourceByDockerId: () => Effect.void,
+        } as unknown as ContainerStore.ContainerStore["Service"]);
+        const settingsLayer = ServerSettings.layerTest({ dockerEngine: "/var/run/docker-b.sock" });
+        const runtimeLayer = ContainerRuntime.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              fakeEngineLayer,
+              fakeStoreLayer,
+              pathsLayer,
+              toolsLayer,
+              settingsLayer,
+              Layer.succeed(HostProcess.Platform, "linux"),
+              Layer.succeed(HostProcess.HomeDirectory, "/tmp"),
+              Layer.succeed(HostProcess.Environment, {}),
+            ),
+          ),
+        );
+
+        const runtime = yield* ContainerRuntime.ContainerRuntime.pipe(Effect.provide(runtimeLayer));
+        const threadId = ThreadId.make("t-e1-mismatch");
+
+        // 1. Mismatched engineId ("engine-a" vs connected "engine-b") refuses EVERY lifecycle op before HTTP send.
+        const mismatchedOps = [
+          runtime.verifyContainerAbsent("cid-1", "engine-a"),
+          runtime.stopContainer("cid-1", "engine-a"),
+          runtime.removeContainer("cid-1", "engine-a"),
+          runtime.removeVolumes(["noli-home-x"], "engine-a"),
+          runtime.startExistingContainer("cid-1", "engine-a"),
+          runtime.removeGitInspectOrphan(threadId, "engine-a"),
+          runtime.removeWorkspaceInspectOrphan(threadId, "engine-a"),
+          // Unverified (null / empty) engine identity MUST also fail closed.
+          runtime.verifyContainerAbsent("cid-1", null),
+          runtime.removeContainer("cid-1", ""),
+          runtime.removeVolumes(["noli-home-x"], null),
+          // Family mismatch ("podman" vs connected "docker") MUST fail closed.
+          runtime.verifyContainerAbsent("cid-1", {
+            family: "podman",
+            engineId: DockerEngineId.make("engine-b"),
+          }),
+        ] as const;
+
+        for (const op of mismatchedOps) {
+          const exit = yield* Effect.exit(op);
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            expect(Cause.squash(exit.cause)).toBeInstanceOf(ContainerEngineUnavailable);
+          }
+        }
+        expect(sendCalls).toEqual([]);
+
+        // 2. Engine switch is blocked while an active engine operation is in flight and allowed once idle.
+        const inflightFiber = yield* Effect.forkChild(
+          runtime.verifyContainerAbsent("cid-slow", "engine-b"),
+        );
+        yield* Deferred.await(slowOpStarted);
+        expect(yield* runtime.hasActiveEngineOperations!()).toBe(true);
+
+        const blockedSwitch = yield* Effect.exit(
+          runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock"),
+        );
+        expect(Exit.isFailure(blockedSwitch)).toBe(true);
+        if (Exit.isFailure(blockedSwitch)) {
+          const err = Cause.squash(blockedSwitch.cause);
+          expect(err).toBeInstanceOf(ContainerConfinementError);
+          expect((err as ContainerConfinementError).code).toBe("engine_switch_blocked");
+        }
+
+        yield* Deferred.succeed(slowOpRelease, undefined);
+        expect(yield* Fiber.join(inflightFiber)).toBe(true);
+        expect(yield* runtime.hasActiveEngineOperations!()).toBe(false);
+        yield* runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock");
+
+        // 3. Engine switch is also blocked when any live, stopping, or pending-cleanup container exists,
+        // or when ContainerStore cannot be read (fail closed).
+        const baseLiveRecord: ContainerRecord = {
+          threadId,
+          projectId: ProjectId.make("p-e1"),
+          executionTarget: "container",
+          workspaceMode: "bind_worktree",
+          worktreePath: "/tmp/wt-e1",
+          projectRootPath: "/tmp/repo-e1",
+          containerId: "cid-e1",
+          engineId: "engine-b",
+          image: "buildpack-deps:noble-scm",
+          toolsVolume: null,
+          gitdirVolume: null,
+          homeVolume: null,
+          baseRef: null,
+          baseCommit: null,
+          generation: 1,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "running",
+          actualState: "running",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        };
+        for (const variant of [
+          { desiredState: "running" as const, actualState: "running" as const },
+          { desiredState: "stopped" as const, actualState: "stopping" as const },
+          { desiredState: "deleted" as const, actualState: "stopped" as const },
+        ]) {
+          activeStoreRecords = [{ ...baseLiveRecord, ...variant }];
+          const exit = yield* Effect.exit(
+            runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock"),
+          );
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            expect((Cause.squash(exit.cause) as ContainerConfinementError).code).toBe(
+              "engine_switch_blocked",
+            );
+          }
+        }
+        storeListFails = true;
+        const readFailExit = yield* Effect.exit(
+          runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock"),
+        );
+        expect(Exit.isFailure(readFailExit)).toBe(true);
+        storeListFails = false;
+
+        // Stopped container with desiredState === "stopped" permits switching cleanly.
+        activeStoreRecords = [
+          { ...baseLiveRecord, desiredState: "stopped", actualState: "stopped" },
+        ];
+        yield* runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock");
+      }),
+  );
+
+  it.effect(
+    "persists migration 013 columns, backfills legacy M1 runtime resources idempotently, and refuses reviving revoked grants",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ContainerStore.ContainerStore;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("t-m3-store");
+        const projectId = ProjectId.make("p-m3-store");
+        const now = "2027-01-01T00:00:00.000Z";
+
+        // Seed a legacy M1 thread_containers row directly in SQLite (simulating pre-M2/M3 upgrade).
+        yield* sql`
+          INSERT INTO thread_containers (
+            thread_id, project_id, execution_target, workspace_mode,
+            worktree_path, project_root_path, container_id, engine_id, image,
+            tools_volume, gitdir_volume, home_volume, claude_volume, codex_volume,
+            opencode_volume, antigravity_volume, workspace_volume,
+            generation, revision, desired_revision, desired_state, actual_state,
+            created_at, updated_at
+          ) VALUES (
+            ${threadId}, ${projectId}, 'container', 'volume',
+            NULL, '/tmp/sentinel-repo', 'cid-m1-legacy', 'engine-legacy', 'buildpack-deps:noble-scm',
+            'noli-tools-legacy', 'noli-gitdir-legacy', 'noli-home-legacy', 'noli-claude-legacy', 'noli-codex-legacy',
+            'noli-opencode-legacy', 'noli-ag-legacy', 'noli-ws-legacy',
+            1, 1, 1, 'running', 'running',
+            ${now}, ${now}
+          )
+        `;
+
+        // First backfill pass registers all legacy container & volume resources into container_runtime_resources.
+        const firstCount = yield* store.backfillRuntimeResourcesFromThreads!();
+        expect(firstCount).toBeGreaterThanOrEqual(8);
+        expect(store.isRuntimeResource("engine-legacy", "container", "cid-m1-legacy")).toBe(true);
+        expect(store.isRuntimeResource("engine-legacy", "volume", "noli-opencode-legacy")).toBe(
+          true,
+        );
+        expect(store.isRuntimeResource("engine-legacy", "volume", "noli-ws-legacy")).toBe(true);
+
+        // Second backfill pass MUST be a strict no-op (0 writes at steady state).
+        expect(yield* store.backfillRuntimeResourcesFromThreads!()).toBe(0);
+
+        // Migration 013 columns round-trip through updateState & getRuntimeMeta.
+        yield* store.updateState(threadId, {
+          workspaceSeededAt: now,
+          uncommittedFiles: 4,
+          purgeAfter: "2027-01-08T00:00:00.000Z",
+          retentionBlockedReason: "unimported_commits",
+          updatedAt: now,
+        });
+        const meta = yield* store.getRuntimeMeta(threadId);
+        expect(meta).toMatchObject({
+          opencodeVolume: "noli-opencode-legacy",
+          antigravityVolume: "noli-ag-legacy",
+          workspaceVolume: "noli-ws-legacy",
+          workspaceSeededAt: now,
+          uncommittedFiles: 4,
+          purgeAfter: "2027-01-08T00:00:00.000Z",
+          retentionBlockedReason: "unimported_commits",
+        });
+
+        // Revoked grant IDs cannot be resurrected via insertGrant.
+        yield* store.insertGrant({
+          id: "grant-no-resurrect",
+          scope: "thread",
+          threadId,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: now,
+          revokedAt: null,
+        });
+        yield* store.revokeGrant("grant-no-resurrect", "2027-01-01T00:01:00.000Z");
+        yield* store.insertGrant({
+          id: "grant-no-resurrect",
+          scope: "thread",
+          threadId,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: now,
+          revokedAt: null,
+        });
+        expect(yield* store.listActiveThreadGrants(threadId)).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          ContainerStore.layer.pipe(
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
   );
 });

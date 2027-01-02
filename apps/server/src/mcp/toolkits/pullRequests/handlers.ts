@@ -40,6 +40,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../../../config.ts";
+import * as ContainerTarget from "../../../containers/ContainerTarget.ts";
 import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as PullRequestSyncReactor from "../../../orchestration-v2/PullRequestSyncReactor.ts";
@@ -513,6 +514,7 @@ const make = Effect.gen(function* () {
   const { attachmentsDir } = yield* ServerConfig.ServerConfig;
 
   const projects = yield* ProjectService.ProjectService;
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const random = yield* SecureRandom.SecureRandom;
   // The administrator's limit, fixed for the server's life as it is where turns start.
   const maxRuntimeMode = (yield* ServerSettings.ServerSettingsService).managedPolicy?.limits
@@ -568,6 +570,53 @@ const make = Effect.gen(function* () {
     thread: OrchestrationV2ThreadShell,
     project: OrchestrationProjectShell,
   ) {
+    if (Option.isSome(containerTarget)) {
+      const resolved = yield* containerTarget.value
+        .resolveThreadWorkspace({ threadId: thread.id, allowPending: true })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new PullRequestForgeError({
+                local: "project-unreadable",
+                detail: cause.message,
+                cause,
+              }),
+          ),
+        );
+      if (resolved.kind === "container") {
+        // Gate W1: route container PR git operations via container workspace ref (never host root).
+        return ContainerTarget.containerWorkspaceRef(resolved.threadId);
+      }
+      const own = resolved.path;
+      if (project.repositoryIdentity != null) return own;
+      const ownIsRepository = yield* fileSystem
+        .exists(path.join(own, ".git"))
+        .pipe(Effect.orElseSucceed(() => false));
+      if (ownIsRepository) return own;
+      const { folders } = yield* workspaceFolders
+        .forThread({ projectId: thread.projectId, worktreePath: thread.worktreePath })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new PullRequestForgeError({
+                local: "project-unreadable",
+                detail: error.message,
+                cause: error,
+              }),
+          ),
+        );
+      const repositories = folders.filter((folder) => folder.isGitRepository);
+      if (repositories.length <= 1) return repositories[0]?.path ?? own;
+      return yield* new PullRequestForgeError({
+        local: "several-repositories",
+        detail: `This project's folder is not a repository and holds several (${repositories
+          .map((folder) => folder.name)
+          .join(", ")}), so pull_request_create cannot tell which one to open a PR from.`,
+      });
+    }
+    if (thread.executionTarget === "container") {
+      return ContainerTarget.containerWorkspaceRef(thread.id);
+    }
     const own = thread.worktreePath ?? project.workspaceRoot;
     if (project.repositoryIdentity != null) return own;
     // A repository with no remote also has no identity; its PR must not go to a nested one.
@@ -1427,11 +1476,12 @@ const make = Effect.gen(function* () {
           cursor !== undefined && "includeResolved" in cursor
             ? cursor.includeResolved
             : input.includeResolved === true;
+        const readCwd = yield* pullRequestCwd(thread, project);
         return {
           ...identityOf(target),
           ...(yield* readSections(
             ref,
-            thread.worktreePath ?? project.workspaceRoot,
+            readCwd,
             sections,
             includeResolved,
             cursor,

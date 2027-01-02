@@ -21,6 +21,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -132,6 +133,7 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const pendingBackfill = new Map<ThreadId, number>();
   const noPullRequestRechecks = makeNoPullRequestRechecks();
 
@@ -287,6 +289,33 @@ export const make = Effect.gen(function* () {
       (thread) =>
         Effect.gen(function* () {
           const project = projects.get(thread.projectId);
+          if (Option.isSome(containerTarget)) {
+            const resolved = yield* containerTarget.value
+              .resolveThreadWorkspace({ threadId: thread.id, allowPending: true })
+              .pipe(Effect.result);
+            if (resolved._tag === "Failure") {
+              lookupCwds.set(thread.id, null);
+              return;
+            }
+            if (resolved.success.kind === "container") {
+              // Gate W1 documented authorized host forge-lookup exception (Addendum §1):
+              // use only the trusted project root for remote forge lookup without touching
+              // any confined worktree path on the host filesystem.
+              lookupCwds.set(thread.id, project?.workspaceRoot ?? null);
+              return;
+            }
+            const hostPath = resolved.success.path;
+            const cwd =
+              thread.worktreePath !== null &&
+              hostPath === thread.worktreePath &&
+              !(yield* fileSystem
+                .exists(path.join(hostPath, ".git"))
+                .pipe(Effect.orElseSucceed(() => true)))
+                ? (project?.workspaceRoot ?? null)
+                : hostPath;
+            lookupCwds.set(thread.id, cwd);
+            return;
+          }
           const cwd =
             thread.worktreePath !== null &&
             (yield* fileSystem
@@ -335,7 +364,8 @@ export const make = Effect.gen(function* () {
               refresh: request.refresh,
             });
           if (first.branch !== null && repository === null) return finishBackfill(group);
-          const cwd = lookupCwds.get(first.id) ?? project.workspaceRoot;
+          const cwd = lookupCwds.get(first.id);
+          if (cwd == null) return finishBackfill(group);
           // A detected PR is confirmed against fresh git state before it is saved.
           const detected =
             first.branch === null

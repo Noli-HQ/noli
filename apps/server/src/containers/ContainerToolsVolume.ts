@@ -35,6 +35,7 @@ export const CONTAINER_TOOLS_LAYOUT_VERSION = "v3";
 export const CONTAINER_BRIDGE_MODE_OCTAL = "0000711";
 export const CONTAINER_CLAUDE_MODE_OCTAL = "0000755";
 export const CONTAINER_CODEX_MODE_OCTAL = "0000755";
+export const CONTAINER_OPENCODE_MODE_OCTAL = "0000755";
 export const CONTAINER_READY_MODE_OCTAL = "0000444";
 
 const asarBundledContainerPath = (dirname: string, name: string): string | undefined => {
@@ -95,15 +96,23 @@ export function computeToolsVolumeDigest(input: {
   readonly claudeModeOctal?: string;
   readonly codexSha?: string;
   readonly codexModeOctal?: string;
+  readonly opencodeSha?: string;
+  readonly opencodeModeOctal?: string;
 }): string {
   const layoutVersion = input.layoutVersion ?? CONTAINER_TOOLS_LAYOUT_VERSION;
   const bridgeMode = input.bridgeModeOctal ?? CONTAINER_BRIDGE_MODE_OCTAL;
   const claudeMode = input.claudeModeOctal ?? CONTAINER_CLAUDE_MODE_OCTAL;
   const codexMode = input.codexModeOctal ?? CONTAINER_CODEX_MODE_OCTAL;
   const codexSha = input.codexSha ?? "";
+  const opencodeMode = input.opencodeModeOctal ?? CONTAINER_OPENCODE_MODE_OCTAL;
+  const opencodeSha = input.opencodeSha ?? "";
+  const opencodeSegment =
+    input.opencodeSha !== undefined || input.opencodeModeOctal !== undefined
+      ? `opencode:${opencodeMode}:${opencodeSha}\n`
+      : "";
   return NodeCrypto.createHash("sha256")
     .update(
-      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n`,
+      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n${opencodeSegment}`,
     )
     .digest("hex");
 }
@@ -319,12 +328,21 @@ const make = Effect.gen(function* () {
   });
 
   const resolveOptionalHarnessBinaryPath = Effect.fnUntraced(function* (
-    harness: "claude-code" | "codex",
+    harness: "claude-code" | "codex" | "opencode",
     arch: "arm64" | "amd64",
   ) {
     const envPrefix =
-      harness === "claude-code" ? "NOLI_CONTAINER_CLAUDE_BIN" : "NOLI_CONTAINER_CODEX_BIN";
-    const localName = harness === "claude-code" ? `claude-linux-${arch}` : `codex-linux-${arch}`;
+      harness === "claude-code"
+        ? "NOLI_CONTAINER_CLAUDE_BIN"
+        : harness === "codex"
+          ? "NOLI_CONTAINER_CODEX_BIN"
+          : "NOLI_CONTAINER_OPENCODE_BIN";
+    const localName =
+      harness === "claude-code"
+        ? `claude-linux-${arch}`
+        : harness === "codex"
+          ? `codex-linux-${arch}`
+          : `opencode-linux-${arch}`;
     const envOverride = yield* resolveLocalHarnessBinaryPath([
       env[`${envPrefix}_${arch.toUpperCase()}`]?.trim(),
       env[envPrefix]?.trim(),
@@ -453,23 +471,30 @@ const make = Effect.gen(function* () {
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const bridgePath = yield* resolveBridgeBinaryPath(arch);
-        const [claudePath, codexPath] = yield* Effect.all(
+        const [claudePath, codexPath, opencodePath] = yield* Effect.all(
           [
             resolveOptionalHarnessBinaryPath("claude-code", arch),
             resolveOptionalHarnessBinaryPath("codex", arch),
+            resolveOptionalHarnessBinaryPath("opencode", arch),
           ],
           { concurrency: "unbounded" },
         );
 
-        const [bridgeSha, claudeSha, codexSha] = yield* Effect.all(
+        const [bridgeSha, claudeSha, codexSha, opencodeSha] = yield* Effect.all(
           [
             fileDigest(bridgePath),
             claudePath === null ? Effect.succeed("") : fileDigest(claudePath),
             codexPath === null ? Effect.succeed("") : fileDigest(codexPath),
+            opencodePath === null ? Effect.succeed("") : fileDigest(opencodePath),
           ],
           { concurrency: "unbounded" },
         );
-        const combinedDigest = computeToolsVolumeDigest({ bridgeSha, claudeSha, codexSha });
+        const combinedDigest = computeToolsVolumeDigest({
+          bridgeSha,
+          claudeSha,
+          codexSha,
+          ...(opencodeSha.length > 0 ? { opencodeSha } : {}),
+        });
         const volumeName = toolsVolumeName(arch, combinedDigest);
         const verifiedKey = `${conn.info.id}:${volumeName}`;
 
@@ -586,6 +611,21 @@ const make = Effect.gen(function* () {
                     name: "codex",
                     bytes: codexBytes,
                     modeOctal: CONTAINER_CODEX_MODE_OCTAL,
+                  });
+                }
+                if (opencodePath !== null) {
+                  const opencodeBytes = yield* Effect.tryPromise({
+                    try: () => NodeFSP.readFile(opencodePath),
+                    catch: (cause) =>
+                      new ContainerOperationError({
+                        operation: "readOpencodeBinary",
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
+                  });
+                  entries.push({
+                    name: "opencode",
+                    bytes: opencodeBytes,
+                    modeOctal: CONTAINER_OPENCODE_MODE_OCTAL,
                   });
                 }
                 // Ready marker goes LAST so partial uploads can never look complete.
