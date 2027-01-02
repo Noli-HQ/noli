@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
 import type { ProviderCompatibilityPolicy } from "../provider/providerCompatibility.ts";
+import * as LinuxHarnesses from "./LinuxHarnesses.ts";
 import { MANAGED_PROVIDER_EXECUTABLES } from "./managedExecutable.ts";
 import * as ManagedToolStore from "./ManagedToolStore.ts";
 import { antigravitySource } from "./sources/antigravity.ts";
@@ -47,7 +48,9 @@ const MAC: ManagedToolHost = { platform: "darwin", arch: "arm64" };
 const sha = (algorithm: "sha256" | "sha512", bytes: Buffer) =>
   NodeCrypto.createHash(algorithm).update(bytes);
 
-function tarGz(entries: ReadonlyArray<{ readonly name: string; readonly body: string }>): Buffer {
+function tarGz(
+  entries: ReadonlyArray<{ readonly name: string; readonly body: string | Buffer }>,
+): Buffer {
   const parts: Array<Buffer> = [];
   for (const entry of entries) {
     const body = Buffer.from(entry.body);
@@ -626,6 +629,75 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("managed tool s
       const installed = yield* store.install(gh.plan);
       expect(installed.executable).toBe("gh_2.107.0_macOS_arm64/bin/gh");
       expect((yield* store.inspect("gh"))._tag).toBe("Ready");
+    }),
+  );
+
+  it.live("containers waiting for the same Linux Codex share one download of the newest", () =>
+    Effect.gen(function* () {
+      const p = yield* Effect.promise(publisher);
+      const program = Buffer.alloc(64);
+      program.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+      program.writeUInt16LE(3, 16);
+      program.writeUInt16LE(0x3e, 18);
+      const target = codexTargets["linux-x64"];
+      const asset = `codex-package-${target}.tar.gz`;
+      const release = (version: string) =>
+        `/github/openai/codex/releases/download/rust-v${version}`;
+      const publish = (version: string) => {
+        const archive = tarGz([
+          {
+            name: "codex-package.json",
+            body: json({ layoutVersion: 1, version, target, entrypoint: "bin/codex" }),
+          },
+          { name: "bin/codex", body: program },
+          { name: "bin/codex-code-mode-host", body: program },
+          { name: "codex-path/rg", body: program },
+        ]);
+        p.serve(
+          "/github-api/repos/openai/codex/releases/latest",
+          json({ tag_name: `rust-v${version}`, draft: false, prerelease: false }),
+        );
+        p.serve(`${release(version)}/${asset}`, archive);
+        p.serve(
+          `${release(version)}/codex-package_SHA256SUMS`,
+          `${sha("sha256", archive).digest("hex")}  ${asset}\n`,
+        );
+      };
+      const baseDir = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "noli-managed-sources-")),
+      );
+      cleanups.push(() => NodeFSP.rm(baseDir, { recursive: true, force: true }));
+      const harnesses = yield* LinuxHarnesses.make({
+        endpoints: p.endpoints,
+        compatibility: BUNDLED_TOOL_COMPATIBILITY,
+      }).pipe(
+        Effect.provide(
+          ManagedToolStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(baseDir, baseDir)),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+        Effect.provideService(HostProcess.Environment, {
+          NOLI_UPDATE_QUALIFICATION: "1",
+          NOLI_UPDATE_QUALIFICATION_API: `${p.origin}/api`,
+          NOLI_UPDATE_QUALIFICATION_WEB: `${p.origin}/web`,
+          NOLI_UPDATE_QUALIFICATION_PUBKEY: "throwaway",
+        }),
+      );
+
+      publish("0.177.3");
+      const leases = yield* Effect.all(
+        [harnesses.lease("codex", "amd64"), harnesses.lease("codex", "amd64")],
+        { concurrency: "unbounded" },
+      );
+      expect(leases.map((lease) => lease.release.version)).toEqual(["0.177.3", "0.177.3"]);
+      expect(p.requestCounts.get(`${release("0.177.3")}/${asset}`)).toBe(1);
+
+      // An installed release starts a container without asking the publisher again.
+      publish("0.178.0");
+      expect((yield* harnesses.lease("codex", "amd64")).release.version).toBe("0.177.3");
+      yield* harnesses.update("codex", "amd64");
+      expect((yield* harnesses.lease("codex", "amd64")).release.version).toBe("0.178.0");
     }),
   );
 
