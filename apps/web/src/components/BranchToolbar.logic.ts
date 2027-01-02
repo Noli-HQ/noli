@@ -115,6 +115,11 @@ export function resolveEnvModeLabel(mode: EnvMode, resolve: MessageResolver = mS
   return mode === "worktree" ? resolve(msg("New worktree")) : resolve(msg("Current checkout"));
 }
 
+/** Why a Container draft cannot use the current checkout or a worktree that already exists. */
+export const CONTAINER_WORKTREE_REASON = msg(
+  "Containers use a new worktree, so Git on this machine stays isolated.",
+);
+
 export const WORKTREE_SUBMODULES_LABELS: Record<WorktreeSubmodules, string> = {
   recursive: msg("Recursive"),
   "top-level": msg("Top level only"),

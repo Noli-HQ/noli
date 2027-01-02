@@ -40,6 +40,7 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useAtomValue } from "@effect/atom-react";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { ThreadContainerMark } from "../containers/ThreadContainerMark";
 import { ProjectFavicon } from "../ProjectFavicon";
 import {
   WorkspaceBreadcrumb,
@@ -463,6 +464,9 @@ export const ChatHeader = memo(function ChatHeader({
               <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
             </SharedTooltipTrigger>
           )}
+          {renamingTitle === null && isServerThread ? (
+            <ThreadContainerMark threadRef={activeThreadRef} />
+          ) : null}
           {renamingTitle === null && activeThreadLinkOrigin ? (
             <SharedTooltipTrigger
               render={<Badge variant="info" size="sm" />}

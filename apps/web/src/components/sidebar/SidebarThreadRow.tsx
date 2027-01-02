@@ -60,7 +60,13 @@ import {
 } from "lucide-react";
 import { WaitingIcon } from "../brand/WaitingIcon";
 import { STATUS_GLYPHS, type StatusGlyphName } from "@noli/shared/brand/glyphs";
-import { BrailleGlyph } from "../motion/BrailleGlyph";
+import {
+  CONTAINER_DISPLAY_STATE_LABELS,
+  ContainerStatusGlyph,
+  RUN_IN_GLYPH_SMALL_CLASS,
+} from "../containers/ContainerStatusGlyph";
+import { resolveContainerDisplayState } from "@noli/client-runtime/state/containers";
+import { BrailleGlyph, RunInGlyph } from "../motion/BrailleGlyph";
 import { BobbingGhostIcon } from "../motion/BobbingGhostIcon";
 import { BrailleSpinner } from "../motion/BrailleSpinner";
 import {
@@ -323,6 +329,41 @@ export function SidebarProviderStack(props: {
   );
 }
 
+/** A container thread's quiet mark. It reads the row's own shell, so a row asks for nothing. */
+function SidebarContainerMark({
+  thread,
+}: {
+  readonly thread: Pick<SidebarThreadSummary, "containerStatus" | "archivedAt">;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const status = thread.containerStatus ?? null;
+  const state =
+    status === null
+      ? null
+      : resolveContainerDisplayState({ ...status, threadArchived: thread.archivedAt !== null });
+  const label =
+    state === null
+      ? gt`Runs in a container`
+      : gt`Runs in a container: ${{ state: m(CONTAINER_DISPLAY_STATE_LABELS[state]) }}`;
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span
+          role="img"
+          aria-label={label}
+          data-sidebar-container=""
+          className="inline-flex shrink-0 items-center text-icon-muted"
+        />
+      }
+      side="top"
+      label={label}
+    >
+      <ContainerStatusGlyph state={state} size="small" />
+    </SharedTooltipTrigger>
+  );
+}
+
 function SidebarThreadTooltip({
   thread,
   project,
@@ -411,6 +452,12 @@ function SidebarThreadTooltip({
             >
               {environmentLabel}
             </div>
+          </div>
+        ) : null}
+        {thread.executionTarget === "container" ? (
+          <div className="flex min-w-0 items-center gap-2 text-foreground/75">
+            <RunInGlyph state="container" className={RUN_IN_GLYPH_SMALL_CLASS} />
+            <T>Runs in a container</T>
           </div>
         ) : null}
         {thread.branch ? (
@@ -823,19 +870,33 @@ export function resolveThreadStatusPresentation(
                       icon: "failed" as const,
                       className: "text-error-foreground",
                     }
-                  : input.woke
+                  : input.status === "needs_rebuild"
                     ? {
-                        label: gt({ context: "thread status: woke from snooze" })`Woke`,
-                        icon: "woke" as const,
-                        className: "text-(--instrument-lit-ink)",
+                        label: gt({ context: "container lifecycle status" })`Needs rebuild`,
+                        icon: "failed" as const,
+                        className: "text-error-foreground",
                       }
-                    : input.unread
+                    : input.status === "waiting_for_docker"
                       ? {
-                          label: gt({ context: "thread status" })`Done`,
-                          icon: "done" as const,
-                          className: "text-success-foreground",
+                          label: gt({
+                            context: "container lifecycle status",
+                          })`Waiting for Docker`,
+                          icon: "connection" as const,
+                          className: "text-warning-foreground",
                         }
-                      : null;
+                      : input.woke
+                        ? {
+                            label: gt({ context: "thread status: woke from snooze" })`Woke`,
+                            icon: "woke" as const,
+                            className: "text-(--instrument-lit-ink)",
+                          }
+                        : input.unread
+                          ? {
+                              label: gt({ context: "thread status" })`Done`,
+                              icon: "done" as const,
+                              className: "text-success-foreground",
+                            }
+                          : null;
 }
 
 /** Resolves a thread row's status and top-right badge; null `topStatus` leaves the slot to time. */
@@ -1653,6 +1714,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       providerEntryByInstanceId={props.providerEntryByInstanceId}
     />
   );
+  const containerMark =
+    thread.executionTarget === "container" ? <SidebarContainerMark thread={thread} /> : null;
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
   const runningSubagents = thread.runningSubagentCount ?? 0;
   const subagentsLabel = gt`${plural(
@@ -1719,7 +1782,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "runIn":
-        return null;
+        return containerMark;
       case "branch":
         if (!checkoutThread.branch) return null;
         return token.form === "compact" ? (

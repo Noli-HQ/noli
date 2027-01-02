@@ -260,6 +260,10 @@ import {
   remoteProjectSourceIcon,
   sourceControlHostIcon,
 } from "./CommandPaletteAddProject";
+import {
+  ContainerPaletteShortcuts,
+  useCommandPaletteContainerItems,
+} from "./CommandPaletteContainerItems";
 import { DockerPaletteShortcuts, useCommandPaletteDockerItems } from "./CommandPaletteDockerItems";
 import { useCommandPaletteThreadActions } from "./CommandPaletteThreadActions";
 import { useCommandPaletteRoleActions } from "../roles/commandPaletteRoleActions";
@@ -357,6 +361,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
     <ComposerHandleContext value={composerHandleRef}>
       <ThreadContextDragGhost />
       <DockerPaletteShortcuts />
+      <ContainerPaletteShortcuts />
       <CommandDialog
         open={state.open}
         onOpenChange={(open, eventDetails) => {
@@ -660,6 +665,7 @@ function OpenCommandPaletteDialog(props: {
     activeThread: activeThread ?? null,
     primaryEnvironmentId,
   });
+  const containerItems = useCommandPaletteContainerItems({ activeThread: activeThread ?? null });
   const currentView = viewStack.at(-1)?.view ?? null;
   const threadSearchQuery = currentView === null && !isActionsOnly ? deferredQuery : "";
   const [previousThreadSearchQuery, setPreviousThreadSearchQuery] = useState(threadSearchQuery);
@@ -1804,6 +1810,7 @@ function OpenCommandPaletteDialog(props: {
 
   if (portForwardItem) actionItems.push(portForwardItem);
   actionItems.push(...dockerItems);
+  actionItems.push(...containerItems);
 
   if (friendsEnabled) {
     actionItems.push({

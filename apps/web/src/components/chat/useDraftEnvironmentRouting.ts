@@ -194,6 +194,10 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
           return (
             environment?.connection.phase === "connected" &&
             (loadBalancingSettings.loadBalancingWeights[candidate.environmentId] ?? 50) > 0 &&
+            // A draft the user put in a container only goes where it can have one.
+            (draftThread?.executionTarget !== "container" ||
+              draftThread.executionTargetExplicit !== true ||
+              environment.serverConfig?.environment.capabilities.containers === true) &&
             providersByEnvironment
               .get(candidate.environmentId)
               ?.some(

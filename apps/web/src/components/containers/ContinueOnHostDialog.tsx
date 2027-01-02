@@ -5,14 +5,9 @@ import {
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
 import { CommandId } from "@noli/contracts/baseSchemas";
-import {
-  ContainerConfinementError,
-  type ContainerHostForkHeldEntry,
-  type ContainerHostForkReview,
-} from "@noli/contracts/containers";
+import type { ContainerHostForkReview } from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { useNavigate } from "@tanstack/react-router";
-import * as Schema from "effect/Schema";
 import { part, plural, T, useGT, Var } from "gt-react";
 import { useEffect, useEffectEvent, useState } from "react";
 
@@ -32,34 +27,8 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-
-const isConfinementError = Schema.is(ContainerConfinementError);
-
-function isHostForkStaleError(error: unknown): boolean {
-  if (isConfinementError(error)) {
-    return error.code === "host_fork_stale";
-  }
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { readonly code?: unknown }).code === "host_fork_stale"
-  );
-}
-
-function heldChangeLabel(
-  change: ContainerHostForkHeldEntry["change"],
-  gt: ReturnType<typeof useGT>,
-): string {
-  switch (change) {
-    case "added":
-      return gt({ context: "git file change status" })`added`;
-    case "modified":
-      return gt({ context: "git file change status" })`modified`;
-    case "deleted":
-      return gt({ context: "git file change status" })`deleted`;
-  }
-}
+import { HeldFilesList, isHostForkStaleError } from "./HeldFiles";
+import { rememberHostFork } from "./hostForkStore";
 
 /**
  * Human-initiated confirmation dialog for forking a confined Container thread into a new Host
@@ -181,6 +150,7 @@ export function ContinueOnHostDialog({
     if (result._tag === "Success") {
       onOpenChange(false);
       const nextRef = scopeThreadRef(threadRef.environmentId, result.value.threadId);
+      rememberHostFork(nextRef, review.held.length + review.heldMore);
       void navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(nextRef),
@@ -284,48 +254,12 @@ export function ContinueOnHostDialog({
           ) : null}
 
           {review !== null && review.held.length > 0 ? (
-            <section
-              aria-label={gt`Held files`}
-              className="flex flex-col gap-1.5 rounded-sm border border-warning/40 bg-warning-surface px-3 py-2.5"
-            >
-              <p className="font-chrome text-xs font-semibold text-warning-foreground">
-                <T>Held back for review</T>
-              </p>
-              <p className="text-xs text-muted-foreground">
-                <T>
-                  These files can execute automatically on the host, so they are omitted from the
-                  new Host worktree until you release them.
-                </T>
-              </p>
-              <ul className="mt-1 flex max-h-40 flex-col gap-1 overflow-y-auto">
-                {review.held.map((entry) => (
-                  <li
-                    key={`${entry.path}:${entry.change}`}
-                    className="flex min-w-0 flex-col gap-0.5 border-t border-border/50 pt-1 first:border-t-0 first:pt-0"
-                  >
-                    <div className="flex min-w-0 items-baseline gap-2">
-                      <code
-                        dir="ltr"
-                        className="min-w-0 flex-1 truncate font-chrome text-xs text-foreground"
-                      >
-                        {entry.path}
-                      </code>
-                      <span className="shrink-0 font-chrome text-2xs text-warning-foreground">
-                        {heldChangeLabel(entry.change, gt)}
-                      </span>
-                    </div>
-                    <span className="text-xs text-muted-foreground">{entry.reason}</span>
-                  </li>
-                ))}
-              </ul>
-              {review.heldMore > 0 ? (
-                <p className="font-chrome text-2xs text-muted-foreground">
-                  <T>
-                    And <Var>{review.heldMore}</Var> more
-                  </T>
-                </p>
-              ) : null}
-            </section>
+            <HeldFilesList held={review.held} heldMore={review.heldMore}>
+              <T>
+                These files can execute automatically on the host, so they are omitted from the new
+                Host worktree until you release them.
+              </T>
+            </HeldFilesList>
           ) : null}
 
           {!permitted ? (

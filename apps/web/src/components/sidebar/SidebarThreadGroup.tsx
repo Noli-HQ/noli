@@ -97,9 +97,11 @@ const HEADING_STATUS_RANK: Partial<Record<ThreadListStatus, number>> = {
   request: 2,
   limited: 2,
   failed: 3,
+  needs_rebuild: 3,
   preparing: 4,
   working: 4,
   waiting: 5,
+  waiting_for_docker: 5,
 };
 const UNREAD_DONE_RANK = 6;
 

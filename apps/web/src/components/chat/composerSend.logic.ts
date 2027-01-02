@@ -1,9 +1,38 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ThreadContextRecord } from "@noli/contracts/composerContext";
+import type { ExecutionTarget } from "@noli/contracts/containers";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "@noli/client-runtime/composer-editor/inline-context-references";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
+import {
+  type ContainerDraftBlock,
+  type ContainerNotice,
+  selectedUnsupportedAccounts,
+} from "../containers/runIn.logic";
+
+/** Where the composer's next send runs, and what stands in its way. */
+export interface ComposerRunIn {
+  readonly target: ExecutionTarget;
+  readonly containersSupported: boolean;
+  readonly machineLabel: string | null;
+  /** Why an unsent Container draft cannot start here. Null for a thread that exists. */
+  readonly draftBlock: ContainerDraftBlock | null;
+  /** Names of the accounts that cannot run in a container; empty on the host. */
+  readonly unsupportedAccounts: ReadonlyMap<ProviderInstanceId, string>;
+}
+
+/** Why a send cannot run where the thread runs, or null. It never falls back to the host. */
+export function composerRunInBlock(
+  runIn: ComposerRunIn,
+  selected: ReadonlyArray<ProviderInstanceId>,
+): ContainerNotice | null {
+  if (runIn.target !== "container") return null;
+  if (runIn.draftBlock !== null) return { ...runIn.draftBlock, phase: "draft" };
+  const names = selectedUnsupportedAccounts(runIn.unsupportedAccounts, selected);
+  return names.length === 0 ? null : { kind: "account", names };
+}
 
 /** Compare user content, including edited image bytes, without treating upload metadata as an edit. */
 export function composerDraftContentChanged(

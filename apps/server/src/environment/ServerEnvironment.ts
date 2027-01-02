@@ -265,6 +265,8 @@ export const make = Effect.gen(function* () {
       docker: true,
       dockerStats: true,
       dockerAccessDigest: true,
+      containers: true,
+      containerStats: true,
       // No engine on Windows is proven to keep the reads inside the volume.
       ...(hostPlatform === "win32" ? {} : { dockerVolumeFiles: true }),
       threadProjectFromScratch: true,

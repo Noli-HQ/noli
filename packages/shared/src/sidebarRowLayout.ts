@@ -108,7 +108,7 @@ export function sidebarRowLayoutProblem(layout: StoredSidebarRowLayout): string 
       placed.add(id);
     }
   }
-  // `runIn` stays optional in agent validation until PR UI-3 activates container rendering.
+  // The guide leaves `runIn` out, so a layout written from it may leave it out too.
   const missing = SIDEBAR_ROW_ITEM_IDS.filter(
     (id) => id !== "spacer" && id !== "runIn" && !placed.has(id),
   );

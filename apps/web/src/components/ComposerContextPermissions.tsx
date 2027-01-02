@@ -22,6 +22,7 @@ import {
   resolveCompatibleRuntimeMode,
   resolveRuntimeModeOptions,
   runtimeModeConfig,
+  type RuntimeModePlace,
 } from "./chat/runtimeModeConfig";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { Menu, MenuPopup, MenuTrigger } from "./ui/menu";
@@ -34,6 +35,8 @@ export function ComposerContextPermissions(props: {
   /** The one provider this draft sends to and its folder; undefined for a multi-model send. */
   instanceId: ProviderInstanceId | undefined;
   cwd: string | null;
+  /** Null on a machine without containers, where nothing needs telling apart. */
+  place?: RuntimeModePlace | null;
   onRuntimeModeChange: (mode: RuntimeMode) => void;
 }) {
   const gt = useGT();
@@ -52,6 +55,7 @@ export function ComposerContextPermissions(props: {
     useManagedPolicy(props.environmentId),
     messages,
     useProviderRuntimeModeLimits(limitsFor),
+    props.place ?? null,
   );
   const composerMenuProps = useComposerMenuProps();
   const [open, setOpen] = useComposerMenuState(use(HiddenThreadContext));

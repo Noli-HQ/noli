@@ -5,6 +5,7 @@ import { memo, type MouseEvent as ReactMouseEvent } from "react";
 import { T, useGT, useMessages } from "gt-react";
 
 import {
+  CONTAINER_WORKTREE_REASON,
   resolveCurrentWorkspaceLabel,
   resolveEnvModeLabel,
   resolveLockedWorkspaceLabel,
@@ -36,6 +37,8 @@ interface BranchToolbarEnvModeSelectorProps {
   previousWorktreeLabel?: string | null;
   previousWorktreeBranch?: string | null;
   onUsePreviousWorktree?: () => void;
+  /** The thread runs in a container, which always gets a worktree of its own. */
+  inContainer?: boolean;
 }
 
 export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSelector({
@@ -47,6 +50,7 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
   previousWorktreeLabel,
   previousWorktreeBranch = null,
   onUsePreviousWorktree,
+  inContainer = false,
 }: BranchToolbarEnvModeSelectorProps) {
   const gt = useGT();
   const m = useMessages();
@@ -159,13 +163,15 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
       <SelectPopup
         alignItemWithTrigger={false}
         {...composerFloatingLayerProps}
-        className={showPreviousWorktree ? "w-[min(21rem,calc(100vw-2rem))]" : undefined}
+        className={
+          showPreviousWorktree || inContainer ? "w-[min(21rem,calc(100vw-2rem))]" : undefined
+        }
       >
         <SelectGroup>
           <SelectGroupLabel>
             <T>Workspace</T>
           </SelectGroupLabel>
-          <SelectItem value="local">
+          <SelectItem value="local" disabled={inContainer}>
             <span className="inline-flex items-center gap-1.5">
               {activeWorktreePath ? (
                 <FolderGitIcon className="size-3" />
@@ -174,6 +180,11 @@ export const BranchToolbarEnvModeSelector = memo(function BranchToolbarEnvModeSe
               )}
               {resolveCurrentWorkspaceLabel(activeWorktreePath, m)}
             </span>
+            {inContainer ? (
+              <span className="block text-xs whitespace-normal text-muted-foreground">
+                {m(CONTAINER_WORKTREE_REASON)}
+              </span>
+            ) : null}
           </SelectItem>
           <SelectItem value="worktree">
             <span className="inline-flex items-center gap-1.5">

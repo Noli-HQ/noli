@@ -268,7 +268,11 @@ function setup(input: {
       ? {
           availableEditors: [],
           scratchWorkspaceRoot: SCRATCH_ROOT,
-          environment: { capabilities: { pullRequests: true } },
+          environment: {
+            label: "Machine",
+            platform: { os: "linux" },
+            capabilities: { pullRequests: true },
+          },
           settings: {},
         }
       : undefined,

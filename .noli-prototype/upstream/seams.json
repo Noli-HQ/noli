@@ -540,5 +540,90 @@
     "file": "apps/desktop/src/preview/BrowserSession.ts",
     "symbol": "isContainerPreviewPartition",
     "purpose": "Deny loopback-network and host-privileged permission prompts (openExternal, media, geolocation, clipboard-read) on desktop container preview partitions"
+  },
+  {
+    "file": "apps/web/src/components/BranchToolbar.tsx",
+    "symbol": "useRunIn, BranchToolbarRunInSelector, RunInMenuGroup, RunInPanelRow, LockedContainerControl",
+    "purpose": "Offer Container or Host for a new thread, force a Container draft into a new worktree, and open a started thread's container"
+  },
+  {
+    "file": "apps/web/src/components/BranchToolbarEnvModeSelector.tsx",
+    "symbol": "CONTAINER_WORKTREE_REASON",
+    "purpose": "Disable the current checkout for a Container draft and say why"
+  },
+  {
+    "file": "apps/web/src/components/ComposerContextPermissions.tsx",
+    "symbol": "props.place",
+    "purpose": "Tell Full access in a container apart from Full access on the host"
+  },
+  {
+    "file": "apps/web/src/components/chat/ChatComposer.tsx",
+    "symbol": "runtimeModePlace",
+    "purpose": "Tell Full access in a container apart from Full access on the host"
+  },
+  {
+    "file": "apps/web/src/components/chat/ChatHeader.tsx",
+    "symbol": "ThreadContainerMark",
+    "purpose": "Mark a container thread beside its title and open its Container tab"
+  },
+  {
+    "file": "apps/web/src/components/chat/ThreadDetailsPanel.tsx",
+    "symbol": "panelSection=\"runIn\"",
+    "purpose": "Show where the thread runs under its machine in thread details"
+  },
+  {
+    "file": "apps/web/src/components/chat/composerShortcuts.ts",
+    "symbol": "\"composer.runIn\": openControl",
+    "purpose": "Open the Run in choice from its key"
+  },
+  {
+    "file": "apps/web/src/components/chat/useComposerSelection.ts",
+    "symbol": "unsupportedContainerAccounts",
+    "purpose": "Disable accounts that cannot run in this thread's container"
+  },
+  {
+    "file": "apps/web/src/components/chat/useComposerSend.ts",
+    "symbol": "composerRunInBlock, executionTarget: runIn.target, CONTAINER_WORKTREE_REASON",
+    "purpose": "Refuse a Container send its machine, account or workspace cannot run, and name the target on launch"
+  },
+  {
+    "file": "apps/web/src/components/chat/useMultipleModelSend.ts",
+    "symbol": "{ executionTarget }",
+    "purpose": "Start every thread of a multi-model send where the draft runs"
+  },
+  {
+    "file": "apps/web/src/components/chat/useDraftEnvironmentRouting.ts",
+    "symbol": "executionTargetExplicit",
+    "purpose": "Keep Auto balance from moving a chosen Container draft to a machine without containers"
+  },
+  {
+    "file": "apps/web/src/components/ChatView.tsx",
+    "symbol": "useRunIn, useInheritedRunIn, useContainerThreadState, useContainerComposerBanners, unsupportedContainerAccounts",
+    "purpose": "Resolve where the thread runs, show container recovery banners, and guard sends"
+  },
+  {
+    "file": "apps/web/src/components/CommandPalette.tsx",
+    "symbol": "useCommandPaletteContainerItems, ContainerPaletteShortcuts",
+    "purpose": "Offer container commands in the palette and run them from bound keys"
+  },
+  {
+    "file": "apps/web/src/components/sidebar/SidebarThreadRow.tsx",
+    "symbol": "SidebarContainerMark, \"needs_rebuild\", \"waiting_for_docker\"",
+    "purpose": "Mark container threads in the sidebar and show container faults in the status slot"
+  },
+  {
+    "file": "apps/web/src/components/sidebar/SidebarThreadGroup.tsx",
+    "symbol": "needs_rebuild, waiting_for_docker",
+    "purpose": "Rank container faults in a collapsed group's status"
+  },
+  {
+    "file": "apps/web/src/hooks/useHandleNewThread.ts",
+    "symbol": "hasExecutionTargetOption",
+    "purpose": "Open a draft with a chosen execution target and reset a reused draft to the default"
+  },
+  {
+    "file": "apps/web/src/routes/__root.tsx",
+    "symbol": "ContainerDialogHost",
+    "purpose": "Host the container rebuild, Host fork and held-files dialogs"
   }
 ]

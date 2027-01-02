@@ -4,7 +4,6 @@ import { scopedThreadKey } from "@noli/client-runtime/environment";
 import {
   mergeContainerBlockedPage,
   projectContainerWallState,
-  type ContainerDisplayState,
 } from "@noli/client-runtime/state/containers";
 import {
   isAtomCommandInterrupted,
@@ -14,8 +13,7 @@ import { AuthOrchestrationOperateScope, AuthTerminalOperateScope } from "@noli/c
 import { CommandId } from "@noli/contracts/baseSchemas";
 import type { ContainerListBlockedResult, ContainerTaintReason } from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
-import { STATUS_GLYPHS } from "@noli/shared/brand/glyphs";
-import { msg, T, useGT, useMessages, Var, type Msg } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import {
   EllipsisIcon,
   ExternalLinkIcon,
@@ -38,9 +36,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { HiddenThreadContext } from "../chat/backgroundThread";
 import { formatCpuPercent, memoryTone } from "../docker/DockerStats";
-import { BrailleGlyph, RunInGlyph } from "../motion/BrailleGlyph";
 import { BrailleMeter } from "../motion/BrailleMeter";
-import { BrailleSpinner } from "../motion/BrailleSpinner";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -52,23 +48,16 @@ import {
   useOpenContainerSettings,
   useOpenDockerEngineSettings,
 } from "./containerNavigation";
+import {
+  CONTAINER_DISPLAY_STATE_LABELS,
+  ContainerStatusGlyph,
+  containerStatusToneClass,
+} from "./ContainerStatusGlyph";
 import { ContainerWall } from "./ContainerWall";
 
 const BLOCKED_PAGE_LIMIT = 20;
 const METER_CELLS = 4;
 const NO_READING = "–";
-
-const DISPLAY_STATE_LABELS: Readonly<Record<ContainerDisplayState, string | Msg>> = {
-  running: msg({ context: "container lifecycle status" })`Running`,
-  starting: msg({ context: "container lifecycle status" })`Starting`,
-  stopping: msg({ context: "container lifecycle status" })`Stopping`,
-  stopped: msg({ context: "container lifecycle status" })`Stopped`,
-  archived: msg({ context: "container lifecycle status" })`Archived`,
-  waiting_for_docker: msg({ context: "container lifecycle status" })`Waiting for Docker`,
-  failed: msg({ context: "container lifecycle status" })`Failed`,
-  needs_rebuild: msg({ context: "container lifecycle status" })`Needs rebuild`,
-  deleted: msg({ context: "container lifecycle status" })`Deleted`,
-};
 
 function taintReasonText(reason: ContainerTaintReason, gt: ReturnType<typeof useGT>): string {
   switch (reason) {
@@ -78,24 +67,6 @@ function taintReasonText(reason: ContainerTaintReason, gt: ReturnType<typeof use
       return gt`This container image predates a required security update.`;
     case "bridge_error":
       return gt`The container broker lost its control channel.`;
-  }
-}
-
-function statusToneClass(state: ContainerDisplayState): string {
-  switch (state) {
-    case "running":
-      return "text-(--instrument-lit-ink)";
-    case "waiting_for_docker":
-      return "text-warning-foreground";
-    case "failed":
-    case "needs_rebuild":
-      return "text-destructive-foreground";
-    case "starting":
-    case "stopping":
-    case "stopped":
-    case "archived":
-    case "deleted":
-      return "text-(--instrument-dim)";
   }
 }
 
@@ -305,11 +276,7 @@ export function ContainerSurface({
   const memPercent =
     stats && stats.memoryLimitBytes > 0 ? (stats.memoryBytes / stats.memoryLimitBytes) * 100 : 0;
 
-  const isTransitioning =
-    displayState === "starting" ||
-    displayState === "stopping" ||
-    wallState?.restarting === true ||
-    wallState?.rebuilding === true;
+  const isBusy = wallState?.restarting === true || wallState?.rebuilding === true;
 
   const statusLabel =
     wallState?.rebuilding === true
@@ -317,7 +284,7 @@ export function ContainerSurface({
       : wallState?.restarting === true
         ? gt`Restarting`
         : displayState !== null
-          ? m(DISPLAY_STATE_LABELS[displayState])
+          ? m(CONTAINER_DISPLAY_STATE_LABELS[displayState])
           : gt`Loading…`;
 
   const actionsDisabled = displayState === null || displayState === "deleted";
@@ -332,24 +299,15 @@ export function ContainerSurface({
           <span
             className={cn(
               "inline-flex shrink-0 items-center",
-              displayState !== null ? statusToneClass(displayState) : "text-muted-foreground",
+              containerStatusToneClass(displayState),
             )}
           >
-            {isTransitioning ? (
-              <BrailleSpinner running className="size-3.5" aria-hidden />
-            ) : displayState === "waiting_for_docker" ? (
-              <BrailleGlyph pattern={STATUS_GLYPHS.offline} className="h-3.5 w-auto" />
-            ) : (
-              <RunInGlyph
-                state={displayState === "needs_rebuild" ? "needsRebuild" : "container"}
-                className="h-3.5 w-auto"
-              />
-            )}
+            <ContainerStatusGlyph state={displayState} busy={isBusy} />
           </span>
           <span
             className={cn(
               "font-chrome text-xs font-semibold",
-              displayState !== null ? statusToneClass(displayState) : "text-muted-foreground",
+              containerStatusToneClass(displayState),
             )}
           >
             {statusLabel}

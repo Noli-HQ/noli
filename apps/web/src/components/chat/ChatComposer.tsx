@@ -18,6 +18,7 @@ import {
   resolveCompatibleRuntimeMode,
   runtimeModeConfig,
   resolveRuntimeModeOptions,
+  type RuntimeModePlace,
   runtimeModeDenial,
 } from "./runtimeModeConfig";
 import { usePrimaryEnvironmentId } from "../../state/environments";
@@ -605,6 +606,8 @@ export interface ChatComposerProps {
   onComposerOverlayHeightChange: (height: number) => void;
   /** The new-thread strip names the permissions, so the controls row hides its chip. */
   permissionsShownInStrip: boolean;
+  /** Where the agent acts, on a machine with containers; changes what Full access says. */
+  runtimeModePlace?: RuntimeModePlace | null;
 
   promptRef: React.RefObject<string>;
   composerImagesRef: React.RefObject<ComposerImageAttachment[]>;
@@ -1373,6 +1376,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     managedPolicy,
     m,
     runtimeModeLimits,
+    props.runtimeModePlace ?? null,
   );
   // A thread or draft already above the ceiling would be refused; offer the broadest mode left.
   const runtimeModeCeilingDenial = runtimeModeDenial(managedPolicy, compatibleRuntimeMode, m);

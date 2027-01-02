@@ -222,7 +222,10 @@ export function hasContainerThreadInCascade(
     };
   }>,
 ): boolean {
-  if (targetExecutionTarget === "container") return true;
+  const executionTarget =
+    targetExecutionTarget ??
+    candidates.find((entry) => entry.id === targetThreadId)?.executionTarget;
+  if (executionTarget === "container") return true;
   const visited = new Set<ThreadId>([targetThreadId]);
   for (const parentId of visited) {
     for (const entry of candidates) {

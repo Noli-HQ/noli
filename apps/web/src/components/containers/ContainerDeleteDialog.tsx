@@ -155,14 +155,14 @@ export function ContainerDeleteDialog({
       appAtomRegistry.get(containerEnvironment.importCommits.permissionAtom(entry.environmentId)),
     );
 
-  const isAborted = () => abortRef.current?.signal.aborted === true;
-
   const handleRetry = async () => {
     if (busy !== null) return;
+    // Unmounting clears the ref, so only a signal read before the wait can report it.
+    const signal = abortRef.current?.signal;
     setBusy("retrying");
     setError(null);
     const next = await request.refreshPreview();
-    if (isAborted()) return;
+    if (signal?.aborted) return;
     setBusy(null);
     // Never delete directly on retry: even a clean preview requires an explicit Delete click.
     setState(next);
