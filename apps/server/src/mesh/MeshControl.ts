@@ -1362,6 +1362,7 @@ const make = Effect.gen(function* () {
       const terminate = (error: MeshControlError) => {
         if (closed) return;
         closed = true;
+        if (error._tag === "MeshHelperUnavailableError") resetObservedIpc();
         socket.destroy();
         const waiter = pendingReply;
         pendingReply = null;

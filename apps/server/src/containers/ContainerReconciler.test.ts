@@ -5729,16 +5729,40 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const tmpStateDir = yield* fs.makeTempDirectoryScoped({ prefix: "noli-m4-upgrade-" });
           const threadId = ThreadId.make("t-upgrade-legacy");
           const projectId = ProjectId.make("p-upgrade-legacy");
-          const newMeta = ContainerPaths.threadMetadataPaths(tmpStateDir, threadId);
-          const legacyMeta = ContainerPaths.legacyThreadMetadataPaths(tmpStateDir, threadId);
+          const derivedPaths = ContainerPaths.deriveContainerPaths({
+            platform: "linux",
+            stateDir: tmpStateDir,
+            runtimeDir: undefined,
+          });
+          const newMeta = ContainerPaths.threadMetadataPaths(derivedPaths.stateDir, threadId);
+          const legacyMeta = ContainerPaths.legacyThreadMetadataPaths(
+            derivedPaths.stateDir,
+            threadId,
+          );
 
-          // 1. Pre-upgrade v1 digest differs from current v2 digest so existing containers drift and recreate.
+          // 1. Real pre-upgrade v1 digest differs from current v2 digest so existing containers drift and recreate.
           const v2Digest = ContainerReconciler.computeContainerConfigDigest({
             image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
             limits: DEFAULT_CONTAINER_LIMITS,
             sharedFolders: [],
           });
-          const legacyV1Digest = "legacy-v1-config-digest";
+          const v1Payload = [
+            "v1",
+            `image=${ContainerRuntime.DEFAULT_CONTAINER_IMAGE}`,
+            `cpuCores=${DEFAULT_CONTAINER_LIMITS.cpuCores}`,
+            `memoryGb=${DEFAULT_CONTAINER_LIMITS.memoryGb}`,
+            `pidsLimit=${DEFAULT_CONTAINER_LIMITS.pidsLimit}`,
+          ].join("\n");
+          const legacyV1Digest = yield* Effect.promise(async () => {
+            const hash = await globalThis.crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(v1Payload),
+            );
+            return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join(
+              "",
+            );
+          });
+          expect(legacyV1Digest).toMatch(/^[0-9a-f]{64}$/);
           expect(v2Digest).not.toBe(legacyV1Digest);
 
           // Seed both new threads/<slug>/ and legacy top-level metadata files before recreation/deletion.
@@ -5756,11 +5780,6 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           yield* fs.makeDirectory(legacyMeta.inputsDir, { recursive: true });
           yield* fs.writeFileString(path.join(legacyMeta.inputsDir, "note.txt"), "legacy-input\n");
 
-          const derivedPaths = ContainerPaths.deriveContainerPaths({
-            platform: "linux",
-            stateDir: tmpStateDir,
-            runtimeDir: undefined,
-          });
           const inputsLayer = ContainerInputs.layer.pipe(
             Layer.provide(Layer.succeed(ContainerPaths.ContainerPaths, derivedPaths)),
           );

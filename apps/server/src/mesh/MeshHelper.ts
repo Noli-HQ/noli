@@ -372,6 +372,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
       yield* editorsUnavailable(unavailable);
       return info.answered;
     }
+    const containerBrokerArg = info.servesContainers ? broker : undefined;
     const child = yield* spawner.spawn(
       ChildProcess.make(
         binary,
@@ -380,7 +381,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
           paths,
           name,
           // Not only for editors: containers of paired machines talk through it too.
-          containerBroker: info.servesContainers ? broker : undefined,
+          containerBroker: containerBrokerArg,
         }),
         {
           detached: false,
@@ -392,6 +393,9 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
         },
       ),
     );
+    if (containerBrokerArg !== undefined) {
+      restartedForBroker = false;
+    }
     yield* Ref.set(forwardedMark, info.honoursForwardedMark);
     yield* SubscriptionRef.update(local.state, ({ epoch }) => ({
       mode,

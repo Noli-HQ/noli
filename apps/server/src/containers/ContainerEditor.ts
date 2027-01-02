@@ -1129,7 +1129,10 @@ const make = Effect.gen(function* () {
         detail: "The editor session ended immediately after opening.",
       });
     }
-    const createdNewGrant = !existingLiveBefore.has(opened.grantId) && isLiveEditorGrant(grant);
+    const createdNewGrant =
+      opened.grantId === input.commandId &&
+      !existingLiveBefore.has(opened.grantId) &&
+      isLiveEditorGrant(grant);
 
     let alias: string | null = null;
     if (route.direction !== "inbound") {
@@ -1155,7 +1158,8 @@ const make = Effect.gen(function* () {
                   Effect.orElseSucceed(() => null),
                 );
                 if (retried !== null) {
-                  yield* publish(grant);
+                  const fresh = yield* store.get(opened.grantId);
+                  if (fresh !== null) yield* publish(fresh);
                   return retried;
                 }
               }
@@ -1173,7 +1177,8 @@ const make = Effect.gen(function* () {
       );
     }
 
-    return toWireAttachment(grant, yield* nowIso, alias, input.editor);
+    const latestGrant = (yield* store.get(opened.grantId)) ?? grant;
+    return toWireAttachment(latestGrant, yield* nowIso, alias, input.editor);
   });
 
   const renewEditor: ContainerEditor["Service"]["renewEditor"] = Effect.fn(

@@ -1084,7 +1084,7 @@ const make = Effect.gen(function* () {
             ),
             Effect.tapError((err) =>
               Effect.gen(function* () {
-                if (!sawTransportError) {
+                if (!sawTransportError && err.engineKind !== "docker_stopped") {
                   storeQualificationEntry(
                     cacheKey,
                     {
@@ -1400,7 +1400,10 @@ const make = Effect.gen(function* () {
         status: issueKind,
         product: conn.info.product,
         endpoint: conn.endpoint.socketPath,
-        canLaunchEngine: false,
+        canLaunchEngine:
+          issueKind === "docker_stopped"
+            ? canLaunchDockerEngineProduct(platform, conn.info.product, "docker_stopped")
+            : false,
         detail: qualified.err.reason,
         retainedDeletes,
         checkedAt,

@@ -2035,6 +2035,7 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
           let connectFails = false;
           let probeVolumeCreates = 0;
           let probeAppearsLocally = true;
+          let probeCreateMode: "ok" | "transport_error" | "http_500" = "ok";
           let probeGate: Deferred.Deferred<void> | null = null;
           let probeStarted: Deferred.Deferred<void> | null = null;
           let containerCounter = 0;
@@ -2110,6 +2111,14 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
                             }
                             if (probeGate !== null) {
                               yield* Deferred.await(probeGate);
+                            }
+                            if (probeCreateMode === "transport_error") {
+                              return yield* new DockerEngineUnavailable({
+                                endpoint: endpoint.socketPath,
+                              });
+                            }
+                            if (probeCreateMode === "http_500") {
+                              return { status: 500, body: { message: "transient daemon error" } };
                             }
                             const name = String(req.Name ?? "");
                             if (probeAppearsLocally) {
@@ -2354,6 +2363,28 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
           const recoveredAgain = yield* runtime.probeEngineStatus(0);
           expect(recoveredAgain.status).toBe("ready");
           expect(probeVolumeCreates).toBe(probesAfterRefusal + 1);
+
+          // 7. Transient transport drop and HTTP 500 during provePodmanStore surface as
+          //    `docker_stopped` (so ContainerEngineWatch resumes polling) and are NOT cached.
+          yield* runtime.invalidateEngineCache!();
+          probeCreateMode = "transport_error";
+          const transportDrop = yield* runtime.probeEngineStatus(0);
+          expect(transportDrop.status).toBe("docker_stopped");
+          const probesAfterTransportDrop = probeVolumeCreates;
+          probeCreateMode = "ok";
+          const afterTransportDrop = yield* runtime.probeEngineStatus(0);
+          expect(afterTransportDrop.status).toBe("ready");
+          expect(probeVolumeCreates).toBe(probesAfterTransportDrop + 1);
+
+          yield* runtime.invalidateEngineCache!();
+          probeCreateMode = "http_500";
+          const http500 = yield* runtime.probeEngineStatus(0);
+          expect(http500.status).toBe("docker_stopped");
+          const probesAfter500 = probeVolumeCreates;
+          probeCreateMode = "ok";
+          const after500 = yield* runtime.probeEngineStatus(0);
+          expect(after500.status).toBe("ready");
+          expect(probeVolumeCreates).toBe(probesAfter500 + 1);
         }),
       ),
   );

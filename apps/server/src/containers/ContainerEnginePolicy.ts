@@ -344,22 +344,26 @@ const provePodmanStore = Effect.fn("ContainerEnginePolicy.provePodmanStore")(fun
 ) {
   const fs = yield* FileSystem.FileSystem;
   const name = `noli-engine-probe-${NodeCrypto.randomBytes(16).toString("hex")}`;
-  const unavailable = (cause: { readonly message: string }) =>
-    new ContainerEngineUnavailable({ reason: cause.message });
+  const transient = (reason: string) =>
+    new ContainerEngineUnavailable({ engineKind: "docker_stopped", reason });
   return yield* Effect.acquireUseRelease(
     connection
       .send("createEngineProbe", "POST", "/volumes/create", {
         Name: name,
         Labels: { "noli.managed": "engine-probe", "codes.noli.owner": "runtime" },
       })
-      .pipe(Effect.mapError(unavailable)),
+      .pipe(Effect.mapError((cause) => transient(cause.message))),
     ({ status }) =>
-      status >= 300
-        ? Effect.succeed(false)
-        : fs.stat(NodePath.join(libpod.volumePath, name)).pipe(
-            Effect.map((info) => info.type === "Directory"),
-            Effect.orElseSucceed(() => false),
-          ),
+      status >= 500
+        ? Effect.fail(
+            transient(`Podman engine returned HTTP ${status} while probing local storage.`),
+          )
+        : status >= 300
+          ? Effect.succeed(false)
+          : fs.stat(NodePath.join(libpod.volumePath, name)).pipe(
+              Effect.map((info) => info.type === "Directory"),
+              Effect.orElseSucceed(() => false),
+            ),
     () => connection.send("removeEngineProbe", "DELETE", `/volumes/${name}`).pipe(Effect.ignore),
   );
 });

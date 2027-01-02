@@ -409,13 +409,13 @@ describe("a helper where policy allows no remote clients", () => {
               // until the restarted child is spawned WITH --container-broker).
               yield* Effect.raceFirst(
                 Queue.take(ended),
-                Effect.forever(TestClock.adjust("5 seconds").pipe(Effect.andThen(Effect.yieldNow))),
+                Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow))),
               );
               expect((yield* SubscriptionRef.get(local.state)).unavailable).not.toBeNull();
 
               const secondArgs = yield* Effect.raceFirst(
                 Queue.take(starts),
-                Effect.forever(TestClock.adjust("5 seconds").pipe(Effect.andThen(Effect.yieldNow))),
+                Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow))),
               );
               expect(secondArgs).toContain("--container-broker");
               expect(secondArgs).toContain("/state/broker-mesh.sock");
