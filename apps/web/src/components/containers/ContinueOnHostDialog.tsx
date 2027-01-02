@@ -185,8 +185,8 @@ export function ContinueOnHostDialog({
       gt`${plural(
         { count: ignored },
         {
-          one: part`${{ count: ignored }} ignored file`,
-          other: part`${{ count: ignored }} ignored files`,
+          one: part`${{ count: ignored }} ignored file or folder`,
+          other: part`${{ count: ignored }} ignored files and folders`,
         },
       )}`,
     );

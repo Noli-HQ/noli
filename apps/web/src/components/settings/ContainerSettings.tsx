@@ -900,7 +900,7 @@ function ContainerDefaultsSection({
                 return (
                   <Toggle
                     key={mode}
-                    className="h-auto min-h-6 max-w-full whitespace-normal text-left"
+                    className="h-auto min-h-6 max-w-full whitespace-normal text-start"
                     value={mode}
                     data-inherited={isInherited ? "" : undefined}
                     aria-label={
@@ -1515,8 +1515,8 @@ function PendingCleanupRow({
         gt`${plural(
           { count: discardPreview.ignored },
           {
-            one: part`${{ count: discardPreview.ignored }} ignored file`,
-            other: part`${{ count: discardPreview.ignored }} ignored files`,
+            one: part`${{ count: discardPreview.ignored }} ignored file or folder`,
+            other: part`${{ count: discardPreview.ignored }} ignored files and folders`,
           },
         )}`,
       );

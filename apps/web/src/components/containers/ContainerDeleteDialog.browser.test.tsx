@@ -242,7 +242,7 @@ it("displays non-zero Inside Docker preservation inventory and single Discard an
   const { decision, ui } = setup(volumeState, async () => volumeState, owner);
   await using _screen = await render(ui);
   await expect.element(page.getByText("2 files inside Docker")).toBeVisible();
-  await expect.element(page.getByText("3 files inside Docker")).toBeVisible();
+  await expect.element(page.getByText("3 files and folders inside Docker")).toBeVisible();
   await expect.element(page.getByText("1 stash")).toBeVisible();
   await expect.element(page.getByText("1 ref")).toBeVisible();
   await expect.element(page.getByText("Unresolved merge or rebase in progress")).toBeVisible();

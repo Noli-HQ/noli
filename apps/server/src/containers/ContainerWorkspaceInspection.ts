@@ -123,10 +123,13 @@ const WORKSPACE_STAT_STREAM_HASH_SCRIPT = [
   "  elif command -v shasum >/dev/null 2>&1; then",
   "    shasum -a 256",
   "  else",
-  "    git -c safe.directory=/noli/gitdir --git-dir=/noli/gitdir hash-object --stdin",
+  "    (cd /tmp && git hash-object --no-filters --stdin)",
   "  fi",
   "}",
-  'out=$(walk_stream "$@" | hash_stream)',
+  "status_file=$(mktemp /tmp/noli-walk-rc.XXXXXX)",
+  "trap 'rm -f \"$status_file\"' EXIT",
+  'out=$( ( (walk_stream "$@") && printf ok > "$status_file" ) | hash_stream )',
+  '[ "$(cat "$status_file")" = "ok" ]',
   'IFS=" " read -r digest _ <<EOF',
   "$out",
   "EOF",
@@ -514,7 +517,11 @@ export function formatPreservationBlockedReason(counts: WorkspacePreservationCou
     parts.push(`${counts.uncommitted} uncommitted file${counts.uncommitted === 1 ? "" : "s"}`);
   }
   if (counts.ignored > 0) {
-    parts.push(`${counts.ignored} ignored file${counts.ignored === 1 ? "" : "s"}`);
+    parts.push(
+      counts.ignored === 1
+        ? "1 ignored file or folder"
+        : `${counts.ignored} ignored files and folders`,
+    );
   }
   if (counts.stash > 0) {
     parts.push(`${counts.stash} stash${counts.stash === 1 ? "" : "es"}`);

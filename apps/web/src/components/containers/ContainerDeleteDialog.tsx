@@ -82,8 +82,8 @@ function formatEntryDataLabel(
       gt`${plural(
         { count: entry.ignoredFilesInVolume },
         {
-          one: part`${{ count: entry.ignoredFilesInVolume }} ignored file`,
-          other: part`${{ count: entry.ignoredFilesInVolume }} ignored files`,
+          one: part`${{ count: entry.ignoredFilesInVolume }} ignored file or folder`,
+          other: part`${{ count: entry.ignoredFilesInVolume }} ignored files and folders`,
         },
       )}`,
     );
@@ -516,8 +516,8 @@ export function ContainerDeleteDialog({
                     {gt`${plural(
                       { count: state.totalIgnoredFilesInVolume },
                       {
-                        one: part`${{ count: state.totalIgnoredFilesInVolume }} file inside Docker`,
-                        other: part`${{ count: state.totalIgnoredFilesInVolume }} files inside Docker`,
+                        one: part`${{ count: state.totalIgnoredFilesInVolume }} file or folder inside Docker`,
+                        other: part`${{ count: state.totalIgnoredFilesInVolume }} files and folders inside Docker`,
                       },
                     )}`}
                   </span>
