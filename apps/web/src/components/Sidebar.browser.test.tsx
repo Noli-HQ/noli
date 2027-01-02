@@ -1792,9 +1792,10 @@ describe("sidebar container faults", () => {
       </SharedTooltipProvider>,
     );
 
-    const row = (title: string) => screen.getByRole("listitem").filter({ hasText: title });
-    await expect.element(row("Thread 0")).toHaveTextContent("Waiting for Docker");
-    await expect.element(row("Thread 1")).toHaveTextContent("Docker needs attention");
+    const row = (index: number) =>
+      screen.container.querySelector<HTMLElement>(`[data-thread-item$="thread-${index}"]`);
+    await expect.poll(() => row(0)?.textContent ?? "").toContain("Waiting for Docker");
+    await expect.poll(() => row(1)?.textContent ?? "").toContain("Docker needs attention");
   });
 });
 

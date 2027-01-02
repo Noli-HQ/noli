@@ -351,10 +351,8 @@ export function PreviewView({
       return activeProfileId;
     }
     if (runtimeTabId && previewBridge) {
-      await previewBridge.navigate(
-        runtimeTabId,
-        containerPreviewUrl(container ?? null, resolvedUrl),
-      );
+      if (container === undefined) return null;
+      await previewBridge.navigate(runtimeTabId, containerPreviewUrl(container, resolvedUrl));
       rememberPreviewUrl(threadRef, resolvedUrl);
       focusPreviewPage(runtimeTabId);
       return activeProfileId;

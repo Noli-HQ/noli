@@ -414,8 +414,9 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
               originalDraft.branchAutomatic ? null : originalDraft.branch,
             )
           : { branch: moved ? null : originalDraft.branch };
+      const latest = readCurrentRouting();
       if (
-        !readCurrentRouting()?.input.logicalProjectEnvironments.some(
+        !latest?.input.logicalProjectEnvironments.some(
           (candidate) =>
             candidate.environmentId === environmentId && candidate.projectId === target.projectId,
         )
@@ -438,7 +439,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
             ? carriedRunIn(
                 inContainer,
                 pinsHostOnMove(
-                  current.input.environmentById,
+                  latest.input.environmentById,
                   originalDraft.environmentId,
                   projectRef,
                 ),

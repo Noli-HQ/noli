@@ -132,16 +132,16 @@ const containerWebviewConfigAtom = Atom.family((key: string) => {
       get.self<AsyncResult.AsyncResult<DesktopPreviewWebviewConfig, PreviewWebviewConfigError>>(),
       AsyncResult.isSuccess,
     );
+    // Never settling keeps the tab's page while its container is down; the earlier
+    // running build's finalizer already closed the container preview on stop.
+    if (stopped && open) return Effect.never;
     get.addFinalizer(() => {
       void previewBridge?.closeContainerPreview?.(environmentId, threadId).catch(() => undefined);
     });
-    // Never settling keeps the tab's page while its container is down.
-    return stopped && open
-      ? Effect.never
-      : loadPreviewWebviewConfig(environmentId, undefined, true, {
-          threadId,
-          host: containerPreviewHost(threadId),
-        });
+    return loadPreviewWebviewConfig(environmentId, undefined, true, {
+      threadId,
+      host: containerPreviewHost(threadId),
+    });
   }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`preview:container-webview-config:${key}`));
 });
 

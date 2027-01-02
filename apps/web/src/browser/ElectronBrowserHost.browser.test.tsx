@@ -56,21 +56,23 @@ vi.mock(import("~/components/preview/usePreviewBridge"), async (original) => ({
 
 // The threads and the container state a connected server would stream.
 const served = vi.hoisted(() => ({
-  shells: new Map<string, unknown>(),
+  shells: null as unknown,
   containerState: null as unknown,
 }));
 
 vi.mock(import("~/state/threads"), async (original) => {
   const actual = await original();
   const { Atom } = await import("effect/reactivity");
+  served.shells = Atom.keepAlive(Atom.make<ReadonlyMap<string, unknown>>(new Map()));
   return {
     ...actual,
     environmentThreadShells: {
       ...actual.environmentThreadShells,
       quietThreadShellAtom: (ref) =>
-        Atom.make(
-          (): EnvironmentThreadShell | null => (served.shells.get(ref.threadId) ?? null) as never,
-        ),
+        Atom.make((get): EnvironmentThreadShell | null => {
+          const shells = get(served.shells as Atom.Atom<ReadonlyMap<string, unknown>>);
+          return (shells.get(ref.threadId) ?? null) as never;
+        }),
     },
   };
 });
@@ -120,6 +122,12 @@ const shell = (executionTarget: "host" | "container", parentThreadId: ThreadId |
   },
 });
 
+const serveShells = (entries: ReadonlyArray<readonly [string, ReturnType<typeof shell>]>) =>
+  appAtomRegistry.set(
+    served.shells as Atom.Writable<ReadonlyMap<string, unknown>>,
+    new Map(entries),
+  );
+
 const serveContainer = (result: AsyncResult.AsyncResult<unknown>) =>
   appAtomRegistry.set(
     served.containerState as Atom.Writable<AsyncResult.AsyncResult<unknown>>,
@@ -137,7 +145,7 @@ function setup(): Disposable {
   mocks.closeTab.mockReset().mockResolvedValue(undefined);
   mocks.registerWebview.mockReset().mockResolvedValue(undefined);
   mocks.closeContainerPreview.mockReset().mockResolvedValue(undefined);
-  served.shells = new Map([[threadRef.threadId, shell("host")]]);
+  serveShells([[threadRef.threadId, shell("host")]]);
   serveContainer(AsyncResult.initial());
   mocks.getPreviewConfig.mockReset().mockResolvedValue({
     partition: "persist:noli-preview-default",
@@ -252,24 +260,29 @@ describe("ElectronBrowserHost", () => {
     using _state = setup();
     const owner = ThreadId.make("thread-with-container");
     // The subagent's own target says nothing: the server reads the thread that owns the container.
-    served.shells = new Map([
+    serveShells([
       [threadRef.threadId, shell("host", owner)],
       [owner, shell("container")],
     ]);
     openTab("http://localhost:5173/app?tab=1");
-    await using screen = await renderHost();
+    {
+      await using screen = await renderHost();
 
-    await expect
-      .poll(() => webview(screen)?.getAttribute("src"))
-      .toBe(`http://${containerPreviewHost(owner)}:5173/app?tab=1`);
-    for (const call of mocks.getPreviewConfig.mock.calls) {
-      expect(call[3]).toEqual({ threadId: owner, host: containerPreviewHost(owner) });
+      await expect
+        .poll(() => webview(screen)?.getAttribute("src"))
+        .toBe(`http://${containerPreviewHost(owner)}:5173/app?tab=1`);
+      for (const call of mocks.getPreviewConfig.mock.calls) {
+        expect(call[3]).toEqual({ threadId: owner, host: containerPreviewHost(owner) });
+      }
     }
+    await vi.waitFor(() =>
+      expect(mocks.closeContainerPreview).toHaveBeenCalledWith(threadRef.environmentId, owner),
+    );
   });
 
   it("loads nothing until it knows whether the thread runs in a container", async () => {
     using _state = setup();
-    served.shells = new Map();
+    serveShells([]);
     openTab("http://localhost:5173/");
     await using screen = await renderHost();
 
@@ -279,7 +292,7 @@ describe("ElectronBrowserHost", () => {
 
   it("closes the way into a container when it stops, keeps the page, and opens it again", async () => {
     using _state = setup();
-    served.shells = new Map([[threadRef.threadId, shell("container")]]);
+    serveShells([[threadRef.threadId, shell("container")]]);
     openTab("http://localhost:5173/");
     {
       await using screen = await renderHost();
@@ -297,10 +310,11 @@ describe("ElectronBrowserHost", () => {
       expect(mocks.getPreviewConfig).toHaveBeenCalledTimes(opened);
       expect(webview(screen)).toBe(page);
 
+      mocks.closeContainerPreview.mockClear();
       await containerIs("running");
+      expect(mocks.closeContainerPreview).not.toHaveBeenCalled();
       expect(mocks.getPreviewConfig).toHaveBeenCalledTimes(opened + 1);
       expect(webview(screen)).toBe(page);
-      mocks.closeContainerPreview.mockClear();
     }
     // The last tab is gone with the host.
     await vi.waitFor(() => expect(mocks.closeContainerPreview).toHaveBeenCalledOnce());

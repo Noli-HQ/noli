@@ -46,9 +46,8 @@ const servedPreviewContainerAtom = Atom.family((key: string) => {
  * yet: a page must not load then, because a container's page must never get the host's session.
  */
 export function usePreviewContainer(threadRef: ScopedThreadRef): ThreadId | null | undefined {
-  const served = useAtomValue(
-    servedPreviewContainerAtom(JSON.stringify([threadRef.environmentId, threadRef.threadId])),
-  );
+  const threadKey = JSON.stringify([threadRef.environmentId, threadRef.threadId]);
+  const served = useAtomValue(servedPreviewContainerAtom(threadKey));
   const draftTarget = useComposerDraftStore((store) => {
     const draft = store.getDraftSessionByRef(threadRef);
     return draft === null ? null : (draft.executionTarget ?? "host");
@@ -60,9 +59,17 @@ export function usePreviewContainer(threadRef: ScopedThreadRef): ThreadId | null
         ? threadRef.threadId
         : null;
   // A dropped connection can take the thread away for a while, which must not close its page.
-  const [known, setKnown] = useState(current);
-  if (current !== undefined && current !== known) setKnown(current);
-  return current === undefined ? known : current;
+  const [known, setKnown] = useState<{
+    readonly key: string;
+    readonly value: ThreadId | null | undefined;
+  }>(() => ({ key: threadKey, value: current }));
+  const latched = known.key === threadKey ? known.value : undefined;
+  if (known.key !== threadKey) {
+    setKnown({ key: threadKey, value: current });
+  } else if (current !== undefined && known.value !== current) {
+    setKnown({ key: threadKey, value: current });
+  }
+  return current === undefined ? latched : current;
 }
 
 /**
