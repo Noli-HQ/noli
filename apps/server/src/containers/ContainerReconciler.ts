@@ -529,6 +529,7 @@ const make = Effect.gen(function* () {
   >();
   const inFlightApprovalRequests = new Set<string>();
   const inFlightApprovalFoldersByProject = new Map<ProjectId, Map<string, string>>();
+  const inFlightApprovalSitesByProject = new Map<ProjectId, Map<string, string>>();
   const withProjectApprovalLock = <A, E, R>(
     projectId: ProjectId,
     effect: Effect.Effect<A, E, R>,
@@ -2547,6 +2548,13 @@ const make = Effect.gen(function* () {
                     inFlightApprovalFoldersByProject.delete(initial.record.projectId);
                   }
                 }
+                const projectSites = inFlightApprovalSitesByProject.get(initial.record.projectId);
+                if (projectSites !== undefined) {
+                  projectSites.delete(input.requestId);
+                  if (projectSites.size === 0) {
+                    inFlightApprovalSitesByProject.delete(initial.record.projectId);
+                  }
+                }
               }),
             )
           : Effect.void,
@@ -2565,6 +2573,19 @@ const make = Effect.gen(function* () {
             const latest = yield* readPendingApproval(input);
             const record = latest.record;
             const { settings, effective } = yield* resolveEffectiveForRecord(record);
+            if (validatedSiteHost !== null) {
+              const inFlightProjectSites = inFlightApprovalSitesByProject.get(record.projectId);
+              if (inFlightProjectSites !== undefined) {
+                for (const inFlightSite of inFlightProjectSites.values()) {
+                  if (inFlightSite === validatedSiteHost) {
+                    return yield* new ContainerOperationError({
+                      operation: "answerApproval",
+                      detail: `Site ${validatedSiteHost} already has a pending project policy update.`,
+                    });
+                  }
+                }
+              }
+            }
             if (validatedFolder !== null) {
               const missingPaths: Array<string> = [];
               for (const entry of effective.effectiveSharedFolders) {
@@ -2594,10 +2615,11 @@ const make = Effect.gen(function* () {
                   });
                 }
               }
+              // Reject both identical and overlapping in-flight project folders so a failing
+              // approval's compensation can never roll back a concurrently settled identical grant.
               const inFlightProjectFolders = inFlightApprovalFoldersByProject.get(record.projectId);
               if (inFlightProjectFolders !== undefined) {
                 for (const inFlightPath of inFlightProjectFolders.values()) {
-                  if (inFlightPath === validatedFolder.path) continue;
                   if (
                     ContainerRuntime.sharedFolderPathsOverlap(
                       validatedFolder.path,
@@ -2618,6 +2640,14 @@ const make = Effect.gen(function* () {
             // under the lock, release the lock immediately, and commit outside via expectedRevision CAS.
             if (input.answer === "allowProject" && settingsService !== null) {
               inFlightApprovalRequests.add(input.requestId);
+              if (validatedSiteHost !== null) {
+                let projectSites = inFlightApprovalSitesByProject.get(record.projectId);
+                if (projectSites === undefined) {
+                  projectSites = new Map();
+                  inFlightApprovalSitesByProject.set(record.projectId, projectSites);
+                }
+                projectSites.set(input.requestId, validatedSiteHost);
+              }
               if (validatedFolder !== null) {
                 let projectFolders = inFlightApprovalFoldersByProject.get(record.projectId);
                 if (projectFolders === undefined) {
@@ -2812,58 +2842,75 @@ const make = Effect.gen(function* () {
               if (change.kind === "folder" && change.previous?.mode === change.mode) {
                 return Effect.void;
               }
-              return settingsService!
-                .updateContainerPolicy((policy) => {
-                  const currentProject = policy.projects[record.projectId];
-                  if (currentProject === undefined) return policy;
-                  const nextProject =
-                    change.kind === "site"
-                      ? {
-                          ...currentProject,
-                          allowedSites: currentProject.allowedSites.filter(
-                            (host) => host !== change.host,
-                          ),
-                        }
-                      : {
-                          ...currentProject,
-                          sharedFolders:
-                            change.previous !== undefined
-                              ? currentProject.sharedFolders.map((entry) =>
-                                  entry.path === change.path && entry.mode === change.mode
-                                    ? change.previous!
-                                    : entry,
-                                )
-                              : currentProject.sharedFolders.filter(
-                                  (entry) =>
-                                    !(entry.path === change.path && entry.mode === change.mode),
-                                ),
-                        };
-                  if (
-                    !change.projectExisted &&
-                    nextProject.allowedSites.length === 0 &&
-                    nextProject.sharedFolders.length === 0 &&
-                    nextProject.image === undefined
-                  ) {
-                    const { [record.projectId]: _removed, ...restProjects } = policy.projects;
-                    return { ...policy, projects: restProjects };
-                  }
-                  return {
-                    ...policy,
-                    projects: {
-                      ...policy.projects,
-                      [record.projectId]: nextProject,
-                    },
-                  };
-                })
-                .pipe(Effect.ignoreCause);
+              return settingsService!.updateContainerPolicy((policy) => {
+                const currentProject = policy.projects[record.projectId];
+                if (currentProject === undefined) return policy;
+                const nextProject =
+                  change.kind === "site"
+                    ? {
+                        ...currentProject,
+                        allowedSites: currentProject.allowedSites.filter(
+                          (host) => host !== change.host,
+                        ),
+                      }
+                    : {
+                        ...currentProject,
+                        sharedFolders:
+                          change.previous !== undefined
+                            ? currentProject.sharedFolders.map((entry) =>
+                                entry.path === change.path && entry.mode === change.mode
+                                  ? change.previous!
+                                  : entry,
+                              )
+                            : currentProject.sharedFolders.filter(
+                                (entry) =>
+                                  !(entry.path === change.path && entry.mode === change.mode),
+                              ),
+                      };
+                if (
+                  !change.projectExisted &&
+                  nextProject.allowedSites.length === 0 &&
+                  nextProject.sharedFolders.length === 0 &&
+                  nextProject.image === undefined
+                ) {
+                  const { [record.projectId]: _removed, ...restProjects } = policy.projects;
+                  return { ...policy, projects: restProjects };
+                }
+                return {
+                  ...policy,
+                  projects: {
+                    ...policy.projects,
+                    [record.projectId]: nextProject,
+                  },
+                };
+              });
             });
 
-            yield* settleContainerApproval(
-              input.threadId,
-              latest.request,
-              latest.context,
-              input.answer,
-            ).pipe(Effect.onError(() => compensatePolicy));
+            const settleExit = yield* Effect.exit(
+              settleContainerApproval(input.threadId, latest.request, latest.context, input.answer),
+            );
+            if (Exit.isFailure(settleExit)) {
+              const rollbackExit = yield* Effect.exit(compensatePolicy);
+              if (Exit.isFailure(rollbackExit)) {
+                const settleDetail = Cause.pretty(settleExit.cause);
+                const rollbackDetail = Cause.pretty(rollbackExit.cause);
+                yield* Effect.logError(
+                  "Container policy rollback failed after approval settlement failure",
+                  {
+                    threadId: input.threadId,
+                    projectId: record.projectId,
+                    requestId: input.requestId,
+                    settleDetail,
+                    rollbackDetail,
+                  },
+                );
+                return yield* new ContainerOperationError({
+                  operation: "answerApproval",
+                  detail: `Approval settlement failed (${settleDetail}) and automatic containerPolicy rollback also failed (${rollbackDetail}). Review and remove the project container policy entry in Settings if unintended.`,
+                });
+              }
+              return yield* Effect.failCause(settleExit.cause);
+            }
             if (validatedSiteHost !== null) {
               yield* runBackgroundOperation({
                 threadId: input.threadId,

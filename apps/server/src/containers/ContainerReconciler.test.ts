@@ -17,6 +17,7 @@ import {
   type ContainerOperationRecord,
   type ContainerRecord,
 } from "@noli/contracts/containers";
+import { ServerSettingsError } from "@noli/contracts/settings";
 import type {
   OrchestrationV2ExecutionNode,
   OrchestrationV2RuntimeRequest,
@@ -2480,16 +2481,20 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         const childDir = pathSvc.join(parentDir, "nested");
         const siblingDir = pathSvc.join(tmpRoot, "sibling-decline");
         const closedDir = pathSvc.join(tmpRoot, "closed-during-fsync");
+        const rollbackFailDir = pathSvc.join(tmpRoot, "rollback-fail-during-fsync");
         yield* fs.makeDirectory(childDir, { recursive: true });
         yield* fs.makeDirectory(siblingDir, { recursive: true });
         yield* fs.makeDirectory(closedDir, { recursive: true });
+        yield* fs.makeDirectory(rollbackFailDir, { recursive: true });
 
         const threadId = ThreadId.make("thread-fsync-1");
         const projectId = ProjectId.make("project-fsync-1");
         const parentReqId = RuntimeRequestId.make("req:fsync-parent");
+        const identicalReqId = RuntimeRequestId.make("req:fsync-identical");
         const overlapReqId = RuntimeRequestId.make("req:fsync-overlap");
         const declineReqId = RuntimeRequestId.make("req:fsync-decline");
         const closedReqId = RuntimeRequestId.make("req:fsync-closed");
+        const rollbackFailReqId = RuntimeRequestId.make("req:fsync-rollback-fail");
         const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
 
         const pendingRequests = new Map<
@@ -2559,9 +2564,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           });
         };
         addPendingFolder(parentReqId, parentDir);
+        addPendingFolder(identicalReqId, parentDir);
         addPendingFolder(overlapReqId, childDir);
         addPendingFolder(declineReqId, siblingDir);
         addPendingFolder(closedReqId, closedDir);
+        addPendingFolder(rollbackFailReqId, rollbackFailDir);
 
         const settledRequestIds: Array<RuntimeRequestId> = [];
         const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
@@ -2610,6 +2617,8 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         const persistRelease = yield* Deferred.make<void>();
         const closedPersistStarted = yield* Deferred.make<void>();
         const closedPersistRelease = yield* Deferred.make<void>();
+        const rollbackPersistStarted = yield* Deferred.make<void>();
+        const rollbackPersistRelease = yield* Deferred.make<void>();
         let persistCallCount = 0;
         const gatedSettingsLayer = Layer.effect(
           ServerSettings.ServerSettingsService,
@@ -2626,6 +2635,14 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
                   } else if (persistCallCount === 2) {
                     yield* Deferred.succeed(closedPersistStarted, undefined);
                     yield* Deferred.await(closedPersistRelease);
+                  } else if (persistCallCount === 4) {
+                    yield* Deferred.succeed(rollbackPersistStarted, undefined);
+                    yield* Deferred.await(rollbackPersistRelease);
+                  } else if (persistCallCount === 5) {
+                    return yield* new ServerSettingsError({
+                      settingsPath: "containerPolicy",
+                      operation: "write-file",
+                    });
                   }
                   return yield* base.updateContainerPolicy(update, options);
                 }),
@@ -2667,8 +2684,23 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           });
           expect(settledRequestIds).toContain(declineReqId);
 
-          // 3. Same-project overlapping child folder is rejected immediately against in-flight
-          // reservation even though the lock was released before fsync.
+          // 3. Same-project identical AND overlapping folders are rejected immediately against
+          // the in-flight reservation even though the lock was released before fsync.
+          const identicalExit = yield* Effect.exit(
+            reconciler.answerApproval({
+              threadId,
+              requestId: identicalReqId,
+              answer: "allowProject",
+            }),
+          );
+          expect(Exit.isFailure(identicalExit)).toBe(true);
+          if (Exit.isFailure(identicalExit)) {
+            expect(String(Cause.squash(identicalExit.cause))).toContain(
+              "overlaps pending shared folder",
+            );
+          }
+          expect(settledRequestIds).not.toContain(identicalReqId);
+
           const overlapExit = yield* Effect.exit(
             reconciler.answerApproval({
               threadId,
@@ -2677,6 +2709,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             }),
           );
           expect(Exit.isFailure(overlapExit)).toBe(true);
+          if (Exit.isFailure(overlapExit)) {
+            expect(String(Cause.squash(overlapExit.cause))).toContain(
+              "overlaps pending shared folder",
+            );
+          }
           expect(settledRequestIds).not.toContain(overlapReqId);
 
           // 4. Release fsync -> allowProject finishes and settles cleanly.
@@ -2709,6 +2746,30 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           expect(
             (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
           ).toEqual([{ path: parentDir, mode: "ro" }]);
+
+          // 6. If compensating rollback ALSO fails after settlement failure, surface the failure
+          // and recovery instruction explicitly instead of discarding it silently.
+          const rollbackFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId,
+              requestId: rollbackFailReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(rollbackPersistStarted);
+          const rollbackEntry = pendingRequests.get(rollbackFailReqId)!;
+          pendingRequests.set(rollbackFailReqId, {
+            ...rollbackEntry,
+            request: { ...rollbackEntry.request, status: "resolved", resolvedAt: now },
+          });
+          yield* Deferred.succeed(rollbackPersistRelease, undefined);
+          const rollbackExit = yield* Effect.exit(Fiber.join(rollbackFiber));
+          expect(Exit.isFailure(rollbackExit)).toBe(true);
+          if (Exit.isFailure(rollbackExit)) {
+            const msg = String(Cause.squash(rollbackExit.cause));
+            expect(msg).toContain("rollback also failed");
+            expect(msg).toContain("Settings");
+          }
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
