@@ -277,6 +277,28 @@ those scopes ([`meshControllerScopes`](../../apps/server/src/mesh/MeshSessions.t
   the desktop's `noli` shim (`NOLI_CLI_PATH`) instead, and the server rewrites the aliases from the
   stored pins at start. SSH works only while this server runs anyway: the helper is its child.
 
+### Containers, on this machine or a paired one
+
+An editor or SSH opens a thread's container through the same aliases and the same helper, which ends
+the SSH connection on the host: the container gets no key, agent or host shell. Who may open one is a
+lease ([`ContainerEditor`](../../apps/server/src/containers/ContainerEditor.ts)).
+
+- **A container is named by its thread's slug.** Thread ids can hold `%` and `:`, which OpenSSH and
+  cmd.exe both act on, so only `containerThreadSlug` reaches a command line.
+- **It is never a flavour of reaching the machine.** `--container` uses its own helper operation,
+  whose answer has to name the machine and container it bound before a byte is relayed. An older
+  helper, or an answer without them, ends the connection; falling back to `ssh_dial` would hand the
+  editor the host.
+- **Container aliases are stored apart from machines'.** This machine's own containers have one with
+  no pairing, and a prune goes by the list of paired machines, which never has this one in it.
+- **The helper can run with no network.** Where policy allows no remote clients, Mesh stays off, and
+  a helper starts with `--local-only` once someone opens a container. `containerEditors: false`
+  forbids that too.
+- **The helper counts connections, and the lease is ours.** It reports an editor's first connection
+  and its last one closing, never a channel. A lost helper pauses a grant, which the next one takes
+  up with what was left of it; a new container, pairing or machine identity ends it for good. After
+  a crash, a grant that was connected ends, because nothing recorded when that stopped.
+
 ## The Mesh helper on Windows
 
 Mesh Core serves its local endpoints on named pipes there, and Noli follows its contract

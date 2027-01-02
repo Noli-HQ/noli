@@ -29,6 +29,7 @@ import * as ServerConfig from "../config.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
 import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as MeshSsh from "../mesh/MeshSsh.ts";
+import { isContainerThreadSlug } from "../mesh/containerSshDial.ts";
 import { sshProxy } from "../mesh/sshProxy.ts";
 import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as RunningServer from "./runningServer.ts";
@@ -420,6 +421,10 @@ const sshProxyCommand = Command.make("ssh-proxy", {
     Flag.withDescription("The helper's control socket. Defaults to this environment's."),
     Flag.optional,
   ),
+  container: Flag.String("container").pipe(
+    Flag.withDescription("A thread's container on that machine, by its 24-character slug."),
+    Flag.optional,
+  ),
   instanceId: Argument.String("instance-id").pipe(
     Argument.withDescription("The paired machine's id, from `mesh status`."),
   ),
@@ -429,6 +434,13 @@ const sshProxyCommand = Command.make("ssh-proxy", {
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
+      const threadSlug = Option.getOrUndefined(flags.container);
+      if (threadSlug !== undefined && !isContainerThreadSlug(threadSlug)) {
+        return yield* new CliError.UserError({
+          cause: threadSlug,
+          userMessage: "--container takes a thread's 24-character slug.",
+        });
+      }
       const controlPath = Option.isSome(flags.control)
         ? flags.control.value
         : (yield* MeshPaths.MeshPaths.pipe(
@@ -444,7 +456,7 @@ const sshProxyCommand = Command.make("ssh-proxy", {
               ),
             ),
           )).controlPath;
-      return yield* sshProxy(controlPath, flags.instanceId).pipe(
+      return yield* sshProxy(controlPath, flags.instanceId, threadSlug).pipe(
         Effect.mapError(
           (error) => new CliError.UserError({ cause: error, userMessage: error.message }),
         ),

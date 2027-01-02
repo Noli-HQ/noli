@@ -15,11 +15,7 @@ import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import type { DockerConnection } from "../docker/DockerEngine.ts";
-import {
-  dockerHelperArchitecture,
-  dockerHelperImageTar,
-  dockerLoadedImageId,
-} from "../docker/DockerVolumeFiles.ts";
+import { dockerHelperArchitecture, loadDockerHelperImage } from "../docker/DockerVolumeFiles.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as LinuxHarnesses from "../managedTools/LinuxHarnesses.ts";
 import {
@@ -28,6 +24,7 @@ import {
   type LinuxHarness,
 } from "../managedTools/linuxHarness.ts";
 import { ANTIGRAVITY_CLOUD_CODE_MANIFEST, isCloudCodeQualified } from "./cloudCodeManifest.ts";
+import { containerEngineRefusal, containerHostConfig } from "./ContainerEnginePolicy.ts";
 import type * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
@@ -44,6 +41,7 @@ export const CONTAINER_CODEX_MODE_OCTAL = "0000755";
 export const CONTAINER_OPENCODE_MODE_OCTAL = "0000755";
 export const CONTAINER_ANTIGRAVITY_MODE_OCTAL = "0000755";
 export const CONTAINER_SQLITE3_MODE_OCTAL = "0000755";
+const CONTAINER_SFTP_SERVER_MODE_OCTAL = "0000755";
 export const CONTAINER_READY_MODE_OCTAL = "0000444";
 
 /**
@@ -52,6 +50,15 @@ export const CONTAINER_READY_MODE_OCTAL = "0000444";
  * the image's own included, stands in for it.
  */
 export const CONTAINER_SQLITE3_SHA256: Readonly<Record<"arm64" | "amd64", string | null>> = {
+  arm64: null,
+  amd64: null,
+};
+
+/**
+ * The static `sftp-server` an editor's file transfers run on, by digest, under the same rule: an
+ * image's own is not where every image keeps it, and is not ours to trust.
+ */
+const CONTAINER_SFTP_SERVER_SHA256: Readonly<Record<"arm64" | "amd64", string | null>> = {
   arm64: null,
   amd64: null,
 };
@@ -118,6 +125,7 @@ export function computeToolsVolumeDigest(input: {
   readonly opencodeModeOctal?: string;
   readonly antigravitySha?: string;
   readonly sqlite3Sha?: string;
+  readonly sftpServerSha?: string;
 }): string {
   const layoutVersion = input.layoutVersion ?? CONTAINER_TOOLS_LAYOUT_VERSION;
   const bridgeMode = input.bridgeModeOctal ?? CONTAINER_BRIDGE_MODE_OCTAL;
@@ -137,9 +145,13 @@ export function computeToolsVolumeDigest(input: {
     (input.sqlite3Sha === undefined
       ? ""
       : `sqlite3:${CONTAINER_SQLITE3_MODE_OCTAL}:${input.sqlite3Sha}\n`);
+  const sftpServerSegment =
+    input.sftpServerSha === undefined
+      ? ""
+      : `sftp-server:${CONTAINER_SFTP_SERVER_MODE_OCTAL}:${input.sftpServerSha}\n`;
   return NodeCrypto.createHash("sha256")
     .update(
-      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n${opencodeSegment}${antigravitySegment}`,
+      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n${opencodeSegment}${antigravitySegment}${sftpServerSegment}`,
     )
     .digest("hex");
 }
@@ -404,14 +416,20 @@ const make = Effect.gen(function* () {
       env.NOLI_CONTAINER_ANTIGRAVITY_BIN?.trim(),
     );
 
-  /** The pinned static `sqlite3`, or null. A developer's override skips the pin, not the ELF check. */
-  const resolveSqlite3BinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
-    const fileName = `noli-sqlite3-linux-${arch}`;
+  /** A pinned static tool, or null. A developer's override skips the pin, not the ELF check. */
+  const resolvePinnedToolPath = Effect.fnUntraced(function* (
+    tool: "sqlite3" | "sftp-server",
+    arch: "arm64" | "amd64",
+  ) {
+    const fileName = `noli-${tool}-linux-${arch}`;
+    const envPrefix = `NOLI_CONTAINER_${tool.toUpperCase().replace("-", "_")}_BIN`;
     const override = yield* resolveLocalHarnessBinaryPath([
-      env[`NOLI_CONTAINER_SQLITE3_BIN_${arch.toUpperCase()}`]?.trim(),
-      env.NOLI_CONTAINER_SQLITE3_BIN?.trim(),
+      env[`${envPrefix}_${arch.toUpperCase()}`]?.trim(),
+      env[envPrefix]?.trim(),
     ]);
-    const pin = CONTAINER_SQLITE3_SHA256[arch];
+    const pin = (tool === "sqlite3" ? CONTAINER_SQLITE3_SHA256 : CONTAINER_SFTP_SERVER_SHA256)[
+      arch
+    ];
     const candidate =
       override ??
       (pin === null
@@ -428,7 +446,7 @@ const make = Effect.gen(function* () {
       (yield* Effect.promise(() => isStaticExecutableFile(candidate, arch))) &&
       (override !== null || (yield* fileDigest(candidate)) === pin);
     if (usable) return candidate;
-    yield* Effect.logWarning("container-tools-volume.sqlite3-refused", { arch });
+    yield* Effect.logWarning(`container-tools-volume.${tool}-refused`, { arch });
     return null;
   });
 
@@ -438,19 +456,26 @@ const make = Effect.gen(function* () {
     volumeName: string,
   ) {
     const now = DateTime.formatIso(yield* DateTime.now);
-    const loaded = yield* conn
-      .call("loadHelperImage", "POST", "/images/load?quiet=1", {
-        bytes: dockerHelperImageTar(arch),
-        contentType: "application/x-tar",
-      })
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-    const helperImage = dockerLoadedImageId(loaded.bytes.toString("utf8"));
-    if (loaded.status >= 300 || helperImage === null) {
+    const loaded = yield* loadDockerHelperImage(conn).pipe(
+      Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+    );
+    const helperImage = loaded.id;
+    if (helperImage === null) {
       return yield* new ContainerOperationError({
         operation: "loadHelperImage",
         detail: `Failed to load empty helper image (HTTP ${loaded.status}).`,
       });
     }
+
+    // The files are written as the container's root, which every later container has to map alike.
+    const baseHostConfig = {
+      NetworkMode: "none",
+      Mounts: [{ Type: "volume", Source: volumeName, Target: "/tools", ReadOnly: false }],
+    };
+    const hostConfig =
+      conn.containerEngine?.kind === "profile"
+        ? yield* containerHostConfig(conn.containerEngine.profile, "tools", baseHostConfig)
+        : baseHostConfig;
 
     const helperName = `noli-tools-helper-${NodeCrypto.randomBytes(6).toString("hex")}`;
     if (Option.isSome(containerStore)) {
@@ -483,17 +508,7 @@ const make = Effect.gen(function* () {
           Image: helperImage,
           Cmd: [NEVER_STARTED_CMD],
           Labels: runtimeLabels("tools-helper"),
-          HostConfig: {
-            NetworkMode: "none",
-            Mounts: [
-              {
-                Type: "volume",
-                Source: volumeName,
-                Target: "/tools",
-                ReadOnly: false,
-              },
-            ],
-          },
+          HostConfig: hostConfig,
         },
       )
       .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
@@ -528,6 +543,9 @@ const make = Effect.gen(function* () {
   const ensureToolsVolume = Effect.fn("ContainerToolsVolume.ensureToolsVolume")(function* (
     conn: DockerConnection,
   ) {
+    // Before anything is sent: an image or volume on it would belong to an engine Noli can't name.
+    const refusal = containerEngineRefusal(conn.containerEngine);
+    if (refusal !== null) return yield* new ContainerEngineUnavailable({ reason: refusal });
     const arch = dockerHelperArchitecture(conn.info.architecture);
     if (arch === null) {
       return yield* new ContainerEngineUnavailable({
@@ -540,7 +558,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const bridgePath = yield* resolveBridgeBinaryPath(arch);
         const withAntigravity = antigravityWanted(arch);
-        const [claudePath, codexPath, opencodePath, antigravityPath, sqlite3Path] =
+        const [claudePath, codexPath, opencodePath, antigravityPath, sqlite3Path, sftpServerPath] =
           yield* Effect.all(
             [
               resolveOptionalHarnessBinaryPath("claude-code", arch),
@@ -549,23 +567,32 @@ const make = Effect.gen(function* () {
               withAntigravity
                 ? resolveOptionalHarnessBinaryPath("antigravity", arch)
                 : Effect.succeed(null),
-              withAntigravity ? resolveSqlite3BinaryPath(arch) : Effect.succeed(null),
+              withAntigravity ? resolvePinnedToolPath("sqlite3", arch) : Effect.succeed(null),
+              resolvePinnedToolPath("sftp-server", arch),
             ],
             { concurrency: "unbounded" },
           );
 
-        const [bridgeSha, claudeSha, codexSha, opencodeSha, antigravitySha, sqlite3Sha] =
-          yield* Effect.all(
-            [
-              fileDigest(bridgePath),
-              claudePath === null ? Effect.succeed("") : fileDigest(claudePath),
-              codexPath === null ? Effect.succeed("") : fileDigest(codexPath),
-              opencodePath === null ? Effect.succeed("") : fileDigest(opencodePath),
-              antigravityPath === null ? Effect.succeed("") : fileDigest(antigravityPath),
-              sqlite3Path === null ? Effect.succeed("") : fileDigest(sqlite3Path),
-            ],
-            { concurrency: "unbounded" },
-          );
+        const [
+          bridgeSha,
+          claudeSha,
+          codexSha,
+          opencodeSha,
+          antigravitySha,
+          sqlite3Sha,
+          sftpServerSha,
+        ] = yield* Effect.all(
+          [
+            fileDigest(bridgePath),
+            claudePath === null ? Effect.succeed("") : fileDigest(claudePath),
+            codexPath === null ? Effect.succeed("") : fileDigest(codexPath),
+            opencodePath === null ? Effect.succeed("") : fileDigest(opencodePath),
+            antigravityPath === null ? Effect.succeed("") : fileDigest(antigravityPath),
+            sqlite3Path === null ? Effect.succeed("") : fileDigest(sqlite3Path),
+            sftpServerPath === null ? Effect.succeed("") : fileDigest(sftpServerPath),
+          ],
+          { concurrency: "unbounded" },
+        );
         const combinedDigest = computeToolsVolumeDigest({
           bridgeSha,
           claudeSha,
@@ -573,6 +600,7 @@ const make = Effect.gen(function* () {
           ...(opencodeSha.length > 0 ? { opencodeSha } : {}),
           ...(antigravitySha.length > 0 ? { antigravitySha } : {}),
           ...(sqlite3Sha.length > 0 ? { sqlite3Sha } : {}),
+          ...(sftpServerSha.length > 0 ? { sftpServerSha } : {}),
         });
         const volumeName = toolsVolumeName(arch, combinedDigest);
         const verifiedKey = `${conn.info.id}:${volumeName}`;
@@ -714,6 +742,11 @@ const make = Effect.gen(function* () {
                     modeOctal: CONTAINER_ANTIGRAVITY_MODE_OCTAL,
                   },
                   { name: "sqlite3", path: sqlite3Path, modeOctal: CONTAINER_SQLITE3_MODE_OCTAL },
+                  {
+                    name: "sftp-server",
+                    path: sftpServerPath,
+                    modeOctal: CONTAINER_SFTP_SERVER_MODE_OCTAL,
+                  },
                 ]) {
                   const toolPath = tool.path;
                   if (toolPath === null) continue;

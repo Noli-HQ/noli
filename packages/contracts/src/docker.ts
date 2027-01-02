@@ -46,6 +46,17 @@ export const DockerEndpoint = Schema.Struct({
 });
 export type DockerEndpoint = typeof DockerEndpoint.Type;
 
+/** Podman answers Docker's API, so which one it is has to be found out from what else it answers. */
+export const DockerEngineFamily = Schema.Literals(["docker", "podman"]);
+export type DockerEngineFamily = typeof DockerEngineFamily.Type;
+
+export const DockerEngineSelinux = Schema.Literals(["enforcing", "permissive", "disabled"]);
+export type DockerEngineSelinux = typeof DockerEngineSelinux.Type;
+
+/** Where a container thread's files can live on an engine. */
+export const DockerEngineWorkspaceMode = Schema.Literals(["bind_worktree", "volume"]);
+export type DockerEngineWorkspaceMode = typeof DockerEngineWorkspaceMode.Type;
+
 export const DockerEngineInfo = Schema.Struct({
   id: DockerEngineId,
   /** The daemon's host name. */
@@ -57,6 +68,13 @@ export const DockerEngineInfo = Schema.Struct({
   serverVersion: Schema.String,
   /** The API version Noli speaks to it, negotiated from `/version`. */
   apiVersion: Schema.String,
+  /** Absent when the engine could not be told apart, or from a server before these were sent. */
+  family: Schema.optionalKey(DockerEngineFamily),
+  rootless: Schema.optionalKey(Schema.Boolean),
+  /** Only known for Podman. */
+  selinux: Schema.optionalKey(DockerEngineSelinux),
+  /** Where container threads can keep their files here; empty when the engine can't run them. */
+  workspaceModes: Schema.optionalKey(Schema.Array(DockerEngineWorkspaceMode)),
 });
 export type DockerEngineInfo = typeof DockerEngineInfo.Type;
 

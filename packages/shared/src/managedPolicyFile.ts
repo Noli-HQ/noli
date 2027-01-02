@@ -338,6 +338,7 @@ export const WINDOWS_POLICY_VALUES = {
   WorktreeLayoutCommands: { type: "boolean", path: ["limits", "worktreeLayoutCommands"] },
   LinkedEnvironments: { type: "boolean", path: ["limits", "linkedEnvironments"] },
   McpGateway: { type: "boolean", path: ["limits", "mcpGateway"] },
+  ContainerEditors: { type: "boolean", path: ["limits", "containerEditors"] },
   ProviderInstances: { type: "json", path: ["limits", "providers", "instances"] },
   UpdatesMode: { type: "string", path: ["limits", "updates", "mode"] },
   UpdatesFeedUrl: { type: "string", path: ["limits", "updates", "feedUrl"] },

@@ -37,6 +37,50 @@ export const transcriptMirrorsRootDir = (stateDir: string): string =>
 export const transcriptMirrorsDirFor = (stateDir: string, threadId: string): string =>
   NodePath.join(transcriptMirrorsRootDir(stateDir), containerThreadSlug(threadId));
 
+const threadMetadataRootDir = (stateDir: string): string => NodePath.join(stateDir, "threads");
+
+/**
+ * What Noli generates for one thread's own container, all in a folder of that thread's. Where
+ * SELinux enforces, sharing a file relabels it for a single container, and replacing a CA swaps a
+ * whole folder; neither may reach another thread's.
+ */
+export const threadMetadataPaths = (stateDir: string, threadId: string) => {
+  const slug = containerThreadSlug(threadId);
+  const directory = NodePath.join(threadMetadataRootDir(stateDir), slug);
+  return {
+    directory,
+    gitPointerPath: NodePath.join(directory, "git-pointers", `${slug}.gitfile`),
+    passwdPath: NodePath.join(directory, "passwd"),
+    groupPath: NodePath.join(directory, "group"),
+    caDir: NodePath.join(directory, "ca"),
+    overlaysDir: NodePath.join(directory, "overlays"),
+    inputsDir: NodePath.join(directory, "inputs"),
+  };
+};
+
+/** The folder under a thread's that holds what its helper containers are given. */
+export const HELPER_METADATA_FOLDER = "helpers";
+const CONTAINER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+
+/**
+ * The same for one helper container (a seed, an inspection, an import, a repair) that runs beside
+ * the thread's own. It gets copies: sharing the running container's files with a second one would
+ * relabel them, and take them away from the first.
+ */
+export const helperMetadataPaths = (stateDir: string, threadId: string, containerName: string) => {
+  const directory = NodePath.join(
+    threadMetadataPaths(stateDir, threadId).directory,
+    HELPER_METADATA_FOLDER,
+    CONTAINER_NAME.test(containerName) ? containerName : containerThreadSlug(containerName),
+  );
+  return {
+    directory,
+    gitPointerPath: NodePath.join(directory, "workspace.gitfile"),
+    passwdPath: NodePath.join(directory, "passwd"),
+    groupPath: NodePath.join(directory, "group"),
+  };
+};
+
 export class ContainerPaths extends Context.Service<
   ContainerPaths,
   {
@@ -113,6 +157,7 @@ const make = Effect.gen(function* () {
     overlaysRootDir(paths.stateDir),
     inputsRootDir(paths.stateDir),
     transcriptMirrorsRootDir(paths.stateDir),
+    threadMetadataRootDir(paths.stateDir),
     NodePath.dirname(paths.controlSocketPath),
   ]) {
     yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });

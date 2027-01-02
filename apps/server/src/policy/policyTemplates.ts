@@ -138,6 +138,12 @@ const policies = (): ReadonlyArray<Policy> => [
     toggle: "McpGateway",
   },
   {
+    id: "ContainerEditors",
+    title: "Allow opening containers in an editor",
+    help: "Disabled stops VS Code, Cursor and SSH from opening the containers threads run in on this machine, including from this machine. It also keeps the local helper that serves them off where remote clients are not allowed.",
+    toggle: "ContainerEditors",
+  },
+  {
     id: "Telemetry",
     title: "Allow usage data",
     help: "Disabled stops Noli from sending product usage data and relay connection traces. Enabled cannot turn them on for a user who turned them off.",

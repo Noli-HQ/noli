@@ -249,6 +249,7 @@ export const layerThreadReferences = ThreadReferences.layerWithIngress.pipe(
 );
 
 export const layerMeshHelper = MeshHelper.layer.pipe(
+  Layer.provide(MeshHelper.layerLocal),
   Layer.provide(MeshHelper.layerStopped),
   Layer.provide(MeshHelper.layerVersion),
   Layer.provide(MeshPaths.layer),

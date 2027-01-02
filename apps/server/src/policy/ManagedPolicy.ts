@@ -165,6 +165,7 @@ function summarizeLimits(
     worktreeLayoutCommands,
     linkedEnvironments,
     mcpGateway,
+    containerEditors,
     providers,
   } = document.limits ?? {};
   return {
@@ -177,6 +178,7 @@ function summarizeLimits(
     ...(worktreeLayoutCommands === undefined ? {} : { worktreeLayoutCommands }),
     ...(linkedEnvironments === undefined ? {} : { linkedEnvironments }),
     ...(mcpGateway === undefined ? {} : { mcpGateway }),
+    ...(containerEditors === undefined ? {} : { containerEditors }),
     ...(providers?.allowedDrivers === undefined && Object.keys(lockedInstanceFields).length === 0
       ? {}
       : {

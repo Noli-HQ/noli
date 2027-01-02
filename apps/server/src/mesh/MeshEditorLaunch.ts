@@ -15,6 +15,13 @@ import { readEditorEnv } from "../process/externalLauncher.ts";
 // What a `.cmd` launcher such as VS Code's `code.cmd` would read as the end of an argument.
 const LAUNCHER_UNSAFE = /[\0-\x1f\x7f"]/;
 
+/** A managed container alias, and nothing ssh could read as an option or a shell as more words. */
+const CONTAINER_HOST = /^noli-container-[a-z0-9-]+-[0-9a-f]{24}$/;
+/** Where every container has its thread's files. */
+const CONTAINER_WORKSPACE = "/workspace";
+
+export type ContainerEditor = "vscode" | "cursor" | "ssh";
+
 export interface RemoteEditorInput {
   readonly editor: EditorId;
   /** The paired machine's managed OpenSSH alias. */
@@ -142,3 +149,45 @@ export const openRemoteEditor = Effect.fn("MeshEditorLaunch.openRemoteEditor")(f
     failure: `Could not start ${editor.label}.`,
   });
 });
+
+/**
+ * The command to copy for a shell in a container. The alias says `RequestTTY no`, which editors
+ * need; `-t` on the command line outranks it.
+ */
+export const interactiveSshCommand = (host: string) => `ssh -t ${host}`;
+
+/**
+ * Opens a container's workspace in an editor here, or answers the command that opens a shell in it.
+ * The alias behind `host` exists only once the user let Noli manage their SSH configuration
+ * (`MeshContainerSsh.aliasFor`); `containerTrusted` is the other consent, to let an editor run what
+ * that container gives it.
+ */
+export const openContainerEditor = Effect.fn("MeshEditorLaunch.openContainerEditor")(
+  function* (input: {
+    readonly editor: ContainerEditor;
+    readonly host: string;
+    readonly containerTrusted: boolean;
+  }) {
+    if (!input.containerTrusted) {
+      return yield* new MeshError({
+        reason: "rejected",
+        detail: "Trust this container before opening it in an editor.",
+      });
+    }
+    if (!CONTAINER_HOST.test(input.host)) {
+      return yield* new MeshError({
+        reason: "rejected",
+        detail: "That is not a container's SSH name.",
+      });
+    }
+    if (input.editor === "ssh") {
+      return { kind: "command", command: interactiveSshCommand(input.host) } as const;
+    }
+    yield* openRemoteEditor({
+      editor: input.editor,
+      host: input.host,
+      path: CONTAINER_WORKSPACE,
+    });
+    return { kind: "opened" } as const;
+  },
+);

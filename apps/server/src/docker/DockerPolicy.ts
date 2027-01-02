@@ -34,6 +34,8 @@ interface DockerPolicyFinding {
   readonly value?: string;
   /** A folder whose path resolves elsewhere: where it resolves. */
   readonly resolved?: string;
+  /** No setting remembers it: a project's folders say what may be mounted, not what becomes of it. */
+  readonly onceOnly?: true;
 }
 
 export type DockerPolicyVerdict =
@@ -56,6 +58,8 @@ export interface DockerPolicyContext {
   readonly rules: DockerPolicyRules;
   /** Resolved: the thread's and its project's worktrees, the project root and its allowed bind roots. */
   readonly allowedRoots: ReadonlyArray<string>;
+  /** Those of them that are the thread's and the project's own, not folders a person added. */
+  readonly ownRoots: ReadonlyArray<string>;
   /** The thread's own proxy socket, which Testcontainers mounts into Ryuk. */
   readonly ownSocketPath: string;
   /** Every engine socket, as written and resolved; on a Windows host, the folders they are in. */
@@ -512,6 +516,28 @@ export function dockerNetworkModeTarget(
 }
 
 /**
+ * What a bind's options do to the files it shares, besides sharing them: `z` and `Z` relabel the
+ * whole folder for SELinux, and Podman's `U` gives it to the container's user. The same source can
+ * be bound twice, so the options are collected by source.
+ */
+function dockerBindChanges(
+  body: unknown,
+): ReadonlyMap<string, { readonly relabels: boolean; readonly chowns: boolean }> {
+  const changes = new Map<string, { relabels: boolean; chowns: boolean }>();
+  for (const bind of strings(record(record(body).HostConfig).Binds)) {
+    const [source = "", , ...rest] = bind.split(":");
+    if (!source.startsWith("/") || rest.length === 0) continue;
+    const options = rest.flatMap((part) => part.split(",")).map((option) => option.trim());
+    const seen = changes.get(source) ?? { relabels: false, chowns: false };
+    changes.set(source, {
+      relabels: seen.relabels || options.includes("z") || options.includes("Z"),
+      chowns: seen.chowns || options.includes("U"),
+    });
+  }
+  return changes;
+}
+
+/**
  * On a Windows host an entry that can't be read one way only is a bind source as a whole, which
  * the rules then refuse, as is a mount type they don't know.
  */
@@ -716,10 +742,16 @@ function bindTarget(
   return { kind: "path", resolved };
 }
 
-/** Checks bind sources: engine sockets never, the thread's socket always, else the roots. */
+/**
+ * Checks bind sources: engine sockets never, the thread's socket as it is, else the roots. A bind
+ * that would change who owns its files is asked about wherever they are, every time. One that would
+ * relabel them is too, except in the project: compose files carry `:z` there for every engine, and
+ * on one without SELinux it does nothing.
+ */
 function bindFindings(
   sources: ReadonlyArray<string>,
   context: DockerPolicyContext,
+  changes: ReturnType<typeof dockerBindChanges>,
 ): {
   readonly findings: ReadonlyArray<DockerPolicyFinding>;
   readonly roots: ReadonlyArray<string>;
@@ -752,14 +784,48 @@ function bindFindings(
       });
       continue;
     }
-    if (context.ownSocketPath !== "" && resolved === context.ownSocketPath) continue;
+    const change = changes.get(source);
+    const isOwn = context.ownRoots.some((candidate) => isWithin(candidate, resolved));
+    const effects = (relabels: boolean) => [
+      ...(relabels && change?.relabels === true ? ["relabel its files for SELinux"] : []),
+      ...(change?.chowns === true ? ["give its files to the container's user"] : []),
+    ];
+    if (context.ownSocketPath !== "" && resolved === context.ownSocketPath) {
+      const changed = effects(true);
+      if (changed.length > 0) {
+        findings.push({
+          rule: "engineSocket",
+          mode: "refuse",
+          detail: [`mount this thread's own Docker socket`, ...changed].join(" and "),
+        });
+      }
+      continue;
+    }
     const root = context.allowedRoots.find((candidate) => isWithin(candidate, resolved));
+    const changed = effects(!isOwn);
     if (root !== undefined) {
       roots.push(root);
+      if (changed.length > 0) {
+        findings.push({
+          ...finding(
+            context.rules,
+            "bindMounts",
+            [`mount ${source}`, ...changed].join(" and "),
+            source,
+          ),
+          onceOnly: true,
+        });
+      }
       continue;
     }
     const item = {
-      ...finding(context.rules, "bindMounts", `mount ${source} from outside the project`, source),
+      ...finding(
+        context.rules,
+        "bindMounts",
+        [`mount ${source} from outside the project`, ...changed].join(" and "),
+        source,
+      ),
+      ...(changed.length === 0 ? {} : { onceOnly: true as const }),
       ...(resolved === source ? {} : { resolved }),
     };
     findings.push(item);
@@ -937,7 +1003,7 @@ function containerFindings(body: unknown, context: DockerPolicyContext) {
     findings.push(finding(rules, "hostNamespaces", `share the host's ${names} namespace`, names));
   }
   const facts = dockerCreateFacts(json, context.windowsHost);
-  const binds = bindFindings(facts.binds, context);
+  const binds = bindFindings(facts.binds, context, dockerBindChanges(json));
   findings.push(...binds.findings);
   const volumeDriver = text(host.VolumeDriver);
   const mountDrivers = (Array.isArray(host.Mounts) ? host.Mounts.map(record) : [])
@@ -1049,7 +1115,7 @@ export function dockerContainerBindSources(
 /** What a start would reach outside its allowed roots now, or an empty list. */
 export function recheckBinds(
   sources: ReadonlyArray<string>,
-  context: Omit<DockerPolicyContext, "rules" | "reachable">,
+  context: Omit<DockerPolicyContext, "rules" | "reachable" | "ownRoots">,
 ): ReadonlyArray<string> {
   return sources.filter((source) => {
     const target = bindTarget(source, context);
