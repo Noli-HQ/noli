@@ -187,6 +187,7 @@ import { defaultsToContainer, runInDefaultsAtom } from "./containers/containerDe
 import { requestContainerDelete } from "./containers/containerDeleteDialogStore";
 import {
   aggregateContainerDeletePreviews,
+  entryRequiresForceDelete,
   hasContainerThreadInCascade,
   mapThreadDeleteResultForBulk,
   mapWithConcurrency,
@@ -3438,6 +3439,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       let bulkForceContainerDelete = false;
       let bulkContainerConfirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null =
         null;
+      const bulkPreviewStateBox: { current: ContainerDeletePreviewState | null } = {
+        current: null,
+      };
       let confirmedByContainerDialog = false;
 
       if (containerThreads.length > 0) {
@@ -3472,7 +3476,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               },
             };
           });
-          return aggregateContainerDeletePreviews(outcomes);
+          const aggregated = aggregateContainerDeletePreviews(outcomes);
+          bulkPreviewStateBox.current = aggregated;
+          return aggregated;
         };
 
         const initialPreview = await previewBulkThreads();
@@ -3499,20 +3505,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
 
       if (!confirmedByContainerDialog && confirmThreadDelete) {
+        const bulkConfirmLines = [
+          gt`${plural(
+            { count },
+            {
+              one: part`Delete ${{ count }} thread?`,
+              other: part`Delete ${{ count }} threads?`,
+            },
+          )}`,
+          gt`This permanently clears conversation history for these threads.`,
+          ...(bulkPreviewStateBox.current?.hasVolumeWorkspace === true
+            ? [gt`Inside Docker workspaces for selected container threads are permanently deleted.`]
+            : []),
+        ];
         const confirmed = await settlePromise(() =>
-          api.dialogs.confirm(
-            [
-              gt`${plural(
-                { count },
-                {
-                  one: part`Delete ${{ count }} thread?`,
-                  other: part`Delete ${{ count }} threads?`,
-                },
-              )}`,
-              gt`This permanently clears conversation history for these threads.`,
-            ].join("\n"),
-            { variant: "destructive" },
-          ),
+          api.dialogs.confirm(bulkConfirmLines.join("\n"), { variant: "destructive" }),
         );
         if (confirmed._tag === "Failure" || !confirmed.value) return;
       }
@@ -3533,15 +3540,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           const thread = threadByKeyRef.current.get(threadKey);
           if (!thread) return null;
           const isContainerThread = isBulkContainerAffected(thread);
-          const confirmation = bulkContainerConfirmations?.get(
-            previewKeyForThread(thread.environmentId, thread.id),
+          const previewKey = previewKeyForThread(thread.environmentId, thread.id);
+          const confirmation = bulkContainerConfirmations?.get(previewKey);
+          // Apply forceContainerDelete per thread so a dirty Inside Docker sibling never forces
+          // Host worktree removal on a clean Shared-with-host thread.
+          const previewEntry = bulkPreviewStateBox.current?.entries.find(
+            (entry) => entry.key === previewKey,
           );
+          const threadNeedsForce =
+            confirmation !== undefined
+              ? confirmation.entries.some((entry) => entry.requiresForce !== false)
+              : previewEntry !== undefined
+                ? entryRequiresForceDelete(previewEntry)
+                : true;
+          const threadForceContainerDelete = bulkForceContainerDelete && threadNeedsForce;
           const result = await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
             deletedThreadKeys,
             ...(isContainerThread
               ? {
                   skipContainerPreview: true,
-                  forceContainerDelete: bulkForceContainerDelete,
+                  forceContainerDelete: threadForceContainerDelete,
                   ...(confirmation === undefined
                     ? {}
                     : { containerDeleteConfirmation: confirmation }),

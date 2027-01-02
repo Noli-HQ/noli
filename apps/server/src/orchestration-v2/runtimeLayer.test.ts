@@ -58,6 +58,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@noli/contracts/baseSchemas";
+import { ContainerDeleteConfirmationStaleError } from "@noli/contracts/containers";
 import { ComposerContextId } from "@noli/contracts/composerContext";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
@@ -89,6 +90,8 @@ import * as Statement from "effect/sql/Statement";
 
 import { formatComposerContextReference } from "@noli/shared/composerContextReferences";
 import { createAttachmentId } from "../attachmentStore.ts";
+import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
@@ -8564,3 +8567,184 @@ it.layer(layerAnyAccountTest)("any account across turns", (it) => {
     }),
   );
 });
+
+it.effect(
+  "requires delete confirmation for clean volume-mode threads and deletes volume parent with live subagent without stale-confirmation loop",
+  () => {
+    const parentId = ThreadId.make("runtime-vol-parent");
+    const subagentId = ThreadId.make("runtime-vol-subagent");
+    const projectId = ProjectId.make("runtime-vol-project");
+    const validToken = "tok-vol-parent-subagent";
+    const digest = "d".repeat(64);
+    const validatedCalls: Array<{
+      readonly affectedThreadIds: ReadonlyArray<ThreadId>;
+      readonly activeRunThreadIds: ReadonlyArray<ThreadId>;
+    }> = [];
+
+    const stubReconciler = {
+      validateDeleteConfirmation: (input: {
+        readonly affectedThreadIds: ReadonlyArray<ThreadId>;
+        readonly confirmation: { readonly token: string } | undefined;
+        readonly activeRunThreadIds: ReadonlySet<ThreadId>;
+      }) => {
+        validatedCalls.push({
+          affectedThreadIds: [...input.affectedThreadIds],
+          activeRunThreadIds: [...input.activeRunThreadIds],
+        });
+        if (input.confirmation?.token !== validToken) {
+          return Effect.fail(
+            new ContainerDeleteConfirmationStaleError({
+              reason: "Volume deletion requires a valid confirmation token.",
+            }),
+          );
+        }
+        return Effect.succeed(
+          new Map([[parentId, { contentDigest: digest, requiresForce: false }]]),
+        );
+      },
+    } as unknown as ContainerReconciler.ContainerReconciler["Service"];
+
+    const layerContainerDelete = Layer.mergeAll(
+      RuntimeLayer.layer,
+      RuntimeLayer.layerEventSink,
+      ProjectStore.layer,
+      ProjectionStore.layer,
+    ).pipe(
+      Layer.provideMerge(ContainerStore.layer),
+      Layer.provide(Layer.succeed(ContainerReconciler.ContainerReconciler, stubReconciler)),
+      Layer.provide(layerGitWorkflowTest),
+      Layer.provide(layerProjectServiceTest),
+      Layer.provide(McpSessionRegistryTestkit.layer),
+      Layer.provide(Layer.merge(McpProviderSessions.layer, ForgeAgentReach.layerNone)),
+      Layer.provide(SqlitePersistence.layerMemory),
+      Layer.provide(FleetDatabase.layerMemory),
+      Layer.provide(layerCheckpointStoreTest),
+      Layer.provide(layerServerConfig),
+      Layer.provideMerge(ServerSettings.layerTest()),
+      Layer.provide(layerTestProviderInstanceRegistry),
+      Layer.provide(layerPlatformTest),
+    );
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const containerStore = yield* ContainerStore.ContainerStore;
+      const now = DateTime.makeUnsafe("2027-01-02T00:00:00.000Z");
+
+      yield* seedProject({
+        projectId,
+        title: "Volume Project",
+        workspaceRoot: "/workspace/vol-project",
+        defaultModelSelection: null,
+        createdAt: "2027-01-02T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("vol-parent-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: parentId,
+        projectId,
+        title: "Volume Parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        executionTarget: "container",
+      });
+      // Transition placeholder container row to workspace_mode = 'volume'.
+      yield* containerStore.upsert({
+        threadId: parentId,
+        projectId,
+        executionTarget: "container",
+        workspaceMode: "volume",
+        worktreePath: null,
+        projectRootPath: "/workspace/vol-project",
+        containerId: "cid-vol-parent",
+        engineId: "engine-1",
+        image: "buildpack-deps:noble-scm",
+        toolsVolume: null,
+        gitdirVolume: "noli-gitdir-parent",
+        homeVolume: "noli-home-parent",
+        baseRef: "refs/noli/bases/parent",
+        baseCommit: "a".repeat(40),
+        generation: 1,
+        revision: 2,
+        desiredRevision: 1,
+        configDigest: null,
+        forceDelete: false,
+        deleteBlockedReason: null,
+        worktreeRemovedAt: null,
+        desiredState: "running",
+        actualState: "running",
+        taintReason: null,
+        lastError: null,
+        createdAt: "2027-01-02T00:00:00.000Z",
+        updatedAt: "2027-01-02T00:00:00.000Z",
+      });
+
+      // Attach a live subagent sharing the parent's container (NO own thread_containers row).
+      const parentThread = (yield* orchestrator.getThreadProjection(parentId)).thread;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("vol-subagent-created"),
+            type: "thread.created",
+            threadId: subagentId,
+            occurredAt: now,
+            payload: {
+              ...parentThread,
+              id: subagentId,
+              executionTarget: undefined,
+              creationSource: "provider",
+              lineage: {
+                parentThreadId: parentId,
+                rootThreadId: parentId,
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+        ],
+      });
+
+      // 1. Clean non-forced volume delete without confirmation token must fail closed.
+      const unconfirmedErr = yield* orchestrator
+        .dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make("vol-parent-del-no-token"),
+          threadId: parentId,
+        })
+        .pipe(Effect.flip);
+      assert.equal(unconfirmedErr._tag, "OrchestratorDispatchError");
+      assert.equal(
+        (unconfirmedErr.cause as { readonly _tag?: string } | undefined)?._tag,
+        "ContainerDeleteConfirmationStaleError",
+      );
+      assert.isNull((yield* orchestrator.getThreadProjection(parentId)).thread.deletedAt);
+
+      // 2. Confirmed delete passes ONLY [parentId] (not subagentId) to validateDeleteConfirmation and deletes both.
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("vol-parent-del-ok"),
+        threadId: parentId,
+        containerDeleteConfirmation: {
+          token: validToken,
+          previewedAt: "2027-01-02T00:01:00.000Z",
+          entries: [
+            {
+              threadId: parentId,
+              generation: 1,
+              revision: 2,
+              contentDigest: digest,
+              requiresForce: false,
+            },
+          ],
+        },
+      });
+      assert.isNotNull((yield* orchestrator.getThreadProjection(parentId)).thread.deletedAt);
+      assert.isNotNull((yield* orchestrator.getThreadProjection(subagentId)).thread.deletedAt);
+      assert.deepEqual(validatedCalls.at(-1)?.affectedThreadIds, [parentId]);
+    }).pipe(Effect.provide(layerContainerDelete));
+  },
+);

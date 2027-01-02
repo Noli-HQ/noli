@@ -216,6 +216,40 @@ const make = Effect.gen(function* () {
               const runtimeMeta = isVolumeMode
                 ? yield* store.getRuntimeMeta(record.threadId)
                 : null;
+              const workspaceVolume = isVolumeMode
+                ? (runtimeMeta?.workspaceVolume ??
+                  ContainerRuntime.workspaceVolumeName(record.threadId))
+                : null;
+              if (isVolumeMode) {
+                if (
+                  runtimeMeta?.workspaceSeededAt === null ||
+                  runtimeMeta?.workspaceSeededAt === undefined
+                ) {
+                  return yield* new ContainerOperationError({
+                    operation: "acquireInspectContainer",
+                    detail: `Inside Docker workspace for thread ${record.threadId} is not seeded yet.`,
+                  });
+                }
+                const verifyFn = runtime.verifyVolumesExist;
+                if (verifyFn === undefined) {
+                  return yield* new ContainerOperationError({
+                    operation: "acquireInspectContainer",
+                    detail:
+                      "Container runtime cannot verify seeded volume existence before inspection.",
+                  });
+                }
+                const requiredVolumes =
+                  inspectClass === "W"
+                    ? [workspaceVolume!, record.gitdirVolume]
+                    : [record.gitdirVolume];
+                const existence = yield* verifyFn(requiredVolumes, record.engineId);
+                if (existence.missing.length > 0) {
+                  return yield* new ContainerOperationError({
+                    operation: "acquireInspectContainer",
+                    detail: `Required seeded volume(s) missing for thread ${record.threadId}: ${existence.missing.join(", ")}.`,
+                  });
+                }
+              }
               const hostObjectsDir = isVolumeMode
                 ? null
                 : yield* git.resolveHostObjectsDir(record.projectRootPath);
@@ -226,9 +260,6 @@ const make = Effect.gen(function* () {
               let created: ContainerRuntime.CreatedGitInspectContainer;
               if (inspectClass === "W") {
                 if (isVolumeMode) {
-                  const workspaceVolume =
-                    runtimeMeta?.workspaceVolume ??
-                    ContainerRuntime.workspaceVolumeName(record.threadId);
                   const hostGitPointerFile = yield* git.ensureGitPointerFile(record.threadId);
                   created = yield* runtime.createAndStartWorkspaceInspectContainer({
                     threadId: record.threadId,
@@ -236,7 +267,7 @@ const make = Effect.gen(function* () {
                     gitdirVolume: record.gitdirVolume,
                     hostObjectsDir: null,
                     worktreePath: null,
-                    workspaceVolume,
+                    workspaceVolume: workspaceVolume!,
                     hostGitPointerFile,
                     expectedEngineId: record.engineId,
                   });

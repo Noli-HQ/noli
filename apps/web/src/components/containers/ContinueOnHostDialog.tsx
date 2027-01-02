@@ -215,6 +215,13 @@ export function ContinueOnHostDialog({
       )}`,
     );
   }
+  const hasUnknownVolumePreservedCounts =
+    review !== null &&
+    (review.ignoredFiles === null || review.stashes === null || review.privateTags === null);
+  const staysHereParts = hasUnknownVolumePreservedCounts
+    ? [...extraPreservedParts, gt`some container counts could not be checked`]
+    : extraPreservedParts;
+  const staysHereLabel = staysHereParts.join(", ");
   const filesSummary =
     commits !== null && uncommitted !== null
       ? gt`${plural(
@@ -274,11 +281,11 @@ export function ContinueOnHostDialog({
             <Fact label={gt({ context: "Host fork fact: git commits and files" })`files`}>
               {filesSummary}
             </Fact>
-            {extraPreservedParts.length > 0 ? (
+            {staysHereParts.length > 0 ? (
               <Fact
                 label={gt({ context: "Host fork fact: data remaining in container" })`stays here`}
               >
-                <span className="tabular-nums">{extraPreservedParts.join(", ")}</span>
+                <span className="tabular-nums">{staysHereLabel}</span>
               </Fact>
             ) : null}
             <Fact label={gt({ context: "Host fork fact: security implication" })`after yes`}>

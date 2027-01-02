@@ -13,6 +13,8 @@ const OPERATION_FAILURE_TITLES: Readonly<Record<ContainerOperationKind, string>>
   restart: msg("Could not restart container"),
   rebuild: msg("Could not rebuild container"),
   import_commits: msg("Could not import container commits"),
+  retry_retention: msg("Could not check archived storage"),
+  discard_volumes: msg("Could not discard container data"),
   grant_site: msg("Could not allow site for container"),
   revoke_grant: msg("Could not revoke container access"),
   fork_to_host: msg("Could not start Host thread"),

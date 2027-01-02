@@ -14,6 +14,7 @@ import { useGT, useMessages } from "gt-react";
 import { requestContainerDelete } from "../components/containers/containerDeleteDialogStore";
 import {
   aggregateContainerDeletePreviews,
+  entryRequiresForceDelete,
   extractContainerDeleteStaleNotice,
   isContainerDeleteStaleError,
   mapWithConcurrency,
@@ -126,20 +127,28 @@ export function useRemoveProjectMembers() {
     );
     let forceContainerDelete = false;
     let confirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null = null;
+    const latestPreviewStateBox: { current: ContainerDeletePreviewState | null } = {
+      current: null,
+    };
     let confirmedByContainerDialog = false;
 
     if (containerMembers.length > 0) {
       if (checkProjectConnection(containerMembers, gt`Failed to remove project`, resolveMessage)) {
         return false;
       }
-      const initialPreview = await previewMembers(containerMembers);
+      const refreshMembers = async () => {
+        const next = await previewMembers(containerMembers);
+        latestPreviewStateBox.current = next;
+        return next;
+      };
+      const initialPreview = await refreshMembers();
       if (needsContainerDeleteDialog(initialPreview)) {
         const choice = await requestContainerDelete({
           kind: "project",
           title: gt`Remove "${{ title: group.displayName }}"?`,
           contextDescription: confirmationMessage,
           initialState: initialPreview,
-          refreshPreview: () => previewMembers(containerMembers),
+          refreshPreview: refreshMembers,
         });
         if (choice.action === "cancel") return false;
         confirmedByContainerDialog = true;
@@ -151,8 +160,15 @@ export function useRemoveProjectMembers() {
     }
 
     if (!confirmedByContainerDialog) {
+      const promptMessage =
+        latestPreviewStateBox.current?.hasVolumeWorkspace === true
+          ? [
+              confirmationMessage,
+              gt`Inside Docker workspaces for this project's container threads are permanently deleted.`,
+            ].join("\n")
+          : confirmationMessage;
       const confirmed = await settlePromise(() =>
-        api.dialogs.confirm(confirmationMessage, { variant: "destructive" }),
+        api.dialogs.confirm(promptMessage, { variant: "destructive" }),
       );
       if (confirmed._tag === "Failure" || !confirmed.value) return false;
     }
@@ -176,8 +192,17 @@ export function useRemoveProjectMembers() {
         appAtomRegistry.get(environmentServerConfigsAtom).get(member.environmentId)?.environment
           .capabilities.containers === true;
       const memberKey = previewKeyForProject(member.environmentId, member.id);
-      let memberForce = forceContainerDelete;
       let memberConfirmation = confirmations?.get(memberKey);
+      const latestPreviewState = latestPreviewStateBox.current;
+      const memberNeedsForce =
+        memberConfirmation !== undefined
+          ? memberConfirmation.entries.some((entry) => entry.requiresForce !== false)
+          : latestPreviewState !== null &&
+            latestPreviewState.entries.some(
+              (entry) =>
+                entry.environmentId === member.environmentId && entryRequiresForceDelete(entry),
+            );
+      let memberForce = forceContainerDelete && memberNeedsForce;
       const runMemberDelete = () =>
         deleteProject({
           environmentId: member.environmentId,

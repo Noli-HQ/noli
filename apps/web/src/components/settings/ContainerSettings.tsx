@@ -27,7 +27,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 import { msg, part, plural, T, useGT, useMessages, Var, type Msg } from "gt-react";
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { randomUUID } from "../../lib/utils";
@@ -39,6 +39,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { suppressContainerOperationToast } from "../containers/containerNotifications";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -76,14 +77,27 @@ const TARGET_LABELS: Readonly<Record<ExecutionTarget, string | Msg>> = {
   host: msg({ context: "execution target, runs directly on the host machine" })`Host`,
 };
 
-const WORKSPACE_MODE_LABELS: Readonly<Record<ContainerWorkspaceMode, string | Msg>> = {
+const WORKSPACE_MODE_LABELS_MAC: Readonly<Record<ContainerWorkspaceMode, string | Msg>> = {
   bind_worktree: msg({
-    context: "container workspace storage, host worktree bind-mounted into Docker",
+    context: "container workspace storage, host worktree bind-mounted into Docker on macOS",
   })`Shared with this Mac`,
+  volume: msg({
+    context: "container workspace storage, isolated Docker volume on macOS",
+  })`Inside Docker (faster on macOS)`,
+};
+
+const WORKSPACE_MODE_LABELS_HOST: Readonly<Record<ContainerWorkspaceMode, string | Msg>> = {
+  bind_worktree: msg({
+    context: "container workspace storage, host worktree bind-mounted into Docker on Linux/Windows",
+  })`Shared with host`,
   volume: msg({
     context: "container workspace storage, isolated Docker volume with no host bind",
   })`Inside Docker`,
 };
+
+function workspaceModeLabel(mode: ContainerWorkspaceMode, isMac: boolean): string | Msg {
+  return isMac ? WORKSPACE_MODE_LABELS_MAC[mode] : WORKSPACE_MODE_LABELS_HOST[mode];
+}
 
 const SITES_PRESET_LABELS: Readonly<Record<ContainerSitesPreset, string>> = {
   provider_and_git: msg("Provider and Git only"),
@@ -551,6 +565,21 @@ function ProjectModelAccountsList({
     visible ? accounts.list({ environmentId, input: {} }) : null,
     m,
   );
+  if (accountsQuery.error !== null) {
+    return (
+      <p role="alert" className="pb-2 text-xs text-destructive-foreground">
+        {accountsQuery.error}
+      </p>
+    );
+  }
+  if (accountsQuery.isPending && accountsQuery.data === null) {
+    return null;
+  }
+
+  const allAccounts = accountsQuery.data?.accounts ?? [];
+  const accountsById = new Map<string, (typeof allAccounts)[number]>(
+    allAccounts.map((account) => [account.id, account] as const),
+  );
   const approvedById = new Map(approved.map((entry) => [entry.accountId, entry] as const));
 
   const eligibleRows: Array<{
@@ -559,11 +588,12 @@ function ProjectModelAccountsList({
     readonly fingerprint: string;
     readonly approvedEntry: ContainerProjectModelAccountApproval | undefined;
     readonly fingerprintChanged: boolean;
+    readonly unsupportedEndpoint: boolean;
     readonly orphaned: boolean;
   }> = [];
 
   const seenIds = new Set<string>();
-  for (const account of accountsQuery.data?.accounts ?? []) {
+  for (const account of allAccounts) {
     if (account.kind !== "opencode-api-key") continue;
     const baseUrl = account.endpoint?.baseUrl;
     if (baseUrl === undefined) continue;
@@ -578,24 +608,38 @@ function ProjectModelAccountsList({
       approvedEntry,
       fingerprintChanged:
         approvedEntry !== undefined && approvedEntry.endpointFingerprint !== classified.fingerprint,
+      unsupportedEndpoint: false,
       orphaned: false,
     });
   }
 
   for (const entry of approved) {
     if (seenIds.has(entry.accountId)) continue;
-    eligibleRows.push({
-      accountId: entry.accountId,
-      label: entry.accountId,
-      fingerprint: entry.endpointFingerprint,
-      approvedEntry: entry,
-      fingerprintChanged: false,
-      orphaned: true,
-    });
+    const existingAccount = accountsById.get(entry.accountId);
+    if (existingAccount !== undefined) {
+      eligibleRows.push({
+        accountId: entry.accountId,
+        label: existingAccount.label,
+        fingerprint: entry.endpointFingerprint,
+        approvedEntry: entry,
+        fingerprintChanged: false,
+        unsupportedEndpoint: true,
+        orphaned: false,
+      });
+    } else {
+      eligibleRows.push({
+        accountId: entry.accountId,
+        label: entry.accountId,
+        fingerprint: entry.endpointFingerprint,
+        approvedEntry: entry,
+        fingerprintChanged: false,
+        unsupportedEndpoint: false,
+        orphaned: true,
+      });
+    }
   }
 
   if (eligibleRows.length === 0) {
-    if (accountsQuery.isPending) return null;
     return (
       <p className="pb-2 text-xs text-muted-foreground">
         <T>
@@ -609,7 +653,11 @@ function ProjectModelAccountsList({
   return (
     <ul className="mt-1 mb-2 flex flex-col divide-y divide-border/60">
       {eligibleRows.map((row) => {
-        const isApproved = row.approvedEntry !== undefined && !row.fingerprintChanged;
+        const isApproved =
+          row.approvedEntry !== undefined &&
+          !row.fingerprintChanged &&
+          !row.unsupportedEndpoint &&
+          !row.orphaned;
         return (
           <li
             key={row.accountId}
@@ -626,6 +674,10 @@ function ProjectModelAccountsList({
                 <p className="text-xs text-warning-foreground">
                   <T>Endpoint changed. Approve again to allow containers to reach it.</T>
                 </p>
+              ) : row.unsupportedEndpoint ? (
+                <p className="text-xs text-warning-foreground">
+                  <T>Endpoint is no longer a local loopback address.</T>
+                </p>
               ) : row.orphaned ? (
                 <p className="text-xs text-muted-foreground">
                   <T>Account removed from Accounts.</T>
@@ -633,7 +685,7 @@ function ProjectModelAccountsList({
               ) : null}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {!row.orphaned && !isApproved ? (
+              {!row.orphaned && !row.unsupportedEndpoint && !isApproved ? (
                 <Button
                   size="xs"
                   variant="outline"
@@ -670,14 +722,17 @@ function ContainerDefaultsSection({
   environmentId,
   projectId,
   projectName,
+  targetPlatformOs,
 }: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId | null;
   readonly projectName: string | null;
+  readonly targetPlatformOs: "darwin" | "linux" | "windows" | "unknown";
 }) {
   const gt = useGT();
   const m = useMessages();
   const visible = useDocumentVisible();
+  const isMacTarget = targetPlatformOs === "darwin";
   const { policy, canWrite, write, error } = useContainerPolicy(environmentId);
   const engineQuery = useEnvironmentQuery(
     visible ? containerEnvironment.engineStatus({ environmentId, input: {} }) : null,
@@ -798,15 +853,17 @@ function ContainerDefaultsSection({
         title={gt`Workspace storage`}
         description={
           project !== null && project.workspaceMode === undefined
-            ? gt`Inherited from this machine: ${{ mode: m(WORKSPACE_MODE_LABELS[policy.defaultWorkspaceMode]) }}.`
-            : gt`Inside Docker speeds up Git and builds. Files stay inside Docker and do not appear on the host.`
+            ? gt`Inherited from this machine: ${{ mode: m(workspaceModeLabel(policy.defaultWorkspaceMode, isMacTarget)) }}.`
+            : isMacTarget
+              ? gt`Files stored inside Docker stay in a Docker volume instead of on this Mac.`
+              : gt`Files stored inside Docker stay in a Docker volume instead of on the host.`
         }
         control={
           <span className="flex items-center gap-1.5">
             {project !== null && project.workspaceMode !== undefined && canWrite ? (
               <SettingResetButton
                 ariaLabel={gt`Reset Workspace storage to this machine's default`}
-                tooltip={gt`Use this machine's default: ${{ mode: m(WORKSPACE_MODE_LABELS[policy.defaultWorkspaceMode]) }}`}
+                tooltip={gt`Use this machine's default: ${{ mode: m(workspaceModeLabel(policy.defaultWorkspaceMode, isMacTarget)) }}`}
                 onClick={() => writeProject((current) => withoutKey(current, "workspaceMode"))}
               />
             ) : null}
@@ -838,18 +895,17 @@ function ContainerDefaultsSection({
                   project !== null &&
                   project.workspaceMode === undefined &&
                   policy.defaultWorkspaceMode === mode;
+                const modeLabel = m(workspaceModeLabel(mode, isMacTarget));
                 return (
                   <Toggle
                     key={mode}
                     value={mode}
                     data-inherited={isInherited ? "" : undefined}
                     aria-label={
-                      isInherited
-                        ? gt`${{ mode: m(WORKSPACE_MODE_LABELS[mode]) }}, this machine's default`
-                        : undefined
+                      isInherited ? gt`${{ mode: modeLabel }}, this machine's default` : undefined
                     }
                   >
-                    {m(WORKSPACE_MODE_LABELS[mode])}
+                    {modeLabel}
                   </Toggle>
                 );
               })}
@@ -1188,9 +1244,11 @@ function ContainerLimitsSection({
 function PendingCleanupRow({
   environmentId,
   entry,
+  archivedRetention,
 }: {
   readonly environmentId: EnvironmentId;
   readonly entry: ContainerPendingCleanupEntry;
+  readonly archivedRetention: ContainerArchivedRetention;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1214,6 +1272,17 @@ function PendingCleanupRow({
     readonly confirmation: ContainerDeleteConfirmation;
   } | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
+  const suppressedToastCleanupsRef = useRef<Set<() => void>>(new Set());
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- releases inline toast suppressions if this row unmounts before settling
+  useEffect(() => {
+    const cleanups = suppressedToastCleanupsRef.current;
+    return () => {
+      for (const release of cleanups) {
+        release();
+      }
+      cleanups.clear();
+    };
+  }, []);
   const importAndPurge = useAtomCommand(containerEnvironment.importAndPurgeDeleted, {
     reportFailure: false,
   });
@@ -1263,6 +1332,8 @@ function PendingCleanupRow({
 
   const handleImport = async () => {
     const commandId = CommandId.make(randomUUID());
+    const releaseToast = suppressContainerOperationToast(commandId);
+    suppressedToastCleanupsRef.current.add(releaseToast);
     setDiscardPreview(null);
     setRowError(null);
     setActiveOp({ commandId, mode: "import" });
@@ -1275,6 +1346,8 @@ function PendingCleanupRow({
       },
     });
     if (result._tag === "Failure") {
+      releaseToast();
+      suppressedToastCleanupsRef.current.delete(releaseToast);
       setActiveOp((current) => (current?.commandId === commandId ? null : current));
       if (!isAtomCommandInterrupted(result)) {
         const failure = squashAtomCommandFailure(result);
@@ -1289,6 +1362,8 @@ function PendingCleanupRow({
 
   const handleRetryRetention = async () => {
     const commandId = CommandId.make(randomUUID());
+    const releaseToast = suppressContainerOperationToast(commandId);
+    suppressedToastCleanupsRef.current.add(releaseToast);
     setDiscardPreview(null);
     setRowError(null);
     setActiveOp({ commandId, mode: "retry_retention" });
@@ -1301,6 +1376,8 @@ function PendingCleanupRow({
       },
     });
     if (result._tag === "Failure") {
+      releaseToast();
+      suppressedToastCleanupsRef.current.delete(releaseToast);
       setActiveOp((current) => (current?.commandId === commandId ? null : current));
       if (!isAtomCommandInterrupted(result)) {
         const failure = squashAtomCommandFailure(result);
@@ -1335,35 +1412,42 @@ function PendingCleanupRow({
       return;
     }
     const confirmation = previewResult.value.confirmation;
-    if (confirmation === null || previewResult.value.unavailableCount > 0) {
+    const targetItem = previewResult.value.affected.find(
+      (item) => item.threadId === entry.threadId,
+    );
+    const volumeCountsIncomplete =
+      targetItem?._tag === "ready" &&
+      targetItem.workspaceMode === "volume" &&
+      (targetItem.uncommittedFilesInVolume === null ||
+        targetItem.ignoredFilesInVolume === null ||
+        targetItem.stashCount === null ||
+        targetItem.tagCount === null ||
+        targetItem.unresolvedRefCount === null);
+    if (
+      confirmation === null ||
+      previewResult.value.unavailableCount > 0 ||
+      targetItem?._tag !== "ready" ||
+      volumeCountsIncomplete
+    ) {
       setRowError(
         gt`Can't check container data while Docker is unavailable. Try again once Docker is running.`,
       );
       return;
     }
-    let uncommitted = 0;
-    let ignored = 0;
-    let stashes = 0;
-    let privateTags = 0;
-    let unresolvedRefs = 0;
-    let hasConflicts = false;
-    for (const item of previewResult.value.affected) {
-      if (item._tag !== "ready") continue;
-      uncommitted += item.uncommittedFilesInVolume ?? 0;
-      ignored += item.ignoredFilesInVolume ?? 0;
-      stashes += item.stashCount ?? 0;
-      privateTags += item.tagCount ?? 0;
-      unresolvedRefs += item.unresolvedRefCount ?? 0;
-      if (item.hasConflicts === true) hasConflicts = true;
+    if (confirmation.entries.length !== 1 || confirmation.entries[0]?.threadId !== entry.threadId) {
+      setRowError(
+        gt`Child container threads still depend on this thread. Remove or clean up those child threads first.`,
+      );
+      return;
     }
     setDiscardPreview({
-      totalUnimportedCommits: previewResult.value.totalUnimportedCommits,
-      uncommitted,
-      ignored,
-      stashes,
-      privateTags,
-      unresolvedRefs,
-      hasConflicts,
+      totalUnimportedCommits: targetItem.unimportedCommits,
+      uncommitted: targetItem.uncommittedFilesInVolume ?? 0,
+      ignored: targetItem.ignoredFilesInVolume ?? 0,
+      stashes: targetItem.stashCount ?? 0,
+      privateTags: targetItem.tagCount ?? 0,
+      unresolvedRefs: targetItem.unresolvedRefCount ?? 0,
+      hasConflicts: targetItem.hasConflicts === true,
       confirmation,
     });
   };
@@ -1372,6 +1456,8 @@ function PendingCleanupRow({
     if (discardPreview === null) return;
     const { confirmation } = discardPreview;
     const commandId = CommandId.make(randomUUID());
+    const releaseToast = suppressContainerOperationToast(commandId);
+    suppressedToastCleanupsRef.current.add(releaseToast);
     setDiscardPreview(null);
     setRowError(null);
     setActiveOp({ commandId, mode: "discard" });
@@ -1385,6 +1471,8 @@ function PendingCleanupRow({
       },
     });
     if (discardResult._tag === "Failure") {
+      releaseToast();
+      suppressedToastCleanupsRef.current.delete(releaseToast);
       setActiveOp((current) => (current?.commandId === commandId ? null : current));
       if (!isAtomCommandInterrupted(discardResult)) {
         const failure = squashAtomCommandFailure(discardResult);
@@ -1496,7 +1584,11 @@ function PendingCleanupRow({
               disabled={!canRetryRetention || isBusy || previewingDiscard}
               onClick={() => void handleRetryRetention()}
             >
-              {busyMode === "retry_retention" ? gt`Checking…` : gt`Retry inspection`}
+              {busyMode === "retry_retention"
+                ? gt`Checking…`
+                : archivedRetention === "keep"
+                  ? gt`Retry inspection`
+                  : gt`Retry cleanup`}
             </Button>
           ) : null}
           <Button
@@ -1505,11 +1597,7 @@ function PendingCleanupRow({
             disabled={!canImportAndPurge || isBusy || previewingDiscard}
             onClick={() => void handleImport()}
           >
-            {busyMode === "import"
-              ? gt`Importing…`
-              : isRetentionBlocked
-                ? gt`Import commits`
-                : gt`Import commits and delete data`}
+            {busyMode === "import" ? gt`Importing…` : gt`Import commits and delete data`}
           </Button>
           <Button
             size="xs"
@@ -1571,10 +1659,12 @@ function PendingCleanupsForEnvironment({
   environmentId,
   label,
   showMachineLabel,
+  archivedRetention,
 }: {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly showMachineLabel: boolean;
+  readonly archivedRetention: ContainerArchivedRetention;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1596,7 +1686,12 @@ function PendingCleanupsForEnvironment({
     >
       <ul className="flex flex-col divide-y divide-border/60 pb-2">
         {entries.map((entry) => (
-          <PendingCleanupRow key={entry.threadId} environmentId={environmentId} entry={entry} />
+          <PendingCleanupRow
+            key={entry.threadId}
+            environmentId={environmentId}
+            entry={entry}
+            archivedRetention={archivedRetention}
+          />
         ))}
       </ul>
     </SettingsRow>
@@ -1636,14 +1731,20 @@ function ContainerStorageSection({
         </SettingsScopeNotice>
         {containerEnvironments.length > 0 ? (
           <SettingsGroup className="empty:hidden">
-            {containerEnvironments.map((environment) => (
-              <PendingCleanupsForEnvironment
-                key={environment.environmentId}
-                environmentId={environment.environmentId}
-                label={environment.label}
-                showMachineLabel={containerEnvironments.length > 1}
-              />
-            ))}
+            {containerEnvironments.map((environment) => {
+              const envRetention =
+                targets.find((entry) => entry.environmentId === environment.environmentId)?.settings
+                  .containerPreferences.archivedRetention ?? retention;
+              return (
+                <PendingCleanupsForEnvironment
+                  key={environment.environmentId}
+                  environmentId={environment.environmentId}
+                  label={environment.label}
+                  showMachineLabel={containerEnvironments.length > 1}
+                  archivedRetention={envRetention}
+                />
+              );
+            })}
           </SettingsGroup>
         ) : null}
       </SettingsSection>
@@ -1655,7 +1756,7 @@ function ContainerStorageSection({
       <SettingsRow
         id="container-archived-retention"
         title={gt`Archived container data`}
-        description={gt`The home folder and private Git history. Noli never deletes them while commits are unimported.`}
+        description={gt`Home folder, private Git history, and Inside Docker workspace. Noli keeps them while unimported commits or workspace changes remain.`}
         serverScoped
         settingKeys={["containerPreferences"]}
         settingField="archivedRetention"
@@ -1684,14 +1785,20 @@ function ContainerStorageSection({
           </Select>
         }
       />
-      {containerEnvironments.map((environment) => (
-        <PendingCleanupsForEnvironment
-          key={environment.environmentId}
-          environmentId={environment.environmentId}
-          label={environment.label}
-          showMachineLabel={containerEnvironments.length > 1}
-        />
-      ))}
+      {containerEnvironments.map((environment) => {
+        const envRetention =
+          targets.find((entry) => entry.environmentId === environment.environmentId)?.settings
+            .containerPreferences.archivedRetention ?? retention;
+        return (
+          <PendingCleanupsForEnvironment
+            key={environment.environmentId}
+            environmentId={environment.environmentId}
+            label={environment.label}
+            showMachineLabel={containerEnvironments.length > 1}
+            archivedRetention={envRetention}
+          />
+        );
+      })}
     </SettingsSection>
   );
 }
@@ -1770,6 +1877,7 @@ export function ContainerSettingsPanel() {
           environmentId={target.environmentId}
           projectId={target.projectId}
           projectName={projectName}
+          targetPlatformOs={targetEnvironment?.platform.os ?? "unknown"}
         />
       ) : (
         <SettingsSection id="container-defaults" title={gt`Defaults`} variant="plain">

@@ -793,7 +793,7 @@
   },
   {
     "file": "apps/server/src/project/ProjectService.ts",
-    "symbol": "projectHasVolumeContainer, expectedContentDigest",
+    "symbol": "lockedHasVolumeContainer, expectedContentDigest",
     "purpose": "Require server-issued delete confirmation tokens and forward content digests for project deletion containing volume-mode threads"
   },
   {

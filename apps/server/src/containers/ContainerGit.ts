@@ -4,7 +4,11 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { ThreadId } from "@noli/contracts/baseSchemas";
-import { ContainerConfinementError, ContainerOperationError } from "@noli/contracts/containers";
+import {
+  ContainerConfinementError,
+  ContainerOperationError,
+  type ContainerWorkspaceMode,
+} from "@noli/contracts/containers";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -82,7 +86,34 @@ export const hostImportedBranchPrefix = (threadId: ThreadId): string =>
 export const hostImportedHistoryPrefix = (threadId: ThreadId): string =>
   `refs/noli/thread-history/${ContainerPaths.containerThreadSlug(threadId)}`;
 
-const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
+/** Prefix holding temporary staging refs during an in-flight commit import. */
+export const hostImportStagingPrefix = (threadId: ThreadId): string =>
+  `refs/noli/import-staging/${ContainerPaths.containerThreadSlug(threadId)}`;
+
+const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+
+/** Hardened Host Git flags neutralizing hooks, fsmonitor, external protocols, and attributes. */
+export const HARDENED_HOST_GIT_ARGS: ReadonlyArray<string> = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "hook.reference-transaction.enabled=false",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "core.attributesFile=/dev/null",
+  "-c",
+  "protocol.ext.allow=never",
+];
+
+export const HARDENED_HOST_GIT_ENV: Readonly<Record<string, string>> = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_ATTR_NOSYSTEM: "1",
+  GIT_TERMINAL_PROMPT: "0",
+};
 
 /** Forges whose repository paths are case-insensitive for identity matching (Server v2 §6.4). */
 const CASE_FOLDING_GIT_HOSTS: ReadonlySet<string> = new Set([
@@ -170,21 +201,185 @@ const realpathOrResolve = async (target: string): Promise<string> => {
 const collectBoundedText = (
   stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
   maxBytes: number,
-): Effect.Effect<string> =>
+): Effect.Effect<{ readonly text: string; readonly truncated: boolean }> =>
   Stream.runFold(
     stream,
-    () => ({ chunks: [] as Array<Uint8Array>, total: 0 }),
+    () => ({ chunks: [] as Array<Uint8Array>, total: 0, truncated: false }),
     (acc, chunk) => {
-      if (acc.total >= maxBytes) return acc;
-      const take = chunk.subarray(0, maxBytes - acc.total);
-      acc.chunks.push(take);
-      acc.total += take.length;
-      return acc;
+      if (acc.total >= maxBytes) return { ...acc, truncated: true };
+      const remaining = maxBytes - acc.total;
+      if (chunk.length > remaining) {
+        acc.chunks.push(chunk.subarray(0, remaining));
+        return { chunks: acc.chunks, total: maxBytes, truncated: true };
+      }
+      acc.chunks.push(chunk);
+      return { chunks: acc.chunks, total: acc.total + chunk.length, truncated: acc.truncated };
     },
   ).pipe(
-    Effect.map(({ chunks }) => Buffer.concat(chunks).toString("utf8")),
-    Effect.orElseSucceed(() => ""),
+    Effect.map(({ chunks, truncated }) => ({
+      text: Buffer.concat(chunks).toString("utf8"),
+      truncated,
+    })),
+    Effect.orElseSucceed(() => ({ text: "", truncated: true })),
   );
+
+/**
+ * Counts candidate container commit SHAs not yet durably preserved on the Host using
+ * `git cat-file --batch-check` followed by `git rev-list --ignore-missing --stdin` with
+ * `^<sha>` negative revisions (compatible with Git < 2.42 as well as modern Git).
+ */
+export const countUnimportedCommitsAgainstHost = Effect.fn(
+  "ContainerGit.countUnimportedCommitsAgainstHost",
+)(function* (input: {
+  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  readonly projectRootPath: string;
+  readonly protectedTips: ReadonlyArray<string>;
+  readonly candidateCommits: ReadonlyArray<string>;
+  readonly maxOutputBytes?: number | undefined;
+  readonly timeoutMs?: number | undefined;
+}): Effect.fn.Return<number, ContainerOperationError> {
+  if (input.candidateCommits.length === 0) return 0;
+  const maxOutputBytes = input.maxOutputBytes ?? 4 * 1024 * 1024;
+  const timeout = Duration.millis(input.timeoutMs ?? 30_000);
+
+  const runBoundedHostGit = Effect.fnUntraced(function* (
+    operation: string,
+    args: ReadonlyArray<string>,
+    stdin: string,
+  ) {
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* input.spawner
+          .spawn(
+            ChildProcess.make(
+              "git",
+              ["-C", input.projectRootPath, ...HARDENED_HOST_GIT_ARGS, ...args],
+              {
+                cwd: input.projectRootPath,
+                extendEnv: true,
+                env: HARDENED_HOST_GIT_ENV,
+                stdin: {
+                  stream: Stream.encodeText(Stream.make(stdin)),
+                  endOnDone: true,
+                },
+                stdout: "pipe",
+                stderr: "pipe",
+              },
+            ),
+          )
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ContainerOperationError({
+                  operation,
+                  detail: cause.message,
+                }),
+            ),
+          );
+        const [out, err, exitCode] = yield* Effect.all(
+          [
+            collectBoundedText(handle.stdout, maxOutputBytes),
+            collectBoundedText(handle.stderr, 64 * 1024),
+            handle.exitCode.pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ContainerOperationError({
+                    operation,
+                    detail: cause.message,
+                  }),
+              ),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        return {
+          stdout: out.text,
+          stderr: err.text,
+          exitCode,
+          truncated: out.truncated || err.truncated,
+        };
+      }),
+    ).pipe(
+      Effect.timeoutOrElse({
+        duration: timeout,
+        orElse: () =>
+          Effect.fail(
+            new ContainerOperationError({
+              operation,
+              detail: `Host git ${operation} timed out.`,
+            }),
+          ),
+      }),
+    );
+  });
+
+  const batchCheck = yield* runBoundedHostGit(
+    "hostCatFileBatchCheck",
+    ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+    `${input.candidateCommits.join("\n")}\n`,
+  );
+  if (batchCheck.truncated || batchCheck.exitCode !== 0) {
+    return yield* new ContainerOperationError({
+      operation: "hostCatFileBatchCheck",
+      detail: "Host git cat-file --batch-check failed or exceeded output budget.",
+    });
+  }
+
+  const presentOnHost: Array<string> = [];
+  let missingOnHostCount = 0;
+  const lines = batchCheck.stdout.split("\n").filter((line) => line.length > 0);
+  if (lines.length !== input.candidateCommits.length) {
+    return yield* new ContainerOperationError({
+      operation: "hostCatFileBatchCheck",
+      detail: `Unexpected cat-file line count (${lines.length} vs ${input.candidateCommits.length}).`,
+    });
+  }
+  for (const line of lines) {
+    if (line.endsWith(" missing")) {
+      missingOnHostCount += 1;
+      continue;
+    }
+    const spaceIdx = line.indexOf(" ");
+    if (spaceIdx <= 0) {
+      return yield* new ContainerOperationError({
+        operation: "hostCatFileBatchCheck",
+        detail: "Malformed git cat-file --batch-check response.",
+      });
+    }
+    const sha = line.slice(0, spaceIdx);
+    const objType = line.slice(spaceIdx + 1).trim();
+    if (objType === "commit" && SHA_PATTERN.test(sha)) {
+      presentOnHost.push(sha);
+    } else {
+      missingOnHostCount += 1;
+    }
+  }
+
+  if (presentOnHost.length === 0) {
+    return missingOnHostCount;
+  }
+
+  const validProtectedTips = Array.from(
+    new Set(input.protectedTips.filter((sha) => SHA_PATTERN.test(sha))),
+  );
+  const negativeLines = validProtectedTips.map((sha) => `^${sha}`);
+  const revListInput = `${[...presentOnHost, ...negativeLines].join("\n")}\n`;
+  const unreachable = yield* runBoundedHostGit(
+    "hostRevListUnimported",
+    ["rev-list", "--ignore-missing", "--stdin"],
+    revListInput,
+  );
+  if (unreachable.truncated || unreachable.exitCode !== 0) {
+    return yield* new ContainerOperationError({
+      operation: "hostRevListUnimported",
+      detail: "Host git rev-list reachability verification failed or exceeded output budget.",
+    });
+  }
+  const unreachableCount = unreachable.stdout
+    .split("\n")
+    .filter((line) => line.trim().length > 0).length;
+  return missingOnHostCount + unreachableCount;
+});
 
 /**
  * Guards fast-forwarding a host thread branch on commit import (Server v2 §6.5):
@@ -276,11 +471,13 @@ export class ContainerGit extends Context.Service<
     readonly countUnimportedCommits: (
       input: ContainerGitImportInput & {
         readonly baseCommit: string;
+        readonly workspaceMode?: ContainerWorkspaceMode | undefined;
       },
     ) => Effect.Effect<number, ContainerOperationError>;
     readonly cleanupIsolation: (input: {
       readonly threadId: ThreadId;
       readonly projectRootPath: string | null;
+      readonly keepBaseRef?: boolean | undefined;
     }) => Effect.Effect<void>;
   }
 >()("noli/containers/ContainerGit") {}
@@ -329,10 +526,16 @@ const make = Effect.gen(function* () {
         if (exitCode !== 0) {
           return yield* new ContainerOperationError({
             operation,
-            detail: `exited with code ${exitCode}: ${(stderr || stdout).trim()}`,
+            detail: `exited with code ${exitCode}: ${(stderr.text || stdout.text).trim()}`,
           });
         }
-        return stdout.trim();
+        if (stdout.truncated) {
+          return yield* new ContainerOperationError({
+            operation,
+            detail: `${operation} output exceeded the ${STDIO_CAPTURE_MAX_BYTES}-byte safety limit.`,
+          });
+        }
+        return stdout.text.trim();
       }),
     ).pipe(
       Effect.timeoutOrElse({
@@ -356,18 +559,56 @@ const make = Effect.gen(function* () {
     timeout: Duration.Input = Duration.seconds(30),
     stdin?: string | undefined,
   ) {
-    const command = ChildProcess.make("git", ["-C", projectRootPath, ...args], {
-      ...(env === undefined ? {} : { env, extendEnv: true }),
-      ...(stdin === undefined
-        ? {}
-        : {
-            stdin: {
-              stream: Stream.encodeText(Stream.make(stdin)),
-              endOnDone: true,
-            },
-          }),
-    });
+    const command = ChildProcess.make(
+      "git",
+      [
+        "-C",
+        projectRootPath,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "hook.reference-transaction.enabled=false",
+        ...args,
+      ],
+      {
+        ...(env === undefined ? {} : { env, extendEnv: true }),
+        ...(stdin === undefined
+          ? {}
+          : {
+              stdin: {
+                stream: Stream.encodeText(Stream.make(stdin)),
+                endOnDone: true,
+              },
+            }),
+      },
+    );
     return yield* runChecked(operation, command, timeout);
+  });
+
+  const sweepStagingRefsUnderPrefix = Effect.fnUntraced(function* (
+    projectRootPath: string,
+    prefix: string,
+  ) {
+    const stagedRaw = yield* runGitInProjectRoot("listStagedImportRefs", projectRootPath, [
+      "for-each-ref",
+      "--format=%(refname)",
+      prefix,
+    ]).pipe(Effect.orElseSucceed(() => ""));
+    const deleteCmds = stagedRaw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((refName) => refName.length > 0)
+      .map((refName) => `delete ${refName}\0\0`);
+    if (deleteCmds.length > 0) {
+      yield* runGitInProjectRoot(
+        "cleanupStagedImportRefs",
+        projectRootPath,
+        ["update-ref", "--stdin", "-z"],
+        undefined,
+        Duration.seconds(30),
+        deleteCmds.join(""),
+      ).pipe(Effect.ignore);
+    }
   });
 
   const runBrokerGitInContainer = Effect.fnUntraced(function* (
@@ -650,32 +891,14 @@ const make = Effect.gen(function* () {
     const importedRef = hostImportedThreadRef(input.threadId);
     const branchPrefix = hostImportedBranchPrefix(input.threadId);
     const historyPrefix = hostImportedHistoryPrefix(input.threadId);
-    const stagingPrefix = `refs/noli/import-staging/${ContainerPaths.containerThreadSlug(input.threadId)}/${NodeCrypto.randomBytes(6).toString("hex")}`;
+    const threadStagingRoot = hostImportStagingPrefix(input.threadId);
+    // Sweep orphaned staging refs from any previously crashed import before starting a new fetch.
+    yield* sweepStagingRefsUnderPrefix(input.projectRootPath, threadStagingRoot);
+    const stagingPrefix = `${threadStagingRoot}/${NodeCrypto.randomBytes(6).toString("hex")}`;
     const stagedHeadRef = `${stagingPrefix}/HEAD`;
     const stagedBranchPrefix = `${stagingPrefix}/branches`;
 
-    const cleanupStagingRefs = Effect.gen(function* () {
-      const stagedRaw = yield* runGitInProjectRoot("listStagedImportRefs", input.projectRootPath, [
-        "for-each-ref",
-        "--format=%(refname)",
-        stagingPrefix,
-      ]).pipe(Effect.orElseSucceed(() => ""));
-      const deleteLines = stagedRaw
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((refName) => refName.length > 0)
-        .map((refName) => `delete ${refName}`);
-      if (deleteLines.length > 0) {
-        yield* runGitInProjectRoot(
-          "cleanupStagedImportRefs",
-          input.projectRootPath,
-          ["update-ref", "--stdin"],
-          undefined,
-          Duration.seconds(30),
-          `${deleteLines.join("\n")}\n`,
-        ).pipe(Effect.ignore);
-      }
-    });
+    const cleanupStagingRefs = sweepStagingRefsUnderPrefix(input.projectRootPath, stagingPrefix);
 
     const maxBytes = input.maxStdoutBytes ?? IMPORT_MAX_PACK_BYTES;
     const uploadPackCmd =
@@ -743,37 +966,94 @@ const make = Effect.gen(function* () {
           verifiedBranches.push({ targetRef: `${branchPrefix}/${branch.name}`, sha: branch.sha });
         }
 
-        // Collect previous tips and stale branches, then promote EVERYTHING in one atomic
-        // `git update-ref --stdin` transaction preserving prior history across rewrites/renames.
+        // Collect previous tips and stale branches, then promote with NUL-delimited `update-ref --stdin -z`.
+        // Skip no-op rewrites for history refs already pinned, and split conflicting D/F branch renames
+        // (e.g. `foo` <-> `foo/bar`) so history is durably pinned before any conflicting branch ref is removed.
         const previousShas = yield* listHostImportedShas(input.projectRootPath, input.threadId);
+        const existingHistoryRaw = yield* runGitInProjectRoot(
+          "listHostImportedHistory",
+          input.projectRootPath,
+          ["for-each-ref", "--format=%(refname)", historyPrefix],
+        );
+        const existingHistoryRefs = new Set(
+          existingHistoryRaw
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((refName) => refName.length > 0),
+        );
         const existingBranchRefsRaw = yield* runGitInProjectRoot(
           "listHostImportedBranches",
           input.projectRootPath,
           ["for-each-ref", "--format=%(refname)", branchPrefix],
         );
         const incomingBranchRefs = new Set(verifiedBranches.map((entry) => entry.targetRef));
-        const txLines: Array<string> = [];
+        const newHistoryUpdates: Array<string> = [];
         for (const prevSha of previousShas) {
-          txLines.push(`update ${historyPrefix}/${prevSha} ${prevSha}`);
+          const histRef = `${historyPrefix}/${prevSha}`;
+          if (!existingHistoryRefs.has(histRef)) {
+            newHistoryUpdates.push(`update ${histRef}\0${prevSha}\0\0`);
+          }
         }
-        for (const line of existingBranchRefsRaw.split("\n")) {
-          const refName = line.trim();
-          if (refName.length === 0 || incomingBranchRefs.has(refName)) continue;
-          txLines.push(`delete ${refName}`);
-        }
-        txLines.push(`update ${importedRef} ${stagedCommit}`);
-        for (const branch of verifiedBranches) {
-          txLines.push(`update ${branch.targetRef} ${branch.sha}`);
-        }
+        const staleBranchRefs = existingBranchRefsRaw
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((refName) => refName.length > 0 && !incomingBranchRefs.has(refName));
 
-        yield* runGitInProjectRoot(
-          "promoteImportedRefs",
-          input.projectRootPath,
-          ["update-ref", "--stdin"],
-          undefined,
-          Duration.seconds(30),
-          `${txLines.join("\n")}\n`,
-        );
+        const hasDfConflict = (staleRef: string): boolean => {
+          for (const incomingRef of incomingBranchRefs) {
+            if (incomingRef.startsWith(`${staleRef}/`) || staleRef.startsWith(`${incomingRef}/`)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const conflictingStaleRefs = staleBranchRefs.filter(hasDfConflict);
+        const nonConflictingStaleRefs = staleBranchRefs.filter((ref) => !hasDfConflict(ref));
+
+        if (conflictingStaleRefs.length > 0) {
+          // Transaction 1: durably pin unpinned history tips and clear D/F-conflicting stale branch refs.
+          const preTx = [
+            ...newHistoryUpdates,
+            ...conflictingStaleRefs.map((refName) => `delete ${refName}\0\0`),
+          ];
+          yield* runGitInProjectRoot(
+            "promoteImportedRefsPre",
+            input.projectRootPath,
+            ["update-ref", "--stdin", "-z"],
+            undefined,
+            Duration.seconds(30),
+            preTx.join(""),
+          );
+          // Transaction 2: atomically update HEAD, remaining stale branch deletes, and new branch refs.
+          const mainTx = [
+            ...nonConflictingStaleRefs.map((refName) => `delete ${refName}\0\0`),
+            `update ${importedRef}\0${stagedCommit}\0\0`,
+            ...verifiedBranches.map((branch) => `update ${branch.targetRef}\0${branch.sha}\0\0`),
+          ];
+          yield* runGitInProjectRoot(
+            "promoteImportedRefs",
+            input.projectRootPath,
+            ["update-ref", "--stdin", "-z"],
+            undefined,
+            Duration.seconds(30),
+            mainTx.join(""),
+          );
+        } else {
+          const singleTx = [
+            ...newHistoryUpdates,
+            ...staleBranchRefs.map((refName) => `delete ${refName}\0\0`),
+            `update ${importedRef}\0${stagedCommit}\0\0`,
+            ...verifiedBranches.map((branch) => `update ${branch.targetRef}\0${branch.sha}\0\0`),
+          ];
+          yield* runGitInProjectRoot(
+            "promoteImportedRefs",
+            input.projectRootPath,
+            ["update-ref", "--stdin", "-z"],
+            undefined,
+            Duration.seconds(30),
+            singleTx.join(""),
+          );
+        }
 
         return {
           importedCommit: stagedCommit,
@@ -830,10 +1110,14 @@ const make = Effect.gen(function* () {
   });
 
   // Counts commits reachable from HEAD and all `refs/heads/*` branches in `/noli/gitdir` that are
-  // not yet reachable from `baseCommit` or any host-imported ref for this thread. (Stashes, tags,
-  // and unreachable detached commits are intentionally outside M1's branch-tip preservation scope.)
+  // not yet reachable from `baseCommit` or any host-imported ref for this thread.
+  // In volume mode (no Host alternates), never pass Host-only SHAs into container `rev-list --not`;
+  // enumerate candidate container commits and run Host-side reachability verification instead.
   const countUnimportedCommits = Effect.fn("ContainerGit.countUnimportedCommits")(function* (
-    input: ContainerGitImportInput & { readonly baseCommit: string },
+    input: ContainerGitImportInput & {
+      readonly baseCommit: string;
+      readonly workspaceMode?: ContainerWorkspaceMode | undefined;
+    },
   ) {
     if (!SHA_PATTERN.test(input.baseCommit)) {
       return yield* new ContainerOperationError({
@@ -841,11 +1125,37 @@ const make = Effect.gen(function* () {
         detail: "Invalid base commit SHA for unimported commit check.",
       });
     }
-    const knownHostShas = new Set<string>([
-      input.baseCommit,
-      ...(yield* listHostImportedShas(input.projectRootPath, input.threadId)),
-    ]);
+    const importedShas = yield* listHostImportedShas(input.projectRootPath, input.threadId);
 
+    if (input.workspaceMode === "volume") {
+      const candidateOut = yield* runBrokerGitInContainer("listVolumeCandidateCommits", input, [
+        "rev-list",
+        "HEAD",
+        "--branches",
+        "--not",
+        input.baseCommit,
+      ]);
+      const candidateCommits: Array<string> = [];
+      for (const line of candidateOut.split("\n")) {
+        const sha = line.trim();
+        if (sha.length === 0) continue;
+        if (!SHA_PATTERN.test(sha)) {
+          return yield* new ContainerOperationError({
+            operation: "countUnimportedCommits",
+            detail: `Unexpected commit SHA from container rev-list: ${sha}`,
+          });
+        }
+        candidateCommits.push(sha);
+      }
+      return yield* countUnimportedCommitsAgainstHost({
+        spawner,
+        projectRootPath: input.projectRootPath,
+        protectedTips: [input.baseCommit, ...importedShas],
+        candidateCommits,
+      });
+    }
+
+    const knownHostShas = new Set<string>([input.baseCommit, ...importedShas]);
     const out = yield* runBrokerGitInContainer("countUnimportedCommits", input, [
       "rev-list",
       "--count",
@@ -867,13 +1177,20 @@ const make = Effect.gen(function* () {
   const cleanupIsolation = Effect.fn("ContainerGit.cleanupIsolation")(function* (input: {
     readonly threadId: ThreadId;
     readonly projectRootPath: string | null;
+    readonly keepBaseRef?: boolean | undefined;
   }) {
     if (input.projectRootPath !== null) {
-      yield* runGitInProjectRoot("deleteBaseRef", input.projectRootPath, [
-        "update-ref",
-        "-d",
-        hostBaseKeepRef(input.threadId),
-      ]).pipe(Effect.ignore);
+      yield* sweepStagingRefsUnderPrefix(
+        input.projectRootPath,
+        hostImportStagingPrefix(input.threadId),
+      );
+      if (input.keepBaseRef !== true) {
+        yield* runGitInProjectRoot("deleteBaseRef", input.projectRootPath, [
+          "update-ref",
+          "-d",
+          hostBaseKeepRef(input.threadId),
+        ]).pipe(Effect.ignore);
+      }
     }
     yield* Effect.promise(() =>
       NodeFSP.rm(paths.gitPointerPathFor(input.threadId), { force: true }).catch(() => {}),

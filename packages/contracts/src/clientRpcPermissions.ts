@@ -277,7 +277,7 @@ export function clientRpcRequiredScopes(
   }
   if (method === WS_METHODS.containerImportAndPurgeDeleted) {
     const mode = containerField(input, "mode");
-    return mode === "discard" || mode === "retry_retention"
+    return mode === "discard"
       ? [AuthTerminalOperateScope]
       : [AuthSourceControlWriteScope, AuthTerminalOperateScope];
   }

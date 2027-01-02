@@ -10,6 +10,7 @@ import { containerEnvironment } from "../../state/containers";
 export {
   aggregateContainerDeletePreviews,
   entryHasPreservationData,
+  entryRequiresForceDelete,
   extractContainerDeleteStaleNotice,
   hasContainerThreadInCascade,
   hasNonCommitVolumeData,

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -35,6 +36,8 @@ const makeHostRepo = Effect.fn("test.makeHostRepo")(function* () {
             cwd: repo,
             extendEnv: true,
             env: {
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: "/dev/null",
               GIT_AUTHOR_NAME: "Test User",
               GIT_AUTHOR_EMAIL: "test@example.com",
               GIT_COMMITTER_NAME: "Test User",
@@ -79,6 +82,7 @@ const openScriptedSocket = (stdout: string, exitCode = 0): Effect.Effect<NodeNet
       new Promise<NodeNet.Socket>((resolve, reject) => {
         const server = NodeNet.createServer((serverSock) => {
           server.close();
+          serverSock.on("error", () => {});
           if (stdout.length > 0) {
             serverSock.write(
               ContainerBroker.encodeExecFrame(
@@ -157,11 +161,24 @@ describe("ContainerWorkspaceInspection pure parsers", () => {
     expect(parsed.tagCount).toBe(2);
     expect(parsed.unresolvedRefCount).toBe(1);
 
-    // Malformed SHA fails closed.
+    // Malformed SHA (including invalid intermediate length like 45 hex chars) fails closed.
     const bad = ContainerWorkspaceInspection.parseForEachRefZ(
       "refs/heads/main\0commit\0notasha\0\0",
     );
     expect(bad.overBudget).toBe(true);
+    const badLength = ContainerWorkspaceInspection.parseForEachRefZ(
+      `refs/heads/main\0commit\0${"a".repeat(45)}\0\0`,
+    );
+    expect(badLength.overBudget).toBe(true);
+  });
+
+  it("parseLsFilesVFlagsZ detects assume-unchanged and skip-worktree index entries", () => {
+    const parsed = ContainerWorkspaceInspection.parseLsFilesVFlagsZ(
+      ["H normal.ts", "h hidden-assume.ts", "S skipped.ts", ""].join("\0"),
+    );
+    expect(parsed.overBudget).toBe(false);
+    expect(parsed.paths).toEqual(["hidden-assume.ts", "skipped.ts"]);
+    expect(parsed.entries).toEqual(["idx:S skipped.ts", "idx:h hidden-assume.ts"]);
   });
 
   it("computeWorkspaceContentDigest shifts on any preservation inventory or diff change and isWorkspaceCleanForPurge requires all zeros", () => {
@@ -340,7 +357,10 @@ describe("ContainerWorkspaceInspection service", () => {
               execCalls.push({ user: input.user, cmd: input.cmd });
               const cmd = input.cmd;
               if (cmd.includes("rev-parse")) {
-                return openScriptedSocket(`${looseSha}\n`);
+                return openScriptedSocket(`sha1\n${looseSha}\n`);
+              }
+              if (cmd.includes("config") && cmd.includes("--get-regexp")) {
+                return openScriptedSocket("", 1);
               }
               if (cmd.includes("for-each-ref")) {
                 const refsOut =
@@ -359,8 +379,29 @@ describe("ContainerWorkspaceInspection service", () => {
               if (cmd.includes("status")) {
                 return openScriptedSocket("M  src/app.ts\0?? scratch.txt\0!! .cache/out.bin\0");
               }
+              if (cmd.includes("ls-files")) {
+                return openScriptedSocket("H src/app.ts\0");
+              }
               if (cmd.includes("diff")) {
-                return openScriptedSocket(":100644 100644 abc def M\0src/app.ts\0");
+                return openScriptedSocket("diff --git a/src/app.ts b/src/app.ts\n+changed\n");
+              }
+              if (cmd[0] === "/bin/sh") {
+                return openScriptedSocket(
+                  [
+                    "F",
+                    "./.cache/out.bin",
+                    "8",
+                    "5".repeat(40),
+                    "F",
+                    "./scratch.txt",
+                    "5",
+                    "6".repeat(40),
+                    "",
+                  ].join("\0"),
+                );
+              }
+              if (cmd.includes("rev-list") && cmd.includes("--reflog")) {
+                return openScriptedSocket("");
               }
               if (cmd.includes("rev-list")) {
                 // Report importedSha (preserved!), looseSha (exists loose on host but NOT imported!), and a brand-new unseen SHA.
@@ -517,7 +558,9 @@ describe("ContainerWorkspaceInspection service", () => {
                     },
                   }),
             verifyVolumesExist: (_names: ReadonlyArray<string>, engineId: string) =>
-              Effect.succeed({ engineId, existing: [gitdirVol], missing: [workspaceVol] }),
+              engineDown
+                ? Effect.fail(new ContainerEngineUnavailable({ reason: "Docker stopped" }))
+                : Effect.succeed({ engineId, existing: [gitdirVol], missing: [workspaceVol] }),
             createAndStartWorkspaceInspectContainer: () => {
               inspectContainerCreated += 1;
               return Effect.die("must not create container when volume is missing");
@@ -557,6 +600,332 @@ describe("ContainerWorkspaceInspection service", () => {
           if (downResult.status === "unknown") {
             expect(downResult.reason).toBe("docker_stopped");
           }
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "detects repeated in-place edits to dirty tracked, untracked, and ignored files plus assume-unchanged, skip-worktree, and bisect/sequencer markers on a real Git repo",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const { root, repo, baseSha } = yield* makeHostRepo();
+          const threadId = ThreadId.make("t-inspect-realgit");
+          const workspaceVol = ContainerRuntime.workspaceVolumeName(threadId);
+          const gitdirVol = ContainerRuntime.gitdirVolumeName(threadId);
+
+          const workspaceDir = path.join(root, "ws-real");
+          const gitdirPath = path.join(root, "gitdir-real");
+          yield* fs.makeDirectory(workspaceDir, { recursive: true });
+
+          const runLocalGit = (args: ReadonlyArray<string>, cwd = workspaceDir) =>
+            Effect.scoped(
+              spawner.string(
+                ChildProcess.make("git", [...args], {
+                  cwd,
+                  extendEnv: true,
+                  env: {
+                    GIT_CONFIG_NOSYSTEM: "1",
+                    GIT_CONFIG_GLOBAL: "/dev/null",
+                    GIT_AUTHOR_NAME: "Test",
+                    GIT_AUTHOR_EMAIL: "test@example.com",
+                    GIT_COMMITTER_NAME: "Test",
+                    GIT_COMMITTER_EMAIL: "test@example.com",
+                  },
+                }),
+              ),
+            );
+
+          // Seed a real standalone gitdir + workspace checked out at baseSha.
+          yield* runLocalGit(["clone", "--bare", repo, gitdirPath], root);
+          yield* runLocalGit([
+            `--git-dir=${gitdirPath}`,
+            `--work-tree=${workspaceDir}`,
+            "read-tree",
+            "--reset",
+            "-u",
+            baseSha,
+          ]);
+          yield* runLocalGit([
+            `--git-dir=${gitdirPath}`,
+            "update-ref",
+            "--no-deref",
+            "HEAD",
+            baseSha,
+          ]);
+          yield* fs.writeFileString(path.join(gitdirPath, "info", "exclude"), "ignored_dir/\n");
+
+          const record: ContainerRecord = {
+            threadId,
+            projectId: ProjectId.make("p-inspect-real"),
+            executionTarget: "container",
+            workspaceMode: "volume",
+            worktreePath: null,
+            projectRootPath: repo,
+            containerId: null,
+            engineId: "engine-1",
+            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+            toolsVolume: null,
+            gitdirVolume: gitdirVol,
+            homeVolume: ContainerRuntime.homeVolumeName(threadId),
+            baseRef: ContainerGit.hostBaseKeepRef(threadId),
+            baseCommit: baseSha,
+            generation: 1,
+            revision: 1,
+            desiredRevision: 1,
+            configDigest: null,
+            forceDelete: false,
+            deleteBlockedReason: null,
+            worktreeRemovedAt: null,
+            desiredState: "running",
+            actualState: "stopped",
+            taintReason: null,
+            lastError: null,
+            createdAt: "2027-01-01T00:00:00.000Z",
+            updatedAt: "2027-01-01T00:00:00.000Z",
+          };
+
+          const rewriteArg = (arg: string): string =>
+            arg.replaceAll("/noli/gitdir", gitdirPath).replaceAll("/workspace", workspaceDir);
+
+          const openRealExecSocket = (
+            cmd: ReadonlyArray<string>,
+            workingDir: string,
+          ): Effect.Effect<NodeNet.Socket> =>
+            Effect.gen(function* () {
+              const mappedCmd = cmd.map(rewriteArg);
+              const mappedCwd = workingDir === "/workspace" ? workspaceDir : root;
+              const result = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const handle = yield* spawner.spawn(
+                    ChildProcess.make(mappedCmd[0]!, mappedCmd.slice(1), {
+                      cwd: mappedCwd,
+                      extendEnv: true,
+                      env: {
+                        GIT_CONFIG_NOSYSTEM: "1",
+                        GIT_CONFIG_GLOBAL: "/dev/null",
+                        GIT_ATTR_NOSYSTEM: "1",
+                        GIT_TERMINAL_PROMPT: "0",
+                        GIT_OPTIONAL_LOCKS: "0",
+                      },
+                      stdin: "ignore",
+                      stdout: "pipe",
+                      stderr: "pipe",
+                    }),
+                  );
+                  const stdoutChunks: Array<Uint8Array> = [];
+                  const [code] = yield* Effect.all(
+                    [
+                      handle.exitCode,
+                      handle.stdout.pipe(
+                        Stream.runForEach((c) =>
+                          Effect.sync(() => {
+                            stdoutChunks.push(c);
+                          }),
+                        ),
+                      ),
+                      handle.stderr.pipe(Stream.runDrain),
+                    ],
+                    { concurrency: "unbounded" },
+                  );
+                  return { stdout: Buffer.concat(stdoutChunks).toString("utf8"), exitCode: code };
+                }),
+              );
+              return yield* openScriptedSocket(result.stdout, result.exitCode);
+            }).pipe(Effect.orDie);
+
+          const storeLayer = Layer.effect(
+            ContainerStore.ContainerStore,
+            Effect.map(ContainerStore.ContainerStore, (empty) =>
+              ContainerStore.ContainerStore.of({
+                ...empty,
+                getRuntimeMeta: () =>
+                  Effect.succeed({
+                    threadId,
+                    claudeVolume: null,
+                    codexVolume: null,
+                    opencodeVolume: null,
+                    antigravityVolume: null,
+                    workspaceVolume: workspaceVol,
+                    workspaceSeededAt: "2027-01-01T00:01:00.000Z",
+                    uncommittedFiles: 0,
+                    purgeAfter: null,
+                    retentionBlockedReason: null,
+                    volumeLayout: 3,
+                    gitdirSeededAt: "2027-01-01T00:01:00.000Z",
+                    threadBranch: null,
+                    overlayDesired: null,
+                    overlayMounted: null,
+                    clearHomePending: false,
+                    blockedOverflow: 0,
+                  }),
+                isRuntimeResource: () => true,
+              }),
+            ),
+          ).pipe(Layer.provide(ContainerStore.layerEmpty));
+
+          const runtimeLayer = Layer.succeed(ContainerRuntime.ContainerRuntime, {
+            verifyVolumesExist: (names: ReadonlyArray<string>, engineId: string) =>
+              Effect.succeed({ engineId, existing: names, missing: [] }),
+            createAndStartWorkspaceInspectContainer: () =>
+              Effect.succeed({
+                containerId: "cid-real-inspect",
+                dockerEndpoint: "/var/run/docker.sock",
+                identity: {
+                  uid: 1000,
+                  gid: 1000,
+                  harnessUser: "1000:1000",
+                  bridgeUser: "65532:1000",
+                },
+              }),
+            stopContainer: () => Effect.void,
+            removeContainer: () => Effect.void,
+          } as unknown as ContainerRuntime.ContainerRuntime["Service"]);
+
+          const brokerLayer = Layer.succeed(ContainerBroker.ContainerBroker, {
+            ensureRunning: () => Effect.succeed("/usr/local/bin/container-broker"),
+            attach: () => Effect.succeed({ ok: true }),
+            detach: () => Effect.void,
+            openExecStream: (input: {
+              readonly cmd: ReadonlyArray<string>;
+              readonly workingDir: string;
+            }) => openRealExecSocket(input.cmd, input.workingDir),
+          } as unknown as ContainerBroker.ContainerBroker["Service"]);
+
+          const gitLayer = Layer.succeed(ContainerGit.ContainerGit, {
+            ensureGitPointerFile: (id: ThreadId) => Effect.succeed(`/tmp/gp/${id}.gitfile`),
+            listHostImportedShas: () => Effect.succeed([]),
+          } as unknown as ContainerGit.ContainerGit["Service"]);
+
+          const layer = ContainerWorkspaceInspection.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                storeLayer,
+                runtimeLayer,
+                brokerLayer,
+                gitLayer,
+                Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const inspector = yield* ContainerWorkspaceInspection.ContainerWorkspaceInspection;
+
+            // 1. Clean baseline.
+            const clean = yield* inspector.inspectWorkspace(record);
+            expect(clean.status).toBe("inspected");
+            if (clean.status !== "inspected") return;
+            expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge(clean.counts)).toBe(true);
+
+            // 2. Second in-place edit to an already-dirty tracked file shifts contentDigest.
+            yield* fs.writeFileString(path.join(workspaceDir, "a.txt"), "dirty-v1\n");
+            const dirty1 = yield* inspector.inspectWorkspace(record);
+            yield* fs.writeFileString(path.join(workspaceDir, "a.txt"), "dirty-v2\n");
+            const dirty2 = yield* inspector.inspectWorkspace(record);
+            expect(dirty1.status).toBe("inspected");
+            expect(dirty2.status).toBe("inspected");
+            if (dirty1.status === "inspected" && dirty2.status === "inspected") {
+              expect(dirty1.counts.uncommitted).toBe(1);
+              expect(dirty2.counts.uncommitted).toBe(1);
+              expect(dirty2.contentDigest).not.toBe(dirty1.contentDigest);
+            }
+            yield* fs.writeFileString(path.join(workspaceDir, "a.txt"), "one\n");
+
+            // 3. Second in-place edit to an untracked file shifts contentDigest.
+            yield* fs.writeFileString(path.join(workspaceDir, "notes.txt"), "alpha\n");
+            const unt1 = yield* inspector.inspectWorkspace(record);
+            yield* fs.writeFileString(path.join(workspaceDir, "notes.txt"), "bravo\n");
+            const unt2 = yield* inspector.inspectWorkspace(record);
+            expect(unt1.status).toBe("inspected");
+            expect(unt2.status).toBe("inspected");
+            if (unt1.status === "inspected" && unt2.status === "inspected") {
+              expect(unt2.contentDigest).not.toBe(unt1.contentDigest);
+            }
+            yield* fs.remove(path.join(workspaceDir, "notes.txt"));
+
+            // 4. Second in-place edit to a file inside an ignored directory shifts contentDigest.
+            const ignoredDir = path.join(workspaceDir, "ignored_dir");
+            yield* fs.makeDirectory(ignoredDir, { recursive: true });
+            yield* fs.writeFileString(path.join(ignoredDir, "cache.dat"), "v1\n");
+            const ign1 = yield* inspector.inspectWorkspace(record);
+            yield* fs.writeFileString(path.join(ignoredDir, "cache.dat"), "v2\n");
+            const ign2 = yield* inspector.inspectWorkspace(record);
+            expect(ign1.status).toBe("inspected");
+            expect(ign2.status).toBe("inspected");
+            if (ign1.status === "inspected" && ign2.status === "inspected") {
+              expect(ign1.counts.ignored).toBe(1);
+              expect(ign2.contentDigest).not.toBe(ign1.contentDigest);
+            }
+            yield* fs.remove(ignoredDir, { recursive: true });
+
+            // 5. assume-unchanged and skip-worktree index flags mark workspace unclean.
+            yield* runLocalGit([
+              `--git-dir=${gitdirPath}`,
+              `--work-tree=${workspaceDir}`,
+              "update-index",
+              "--assume-unchanged",
+              "a.txt",
+            ]);
+            const assumeRes = yield* inspector.inspectWorkspace(record);
+            expect(assumeRes.status).toBe("inspected");
+            if (assumeRes.status === "inspected") {
+              expect(assumeRes.counts.uncommitted).toBe(1);
+              expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge(assumeRes.counts)).toBe(
+                false,
+              );
+            }
+            yield* runLocalGit([
+              `--git-dir=${gitdirPath}`,
+              `--work-tree=${workspaceDir}`,
+              "update-index",
+              "--no-assume-unchanged",
+              "a.txt",
+            ]);
+
+            yield* runLocalGit([
+              `--git-dir=${gitdirPath}`,
+              `--work-tree=${workspaceDir}`,
+              "update-index",
+              "--skip-worktree",
+              "a.txt",
+            ]);
+            const skipRes = yield* inspector.inspectWorkspace(record);
+            expect(skipRes.status).toBe("inspected");
+            if (skipRes.status === "inspected") {
+              expect(skipRes.counts.uncommitted).toBe(1);
+              expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge(skipRes.counts)).toBe(
+                false,
+              );
+            }
+            yield* runLocalGit([
+              `--git-dir=${gitdirPath}`,
+              `--work-tree=${workspaceDir}`,
+              "update-index",
+              "--no-skip-worktree",
+              "a.txt",
+            ]);
+
+            // 6. BISECT_START and sequencer markers flag inProgressOperation.
+            yield* fs.writeFileString(path.join(gitdirPath, "BISECT_START"), "main\n");
+            const bisectRes = yield* inspector.inspectWorkspace(record);
+            expect(bisectRes.status).toBe("inspected");
+            if (bisectRes.status === "inspected") {
+              expect(bisectRes.counts.inProgressOperation).toBe(true);
+            }
+            yield* fs.remove(path.join(gitdirPath, "BISECT_START"));
+
+            yield* fs.makeDirectory(path.join(gitdirPath, "sequencer"), { recursive: true });
+            const seqRes = yield* inspector.inspectWorkspace(record);
+            expect(seqRes.status).toBe("inspected");
+            if (seqRes.status === "inspected") {
+              expect(seqRes.counts.inProgressOperation).toBe(true);
+            }
+            yield* fs.remove(path.join(gitdirPath, "sequencer"), { recursive: true });
+          }).pipe(Effect.provide(layer));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

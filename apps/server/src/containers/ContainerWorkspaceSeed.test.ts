@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerRecord } from "@noli/contracts/containers";
 import { assert, describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -33,6 +34,8 @@ const makeTempGitRepo = Effect.fn("test.makeTempGitRepo")(function* () {
             cwd: repo,
             extendEnv: true,
             env: {
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: "/dev/null",
               GIT_AUTHOR_NAME: "Test User",
               GIT_AUTHOR_EMAIL: "test@example.com",
               GIT_COMMITTER_NAME: "Test User",
@@ -59,7 +62,11 @@ const readGitStdout = Effect.fn("test.readGitStdout")(function* (
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   return (yield* spawner.string(
-    ChildProcess.make("git", ["-C", cwd, ...args], { cwd, extendEnv: true }),
+    ChildProcess.make("git", ["-C", cwd, ...args], {
+      cwd,
+      extendEnv: true,
+      env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    }),
   )).trim();
 });
 
@@ -78,6 +85,7 @@ const openSocketPair = (
       new Promise<NodeNet.Socket>((resolve, reject) => {
         const server = NodeNet.createServer((serverSock) => {
           server.close();
+          serverSock.on("error", () => {});
           onServerSocket(serverSock);
         });
         server.once("error", reject);
@@ -170,13 +178,55 @@ describe("ContainerWorkspaceSeed pure helpers", () => {
       }),
     ).toBe(false);
 
-    // Exposed container (containerId set or generation > 1 with existing volume) must NOT recreate.
+    // Exposed container (containerId set or workContainerAdmitted === true) must NOT recreate.
     expect(
       ContainerWorkspaceSeed.canRecreateInterruptedSeed(makeRecord({ containerId: "cid-1" }), null),
     ).toBe(false);
     expect(
-      ContainerWorkspaceSeed.canRecreateInterruptedSeed(makeRecord({ generation: 2 }), null),
+      ContainerWorkspaceSeed.canRecreateInterruptedSeed(makeRecord({ generation: 1 }), {
+        threadId: fresh.threadId,
+        claudeVolume: null,
+        codexVolume: null,
+        opencodeVolume: null,
+        antigravityVolume: null,
+        workspaceVolume: ContainerRuntime.workspaceVolumeName(fresh.threadId),
+        workspaceSeededAt: null,
+        workContainerAdmitted: true,
+        uncommittedFiles: null,
+        purgeAfter: null,
+        retentionBlockedReason: null,
+        volumeLayout: 3,
+        gitdirSeededAt: null,
+        threadBranch: "main",
+        overlayDesired: null,
+        overlayMounted: null,
+        clearHomePending: false,
+        blockedOverflow: 0,
+      }),
     ).toBe(false);
+    // An interrupted post-retention re-seed at generation > 1 with workContainerAdmitted === false CAN recreate.
+    expect(
+      ContainerWorkspaceSeed.canRecreateInterruptedSeed(makeRecord({ generation: 2 }), {
+        threadId: fresh.threadId,
+        claudeVolume: null,
+        codexVolume: null,
+        opencodeVolume: null,
+        antigravityVolume: null,
+        workspaceVolume: ContainerRuntime.workspaceVolumeName(fresh.threadId),
+        workspaceSeededAt: null,
+        workContainerAdmitted: false,
+        uncommittedFiles: null,
+        purgeAfter: null,
+        retentionBlockedReason: null,
+        volumeLayout: 3,
+        gitdirSeededAt: null,
+        threadBranch: "main",
+        overlayDesired: null,
+        overlayMounted: null,
+        clearHomePending: false,
+        blockedOverflow: 0,
+      }),
+    ).toBe(true);
 
     // Cleanly retention-purged archived thread cleared volume columns -> safe to reseed on unarchive.
     expect(
@@ -270,6 +320,8 @@ describe("ContainerWorkspaceSeed service", () => {
                         baseRef: patch.baseRef !== undefined ? patch.baseRef : record.baseRef,
                         baseCommit:
                           patch.baseCommit !== undefined ? patch.baseCommit : record.baseCommit,
+                        actualState:
+                          patch.actualState !== undefined ? patch.actualState : record.actualState,
                         updatedAt: patch.updatedAt,
                       };
                     }
@@ -383,6 +435,7 @@ describe("ContainerWorkspaceSeed service", () => {
 
           const gitLayer = Layer.succeed(ContainerGit.ContainerGit, {
             ensureGitPointerFile: (id: ThreadId) => Effect.succeed(`/tmp/gp/${id}.gitfile`),
+            readHostRemotes: () => Effect.succeed([]),
           } as unknown as ContainerGit.ContainerGit["Service"]);
 
           const seedLayer = ContainerWorkspaceSeed.layer.pipe(
@@ -436,10 +489,11 @@ describe("ContainerWorkspaceSeed service", () => {
           const packBytes = Buffer.concat(receivedPackChunks);
           expect(packBytes.subarray(0, 4).toString("ascii")).toBe("PACK");
 
-          // 4. workspace_seeded_at committed and helper container cleaned up.
+          // 4. workspace_seeded_at committed, actualState reset to absent, and helper container cleaned up.
           expect(result.first.reusedExisting).toBe(false);
           expect(result.first.baseCommit).toBe(headSha);
           expect(meta.workspaceSeededAt).not.toBeNull();
+          expect(record?.actualState).toBe("absent");
           expect(removedSeedContainers).toEqual(["cid-seed-helper-1"]);
 
           // 5. Never reseeds an existing seeded volume on subsequent start/rebuild.
@@ -457,6 +511,7 @@ describe("ContainerWorkspaceSeed service", () => {
         const threadId = ThreadId.make("t-seed-budget");
         const projectId = ProjectId.make("p-seed-budget");
         let workspaceSeededAt: string | null = null;
+        const createdContainers: Array<string> = [];
         const removedContainers: Array<string> = [];
 
         const storeLayer = Layer.effect(
@@ -498,19 +553,22 @@ describe("ContainerWorkspaceSeed service", () => {
               },
             }),
           createAndStartSeedContainer: (input: ContainerRuntime.CreateSeedHelperContainerInput) =>
-            Effect.succeed({
-              containerId: "cid-seed-budget-1",
-              engineId: "engine-1",
-              dockerEndpoint: "/var/run/docker.sock",
-              toolsVolume: "noli-tools-test",
-              workspaceVolume: input.workspaceVolume,
-              gitdirVolume: input.gitdirVolume,
-              identity: {
-                uid: 1000,
-                gid: 1000,
-                harnessUser: "1000:1000",
-                bridgeUser: "65532:1000",
-              },
+            Effect.sync(() => {
+              createdContainers.push("cid-seed-budget-1");
+              return {
+                containerId: "cid-seed-budget-1",
+                engineId: "engine-1",
+                dockerEndpoint: "/var/run/docker.sock",
+                toolsVolume: "noli-tools-test",
+                workspaceVolume: input.workspaceVolume,
+                gitdirVolume: input.gitdirVolume,
+                identity: {
+                  uid: 1000,
+                  gid: 1000,
+                  harnessUser: "1000:1000",
+                  bridgeUser: "65532:1000",
+                },
+              };
             }),
           stopContainer: () => Effect.void,
           removeContainer: (cid: string) =>
@@ -536,6 +594,7 @@ describe("ContainerWorkspaceSeed service", () => {
 
         const gitLayer = Layer.succeed(ContainerGit.ContainerGit, {
           ensureGitPointerFile: (id: ThreadId) => Effect.succeed(`/tmp/gp/${id}.gitfile`),
+          readHostRemotes: () => Effect.succeed([]),
         } as unknown as ContainerGit.ContainerGit["Service"]);
 
         const seedLayer = ContainerWorkspaceSeed.layer.pipe(
@@ -564,7 +623,16 @@ describe("ContainerWorkspaceSeed service", () => {
         );
 
         assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit)) {
+          const squashed = Cause.squash(exit.cause);
+          expect(squashed).toMatchObject({
+            _tag: "ContainerOperationError",
+            operation: "seedWorkspace",
+          });
+          expect((squashed as { readonly detail: string }).detail).toContain("seed size limit");
+        }
         expect(workspaceSeededAt).toBeNull();
+        expect(createdContainers).toEqual(["cid-seed-budget-1"]);
         expect(removedContainers).toEqual(["cid-seed-budget-1"]);
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
@@ -612,6 +680,99 @@ describe("ContainerWorkspaceSeed service", () => {
             }),
           );
           assert.isTrue(Exit.isFailure(dotGitExit));
+
+          // Monorepo subdirectory project must also refuse the enclosing parent repository `.git`.
+          const monorepoSubdir = path.join(repo, "packages", "app");
+          yield* fs.makeDirectory(monorepoSubdir, { recursive: true });
+          const enclosingGitExit = yield* Effect.exit(
+            ContainerRuntime.validateSharedFoldersForContainer({
+              folders: [{ path: path.join(repo, ".git"), mode: "ro" }],
+              platform: "darwin",
+              homeDir,
+              stateDir,
+              baseDir,
+              engineSockets: new Set(),
+              projectRootPath: monorepoSubdir,
+              worktreePath: undefined,
+            }),
+          );
+          assert.isTrue(Exit.isFailure(enclosingGitExit));
+
+          // External gitfile + commondir worktree project must refuse BOTH its gitdir and shared commondir.
+          const externalWt = path.join(root, "external-wt");
+          const externalGitdir = path.join(repo, ".git", "worktrees", "external-wt");
+          yield* fs.makeDirectory(externalWt, { recursive: true });
+          yield* fs.makeDirectory(externalGitdir, { recursive: true });
+          yield* fs.writeFileString(path.join(externalWt, ".git"), `gitdir: ${externalGitdir}\n`);
+          yield* fs.writeFileString(path.join(externalGitdir, "commondir"), "../..\n");
+          const extGitdirExit = yield* Effect.exit(
+            ContainerRuntime.validateSharedFoldersForContainer({
+              folders: [{ path: externalGitdir, mode: "ro" }],
+              platform: "darwin",
+              homeDir,
+              stateDir,
+              baseDir,
+              engineSockets: new Set(),
+              projectRootPath: externalWt,
+              worktreePath: undefined,
+            }),
+          );
+          assert.isTrue(Exit.isFailure(extGitdirExit));
+          const extCommonExit = yield* Effect.exit(
+            ContainerRuntime.validateSharedFoldersForContainer({
+              folders: [{ path: path.join(repo, ".git"), mode: "ro" }],
+              platform: "darwin",
+              homeDir,
+              stateDir,
+              baseDir,
+              engineSockets: new Set(),
+              projectRootPath: externalWt,
+              worktreePath: undefined,
+            }),
+          );
+          assert.isTrue(Exit.isFailure(extCommonExit));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.live(
+    "streamPackToContainerIndexPack interrupts cleanly on timeout when container index-pack hangs after EOF",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const { repo } = yield* makeTempGitRepo();
+          const headSha = yield* readGitStdout(repo, ["rev-parse", "HEAD"]);
+          let serverDestroyed = false;
+
+          const socket = yield* openSocketPair((serverSock) => {
+            serverSock.on("data", () => {});
+            serverSock.on("close", () => {
+              serverDestroyed = true;
+            });
+          });
+
+          const exit = yield* Effect.exit(
+            ContainerWorkspaceSeed.streamPackToContainerIndexPack({
+              spawner,
+              projectRootPath: repo,
+              baseCommit: headSha,
+              socket,
+              maxPackBytes: 10 * 1024 * 1024,
+              timeoutMs: 150,
+            }),
+          );
+
+          assert.isTrue(Exit.isFailure(exit));
+          if (Exit.isFailure(exit)) {
+            const squashed = Cause.squash(exit.cause);
+            expect(squashed).toMatchObject({
+              _tag: "ContainerOperationError",
+              operation: "seedWorkspace",
+            });
+            expect((squashed as { readonly detail: string }).detail).toContain("timed out");
+          }
+          expect(socket.destroyed || serverDestroyed).toBe(true);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

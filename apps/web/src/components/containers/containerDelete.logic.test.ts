@@ -17,6 +17,7 @@ import { resolveContainerApprovalChoices } from "../chat/containerApproval.logic
 import {
   aggregateContainerDeletePreviews,
   canLaunchLocalDockerEngine,
+  entryRequiresForceDelete,
   extractContainerDeleteStaleNotice,
   hasContainerThreadInCascade,
   isContainerDeleteStaleError,
@@ -273,6 +274,162 @@ describe("aggregateContainerDeletePreviews", () => {
     expect(state.entries[0]?.status).toBe("unavailable");
     expect(state.unavailableCount).toBe(1);
     expect(state.confirmations).toBeNull();
+  });
+
+  it("fails closed as unavailable when any volume-mode preservation count is null or confirmation is missing", () => {
+    const confirmation = makeConfirmation("tok-vol-null", [
+      { threadId: threadA, generation: 1, revision: 1 },
+    ]);
+    const nullCountState = aggregateContainerDeletePreviews([
+      {
+        key: previewKeyForThread(envLocal, threadA),
+        environmentId: envLocal,
+        machineLabel: "Studio",
+        outcome: {
+          ok: true,
+          result: {
+            affected: [
+              {
+                _tag: "ready",
+                threadId: threadA,
+                title: "Partial volume",
+                unimportedCommits: 0,
+                uncommittedFilesInVolume: 0,
+                ignoredFilesInVolume: null,
+                stashCount: 0,
+                tagCount: 0,
+                unresolvedRefCount: 0,
+                hasConflicts: false,
+                workspaceMode: "volume",
+                machineLabel: "Studio",
+                checkedAt: nowIso,
+              },
+            ],
+            totalUnimportedCommits: 0,
+            unavailableCount: 0,
+            confirmation,
+          },
+        },
+      },
+    ]);
+    expect(nullCountState.unavailableCount).toBe(1);
+    expect(nullCountState.confirmations).toBeNull();
+    expect(nullCountState.unavailableMachineLabels).toEqual(["Studio"]);
+    expect(nullCountState.previewError).not.toBeNull();
+    expect(needsContainerDeleteDialog(nullCountState)).toBe(true);
+    expect(resolveContainerDeleteDialogMode(nullCountState)).toBe("unavailable");
+
+    // Non-empty ready volume preview with confirmation: null also fails closed as unavailable.
+    const missingTokenState = aggregateContainerDeletePreviews([
+      {
+        key: previewKeyForThread(envLocal, threadA),
+        environmentId: envLocal,
+        machineLabel: "Studio",
+        outcome: {
+          ok: true,
+          result: {
+            affected: [
+              {
+                _tag: "ready",
+                threadId: threadA,
+                title: "Clean volume missing token",
+                unimportedCommits: 0,
+                uncommittedFilesInVolume: 0,
+                ignoredFilesInVolume: 0,
+                stashCount: 0,
+                tagCount: 0,
+                unresolvedRefCount: 0,
+                hasConflicts: false,
+                workspaceMode: "volume",
+                machineLabel: "Studio",
+                checkedAt: nowIso,
+              },
+            ],
+            totalUnimportedCommits: 0,
+            unavailableCount: 0,
+            confirmation: null,
+          },
+        },
+      },
+    ]);
+    expect(missingTokenState.unavailableCount).toBe(1);
+    expect(missingTokenState.confirmations).toBeNull();
+    expect(needsContainerDeleteDialog(missingTokenState)).toBe(true);
+    expect(resolveContainerDeleteDialogMode(missingTokenState)).toBe("unavailable");
+  });
+
+  it("isolates entryRequiresForceDelete between clean bind_worktree and dirty volume entries in mixed deletes", () => {
+    const bindToken = makeConfirmation("tok-bind-clean", [
+      { threadId: threadA, generation: 1, revision: 1 },
+    ]);
+    const volToken = makeConfirmation("tok-vol-dirty", [
+      { threadId: threadB, generation: 1, revision: 2 },
+    ]);
+    const mixed = aggregateContainerDeletePreviews([
+      {
+        key: previewKeyForThread(envLocal, threadA),
+        environmentId: envLocal,
+        machineLabel: "Studio",
+        outcome: {
+          ok: true,
+          result: {
+            affected: [
+              {
+                _tag: "ready",
+                threadId: threadA,
+                title: "Clean bind thread",
+                unimportedCommits: 0,
+                uncommittedFilesInVolume: null,
+                workspaceMode: "bind_worktree",
+                machineLabel: "Studio",
+                checkedAt: nowIso,
+              },
+            ],
+            totalUnimportedCommits: 0,
+            unavailableCount: 0,
+            confirmation: bindToken,
+          },
+        },
+      },
+      {
+        key: previewKeyForThread(envLocal, threadB),
+        environmentId: envLocal,
+        machineLabel: "Studio",
+        outcome: {
+          ok: true,
+          result: {
+            affected: [
+              {
+                _tag: "ready",
+                threadId: threadB,
+                title: "Dirty Inside Docker thread",
+                unimportedCommits: 0,
+                uncommittedFilesInVolume: 0,
+                ignoredFilesInVolume: 5,
+                stashCount: 0,
+                tagCount: 0,
+                unresolvedRefCount: 0,
+                hasConflicts: false,
+                workspaceMode: "volume",
+                machineLabel: "Studio",
+                checkedAt: nowIso,
+              },
+            ],
+            totalUnimportedCommits: 0,
+            unavailableCount: 0,
+            confirmation: volToken,
+          },
+        },
+      },
+    ]);
+
+    expect(mixed.hasVolumeWorkspace).toBe(true);
+    expect(needsContainerDeleteDialog(mixed)).toBe(true);
+    expect(resolveContainerDeleteDialogMode(mixed)).toBe("unimported");
+    const entryA = mixed.entries.find((entry) => entry.threadId === threadA)!;
+    const entryB = mixed.entries.find((entry) => entry.threadId === threadB)!;
+    expect(entryRequiresForceDelete(entryA)).toBe(false);
+    expect(entryRequiresForceDelete(entryB)).toBe(true);
   });
 });
 

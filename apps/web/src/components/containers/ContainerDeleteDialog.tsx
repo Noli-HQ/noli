@@ -315,6 +315,7 @@ export function ContainerDeleteDialog({
   const showVolumeInventory = !isUnavailable && hasNonCommitVolumeData(state);
   const allEntriesVolume =
     state.entries.length > 0 && state.entries.every((entry) => entry.workspaceMode === "volume");
+  const isMixedWorkspace = state.hasVolumeWorkspace && !allEntriesVolume;
 
   const importLabel =
     busy === "importing"
@@ -337,14 +338,23 @@ export function ContainerDeleteDialog({
     }
     if (mode === "ready") {
       if (request.kind === "thread") {
+        if (isMixedWorkspace) {
+          return gt`No unimported commits or workspace changes remain. Host files stay on ${{ machine: primaryMachineLabel }}, and Inside Docker workspaces are permanently deleted.`;
+        }
         return allEntriesVolume
           ? gt`No unimported commits or workspace changes remain. Deletes the container, its home folder, and its Inside Docker workspace.`
           : gt`No unimported commits remain. Deletes the container and its home folder. Host files stay on ${{ machine: primaryMachineLabel }}.`;
       }
       if (request.kind === "project") {
+        if (isMixedWorkspace) {
+          return gt`No unimported commits or workspace changes remain in this project's containers. Host files stay on their machines, and Inside Docker workspaces are permanently deleted.`;
+        }
         return allEntriesVolume
           ? gt`No unimported commits or workspace changes remain in this project's containers.`
           : gt`No unimported commits remain in this project's containers. Host files stay on their machines.`;
+      }
+      if (isMixedWorkspace) {
+        return gt`No unimported commits or workspace changes remain in the selected containers. Host files stay on their machines, and Inside Docker workspaces are permanently deleted.`;
       }
       return allEntriesVolume
         ? gt`No unimported commits or workspace changes remain in the selected containers.`
@@ -352,17 +362,36 @@ export function ContainerDeleteDialog({
     }
     if (state.totalUnimportedCommits === 0 && hasNonCommitVolumeData(state)) {
       if (request.kind === "thread") {
-        return gt`This container has changes stored only inside Docker. Deleting removes them permanently.`;
+        return isMixedWorkspace
+          ? gt`Affected containers have changes stored only inside Docker. Host files stay on ${{ machine: primaryMachineLabel }}, and Inside Docker workspaces are permanently deleted.`
+          : gt`This container has changes stored only inside Docker. Deleting removes them permanently.`;
       }
-      return gt`Affected containers have changes stored only inside Docker across ${plural(
-        { threads: affectedWithData.length },
-        {
-          one: part`${{ threads: affectedWithData.length }} thread`,
-          other: part`${{ threads: affectedWithData.length }} threads`,
-        },
-      )}. Deleting removes them permanently.`;
+      return isMixedWorkspace
+        ? gt`Affected containers have changes stored only inside Docker across ${plural(
+            { threads: affectedWithData.length },
+            {
+              one: part`${{ threads: affectedWithData.length }} thread`,
+              other: part`${{ threads: affectedWithData.length }} threads`,
+            },
+          )}. Host files stay on their machines, and Inside Docker workspaces are permanently deleted.`
+        : gt`Affected containers have changes stored only inside Docker across ${plural(
+            { threads: affectedWithData.length },
+            {
+              one: part`${{ threads: affectedWithData.length }} thread`,
+              other: part`${{ threads: affectedWithData.length }} threads`,
+            },
+          )}. Deleting removes them permanently.`;
     }
     if (request.kind === "thread") {
+      if (isMixedWorkspace) {
+        return gt`Affected containers have ${plural(
+          { count: state.totalUnimportedCommits },
+          {
+            one: part`${{ count: state.totalUnimportedCommits }} unimported commit`,
+            other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
+          },
+        )}. Host files stay on ${{ machine: primaryMachineLabel }}, and Inside Docker workspaces are permanently deleted.`;
+      }
       return allEntriesVolume
         ? gt`This container has ${plural(
             { count: state.totalUnimportedCommits },
@@ -378,6 +407,21 @@ export function ContainerDeleteDialog({
               other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
             },
           )}. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+    }
+    if (isMixedWorkspace) {
+      return gt`Affected containers have ${plural(
+        { commits: state.totalUnimportedCommits },
+        {
+          one: part`${{ commits: state.totalUnimportedCommits }} unimported commit`,
+          other: part`${{ commits: state.totalUnimportedCommits }} unimported commits`,
+        },
+      )} across ${plural(
+        { threads: affectedWithData.length },
+        {
+          one: part`${{ threads: affectedWithData.length }} thread`,
+          other: part`${{ threads: affectedWithData.length }} threads`,
+        },
+      )}. Host files stay on their machines, and Inside Docker workspaces are permanently deleted.`;
     }
     return allEntriesVolume
       ? gt`Affected containers have ${plural(
@@ -557,10 +601,14 @@ export function ContainerDeleteDialog({
 
           {!isUnavailable && hasUnimported && !canForceDelete ? (
             <p className="text-xs text-muted-foreground">
-              <T>
-                Deleting without importing requires terminal access to this machine. Import commits
-                first or cancel.
-              </T>
+              {state.totalUnimportedCommits > 0 ? (
+                <T>
+                  Deleting without importing requires terminal access to this machine. Import
+                  commits first or cancel.
+                </T>
+              ) : (
+                <T>Discarding container workspace data requires terminal access to this machine.</T>
+              )}
             </p>
           ) : null}
 

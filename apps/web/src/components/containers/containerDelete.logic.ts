@@ -100,6 +100,18 @@ export function entryHasPreservationData(entry: ContainerDeleteEntrySummary): bo
   );
 }
 
+/**
+ * True only when this specific thread requires `forceContainerDelete: true` to delete.
+ * Keeps bulk deletes isolated so a dirty volume sibling never forces Host worktree removal
+ * on a clean `bind_worktree` thread.
+ */
+export function entryRequiresForceDelete(entry: ContainerDeleteEntrySummary): boolean {
+  if (entry.status !== "ready") return false;
+  return entry.workspaceMode === "volume"
+    ? entryHasPreservationData(entry)
+    : entry.unimportedCommits > 0;
+}
+
 /** True when preview state holds any non-commit volume data that requires discard confirmation. */
 export function hasNonCommitVolumeData(state: ContainerDeletePreviewState): boolean {
   return (
@@ -228,6 +240,7 @@ export function needsContainerDeleteDialog(state: ContainerDeletePreviewState): 
   return (
     state.unavailableCount > 0 ||
     state.previewError !== null ||
+    (state.hasVolumeWorkspace && state.confirmations === null) ||
     state.totalUnimportedCommits > 0 ||
     hasNonCommitVolumeData(state)
   );
@@ -237,7 +250,13 @@ export function needsContainerDeleteDialog(state: ContainerDeletePreviewState): 
 export function resolveContainerDeleteDialogMode(
   state: ContainerDeletePreviewState,
 ): "unavailable" | "unimported" | "ready" {
-  if (state.unavailableCount > 0 || state.previewError !== null) return "unavailable";
+  if (
+    state.unavailableCount > 0 ||
+    state.previewError !== null ||
+    (state.hasVolumeWorkspace && state.confirmations === null)
+  ) {
+    return "unavailable";
+  }
   if (state.totalUnimportedCommits > 0 || hasNonCommitVolumeData(state)) {
     return "unimported";
   }
@@ -316,6 +335,16 @@ export function aggregateContainerDeletePreviews(
     const { result } = item.outcome;
     if (result.unavailableCount > 0 || result.confirmation === null) {
       allConfirmed = false;
+      if (
+        result.affected.length > 0 &&
+        result.confirmation === null &&
+        result.unavailableCount === 0
+      ) {
+        unavailableCount += 1;
+        unavailableMachines.add(item.machineLabel);
+        previewError =
+          previewError ?? "Container deletion could not be confirmed for all affected threads.";
+      }
     } else {
       confirmations.set(item.key, result.confirmation);
     }
@@ -323,6 +352,38 @@ export function aggregateContainerDeletePreviews(
     for (const affected of result.affected) {
       const entryKey = scopedThreadKey(scopeThreadRef(item.environmentId, affected.threadId));
       if (affected._tag === "ready") {
+        // Fail closed for volume-mode entries if any preservation count is explicitly null.
+        const volumeCountsIncomplete =
+          affected.workspaceMode === "volume" &&
+          (affected.uncommittedFilesInVolume === null ||
+            affected.ignoredFilesInVolume === null ||
+            affected.stashCount === null ||
+            affected.tagCount === null ||
+            affected.unresolvedRefCount === null);
+        if (volumeCountsIncomplete) {
+          allConfirmed = false;
+          unavailableMachines.add(affected.machineLabel);
+          previewError =
+            previewError ?? "Inside Docker workspace state could not be verified completely.";
+          entriesByThreadKey.set(entryKey, {
+            key: entryKey,
+            environmentId: item.environmentId,
+            threadId: affected.threadId,
+            title: affected.title,
+            machineLabel: affected.machineLabel,
+            workspaceMode: "volume",
+            status: "unavailable",
+            unimportedCommits: 0,
+            uncommittedFilesInVolume: 0,
+            ignoredFilesInVolume: 0,
+            stashCount: 0,
+            tagCount: 0,
+            unresolvedRefCount: 0,
+            hasConflicts: false,
+            unavailableDetail: "Inside Docker workspace state could not be verified completely.",
+          });
+          continue;
+        }
         const existing = entriesByThreadKey.get(entryKey);
         if (existing === undefined || existing.status !== "unavailable") {
           entriesByThreadKey.set(entryKey, {

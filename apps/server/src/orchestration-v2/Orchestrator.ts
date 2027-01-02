@@ -94,6 +94,7 @@ import {
   isRuntimeModeAbove,
   RuntimeMode,
 } from "@noli/contracts/providerPolicy";
+import { resolveProjectContainerPolicy } from "@noli/shared/containerPolicy";
 import {
   type ServerSettings as ServerSettingsValue,
   resolveProviderInstanceEnabledFor,
@@ -20744,8 +20745,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         // Forced container delete AND every volume-mode thread delete (even when clean, Addendum §4)
         // validate the server-issued confirmation token and refuse active runs across all affected
-        // threads under the deletion locks (Rule #1: zero Docker I/O).
-        let confirmedDigestsByThread: ReadonlyMap<ThreadId, string | null> = new Map();
+        // owning container rows under the deletion locks (Rule #1: zero Docker I/O).
+        let confirmedByThread: ReadonlyMap<
+          ThreadId,
+          ContainerReconciler.ValidatedDeleteConfirmationEntry
+        > = new Map();
         const allDeleteIds = [command.threadId, ...cascadeIds];
         const affectedContainerIds: Array<ThreadId> = [];
         const activeRunIds = new Set<ThreadId>();
@@ -20760,14 +20764,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: targetId, cause }),
               ),
             );
-          if (yield* isContainerThread(targetProjection.thread)) {
-            affectedContainerIds.push(targetId);
-            if (targetProjection.runs.length > 0) activeRunIds.add(targetId);
-            if (Option.isSome(containerStore)) {
-              const containerRec = yield* containerStore.value.get(targetId);
-              if (containerRec?.workspaceMode === "volume") {
+          const hasActiveRun = targetProjection.runs.length > 0;
+          if (hasActiveRun) {
+            activeRunIds.add(targetId);
+            if (targetProjection.thread.lineage.relationshipToParent === "subagent") {
+              activeRunIds.add(command.threadId);
+            }
+          }
+          const containerRec = Option.isSome(containerStore)
+            ? yield* containerStore.value.get(targetId)
+            : null;
+          if (containerRec !== null) {
+            if (
+              containerRec.executionTarget === "container" &&
+              containerRec.actualState !== "deleted"
+            ) {
+              affectedContainerIds.push(targetId);
+              const containerMeta = Option.isSome(containerStore)
+                ? yield* containerStore.value.getRuntimeMeta(targetId)
+                : null;
+              const policyWorkspaceMode = resolveProjectContainerPolicy(
+                settings.containerPolicy,
+                targetProjection.thread.projectId,
+              ).workspaceMode;
+              if (
+                containerRec.workspaceMode === "volume" ||
+                (ContainerStore.isUnboundContainerPlaceholder(containerRec, containerMeta) &&
+                  policyWorkspaceMode === "volume")
+              ) {
                 hasVolumeModeContainer = true;
               }
+            }
+          } else if (
+            targetProjection.thread.executionTarget === "container" &&
+            targetProjection.thread.lineage.relationshipToParent !== "subagent"
+          ) {
+            // Pre-registration race: thread_containers row not yet persisted; fail closed for volume mode.
+            affectedContainerIds.push(targetId);
+            const policyWorkspaceMode = resolveProjectContainerPolicy(
+              settings.containerPolicy,
+              targetProjection.thread.projectId,
+            ).workspaceMode;
+            if (policyWorkspaceMode === "volume" || targetProjection.thread.worktreePath === null) {
+              hasVolumeModeContainer = true;
             }
           }
         }
@@ -20783,7 +20822,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 "Container reconciler is unavailable; cannot validate container deletion confirmation.",
             });
           }
-          confirmedDigestsByThread = yield* containerReconciler.value
+          confirmedByThread = yield* containerReconciler.value
             .validateDeleteConfirmation({
               scope: "thread",
               targetId: command.threadId,
@@ -20793,17 +20832,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })
             .pipe(mapDispatchError(command));
         }
+        // Apply forceContainerDelete per thread so a dirty sibling volume thread never forces
+        // confined worktree deletion on a clean bind_worktree thread.
+        const buildChildDeleteCommand = (targetId: ThreadId, isRoot: boolean): typeof command => {
+          const confirmed = confirmedByThread.get(targetId);
+          const childForce =
+            command.forceContainerDelete === true && (confirmed?.requiresForce ?? true);
+          const { forceContainerDelete: _ignoredForce, ...base } = command;
+          return {
+            ...base,
+            ...(isRoot
+              ? {}
+              : {
+                  commandId: CommandId.make(`${command.commandId}:cascade:${targetId}`),
+                  threadId: targetId,
+                }),
+            ...(childForce ? { forceContainerDelete: true } : {}),
+          };
+        };
         // The dispatch wrapper holds each cascaded thread's lock, so none can commit after this plan.
         const plans = [
-          yield* planDeletion(command, confirmedDigestsByThread.get(command.threadId)),
+          yield* planDeletion(
+            buildChildDeleteCommand(command.threadId, true),
+            confirmedByThread.get(command.threadId)?.contentDigest,
+          ),
           ...(yield* Effect.forEach(cascadeIds, (threadId) =>
             planDeletion(
-              {
-                ...command,
-                commandId: CommandId.make(`${command.commandId}:cascade:${threadId}`),
-                threadId,
-              },
-              confirmedDigestsByThread.get(threadId),
+              buildChildDeleteCommand(threadId, false),
+              confirmedByThread.get(threadId)?.contentDigest,
             ),
           )),
         ];

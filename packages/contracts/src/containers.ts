@@ -300,6 +300,8 @@ export const ContainerOperationKind = Schema.Literals([
   "restart",
   "rebuild",
   "import_commits",
+  "retry_retention",
+  "discard_volumes",
   "grant_site",
   "revoke_grant",
   "fork_to_host",
@@ -400,6 +402,8 @@ export const ContainerDeleteConfirmationEntry = Schema.Struct({
   revision: NonNegativeInt,
   /** Canonical inspected content-state digest for volume-mode preservation verification. */
   contentDigest: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  /** Server-evaluated flag: true only when this specific thread had unsaved commits or volume changes. */
+  requiresForce: Schema.optionalKey(Schema.Boolean),
 });
 export type ContainerDeleteConfirmationEntry = typeof ContainerDeleteConfirmationEntry.Type;
 

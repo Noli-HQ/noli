@@ -462,6 +462,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     readonly pinnedImage: string;
     readonly workspaceMode?: ContainerWorkspaceMode | undefined;
     readonly workspaceVolume?: string | null | undefined;
+    readonly workspaceSeededAt?: string | null | undefined;
     readonly homeVolume: string;
     readonly claudeVolume: string;
     readonly codexVolume: string;
@@ -484,6 +485,15 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       return yield* new ContainerOperationError({
         operation: "prepareThreadVolumes",
         detail: `Volume workspace mode requires a named workspaceVolume for thread ${input.threadId}.`,
+      });
+    }
+    if (
+      isVolumeMode &&
+      (input.workspaceSeededAt === null || input.workspaceSeededAt === undefined)
+    ) {
+      return yield* new ContainerOperationError({
+        operation: "prepareThreadVolumes",
+        detail: `Inside Docker workspace for thread ${input.threadId} is not seeded yet; refusing to mount unseeded volumes.`,
       });
     }
     const volumeSpecs: ReadonlyArray<readonly [string, string]> = [
@@ -524,6 +534,12 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
         return yield* new ContainerOperationError({
           operation: "inspectThreadVolume",
           detail: `Docker returned HTTP ${existing.status} inspecting volume ${name}.`,
+        });
+      }
+      if (isVolumeMode && (role === "workspace" || role === "gitdir")) {
+        return yield* new ContainerOperationError({
+          operation: "inspectThreadVolume",
+          detail: `Required seeded volume ${name} does not exist on engine ${input.conn.info.id}; refusing to create an empty replacement volume.`,
         });
       }
       const created = yield* input.conn

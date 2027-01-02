@@ -385,6 +385,35 @@ const sameProjectPolicy = (
   );
 };
 
+export const NO_WORKSPACE_DATA_DIGEST = "no_workspace_data:v1";
+
+export interface ValidatedDeleteConfirmationEntry {
+  readonly contentDigest: string | null;
+  readonly requiresForce: boolean;
+}
+
+const hasNoOwnedVolumes = (
+  record: ContainerRecord,
+  meta: ContainerStore.ContainerRuntimeMeta | null,
+): boolean =>
+  record.containerId === null &&
+  record.homeVolume === null &&
+  record.gitdirVolume === null &&
+  (meta?.claudeVolume ?? null) === null &&
+  (meta?.codexVolume ?? null) === null &&
+  (meta?.opencodeVolume ?? null) === null &&
+  (meta?.antigravityVolume ?? null) === null &&
+  (meta?.workspaceVolume ?? null) === null;
+
+const hasNoVolumeWorkspaceData = (
+  record: ContainerRecord,
+  meta: ContainerStore.ContainerRuntimeMeta | null,
+): boolean =>
+  hasNoOwnedVolumes(record, meta) ||
+  (meta?.workContainerAdmitted !== true &&
+    record.containerId === null &&
+    (meta?.workspaceSeededAt ?? null) === null);
+
 interface IssuedDeleteConfirmation {
   readonly scope: "thread" | "project";
   readonly targetId: string;
@@ -520,7 +549,7 @@ export class ContainerReconciler extends Context.Service<
       readonly titlesById?: ReadonlyMap<ThreadId, string>;
       readonly machineLabel: string;
     }) => Effect.Effect<ContainerProjectDeletionPreviewResult, ContainerError>;
-    /** Fast local server validation of an opaque delete confirmation token (zero Docker I/O). Returns server-issued content digests by thread. */
+    /** Fast local server validation of an opaque delete confirmation token (zero Docker I/O). Returns server-issued content digests & per-thread force requirements. */
     readonly validateDeleteConfirmation: (input: {
       readonly scope: "thread" | "project";
       readonly targetId: string;
@@ -528,7 +557,7 @@ export class ContainerReconciler extends Context.Service<
       readonly confirmation: ContainerDeleteConfirmation | undefined;
       readonly activeRunThreadIds: ReadonlySet<ThreadId>;
     }) => Effect.Effect<
-      ReadonlyMap<ThreadId, string | null>,
+      ReadonlyMap<ThreadId, ValidatedDeleteConfirmationEntry>,
       ContainerDeleteConfirmationStaleError
     >;
     /** Per-child revalidation under a thread deletion lock during project deletion. */
@@ -537,7 +566,10 @@ export class ContainerReconciler extends Context.Service<
       readonly threadId: ThreadId;
       readonly confirmation: ContainerDeleteConfirmation | undefined;
       readonly hasActiveRun: boolean;
-    }) => Effect.Effect<void, ContainerDeleteConfirmationStaleError>;
+    }) => Effect.Effect<
+      ValidatedDeleteConfirmationEntry | null,
+      ContainerDeleteConfirmationStaleError
+    >;
     readonly listPendingCleanups: () => Effect.Effect<ContainerPendingCleanupsResult>;
     readonly importAndPurgeDeleted: (
       input: ContainerImportAndPurgeDeletedInput,
@@ -1180,19 +1212,23 @@ const make = Effect.gen(function* () {
       });
     }
     const existing = yield* store.get(input.threadId);
+    const existingMeta = existing !== null ? yield* store.getRuntimeMeta(input.threadId) : null;
     if (existing !== null && isTerminalDeleted(existing)) {
       return yield* new ContainerConfinementError({
         code: "container_still_present",
         reason: `Could not initialize Inside Docker workspace for thread ${input.threadId} because its container row is already deleted.`,
       });
     }
-    if (existing !== null && existing.workspaceMode !== "volume") {
+    if (
+      existing !== null &&
+      existing.workspaceMode !== "volume" &&
+      !ContainerStore.isUnboundContainerPlaceholder(existing, existingMeta)
+    ) {
       return yield* new ContainerConfinementError({
         code: "local_workspace_unsupported",
         reason: `Thread ${input.threadId} already uses workspace mode ${existing.workspaceMode} and cannot switch to Inside Docker volume mode.`,
       });
     }
-    const existingMeta = yield* store.getRuntimeMeta(input.threadId);
     const settings = yield* readServerSettings();
     const effectivePolicy = resolveEffectiveContainerPolicy({
       policy: settings.containerPolicy,
@@ -1578,6 +1614,7 @@ const make = Effect.gen(function* () {
           workspaceMode: "volume",
           worktreePath: null,
           workspaceVolume: seeded.workspaceVolume,
+          workspaceSeededAt: seeded.workspaceSeededAt,
           projectRootPath: record.projectRootPath,
           expectedEngineId: seeded.engineId,
           hostGitPointerFile: seeded.hostGitPointerFile,
@@ -1651,6 +1688,7 @@ const make = Effect.gen(function* () {
           ? (created.workspaceVolume ?? runtimeMeta?.workspaceVolume ?? null)
           : null,
         workspaceSeededAt: isVolumeMode ? resolvedWorkspaceSeededAt : null,
+        workContainerAdmitted: true,
         gitdirVolume: created.gitdirVolume,
         volumeLayout: created.volumeLayout,
         gitdirSeededAt: created.gitdirSeededAt,
@@ -2111,6 +2149,7 @@ const make = Effect.gen(function* () {
             .countUnimportedCommits({
               ...gitInput,
               baseCommit: record.baseCommit!,
+              workspaceMode: record.workspaceMode,
             })
             .pipe(
               Effect.catch((err) =>
@@ -2239,11 +2278,15 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const cleanupThreadHostAuxFiles = Effect.fnUntraced(function* (record: ContainerRecord) {
+  const cleanupThreadHostAuxFiles = Effect.fnUntraced(function* (
+    record: ContainerRecord,
+    options?: { readonly keepBaseRef?: boolean },
+  ) {
     const threadId = record.threadId;
     yield* git.cleanupIsolation({
       threadId,
       projectRootPath: record.projectRootPath,
+      keepBaseRef: options?.keepBaseRef,
     });
     if (Option.isSome(overlays)) {
       yield* overlays.value.removeThreadOverlays(threadId).pipe(Effect.ignore);
@@ -2268,11 +2311,13 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     forceArg: boolean,
     expectedContentDigest?: string | null,
+    options?: { readonly ignorePersistedForce?: boolean },
   ) {
     const record = yield* store.get(threadId);
     if (record === null || record.executionTarget !== "container") return;
     if (record.actualState === "deleted" || record.desiredState !== "deleted") return;
-    const force = forceArg || record.forceDelete;
+    const force =
+      options?.ignorePersistedForce === true ? forceArg : forceArg || record.forceDelete;
     const isVolumeMode = record.workspaceMode === "volume";
     // Close live preview tunnels/contexts immediately even if Docker is currently unreachable.
     yield* closeThreadPreviews(threadId);
@@ -2291,11 +2336,20 @@ const make = Effect.gen(function* () {
         Effect.catch((err) => Effect.succeed(err)),
       );
       if (engineErr !== null) {
-        yield* store.updateState(threadId, {
-          deleteBlockedReason: force && !isVolumeMode ? null : errorDetail(engineErr),
-          lastError: errorDetail(engineErr),
-          updatedAt: yield* nowIso,
-        });
+        const ts = yield* nowIso;
+        if (isVolumeMode) {
+          yield* store.blockDeleteOnDrift(threadId, errorDetail(engineErr), ts);
+        } else {
+          yield* store.updateState(threadId, {
+            deleteBlockedReason: force ? null : errorDetail(engineErr),
+            lastError: errorDetail(engineErr),
+            updatedAt: ts,
+          });
+        }
+        const latestBlocked = yield* store.get(threadId);
+        if (latestBlocked !== null) {
+          yield* publishThreadUpdate(threadId, { type: "update", record: latestBlocked });
+        }
         yield* publishEngineStatusNow().pipe(Effect.ignore);
         return yield* engineErr;
       }
@@ -2319,11 +2373,20 @@ const make = Effect.gen(function* () {
       );
       if (stopErr !== null) {
         if (!force || isVolumeMode) {
-          yield* store.updateState(threadId, {
-            deleteBlockedReason: errorDetail(stopErr),
-            lastError: errorDetail(stopErr),
-            updatedAt: yield* nowIso,
-          });
+          const ts = yield* nowIso;
+          if (isVolumeMode) {
+            yield* store.blockDeleteOnDrift(threadId, errorDetail(stopErr), ts);
+          } else {
+            yield* store.updateState(threadId, {
+              deleteBlockedReason: errorDetail(stopErr),
+              lastError: errorDetail(stopErr),
+              updatedAt: ts,
+            });
+          }
+          const latestBlocked = yield* store.get(threadId);
+          if (latestBlocked !== null) {
+            yield* publishThreadUpdate(threadId, { type: "update", record: latestBlocked });
+          }
           yield* publishEngineStatusNow().pipe(Effect.ignore);
           return yield* stopErr;
         }
@@ -2358,12 +2421,18 @@ const make = Effect.gen(function* () {
         });
       });
 
-      const hasVolumeDataToInspect =
-        preMeta?.workspaceSeededAt !== null &&
-        preMeta?.workspaceSeededAt !== undefined &&
-        record.baseCommit !== null;
+      // Only skip workspace inspection when durable state proves zero workspace data exists
+      // (retention-purged with all volumes NULL, or never-admitted failed initial seed with
+      // matching sentinel digest). Any uncertain/exposed state must inspect and fail closed.
+      const noOwnedVolumes = hasNoOwnedVolumes(record, preMeta);
+      const safeUnadmittedSeed =
+        !noOwnedVolumes &&
+        hasNoVolumeWorkspaceData(record, preMeta) &&
+        (expectedContentDigest === undefined ||
+          expectedContentDigest === null ||
+          expectedContentDigest === NO_WORKSPACE_DATA_DIGEST);
 
-      if (hasVolumeDataToInspect) {
+      if (!noOwnedVolumes && !safeUnadmittedSeed) {
         if (Option.isNone(workspaceInspection)) {
           return yield* preserveVolumeOnBlock(
             "Cannot inspect Inside Docker workspace before deletion because inspection is unavailable. Volumes preserved.",
@@ -2536,10 +2605,17 @@ const make = Effect.gen(function* () {
     record: ContainerRecord,
     meta: ContainerStore.ContainerRuntimeMeta | null,
     force: boolean,
+    expectedDesiredRevision: number,
   ) {
     const threadId = record.threadId;
+    // Atomically re-verify desired_state = 'absent' and unchanged desired_revision after slow
+    // inspection/import so a concurrent reopen/unarchive never loses its volumes (Rule #3).
+    const claimTs = yield* nowIso;
+    const claimed = yield* store.claimRetentionPurge(threadId, expectedDesiredRevision, claimTs);
+    if (!claimed) return false;
     yield* purgeOwnedResourcesForRecord(record, meta, force);
-    yield* cleanupThreadHostAuxFiles(record);
+    // Keep refs/noli/bases/<slug> pinned across retention purge so reopening the thread can re-seed cleanly.
+    yield* cleanupThreadHostAuxFiles(record, { keepBaseRef: true });
     const ts = yield* nowIso;
     yield* store.updateState(threadId, {
       containerId: null,
@@ -2551,6 +2627,7 @@ const make = Effect.gen(function* () {
       antigravityVolume: null,
       workspaceVolume: null,
       workspaceSeededAt: null,
+      workContainerAdmitted: false,
       gitdirVolume: null,
       gitdirSeededAt: null,
       uncommittedFiles: null,
@@ -2572,6 +2649,7 @@ const make = Effect.gen(function* () {
       });
     }
     yield* publishEngineStatusNow().pipe(Effect.ignore);
+    return true;
   });
 
   const parkRetentionBlocked = Effect.fnUntraced(function* (
@@ -2625,6 +2703,7 @@ const make = Effect.gen(function* () {
       });
       return;
     }
+    const expectedDesiredRevision = record.desiredRevision;
     const meta = yield* store.getRuntimeMeta(threadId);
     const hasOwnedVolumes =
       record.homeVolume !== null ||
@@ -2710,7 +2789,12 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const purgeErr = yield* finalizeRetentionPurge(record, meta, false).pipe(
+    const purgeErr = yield* finalizeRetentionPurge(
+      record,
+      meta,
+      false,
+      expectedDesiredRevision,
+    ).pipe(
       Effect.as(null),
       Effect.catch((err) => Effect.succeed(err)),
     );
@@ -2736,6 +2820,7 @@ const make = Effect.gen(function* () {
         detail: `Thread ${threadId} is no longer archived and cannot discard retention volumes.`,
       });
     }
+    const expectedDesiredRevision = record.desiredRevision;
     yield* runtime.connectEngine(record.engineId);
     const meta = yield* store.getRuntimeMeta(threadId);
     if (record.workspaceMode === "volume") {
@@ -2769,7 +2854,13 @@ const make = Effect.gen(function* () {
         });
       }
     }
-    yield* finalizeRetentionPurge(record, meta, true);
+    const purged = yield* finalizeRetentionPurge(record, meta, true, expectedDesiredRevision);
+    if (!purged) {
+      return yield* new ContainerOperationError({
+        operation: "importAndPurgeDeleted",
+        detail: `Thread ${threadId} changed state before archived volumes were discarded; volumes preserved.`,
+      });
+    }
   });
 
   // Decision D4 & Rule #6: indexed deadline retention worker. Queries ONLY the single next
@@ -2777,7 +2868,19 @@ const make = Effect.gen(function* () {
   // and never periodically reinspects `retention_blocked` rows (`purge_after IS NULL`).
   const retentionLoop: Effect.Effect<void> = Effect.gen(function* () {
     while (true) {
-      const nextDue = yield* store.nextDueRetention().pipe(Effect.orElseSucceed(() => null));
+      const nextDueResult = yield* store.nextDueRetention().pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Retention deadline lookup failed; backing off.", { cause }).pipe(
+            Effect.andThen(Effect.sleep(Duration.seconds(5))),
+            Effect.as({ ok: false as const }),
+          ),
+        ),
+      );
+      if (!nextDueResult.ok) {
+        continue;
+      }
+      const nextDue = nextDueResult.value;
       if (nextDue === null) {
         yield* Queue.take(retentionWake);
         continue;
@@ -2979,7 +3082,8 @@ const make = Effect.gen(function* () {
   ) {
     const existing = yield* store.get(threadId);
     if (existing === null || existing.executionTarget !== "container") return;
-    const accepted = yield* store.setDesiredState(threadId, desiredState, yield* nowIso, {
+    const now = yield* nowIso;
+    const accepted = yield* store.setDesiredState(threadId, desiredState, now, {
       expectedDesiredRevision: options?.expectedDesiredRevision,
     });
     if (!accepted) {
@@ -2991,6 +3095,15 @@ const make = Effect.gen(function* () {
       ) {
         return;
       }
+    }
+    // Clear any archived retention deadline or pause banner whenever leaving archived state.
+    if (desiredState !== "absent") {
+      yield* store.updateState(threadId, {
+        purgeAfter: null,
+        retentionBlockedReason: null,
+        updatedAt: now,
+      });
+      yield* wakeRetentionWorker();
     }
     yield* reconcileLatestForThread(threadId);
   });
@@ -3255,7 +3368,16 @@ const make = Effect.gen(function* () {
             const resolvedRetention = resolveProjectSettings(nextSettings, row.record.projectId)
               .settings.containerPreferences.archivedRetention;
             const dur = retentionDurationFor(resolvedRetention);
-            const baseMs = Date.parse(row.record.updatedAt);
+            // Anchor deadlines to the thread's stable archivedAt so policy toggles never reset the clock.
+            const archivedThread = Option.isSome(projectionStore)
+              ? yield* projectionStore.value
+                  .findThread(row.record.threadId)
+                  .pipe(Effect.orElseSucceed(() => null))
+              : null;
+            const baseMs =
+              archivedThread?.archivedAt != null
+                ? DateTime.toEpochMillis(archivedThread.archivedAt)
+                : Date.parse(row.record.updatedAt);
             const baseTime = Number.isNaN(baseMs) ? now : DateTime.makeUnsafe(baseMs);
             const desiredPurgeAfter =
               dur !== null ? DateTime.formatIso(DateTime.addDuration(baseTime, dur)) : null;
@@ -3755,24 +3877,56 @@ const make = Effect.gen(function* () {
             if (fresh.status === "inspected") {
               const currentMeta = yield* store.getRuntimeMeta(input.threadId);
               const nowClean = ContainerWorkspaceInspection.isWorkspaceCleanForPurge(fresh.counts);
-              const nextBlocked =
-                currentMeta?.retentionBlockedReason != null && nowClean
-                  ? null
-                  : (currentMeta?.retentionBlockedReason ?? null);
+              const clearingRetentionBlock =
+                currentMeta?.retentionBlockedReason != null && nowClean;
+              const nextBlocked = clearingRetentionBlock
+                ? null
+                : (currentMeta?.retentionBlockedReason ?? null);
+              let nextPurgeAfter = currentMeta?.purgeAfter ?? null;
+              if (clearingRetentionBlock && current.desiredState === "absent") {
+                const settings = yield* readServerSettings();
+                const resolvedRetention = resolveProjectSettings(settings, current.projectId)
+                  .settings.containerPreferences.archivedRetention;
+                const dur = retentionDurationFor(resolvedRetention);
+                if (dur === null) {
+                  nextPurgeAfter = null;
+                } else {
+                  const nowDt = yield* DateTime.now;
+                  const archivedThread = Option.isSome(projectionStore)
+                    ? yield* projectionStore.value
+                        .findThread(input.threadId)
+                        .pipe(Effect.orElseSucceed(() => null))
+                    : null;
+                  const baseMs =
+                    archivedThread?.archivedAt != null
+                      ? DateTime.toEpochMillis(archivedThread.archivedAt)
+                      : DateTime.toEpochMillis(nowDt);
+                  const deadlineDt = DateTime.addDuration(DateTime.makeUnsafe(baseMs), dur);
+                  nextPurgeAfter = DateTime.formatIso(
+                    DateTime.toEpochMillis(deadlineDt) <= DateTime.toEpochMillis(nowDt)
+                      ? nowDt
+                      : deadlineDt,
+                  );
+                }
+              }
               yield* store.updateState(input.threadId, {
                 uncommittedFiles:
                   current.workspaceMode === "volume" ? fresh.counts.uncommitted : null,
-                ...(currentMeta?.retentionBlockedReason != null && nowClean
-                  ? { retentionBlockedReason: null }
+                ...(clearingRetentionBlock
+                  ? { retentionBlockedReason: null, purgeAfter: nextPurgeAfter }
                   : {}),
                 updatedAt: yield* nowIso,
               });
+              if (clearingRetentionBlock && nextPurgeAfter !== null) {
+                yield* wakeRetentionWorker();
+              }
               yield* publishThreadUpdate(input.threadId, {
                 type: "update",
                 unimportedCommits: fresh.counts.unimportedCommits,
                 uncommittedFiles:
                   current.workspaceMode === "volume" ? fresh.counts.uncommitted : null,
                 retentionBlockedReason: nextBlocked,
+                ...(clearingRetentionBlock ? { purgeAfter: nextPurgeAfter } : {}),
               });
               return;
             }
@@ -4671,6 +4825,34 @@ const make = Effect.gen(function* () {
       const title = input.titlesById.get(rec.threadId) ?? rec.threadId;
       if (rec.workspaceMode === "volume") {
         // Preview is strictly read-only and side-effect-free (never fences writers, Addendum §4).
+        const recMeta = yield* store.getRuntimeMeta(rec.threadId);
+        // When durable state proves zero workspace data exists (retention-purged or never-admitted
+        // failed initial seed), allow deletion via the sentinel digest so users aren't trapped.
+        if (hasNoVolumeWorkspaceData(rec, recMeta)) {
+          affected.push({
+            _tag: "ready",
+            threadId: rec.threadId,
+            title,
+            unimportedCommits: 0,
+            uncommittedFilesInVolume: 0,
+            ignoredFilesInVolume: 0,
+            stashCount: 0,
+            tagCount: 0,
+            unresolvedRefCount: 0,
+            hasConflicts: false,
+            workspaceMode: rec.workspaceMode,
+            machineLabel: input.machineLabel,
+            checkedAt: yield* nowIso,
+          });
+          confirmationEntries.push({
+            threadId: rec.threadId,
+            generation: rec.generation,
+            revision: rec.revision,
+            contentDigest: NO_WORKSPACE_DATA_DIGEST,
+            requiresForce: false,
+          });
+          continue;
+        }
         if (Option.isNone(workspaceInspection)) {
           unavailableCount += 1;
           affected.push({
@@ -4706,6 +4888,7 @@ const make = Effect.gen(function* () {
             generation: rec.generation,
             revision: rec.revision,
             contentDigest: inspected.contentDigest,
+            requiresForce: !ContainerWorkspaceInspection.isWorkspaceCleanForPurge(inspected.counts),
           });
         } else {
           unavailableCount += 1;
@@ -4744,6 +4927,7 @@ const make = Effect.gen(function* () {
           threadId: rec.threadId,
           generation: rec.generation,
           revision: rec.revision,
+          requiresForce: counted.count > 0,
         });
       } else {
         unavailableCount += 1;
@@ -4862,7 +5046,20 @@ const make = Effect.gen(function* () {
       readonly titlesById?: ReadonlyMap<ThreadId, string>;
       readonly machineLabel: string;
     }): Effect.fn.Return<ContainerProjectDeletionPreviewResult, ContainerError> {
-      const records = yield* store.listByProject(input.projectId);
+      const rawRecords = yield* store.listByProject(input.projectId);
+      let records: ReadonlyArray<ContainerRecord> = rawRecords;
+      if (Option.isSome(projectionStore)) {
+        const liveRecords: Array<ContainerRecord> = [];
+        for (const rec of rawRecords) {
+          const thread = yield* projectionStore.value
+            .findThread(rec.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (thread !== null && thread.deletedAt === null) {
+            liveRecords.push(rec);
+          }
+        }
+        records = liveRecords;
+      }
       const titlesById = yield* resolveTitlesById(
         records.map((r) => r.threadId),
         input.titlesById,
@@ -4930,7 +5127,7 @@ const make = Effect.gen(function* () {
           reason: "Affected container threads changed since preview. Review deletion again.",
         });
       }
-      const digestsByThread = new Map<ThreadId, string | null>();
+      const validatedByThread = new Map<ThreadId, ValidatedDeleteConfirmationEntry>();
       for (const id of expectedSet) {
         const expected = tokenEntriesByThread.get(id);
         if (expected === undefined) {
@@ -4948,6 +5145,7 @@ const make = Effect.gen(function* () {
             reason: `Container state for thread ${id} changed since preview. Review deletion again.`,
           });
         }
+        const requiresForce = expected.requiresForce ?? true;
         if (current.workspaceMode === "volume") {
           const digest = expected.contentDigest ?? null;
           if (digest === null || digest.length === 0) {
@@ -4955,12 +5153,15 @@ const make = Effect.gen(function* () {
               reason: `Inside Docker thread ${id} confirmation is missing an authoritative workspace digest. Preview deletion again.`,
             });
           }
-          digestsByThread.set(id, digest);
+          validatedByThread.set(id, { contentDigest: digest, requiresForce });
         } else {
-          digestsByThread.set(id, expected.contentDigest ?? null);
+          validatedByThread.set(id, {
+            contentDigest: expected.contentDigest ?? null,
+            requiresForce,
+          });
         }
       }
-      return digestsByThread;
+      return validatedByThread;
     },
   );
 
@@ -4997,7 +5198,7 @@ const make = Effect.gen(function* () {
         (entry) => entry.threadId === input.threadId,
       );
       const current = yield* store.get(input.threadId);
-      if (current === null || current.actualState === "deleted") return;
+      if (current === null || current.actualState === "deleted") return null;
       if (
         expected === undefined ||
         current.generation !== expected.generation ||
@@ -5011,6 +5212,10 @@ const make = Effect.gen(function* () {
           reason: `Container state for thread ${input.threadId} changed under deletion lock.`,
         });
       }
+      return {
+        contentDigest: expected.contentDigest ?? null,
+        requiresForce: expected.requiresForce ?? true,
+      } satisfies ValidatedDeleteConfirmationEntry;
     },
   );
 
@@ -5089,29 +5294,51 @@ const make = Effect.gen(function* () {
       return yield* runBackgroundOperation({
         threadId: input.threadId,
         commandId: input.commandId,
-        kind: "import_commits",
+        kind: "retry_retention",
         work: runSingleFlight(
           input.threadId,
-          processRetentionDueSingleFlight(input.threadId, { explicitImport: false }),
+          Effect.gen(function* () {
+            const latest = yield* store.get(input.threadId);
+            if (latest === null || latest.desiredState !== "absent") return;
+            const settings = yield* readServerSettings();
+            const resolvedRetention = resolveProjectSettings(settings, latest.projectId).settings
+              .containerPreferences.archivedRetention;
+            // If retention policy is now "keep", clear the pause banner and preserve volumes.
+            if (resolvedRetention === "keep") {
+              yield* store.updateState(input.threadId, {
+                retentionBlockedReason: null,
+                purgeAfter: null,
+                updatedAt: yield* nowIso,
+              });
+              yield* publishThreadUpdate(input.threadId, {
+                type: "update",
+                retentionBlockedReason: null,
+                purgeAfter: null,
+              });
+              yield* wakeRetentionWorker();
+              return;
+            }
+            yield* processRetentionDueSingleFlight(input.threadId, { explicitImport: false });
+          }),
         ),
       });
     }
     if (input.mode === "discard") {
-      const confirmedDigests = yield* validateDeleteConfirmation({
+      const confirmed = yield* validateDeleteConfirmation({
         scope: "thread",
         targetId: input.threadId,
         affectedThreadIds: [input.threadId],
         confirmation: input.confirmation,
         activeRunThreadIds: new Set(),
       });
-      const expectedDigest = confirmedDigests.get(input.threadId) ?? null;
+      const expectedDigest = confirmed.get(input.threadId)?.contentDigest ?? null;
       if (isPendingDeleted) {
         // Persist force_delete = 1 directly even though desired_state is already 'deleted' (Addendum #3).
         yield* store.markForceDelete(input.threadId, yield* nowIso);
         return yield* runBackgroundOperation({
           threadId: input.threadId,
           commandId: input.commandId,
-          kind: "import_commits",
+          kind: "discard_volumes",
           work: runSingleFlight(
             input.threadId,
             reconcileDeletedSingleFlight(input.threadId, true, expectedDigest),
@@ -5121,7 +5348,7 @@ const make = Effect.gen(function* () {
       return yield* runBackgroundOperation({
         threadId: input.threadId,
         commandId: input.commandId,
-        kind: "import_commits",
+        kind: "discard_volumes",
         work: runSingleFlight(
           input.threadId,
           purgeRetentionDiscardedSingleFlight(input.threadId, expectedDigest),
@@ -5143,7 +5370,12 @@ const make = Effect.gen(function* () {
       threadId: input.threadId,
       commandId: input.commandId,
       kind: "import_commits",
-      work: runSingleFlight(input.threadId, reconcileDeletedSingleFlight(input.threadId, false)),
+      work: runSingleFlight(
+        input.threadId,
+        reconcileDeletedSingleFlight(input.threadId, false, undefined, {
+          ignorePersistedForce: true,
+        }),
+      ),
     });
   });
 

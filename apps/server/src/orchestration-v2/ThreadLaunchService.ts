@@ -929,14 +929,22 @@ const make = Effect.gen(function* () {
         isContainerTarget && Option.isSome(containerStore)
           ? yield* containerStore.value.get(threadId)
           : null;
+      const existingContainerMeta =
+        existingContainerRow !== null && Option.isSome(containerStore)
+          ? yield* containerStore.value.getRuntimeMeta(threadId)
+          : null;
+      // Treat an unbound placeholder row inserted on thread.created as undecided so project
+      // policy workspaceMode = "volume" is honored during real thread launches.
       const resolvedContainerWorkspaceMode = isContainerTarget
-        ? (existingContainerRow?.workspaceMode ??
-          resolveProjectContainerPolicy(
-            (yield* serverSettings.getSettings.pipe(
-              Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
-            )).containerPolicy,
-            input.projectId,
-          ).workspaceMode)
+        ? existingContainerRow !== null &&
+          !ContainerStore.isUnboundContainerPlaceholder(existingContainerRow, existingContainerMeta)
+          ? existingContainerRow.workspaceMode
+          : resolveProjectContainerPolicy(
+              (yield* serverSettings.getSettings.pipe(
+                Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+              )).containerPolicy,
+              input.projectId,
+            ).workspaceMode
         : "bind_worktree";
       const isVolumeWorkspaceMode =
         isContainerTarget && resolvedContainerWorkspaceMode === "volume";
@@ -1018,7 +1026,7 @@ const make = Effect.gen(function* () {
         // Closed once the worktree exists: the setup script this waits for can run for minutes.
         const checkoutScope = yield* Scope.fork(yield* Effect.scope);
         const preparedCheckout =
-          remote !== null && taskPlan === null
+          remote !== null && taskPlan === null && !isVolumeWorkspaceMode
             ? yield* git
                 .prepareWorktreeCheckout(project.workspaceRoot, requestedBaseRef)
                 .pipe(Scope.provide(checkoutScope))
@@ -1094,7 +1102,6 @@ const make = Effect.gen(function* () {
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
         if (isVolumeWorkspaceMode) {
           yield* Scope.close(checkoutScope, Exit.void);
-          yield* setupTracker.markUncancellable(threadId);
           if (Option.isNone(containerReconciler)) {
             return yield* mapError(
               input,
@@ -1108,15 +1115,17 @@ const make = Effect.gen(function* () {
               }),
             );
           }
+          // Keep seeding cancellable until registerVolumeThread completes; normalize "-" to "@{-1}".
           yield* containerReconciler.value
             .registerVolumeThread({
               threadId,
               projectId: input.projectId,
               projectRootPath: project.workspaceRoot,
-              baseRef: startRef,
+              baseRef: startRef === "-" ? "@{-1}" : startRef,
               threadBranch: branch,
             })
             .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          yield* setupTracker.markUncancellable(threadId);
           worktreePath = null;
           yield* setupTracker.update(threadId, (snapshot) => ({
             ...snapshot,

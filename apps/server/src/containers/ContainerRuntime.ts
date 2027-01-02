@@ -153,6 +153,7 @@ export interface CreateThreadContainerInput {
   readonly workspaceMode?: ContainerWorkspaceMode | undefined;
   readonly worktreePath: string | null;
   readonly workspaceVolume?: string | null | undefined;
+  readonly workspaceSeededAt?: string | null | undefined;
   readonly projectRootPath?: string | undefined;
   readonly expectedEngineId?: ExpectedContainerEngine;
   readonly hostGitPointerFile: string;
@@ -324,26 +325,44 @@ export const validateSharedFoldersForContainer = Effect.fn(
     }
   };
   const resolveProjectGitDir = async (repoRoot: string): Promise<ReadonlyArray<string>> => {
-    const dotGit = NodePath.join(repoRoot, ".git");
-    const found: Array<string> = [await resolveReal(dotGit)];
-    try {
-      const content = await NodeFSP.readFile(dotGit, "utf8");
-      const target = parseGitfileTarget(content);
-      if (target !== undefined) {
-        const resolvedTarget = await resolveReal(NodePath.resolve(repoRoot, target));
-        found.push(resolvedTarget);
-        const commondir = await NodeFSP.readFile(
-          NodePath.join(resolvedTarget, "commondir"),
-          "utf8",
-        ).catch(() => null);
-        if (commondir !== null && commondir.trim().length > 0) {
-          found.push(await resolveReal(NodePath.resolve(resolvedTarget, commondir.trim())));
+    const found = new Set<string>([await resolveReal(NodePath.join(repoRoot, ".git"))]);
+    let current = repoRoot;
+    for (;;) {
+      const dotGit = NodePath.join(current, ".git");
+      const stat = await NodeFSP.lstat(dotGit).catch(() => null);
+      if (stat !== null) {
+        const resolvedDotGit = await resolveReal(dotGit);
+        found.add(resolvedDotGit);
+        if (stat.isFile()) {
+          const content = await NodeFSP.readFile(dotGit, "utf8").catch(() => null);
+          const target = content === null ? undefined : parseGitfileTarget(content);
+          if (target !== undefined) {
+            const resolvedTarget = await resolveReal(NodePath.resolve(current, target));
+            found.add(resolvedTarget);
+            const commondir = await NodeFSP.readFile(
+              NodePath.join(resolvedTarget, "commondir"),
+              "utf8",
+            ).catch(() => null);
+            if (commondir !== null && commondir.trim().length > 0) {
+              found.add(await resolveReal(NodePath.resolve(resolvedTarget, commondir.trim())));
+            }
+          }
+        } else if (stat.isDirectory()) {
+          const commondir = await NodeFSP.readFile(
+            NodePath.join(resolvedDotGit, "commondir"),
+            "utf8",
+          ).catch(() => null);
+          if (commondir !== null && commondir.trim().length > 0) {
+            found.add(await resolveReal(NodePath.resolve(resolvedDotGit, commondir.trim())));
+          }
         }
+        break;
       }
-    } catch {
-      // Directory `.git` or missing; dotGit path itself is already included.
+      const parent = NodePath.dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
-    return found;
+    return [...found];
   };
   const homeReal = yield* Effect.promise(() => resolveReal(input.homeDir));
   const homes = new Set([NodePath.resolve(input.homeDir), homeReal]);
@@ -499,6 +518,7 @@ export type ContainerInspectOrphanRole =
   | "pool-c-inspect"
   | "workspace-inspect"
   | "workspace-seed"
+  | "seed-chown"
   | "volume-inspect";
 
 export const isInspectOrphanRole = (role: string): role is ContainerInspectOrphanRole =>
@@ -506,6 +526,7 @@ export const isInspectOrphanRole = (role: string): role is ContainerInspectOrpha
   role === "pool-c-inspect" ||
   role === "workspace-inspect" ||
   role === "workspace-seed" ||
+  role === "seed-chown" ||
   role === "volume-inspect";
 
 export class ContainerRuntime extends Context.Service<
@@ -1112,7 +1133,10 @@ const make = Effect.gen(function* () {
       conn: DockerEngine.DockerConnection,
       containerName: string,
       threadId: ThreadId,
-      expectedManaged: "thread-container" | ContainerInspectOrphanRole,
+      expectedManaged:
+        | "thread-container"
+        | ContainerInspectOrphanRole
+        | ReadonlyArray<ContainerInspectOrphanRole>,
     ) {
       const inspected = yield* conn.send(
         "inspectOrphanContainer",
@@ -1123,7 +1147,12 @@ const make = Effect.gen(function* () {
       if (inspected.status !== 200) return false;
       const labels = record(record(record(inspected.body).Config).Labels);
       const labelThread = labels["codes.noli.runtime-thread"] ?? labels["noli.thread_id"];
-      if (labels["noli.managed"] !== expectedManaged || labelThread !== threadId) {
+      const managedValue = labels["noli.managed"];
+      const matchesManaged = Array.isArray(expectedManaged)
+        ? typeof managedValue === "string" &&
+          (expectedManaged as ReadonlyArray<string>).includes(managedValue)
+        : managedValue === expectedManaged;
+      if (!matchesManaged || labelThread !== threadId) {
         return false;
       }
       const deleted = yield* conn.send(
@@ -1260,6 +1289,7 @@ const make = Effect.gen(function* () {
           pinnedImage: DEFAULT_CONTAINER_IMAGE,
           workspaceMode,
           workspaceVolume,
+          workspaceSeededAt: input.workspaceSeededAt ?? null,
           homeVolume,
           claudeVolume,
           codexVolume,
@@ -1761,7 +1791,15 @@ const make = Effect.gen(function* () {
 
         const isVolumeInspect =
           input.workspaceVolume !== undefined && input.workspaceVolume !== null;
-        if (!isVolumeInspect && input.worktreePath === null) {
+        if (isVolumeInspect) {
+          if (input.worktreePath !== null || input.hostObjectsDir !== null) {
+            return yield* new ContainerOperationError({
+              operation: "createWorkspaceInspectContainer",
+              detail:
+                "Volume workspace inspection must not bind a Host worktree or Host Git objects directory.",
+            });
+          }
+        } else if (input.worktreePath === null) {
           return yield* new ContainerOperationError({
             operation: "createWorkspaceInspectContainer",
             detail: "Workspace inspection requires either a worktreePath or workspaceVolume.",
@@ -1992,7 +2030,10 @@ const make = Effect.gen(function* () {
     function* (input: CreateSeedHelperContainerInput) {
       return yield* trackEngineOperation(
         Effect.gen(function* () {
-          const { connection, identity } = yield* connectEngine(input.expectedEngineId);
+          const { connection, identity } = yield* connectEngine(
+            input.expectedEngineId,
+            input.recreateVolumes === true ? { requireExpected: true } : undefined,
+          );
           // Seeding always uses Noli's pinned image, never user overrides (Plan §6.2 & Addendum §3).
           yield* ensureImage(connection, DEFAULT_CONTAINER_IMAGE);
           const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
@@ -2002,6 +2043,60 @@ const make = Effect.gen(function* () {
             identity.uid,
             identity.gid,
           );
+
+          // Before recreating interrupted volumes, force-remove any crashed seed/chown helper
+          // containers still referencing those volumes so Docker does not return HTTP 409.
+          if (input.recreateVolumes === true) {
+            const defaultSeedName = workspaceSeedContainerName(input.threadId);
+            const removedDefault = yield* removeConflictingOrphan(
+              connection,
+              defaultSeedName,
+              input.threadId,
+              "workspace-seed",
+            );
+            if (!removedDefault) {
+              return yield* new ContainerOperationError({
+                operation: "recreateSeedVolume",
+                detail: `Could not remove leftover seed helper container ${defaultSeedName} before recreating volumes.`,
+              });
+            }
+            yield* forgetRuntimeResource({
+              engineId: connection.info.id,
+              kind: "container",
+              name: defaultSeedName,
+            });
+            if (Option.isSome(containerStore)) {
+              const registered = yield* containerStore.value
+                .listRuntimeResources(connection.info.id)
+                .pipe(Effect.orElseSucceed(() => []));
+              for (const res of registered) {
+                if (
+                  res.threadId !== input.threadId ||
+                  res.kind !== "container" ||
+                  (res.role !== "workspace-seed" && res.role !== "seed-chown")
+                ) {
+                  continue;
+                }
+                const removed = yield* removeConflictingOrphan(
+                  connection,
+                  res.name,
+                  input.threadId,
+                  res.role,
+                );
+                if (!removed) {
+                  return yield* new ContainerOperationError({
+                    operation: "recreateSeedVolume",
+                    detail: `Could not remove leftover ${res.role} container ${res.name} before recreating interrupted seed volumes.`,
+                  });
+                }
+                yield* forgetRuntimeResource({
+                  engineId: connection.info.id,
+                  kind: "container",
+                  name: res.name,
+                });
+              }
+            }
+          }
 
           const volumeSpecs = [
             [input.workspaceVolume, "workspace"],
@@ -2318,12 +2413,10 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const { connection } = yield* connectEngine(expectedEngineId, { requireExpected: true });
           const inspectName = workspaceInspectContainerName(threadId);
-          const ok = yield* removeConflictingOrphan(
-            connection,
-            inspectName,
-            threadId,
+          const ok = yield* removeConflictingOrphan(connection, inspectName, threadId, [
             "workspace-inspect",
-          );
+            "volume-inspect",
+          ]);
           if (!ok) {
             return yield* new ContainerOperationError({
               operation: "removeWorkspaceInspectOrphan",

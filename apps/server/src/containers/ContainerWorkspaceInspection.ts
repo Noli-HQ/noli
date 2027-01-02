@@ -2,19 +2,11 @@
 import * as NodeCrypto from "node:crypto";
 
 import { ThreadId } from "@noli/contracts/baseSchemas";
-import {
-  ContainerOperationError,
-  type ContainerRecord,
-  type ContainerWorkspaceMode,
-} from "@noli/contracts/containers";
+import { type ContainerRecord, type ContainerWorkspaceMode } from "@noli/contracts/containers";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type * as PlatformError from "effect/PlatformError";
-import * as Stream from "effect/Stream";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
@@ -28,12 +20,16 @@ import * as ContainerStore from "./ContainerStore.ts";
 export const INSPECTION_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 /** Hard item ceiling per enumeration (50,000 entries). Exceeding it fails closed as `unknown`. */
 export const INSPECTION_MAX_ITEMS = 50_000;
+/** Hard total file-content hashing byte budget across untracked/ignored/masked files (16 MiB). */
+export const WORKSPACE_CONTENT_HASH_MAX_BYTES = 16 * 1024 * 1024;
 /** Hard per-command inspection timeout (30 seconds). */
 export const INSPECTION_TIMEOUT_MS = 30_000;
 
 const SHA1_PATTERN = /^[0-9a-f]{40}$/u;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
-const ANY_SHA_PATTERN = /^[0-9a-f]{40,64}$/u;
+const ANY_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 const CONFLICT_CODES: ReadonlySet<string> = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 
@@ -43,6 +39,8 @@ const IN_PROGRESS_GIT_MARKERS: ReadonlySet<string> = new Set([
   "CHERRY_PICK_HEAD",
   "REVERT_HEAD",
   "BISECT_LOG",
+  "BISECT_START",
+  "sequencer",
   "rebase-merge",
   "rebase-apply",
 ]);
@@ -53,34 +51,65 @@ export const HARDENED_INSPECTION_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
   "-c",
   "safe.directory=/noli/gitdir",
   "-c",
+  "hook.reference-transaction.enabled=false",
+  "-c",
   "core.attributesFile=/dev/null",
   "-c",
   "core.quotePath=false",
   "-c",
   "diff.external=",
   "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
   "submodule.recurse=false",
 ];
 
-export const HARDENED_HOST_INSPECTION_GIT_ARGS: ReadonlyArray<string> = [
-  "-c",
-  "core.hooksPath=/dev/null",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.pager=cat",
-  "-c",
-  "core.attributesFile=/dev/null",
-  "-c",
-  "protocol.ext.allow=never",
-];
+export const HARDENED_HOST_INSPECTION_GIT_ARGS: ReadonlyArray<string> =
+  ContainerGit.HARDENED_HOST_GIT_ARGS;
 
-export const HARDENED_HOST_INSPECTION_GIT_ENV: Readonly<Record<string, string>> = {
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_ATTR_NOSYSTEM: "1",
-  GIT_TERMINAL_PROMPT: "0",
-};
+export const HARDENED_HOST_INSPECTION_GIT_ENV: Readonly<Record<string, string>> =
+  ContainerGit.HARDENED_HOST_GIT_ENV;
+
+/** POSIX sh script run as non-root harness_user to hash untracked/ignored/masked files with strict byte & file ceilings. */
+const WORKSPACE_CONTENT_HASH_SCRIPT = [
+  "set -eu",
+  'max_bytes="$1"',
+  'max_files="$2"',
+  "shift 2",
+  "total_bytes=0",
+  "total_files=0",
+  "walk() {",
+  '  local p="$1" child base sz oid target',
+  "  total_files=$((total_files + 1))",
+  '  if [ "$total_files" -gt "$max_files" ]; then exit 42; fi',
+  '  if [ -L "$p" ]; then',
+  '    target=$(readlink "$p")',
+  `    printf 'L\\0%s\\0%s\\0' "$p" "$target"`,
+  '  elif [ -d "$p" ]; then',
+  `    printf 'D\\0%s\\0' "$p"`,
+  '    for child in "$p"/* "$p"/.*; do',
+  "      base=${child##*/}",
+  '      if [ "$base" = "." ] || [ "$base" = ".." ]; then continue; fi',
+  '      if [ ! -e "$child" ] && [ ! -L "$child" ]; then continue; fi',
+  '      walk "$child"',
+  "    done",
+  '  elif [ -f "$p" ]; then',
+  "    sz=$(wc -c < \"$p\" | tr -d '[:space:]')",
+  "    total_bytes=$((total_bytes + sz))",
+  '    if [ "$total_bytes" -gt "$max_bytes" ]; then exit 42; fi',
+  '    oid=$(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null --git-dir=/noli/gitdir hash-object --no-filters -- "$p")',
+  `    printf 'F\\0%s\\0%s\\0%s\\0' "$p" "$sz" "$oid"`,
+  '  elif [ ! -e "$p" ]; then',
+  `    printf 'X\\0%s\\0' "$p"`,
+  "  else",
+  "    exit 43",
+  "  fi",
+  "}",
+  'for raw in "$@"; do',
+  '  clean="${raw%/}"',
+  '  walk "./$clean"',
+  "done",
+].join("\n");
 
 export interface WorkspacePreservationCounts {
   readonly unimportedCommits: number;
@@ -118,6 +147,14 @@ export interface ParsedPorcelainInventory {
   readonly ignored: number;
   readonly hasConflicts: boolean;
   readonly entries: ReadonlyArray<string>;
+  readonly statusPaths: ReadonlySet<string>;
+  readonly untrackedOrIgnoredPaths: ReadonlyArray<string>;
+  readonly overBudget: boolean;
+}
+
+export interface ParsedMaskedIndexInventory {
+  readonly paths: ReadonlyArray<string>;
+  readonly entries: ReadonlyArray<string>;
   readonly overBudget: boolean;
 }
 
@@ -151,6 +188,8 @@ export function parsePorcelainZInventory(
       ignored: 0,
       hasConflicts: false,
       entries: [],
+      statusPaths: new Set(),
+      untrackedOrIgnoredPaths: [],
       overBudget: false,
     };
   }
@@ -159,6 +198,8 @@ export function parsePorcelainZInventory(
   let ignored = 0;
   let hasConflicts = false;
   const entries: Array<string> = [];
+  const statusPaths = new Set<string>();
+  const untrackedOrIgnoredPaths: Array<string> = [];
 
   for (let index = 0; index < parts.length; index += 1) {
     const token = parts[index];
@@ -170,17 +211,24 @@ export function parsePorcelainZInventory(
         ignored: 0,
         hasConflicts: false,
         entries: [],
+        statusPaths: new Set(),
+        untrackedOrIgnoredPaths: [],
         overBudget: true,
       };
     }
     const code = token.slice(0, 2);
     const pathPart = token.slice(3);
     let recordEntry = `${code} ${pathPart}`;
+    statusPaths.add(pathPart);
 
     if (code === "!!") {
       ignored += 1;
+      untrackedOrIgnoredPaths.push(pathPart);
     } else {
       uncommitted += 1;
+      if (code === "??") {
+        untrackedOrIgnoredPaths.push(pathPart);
+      }
       if (CONFLICT_CODES.has(code)) {
         hasConflicts = true;
       }
@@ -198,6 +246,8 @@ export function parsePorcelainZInventory(
         ignored,
         hasConflicts,
         entries: [],
+        statusPaths: new Set(),
+        untrackedOrIgnoredPaths: [],
         overBudget: true,
       };
     }
@@ -205,13 +255,82 @@ export function parsePorcelainZInventory(
   }
 
   entries.sort();
+  untrackedOrIgnoredPaths.sort();
   return {
     uncommitted,
     ignored,
     hasConflicts,
     entries,
+    statusPaths,
+    untrackedOrIgnoredPaths,
     overBudget: false,
   };
+}
+
+/**
+ * Parses `git ls-files -v -z` to detect index entries hidden from `git status` via
+ * `assume-unchanged` (lowercase status tag) or `skip-worktree` (`S` tag).
+ */
+export function parseLsFilesVFlagsZ(
+  stdout: string,
+  maxItems = INSPECTION_MAX_ITEMS,
+): ParsedMaskedIndexInventory {
+  if (stdout.length === 0) {
+    return { paths: [], entries: [], overBudget: false };
+  }
+  const tokens = stdout.split("\0");
+  const paths: Array<string> = [];
+  const entries: Array<string> = [];
+  let totalSeen = 0;
+
+  for (const token of tokens) {
+    if (token.length === 0) continue;
+    totalSeen += 1;
+    if (totalSeen > maxItems) {
+      return { paths: [], entries: [], overBudget: true };
+    }
+    if (token.length < 3 || token[1] !== " ") {
+      return { paths: [], entries: [], overBudget: true };
+    }
+    const tag = token[0]!;
+    const filePath = token.slice(2);
+    if (tag === "S" || (tag >= "a" && tag <= "z")) {
+      paths.push(filePath);
+      entries.push(`idx:${tag} ${filePath}`);
+    }
+  }
+  paths.sort();
+  entries.sort();
+  return { paths, entries, overBudget: false };
+}
+
+/** Builds `-c` overrides neutralizing every repo-configured filter, hook, or diff textconv/external driver. */
+export function buildUntrustedRepoConfigDisables(configKeysStdout: string): ReadonlyArray<string> {
+  const disables = new Map<string, string>();
+  for (const key of configKeysStdout.split("\0")) {
+    if (key.length === 0) continue;
+    const match = /^(filter|hook|diff)\.(.+)\.[^.]+$/su.exec(key);
+    if (match === null) continue;
+    const section = match[1];
+    const subsection = match[2];
+    if (section === undefined || subsection === undefined) continue;
+    if (section === "hook") {
+      disables.set(`hook.${subsection}.enabled`, "false");
+    } else if (section === "filter") {
+      for (const cmd of ["clean", "smudge", "process"]) {
+        disables.set(`filter.${subsection}.${cmd}`, "");
+      }
+      disables.set(`filter.${subsection}.required`, "false");
+    } else if (section === "diff") {
+      disables.set(`diff.${subsection}.textconv`, "");
+      disables.set(`diff.${subsection}.external`, "");
+    }
+  }
+  const args: Array<string> = [];
+  for (const [k, v] of disables) {
+    args.push("-c", `${k}=${v}`);
+  }
+  return args;
 }
 
 /**
@@ -352,54 +471,33 @@ export function computeWorkspaceContentDigest(input: {
   readonly headSha: string;
   readonly refs: ReadonlyArray<ParsedRefEntry>;
   readonly stashOids: ReadonlyArray<string>;
+  readonly reflogOids?: ReadonlyArray<string> | undefined;
   readonly inProgressOps: ReadonlyArray<string>;
   readonly statusEntries: ReadonlyArray<string>;
   readonly diffRawHash: string;
+  readonly workspaceFilesHash?: string | undefined;
   readonly counts: WorkspacePreservationCounts;
 }): string {
   return NodeCrypto.createHash("sha256")
     .update(
       JSON.stringify([
-        "noli-workspace-inspection/1",
+        "noli-workspace-inspection/2",
         input.workspaceMode,
         input.baseCommit,
         input.headSha,
         input.refs.map((r) => [r.refName, r.objectType, r.objectName, r.peeledObjectName]),
         input.stashOids,
+        input.reflogOids ?? [],
         [...input.inProgressOps].toSorted(),
         input.statusEntries,
         input.diffRawHash,
+        input.workspaceFilesHash ?? "",
         input.counts,
       ]),
       "utf8",
     )
     .digest("hex");
 }
-
-const collectBoundedHostOutput = (
-  stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
-  maxBytes: number,
-): Effect.Effect<{ readonly text: string; readonly truncated: boolean }> =>
-  Stream.runFold(
-    stream,
-    () => ({ chunks: [] as Array<Uint8Array>, total: 0, truncated: false }),
-    (acc, chunk) => {
-      if (acc.total >= maxBytes) return { ...acc, truncated: true };
-      const remaining = maxBytes - acc.total;
-      if (chunk.length > remaining) {
-        acc.chunks.push(chunk.subarray(0, remaining));
-        return { chunks: acc.chunks, total: maxBytes, truncated: true };
-      }
-      acc.chunks.push(chunk);
-      return { chunks: acc.chunks, total: acc.total + chunk.length, truncated: acc.truncated };
-    },
-  ).pipe(
-    Effect.map(({ chunks, truncated }) => ({
-      text: Buffer.concat(chunks).toString("utf8"),
-      truncated,
-    })),
-    Effect.orElseSucceed(() => ({ text: "", truncated: true })),
-  );
 
 export class ContainerWorkspaceInspection extends Context.Service<
   ContainerWorkspaceInspection,
@@ -423,161 +521,22 @@ const make = Effect.gen(function* () {
   const broker = yield* ContainerBroker.ContainerBroker;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-  const runHostGitBounded = Effect.fnUntraced(function* (input: {
-    readonly operation: string;
-    readonly projectRootPath: string;
-    readonly args: ReadonlyArray<string>;
-    readonly stdin?: string | undefined;
-  }): Effect.fn.Return<
-    { readonly stdout: string; readonly exitCode: number; readonly truncated: boolean },
-    ContainerOperationError
-  > {
-    return yield* Effect.scoped(
-      Effect.gen(function* () {
-        const handle = yield* spawner
-          .spawn(
-            ChildProcess.make(
-              "git",
-              ["-C", input.projectRootPath, ...HARDENED_HOST_INSPECTION_GIT_ARGS, ...input.args],
-              {
-                cwd: input.projectRootPath,
-                extendEnv: true,
-                env: HARDENED_HOST_INSPECTION_GIT_ENV,
-                stdin:
-                  input.stdin === undefined
-                    ? "ignore"
-                    : {
-                        stream: Stream.encodeText(Stream.make(input.stdin)),
-                        endOnDone: true,
-                      },
-                stdout: "pipe",
-                stderr: "pipe",
-              },
-            ),
-          )
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ContainerOperationError({
-                  operation: input.operation,
-                  detail: cause.message,
-                }),
-            ),
-          );
-        const [out, err, exitCode] = yield* Effect.all(
-          [
-            collectBoundedHostOutput(handle.stdout, INSPECTION_MAX_OUTPUT_BYTES),
-            collectBoundedHostOutput(handle.stderr, 64 * 1024),
-            handle.exitCode.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ContainerOperationError({
-                    operation: input.operation,
-                    detail: cause.message,
-                  }),
-              ),
-            ),
-          ],
-          { concurrency: "unbounded" },
-        );
-        return {
-          stdout: out.text,
-          exitCode,
-          truncated: out.truncated || err.truncated,
-        };
-      }),
-    ).pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.millis(INSPECTION_TIMEOUT_MS),
-        orElse: () =>
-          Effect.fail(
-            new ContainerOperationError({
-              operation: input.operation,
-              detail: `Host git ${input.operation} timed out.`,
-            }),
-          ),
-      }),
-    );
-  });
-
   const countUnimportedOnHost = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly projectRootPath: string;
     readonly baseCommit: string;
     readonly candidateCommits: ReadonlyArray<string>;
-  }): Effect.fn.Return<number, ContainerOperationError> {
+  }) {
     if (input.candidateCommits.length === 0) return 0;
-
-    // 1. Read durable protected Host tips (baseCommit + imported HEAD/branches/history).
     const importedShas = yield* git.listHostImportedShas(input.projectRootPath, input.threadId);
-    const protectedTips = Array.from(new Set([input.baseCommit, ...importedShas]));
-
-    // 2. Check object presence on Host with `git cat-file --batch-check`.
-    const batchCheck = yield* runHostGitBounded({
-      operation: "hostCatFileBatchCheck",
+    return yield* ContainerGit.countUnimportedCommitsAgainstHost({
+      spawner,
       projectRootPath: input.projectRootPath,
-      args: ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-      stdin: `${input.candidateCommits.join("\n")}\n`,
+      protectedTips: [input.baseCommit, ...importedShas],
+      candidateCommits: input.candidateCommits,
+      maxOutputBytes: INSPECTION_MAX_OUTPUT_BYTES,
+      timeoutMs: INSPECTION_TIMEOUT_MS,
     });
-    if (batchCheck.truncated || batchCheck.exitCode !== 0) {
-      return yield* new ContainerOperationError({
-        operation: "hostCatFileBatchCheck",
-        detail: "Host git cat-file --batch-check failed or exceeded output budget.",
-      });
-    }
-
-    const presentOnHost: Array<string> = [];
-    let missingOnHostCount = 0;
-    const lines = batchCheck.stdout.split("\n").filter((line) => line.length > 0);
-    if (lines.length !== input.candidateCommits.length) {
-      return yield* new ContainerOperationError({
-        operation: "hostCatFileBatchCheck",
-        detail: `Unexpected cat-file line count (${lines.length} vs ${input.candidateCommits.length}).`,
-      });
-    }
-    for (const line of lines) {
-      if (line.endsWith(" missing")) {
-        missingOnHostCount += 1;
-        continue;
-      }
-      const spaceIdx = line.indexOf(" ");
-      if (spaceIdx <= 0) {
-        return yield* new ContainerOperationError({
-          operation: "hostCatFileBatchCheck",
-          detail: "Malformed git cat-file --batch-check response.",
-        });
-      }
-      const sha = line.slice(0, spaceIdx);
-      const objType = line.slice(spaceIdx + 1).trim();
-      if (objType === "commit" && ANY_SHA_PATTERN.test(sha)) {
-        presentOnHost.push(sha);
-      } else {
-        missingOnHostCount += 1;
-      }
-    }
-
-    if (presentOnHost.length === 0) {
-      return missingOnHostCount;
-    }
-
-    // 3. Verify reachability from durable protected Host refs (loose Host objects are NOT preserved!).
-    const revListInput = `${presentOnHost.join("\n")}\n--not\n${protectedTips.join("\n")}\n`;
-    const unreachable = yield* runHostGitBounded({
-      operation: "hostRevListUnimported",
-      projectRootPath: input.projectRootPath,
-      args: ["rev-list", "--ignore-missing", "--stdin"],
-      stdin: revListInput,
-    });
-    if (unreachable.truncated || unreachable.exitCode !== 0) {
-      return yield* new ContainerOperationError({
-        operation: "hostRevListUnimported",
-        detail: "Host git rev-list reachability verification failed or exceeded output budget.",
-      });
-    }
-    const unreachableCount = unreachable.stdout
-      .split("\n")
-      .filter((line) => line.trim().length > 0).length;
-    return missingOnHostCount + unreachableCount;
   });
 
   const inspectWorkspace = Effect.fn("ContainerWorkspaceInspection.inspectWorkspace")(function* (
@@ -639,21 +598,21 @@ const make = Effect.gen(function* () {
       );
     }
 
-    // 1. Verify resource ownership in ContainerRuntimeResources BEFORE touching Docker (Plan §6.3).
-    if (!store.isRuntimeResource(record.engineId, "volume", record.gitdirVolume)) {
+    // 1. Verify resource ownership (including threadId!) in ContainerRuntimeResources BEFORE touching Docker (Plan §6.3).
+    if (!store.isRuntimeResource(record.engineId, "volume", record.gitdirVolume, record.threadId)) {
       return unknown(
         "inspect_failed",
-        `Private Git volume ${record.gitdirVolume} is not registered as an owned runtime resource on engine ${record.engineId}.`,
+        `Private Git volume ${record.gitdirVolume} is not registered as an owned runtime resource for thread ${record.threadId} on engine ${record.engineId}.`,
       );
     }
     if (
       isVolumeMode &&
       (workspaceVolume === null ||
-        !store.isRuntimeResource(record.engineId, "volume", workspaceVolume))
+        !store.isRuntimeResource(record.engineId, "volume", workspaceVolume, record.threadId))
     ) {
       return unknown(
         "inspect_failed",
-        `Workspace volume ${workspaceVolume ?? "(missing)"} is not registered as an owned runtime resource on engine ${record.engineId}.`,
+        `Workspace volume ${workspaceVolume ?? "(missing)"} is not registered as an owned runtime resource for thread ${record.threadId} on engine ${record.engineId}.`,
       );
     }
 
@@ -701,425 +660,691 @@ const make = Effect.gen(function* () {
     const inspectExecThreadId = ThreadId.make(`${record.threadId}:ws-inspect:${rand}`);
     const containerNameOverride = `noli-v-insp-${ContainerPaths.containerThreadSlug(record.threadId)}-${rand}`;
 
-    // 3. Start pinned, network-disabled, read-only helper container (NEVER reuses tainted container).
-    const helperRes = yield* (
-      isVolumeMode
-        ? runtime.createAndStartWorkspaceInspectContainer({
-            threadId: record.threadId,
-            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
-            gitdirVolume: record.gitdirVolume,
-            hostObjectsDir: null,
-            worktreePath: null,
-            workspaceVolume: workspaceVolume!,
-            hostGitPointerFile: hostGitPointerFile!,
-            expectedEngineId: record.engineId,
-            containerNameOverride,
-          })
-        : runtime.createAndStartGitInspectContainer({
-            threadId: record.threadId,
-            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
-            gitdirVolume: record.gitdirVolume,
-            hostObjectsDir,
-            expectedEngineId: record.engineId,
-            containerNameOverride,
-          })
-    ).pipe(
-      Effect.map((helper) => ({ ok: true as const, helper })),
-      Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-    );
-    if (!helperRes.ok) {
-      return unknownFromError(helperRes.err);
-    }
+    // 3. Acquire pinned, network-disabled, read-only helper container with interrupt-safe teardown
+    // (NEVER reuses a tainted thread container).
+    const acquireHelper = isVolumeMode
+      ? runtime.createAndStartWorkspaceInspectContainer({
+          threadId: record.threadId,
+          image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+          gitdirVolume: record.gitdirVolume,
+          hostObjectsDir: null,
+          worktreePath: null,
+          workspaceVolume: workspaceVolume!,
+          hostGitPointerFile: hostGitPointerFile!,
+          expectedEngineId: record.engineId,
+          containerNameOverride,
+        })
+      : runtime.createAndStartGitInspectContainer({
+          threadId: record.threadId,
+          image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+          gitdirVolume: record.gitdirVolume,
+          hostObjectsDir,
+          expectedEngineId: record.engineId,
+          containerNameOverride,
+        });
 
-    const helper = helperRes.helper;
-    const harnessUser = helper.identity.harnessUser;
+    return yield* Effect.acquireUseRelease(
+      acquireHelper,
+      (helper) =>
+        Effect.gen(function* (): Effect.fn.Return<WorkspaceInspectionResult> {
+          const harnessUser = helper.identity.harnessUser;
+          const runInHelper = Effect.fnUntraced(function* (
+            cmd: ReadonlyArray<string>,
+            workingDir: string,
+          ) {
+            const socket = yield* broker.openExecStream({
+              threadId: inspectExecThreadId,
+              user: harnessUser,
+              workingDir,
+              env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
+              cmd,
+            });
+            return yield* ContainerInspector.runFramedExecOnSocket({
+              socket,
+              timeoutMs: INSPECTION_TIMEOUT_MS,
+              maxOutputBytes: INSPECTION_MAX_OUTPUT_BYTES,
+            });
+          });
 
-    const runInHelper = Effect.fnUntraced(function* (
-      cmd: ReadonlyArray<string>,
-      workingDir: string,
-    ) {
-      const socket = yield* broker.openExecStream({
-        threadId: inspectExecThreadId,
-        user: harnessUser,
-        workingDir,
-        env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
-        cmd,
-      });
-      return yield* ContainerInspector.runFramedExecOnSocket({
-        socket,
-        timeoutMs: INSPECTION_TIMEOUT_MS,
-        maxOutputBytes: INSPECTION_MAX_OUTPUT_BYTES,
-      });
-    });
-
-    const outcome = yield* Effect.ensuring(
-      Effect.gen(function* (): Effect.fn.Return<WorkspaceInspectionResult> {
-        const brokerReady = yield* broker.ensureRunning(helper.dockerEndpoint).pipe(
-          Effect.as({ ok: true as const }),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-        );
-        if (!brokerReady.ok) return unknownFromError(brokerReady.err);
-
-        const attached = yield* broker
-          .attach({
-            dockerEndpoint: helper.dockerEndpoint,
-            threadId: inspectExecThreadId,
-            containerId: helper.containerId,
-            generation: record.generation,
-            bridgeUser: helper.identity.bridgeUser,
-            harnessUser,
-            allowedHosts: [],
-            gatewayHosts: [],
-          })
-          .pipe(
-            Effect.map((res) => ({ ok: true as const, res })),
+          const brokerReady = yield* broker.ensureRunning(helper.dockerEndpoint).pipe(
+            Effect.as({ ok: true as const }),
             Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
           );
-        if (!attached.ok) return unknownFromError(attached.err);
-        if (!attached.res.ok) {
-          return unknown(
-            record.actualState === "needs_rebuild" ? "tainted_unreadable" : "inspect_failed",
-            attached.res.error ?? "Failed to attach bridge to read-only inspection helper.",
-          );
-        }
+          if (!brokerReady.ok) return unknownFromError(brokerReady.err);
 
-        // a) Verify valid Git repository, object format, and HEAD strictly as non-root harnessUser.
-        const metaCheck = yield* runInHelper(
-          [
-            "git",
-            ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
-            "--git-dir=/noli/gitdir",
-            "rev-parse",
-            "--show-object-format",
-            "--verify",
-            "HEAD^{commit}",
-          ],
-          "/tmp",
-        ).pipe(
-          Effect.map((res) => ({ ok: true as const, res })),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-        );
-        if (!metaCheck.ok) return unknownFromError(metaCheck.err);
-        if (
-          metaCheck.res.exitCode !== 0 ||
-          metaCheck.res.stdoutTruncated ||
-          metaCheck.res.stderrTruncated
-        ) {
-          return unknown(
-            record.actualState === "needs_rebuild" ? "tainted_unreadable" : "inspect_failed",
-            `Private Git repository is unreadable (${metaCheck.res.stderr.trim() || `exit ${metaCheck.res.exitCode}`}).`,
-          );
-        }
-        const metaLines = metaCheck.res.stdout
-          .trim()
-          .split("\n")
-          .map((line) => line.trim())
-          .filter((line) => line.length > 0);
-        const objectFormat = metaLines[0];
-        const headSha = metaLines[1];
-        const shaRegex =
-          objectFormat === "sha256"
-            ? SHA256_PATTERN
-            : objectFormat === "sha1"
-              ? SHA1_PATTERN
-              : null;
-        if (shaRegex === null || headSha === undefined || !shaRegex.test(headSha)) {
-          return unknown(
-            "inspect_failed",
-            `Unsupported or malformed Git repository format (${objectFormat ?? "empty"}).`,
-          );
-        }
+          const attached = yield* broker
+            .attach({
+              dockerEndpoint: helper.dockerEndpoint,
+              threadId: inspectExecThreadId,
+              containerId: helper.containerId,
+              generation: record.generation,
+              bridgeUser: helper.identity.bridgeUser,
+              harnessUser,
+              allowedHosts: [],
+              gatewayHosts: [],
+            })
+            .pipe(
+              Effect.map((res) => ({ ok: true as const, res })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+          if (!attached.ok) return unknownFromError(attached.err);
+          if (!attached.res.ok) {
+            return unknown(
+              record.actualState === "needs_rebuild" ? "tainted_unreadable" : "inspect_failed",
+              attached.res.error ?? "Failed to attach bridge to read-only inspection helper.",
+            );
+          }
 
-        // b) Enumerate ALL refs (branches, tags incl. annotated, stash, additional private refs).
-        const refsExec = yield* runInHelper(
-          [
-            "git",
-            ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
-            "--git-dir=/noli/gitdir",
-            "for-each-ref",
-            "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objectname)%00",
-          ],
-          "/tmp",
-        ).pipe(
-          Effect.map((res) => ({ ok: true as const, res })),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-        );
-        if (!refsExec.ok) return unknownFromError(refsExec.err);
-        if (
-          refsExec.res.exitCode !== 0 ||
-          refsExec.res.stdoutTruncated ||
-          refsExec.res.stderrTruncated
-        ) {
-          return unknown(
-            "inspect_failed",
-            "Failed to enumerate container Git refs within output budget.",
-          );
-        }
-        const refsInventory = parseForEachRefZ(refsExec.res.stdout, INSPECTION_MAX_ITEMS);
-        if (refsInventory.overBudget) {
-          return unknown(
-            "inspect_failed",
-            "Container Git ref enumeration exceeded budget or returned malformed output.",
-          );
-        }
-
-        // c) Count stashes (walking reflog entries if refs/stash exists).
-        let stashCount = 0;
-        const stashOids: Array<string> = [];
-        if (refsInventory.hasStashRef) {
-          const stashExec = yield* runInHelper(
+          // a) Verify valid Git repository, object format, and HEAD strictly as non-root harnessUser.
+          const metaCheck = yield* runInHelper(
             [
               "git",
               ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
               "--git-dir=/noli/gitdir",
-              "log",
-              "-g",
-              "--format=%H",
-              "refs/stash",
+              "rev-parse",
+              "--show-object-format",
+              "--verify",
+              "HEAD^{commit}",
             ],
             "/tmp",
           ).pipe(
             Effect.map((res) => ({ ok: true as const, res })),
             Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
           );
-          if (!stashExec.ok) return unknownFromError(stashExec.err);
+          if (!metaCheck.ok) return unknownFromError(metaCheck.err);
           if (
-            stashExec.res.exitCode !== 0 ||
-            stashExec.res.stdoutTruncated ||
-            stashExec.res.stderrTruncated
+            metaCheck.res.exitCode !== 0 ||
+            metaCheck.res.stdoutTruncated ||
+            metaCheck.res.stderrTruncated
           ) {
-            return unknown("inspect_failed", "Failed to enumerate container Git stashes.");
+            return unknown(
+              record.actualState === "needs_rebuild" ? "tainted_unreadable" : "inspect_failed",
+              `Private Git repository is unreadable (${metaCheck.res.stderr.trim() || `exit ${metaCheck.res.exitCode}`}).`,
+            );
           }
-          for (const line of stashExec.res.stdout.split("\n")) {
-            const oid = line.trim();
-            if (oid.length === 0) continue;
-            if (!shaRegex.test(oid) || stashOids.length >= INSPECTION_MAX_ITEMS) {
-              return unknown("inspect_failed", "Container stash enumeration exceeded budget.");
-            }
-            stashOids.push(oid);
+          const metaLines = metaCheck.res.stdout
+            .trim()
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+          const objectFormat = metaLines[0];
+          const headSha = metaLines[1];
+          const shaRegex =
+            objectFormat === "sha256"
+              ? SHA256_PATTERN
+              : objectFormat === "sha1"
+                ? SHA1_PATTERN
+                : null;
+          if (shaRegex === null || headSha === undefined || !shaRegex.test(headSha)) {
+            return unknown(
+              "inspect_failed",
+              `Unsupported or malformed Git repository format (${objectFormat ?? "empty"}).`,
+            );
           }
-          stashCount = Math.max(1, stashOids.length);
-        }
+          const emptyTreeOid = objectFormat === "sha256" ? EMPTY_TREE_SHA256 : EMPTY_TREE_SHA1;
 
-        // d) Check for in-progress Git operations (merge/rebase/cherry-pick/revert/bisect).
-        const gitdirLs = yield* runInHelper(["ls", "-1A", "/noli/gitdir"], "/tmp").pipe(
-          Effect.map((res) => ({ ok: true as const, res })),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-        );
-        if (!gitdirLs.ok) return unknownFromError(gitdirLs.err);
-        if (gitdirLs.res.exitCode !== 0 || gitdirLs.res.stdoutTruncated) {
-          return unknown("inspect_failed", "Failed to inspect /noli/gitdir operation markers.");
-        }
-        const inProgressOps = gitdirLs.res.stdout
-          .split("\n")
-          .map((line) => line.trim())
-          .filter((name) => IN_PROGRESS_GIT_MARKERS.has(name));
-
-        // e) For volume mode, inspect /workspace status + ignored + diff fingerprint.
-        let uncommitted = 0;
-        let ignored = 0;
-        let hasConflicts = false;
-        let statusEntries: ReadonlyArray<string> = [];
-        let diffRawHash = "";
-
-        if (isVolumeMode) {
-          const statusExec = yield* runInHelper(
+          // Neutralize any repo-local filter/hook/diff textconv or in-tree .gitattributes (Plan §6.3).
+          const configListExec = yield* runInHelper(
             [
               "git",
               ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
               "--git-dir=/noli/gitdir",
-              "--work-tree=/workspace",
-              "status",
-              "--porcelain=v1",
-              "-z",
-              "--untracked-files=all",
-              "--ignored=traditional",
+              "config",
+              "--null",
+              "--name-only",
+              "--get-regexp",
+              "^(filter|hook|diff)\\.",
             ],
-            "/workspace",
+            "/tmp",
           ).pipe(
             Effect.map((res) => ({ ok: true as const, res })),
             Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
           );
-          if (!statusExec.ok) return unknownFromError(statusExec.err);
+          if (!configListExec.ok) return unknownFromError(configListExec.err);
           if (
-            statusExec.res.exitCode !== 0 ||
-            statusExec.res.stdoutTruncated ||
-            statusExec.res.stderrTruncated
+            configListExec.res.exitCode > 1 ||
+            configListExec.res.stdoutTruncated ||
+            configListExec.res.stderrTruncated
           ) {
             return unknown(
               "inspect_failed",
-              "Failed to inspect Inside Docker /workspace status within output budget.",
+              "Could not enumerate container Git filter/hook config safely.",
             );
           }
-          const parsedStatus = parsePorcelainZInventory(
-            statusExec.res.stdout,
-            INSPECTION_MAX_ITEMS,
-          );
-          if (parsedStatus.overBudget) {
-            return unknown(
-              "inspect_failed",
-              "Inside Docker /workspace status exceeded inspection budget or was malformed.",
-            );
-          }
-          uncommitted = parsedStatus.uncommitted;
-          ignored = parsedStatus.ignored;
-          hasConflicts = parsedStatus.hasConflicts;
-          statusEntries = parsedStatus.entries;
-
-          // Include raw diff hashes so in-place edits to already-modified files alter contentDigest.
-          const [unstagedDiff, stagedDiff] = yield* Effect.all([
-            runInHelper(
-              [
-                "git",
-                ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
-                "--git-dir=/noli/gitdir",
-                "--work-tree=/workspace",
-                "diff",
-                "--raw",
-                "--no-ext-diff",
-                "-z",
-              ],
-              "/workspace",
-            ).pipe(
-              Effect.map((res) => ({ ok: true as const, res })),
-              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-            ),
-            runInHelper(
-              [
-                "git",
-                ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
-                "--git-dir=/noli/gitdir",
-                "--work-tree=/workspace",
-                "diff",
-                "--cached",
-                "--raw",
-                "--no-ext-diff",
-                "-z",
-              ],
-              "/workspace",
-            ).pipe(
-              Effect.map((res) => ({ ok: true as const, res })),
-              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-            ),
-          ]);
-          if (
-            !unstagedDiff.ok ||
-            !stagedDiff.ok ||
-            unstagedDiff.res.exitCode !== 0 ||
-            stagedDiff.res.exitCode !== 0 ||
-            unstagedDiff.res.stdoutTruncated ||
-            stagedDiff.res.stdoutTruncated
-          ) {
-            return unknown(
-              "inspect_failed",
-              "Failed to compute workspace diff digest within output budget.",
-            );
-          }
-          diffRawHash = NodeCrypto.createHash("sha256")
-            .update(unstagedDiff.res.stdout, "utf8")
-            .update("\0\0", "utf8")
-            .update(stagedDiff.res.stdout, "utf8")
-            .digest("hex");
-        }
-
-        // f) Enumerate candidate commits in container (NEVER pass Host-only SHAs into container!).
-        const revListExec = yield* runInHelper(
-          [
-            "git",
+          const hardenedGitArgs: ReadonlyArray<string> = [
             ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
-            "--git-dir=/noli/gitdir",
-            "rev-list",
-            "HEAD",
-            "--branches",
-            "--not",
-            record.baseCommit!,
-          ],
-          "/tmp",
-        ).pipe(
-          Effect.map((res) => ({ ok: true as const, res })),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-        );
-        if (!revListExec.ok) return unknownFromError(revListExec.err);
-        if (
-          revListExec.res.exitCode !== 0 ||
-          revListExec.res.stdoutTruncated ||
-          revListExec.res.stderrTruncated
-        ) {
-          return unknown(
-            "inspect_failed",
-            "Failed to enumerate container commits for unimported-commit check.",
+            "-c",
+            `attr.tree=${emptyTreeOid}`,
+            ...buildUntrustedRepoConfigDisables(
+              configListExec.res.exitCode === 0 ? configListExec.res.stdout : "",
+            ),
+          ];
+
+          // b) Enumerate ALL refs (branches, tags incl. annotated, stash, additional private refs).
+          const refsExec = yield* runInHelper(
+            [
+              "git",
+              ...hardenedGitArgs,
+              "--git-dir=/noli/gitdir",
+              "for-each-ref",
+              "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objectname)%00",
+            ],
+            "/tmp",
+          ).pipe(
+            Effect.map((res) => ({ ok: true as const, res })),
+            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
           );
-        }
-        const candidateCommits: Array<string> = [];
-        for (const line of revListExec.res.stdout.split("\n")) {
-          const sha = line.trim();
-          if (sha.length === 0) continue;
-          if (!shaRegex.test(sha) || candidateCommits.length >= INSPECTION_MAX_ITEMS) {
+          if (!refsExec.ok) return unknownFromError(refsExec.err);
+          if (
+            refsExec.res.exitCode !== 0 ||
+            refsExec.res.stdoutTruncated ||
+            refsExec.res.stderrTruncated
+          ) {
             return unknown(
               "inspect_failed",
-              "Container commit enumeration exceeded budget or returned an invalid object ID.",
+              "Failed to enumerate container Git refs within output budget.",
             );
           }
-          candidateCommits.push(sha);
-        }
+          const refsInventory = parseForEachRefZ(refsExec.res.stdout, INSPECTION_MAX_ITEMS);
+          if (refsInventory.overBudget) {
+            return unknown(
+              "inspect_failed",
+              "Container Git ref enumeration exceeded budget or returned malformed output.",
+            );
+          }
 
-        // g) Host-side availability + durable-ref reachability check (NO Go commit-diff protocol!).
-        const unimportedRes = yield* countUnimportedOnHost({
-          threadId: record.threadId,
-          projectRootPath: record.projectRootPath!,
-          baseCommit: record.baseCommit!,
-          candidateCommits,
-        }).pipe(
-          Effect.map((count) => ({ ok: true as const, count })),
-          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-        );
-        if (!unimportedRes.ok) {
-          return unknown("inspect_failed", unimportedRes.err.message);
-        }
+          // c) Count stashes (walking reflog entries if refs/stash exists).
+          let stashCount = 0;
+          const stashOids: Array<string> = [];
+          if (refsInventory.hasStashRef) {
+            const stashExec = yield* runInHelper(
+              [
+                "git",
+                ...hardenedGitArgs,
+                "--git-dir=/noli/gitdir",
+                "log",
+                "-g",
+                "--format=%H",
+                "refs/stash",
+              ],
+              "/tmp",
+            ).pipe(
+              Effect.map((res) => ({ ok: true as const, res })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+            if (!stashExec.ok) return unknownFromError(stashExec.err);
+            if (
+              stashExec.res.exitCode !== 0 ||
+              stashExec.res.stdoutTruncated ||
+              stashExec.res.stderrTruncated
+            ) {
+              return unknown("inspect_failed", "Failed to enumerate container Git stashes.");
+            }
+            for (const line of stashExec.res.stdout.split("\n")) {
+              const oid = line.trim();
+              if (oid.length === 0) continue;
+              if (!shaRegex.test(oid) || stashOids.length >= INSPECTION_MAX_ITEMS) {
+                return unknown("inspect_failed", "Container stash enumeration exceeded budget.");
+              }
+              stashOids.push(oid);
+            }
+            stashCount = Math.max(1, stashOids.length);
+          }
 
-        const counts: WorkspacePreservationCounts = {
-          unimportedCommits: unimportedRes.count,
-          uncommitted,
-          ignored,
-          stash: stashCount,
-          tag: refsInventory.tagCount,
-          unresolvedRef: refsInventory.unresolvedRefCount,
-          hasConflicts,
-          inProgressOperation: inProgressOps.length > 0,
-        };
-        const contentDigest = computeWorkspaceContentDigest({
-          workspaceMode: record.workspaceMode,
-          baseCommit: record.baseCommit!,
-          headSha,
-          refs: refsInventory.refs,
-          stashOids,
-          inProgressOps,
-          statusEntries,
-          diffRawHash,
-          counts,
-        });
-        return {
-          status: "inspected",
-          workspaceMode: record.workspaceMode,
-          counts,
-          contentDigest,
-          checkedAt: DateTime.formatIso(yield* DateTime.now),
-        };
-      }),
-      broker
-        .detach(inspectExecThreadId)
-        .pipe(
-          Effect.ignore,
-          Effect.andThen(
-            runtime.stopContainer(helper.containerId, record.engineId).pipe(Effect.ignore),
+          // d) Check for in-progress Git operations and linked worktrees inside /noli/gitdir.
+          const gitdirLs = yield* runInHelper(["ls", "-1A", "/noli/gitdir"], "/tmp").pipe(
+            Effect.map((res) => ({ ok: true as const, res })),
+            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+          );
+          if (!gitdirLs.ok) return unknownFromError(gitdirLs.err);
+          if (
+            gitdirLs.res.exitCode !== 0 ||
+            gitdirLs.res.stdoutTruncated ||
+            gitdirLs.res.stderrTruncated
+          ) {
+            return unknown("inspect_failed", "Failed to inspect /noli/gitdir operation markers.");
+          }
+          const gitdirEntries = gitdirLs.res.stdout
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((name) => name.length > 0);
+          const inProgressOps = gitdirEntries.filter((name) => IN_PROGRESS_GIT_MARKERS.has(name));
+          let linkedWorktreeCount = 0;
+          if (gitdirEntries.includes("worktrees")) {
+            const wtLs = yield* runInHelper(["ls", "-1A", "/noli/gitdir/worktrees"], "/tmp").pipe(
+              Effect.map((res) => ({ ok: true as const, res })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+            if (!wtLs.ok) return unknownFromError(wtLs.err);
+            if (wtLs.res.exitCode !== 0 || wtLs.res.stdoutTruncated || wtLs.res.stderrTruncated) {
+              return unknown("inspect_failed", "Failed to inspect linked container worktrees.");
+            }
+            const linkedNames = wtLs.res.stdout
+              .split("\n")
+              .map((line) => line.trim())
+              .filter((name) => name.length > 0);
+            linkedWorktreeCount = linkedNames.length;
+            for (const wtName of linkedNames) {
+              inProgressOps.push(`worktree:${wtName}`);
+            }
+          }
+
+          // e) For volume mode, inspect /workspace status + masked index flags + binary diff + bounded file content hashes.
+          let uncommitted = 0;
+          let ignored = 0;
+          let hasConflicts = false;
+          let statusEntries: Array<string> = [];
+          let diffRawHash = "";
+          let workspaceFilesHash = "";
+
+          if (isVolumeMode) {
+            const statusExec = yield* runInHelper(
+              [
+                "git",
+                ...hardenedGitArgs,
+                "--git-dir=/noli/gitdir",
+                "--work-tree=/workspace",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=traditional",
+                "--ignore-submodules=none",
+              ],
+              "/workspace",
+            ).pipe(
+              Effect.map((res) => ({ ok: true as const, res })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+            if (!statusExec.ok) return unknownFromError(statusExec.err);
+            if (
+              statusExec.res.exitCode !== 0 ||
+              statusExec.res.stdoutTruncated ||
+              statusExec.res.stderrTruncated
+            ) {
+              return unknown(
+                "inspect_failed",
+                "Failed to inspect Inside Docker /workspace status within output budget.",
+              );
+            }
+            const parsedStatus = parsePorcelainZInventory(
+              statusExec.res.stdout,
+              INSPECTION_MAX_ITEMS,
+            );
+            if (parsedStatus.overBudget) {
+              return unknown(
+                "inspect_failed",
+                "Inside Docker /workspace status exceeded inspection budget or was malformed.",
+              );
+            }
+
+            // Detect assume-unchanged / skip-worktree index entries hidden from `git status`.
+            const lsFilesExec = yield* runInHelper(
+              [
+                "git",
+                ...hardenedGitArgs,
+                "--git-dir=/noli/gitdir",
+                "--work-tree=/workspace",
+                "ls-files",
+                "-v",
+                "-z",
+              ],
+              "/workspace",
+            ).pipe(
+              Effect.map((res) => ({ ok: true as const, res })),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+            if (!lsFilesExec.ok) return unknownFromError(lsFilesExec.err);
+            if (
+              lsFilesExec.res.exitCode !== 0 ||
+              lsFilesExec.res.stdoutTruncated ||
+              lsFilesExec.res.stderrTruncated
+            ) {
+              return unknown(
+                "inspect_failed",
+                "Failed to inspect container index flags within output budget.",
+              );
+            }
+            const maskedIndex = parseLsFilesVFlagsZ(lsFilesExec.res.stdout, INSPECTION_MAX_ITEMS);
+            if (maskedIndex.overBudget) {
+              return unknown(
+                "inspect_failed",
+                "Container index flag inspection exceeded budget or was malformed.",
+              );
+            }
+            let hiddenUncommitted = 0;
+            for (const maskedPath of maskedIndex.paths) {
+              if (!parsedStatus.statusPaths.has(maskedPath)) {
+                hiddenUncommitted += 1;
+              }
+            }
+
+            uncommitted = parsedStatus.uncommitted + hiddenUncommitted;
+            ignored = parsedStatus.ignored;
+            hasConflicts = parsedStatus.hasConflicts;
+            statusEntries = [...parsedStatus.entries, ...maskedIndex.entries].toSorted();
+
+            // Hash exact binary diffs (unstaged + staged) so repeated in-place edits to already-dirty
+            // tracked files always alter contentDigest.
+            const [unstagedDiff, stagedDiff] = yield* Effect.all([
+              runInHelper(
+                [
+                  "git",
+                  ...hardenedGitArgs,
+                  "--git-dir=/noli/gitdir",
+                  "--work-tree=/workspace",
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--binary",
+                ],
+                "/workspace",
+              ).pipe(
+                Effect.map((res) => ({ ok: true as const, res })),
+                Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+              ),
+              runInHelper(
+                [
+                  "git",
+                  ...hardenedGitArgs,
+                  "--git-dir=/noli/gitdir",
+                  "--work-tree=/workspace",
+                  "diff",
+                  "--cached",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--binary",
+                ],
+                "/workspace",
+              ).pipe(
+                Effect.map((res) => ({ ok: true as const, res })),
+                Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+              ),
+            ]);
+            if (
+              !unstagedDiff.ok ||
+              !stagedDiff.ok ||
+              unstagedDiff.res.exitCode !== 0 ||
+              stagedDiff.res.exitCode !== 0 ||
+              unstagedDiff.res.stdoutTruncated ||
+              unstagedDiff.res.stderrTruncated ||
+              stagedDiff.res.stdoutTruncated ||
+              stagedDiff.res.stderrTruncated
+            ) {
+              return unknown(
+                "inspect_failed",
+                "Failed to compute workspace diff digest within output budget.",
+              );
+            }
+            diffRawHash = NodeCrypto.createHash("sha256")
+              .update(unstagedDiff.res.stdout, "utf8")
+              .update("\0\0", "utf8")
+              .update(stagedDiff.res.stdout, "utf8")
+              .digest("hex");
+
+            // Hash actual content of untracked, ignored (recursing into ignored directories), and
+            // masked index files with strict cumulative byte and file-count budgets.
+            const filesToHash = Array.from(
+              new Set([...parsedStatus.untrackedOrIgnoredPaths, ...maskedIndex.paths]),
+            ).toSorted();
+            if (filesToHash.length > 0) {
+              const hashedEntries: Array<string> = [];
+              let remainingBytes = WORKSPACE_CONTENT_HASH_MAX_BYTES;
+              let remainingFiles = INSPECTION_MAX_ITEMS;
+
+              for (let start = 0; start < filesToHash.length;) {
+                const batch: Array<string> = [];
+                let argvBytes = 0;
+                while (start < filesToHash.length && batch.length < 200) {
+                  const candidate = filesToHash[start]!;
+                  const candidateBytes = Buffer.byteLength(candidate, "utf8") + 1;
+                  if (batch.length > 0 && argvBytes + candidateBytes > 32 * 1024) break;
+                  batch.push(candidate);
+                  argvBytes += candidateBytes;
+                  start += 1;
+                }
+                const hashExec = yield* runInHelper(
+                  [
+                    "/bin/sh",
+                    "-c",
+                    WORKSPACE_CONTENT_HASH_SCRIPT,
+                    "--",
+                    String(remainingBytes),
+                    String(remainingFiles),
+                    ...batch,
+                  ],
+                  "/workspace",
+                ).pipe(
+                  Effect.map((res) => ({ ok: true as const, res })),
+                  Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+                );
+                if (!hashExec.ok) return unknownFromError(hashExec.err);
+                if (
+                  hashExec.res.exitCode !== 0 ||
+                  hashExec.res.stdoutTruncated ||
+                  hashExec.res.stderrTruncated ||
+                  hashExec.res.stdout.length === 0
+                ) {
+                  return unknown(
+                    "inspect_failed",
+                    hashExec.res.exitCode === 42
+                      ? "Workspace untracked/ignored files exceeded content hashing budget."
+                      : "Failed to hash untracked or ignored workspace files cleanly.",
+                  );
+                }
+                const tokens = hashExec.res.stdout.split("\0");
+                while (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
+                let idx = 0;
+                while (idx < tokens.length) {
+                  const kind = tokens[idx];
+                  if (kind === "D" || kind === "X") {
+                    const entryPath = tokens[idx + 1];
+                    if (entryPath === undefined) {
+                      return unknown("inspect_failed", "Malformed workspace content hash entry.");
+                    }
+                    hashedEntries.push(`${kind}\0${entryPath}`);
+                    remainingFiles -= 1;
+                    idx += 2;
+                  } else if (kind === "L") {
+                    const entryPath = tokens[idx + 1];
+                    const target = tokens[idx + 2];
+                    if (entryPath === undefined || target === undefined) {
+                      return unknown("inspect_failed", "Malformed symlink content hash entry.");
+                    }
+                    hashedEntries.push(`L\0${entryPath}\0${target}`);
+                    remainingFiles -= 1;
+                    idx += 3;
+                  } else if (kind === "F") {
+                    const entryPath = tokens[idx + 1];
+                    const sizeStr = tokens[idx + 2];
+                    const oid = tokens[idx + 3];
+                    const sz = sizeStr === undefined ? Number.NaN : Number.parseInt(sizeStr, 10);
+                    if (
+                      entryPath === undefined ||
+                      !Number.isFinite(sz) ||
+                      sz < 0 ||
+                      oid === undefined ||
+                      !ANY_SHA_PATTERN.test(oid)
+                    ) {
+                      return unknown("inspect_failed", "Malformed file content hash entry.");
+                    }
+                    remainingBytes -= sz;
+                    remainingFiles -= 1;
+                    if (remainingBytes < 0 || remainingFiles < 0) {
+                      return unknown(
+                        "inspect_failed",
+                        "Workspace untracked/ignored files exceeded content hashing budget.",
+                      );
+                    }
+                    hashedEntries.push(`F\0${entryPath}\0${sz}\0${oid}`);
+                    idx += 4;
+                  } else {
+                    return unknown("inspect_failed", "Malformed workspace content hash output.");
+                  }
+                }
+              }
+              hashedEntries.sort();
+              workspaceFilesHash = NodeCrypto.createHash("sha256")
+                .update(hashedEntries.join("\n"), "utf8")
+                .digest("hex");
+            }
+          }
+
+          // f) Enumerate candidate commits in container (NEVER pass Host-only SHAs into container!).
+          const revListExec = yield* runInHelper(
+            [
+              "git",
+              ...hardenedGitArgs,
+              "--git-dir=/noli/gitdir",
+              "rev-list",
+              "HEAD",
+              "--branches",
+              "--not",
+              record.baseCommit!,
+            ],
+            "/tmp",
+          ).pipe(
+            Effect.map((res) => ({ ok: true as const, res })),
+            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+          );
+          if (!revListExec.ok) return unknownFromError(revListExec.err);
+          if (
+            revListExec.res.exitCode !== 0 ||
+            revListExec.res.stdoutTruncated ||
+            revListExec.res.stderrTruncated
+          ) {
+            return unknown(
+              "inspect_failed",
+              "Failed to enumerate container commits for unimported-commit check.",
+            );
+          }
+          const candidateCommits: Array<string> = [];
+          for (const line of revListExec.res.stdout.split("\n")) {
+            const sha = line.trim();
+            if (sha.length === 0) continue;
+            if (!shaRegex.test(sha) || candidateCommits.length >= INSPECTION_MAX_ITEMS) {
+              return unknown(
+                "inspect_failed",
+                "Container commit enumeration exceeded budget or returned an invalid object ID.",
+              );
+            }
+            candidateCommits.push(sha);
+          }
+
+          // Check recoverable reflog commits outside HEAD/branches/stash (e.g. reset/amended history).
+          const reflogExec = yield* runInHelper(
+            [
+              "git",
+              ...hardenedGitArgs,
+              "--git-dir=/noli/gitdir",
+              "rev-list",
+              "--reflog",
+              "--not",
+              "HEAD",
+              "--branches",
+              ...(refsInventory.hasStashRef ? ["refs/stash"] : []),
+              record.baseCommit!,
+            ],
+            "/tmp",
+          ).pipe(
+            Effect.map((res) => ({ ok: true as const, res })),
+            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+          );
+          if (!reflogExec.ok) return unknownFromError(reflogExec.err);
+          if (
+            reflogExec.res.exitCode !== 0 ||
+            reflogExec.res.stdoutTruncated ||
+            reflogExec.res.stderrTruncated
+          ) {
+            return unknown(
+              "inspect_failed",
+              "Failed to inspect container Git reflog history within output budget.",
+            );
+          }
+          const reflogCandidates: Array<string> = [];
+          for (const line of reflogExec.res.stdout.split("\n")) {
+            const sha = line.trim();
+            if (sha.length === 0) continue;
+            if (!shaRegex.test(sha) || reflogCandidates.length >= INSPECTION_MAX_ITEMS) {
+              return unknown(
+                "inspect_failed",
+                "Container reflog enumeration exceeded budget or returned an invalid object ID.",
+              );
+            }
+            reflogCandidates.push(sha);
+          }
+
+          // g) Host-side availability + durable-ref reachability check (NO Go commit-diff protocol!).
+          const unimportedRes = yield* countUnimportedOnHost({
+            threadId: record.threadId,
+            projectRootPath: record.projectRootPath!,
+            baseCommit: record.baseCommit!,
+            candidateCommits,
+          }).pipe(
+            Effect.map((count) => ({ ok: true as const, count })),
+            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+          );
+          if (!unimportedRes.ok) {
+            return unknown("inspect_failed", unimportedRes.err.message);
+          }
+          const unimportedReflogRes = yield* countUnimportedOnHost({
+            threadId: record.threadId,
+            projectRootPath: record.projectRootPath!,
+            baseCommit: record.baseCommit!,
+            candidateCommits: reflogCandidates,
+          }).pipe(
+            Effect.map((count) => ({ ok: true as const, count })),
+            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+          );
+          if (!unimportedReflogRes.ok) {
+            return unknown("inspect_failed", unimportedReflogRes.err.message);
+          }
+
+          const counts: WorkspacePreservationCounts = {
+            unimportedCommits: unimportedRes.count,
+            uncommitted,
+            ignored,
+            stash: stashCount,
+            tag: refsInventory.tagCount,
+            unresolvedRef:
+              refsInventory.unresolvedRefCount + linkedWorktreeCount + unimportedReflogRes.count,
+            hasConflicts,
+            inProgressOperation: inProgressOps.length > 0,
+          };
+          const contentDigest = computeWorkspaceContentDigest({
+            workspaceMode: record.workspaceMode,
+            baseCommit: record.baseCommit!,
+            headSha,
+            refs: refsInventory.refs,
+            stashOids,
+            reflogOids: reflogCandidates.toSorted(),
+            inProgressOps,
+            statusEntries,
+            diffRawHash,
+            workspaceFilesHash,
+            counts,
+          });
+          return {
+            status: "inspected",
+            workspaceMode: record.workspaceMode,
+            counts,
+            contentDigest,
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+          };
+        }),
+      (helper) =>
+        broker
+          .detach(inspectExecThreadId)
+          .pipe(
+            Effect.ignore,
+            Effect.andThen(
+              runtime.stopContainer(helper.containerId, record.engineId).pipe(Effect.ignore),
+            ),
+            Effect.andThen(
+              runtime.removeContainer(helper.containerId, record.engineId).pipe(Effect.ignore),
+            ),
           ),
-          Effect.andThen(
-            runtime.removeContainer(helper.containerId, record.engineId).pipe(Effect.ignore),
-          ),
-        ),
-    );
-
-    return outcome;
+    ).pipe(Effect.catch((err) => Effect.succeed(unknownFromError(err))));
   });
 
   return ContainerWorkspaceInspection.of({ inspectWorkspace });
