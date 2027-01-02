@@ -149,17 +149,23 @@ export function dockerLoadedImageId(body: string): string | null {
 }
 
 /**
- * The ID in Podman's answer, which lists what it loaded by name: `Loaded image: sha256:…` for an
- * image with no tag. Null when it names a tag or more than one image, which the helper never is.
+ * The ID in Podman's answer, a JSON object on each line. It lists what it loaded by name, which
+ * for an image with no tag is its ID. Null when a line is none of Podman's, or when they name a tag
+ * or more than one image, which the helper never is.
  */
 export function podmanLoadedImageId(body: string): string | null {
-  let stream: string;
-  try {
-    stream = text(record(JSON.parse(body)).stream);
-  } catch {
-    return null;
+  const loaded: Array<string> = [];
+  for (const line of body.split("\n")) {
+    if (line.trim() === "") continue;
+    try {
+      const stream = text(record(JSON.parse(line)).stream).trim();
+      if (/^Loaded image/i.test(stream)) loaded.push(stream);
+    } catch {
+      return null;
+    }
   }
-  const id = /^Loaded image: (?:sha256:)?([0-9a-f]{64})$/.exec(stream.trim())?.[1];
+  if (loaded.length !== 1) return null;
+  const id = /^Loaded image(?: ID)?: (?:sha256:)?([0-9a-f]{64})$/.exec(loaded[0]!)?.[1];
   return id === undefined ? null : `sha256:${id}`;
 }
 

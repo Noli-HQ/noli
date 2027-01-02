@@ -1,5 +1,10 @@
+// oxlint-disable effecttsgo/node-builtin-import -- spells the paths the policy compares as this machine does.
+import * as NodePath from "node:path";
+
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 
 import {
   type ContainerEngineDetection,
@@ -9,16 +14,27 @@ import {
   containerWorkspaceModes,
   detectContainerEngine,
   keepIdHostId,
+  type PodmanStore,
   parseLibpodInfo,
   podmanEngineId,
   qualifyContainerEngine,
 } from "./ContainerEnginePolicy.ts";
-import { containerThreadSlug, threadMetadataPaths } from "./ContainerPaths.ts";
+import { containerThreadSlug, helperMetadataPaths, threadMetadataPaths } from "./ContainerPaths.ts";
 
 const DOCKER = { Components: [{ Name: "Engine" }, { Name: "containerd" }] };
 const PODMAN = { Components: [{ Name: "Podman Engine" }, { Name: "Conmon" }] };
 const IDENTITY = { uid: 1000, gid: 1000 };
-const STORE = { inode: 77n, ownerUid: 1000 };
+const GRAPH_ROOT = "/home/me/.local/share/containers/storage";
+const folder = (path: string, inode: bigint, createdAtMs = 1_700_000_000_000) => ({
+  path,
+  ownerUid: 1000,
+  inode,
+  createdAtMs,
+});
+const STORE: PodmanStore = {
+  graphRoot: folder(GRAPH_ROOT, 77n),
+  volumes: folder(`${GRAPH_ROOT}/volumes`, 78n),
+};
 
 const libpodBody = (
   options: {
@@ -28,7 +44,6 @@ const libpodBody = (
     readonly cgroupControllers?: ReadonlyArray<string>;
     readonly subordinateIds?: number;
     readonly owner?: number;
-    readonly graphRoot?: string;
     readonly transientStore?: boolean;
   } = {},
 ) => {
@@ -38,6 +53,7 @@ const libpodBody = (
   ];
   return {
     host: {
+      hostname: "box",
       security: {
         rootless: options.rootless ?? true,
         selinuxEnabled: options.selinuxEnabled ?? false,
@@ -47,9 +63,9 @@ const libpodBody = (
       idMappings: { uidmap: map, gidmap: map },
     },
     store: {
-      graphRoot: options.graphRoot ?? "/home/me/.local/share/containers/storage",
+      graphRoot: GRAPH_ROOT,
       graphDriverName: "overlay",
-      volumePath: "/home/me/.local/share/containers/storage/volumes",
+      volumePath: `${GRAPH_ROOT}/volumes`,
       transientStore: options.transientStore ?? false,
     },
   };
@@ -64,15 +80,54 @@ const detect = (
     version,
     info: { ID: options.id ?? "compat-id", SecurityOptions: ["name=rootless"] },
     libpod: libpod === null ? null : parseLibpodInfo(libpodBody(libpod)),
-    storage: STORE,
+    store: STORE,
     selinuxEnforce: options.enforce ?? null,
   });
 
+/**
+ * Qualifies an engine whose volumes are on this machine, or `elsewhere` behind a forwarded socket.
+ * `sent` gets each request it was sent.
+ */
 const qualify = (
   detection: ContainerEngineDetection | undefined,
   workspaceMode: "bind_worktree" | "volume" = "volume",
   identity = IDENTITY,
-) => qualifyContainerEngine({ detection, windowsContainers: false, workspaceMode, identity });
+  { elsewhere = false, sent = [] as Array<string> } = {},
+) => {
+  const here = new Set<string>();
+  return qualifyContainerEngine({
+    connection: {
+      ...(detection === undefined ? {} : { containerEngine: detection }),
+      windowsContainers: false,
+      send: (_operation, method, path, body) =>
+        Effect.sync(() => {
+          sent.push(`${method} ${path}`);
+          if (method === "POST" && !elsewhere) {
+            here.add(NodePath.join(GRAPH_ROOT, "volumes", (body as { Name: string }).Name));
+          }
+          return { status: method === "POST" ? 201 : 204, body: null };
+        }),
+    },
+    workspaceMode,
+    identity,
+  }).pipe(
+    Effect.provide(
+      FileSystem.layerNoop({
+        stat: (path) =>
+          here.has(path)
+            ? Effect.succeed({ type: "Directory" } as FileSystem.File.Info)
+            : Effect.fail(
+                PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "FileSystem",
+                  method: "stat",
+                  pathOrDescriptor: path,
+                }),
+              ),
+      }),
+    ),
+  );
+};
 
 describe("detectContainerEngine", () => {
   it("settles the family before it reads name=rootless, which both list", () => {
@@ -107,15 +162,57 @@ describe("detectContainerEngine", () => {
     const first = detect(PODMAN, {}, { id: "random-1" });
     expect(detect(PODMAN, {}, { id: "random-2" })).toEqual(first);
     expect(detect(PODMAN, {}, { id: "" })).toEqual(first);
-    const other = detect(PODMAN, { graphRoot: "/srv/containers" });
-    expect(other).toMatchObject({ kind: "profile" });
-    expect(other).not.toEqual(first);
-    // A store that was reset in place holds none of the volumes Noli recorded.
+  });
+
+  it("tells a store from another one, and from itself after a reset", () => {
     const libpod = parseLibpodInfo(libpodBody())!;
-    expect(podmanEngineId(libpod, { ...STORE, inode: 78n })).not.toBe(
-      podmanEngineId(libpod, STORE),
-    );
-    expect(podmanEngineId(libpod, null)).toBeNull();
+    const id = podmanEngineId(libpod, STORE);
+    expect(id).toMatch(/^podman:[0-9a-f]{32}$/);
+    expect(podmanEngineId(libpod, structuredClone(STORE))).toBe(id);
+    const { graphRoot, volumes } = STORE;
+    for (const other of [
+      { graphRoot: { ...graphRoot, path: "/srv/containers" }, volumes },
+      { graphRoot: { ...graphRoot, inode: 79n }, volumes },
+      // A reset that left the store's folder in place, and one on btrfs or with a reused inode.
+      { graphRoot, volumes: { ...volumes, inode: 79n } },
+      { graphRoot, volumes: { ...volumes, createdAtMs: volumes.createdAtMs + 1 } },
+      { graphRoot: { ...graphRoot, createdAtMs: graphRoot.createdAtMs + 1 }, volumes },
+    ]) {
+      expect(podmanEngineId(libpod, other)).toMatch(/^podman:/);
+      expect(podmanEngineId(libpod, other)).not.toBe(id);
+    }
+    for (const unproven of [
+      null,
+      { graphRoot, volumes: { ...volumes, ownerUid: 1001 } },
+      // No creation time to tell a reset by.
+      { graphRoot: { ...graphRoot, createdAtMs: 0 }, volumes },
+    ]) {
+      expect(podmanEngineId(libpod, unproven)).toBeNull();
+    }
+  });
+
+  it("offers no workspace on a Podman that could not run one", () => {
+    for (const lacking of [
+      { cgroupVersion: "v1" },
+      { cgroupControllers: ["memory", "pids"] },
+      { subordinateIds: 1000 },
+    ]) {
+      expect(containerWorkspaceModes(detect(PODMAN, lacking))).toEqual([]);
+    }
+  });
+
+  it("reads no map with IDs that can't be", () => {
+    const entry = (container_id: number, host_id: number, size: number) => {
+      const body = libpodBody();
+      return parseLibpodInfo({
+        ...body,
+        host: { ...body.host, idMappings: { uidmap: [{ container_id, host_id, size }] } },
+      })!.uidMap;
+    };
+    expect(entry(0, 1000, 1)).toHaveLength(1);
+    for (const map of [entry(-1, 1000, 1), entry(0, -1, 1), entry(0, 1000, 0)]) {
+      expect(map).toEqual([]);
+    }
   });
 
   it.each([
@@ -162,10 +259,31 @@ describe("qualifyContainerEngine", () => {
       expect((yield* qualify(enforcing, "bind_worktree").pipe(Effect.flip)).reason).toContain(
         "SELinux",
       );
+      // It was asked for a volume only once all else was settled, and keeps none.
+      const sent: Array<string> = [];
+      yield* qualify(enforcing, "bind_worktree", IDENTITY, { sent }).pipe(Effect.flip);
+      expect(sent).toEqual([]);
+      yield* qualify(enforcing, "volume", IDENTITY, { sent });
+      expect(sent[0]).toBe("POST /volumes/create");
+      expect(sent[1]).toMatch(/^DELETE \/volumes\/noli-engine-probe-[0-9a-f]{32}$/);
       // The harness has to be the engine's user, and no one the container keeps for itself.
       for (const uid of [0, 1001, 65_532]) {
         yield* qualify(detect(PODMAN, {}), "volume", { uid, gid: 1000 }).pipe(Effect.flip);
       }
+    }),
+  );
+});
+
+describe("an engine behind a forwarded socket", () => {
+  it.effect("is refused, though it describes a store that is here as well", () =>
+    Effect.gen(function* () {
+      const sent: Array<string> = [];
+      const refused = yield* qualify(detect(PODMAN, {}), "volume", IDENTITY, {
+        elsewhere: true,
+        sent,
+      }).pipe(Effect.flip);
+      expect(refused.reason).toContain("storage apart");
+      expect(sent.map((request) => request.split(" ")[0])).toEqual(["POST", "DELETE"]);
     }),
   );
 });
@@ -240,7 +358,7 @@ describe("containerHostConfig", () => {
   it.effect("never relabels or takes over a folder it was asked to share", () =>
     Effect.gen(function* () {
       for (const profile of [docker, podman("disabled"), podman("enforcing")]) {
-        for (const option of ["z", "Z", "U", "ro,Z"]) {
+        for (const option of ["z", "Z", "U", "ro,Z", "ro, z", "ro:U"]) {
           const refused = yield* containerHostConfig(profile, "work", {
             Binds: [`/home/me/repo/.git/objects:/noli/git-objects:${option}`],
           }).pipe(Effect.flip);
@@ -250,38 +368,98 @@ describe("containerHostConfig", () => {
     }),
   );
 
-  it.effect("relabels one thread's generated files for it alone where SELinux enforces", () =>
+  it.effect("keeps every container confined, and every share whole", () =>
     Effect.gen(function* () {
-      const stateDir = "/home/me/.noli/userdata/containers";
-      const mine = threadMetadataPaths(stateDir, "delegated:child%3A1");
-      const sibling = threadMetadataPaths(stateDir, "thread-2");
-      expect(mine.directory).toBe(
-        `${stateDir}/threads/${containerThreadSlug("delegated:child%3A1")}`,
-      );
-      const setup = (mount: ReturnType<typeof bind>) =>
-        containerHostConfig(
-          podman("enforcing"),
-          "work",
-          { Mounts: [volume, mount] },
-          mine.directory,
-        );
-      for (const path of [mine.passwdPath, mine.groupPath, mine.gitPointerPath, mine.caDir]) {
-        expect(yield* setup(bind(path, "/etc/file"))).toEqual({
-          UsernsMode: "keep-id",
-          Mounts: [volume],
-          Binds: [`${path}:/etc/file:ro,Z`],
-        });
+      for (const profile of [docker, podman("disabled"), podman("enforcing")]) {
+        for (const option of ["label=disable", "label:disable", "disable", "label=type:spc_t"]) {
+          yield* containerHostConfig(profile, "work", { SecurityOpt: [option] }).pipe(Effect.flip);
+        }
+        yield* containerHostConfig(profile, "repair", { Privileged: true }).pipe(Effect.flip);
+        yield* containerHostConfig(profile, "work", { SecurityOpt: ["no-new-privileges:true"] });
       }
-      for (const mount of [
-        bind("/home/me/repo"),
-        bind(sibling.caDir),
-        bind(`${mine.directory}/../${containerThreadSlug("thread-2")}/ca`),
-        // The whole folder, or a way to write to it.
-        bind(mine.directory),
-        bind(mine.caDir, "/x", false),
-      ]) {
-        expect((yield* setup(mount).pipe(Effect.flip)).detail).toContain("SELinux is enforcing");
+      for (const source of ["./repo", "repo/src", "..", ""]) {
+        yield* containerHostConfig(podman("disabled"), "work", {
+          Binds: [`${source}:/x`],
+        }).pipe(Effect.flip);
       }
+      expect(
+        yield* containerHostConfig(podman("enforcing"), "work", { Binds: ["noli-ws:/workspace"] }),
+      ).toMatchObject({ Binds: ["noli-ws:/workspace"] });
     }),
   );
+
+  describe("where SELinux enforces", () => {
+    const stateDir = NodePath.join("/home/me/.noli/userdata/containers");
+    const mine = threadMetadataPaths(stateDir, "delegated:child%3A1");
+    const sibling = threadMetadataPaths(stateDir, "thread-2");
+    const helper = helperMetadataPaths(stateDir, "delegated:child%3A1", "noli-inspect-1");
+    const setup = (
+      role: ContainerRole,
+      mount: ReturnType<typeof bind>,
+      roots: ReadonlyArray<string>,
+    ) => containerHostConfig(podman("enforcing"), role, { Mounts: [volume, mount] }, roots);
+
+    it.effect("relabels what was generated for the thread's container, for it alone", () =>
+      Effect.gen(function* () {
+        expect(mine.directory).toBe(
+          NodePath.join(stateDir, "threads", containerThreadSlug("delegated:child%3A1")),
+        );
+        for (const path of [
+          mine.passwdPath,
+          mine.groupPath,
+          mine.gitPointerPath,
+          mine.caDir,
+          NodePath.join(mine.overlaysDir, "digest", "settings.json"),
+          mine.inputsDir,
+        ]) {
+          expect(yield* setup("work", bind(path, "/etc/file"), [mine.directory])).toEqual({
+            UsernsMode: "keep-id",
+            Mounts: [volume],
+            Binds: [`${path}:/etc/file:ro,Z`],
+          });
+        }
+        for (const mount of [
+          bind(NodePath.join("/home/me/repo")),
+          bind(sibling.caDir),
+          bind(`${mine.directory}/../${containerThreadSlug("thread-2")}/ca`),
+          // The whole folder, a way to write to it, and targets and sources that are no paths.
+          bind(mine.directory),
+          bind(mine.caDir, "/x", false),
+          bind(mine.caDir, "x"),
+          bind("ca"),
+        ]) {
+          expect(
+            (yield* setup("work", mount, [mine.directory]).pipe(Effect.flip)).detail,
+          ).toContain("SELinux is enforcing");
+        }
+        // No folder was generated for it, or one that is nowhere in particular.
+        yield* setup("work", bind(mine.caDir), []).pipe(Effect.flip);
+        yield* setup("work", bind(mine.caDir), ["threads"]).pipe(Effect.flip);
+      }),
+    );
+
+    it.effect("gives a helper its own copies, never what the running container holds", () =>
+      Effect.gen(function* () {
+        expect(NodePath.relative(mine.directory, helper.directory)).toBe(
+          NodePath.join("helpers", "noli-inspect-1"),
+        );
+        for (const role of ["seed", "inspect", "import", "repair"] as const) {
+          const files = yield* setup(role, bind(helper.passwdPath, "/etc/passwd"), [
+            helper.directory,
+          ]);
+          expect(files).toMatchObject({ Binds: [`${helper.passwdPath}:/etc/passwd:ro,Z`] });
+          // A second private label would take the file from the container that has the first.
+          for (const roots of [[helper.directory], [mine.directory]]) {
+            yield* setup(role, bind(mine.passwdPath, "/etc/passwd"), roots).pipe(Effect.flip);
+          }
+        }
+        yield* setup("work", bind(helper.passwdPath), [mine.directory]).pipe(Effect.flip);
+        yield* setup("work", bind(helper.passwdPath), [helper.directory]).pipe(Effect.flip);
+
+        // A name can't lead out of the folder.
+        const named = helperMetadataPaths(stateDir, "thread-2", "../../ca").directory;
+        expect(NodePath.dirname(named)).toBe(NodePath.join(sibling.directory, "helpers"));
+      }),
+    );
+  });
 });

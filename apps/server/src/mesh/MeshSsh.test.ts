@@ -1122,6 +1122,39 @@ describe("container aliases", () => {
         expect((yield* ssh.containers.aliasFor(LOCAL).pipe(Effect.flip)).detail).toContain(
           "host key changed",
         );
+        const unnamed = { instanceId: "this-machine", threadSlug: SLUG };
+        expect((yield* ssh.containers.aliasFor(unnamed).pipe(Effect.flip)).reason).toBe("rejected");
+      }),
+    ),
+  );
+
+  it.effect("never pins a machine to another key than its container was reached with", () =>
+    withHome((home) =>
+      Effect.gen(function* () {
+        writeUserConfig(home);
+        const fixture = withSelf();
+        const servers = fixture.servers;
+        fixture.servers = [];
+        const ssh = yield* sshFor(home, fixture);
+        yield* ssh.refresh;
+        // The machine is seen first through a container on it.
+        fixture.servers = servers;
+        yield* ssh.containers.aliasFor({ instanceId: BUILD_BOX, threadSlug: SLUG });
+        const pin = `# noli-container-pin ${BUILD_BOX}\nnoli-${BUILD_BOX} ${hostKey(1)}\n`;
+        expect(managed(home, "known_hosts")).toBe(pin);
+
+        fixture.keys.set(BUILD_BOX, hostKey(9));
+        expect((yield* ssh.aliasFor(BUILD_BOX).pipe(Effect.flip)).detail).toContain(
+          "host key changed",
+        );
+        const status = yield* ssh.refresh;
+        expect(status.aliases.map((alias) => alias.instanceId)).toEqual([LAPTOP]);
+        expect(managed(home, "known_hosts")).toContain(pin);
+        expect(managed(home, "known_hosts")).not.toContain(hostKey(9));
+
+        // The key it was first seen with is still good for both.
+        fixture.keys.set(BUILD_BOX, hostKey(1));
+        expect(yield* ssh.aliasFor(BUILD_BOX)).toBe("noli-build-box");
       }),
     ),
   );
@@ -1219,6 +1252,21 @@ describe("container aliases", () => {
         expect(older.machine).toContain("'ssh-stdio'");
         expect(older.container).toContain("'mesh' 'ssh-proxy'");
         expect(older.container).toContain(`'--container' '${SLUG}'`);
+
+        // cmd.exe would expand the launcher's path, which only the container's line would hold.
+        const expanded = "/opt/100%/noli";
+        const unsafe = yield* sshFor(home, withSelf(), {
+          environment: { NOLI_MESH_BINARY: helper, NOLI_CLI_PATH: expanded },
+          virtualFiles: { [helper]: helper, [expanded]: expanded },
+          helperVersion: "noli-mesh 0.2.6\n",
+          windows: [],
+        });
+        yield* unsafe.refresh;
+        expect((yield* unsafe.containers.aliasFor(LOCAL).pipe(Effect.flip)).detail).toContain(
+          "characters an SSH configuration cannot hold",
+        );
+        expect(managed(home, "hosts.conf")).toContain("Host noli-build-box\n");
+        expect(managed(home, "hosts.conf")).not.toContain("%");
 
         const current = yield* proxiesWith("noli-mesh 0.2.7\n");
         expect(current.container).toContain(`'${helper}' 'ssh-stdio' '--control'`);

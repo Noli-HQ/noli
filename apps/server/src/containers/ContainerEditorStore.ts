@@ -70,7 +70,10 @@ export class ContainerEditorStore extends Context.Service<
     /** The helper took it. Answers a grant that already was active too. */
     readonly activate: (id: string, now: string) => Effect.Effect<ContainerEditorGrant | null>;
     readonly markAttached: (id: string, now: string) => Effect.Effect<ContainerEditorGrant | null>;
-    /** Starts the grace once: a second call leaves the deadline where the first put it. */
+    /**
+     * Starts the grace of a connected grant. One nobody connected with, or whose grace already
+     * runs, keeps the deadline it has: this never moves one later.
+     */
     readonly markDetached: (
       id: string,
       now: string,
@@ -273,7 +276,8 @@ const make = Effect.gen(function* () {
             updated_at = ${now}
         WHERE id = ${id}
           AND desired_state IN ('pending', 'active')
-          AND last_disconnected_at IS NULL
+          AND disconnect_expires_at IS NULL
+          AND hard_expires_at > ${now}
         RETURNING *
       `,
     );

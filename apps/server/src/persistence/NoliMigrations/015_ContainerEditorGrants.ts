@@ -26,7 +26,8 @@ export default Effect.gen(function* () {
       disconnect_expires_at TEXT,
       revoked_at TEXT,
       revocation_reason TEXT,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      CHECK ((direction = 'local') = (pairing_identity IS NULL))
     ) WITHOUT ROWID
   `;
 

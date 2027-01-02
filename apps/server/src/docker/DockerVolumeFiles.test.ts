@@ -222,6 +222,22 @@ describe("loading the helper image", () => {
 
   it.each([
     ["an ID with no prefix", `{"stream":"Loaded image: ${ID}\\n"}`, `sha256:${ID}`],
+    ["an ID it calls one", `{"stream":"Loaded image ID: sha256:${ID}\\n"}`, `sha256:${ID}`],
+    [
+      "progress around it",
+      `{"status":"Loading layer"}\n{"stream":"Loaded image: sha256:${ID}"}\n\n`,
+      `sha256:${ID}`,
+    ],
+    [
+      "one image on each line",
+      `{"stream":"Loaded image: sha256:${ID}"}\n{"stream":"Loaded image: sha256:${ID}"}`,
+      null,
+    ],
+    [
+      "a tag beside an ID",
+      `{"stream":"Loaded image: sha256:${ID}"}\n{"stream":"Loaded image: noli:latest"}`,
+      null,
+    ],
     ["a tag", '{"stream":"Loaded image: localhost/noli:latest"}', null],
     ["several images", `{"stream":"Loaded image: sha256:${ID},sha256:${ID}"}`, null],
     ["no JSON", `Loaded image: sha256:${ID}`, null],

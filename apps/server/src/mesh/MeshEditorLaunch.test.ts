@@ -6,6 +6,7 @@ import { SpawnExecutableResolution } from "@noli/shared/shell";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -132,11 +133,6 @@ it.effect(
 
 it.effect("opens a trusted container's workspace, and only through its managed alias", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const bin = yield* fs.makeTempDirectoryScoped({ prefix: "noli-container-editor-" });
-    yield* fs.writeFileString(path.join(bin, "code"), "#!/bin/sh\n");
-    yield* fs.chmod(path.join(bin, "code"), 0o755);
     const started: Array<ChildProcess.StandardCommand> = [];
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.sync(() => {
@@ -165,15 +161,17 @@ it.effect("opens a trusted container's workspace, and only through its managed a
         containerTrusted: options.trusted ?? true,
       }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(HostProcess.Platform, "linux"),
+        // Windows looks a command up through the FileSystem alone, so this needs no real editor.
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(SpawnExecutableResolution, () => "C:\\VS Code\\Code.exe"),
         Effect.provideService(
           ConfigProvider.ConfigProvider,
-          ConfigProvider.fromEnv({ env: { PATH: bin, DISPLAY: ":0" } }),
+          ConfigProvider.fromEnv({ env: { PATH: "C:\\VS Code", PATHEXT: ".EXE" } }),
         ),
       );
 
     assert.deepEqual(yield* openIn("vscode"), { kind: "opened" });
-    assert.strictEqual(started[0]?.command, "code");
+    assert.strictEqual(started[0]?.command, "C:\\VS Code\\Code.exe");
     assert.deepEqual(started[0]?.args, [
       "--new-window",
       "--remote",
@@ -187,12 +185,26 @@ it.effect("opens a trusted container's workspace, and only through its managed a
       (yield* openIn("vscode", { trusted: false }).pipe(Effect.flip)).detail,
       "Trust this container",
     );
-    for (const other of ["noli-build-box", "-oProxyCommand=sh", `${host};sh`]) {
+    for (const other of [
+      "noli-build-box",
+      "noli-container-build-box",
+      "-oProxyCommand=sh",
+      `${host};sh`,
+    ]) {
       assert.strictEqual(
         (yield* openIn("ssh", { host: other }).pipe(Effect.flip)).reason,
         "rejected",
       );
     }
     assert.lengthOf(started, 1);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        FileSystem.layerNoop({
+          stat: () => Effect.succeed({ type: "File" } as FileSystem.File.Info),
+        }),
+        Path.layer,
+      ),
+    ),
+  ),
 );

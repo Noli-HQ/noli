@@ -32,13 +32,17 @@ const decodeReply = Schema.decodeUnknownEffect(
   ),
 );
 
-/** One request line, one reply line; what follows it belongs to the SSH stream and is put back. */
-const exchange = (address: string, request: object) =>
+/**
+ * One request line, one reply line; what follows it belongs to the SSH stream and is put back.
+ * `opened` gets the socket as soon as there is one, for the caller to close on any way out.
+ */
+const exchange = (address: string, request: object, opened: (socket: NodeNet.Socket) => void) =>
   Effect.callback<
     { readonly line: string; readonly socket: NodeNet.Socket },
     MeshControl.MeshControlError
   >((resume) => {
     const socket = NodeNet.createConnection(address);
+    opened(socket);
     let received = Buffer.alloc(0);
     const fail = (cause: unknown) => {
       socket.destroy();
@@ -47,13 +51,12 @@ const exchange = (address: string, request: object) =>
     const onData = (chunk: Buffer) => {
       received = Buffer.concat([received, chunk]);
       const newline = received.indexOf(0x0a);
-      if (newline < 0) {
-        if (received.length > MAX_REPLY_BYTES) {
-          socket.destroy();
-          resume(Effect.fail(new MeshControl.MeshHelperProtocolError({})));
-        }
+      if ((newline < 0 ? received.length : newline) > MAX_REPLY_BYTES) {
+        socket.destroy();
+        resume(Effect.fail(new MeshControl.MeshHelperProtocolError({})));
         return;
       }
+      if (newline < 0) return;
       socket.off("data", onData);
       socket.off("error", fail);
       socket.off("close", fail);
@@ -79,21 +82,33 @@ export const dialContainerSsh = Effect.fn("containerSshDial.dial")(function* (
   instanceId: string,
   threadSlug: string,
 ) {
-  const { line, socket } = yield* meshEndpointAddress(controlPath).pipe(
-    Effect.mapError((cause) => new MeshControl.MeshHelperUnavailableError({ cause })),
-    Effect.flatMap((address) =>
-      exchange(address, {
-        op: "ssh_container_dial",
-        instance_id: instanceId,
-        payload: { target_slug: threadSlug },
-      }),
-    ),
-    Effect.timeoutOrElse({
-      duration: DIAL_TIMEOUT,
-      orElse: () => Effect.fail(new MeshControl.MeshHelperUnavailableError({})),
-    }),
-  );
+  if (!isContainerThreadSlug(threadSlug)) {
+    return yield* new MeshControl.MeshHelperRejectedError({
+      detail: "That is not a container's SSH name.",
+    });
+  }
+  let opened: NodeNet.Socket | undefined;
   return yield* Effect.gen(function* () {
+    const { line, socket } = yield* meshEndpointAddress(controlPath).pipe(
+      Effect.mapError((cause) => new MeshControl.MeshHelperUnavailableError({ cause })),
+      Effect.flatMap((address) =>
+        exchange(
+          address,
+          {
+            op: "ssh_container_dial",
+            instance_id: instanceId,
+            payload: { target_slug: threadSlug },
+          },
+          (created) => {
+            opened = created;
+          },
+        ),
+      ),
+      Effect.timeoutOrElse({
+        duration: DIAL_TIMEOUT,
+        orElse: () => Effect.fail(new MeshControl.MeshHelperUnavailableError({})),
+      }),
+    );
     const reply = yield* decodeReply(line).pipe(
       Effect.mapError((cause) => new MeshControl.MeshHelperProtocolError({ cause })),
     );
@@ -115,5 +130,8 @@ export const dialContainerSsh = Effect.fn("containerSshDial.dial")(function* (
       return yield* new MeshControl.MeshHelperProtocolError({});
     }
     return socket;
-  }).pipe(Effect.tapError(() => Effect.sync(() => socket.destroy())));
+  }).pipe(
+    // Interrupted too: nobody would be left to close it.
+    Effect.onError(() => Effect.sync(() => opened?.destroy())),
+  );
 });

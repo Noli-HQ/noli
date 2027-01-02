@@ -114,6 +114,16 @@ export class ContainerEditorEndedError extends Schema.TaggedError<ContainerEdito
   }
 }
 
+/** The other machine or its pairing is not named as Mesh names them. */
+export class ContainerEditorRouteError extends Schema.TaggedError<ContainerEditorRouteError>()(
+  "ContainerEditorRouteError",
+  { grantId: Schema.String },
+) {
+  override get message(): string {
+    return "Noli can't tell which machine this editor session is for.";
+  }
+}
+
 /** `refused`: the helper will never take it. `unavailable`: it may once its session is back. */
 export class ContainerEditorMeshError extends Schema.TaggedError<ContainerEditorMeshError>()(
   "ContainerEditorMeshError",
@@ -132,7 +142,16 @@ export interface ContainerEditorBinding {
   readonly threadId: ThreadId;
   readonly threadSlug: string;
   readonly generation: number;
+  /** The pairing it was authorized under, null for a local one. The helper checks its own record. */
+  readonly pairingIdentity: string | null;
   readonly expiresAtMs: number;
+}
+
+/** What this machine and a paired one agree on now. */
+export interface ContainerEditorPairing {
+  readonly identity: string;
+  /** False for a role that allows no SSH. */
+  readonly allowsEditors: boolean;
 }
 
 /**
@@ -161,6 +180,15 @@ export class ContainerEditorMeshPort extends Context.Service<
     readonly unavailable: Effect.Effect<string | null>;
     /** This machine's instance id as last seen, or null before its helper first answered. */
     readonly localInstanceId: Effect.Effect<string | null>;
+    /**
+     * The pairing that lets `peer` reach this machine (`inbound`) or this one reach it
+     * (`outbound`), or null when there is none. Asked only while a session is up, so it never
+     * guesses for a helper that is away.
+     */
+    readonly currentPairing: (
+      direction: "inbound" | "outbound",
+      peerInstanceId: string,
+    ) => Effect.Effect<ContainerEditorPairing | null, ContainerEditorMeshError>;
     /** Asks for a helper where none runs yet. */
     readonly requestHelper: Effect.Effect<void>;
     /** Registering one binding twice in a session is one registration. */
@@ -234,6 +262,7 @@ export type OpenContainerEditorError =
   | ContainerEditorUnavailableError
   | ContainerEditorLeaseError
   | ContainerEditorNotRunningError
+  | ContainerEditorRouteError
   | ContainerEditorConflictError;
 
 export class ContainerEditor extends Context.Service<
@@ -265,7 +294,13 @@ export class ContainerEditor extends Context.Service<
     /** The thread's container is gone or replaced: ends every grant to it. */
     readonly endForThread: (
       threadId: ThreadId,
-      reason: "settled" | "archived" | "rebuilt" | "deleted",
+      reason:
+        | "settled"
+        | "archived"
+        | "rebuilt"
+        | "deleted"
+        | "container_stopped"
+        | "generation_changed",
     ) => Effect.Effect<void>;
     /** The pairing no longer allows it: ends every grant made under it. */
     readonly endForPairing: (
@@ -291,12 +326,31 @@ const binding = (grant: ContainerEditorGrant): ContainerEditorBinding => ({
   threadId: grant.threadId,
   threadSlug: containerThreadSlug(grant.threadId),
   generation: grant.generation,
+  pairingIdentity: grant.pairingIdentity,
   expiresAtMs: msAt(grant.hardExpiresAt),
 });
 
 /** What an alias and the helper tell grants apart by: two live ones never share it. */
 const bindingKey = (grant: ContainerEditorGrant) =>
   JSON.stringify([grant.controllerInstanceId, grant.targetInstanceId, grant.threadId]);
+
+const INSTANCE_ID = /^[0-9a-f]{64}$/;
+
+const isRoute = (route: OpenContainerEditorInput["route"]) => {
+  switch (route.direction) {
+    case "local":
+      return true;
+    case "inbound":
+      return INSTANCE_ID.test(route.controllerInstanceId) && route.pairingIdentity.trim() !== "";
+    case "outbound":
+      return (
+        INSTANCE_ID.test(route.targetInstanceId) &&
+        route.pairingIdentity.trim() !== "" &&
+        Number.isSafeInteger(route.generation) &&
+        route.generation > 0
+      );
+  }
+};
 
 const isPastDue = (grant: ContainerEditorGrant, now: string) =>
   grant.hardExpiresAt <= now ||
@@ -319,6 +373,8 @@ const make = Effect.gen(function* () {
   let session: { readonly policyEpoch: number; readonly instanceId: string } | null = null;
   /** Grants the current session holds. A row that says `active` proves nothing about the helper. */
   const installed = new Set<string>();
+  /** Grants that ended while something may still be installing them. */
+  const ending = new Set<string>();
   /** Grants being taken back, by `bindingKey`. The helper refuses a second one for a container. */
   const dismantling = new Map<string, Fiber.Fiber<void>>();
 
@@ -374,6 +430,7 @@ const make = Effect.gen(function* () {
     grant: ContainerEditorGrant,
     heldByHelper: boolean,
   ) {
+    ending.add(grant.id);
     installed.delete(grant.id);
     yield* Queue.offer(deadlinesMoved, undefined);
     yield* publish(grant);
@@ -390,13 +447,19 @@ const make = Effect.gen(function* () {
           ),
         )
       : Effect.void;
+    const key = bindingKey(grant);
+    const earlier = dismantling.get(key);
     const fiber = yield* inBackground(
       FiberMap.remove(installs, grant.id).pipe(
+        Effect.andThen(Effect.sync(() => ending.delete(grant.id))),
         Effect.andThen(revoke),
         Effect.andThen(dropAlias(grant)),
+        // Whoever waits for this one waits for all that came before it. It waits for none itself
+        // until its own connections are closed.
+        Effect.andThen(earlier === undefined ? Effect.void : Fiber.await(earlier)),
+        Effect.asVoid,
       ),
     );
-    const key = bindingKey(grant);
     dismantling.set(key, fiber);
     fiber.addObserver(() => {
       if (dismantling.get(key) === fiber) dismantling.delete(key);
@@ -413,34 +476,77 @@ const make = Effect.gen(function* () {
     if (ended !== null) yield* dismantle(ended, heldByHelper);
   });
 
+  /** Tells the helper a later end. Losing it costs the extension, never the grant. */
+  const extendLease = (grantId: string, expiresAtMs: number) =>
+    mesh.renew(grantId, expiresAtMs).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("The Mesh helper did not renew an editor session", {
+          grantId,
+          detail: error.detail,
+        }),
+      ),
+    );
+
+  /** Why a grant may no longer be used, whoever it was given to and whatever happened since. */
+  const ownershipLost = Effect.fn("ContainerEditor.ownershipLost")(function* (
+    grant: ContainerEditorGrant,
+  ) {
+    if (
+      grant.direction !== "outbound" &&
+      (yield* threads.runningGeneration(grant.threadId)) !== grant.generation
+    ) {
+      return "container_changed";
+    }
+    if (grant.direction === "local") return null;
+    const pairing = yield* mesh.currentPairing(
+      grant.direction,
+      grant.direction === "inbound" ? grant.controllerInstanceId : grant.targetInstanceId,
+    );
+    if (pairing === null) return "unpaired";
+    if (pairing.identity !== grant.pairingIdentity) return "pairing_replaced";
+    return pairing.allowsEditors ? null : "role_lost";
+  });
+
   /**
    * Hands one grant to the helper, with the lease it was given and never a new one. Ownership is
-   * checked here too: the container may have changed since the grant was recorded, or while the
-   * server was down.
+   * checked here too: the container or the pairing may have changed since the grant was recorded,
+   * or while the server was down.
    */
   const install = Effect.fn("ContainerEditor.install")(
     function* (grantId: string) {
+      const during = session;
       const grant = yield* store.get(grantId);
       if (grant === null || !isLiveEditorGrant(grant) || isPastDue(grant, yield* nowIso)) return;
-      if (
-        grant.direction !== "outbound" &&
-        (yield* threads.runningGeneration(grant.threadId)) !== grant.generation
-      ) {
-        return yield* endGrant(grantId, "revoked", "container_changed");
-      }
+      const lost = yield* ownershipLost(grant);
+      if (lost !== null) return yield* endGrant(grantId, "revoked", lost);
       const earlier = dismantling.get(bindingKey(grant));
       if (earlier !== undefined) yield* Fiber.await(earlier);
+      // Ended while it waited its turn: the helper never hears of it.
+      if (ending.has(grantId)) return;
       yield* mesh.register(binding(grant));
-      const current = yield* store.activate(grantId, yield* nowIso);
-      if (current === null) {
-        return yield* mesh.revoke(grantId);
+      const now = yield* nowIso;
+      const current = yield* store.activate(grantId, now);
+      // What ended it takes it back from the helper as well.
+      if (current === null) return;
+      // In one step: `ready` must never follow the `revoked` of a grant that ended meanwhile, nor
+      // be said of a session that is gone.
+      const told = yield* Effect.sync(() => {
+        if (session !== during || ending.has(grantId)) return null;
+        installed.add(grantId);
+        return PubSub.publishUnsafe(changed, attachmentAt(current, now));
+      });
+      if (told === null) return;
+      // Full: this one makes room by dropping the oldest.
+      if (!told) yield* publish(current);
+      // Renewed on its way, before anyone could know the helper had to be told.
+      const latest = yield* store.get(grantId);
+      if (
+        latest !== null &&
+        isLiveEditorGrant(latest) &&
+        latest.hardExpiresAt !== grant.hardExpiresAt
+      ) {
+        yield* extendLease(grantId, msAt(latest.hardExpiresAt));
       }
-      installed.add(grantId);
-      // Renewed while it was on its way.
-      if (current.hardExpiresAt !== grant.hardExpiresAt) {
-        yield* mesh.renew(grantId, msAt(current.hardExpiresAt));
-      }
-      yield* publish(current);
     },
     (effect, grantId) =>
       effect.pipe(
@@ -474,6 +580,7 @@ const make = Effect.gen(function* () {
     function* (input) {
       const { route, threadId } = input;
       const lifetimeMs = yield* checkLifetime(input.lifetimeMs);
+      if (!isRoute(route)) return yield* new ContainerEditorRouteError({ grantId: input.grantId });
       const unavailable = yield* mesh.unavailable;
       if (unavailable !== null) {
         return yield* new ContainerEditorUnavailableError({ reason: unavailable });
@@ -568,18 +675,7 @@ const make = Effect.gen(function* () {
         if (renewed === null) continue;
         yield* Queue.offer(deadlinesMoved, undefined);
         yield* publish(renewed);
-        if (installed.has(grantId)) {
-          yield* inBackground(
-            mesh.renew(grantId, hardExpiresAt).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning("The Mesh helper did not renew an editor session", {
-                  grantId,
-                  detail: error.detail,
-                }),
-              ),
-            ),
-          );
-        }
+        if (installed.has(grantId)) yield* inBackground(extendLease(grantId, hardExpiresAt));
         return yield* attachment(renewed);
       }
       return yield* ended;
@@ -610,8 +706,8 @@ const make = Effect.gen(function* () {
   /** Every connection closed with the session. The grants stay, for the next one to take up. */
   const loseSession = Effect.fn("ContainerEditor.loseSession")(function* () {
     session = null;
-    installed.clear();
     yield* FiberMap.clear(installs);
+    installed.clear();
     for (const grant of yield* store.listLive()) {
       if (grant.disconnectExpiresAt === null) yield* markDetached(grant.id);
       else yield* publish(grant);
@@ -689,17 +785,21 @@ const make = Effect.gen(function* () {
   // A grant that was connected when the last server died has no record of when it stopped being so,
   // and a guess could outlast the real grace. An orderly stop records it in the finalizer below.
   yield* expireDue();
-  const recovered: Array<ContainerEditorGrant> = [];
+  let recovers = false;
   for (const grant of yield* store.listLive()) {
     if (grant.disconnectExpiresAt === null) {
       yield* endGrant(grant.id, "revoked", "disconnect_unproven");
     } else {
-      recovered.push(grant);
+      recovers = true;
     }
   }
-  if (recovered.length > 0) yield* mesh.requestHelper;
-  yield* inBackground(
-    ssh.retain(recovered.filter((grant) => grant.direction !== "inbound").map(sshTarget)),
+  if (recovers) yield* mesh.requestHelper;
+  // Reads what is live when it runs, and every new alias waits for it.
+  const retaining = yield* inBackground(
+    Effect.gen(function* () {
+      const live = yield* store.listLive();
+      yield* ssh.retain(live.filter((grant) => grant.direction !== "inbound").map(sshTarget));
+    }),
   );
 
   // Before the workers, so it runs once they have stopped.
@@ -737,11 +837,15 @@ const make = Effect.gen(function* () {
       ) {
         return yield* new ContainerEditorEndedError({ grantId });
       }
+      // Both take aliases away, and could take this one right after it was written.
+      yield* Fiber.await(retaining);
+      const earlier = dismantling.get(bindingKey(grant));
+      if (earlier !== undefined) yield* Fiber.await(earlier);
       const alias = yield* ssh.aliasFor(sshTarget(grant));
       // Ended while the alias was being written: what ended it found none to drop.
       const current = yield* store.get(grantId);
       if (current === null || !isLiveEditorGrant(current)) {
-        yield* ssh.drop(sshTarget(grant));
+        yield* dropAlias(grant);
         return yield* new ContainerEditorEndedError({ grantId });
       }
       return alias;

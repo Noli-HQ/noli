@@ -607,6 +607,8 @@ const make = Effect.gen(function* () {
   type ProxyStrategy = {
     readonly command: (instanceId: string, threadSlug?: string) => string;
     readonly unwritable: boolean;
+    /** The same for a container's command, which can be another program's. */
+    readonly containersUnwritable: boolean;
   };
 
   const strategyFromWords = (wordsFor: ProxyWords, needsElectronNode: boolean): ProxyStrategy => {
@@ -631,7 +633,7 @@ const make = Effect.gen(function* () {
                 ...wordsFor(instanceId, threadSlug).map(proxyArgument),
               ].join(" ")
             : wordsFor(instanceId, threadSlug).map(proxyArgument).join(" ");
-    return { command, unwritable };
+    return { command, unwritable, containersUnwritable: unwritable };
   };
 
   const fallbackStrategy: ProxyStrategy = strategyFromWords(
@@ -670,6 +672,7 @@ const make = Effect.gen(function* () {
       command: (instanceId: string, threadSlug?: string) =>
         (threadSlug === undefined ? direct : fallbackStrategy).command(instanceId, threadSlug),
       unwritable: direct.unwritable,
+      containersUnwritable: fallbackStrategy.unwritable,
     };
   }).pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
@@ -713,6 +716,9 @@ const make = Effect.gen(function* () {
         Effect.mapError((error) => (error._tag === "PlatformError" ? storageError(error) : error)),
       );
 
+  const unwritablePath = () =>
+    rejected("Noli's install or home folder path has characters an SSH configuration cannot hold.");
+
   /**
    * Rewrites this home's managed files from what is stored, keeping only paired servers (all of
    * them when `servers` is undefined). A server that is no longer paired loses its alias and pin,
@@ -724,18 +730,20 @@ const make = Effect.gen(function* () {
     stored: Stored,
     include: IncludeMode,
   ) {
-    if (strategy.unwritable) {
-      return yield* rejected(
-        "Noli's install or home folder path has characters an SSH configuration cannot hold.",
-      );
-    }
+    if (strategy.unwritable) return yield* unwritablePath();
     yield* ensureInclude(include);
     const paired =
       servers === undefined
         ? undefined
         : new Map(servers.map((server) => [server.instance_id, server.name] as const));
     const containers = stored.containers
-      .filter((entry) => entry.self || (paired?.has(entry.instanceId) ?? true))
+      .filter(
+        (entry) =>
+          // One that can't be written is dropped, so the machines' aliases still are.
+          !strategy.containersUnwritable &&
+          INSTANCE_ID.test(entry.instanceId) &&
+          (entry.self || (paired?.has(entry.instanceId) ?? true)),
+      )
       .toSorted((a, b) => a.host.localeCompare(b.host));
     const kept = [...stored.pins]
       .filter(([instanceId]) => INSTANCE_ID.test(instanceId) && (paired?.has(instanceId) ?? true))
@@ -847,18 +855,41 @@ const make = Effect.gen(function* () {
     })),
   );
 
-  /** A host key for a server that serves one now; a pin is never replaced. */
-  const pinFresh = Effect.fnUntraced(function* (pins: Pins, instanceId: string, hostKey: string) {
+  /**
+   * Refuses any key but the one this home first saw from a machine, whether for the machine itself
+   * or for a container on it.
+   */
+  const checkHostKey = Effect.fnUntraced(function* (
+    { pins, containers }: Stored,
+    instanceId: string,
+    hostKey: string,
+  ) {
     if (!isEd25519HostKey(hostKey)) {
       return yield* rejected("The paired machine served an SSH host key Noli cannot pin.");
     }
-    const pinned = pins.get(instanceId);
-    if (pinned !== undefined && pinned.key !== hostKey) {
+    const known = [
+      pins.get(instanceId)?.key,
+      ...containers.filter((entry) => entry.instanceId === instanceId).map((entry) => entry.key),
+    ];
+    if (known.some((key) => key !== undefined && key !== hostKey)) {
       return yield* rejected(
         "The paired machine's SSH host key changed. Forget the machine and pair with it again.",
       );
     }
-    pins.set(instanceId, { host: pinned?.host, key: hostKey, enabled: true });
+  });
+
+  /** A host key for a server that serves one now; a pin is never replaced. */
+  const pinFresh = Effect.fnUntraced(function* (
+    stored: Stored,
+    instanceId: string,
+    hostKey: string,
+  ) {
+    yield* checkHostKey(stored, instanceId, hostKey);
+    stored.pins.set(instanceId, {
+      host: stored.pins.get(instanceId)?.host,
+      key: hostKey,
+      enabled: true,
+    });
   });
 
   /** A server that serves this device no SSH loses its alias; its pin stays, so a new key is still refused. */
@@ -901,7 +932,7 @@ const make = Effect.gen(function* () {
       const { pins } = yield* locked(
         Effect.gen(function* () {
           const stored = yield* readStored;
-          yield* pinFresh(stored.pins, instanceId, hostKey);
+          yield* pinFresh(stored, instanceId, hostKey);
           return yield* write(strategy, servers, stored, "require");
         }),
       );
@@ -924,18 +955,17 @@ const make = Effect.gen(function* () {
     yield* locked(
       Effect.gen(function* () {
         const stored = yield* readStored;
-        const { pins } = stored;
         for (const [instanceId, result] of served) {
           if (result._tag === "Success") {
             // One server's changed key must not keep the others unreachable; opening it says so.
-            yield* pinFresh(pins, instanceId, result.success).pipe(
+            yield* pinFresh(stored, instanceId, result.success).pipe(
               Effect.catch((cause) =>
                 Effect.logWarning("Did not pin a paired machine's SSH host key", { cause }),
               ),
             );
           }
           // An offline server keeps the alias it had, or gets none.
-          else if (refusesSsh(result.failure)) disable(pins, instanceId);
+          else if (refusesSsh(result.failure)) disable(stored.pins, instanceId);
         }
         yield* write(strategy, servers, stored, "add");
       }),
@@ -969,7 +999,7 @@ const make = Effect.gen(function* () {
   const containerAliasFor: MeshContainerSsh["Service"]["aliasFor"] = Effect.fn(
     "MeshContainerSsh.aliasFor",
   )(function* ({ instanceId, threadSlug }) {
-    if (!isContainerThreadSlug(threadSlug)) {
+    if (!INSTANCE_ID.test(instanceId) || !isContainerThreadSlug(threadSlug)) {
       return yield* rejected("That is not a container's SSH name.");
     }
     const helper = yield* control.status.pipe(Effect.mapError(MeshControl.toMeshError));
@@ -985,21 +1015,12 @@ const make = Effect.gen(function* () {
       return yield* configRefusal(state);
     }
     const strategy = yield* resolveProxyStrategy;
+    if (strategy.containersUnwritable) return yield* unwritablePath();
     const key = yield* control.sshInfo(instanceId).pipe(Effect.mapError(MeshControl.toMeshError));
     const { containers } = yield* locked(
       Effect.gen(function* () {
         const stored = yield* readStored;
-        const pinned =
-          stored.pins.get(instanceId)?.key ??
-          stored.containers.find((entry) => entry.instanceId === instanceId)?.key;
-        if (!isEd25519HostKey(key)) {
-          return yield* rejected("That machine served an SSH host key Noli cannot pin.");
-        }
-        if (pinned !== undefined && pinned !== key) {
-          return yield* rejected(
-            "That machine's SSH host key changed. Forget the machine and pair with it again.",
-          );
-        }
+        yield* checkHostKey(stored, instanceId, key);
         const known = stored.containers.find((entry) =>
           isContainer(entry, { instanceId, threadSlug }),
         );

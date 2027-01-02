@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- a Podman engine's identity is a digest of where its store is, and mount sources are compared as paths.
+// oxlint-disable effecttsgo/node-builtin-import -- a Podman engine's identity is a digest of its store, its proof a random name, and mount sources are compared as paths.
 /**
  * Which engine answered, and how containers have to be created on it. Podman speaks Docker's API
  * and lists the same `name=rootless` option, so the family is settled before anything else is read.
@@ -14,6 +14,10 @@ import {
 } from "@noli/contracts/containers";
 import { DockerEngineId, type DockerEngineSelinux } from "@noli/contracts/docker";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+
+import type { DockerConnection } from "../docker/DockerEngine.ts";
+import { HELPER_METADATA_FOLDER } from "./ContainerPaths.ts";
 
 /** The bridge's own user in every container (`ContainerToolsVolume.CONTAINER_BRIDGE_UID`). */
 const BRIDGE_UID = 65532;
@@ -41,6 +45,7 @@ interface IdMapEntry {
 
 /** What `/libpod/info`, which only Podman answers, says about the engine. */
 export interface LibpodInfo {
+  readonly hostname: string;
   readonly rootless: boolean;
   readonly selinuxEnabled: boolean;
   readonly cgroupVersion: string;
@@ -55,10 +60,18 @@ export interface LibpodInfo {
   readonly transientStore: boolean;
 }
 
-/** The store's folder as this machine sees it, which ties the engine's answer to a real store. */
-export interface ContainerStorageStat {
-  readonly inode: bigint;
+/** A folder of the store as this machine has it, with every link in its path followed. */
+export interface PodmanStoreFolder {
+  readonly path: string;
   readonly ownerUid: number;
+  readonly inode: bigint;
+  readonly createdAtMs: number;
+}
+
+/** Where an engine says it keeps things, found on this machine. */
+export interface PodmanStore {
+  readonly graphRoot: PodmanStoreFolder;
+  readonly volumes: PodmanStoreFolder;
 }
 
 type ContainerEngineRefusal = "rootful_podman" | "podman_identity" | "contradictory" | "unknown";
@@ -95,7 +108,10 @@ const idMap = (value: unknown): ReadonlyArray<IdMapEntry> =>
     const { container_id: containerId, host_id: hostId, size } = record(item);
     return Number.isSafeInteger(containerId) &&
       Number.isSafeInteger(hostId) &&
-      Number.isSafeInteger(size)
+      Number.isSafeInteger(size) &&
+      Number(containerId) >= 0 &&
+      Number(hostId) >= 0 &&
+      Number(size) > 0
       ? [{ containerId: Number(containerId), hostId: Number(hostId), size: Number(size) }]
       : [];
   });
@@ -118,6 +134,7 @@ export function parseLibpodInfo(body: unknown): LibpodInfo | null {
     return null;
   }
   return {
+    hostname: text(host.hostname),
     rootless: security.rootless,
     selinuxEnabled: security.selinuxEnabled === true,
     cgroupVersion: text(host.cgroupVersion),
@@ -132,30 +149,29 @@ export function parseLibpodInfo(body: unknown): LibpodInfo | null {
 }
 
 const engineUser = (map: ReadonlyArray<IdMapEntry>) =>
-  map.find((entry) => entry.containerId === 0 && entry.size > 0)?.hostId ?? null;
+  map.find((entry) => entry.containerId === 0)?.hostId ?? null;
 
 /**
- * A rootless Podman's identity. Its `/info.ID` is a new random one for every request, so the
- * identity is the user who runs it and the store it keeps, and only when that store is a folder of
- * that user's on this machine: two engines in VMs can name the same path. The folder's inode tells
- * a store that was reset from the one whose containers and volumes Noli recorded.
+ * Podman's `/info.ID` is random for every request, so its identity is its user and both folders of
+ * its store. Inode and creation time outlive a reboot, and together not a reset: ext4 reuses an
+ * inode, and every btrfs subvolume has 256. A forwarded socket can describe folders that are here
+ * as well, so this names a store and proves no engine: `qualifyContainerEngine` does.
  */
 export function podmanEngineId(
   libpod: LibpodInfo,
-  storage: ContainerStorageStat | null,
+  store: PodmanStore | null,
 ): DockerEngineId | null {
   const owner = engineUser(libpod.uidMap);
-  if (owner === null || storage === null || storage.ownerUid !== owner || libpod.transientStore) {
-    return null;
-  }
+  if (owner === null || store === null || libpod.transientStore) return null;
+  const folders = [store.graphRoot, store.volumes];
+  // A file system that keeps no creation time reports none, or the epoch.
+  if (folders.some((folder) => folder.ownerUid !== owner || !(folder.createdAtMs > 0))) return null;
   const digest = NodeCrypto.createHash("sha256")
     .update(
       JSON.stringify([
         owner,
-        libpod.graphRoot,
         libpod.graphDriver,
-        libpod.volumePath,
-        storage.inode.toString(),
+        ...folders.map((folder) => [folder.path, folder.inode.toString(), folder.createdAtMs]),
       ]),
     )
     .digest("hex");
@@ -169,7 +185,8 @@ export function detectContainerEngine(input: {
   readonly info: unknown;
   /** `/libpod/info`, null when the engine has none. */
   readonly libpod: LibpodInfo | null;
-  readonly storage: ContainerStorageStat | null;
+  /** Null when the store it names is not one on this machine. */
+  readonly store: PodmanStore | null;
   /** `/sys/fs/selinux/enforce`, null when it can't be read. */
   readonly selinuxEnforce: string | null;
 }): ContainerEngineDetection {
@@ -181,7 +198,7 @@ export function detectContainerEngine(input: {
   if (hint === "podman") {
     if (libpod === null) return { kind: "refused", refusal: "podman_identity" };
     if (!libpod.rootless) return { kind: "refused", refusal: "rootful_podman" };
-    const engineId = podmanEngineId(libpod, input.storage);
+    const engineId = podmanEngineId(libpod, input.store);
     if (engineId === null) return { kind: "refused", refusal: "podman_identity" };
     return {
       kind: "profile",
@@ -218,8 +235,18 @@ export function containerWorkspaceModes(
   detection: ContainerEngineDetection,
 ): ReadonlyArray<ContainerWorkspaceMode> {
   if (detection.kind === "refused") return [];
-  const { profile } = detection;
+  const { profile, libpod } = detection;
   if (profile.family === "docker") return profile.rootless ? [] : ["bind_worktree", "volume"];
+  const user = libpod === undefined ? null : engineUser(libpod.uidMap);
+  const group = libpod === undefined ? null : engineUser(libpod.gidMap);
+  if (
+    libpod === undefined ||
+    user === null ||
+    group === null ||
+    podmanProblem(libpod, { uid: user, gid: group }) !== null
+  ) {
+    return [];
+  }
   // A bound worktree needs the repository relabelled, `.git/objects` with it.
   return profile.selinux === "enforcing" ? ["volume"] : ["bind_worktree", "volume"];
 }
@@ -275,6 +302,23 @@ function keepIdMappingProblem(
     : "This user has too few subordinate IDs. Give it at least 65,536 in /etc/subuid and /etc/subgid, then run `podman system migrate`.";
 }
 
+/** Why this Podman can't run a container for the harness user, whatever its storage; or null. */
+function podmanProblem(
+  libpod: LibpodInfo,
+  identity: { readonly uid: number; readonly gid: number },
+): string | null {
+  if (libpod.cgroupVersion !== "v2") {
+    return "Podman needs cgroups v2 to limit a container's memory, processes and CPU.";
+  }
+  const missing = REQUIRED_CGROUP_CONTROLLERS.filter(
+    (controller) => !libpod.cgroupControllers.includes(controller),
+  );
+  if (missing.length > 0) {
+    return `Podman can't limit a container's ${missing.join(", ")} here. Delegate those cgroup controllers to your user.`;
+  }
+  return keepIdMappingProblem(libpod, identity);
+}
+
 const REFUSALS: Record<ContainerEngineRefusal, string> = {
   rootful_podman:
     "This Podman runs as root. Noli Containers need rootless Podman: start `podman.socket` as your own user.",
@@ -284,27 +328,63 @@ const REFUSALS: Record<ContainerEngineRefusal, string> = {
   unknown: "Noli doesn't recognize this container engine.",
 };
 
+/** What to tell the user about an engine no container may run on, or null for one not refused. */
+export const containerEngineRefusal = (
+  detection: ContainerEngineDetection | undefined,
+): string | null => (detection?.kind === "refused" ? REFUSALS[detection.refusal] : null);
+
 /**
- * The engine's profile when it can run container threads in `workspaceMode`, for the user the
- * harness runs as. Everything else is refused with what to change.
+ * Whether the engine writes to the volumes folder this machine has: a volume made through its API,
+ * with a name nobody can guess, has to appear there. Nothing it says about itself can show that,
+ * since a forwarded socket's engine can have the same user, host name and paths.
+ */
+const provePodmanStore = Effect.fn("ContainerEnginePolicy.provePodmanStore")(function* (
+  connection: Pick<DockerConnection, "send">,
+  libpod: LibpodInfo,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const name = `noli-engine-probe-${NodeCrypto.randomBytes(16).toString("hex")}`;
+  const unavailable = (cause: { readonly message: string }) =>
+    new ContainerEngineUnavailable({ reason: cause.message });
+  return yield* Effect.acquireUseRelease(
+    connection
+      .send("createEngineProbe", "POST", "/volumes/create", {
+        Name: name,
+        Labels: { "noli.managed": "engine-probe", "codes.noli.owner": "runtime" },
+      })
+      .pipe(Effect.mapError(unavailable)),
+    ({ status }) =>
+      status >= 300
+        ? Effect.succeed(false)
+        : fs.stat(NodePath.join(libpod.volumePath, name)).pipe(
+            Effect.map((info) => info.type === "Directory"),
+            Effect.orElseSucceed(() => false),
+          ),
+    () => connection.send("removeEngineProbe", "DELETE", `/volumes/${name}`).pipe(Effect.ignore),
+  );
+});
+
+/**
+ * The gate: no container is created on an engine that did not pass it for its workspace and the
+ * harness user. Only here is a Podman proven to keep its volumes on this machine. That takes a
+ * volume, so a caller keeps the answer while the socket and the engine's ID stay the same.
  */
 export const qualifyContainerEngine = Effect.fn("ContainerEnginePolicy.qualifyContainerEngine")(
   function* (input: {
-    readonly detection: ContainerEngineDetection | undefined;
-    readonly windowsContainers: boolean;
+    readonly connection: Pick<DockerConnection, "containerEngine" | "windowsContainers" | "send">;
     readonly workspaceMode: ContainerWorkspaceMode;
     readonly identity: { readonly uid: number; readonly gid: number };
   }) {
-    if (input.windowsContainers) {
+    const { containerEngine: detection, windowsContainers } = input.connection;
+    if (windowsContainers) {
       return yield* new ContainerEngineUnavailable({
         engineKind: "windows_containers",
         reason: "Switch Docker to Linux containers to run Noli Container threads.",
       });
     }
-    const { detection } = input;
     if (detection === undefined || detection.kind === "refused") {
       return yield* new ContainerEngineUnavailable({
-        reason: REFUSALS[detection?.refusal ?? "unknown"],
+        reason: containerEngineRefusal(detection) ?? REFUSALS.unknown,
       });
     }
     const { profile, libpod } = detection;
@@ -319,24 +399,16 @@ export const qualifyContainerEngine = Effect.fn("ContainerEnginePolicy.qualifyCo
     if (libpod === undefined) {
       return yield* new ContainerEngineUnavailable({ reason: REFUSALS.podman_identity });
     }
-    const missing = REQUIRED_CGROUP_CONTROLLERS.filter(
-      (controller) => !libpod.cgroupControllers.includes(controller),
-    );
-    if (libpod.cgroupVersion !== "v2" || missing.length > 0) {
-      return yield* new ContainerEngineUnavailable({
-        reason:
-          libpod.cgroupVersion === "v2"
-            ? `Podman can't limit a container's ${missing.join(", ")} here. Delegate those cgroup controllers to your user.`
-            : "Podman needs cgroups v2 to limit a container's memory, processes and CPU.",
-      });
-    }
-    const problem = keepIdMappingProblem(libpod, input.identity);
+    const problem = podmanProblem(libpod, input.identity);
     if (problem !== null) return yield* new ContainerEngineUnavailable({ reason: problem });
     if (!containerWorkspaceModes(detection).includes(input.workspaceMode)) {
       return yield* new ContainerEngineUnavailable({
         reason:
           "SELinux is enforcing on this machine, so a container can't use the project's folder without relabelling it. Choose Inside Docker for the workspace.",
       });
+    }
+    if (!(yield* provePodmanStore(input.connection, libpod))) {
+      return yield* new ContainerEngineUnavailable({ reason: REFUSALS.podman_identity });
     }
     return profile;
   },
@@ -353,42 +425,66 @@ export type ContainerRole =
   | "system"
   | "repair";
 
-const RELABELS_OR_CHOWNS = new Set(["z", "Z", "U"]);
+const CHANGES_SOURCE = new Set(["z", "Z", "U"]);
+const VOLUME_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+/** `label=disable`, its bare and colon forms, and a type of the caller's own, as `spc_t` is. */
+const LOOSENS_SELINUX = /^(?:label[=:])?disable$|^label[=:]type[:=]/i;
 
-/** Whether a bind's options would relabel its source (`z`, `Z`) or change its owner (`U`). */
-const bindOptionsChangeSource = (options: string): boolean =>
-  options.split(",").some((option) => RELABELS_OR_CHOWNS.has(option.trim()));
+/** Whether `path` is inside `root` and is not `root` itself; both absolute. */
+const isStrictlyInside = (root: string, path: string) => {
+  const inside = NodePath.relative(root, path);
+  return inside !== "" && !inside.startsWith("..") && !NodePath.isAbsolute(inside);
+};
+
+const HELPER_ROOT = new RegExp(`[/\\\\]${HELPER_METADATA_FOLDER}[/\\\\][^/\\\\]+[/\\\\]?$`);
 
 /**
  * `hostConfig` as this engine needs it. One user mapping for every role is what lets each of them
- * read what another wrote to a volume. Where SELinux enforces, a bind is Noli's own per-thread
- * metadata, relabelled for this container alone, or it is refused: nothing of the owner's is ever
- * relabelled or chowned.
+ * read what another wrote to a volume. Where SELinux enforces, a bind is something Noli generated
+ * for this one container, relabelled for it alone, or it is refused: nothing of the owner's is ever
+ * relabelled or chowned, and no helper is given what the thread's running container holds.
  */
 export const containerHostConfig = Effect.fn("ContainerEnginePolicy.containerHostConfig")(
   function* (
     profile: ContainerEngineProfile,
     role: ContainerRole,
     hostConfig: Readonly<Record<string, unknown>>,
-    /** `threadMetadataPaths(…).directory` of the container's own thread, if it has one. */
-    metadataDirectory: string | null = null,
+    /**
+     * The folders generated for this container: `threadMetadataPaths(…).directory` for the
+     * thread's own, `helperMetadataPaths(…).directory` for any other.
+     */
+    metadataDirectories: ReadonlyArray<string> = [],
   ) {
     const refuse = (detail: string) =>
       new ContainerOperationError({ operation: `${role} container setup`, detail });
-    const binds = list(hostConfig.Binds).map(text);
-    // The third field on is options; a source or target never holds a colon in what Noli writes.
-    if (binds.some((bind) => bindOptionsChangeSource(bind.split(":").slice(2).join(":")))) {
+    const binds = list(hostConfig.Binds).map((bind) => text(bind).split(":"));
+    // A source or target holds no colon in what Noli writes, so all that follows is options.
+    const changesSource = binds.some(([, , ...rest]) =>
+      rest.flatMap((part) => part.split(",")).some((option) => CHANGES_SOURCE.has(option.trim())),
+    );
+    if (changesSource) {
       return yield* refuse("A mount may not relabel or take over the files it shares.");
+    }
+    if (
+      hostConfig.Privileged === true ||
+      list(hostConfig.SecurityOpt).some((option) => LOOSENS_SELINUX.test(text(option).trim()))
+    ) {
+      return yield* refuse("A container may not be taken out of SELinux's confinement.");
     }
     if (profile.family === "docker") return hostConfig;
     const userns = text(hostConfig.UsernsMode);
     if (userns !== "" && userns !== "keep-id") {
       return yield* refuse("Every container on Podman shares one user mapping.");
     }
+    // Podman takes a relative source for a folder, and would find it wherever its service runs.
+    const shares = binds.map(([source = ""]) => source);
+    if (shares.some((source) => !source.startsWith("/") && !VOLUME_NAME.test(source))) {
+      return yield* refuse("A mount names neither a volume nor a whole path.");
+    }
     const mapped = { ...hostConfig, UsernsMode: "keep-id" };
     if (profile.selinux !== "enforcing") return mapped;
 
-    if (binds.some((bind) => bind.startsWith("/"))) {
+    if (shares.some((source) => source.startsWith("/"))) {
       return yield* refuse("SELinux is enforcing, so host folders can't be shared.");
     }
     const mounts = list(hostConfig.Mounts).map(record);
@@ -397,13 +493,22 @@ export const containerHostConfig = Effect.fn("ContainerEnginePolicy.containerHos
       if (mount.Type !== "bind") continue;
       const source = text(mount.Source);
       const target = text(mount.Target);
-      const inside =
-        metadataDirectory === null ? ".." : NodePath.relative(metadataDirectory, source);
+      const generated =
+        NodePath.isAbsolute(source) &&
+        metadataDirectories.some(
+          (root) =>
+            NodePath.isAbsolute(root) &&
+            isStrictlyInside(root, source) &&
+            (role === "work"
+              ? !HELPER_ROOT.test(root) &&
+                source !== NodePath.join(root, HELPER_METADATA_FOLDER) &&
+                !isStrictlyInside(NodePath.join(root, HELPER_METADATA_FOLDER), source)
+              : HELPER_ROOT.test(root)),
+        );
       if (
-        inside === "" ||
-        inside.startsWith("..") ||
-        NodePath.isAbsolute(inside) ||
+        !generated ||
         mount.ReadOnly !== true ||
+        !target.startsWith("/") ||
         source.includes(":") ||
         target.includes(":")
       ) {
@@ -414,10 +519,11 @@ export const containerHostConfig = Effect.fn("ContainerEnginePolicy.containerHos
       // Docker's `Mounts` has no field for a label; only the short form does.
       relabelled.push(`${source}:${target}:ro,Z`);
     }
+    const volumes = binds.map((bind) => bind.join(":"));
     return {
       ...mapped,
       Mounts: mounts.filter((mount) => mount.Type !== "bind"),
-      ...(binds.length + relabelled.length === 0 ? {} : { Binds: [...binds, ...relabelled] }),
+      ...(volumes.length + relabelled.length === 0 ? {} : { Binds: [...volumes, ...relabelled] }),
     };
   },
 );

@@ -16,7 +16,7 @@ import { readEditorEnv } from "../process/externalLauncher.ts";
 const LAUNCHER_UNSAFE = /[\0-\x1f\x7f"]/;
 
 /** A managed container alias, and nothing ssh could read as an option or a shell as more words. */
-const CONTAINER_HOST = /^noli-container-[a-z0-9-]+$/;
+const CONTAINER_HOST = /^noli-container-[a-z0-9-]+-[0-9a-f]{24}$/;
 /** Where every container has its thread's files. */
 const CONTAINER_WORKSPACE = "/workspace";
 

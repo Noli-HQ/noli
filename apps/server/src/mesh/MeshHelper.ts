@@ -40,6 +40,10 @@ const SSH_STDIO_SINCE = "0.2.3";
 const CONTAINER_SSH_SINCE = "0.2.7-0";
 const CONTAINER_SSH_OUTDATED =
   "Noli's Mesh helper is too old to open containers in an editor. Update Noli, then try again.";
+const CONTAINER_SSH_UNCHECKED =
+  "Noli could not tell which Mesh helper it has, and is trying again.";
+const CONTAINER_SSH_NO_BROKER =
+  "Noli's container service is not running, so editors can't open containers.";
 
 const PRERELEASE_IDENTIFIER = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
 // SemVer 2.0.0 exactly: the shared parser would also accept `0.2` or `0.2.0-` as a release.
@@ -315,17 +319,19 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
   }
   const policy = (yield* ManagedPolicy.ManagedPolicy).summary;
   const editorDenial = managedCapabilityDenial(policy, "containerEditors");
-  if (editorDenial !== undefined) yield* editorsUnavailable(editorDenial);
+  // A helper reaches containers only through the broker.
+  const broker = yield* MeshHelperContainerBroker;
+  const withheld = editorDenial ?? (broker === undefined ? CONTAINER_SSH_NO_BROKER : undefined);
+  if (withheld !== undefined) yield* editorsUnavailable(withheld);
   // Mesh is the only way in from another machine, so the administrator's "no remote clients"
   // is honoured by never starting one that has a network.
   const denial = managedCapabilityDenial(policy, "remoteClients");
   const mode: MeshHelperMode = denial === undefined ? "remote" : "local_only";
   if (denial !== undefined) {
     yield* Effect.logInfo("Noli Mesh stays off", { reason: denial });
-    if (editorDenial !== undefined) return;
+    if (withheld !== undefined) return;
     yield* local.requested;
   }
-  const broker = yield* MeshHelperContainerBroker;
   const environment = { ...(yield* HostProcess.Environment) };
   for (const key of TAILSCALE_ENVIRONMENT) delete environment[key];
   // Other devices see this environment under the name it already goes by in this app.
@@ -335,6 +341,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
   // clean exit with a qualifying version gives no guard.
   const probeHelperInfo = probeHelperVersion(binary, environment).pipe(
     Effect.map((output) => ({
+      answered: output !== null,
       coreVersion: output === null ? null : parseHelperVersion(output),
       honoursForwardedMark: output !== null && reportsForwardedMark(output),
       servesContainers: output !== null && reportsContainerSsh(output),
@@ -345,11 +352,18 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     const info = yield* probeHelperInfo;
     // Publish the probed version before spawning so the first helper status frame already sees it.
     yield* SubscriptionRef.set(version, info.coreVersion);
-    const unavailable = editorDenial ?? (info.servesContainers ? null : CONTAINER_SSH_OUTDATED);
-    // An older helper has no local-only mode, and its only other one is what policy forbids.
-    if (mode === "local_only" && !info.servesContainers) {
-      yield* editorsUnavailable(CONTAINER_SSH_OUTDATED);
-      return true;
+    const unavailable =
+      withheld ??
+      (info.servesContainers
+        ? null
+        : info.answered
+          ? CONTAINER_SSH_OUTDATED
+          : CONTAINER_SSH_UNCHECKED);
+    // An older helper has no local-only mode, and its only other one is what policy forbids. One
+    // that did not say, as on a busy machine, is asked again.
+    if (mode === "local_only" && unavailable !== null) {
+      yield* editorsUnavailable(unavailable);
+      return info.answered;
     }
     const child = yield* spawner.spawn(
       ChildProcess.make(
@@ -358,7 +372,8 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
           mode,
           paths,
           name,
-          containerBroker: unavailable === null ? broker : undefined,
+          // Not only for editors: containers of paired machines talk through it too.
+          containerBroker: info.servesContainers ? broker : undefined,
         }),
         {
           detached: false,

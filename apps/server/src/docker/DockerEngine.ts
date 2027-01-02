@@ -26,6 +26,7 @@ import {
   containerWorkspaceModes,
   detectContainerEngine,
   engineFamilyHint,
+  type LibpodInfo,
   parseLibpodInfo,
 } from "../containers/ContainerEnginePolicy.ts";
 
@@ -546,19 +547,36 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const storeFolder = Effect.fnUntraced(
+    function* (path: string) {
+      const canonical = yield* fileSystem.realPath(path);
+      const info = yield* fileSystem.stat(canonical);
+      return info.type === "Directory" &&
+        Option.isSome(info.ino) &&
+        Option.isSome(info.uid) &&
+        Option.isSome(info.birthtime)
+        ? {
+            path: canonical,
+            ownerUid: info.uid.value,
+            inode: info.ino.value,
+            createdAtMs: info.birthtime.value.getTime(),
+          }
+        : null;
+    },
+    Effect.orElseSucceed(() => null),
+  );
+
   /**
-   * The store's folder on this machine, when the engine runs here. An engine in a VM names a folder
-   * that is not here, or that someone else has here.
+   * The store an engine names, when this machine is the one it describes. Only Linux runs Podman
+   * itself: elsewhere it is in a VM, whose every copy has the same user and paths.
    */
-  const storageStat = (path: string) =>
-    fileSystem.stat(path).pipe(
-      Effect.map((info) =>
-        info.type === "Directory" && Option.isSome(info.ino) && Option.isSome(info.uid)
-          ? { inode: info.ino.value, ownerUid: info.uid.value }
-          : null,
-      ),
-      Effect.orElseSucceed(() => null),
-    );
+  const localStore = Effect.fnUntraced(function* (libpod: LibpodInfo) {
+    if ((yield* HostProcess.Platform) !== "linux") return null;
+    if (libpod.hostname !== (yield* HostProcess.Hostname)) return null;
+    const graphRoot = yield* storeFolder(libpod.graphRoot);
+    const volumes = yield* storeFolder(libpod.volumePath);
+    return graphRoot === null || volumes === null ? null : { graphRoot, volumes };
+  });
 
   /** Settles the family before `/info`'s options are read: Podman lists `name=rootless` too. */
   const detectEngine = Effect.fnUntraced(function* (
@@ -581,7 +599,7 @@ const make = Effect.gen(function* () {
         version,
         info,
         libpod,
-        storage: libpod === null ? null : yield* storageStat(libpod.graphRoot),
+        store: libpod === null ? null : yield* localStore(libpod),
         selinuxEnforce:
           libpod?.selinuxEnabled === true
             ? yield* fileSystem
@@ -604,10 +622,16 @@ const make = Effect.gen(function* () {
     });
     const prefix = `/v${apiVersion}`;
     const info = record(yield* request(socketPath, "info", `${prefix}/info`));
-    const reportedId = text(info.ID).trim();
-    if (reportedId === "") return yield* new DockerRequestError({ operation: "info", status: 0 });
     const { detection, libpod } = yield* detectEngine(socketPath, version, info);
     const profile = detection.kind === "profile" ? detection.profile : null;
+    // Podman reports a new ID for every request; only its profile names the same engine twice.
+    const id = profile?.engineId ?? text(info.ID).trim();
+    if (id === "") return yield* new DockerRequestError({ operation: "info", status: 0 });
+    const family =
+      profile?.family ??
+      (detection.kind === "refused" && detection.refusal !== "contradictory" && libpod !== null
+        ? "podman"
+        : undefined);
     const rootless =
       libpod?.rootless ??
       (Array.isArray(info.SecurityOptions) ? info.SecurityOptions : []).some((option) =>
@@ -616,8 +640,7 @@ const make = Effect.gen(function* () {
     const name = text(info.Name);
     const operatingSystem = text(info.OperatingSystem);
     const engine: DockerEngineInfo = {
-      // Podman reports a new ID for every request; only its profile names the same engine twice.
-      id: profile?.engineId ?? DockerEngineId.make(reportedId),
+      id: DockerEngineId.make(id),
       name,
       product: dockerEngineProduct(
         { operatingSystem, name, osType: text(info.OSType) },
@@ -627,11 +650,7 @@ const make = Effect.gen(function* () {
       architecture: text(info.Architecture),
       serverVersion: text(info.ServerVersion) || text(version.Version),
       apiVersion,
-      ...(profile === null
-        ? libpod === null
-          ? {}
-          : { family: "podman" as const }
-        : { family: profile.family }),
+      ...(family === undefined ? {} : { family }),
       rootless,
       ...(profile?.family === "podman" ? { selinux: profile.selinux } : {}),
       workspaceModes: text(info.OSType) === "windows" ? [] : containerWorkspaceModes(detection),

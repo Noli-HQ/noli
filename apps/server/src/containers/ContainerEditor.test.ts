@@ -46,8 +46,16 @@ const makeMachine = Effect.fnUntraced(function* () {
       [OTHER_THREAD, 1],
     ]),
     leases: new Map<string, number>(),
+    /** Who this machine is paired with, by the peer's instance id. */
+    pairings: new Map<string, ContainerEditor.ContainerEditorPairing>([
+      [PEER, { identity: "pairing-1", allowsEditors: true }],
+    ]),
     register: (_binding: ContainerEditor.ContainerEditorBinding) =>
       Effect.void as Effect.Effect<void, ContainerEditor.ContainerEditorMeshError>,
+    revoke: (_grantId: string) =>
+      Effect.void as Effect.Effect<void, ContainerEditor.ContainerEditorMeshError>,
+    /** Runs between a grant's activation and what its install does with it. */
+    afterActivate: Effect.void as Effect.Effect<void>,
     dueQueries: 0,
   };
   const call = (text: string) => Effect.asVoid(Queue.offer(calls, text));
@@ -57,6 +65,7 @@ const makeMachine = Effect.fnUntraced(function* () {
       ContainerEditor.ContainerEditorMeshPort.of({
         unavailable: Effect.sync(() => machine.unavailable),
         localInstanceId: Effect.sync(() => machine.self),
+        currentPairing: (_direction, peer) => Effect.sync(() => machine.pairings.get(peer) ?? null),
         requestHelper: Effect.void,
         register: (binding) =>
           Effect.suspend(() => machine.register(binding)).pipe(
@@ -70,7 +79,8 @@ const makeMachine = Effect.fnUntraced(function* () {
             Effect.andThen(call(`renew ${grantId}`)),
           ),
         revoke: (grantId) =>
-          Effect.sync(() => machine.leases.delete(grantId)).pipe(
+          Effect.suspend(() => machine.revoke(grantId)).pipe(
+            Effect.andThen(Effect.sync(() => machine.leases.delete(grantId))),
             Effect.andThen(call(`revoke ${grantId}`)),
           ),
         events: Stream.never,
@@ -79,7 +89,8 @@ const makeMachine = Effect.fnUntraced(function* () {
     Layer.succeed(
       ContainerEditor.ContainerEditorSshPort,
       ContainerEditor.ContainerEditorSshPort.of({
-        aliasFor: ({ threadSlug }) => Effect.succeed(`noli-container-box-${threadSlug}`),
+        aliasFor: ({ threadSlug }) =>
+          call(`alias ${threadSlug}`).pipe(Effect.as(`noli-container-box-${threadSlug}`)),
         drop: ({ threadSlug }) => call(`drop ${threadSlug}`),
         retain: () => Effect.void,
       }),
@@ -95,6 +106,8 @@ const makeMachine = Effect.fnUntraced(function* () {
       ContainerEditorStore.ContainerEditorStore,
       Effect.map(ContainerEditorStore.ContainerEditorStore, (store) => ({
         ...store,
+        activate: (id, now) =>
+          store.activate(id, now).pipe(Effect.tap(Effect.suspend(() => machine.afterActivate))),
         nextDueExpiry: () =>
           Effect.suspend(() => {
             machine.dueQueries += 1;
@@ -163,6 +176,13 @@ const openReady = (editor: Editor, grantId: string, lifetimeMs?: number) =>
   editor
     .onMeshEvent(sessionReady())
     .pipe(Effect.andThen(until(editor, grantId, "ready", editor.open(local(grantId, lifetimeMs)))));
+
+const fromPeer = (grantId: string) =>
+  ({
+    ...local(grantId),
+    threadId: OTHER_THREAD,
+    route: { direction: "inbound", controllerInstanceId: PEER, pairingIdentity: "pairing-1" },
+  }) as const;
 
 describe("ContainerEditor leases", () => {
   it.effect("gives four hours, and refuses more than the limit instead of shortening it", () =>
@@ -338,6 +358,24 @@ describe("ContainerEditor leases", () => {
           expect((yield* editor.open(local("g2")).pipe(Effect.flip))._tag).toBe(
             "ContainerEditorUnavailableError",
           );
+
+          const { route } = fromPeer("g3");
+          const outbound = {
+            direction: "outbound",
+            targetInstanceId: PEER,
+            pairingIdentity: "pairing-1",
+            generation: 1,
+          } as const;
+          for (const wrong of [
+            { ...route, controllerInstanceId: "build-box" },
+            { ...route, pairingIdentity: " " },
+            { ...outbound, targetInstanceId: PEER.toUpperCase() },
+            { ...outbound, generation: 0 },
+          ]) {
+            expect(
+              (yield* editor.open({ ...local("g3"), route: wrong }).pipe(Effect.flip))._tag,
+            ).toBe("ContainerEditorRouteError");
+          }
         }),
       );
     }).pipe(Effect.provide(layerStore)),
@@ -348,11 +386,7 @@ describe("ContainerEditor revocation", () => {
   it.effect("ends a thread's and a pairing's grants for good", () =>
     Effect.gen(function* () {
       const { calls, run } = yield* makeMachine();
-      const inbound = {
-        ...local("from-peer"),
-        threadId: OTHER_THREAD,
-        route: { direction: "inbound", controllerInstanceId: PEER, pairingIdentity: "pairing-1" },
-      } as const;
+      const inbound = fromPeer("from-peer");
       yield* run((editor) =>
         Effect.gen(function* () {
           yield* openReady(editor, "g1");
@@ -470,6 +504,62 @@ describe("ContainerEditor revocation", () => {
   );
 });
 
+describe("ContainerEditor ordering", () => {
+  it.effect("never calls a grant ready once it ended, however late its install finishes", () =>
+    Effect.gen(function* () {
+      const { machine, run } = yield* makeMachine();
+      yield* run((editor) =>
+        Effect.gen(function* () {
+          const seen: Array<string> = [];
+          yield* editor.changes.pipe(
+            Stream.filter((change) => change.grantId === "g1"),
+            Stream.runForEach((change) => Effect.sync(() => seen.push(change.status))),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* editor.onMeshEvent(sessionReady());
+          // The install has read a live grant, and acts on what it read after the revocation.
+          machine.afterActivate = editor.revoke("g1");
+          yield* until(editor, "g1", "revoked", editor.open(local("g1")));
+          machine.afterActivate = Effect.void;
+          yield* until(editor, "g2", "ready", editor.open(local("g2")));
+          expect(seen).toEqual(["preparing", "revoked"]);
+          expect((yield* editor.get("g1"))?.status).toBe("revoked");
+          expect([...machine.leases.keys()]).toEqual(["g2"]);
+        }),
+      );
+    }).pipe(Effect.provide(layerStore)),
+  );
+
+  it.effect("writes an alias only after those of ended grants are gone", () =>
+    Effect.gen(function* () {
+      const { calls, machine, run } = yield* makeMachine();
+      const held = yield* Deferred.make<void>();
+      machine.revoke = (grantId) => (grantId === "g1" ? Deferred.await(held) : Effect.void);
+      yield* run((editor) =>
+        Effect.gen(function* () {
+          yield* openReady(editor, "g1");
+          yield* editor.revoke("g1");
+          yield* editor.open(local("g2"));
+          // Ended too, before the first one was taken back.
+          yield* editor.revoke("g2");
+          yield* editor.open(local("g3"));
+          const alias = yield* Effect.forkChild(editor.sshAlias("g3"), { startImmediately: true });
+          yield* until(editor, "g3", "ready", Deferred.succeed(held, undefined));
+          yield* Fiber.join(alias);
+          const order = yield* Queue.takeAll(calls);
+          // The alias is the container's, so the live grant's use of it keeps it.
+          expect(order.at(-1)).toMatch(/^(?:alias|register g3)/);
+          expect(order.indexOf("register g3")).toBeGreaterThan(order.indexOf("revoke g1"));
+          expect(order).not.toContain("register g2");
+          expect(order.slice(order.findIndex((call) => call.startsWith("alias")))).not.toContain(
+            `drop ${containerThreadSlug(THREAD)}`,
+          );
+        }),
+      );
+    }).pipe(Effect.provide(layerStore)),
+  );
+});
+
 describe("ContainerEditor after a restart", () => {
   it.effect("goes on with what is left of the lease", () =>
     Effect.gen(function* () {
@@ -540,6 +630,33 @@ describe("ContainerEditor after a restart", () => {
       }).pipe(Effect.provide(layerStore)),
   );
 
+  it.effect.each([
+    ["pairing_replaced", { identity: "pairing-2", allowsEditors: true }],
+    ["role_lost", { identity: "pairing-1", allowsEditors: false }],
+    ["unpaired", null],
+  ] as const)("does not carry a grant past a pairing that changed meanwhile: %s", ([reason, now]) =>
+    Effect.gen(function* () {
+      const { machine, run } = yield* makeMachine();
+      yield* run((editor) =>
+        editor
+          .onMeshEvent(sessionReady())
+          .pipe(Effect.andThen(until(editor, "g1", "ready", editor.open(fromPeer("g1"))))),
+      );
+      // Paired again, or not, while the server was down: no event will ever say so.
+      machine.leases.clear();
+      machine.pairings.delete(PEER);
+      if (now !== null) machine.pairings.set(PEER, now);
+      yield* run((editor) =>
+        Effect.gen(function* () {
+          yield* until(editor, "g1", "revoked", editor.onMeshEvent(sessionReady(2)));
+          const store = yield* ContainerEditorStore.ContainerEditorStore;
+          expect((yield* store.get("g1"))?.revocationReason).toBe(reason);
+          expect(machine.leases.size).toBe(0);
+        }),
+      );
+    }).pipe(Effect.provide(layerStore)),
+  );
+
   it.effect("asks the database nothing while no grant is open, and once for each deadline", () =>
     Effect.gen(function* () {
       const { machine, run } = yield* makeMachine();
@@ -594,14 +711,21 @@ describe("ContainerEditorStore", () => {
       });
       const second = sql`
         INSERT INTO container_editor_grants (
-          id, thread_id, generation, controller_instance_id, target_instance_id, direction, editor,
-          desired_state, issued_at, hard_expires_at, updated_at
+          id, thread_id, generation, controller_instance_id, target_instance_id, direction,
+          pairing_identity, editor, desired_state, issued_at, hard_expires_at, updated_at
         ) VALUES (
-          'g3', ${THREAD}, 3, ${PEER}, ${SELF}, 'inbound', 'ssh', 'active',
+          'g3', ${THREAD}, 3, ${PEER}, ${SELF}, 'inbound', 'pairing-1', 'ssh', 'active',
           ${iso(0)}, ${iso(HOUR_MS)}, ${iso(0)}
         )
       `;
       expect(Exit.isFailure(yield* Effect.exit(second))).toBe(true);
+      // Nothing from another machine is ever without the pairing that allowed it.
+      const unpaired = store.insert({
+        ...grant("g4"),
+        threadId: OTHER_THREAD,
+        pairingIdentity: null,
+      });
+      expect(Exit.isFailure(yield* Effect.exit(unpaired))).toBe(true);
 
       const ended = { id: "g1", state: "revoked", reason: "revoked", now: iso(1) } as const;
       expect((yield* store.end(ended))?.state).toBe("revoked");
@@ -634,8 +758,12 @@ describe("ContainerEditorStore", () => {
       expect(yield* store.nextDueExpiry()).toBeNull();
       yield* store.insert(grant("g1"));
       expect(yield* store.nextDueExpiry()).toBe(iso(30 * MINUTE_MS));
+      // A connection that never opened can't close, and must not buy the grant more time.
+      expect(yield* store.markDetached("g1", iso(1), iso(HOUR_MS))).toBeNull();
+      expect(yield* store.nextDueExpiry()).toBe(iso(30 * MINUTE_MS));
       yield* store.markAttached("g1", iso(1));
       expect(yield* store.nextDueExpiry()).toBe(iso(HOUR_MS));
+      expect(yield* store.markDetached("g1", iso(HOUR_MS), iso(2 * HOUR_MS))).toBeNull();
       expect(yield* store.expireDue(iso(HOUR_MS - 1))).toEqual([]);
     }).pipe(Effect.provide(layerStore)),
   );

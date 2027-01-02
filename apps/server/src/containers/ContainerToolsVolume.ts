@@ -24,7 +24,7 @@ import {
   type LinuxHarness,
 } from "../managedTools/linuxHarness.ts";
 import { ANTIGRAVITY_CLOUD_CODE_MANIFEST, isCloudCodeQualified } from "./cloudCodeManifest.ts";
-import { containerHostConfig } from "./ContainerEnginePolicy.ts";
+import { containerEngineRefusal, containerHostConfig } from "./ContainerEnginePolicy.ts";
 import type * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
@@ -543,6 +543,9 @@ const make = Effect.gen(function* () {
   const ensureToolsVolume = Effect.fn("ContainerToolsVolume.ensureToolsVolume")(function* (
     conn: DockerConnection,
   ) {
+    // Before anything is sent: an image or volume on it would belong to an engine Noli can't name.
+    const refusal = containerEngineRefusal(conn.containerEngine);
+    if (refusal !== null) return yield* new ContainerEngineUnavailable({ reason: refusal });
     const arch = dockerHelperArchitecture(conn.info.architecture);
     if (arch === null) {
       return yield* new ContainerEngineUnavailable({

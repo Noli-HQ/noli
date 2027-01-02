@@ -113,16 +113,24 @@ const withHelperThatWrites = <A>(
     readonly versionStdout?: string;
     readonly holdExit?: Deferred.Deferred<void>;
     readonly limits?: ManagedPolicyLimits;
+    /** Answers the first `--version` with no exit code of success, as on a busy machine. */
+    readonly firstProbeFails?: boolean;
   },
 ) =>
   Effect.gen(function* () {
     const starts = yield* Queue.unbounded<ReadonlyArray<string>>();
     const ended = yield* Queue.unbounded<void>();
+    let probes = 0;
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
         const args = (command as { readonly args: ReadonlyArray<string> }).args;
         const serves = args[0] === "serve";
         const probesVersion = args[0] === "--version";
+        if (probesVersion) probes += 1;
+        const answersVersion =
+          probesVersion &&
+          options?.versionStdout !== undefined &&
+          !(options.firstProbeFails === true && probes === 1);
         if (serves) {
           yield* Queue.offer(starts, args);
           yield* Effect.addFinalizer(() => Queue.offer(ended, undefined));
@@ -130,11 +138,7 @@ const withHelperThatWrites = <A>(
         const exitCode =
           serves && options?.holdExit !== undefined
             ? Deferred.await(options.holdExit).pipe(Effect.as(ChildProcessSpawner.ExitCode(1)))
-            : Effect.succeed(
-                ChildProcessSpawner.ExitCode(
-                  probesVersion && options?.versionStdout !== undefined ? 0 : 1,
-                ),
-              );
+            : Effect.succeed(ChildProcessSpawner.ExitCode(answersVersion ? 0 : 1));
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode,
@@ -143,10 +147,9 @@ const withHelperThatWrites = <A>(
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
-          stdout:
-            probesVersion && options?.versionStdout !== undefined
-              ? Stream.encodeText(Stream.make(options.versionStdout))
-              : Stream.empty,
+          stdout: answersVersion
+            ? Stream.encodeText(Stream.make(options.versionStdout!))
+            : Stream.empty,
           stderr: Stream.encodeText(Stream.make(serves ? stderr : "")),
           all: Stream.empty,
           getInputFd: () => Sink.drain,
@@ -257,6 +260,18 @@ describe("a helper that stops", () => {
 describe("a helper where policy allows no remote clients", () => {
   const limits = { clients: ["desktop"] } as const;
   const M4_HELPER = "noli-mesh 0.2.7\n";
+  const withBroker = Effect.provideService(
+    MeshHelper.MeshHelperContainerBroker,
+    "/state/broker-mesh.sock",
+  );
+  /** Why editors can't open a container, once the supervisor says so. */
+  const unavailableIn = (local: MeshHelper.MeshLocalHelper["Service"]) =>
+    SubscriptionRef.changes(local.state).pipe(
+      Stream.filter((state) => state.unavailable !== null),
+      Stream.runHead,
+      Effect.map(Option.flatMap((state) => Option.fromNullOr(state.unavailable))),
+      Effect.map(Option.getOrElse(() => "")),
+    );
 
   it.effect("starts only once a container editor needs one, with no way in from a network", () =>
     Effect.gen(function* () {
@@ -296,7 +311,7 @@ describe("a helper where policy allows no remote clients", () => {
           }),
         { versionStdout: M4_HELPER, holdExit, limits },
       );
-    }).pipe(Effect.provideService(MeshHelper.MeshHelperContainerBroker, "/state/broker-mesh.sock")),
+    }).pipe(withBroker),
   );
 
   it.effect.each([
@@ -314,18 +329,61 @@ describe("a helper where policy allows no remote clients", () => {
       ({ starts, local }) =>
         Effect.gen(function* () {
           yield* local.request;
-          const state = yield* SubscriptionRef.changes(local.state).pipe(
-            Stream.filter((current) => current.unavailable !== null),
-            Stream.runHead,
-            Effect.flatMap(Effect.fromOption),
-            Effect.orDie,
-          );
-          expect(state.unavailable).toContain(reason);
+          expect(yield* unavailableIn(local)).toContain(reason);
           yield* TestClock.adjust("1 minute");
           expect(yield* Queue.size(starts)).toBe(0);
         }),
       { versionStdout, limits: limited },
+    ).pipe(withBroker),
+  );
+
+  it.effect("asks a helper again that did not say its version, and starts it then", () =>
+    withHelperThatWrites(
+      "",
+      ({ starts, local }) =>
+        Effect.gen(function* () {
+          yield* local.request;
+          expect(yield* unavailableIn(local)).toContain("trying again");
+          // The clock moves on until the restart delay, whenever it began, has passed.
+          const args = yield* Effect.raceFirst(
+            Queue.take(starts),
+            Effect.forever(TestClock.adjust("5 seconds").pipe(Effect.andThen(Effect.yieldNow))),
+          );
+          expect(args).toContain("--local-only");
+        }),
+      { versionStdout: M4_HELPER, limits, firstProbeFails: true },
+    ).pipe(withBroker),
+  );
+
+  it.effect("says so, and starts none, while there is no broker to reach containers through", () =>
+    withHelperThatWrites(
+      "",
+      ({ starts, local }) =>
+        Effect.gen(function* () {
+          yield* local.request;
+          expect(yield* unavailableIn(local)).toContain("container service is not running");
+          yield* TestClock.adjust("1 minute");
+          expect(yield* Queue.size(starts)).toBe(0);
+        }),
+      { versionStdout: M4_HELPER, limits },
     ),
+  );
+
+  it.effect("forbids editors without cutting a networked helper off from the broker", () =>
+    Effect.gen(function* () {
+      const holdExit = yield* Deferred.make<void>();
+      yield* withHelperThatWrites(
+        "",
+        ({ starts, local }) =>
+          Effect.gen(function* () {
+            const args = yield* Queue.take(starts);
+            expect(args).toContain("--ingress");
+            expect(args).toContain("--container-broker");
+            expect(yield* unavailableIn(local)).toContain("policy does not allow");
+          }),
+        { versionStdout: M4_HELPER, holdExit, limits: { containerEditors: false } },
+      );
+    }).pipe(withBroker),
   );
 });
 

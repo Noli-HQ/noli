@@ -1285,6 +1285,10 @@ const make = Effect.gen(function* () {
           breaks,
           asks: DockerPolicy.dockerApprovalAsks(verdict.findings),
         },
+        // Always would save a rule or a folder and still ask the next time.
+        ...(verdict.findings.some((finding) => finding.onceOnly === true)
+          ? { answers: ["allowOnce", "decline"] as const }
+          : {}),
         key: `${threadId}\u0000${request.key}`,
         needs: breaks,
         allowance: {
@@ -1836,12 +1840,15 @@ const make = Effect.gen(function* () {
         ? DockerWindowsPaths.sameWindowsPath(NodePath.win32.normalize(root), resolved)
         : resolved === NodePath.resolve(root);
     // A symlink can carry a root onto `/` or home; only a granted root written as one stays one.
-    const roots = [
+    const ownRoots = [
       ...(ownWorktree === null ? [] : [ownWorktree]),
       ...derived
         .filter(isRoot)
         .map(resolvedRootOf)
         .filter((root) => !isBroadRoot(root, homes)),
+    ];
+    const roots = [
+      ...ownRoots,
       ...explicit
         .filter(isRoot)
         .filter((root) => {
@@ -1868,6 +1875,7 @@ const make = Effect.gen(function* () {
       context: {
         rules,
         allowedRoots: [...new Set([...roots, ...worktrees])],
+        ownRoots: [...new Set([...ownRoots, ...worktrees])],
         ownSocketPath,
         engineSockets: sockets,
         resolvedPaths: sourcePaths,
