@@ -1,8 +1,3 @@
-// oxlint-disable effecttsgo/node-builtin-import -- canonicalizes nearest existing ancestors asynchronously to catch symlinks pointing into confined container worktrees.
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
-
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerRecord } from "@noli/contracts/containers";
 import * as HostProcess from "@noli/shared/HostProcess";
@@ -10,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import { resolveNearestRealpathAsync, resolveNearestRealpathSync } from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import {
   currentConfinedWorktreeRoots,
@@ -18,78 +14,8 @@ import {
   type ConfinedRootMatch,
 } from "./confinedWorktreeRegistry.ts";
 
-const MAX_SYMLINK_HOPS = 40;
-
 const isCaseInsensitivePlatform = (platform: NodeJS.Platform): boolean =>
   platform === "darwin" || platform === "win32";
-
-/**
- * Resolves the realpath of `targetPath` even across dangling symlinks (lstat + readlink up to
- * 40 hops on ENOENT) so `/tmp/link -> <confinedWorktree>/new.txt` cannot bypass host guards.
- */
-async function resolveNearestRealpathAsync(targetPath: string, depth = 0): Promise<string> {
-  const resolved = NodePath.resolve(targetPath);
-  if (depth >= MAX_SYMLINK_HOPS) return resolved;
-  const tail: Array<string> = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const real = await NodeFSP.realpath(cursor);
-      return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        try {
-          const lst = await NodeFSP.lstat(cursor);
-          if (lst.isSymbolicLink()) {
-            const linkTarget = await NodeFSP.readlink(cursor);
-            const expanded = NodePath.resolve(NodePath.dirname(cursor), linkTarget);
-            const next = tail.length === 0 ? expanded : NodePath.join(expanded, ...tail.reverse());
-            return resolveNearestRealpathAsync(next, depth + 1);
-          }
-        } catch {
-          // Cursor itself does not exist; step up to parent.
-        }
-      }
-      const parent = NodePath.dirname(cursor);
-      if (parent === cursor) return resolved;
-      tail.push(NodePath.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function resolveNearestRealpathSync(targetPath: string, depth = 0): string {
-  const resolved = NodePath.resolve(targetPath);
-  if (depth >= MAX_SYMLINK_HOPS) return resolved;
-  const tail: Array<string> = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const real = NodeFS.realpathSync(cursor);
-      return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        try {
-          const lst = NodeFS.lstatSync(cursor);
-          if (lst.isSymbolicLink()) {
-            const linkTarget = NodeFS.readlinkSync(cursor);
-            const expanded = NodePath.resolve(NodePath.dirname(cursor), linkTarget);
-            const next = tail.length === 0 ? expanded : NodePath.join(expanded, ...tail.reverse());
-            return resolveNearestRealpathSync(next, depth + 1);
-          }
-        } catch {
-          // Cursor itself does not exist; step up to parent.
-        }
-      }
-      const parent = NodePath.dirname(cursor);
-      if (parent === cursor) return resolved;
-      tail.push(NodePath.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
 
 /**
  * Synchronous O(1)-when-empty matcher mapping any host path (including symlinks pointing into a

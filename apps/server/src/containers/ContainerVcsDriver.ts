@@ -229,7 +229,12 @@ const ALLOWED_GIT_ENV_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export type ValidatedGitExecute =
-  | { readonly ok: true; readonly executionClass: "W" | "R" }
+  | {
+      readonly ok: true;
+      readonly executionClass: "W" | "R";
+      readonly subcommand: string;
+      readonly subcommandIndex: number;
+    }
   | { readonly ok: false; readonly reason: string };
 
 /**
@@ -282,7 +287,7 @@ export function validateContainerGitExecuteArgs(args: ReadonlyArray<string>): Va
         reason: `git subcommand '${arg}' is not permitted for container execute`,
       };
     }
-    return { ok: true, executionClass: cls };
+    return { ok: true, executionClass: cls, subcommand: arg, subcommandIndex: i };
   }
   return { ok: false, reason: "missing git subcommand" };
 }
@@ -319,7 +324,7 @@ const refusedVcsError = (operation: string, detail: string): VcsError =>
     detail,
   });
 
-const parseNumstatTotals = (
+const parseNumstatZTotals = (
   raw: string,
 ): {
   readonly files: Array<{
@@ -333,13 +338,24 @@ const parseNumstatTotals = (
   const byPath = new Map<string, { insertions: number; deletions: number }>();
   let totalIns = 0;
   let totalDel = 0;
-  for (const line of raw.split("\n")) {
-    if (line.trim().length === 0) continue;
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
-    const ins = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10) || 0;
-    const del = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10) || 0;
-    const filePath = parts.slice(2).join("\t").trim();
+  const tokens = raw.split("\0");
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]!;
+    if (entry.length === 0) continue;
+    const firstTab = entry.indexOf("\t");
+    if (firstTab < 0) continue;
+    const secondTab = entry.indexOf("\t", firstTab + 1);
+    if (secondTab < 0) continue;
+    const insRaw = entry.slice(0, firstTab);
+    const delRaw = entry.slice(firstTab + 1, secondTab);
+    const ins = insRaw === "-" ? 0 : Number.parseInt(insRaw, 10) || 0;
+    const del = delRaw === "-" ? 0 : Number.parseInt(delRaw, 10) || 0;
+    let filePath = entry.slice(secondTab + 1);
+    if (filePath.length === 0) {
+      // Rename/copy format in `--numstat -z`: `<ins>\t<del>\t\0<oldPath>\0<newPath>\0`.
+      filePath = tokens[i + 2] ?? "";
+      i += 2;
+    }
     if (filePath.length === 0) continue;
     const prev = byPath.get(filePath);
     if (prev === undefined) {
@@ -569,11 +585,19 @@ export function wrapGitVcsDriver(
           executionClass: "W",
           args:
             headSha !== undefined
-              ? ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--end-of-options", headSha]
-              : ["diff", "--no-ext-diff", "--no-textconv", "--numstat"],
+              ? [
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--numstat",
+                  "-z",
+                  "--end-of-options",
+                  headSha,
+                ]
+              : ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"],
           allowNonZeroExit: true,
         });
-        const parsed = parseNumstatTotals(diffRes.stdout);
+        const parsed = parseNumstatZTotals(diffRes.stdout);
         const byPath = new Map(parsed.files.map((f) => [f.path, f] as const));
         for (const p of changedPaths) {
           if (!byPath.has(p)) {
@@ -614,7 +638,7 @@ export function wrapGitVcsDriver(
         threadId,
         projectRootPath,
         executionClass: "W",
-        args: ["rev-list", "--left-right", "--count", `${upstreamRef}...HEAD`],
+        args: ["rev-list", "--left-right", "--count", "--end-of-options", `${upstreamRef}...HEAD`],
         allowNonZeroExit: true,
       });
       if (counts.exitCode === 0) {
@@ -632,7 +656,7 @@ export function wrapGitVcsDriver(
         threadId,
         projectRootPath,
         executionClass: "W",
-        args: ["rev-list", "--count", `origin/${defaultBranch}..HEAD`],
+        args: ["rev-list", "--count", "--end-of-options", `origin/${defaultBranch}..HEAD`],
         allowNonZeroExit: true,
       });
       if (aheadDef.exitCode === 0) {
@@ -1330,6 +1354,7 @@ export function wrapGitVcsDriver(
             "--no-ext-diff",
             "--no-textconv",
             "--numstat",
+            "-z",
             ...ignoreWs,
             "--end-of-options",
             ...diffTarget,
@@ -1338,7 +1363,7 @@ export function wrapGitVcsDriver(
           allowNonZeroExit: true,
         }),
       ]);
-      const parsed = parseNumstatTotals(numstatRes.stdout);
+      const parsed = parseNumstatZTotals(numstatRes.stdout);
       const files: Array<ReviewDiffFileStat> = parsed.files.map((f) => ({
         path: f.path,
         previousPath: null,
@@ -1396,7 +1421,13 @@ export function wrapGitVcsDriver(
                 threadId: t.threadId,
                 projectRootPath: t.record.projectRootPath,
                 executionClass: "W",
-                args: ["show", "--no-textconv", "--end-of-options", `${oldRev}:${input.oldPath}`],
+                args: [
+                  "show",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--end-of-options",
+                  `${oldRev}:${input.oldPath}`,
+                ],
                 allowNonZeroExit: true,
               }),
           input.changeType === "deleted"
@@ -1432,7 +1463,13 @@ export function wrapGitVcsDriver(
                   threadId: t.threadId,
                   projectRootPath: t.record.projectRootPath,
                   executionClass: "W",
-                  args: ["show", "--no-textconv", "--end-of-options", `${newRev}:${input.newPath}`],
+                  args: [
+                    "show",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--end-of-options",
+                    `${newRev}:${input.newPath}`,
+                  ],
                   allowNonZeroExit: true,
                 }),
         ]);
@@ -1466,7 +1503,7 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "R",
-          args: ["diff", "--cached", "--stat"],
+          args: ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat"],
         });
         if (statRes.stdout.trim().length === 0) return null;
         const patch =
@@ -1478,7 +1515,7 @@ export function wrapGitVcsDriver(
                 threadId: t.threadId,
                 projectRootPath: t.record.projectRootPath,
                 executionClass: "R",
-                args: ["diff", "--cached", "--no-color"],
+                args: ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--no-color"],
                 maxOutputBytes: 512 * 1024,
               })).stdout;
         return {
@@ -1788,15 +1825,11 @@ export function wrapGitVcsDriver(
       ) {
         return yield* refusedGitError("createRef", input.cwd, "Invalid refName or startPoint.");
       }
+      // Git < 2.44 (including Ubuntu noble's Git 2.43) rejects `--end-of-options` on checkout;
+      // isSafeGitArg already forbids leading `-`, and trailing `--` separates refs from paths.
       const args =
         input.switchRef === true
-          ? [
-              "checkout",
-              "-b",
-              input.refName,
-              ...(input.startPoint ? ["--end-of-options", input.startPoint] : []),
-              "--",
-            ]
+          ? ["checkout", "-b", input.refName, ...(input.startPoint ? [input.startPoint] : []), "--"]
           : ["branch", "--", input.refName, ...(input.startPoint ? [input.startPoint] : [])];
       yield* runContainerGit({
         operation: "createRef",
@@ -1829,7 +1862,7 @@ export function wrapGitVcsDriver(
         threadId: t.threadId,
         projectRootPath: t.record.projectRootPath,
         executionClass: "R",
-        args: ["checkout", "--end-of-options", input.refName, "--"],
+        args: ["checkout", input.refName, "--"],
       });
       const cur = yield* readCurrentBranchInContainer(
         input.cwd,
@@ -2206,6 +2239,21 @@ export function wrapVcsDriver(
           ];
         }
       }
+      const hardenedArgs =
+        checked.subcommand === "diff" || checked.subcommand === "show"
+          ? [
+              ...input.args.slice(0, checked.subcommandIndex + 1),
+              "--no-ext-diff",
+              "--no-textconv",
+              ...input.args.slice(checked.subcommandIndex + 1),
+            ]
+          : checked.subcommand === "grep"
+            ? [
+                ...input.args.slice(0, checked.subcommandIndex + 1),
+                "--no-textconv",
+                ...input.args.slice(checked.subcommandIndex + 1),
+              ]
+            : input.args;
       const res = yield* deps.inspector
         .execCommand({
           threadId: t.threadId,
@@ -2216,7 +2264,7 @@ export function wrapVcsDriver(
             "--git-dir=/noli/gitdir",
             "--work-tree=/workspace",
             ...HARDENED_CONTAINER_GIT_CONFIG_ARGS,
-            ...input.args,
+            ...hardenedArgs,
           ],
           env: extraEnv,
           stdin: input.stdin,
@@ -2289,17 +2337,14 @@ export function wrapVcsDriver(
             "git",
             "--git-dir=/noli/gitdir",
             "--work-tree=/workspace",
-            "-c",
-            "safe.directory=/workspace",
-            "-c",
-            "core.fsmonitor=false",
+            ...HARDENED_CONTAINER_GIT_CONFIG_ARGS,
             "ls-files",
             "--cached",
             "--others",
             "--exclude-standard",
             "-z",
           ],
-          env: ["GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0"],
+          env: [...HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
           maxOutputBytes: 16 * 1024 * 1024,
         })
         .pipe(
@@ -2337,15 +2382,12 @@ export function wrapVcsDriver(
               "git",
               "--git-dir=/noli/gitdir",
               "--work-tree=/workspace",
-              "-c",
-              "safe.directory=/workspace",
-              "-c",
-              "core.fsmonitor=false",
+              ...HARDENED_CONTAINER_GIT_CONFIG_ARGS,
               "check-ignore",
               "-z",
               "--stdin",
             ],
-            env: ["GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0"],
+            env: [...HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
             stdin: `${relativePaths.join("\0")}\0`,
           })
           .pipe(

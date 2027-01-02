@@ -453,11 +453,12 @@ const make = Effect.gen(function* () {
     // Smart-HTTP push ref discovery (`GET /info/refs?service=git-receive-pack`): verify repository
     // membership and inject upstream credentials without minting a one-use push_id (P0-4/P0-5).
     const explicitPost = req.method?.toUpperCase() === "POST" || req.isInfoRefs === false;
+    const pathWithoutQuery = req.path?.split("?", 1)[0];
     const isReceivePackDiscovery =
       !explicitPost &&
       (req.isInfoRefs === true ||
         req.method?.toUpperCase() === "GET" ||
-        req.path?.endsWith("/info/refs") === true ||
+        pathWithoutQuery?.endsWith("/info/refs") === true ||
         (req.method === undefined && req.isInfoRefs === undefined && req.refUpdates.length === 0));
     if (isReceivePackDiscovery) {
       const injectHeaders = yield* credentials.resolveHeaders({
@@ -472,17 +473,7 @@ const make = Effect.gen(function* () {
       };
     }
 
-    // 3. Push only: default branch MUST be known before any credential lookup.
-    const defaultBranch = yield* resolveDefaultBranch(input.projectRootPath, matchedRemote.name);
-    if (defaultBranch === null) {
-      return {
-        allowed: false,
-        denyStatus: 403,
-        denyReason: "default_branch_unknown",
-      };
-    }
-
-    // 4. Push options and ref rules (refs/heads/* only, no deletes, no tags, no default branch).
+    // 3. Push options and ref count bounds fail fast before invoking host git ls-remote.
     if (req.pushOptions.length > 0) {
       return {
         allowed: false,
@@ -495,6 +486,16 @@ const make = Effect.gen(function* () {
         allowed: false,
         denyStatus: 403,
         denyReason: "Push must contain between 1 and 200 branch ref updates.",
+      };
+    }
+
+    // 4. Push only: default branch MUST be known before any credential lookup.
+    const defaultBranch = yield* resolveDefaultBranch(input.projectRootPath, matchedRemote.name);
+    if (defaultBranch === null) {
+      return {
+        allowed: false,
+        denyStatus: 403,
+        denyReason: "default_branch_unknown",
       };
     }
 

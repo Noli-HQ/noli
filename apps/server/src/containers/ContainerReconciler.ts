@@ -596,18 +596,20 @@ const make = Effect.gen(function* () {
   const isThreadActiveForRestart = Effect.fnUntraced(function* (threadId: ThreadId) {
     if (hasActiveContainerTerminal(threadId)) return true;
     if (Option.isNone(projectionStore)) return false;
-    const runs = yield* projectionStore.value.getThreadRecords(threadId, ["runs"]).pipe(
-      Effect.map((r) => r.runs),
-      Effect.orElseSucceed(() => []),
-    );
-    return runs.some(
-      (run) =>
-        run.completedAt === null &&
-        (run.status === "preparing" ||
-          run.status === "queued" ||
-          run.status === "starting" ||
-          run.status === "running" ||
-          run.status === "waiting"),
+    return yield* projectionStore.value.getThreadRecords(threadId, ["runs"]).pipe(
+      Effect.map(({ runs }) =>
+        runs.some(
+          (run) =>
+            run.completedAt === null &&
+            (run.status === "preparing" ||
+              run.status === "queued" ||
+              run.status === "starting" ||
+              run.status === "running" ||
+              run.status === "waiting"),
+        ),
+      ),
+      // Treat run-state read errors as active so an uncertain lookup never kills a live turn.
+      Effect.orElseSucceed(() => true),
     );
   });
 
@@ -676,7 +678,9 @@ const make = Effect.gen(function* () {
   ) {
     yield* stopBlockedWatcher(threadId);
     let state = blockedHighWaterByThread.get(threadId);
-    const hadInMemoryStateForGeneration = state !== undefined && state.generation === generation;
+    // Reset in-memory counters whenever a fresh broker attachment starts (new container or stop->start).
+    const hadInMemoryStateForGeneration =
+      isReattach && state !== undefined && state.generation === generation;
     if (!hadInMemoryStateForGeneration) {
       state = { generation, counts: new Map<string, number>(), overflow: 0 };
       blockedHighWaterByThread.set(threadId, state);
@@ -691,7 +695,8 @@ const make = Effect.gen(function* () {
           // Broker Addendum #11: `ok` is sent on snapshots and omitted on live `"update"` frames.
           if (event.ok === false) return;
           if (event.generation !== undefined && event.generation !== generation) return;
-          if (event.type === "snapshot" && needsDbReconcileOnSnapshot) {
+          const isDbReconciledSnapshot = event.type === "snapshot" && needsDbReconcileOnSnapshot;
+          if (isDbReconciledSnapshot) {
             needsDbReconcileOnSnapshot = false;
             const persisted = yield* store
               .listBlockedHits({ threadId, cursor: null, limit: 200 })
@@ -712,10 +717,13 @@ const make = Effect.gen(function* () {
             const reason = entry.reason || "policy_denied";
             const key = `${host}:${entry.port}:${reason}`;
             const prev = hw.counts.get(key);
-            // If broker evicted the host from its 50-entry table and it re-entered with a smaller
-            // count, treat the smaller count as a fresh post-eviction delta.
-            const delta =
-              prev === undefined
+            // On a DB-reconciled re-attach snapshot, persisted counts span prior generations, so
+            // entry.count < prev is NOT an eviction reset. For live updates, a drop means eviction.
+            const delta = isDbReconciledSnapshot
+              ? prev === undefined
+                ? entry.count
+                : Math.max(0, entry.count - prev)
+              : prev === undefined
                 ? entry.count
                 : entry.count > prev
                   ? entry.count - prev
@@ -733,8 +741,9 @@ const make = Effect.gen(function* () {
             });
           }
           const nextOverflow = event.overflow ?? 0;
-          const overflowDelta =
-            nextOverflow > hw.overflow
+          const overflowDelta = isDbReconciledSnapshot
+            ? Math.max(0, nextOverflow - hw.overflow)
+            : nextOverflow > hw.overflow
               ? nextOverflow - hw.overflow
               : nextOverflow < hw.overflow
                 ? nextOverflow
@@ -826,8 +835,8 @@ const make = Effect.gen(function* () {
     }
     // Always detach/stop/remove any existing container before removing volumes to avoid 409 in-use.
     const latest = (yield* store.get(threadId)) ?? record;
-    yield* notifyLifecycleListeners(threadId, "rebuild");
     if (latest.containerId !== null) {
+      yield* notifyLifecycleListeners(threadId, "rebuild");
       yield* stopBlockedWatcher(threadId);
       if (Option.isSome(gitAuthz)) {
         yield* gitAuthz.value.clearThreadTokens(threadId);
@@ -1118,8 +1127,23 @@ const make = Effect.gen(function* () {
     });
     const configDrifted =
       record.containerId !== null && record.configDigest !== desiredConfigDigest;
-    const mustRecreate =
+    let mustRecreate =
       forceRecreate || configDrifted || effectiveClearHome || toolsVolumeDrifted || overlayDrifted;
+
+    // Never tear down a running container mid-turn for non-forced config/overlay/tools drift;
+    // mark pendingRestart and reuse the running container until idle (folder revocations pass forceRecreate=true).
+    if (
+      mustRecreate &&
+      !forceRecreate &&
+      !effectiveClearHome &&
+      record.actualState === "running" &&
+      record.containerId !== null &&
+      (yield* isThreadActiveForRestart(record.threadId))
+    ) {
+      pendingRestartByThread.add(record.threadId);
+      yield* publishThreadUpdate(record.threadId, { type: "update", pendingRestart: true });
+      mustRecreate = false;
+    }
 
     if (!mustRecreate && record.actualState === "running" && record.containerId !== null) {
       const reusedGitCtx = yield* prepareGitContextForThread(record, record.generation);
@@ -1185,6 +1209,10 @@ const make = Effect.gen(function* () {
       yield* ingress.closeThread(record.threadId);
       yield* runtime.stopContainer(record.containerId, record.engineId);
       yield* runtime.removeContainer(record.containerId, record.engineId);
+      yield* store.updateState(record.threadId, {
+        containerId: null,
+        updatedAt: yield* nowIso,
+      });
       const afterTearDown = yield* store.get(record.threadId);
       if (afterTearDown !== null && afterTearDown.desiredState !== "running") {
         yield* store.updateState(record.threadId, {
@@ -2299,7 +2327,7 @@ const make = Effect.gen(function* () {
     const record = yield* store.get(threadId);
     if (record === null || record.executionTarget !== "container") return;
     const { effective } = yield* resolveEffectiveForRecord(record);
-    const gitHosts = [...(threadGitHosts.get(threadId) ?? [])];
+    const gitHosts = [...(yield* resolveGitHostsForRecord(record))];
     const allowedHosts = subtractGatewayHosts(effective.allowedHosts, gitHosts);
     if (record.actualState === "running") {
       // Never swallow broker update failures: failed revocation must surface honestly as failed.
@@ -3036,7 +3064,14 @@ const make = Effect.gen(function* () {
     }
     const approvalRow = yield* store.getApproval(input.requestId);
     if (approvalRow !== null && approvalRow.expiresAt <= (yield* nowIso)) {
-      yield* store.expirePendingApprovals(yield* nowIso).pipe(Effect.ignore);
+      yield* store
+        .settleApproval({
+          requestId: input.requestId,
+          status: "expired",
+          answer: null,
+          settledAt: yield* nowIso,
+        })
+        .pipe(Effect.ignore);
       yield* settleContainerApproval(input.threadId, request, context, "decline").pipe(
         Effect.ignore,
       );
@@ -3051,7 +3086,7 @@ const make = Effect.gen(function* () {
     return { context, request, detail, record };
   });
 
-  const mirrorApprovalSettled = Effect.fnUntraced(function* (
+  const settleApprovalRow = Effect.fnUntraced(function* (
     requestId: RuntimeRequestId,
     answer: ContainerAnswerApprovalInput["answer"],
   ) {
@@ -3063,9 +3098,23 @@ const make = Effect.gen(function* () {
         settledAt: yield* nowIso,
       })
       .pipe(Effect.ignore);
+  });
+
+  const notifyApprovalWaiter = Effect.fnUntraced(function* (
+    requestId: RuntimeRequestId,
+    answer: ContainerAnswerApprovalInput["answer"],
+  ) {
     if (Option.isSome(approvals)) {
       yield* approvals.value.notifySettled(requestId, answer);
     }
+  });
+
+  const mirrorApprovalSettled = Effect.fnUntraced(function* (
+    requestId: RuntimeRequestId,
+    answer: ContainerAnswerApprovalInput["answer"],
+  ) {
+    yield* settleApprovalRow(requestId, answer);
+    yield* notifyApprovalWaiter(requestId, answer);
   });
 
   // Server v2 §11.1: approved folder mounts apply immediately only when idle; if a run or
@@ -3316,8 +3365,10 @@ const make = Effect.gen(function* () {
                   latest.context,
                   input.answer,
                 );
-                yield* mirrorApprovalSettled(input.requestId, input.answer);
-                if (input.answer === "decline") return;
+                if (input.answer === "decline") {
+                  yield* mirrorApprovalSettled(input.requestId, input.answer);
+                  return;
+                }
 
                 const opCommandId = CommandId.make(`container-approval-op:${input.requestId}`);
                 if (validatedSiteHost !== null) {
@@ -3332,12 +3383,15 @@ const make = Effect.gen(function* () {
                     createdAt: yield* nowIso,
                     revokedAt: null,
                   });
+                  yield* settleApprovalRow(input.requestId, input.answer);
                   yield* runBackgroundOperation({
                     threadId: input.threadId,
                     commandId: opCommandId,
                     kind: "grant_site",
                     grantId: persistedGrantId,
-                    work: syncEgressPolicy(input.threadId),
+                    work: syncEgressPolicy(input.threadId).pipe(
+                      Effect.ensuring(notifyApprovalWaiter(input.requestId, input.answer)),
+                    ),
                   });
                   return;
                 }
@@ -3355,6 +3409,7 @@ const make = Effect.gen(function* () {
                     revokedAt: null,
                   });
                   yield* applyApprovedFolderMount(input.threadId, opCommandId, persistedGrantId);
+                  yield* mirrorApprovalSettled(input.requestId, input.answer);
                 }
               }),
             );
@@ -3545,16 +3600,21 @@ const make = Effect.gen(function* () {
               }
               return yield* Effect.failCause(settleExit.cause);
             }
-            yield* mirrorApprovalSettled(input.requestId, input.answer);
             if (validatedSiteHost !== null) {
+              yield* settleApprovalRow(input.requestId, input.answer);
               yield* runBackgroundOperation({
                 threadId: input.threadId,
                 commandId: opCommandId,
                 kind: "grant_site",
-                work: syncEgressPolicy(input.threadId),
+                work: syncEgressPolicy(input.threadId).pipe(
+                  Effect.ensuring(notifyApprovalWaiter(input.requestId, input.answer)),
+                ),
               });
             } else if (validatedFolder !== null) {
               yield* applyApprovedFolderMount(input.threadId, opCommandId);
+              yield* mirrorApprovalSettled(input.requestId, input.answer);
+            } else {
+              yield* mirrorApprovalSettled(input.requestId, input.answer);
             }
             return { _tag: "done" as const };
           }),

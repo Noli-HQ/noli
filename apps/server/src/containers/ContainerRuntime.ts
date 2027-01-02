@@ -1293,7 +1293,7 @@ const make = Effect.gen(function* () {
           User: "0:0",
           WorkingDir: "/tmp",
           Entrypoint: ["/noli/bin/noli-bridge", "init"],
-          Labels: runtimeLabels("git-inspect", input.threadId),
+          Labels: runtimeLabels(role, input.threadId),
           HostConfig: {
             NetworkMode: "none",
             CapDrop: ["ALL"],

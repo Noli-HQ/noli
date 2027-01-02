@@ -238,12 +238,25 @@ const sanitizePluginManifestJson = (
     return { content: raw, omitted: [] };
   }
   const root = parsed as Record<string, unknown>;
+  if (!("mcpServers" in root) || root.mcpServers === undefined) {
+    return { content: raw, omitted: [] };
+  }
   if (
     typeof root.mcpServers !== "object" ||
     root.mcpServers === null ||
     Array.isArray(root.mcpServers)
   ) {
-    return { content: raw, omitted: [] };
+    const { mcpServers: _omittedServers, ...rest } = root;
+    return {
+      content: `${JSON.stringify(rest, null, 2)}\n`,
+      omitted: [
+        {
+          kind: "plugin",
+          name: pluginLabel,
+          reason: "unsupported_plugin_mcp_servers_omitted",
+        },
+      ],
+    };
   }
   const { servers: kept, omitted } = filterContainerMcpServers(
     root.mcpServers as Record<string, unknown>,

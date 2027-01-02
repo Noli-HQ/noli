@@ -44,8 +44,6 @@ export const HARDENED_CONTAINER_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
   "-c",
   "protocol.ext.allow=never",
   "-c",
-  "diff.external=",
-  "-c",
   "diff.relative=false",
 ];
 

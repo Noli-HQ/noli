@@ -185,7 +185,7 @@ export function makeContainerCheckpointOps(input: {
       'START_HEAD=""',
       'UNCHANGED="0"',
       'if [ -n "$NOLI_PREV_REF" ]; then',
-      '  FROM_SHA=$($GIT rev-parse --verify --quiet "${NOLI_PREV_REF}^{commit}" || true)',
+      '  FROM_SHA=$($GIT rev-parse --verify --quiet --end-of-options "${NOLI_PREV_REF}^{commit}" || true)',
       '  if [ -n "$FROM_SHA" ]; then',
       '    FROM_AT=$($GIT show -s --format=%ct "$FROM_SHA" || true)',
       '    START_HEAD=$($GIT rev-parse --verify --quiet "${FROM_SHA}^1" || true)',
@@ -349,10 +349,19 @@ export function makeContainerCheckpointOps(input: {
       "  fi",
       "fi",
       'if [ -z "$TARGET" ]; then printf "0\\n"; exit 0; fi',
-      // Match host restore behavior: scope tracked restore + untracked clean + index reset by excludePaths.
-      `$GIT restore --source "\${TARGET}^{tree}" --worktree --staged -- ${scopePathspecs}`,
-      `$GIT clean -fd -- ${scopePathspecs}`,
-      `$GIT reset --quiet -- ${scopePathspecs}`,
+      // Match host restore behavior: skip restore when tree+index are empty, protect restored files
+      // during clean, and always reset index even if clean exits non-zero.
+      `if [ -n "$($GIT ls-files --cached --with-tree="$TARGET" -z -- ${scopePathspecs} | head -c 1)" ]; then`,
+      `  $GIT restore --source "\${TARGET}^{tree}" --worktree --staged -- ${scopePathspecs}`,
+      "fi",
+      "CLEAN_RC=0",
+      `$GIT clean -fd -- ${scopePathspecs} || CLEAN_RC=$?`,
+      "if $GIT rev-parse --verify --quiet HEAD^{commit} >/dev/null 2>&1; then",
+      `  $GIT reset --quiet -- ${scopePathspecs}`,
+      "else",
+      `  $GIT rm -rf --cached --quiet --ignore-unmatch -- ${scopePathspecs}`,
+      "fi",
+      'if [ "$CLEAN_RC" -ne 0 ]; then exit "$CLEAN_RC"; fi',
       'printf "1\\n"',
     ].join("\n");
     const res = yield* execSh("restoreCheckpoint", "R", script, [

@@ -221,6 +221,8 @@ const make = Effect.gen(function* () {
             ino: ev.ino ?? cursor.ino,
             offset: ev.next_offset ?? cursor.offset + chunkBytes.length,
           };
+          // Persist cursor after each written chunk so a mid-sync error never duplicates prior chunks.
+          cursors.set(key, cursor);
 
           if (
             ev.eof === true ||
@@ -253,9 +255,10 @@ const make = Effect.gen(function* () {
   });
 
   if (Option.isSome(reconciler)) {
-    reconciler.value.registerLifecycleListener((threadId, reason) =>
+    const unregister = reconciler.value.registerLifecycleListener((threadId, reason) =>
       reason === "delete" ? removeThreadMirrors(threadId) : Effect.void,
     );
+    yield* Effect.addFinalizer(() => Effect.sync(unregister));
   }
 
   return ContainerTranscripts.of({

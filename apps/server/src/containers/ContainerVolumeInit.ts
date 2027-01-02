@@ -240,6 +240,7 @@ export function buildHarnessGitSeedScript(input: {
       : null;
 
   // Preserve existing HEAD, branch ref, and index when upgrading an M1 gitdir volume (P0-2).
+  // Keep index recovery outside the HEAD guard so a crash/failure in read-tree rebuilds the index on retry.
   lines.push("if [ ! -e /noli/gitdir/HEAD ] && [ ! -L /noli/gitdir/HEAD ]; then");
   if (validBranch !== null) {
     const branchRef = `refs/heads/${validBranch}`;
@@ -255,10 +256,10 @@ export function buildHarnessGitSeedScript(input: {
     lines.push('  printf "%s\\n" "$NOLI_BASE_COMMIT" > /noli/gitdir/HEAD');
   }
   lines.push(
+    "fi",
+    "if [ ! -e /noli/gitdir/index ] && [ ! -L /noli/gitdir/index ]; then",
     "  rm -f /noli/gitdir/index.lock",
-    "  if [ ! -e /noli/gitdir/index ] && [ ! -L /noli/gitdir/index ]; then",
-    '    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory=/noli/gitdir -c core.fsmonitor=false --git-dir=/noli/gitdir read-tree "$NOLI_BASE_COMMIT"',
-    "  fi",
+    "  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory=/noli/gitdir -c core.fsmonitor=false --git-dir=/noli/gitdir read-tree HEAD",
     "fi",
   );
   return lines.join("\n");

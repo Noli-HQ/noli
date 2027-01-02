@@ -114,6 +114,8 @@ interface HarnessState {
   importFails: boolean;
   createStarted: Deferred.Deferred<void> | null;
   createGate: Deferred.Deferred<void> | null;
+  onBlockedHitsUpserted: (() => void) | null;
+  onOperationSettled: ((commandId: CommandId) => void) | null;
 }
 
 const makeHarness = <TExtra = never>(options?: {
@@ -160,6 +162,8 @@ const makeHarness = <TExtra = never>(options?: {
     importFails: false,
     createStarted: null,
     createGate: null,
+    onBlockedHitsUpserted: null,
+    onOperationSettled: null,
   };
 
   const storeLayer = Layer.succeed(
@@ -457,6 +461,7 @@ const makeHarness = <TExtra = never>(options?: {
             ...(input.error === undefined ? {} : { error: input.error }),
             ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
           });
+          state.onOperationSettled?.(input.commandId);
         }),
       ),
       getOperation: Effect.fn("TestStore.getOperation")((commandId) =>
@@ -496,6 +501,7 @@ const makeHarness = <TExtra = never>(options?: {
           const overflow =
             (state.blockedOverflowByThread.get(input.threadId) ?? 0) + (input.extraOverflow ?? 0);
           state.blockedOverflowByThread.set(input.threadId, overflow);
+          state.onBlockedHitsUpserted?.();
           const rows = [...state.blockedHits.values()].filter((r) => r.threadId === input.threadId);
           return { total: rows.length, overflow };
         }),
@@ -1121,7 +1127,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         state.postImportRemainingCommits = 0;
         yield* reconciler.reconcilePending();
         expect(state.prunedCutoffs.length).toBe(1);
-        expect(state.removedVolumes.length).toBe(2);
+        expect(state.removedVolumes.length).toBe(4);
         const finalRow = yield* store.get(threadId);
         expect(finalRow?.actualState).toBe("deleted");
       }).pipe(Effect.provide(layer));
@@ -1174,7 +1180,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         state.importFails = false;
         yield* reconciler.deleteThread(threadId);
         expect(state.imported).toEqual([threadId]);
-        expect(state.removedVolumes.length).toBe(2);
+        expect(state.removedVolumes.length).toBe(4);
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
         expect(yield* fs.exists(wtDir)).toBe(true);
       }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
@@ -1339,7 +1345,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         yield* reconciler.reconcilePending();
         expect(state.inspectContainersCreated.length).toBe(1);
         expect(state.imported).toEqual([threadId]);
-        expect(state.removedVolumes.length).toBe(2);
+        expect(state.removedVolumes.length).toBe(4);
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
       }).pipe(Effect.provide(layer));
     },
@@ -2349,6 +2355,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           Effect.succeed(pendingRequests.get(rid) ?? {}),
         getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
           Effect.succeed(pendingRequests.get(rid)?.request),
+        getThreadRecords: () => Effect.succeed({ runs: [] }),
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
       const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
         write: (input: { readonly events: ReadonlyArray<unknown> }) =>
@@ -2614,6 +2621,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             Effect.succeed(pendingRequests.get(rid) ?? {}),
           getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
             Effect.succeed(pendingRequests.get(rid)?.request),
+          getThreadRecords: () => Effect.succeed({ runs: [] }),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
         const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
           write: (input: {
@@ -2842,6 +2850,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             Effect.succeed(pendingRequests.get(rid) ?? {}),
           getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
             Effect.succeed(pendingRequests.get(rid)?.request),
+          getThreadRecords: () => Effect.succeed({ runs: [] }),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
         const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
           write: (input: {
@@ -3147,9 +3156,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             Effect.succeed(pendingRequests.get(rid) ?? {}),
           getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
             Effect.succeed(pendingRequests.get(rid)?.request),
+          getThreadRecords: () => Effect.succeed({ runs: [] }),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
         const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
-          write: () => Effect.succeed({}),
+          write: (input: { readonly events: ReadonlyArray<unknown> }) =>
+            Effect.succeed(input.events),
         } as unknown as EventSink.EventSinkV2["Service"]);
         let evSeq = 0;
         const mockIdsLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
@@ -3223,7 +3234,8 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           expect(state.approvals.get(declineReqId)?.answer).toBe("decline");
           expect(notifiedAnswers).toContainEqual({ id: declineReqId, answer: "decline" });
 
-          // 2. Approving a folder while a container terminal is active sets pendingRestart WITHOUT tearing down!
+          // 2. Approving a folder while active sets pendingRestart WITHOUT tearing down, AND a
+          // subsequent mid-turn ensureRunning reuses the running container instead of killing it.
           registerActiveContainerTerminal(threadId);
           try {
             yield* reconciler.answerApproval({
@@ -3235,6 +3247,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             expect(notifiedAnswers).toContainEqual({ id: folderReqId, answer: "allowRo" });
             expect(state.stopped.length).toBe(0);
             expect(state.createCalls).toBe(1);
+
+            yield* reconciler.ensureRunning(threadId);
+            expect(state.stopped.length).toBe(0);
+            expect(state.createCalls).toBe(1);
+
             const firstEvent = yield* Stream.runHead(reconciler.subscribeState(threadId));
             expect(Option.isSome(firstEvent)).toBe(true);
             if (Option.isSome(firstEvent) && firstEvent.value.type === "snapshot") {
@@ -3286,14 +3303,34 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
   );
 
   it.effect(
-    "ingests live blocked_watch update frames without ok field, prevents double-counting on snapshot re-attach, and handles eviction resets",
+    "ingests live blocked_watch update frames without ok field, prevents double-counting on server-restart snapshot re-attach (even when persisted > broker), and handles eviction resets",
     () =>
       Effect.gen(function* () {
         const threadId = ThreadId.make("t-blocked-watch");
         const projectId = ProjectId.make("p-blocked-watch");
-        const { state, layer } = makeHarness();
 
-        // Pre-populate persisted count of 2 for evil.example:443 so re-attach snapshot of count=2 must NOT double-count.
+        // 1. Run an initial container startup to capture a real running ContainerRecord with matching configDigest/toolsVolume.
+        const initial = makeHarness();
+        const seededRunning = yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const store = yield* ContainerStore.ContainerStore;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId,
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-blocked",
+          });
+          yield* reconciler.ensureRunning(threadId);
+          return (yield* store.get(threadId))!;
+        }).pipe(Effect.provide(initial.layer));
+
+        // 2. Simulate server restart: fresh ContainerReconciler instance over the already-running DB record
+        // so ensureRunning takes the re-attach path (`isReattach = true`).
+        const { state, layer } = makeHarness();
+        state.records.set(threadId, seededRunning);
+        // Pre-populate persisted counts:
+        // - evil.example:443 = 2 (matches snapshot 2 -> delta 0; live 5 -> +3; eviction 1 -> +1 => 6)
+        // - legacy.example:443 = 7 (exceeds snapshot 2 from prior generations -> delta 0, NOT +2; live 4 -> +2 => 9)
         state.blockedHits.set(`${threadId}\u0000evil.example\u0000443`, {
           threadId,
           host: "evil.example",
@@ -3302,79 +3339,101 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           count: 2,
           lastSeenAt: "2026-12-01T00:00:00.000Z",
         });
+        state.blockedHits.set(`${threadId}\u0000legacy.example\u0000443`, {
+          threadId,
+          host: "legacy.example",
+          port: 443,
+          reason: "host_not_allowed",
+          count: 7,
+          lastSeenAt: "2026-12-01T00:00:00.000Z",
+        });
+        state.blockedOverflowByThread.set(threadId, 3);
 
-        state.blockedWatchStreamFactory = () =>
-          Stream.fromIterable<ContainerBroker.BrokerBlockedWatchFrame>([
-            // Initial snapshot matching existing persisted count -> delta must be 0.
-            {
-              ok: true,
-              type: "snapshot",
-              generation: 1,
-              entries: [
-                {
-                  host: "evil.example",
-                  port: 443,
-                  reason: "host_not_allowed",
-                  count: 2,
-                  last_at: "2026-12-01T00:00:00.000Z",
-                },
-              ],
-              overflow: 0,
-            },
-            // Live update frame OMITTING `ok` (per Go broker wire format) increments count 2 -> 5 (+3).
-            {
-              type: "update",
-              generation: 1,
-              entries: [
-                {
-                  host: "evil.example",
-                  port: 443,
-                  reason: "host_not_allowed",
-                  count: 5,
-                  last_at: "2026-12-01T00:01:00.000Z",
-                },
-              ],
-              overflow: 0,
-            },
-            // Eviction reset: count drops from 5 -> 1 -> delta is 1 (total becomes 6).
-            {
-              type: "update",
-              generation: 1,
-              entries: [
-                {
-                  host: "evil.example",
-                  port: 443,
-                  reason: "host_not_allowed",
-                  count: 1,
-                  last_at: "2026-12-01T00:02:00.000Z",
-                },
-              ],
-              overflow: 1,
-            },
-          ]);
+        const streamDrained = yield* Deferred.make<void>();
+        const frames: ReadonlyArray<ContainerBroker.BrokerBlockedWatchFrame> = [
+          // Initial re-attach snapshot: evil=2 (matches DB), legacy=2 (< DB 7, must NOT add +2!), overflow=1 (< DB 3, must NOT add +1!).
+          {
+            ok: true,
+            type: "snapshot",
+            generation: seededRunning.generation,
+            entries: [
+              {
+                host: "evil.example",
+                port: 443,
+                reason: "host_not_allowed",
+                count: 2,
+                last_at: "2026-12-01T00:00:00.000Z",
+              },
+              {
+                host: "legacy.example",
+                port: 443,
+                reason: "host_not_allowed",
+                count: 2,
+                last_at: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+            overflow: 1,
+          },
+          // Live update frame OMITTING `ok` (per Go broker wire format): evil 2->5 (+3 => 5), legacy 2->4 (+2 => 9).
+          {
+            type: "update",
+            generation: seededRunning.generation,
+            entries: [
+              {
+                host: "evil.example",
+                port: 443,
+                reason: "host_not_allowed",
+                count: 5,
+                last_at: "2026-12-01T00:01:00.000Z",
+              },
+              {
+                host: "legacy.example",
+                port: 443,
+                reason: "host_not_allowed",
+                count: 4,
+                last_at: "2026-12-01T00:01:00.000Z",
+              },
+            ],
+            overflow: 1,
+          },
+          // Live eviction reset: evil drops 5->1 (+1 => 6), overflow rises 1->2 (+1 => 4).
+          {
+            type: "update",
+            generation: seededRunning.generation,
+            entries: [
+              {
+                host: "evil.example",
+                port: 443,
+                reason: "host_not_allowed",
+                count: 1,
+                last_at: "2026-12-01T00:02:00.000Z",
+              },
+            ],
+            overflow: 2,
+          },
+        ];
+
+        state.onBlockedHitsUpserted = () => {
+          if (state.blockedOverflowByThread.get(threadId) === 4) {
+            Deferred.doneUnsafe(streamDrained, Exit.void);
+          }
+        };
+        state.blockedWatchStreamFactory = () => Stream.fromIterable(frames);
 
         return yield* Effect.gen(function* () {
           const reconciler = yield* ContainerReconciler.ContainerReconciler;
-          yield* reconciler.registerContainerThread({
-            threadId,
-            projectId,
-            projectRootPath: "/repo/main",
-            worktreePath: "/repo/wt-blocked",
-          });
           yield* reconciler.ensureRunning(threadId);
-          // Let the forked watchBlocked fiber drain the finite mock stream.
-          for (let i = 0; i < 10; i += 1) {
-            yield* Effect.yieldNow;
-          }
+          expect(state.createCalls).toBe(0);
+          yield* Deferred.await(streamDrained);
           const page = yield* reconciler.listBlocked({
             threadId,
             cursor: null,
             limit: 50,
           });
-          expect(page.entries.length).toBe(1);
-          expect(page.entries[0]?.hostPort).toBe("evil.example:443");
-          expect(page.entries[0]?.count).toBe(6);
-          expect(state.blockedOverflowByThread.get(threadId)).toBe(1);
+          const byHost = new Map(page.entries.map((entry) => [entry.hostPort, entry.count]));
+          expect(byHost.get("evil.example:443")).toBe(6);
+          expect(byHost.get("legacy.example:443")).toBe(9);
+          expect(state.blockedOverflowByThread.get(threadId)).toBe(4);
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -3399,15 +3458,23 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const originalContainerId = state.records.get(threadId)!.containerId!;
           expect(state.createCalls).toBe(1);
 
+          const rebuildDone = yield* Deferred.make<void>();
+          const rebuildCmdId = CommandId.make("cmd-rebuild-clear");
+          state.onOperationSettled = (commandId) => {
+            if (commandId === rebuildCmdId) {
+              Deferred.doneUnsafe(rebuildDone, Exit.void);
+            }
+          };
+
           yield* reconciler.requestRebuild({
             threadId,
-            commandId: CommandId.make("cmd-rebuild-clear"),
+            commandId: rebuildCmdId,
             clearHome: true,
           });
-          // Let background rebuild run.
-          for (let i = 0; i < 15; i += 1) {
-            yield* Effect.yieldNow;
-          }
+          // Rule #1: clearHomePending MUST be durably persisted before requestRebuild returns.
+          expect(state.clearHomePendingByThread.get(threadId)).toBe(true);
+
+          yield* Deferred.await(rebuildDone);
           expect(state.stopped).toContain(originalContainerId);
           expect(state.removedContainers).toContain(originalContainerId);
           expect(state.removedVolumes).toContain(ContainerRuntime.homeVolumeName(threadId));

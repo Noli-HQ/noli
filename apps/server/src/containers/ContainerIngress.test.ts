@@ -294,6 +294,7 @@ it.live(
             is_push: true,
             ref_updates: [
               {
+                kind: "create",
                 old_oid: "0".repeat(40),
                 new_oid: "a".repeat(40),
                 ref: "refs/heads/feat-1",
@@ -402,8 +403,9 @@ it.live(
           },
         ),
       );
-      expect(wsDenied.status).toBe(403);
+      expect(wsDenied.status).toBe(200);
       expect(wsDenied.json.allowed).toBe(false);
+      expect(wsDenied.json.deny_status).toBe(403);
       expect(wsDenied.json.inject_headers).toBeUndefined();
     }).pipe(Effect.scoped, Effect.provide(layerIngressTest)),
 );

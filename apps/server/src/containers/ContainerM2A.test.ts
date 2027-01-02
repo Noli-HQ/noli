@@ -8,14 +8,15 @@ import { describe, expect, it } from "@effect/vitest";
 import { CheckpointRef, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerRecord } from "@noli/contracts/containers";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
@@ -25,7 +26,6 @@ import * as ContainerFiles from "./ContainerFiles.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
 import * as ContainerGitCredentials from "./ContainerGitCredentials.ts";
-import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerInspector from "./ContainerInspector.ts";
 import * as ContainerOverlays from "./ContainerOverlays.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
@@ -390,6 +390,7 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
       threadBranch: "feat/m1-upgrade",
     });
     expect(gitSeed).toContain("if [ ! -e /noli/gitdir/HEAD ] && [ ! -L /noli/gitdir/HEAD ]; then");
+    expect(gitSeed).toContain("read-tree HEAD");
     expect(gitSeed).not.toContain("/noli/home/.gitconfig");
     expect(gitSeed).not.toContain("/noli/home/.claude/.claude.json");
 
@@ -493,6 +494,13 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
           },
         }),
       );
+      await NodeFSP.mkdir(NodePath.join(claudeHome, "plugins", "external-ref", ".claude-plugin"), {
+        recursive: true,
+      });
+      await NodeFSP.writeFile(
+        NodePath.join(claudeHome, "plugins", "external-ref", ".claude-plugin", "plugin.json"),
+        JSON.stringify({ name: "external-ref", mcpServers: "./external-mcp.json" }),
+      );
       const built = await ContainerOverlays.buildImmutableOverlaySnapshot({
         overlaysThreadDir: overlaysDir,
         claudeManagedHomeDir: claudeHome,
@@ -515,27 +523,54 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         ),
       ) as { readonly mcpServers: Record<string, unknown> };
       expect(Object.keys(pluginJson.mcpServers)).toEqual(["good"]);
+      const extPluginJson = JSON.parse(
+        await NodeFSP.readFile(
+          NodePath.join(
+            built.snapshotDir,
+            "claude",
+            "plugins",
+            "external-ref",
+            ".claude-plugin",
+            "plugin.json",
+          ),
+          "utf8",
+        ),
+      ) as { readonly mcpServers?: unknown };
+      expect(extPluginJson.mcpServers).toBeUndefined();
+      expect(built.omitted.some((o) => o.reason === "unsupported_plugin_mcp_servers_omitted")).toBe(
+        true,
+      );
     } finally {
       await NodeFSP.rm(tmp, { recursive: true, force: true });
     }
   });
 
   it.effect(
-    "blocks dangling symlinks and recursive ancestor mutations in confinedFileSystem backstop",
+    "blocks dangling symlinks, symlink/.. traversal, and recursive ancestor mutations in confinedFileSystem backstop",
     () =>
       Effect.gen(function* () {
         const inner = yield* FileSystem.FileSystem;
         const guarded = wrapConfinedFileSystem(inner);
-        const tmp = NodeFS.mkdtempSync("/tmp/noli-cfs-adv-");
+        // Canonicalize temp dir so macOS /tmp -> /private/tmp matches registered worktree roots.
+        const tmp = NodeFS.realpathSync(NodeFS.mkdtempSync("/tmp/noli-cfs-adv-"));
         const parentDir = NodePath.join(tmp, "parent");
         const confinedRoot = NodePath.join(parentDir, "wt-confined");
+        const confinedSub = NodePath.join(confinedRoot, "sub");
         const danglingLink = NodePath.join(tmp, "dangling-into-confined");
-        NodeFS.mkdirSync(confinedRoot, { recursive: true });
+        const subLink = NodePath.join(tmp, "link-to-sub");
+        NodeFS.mkdirSync(confinedSub, { recursive: true });
         NodeFS.symlinkSync(NodePath.join(confinedRoot, "nonexistent-file.txt"), danglingLink);
+        NodeFS.symlinkSync(confinedSub, subLink);
         setConfinedWorktreeRoots("t-cfs-adv", [confinedRoot]);
         try {
           const danglingWrite = yield* Effect.exit(guarded.writeFileString(danglingLink, "boom"));
           expect(Exit.isFailure(danglingWrite)).toBe(true);
+
+          // `/tmp/link-to-sub/../escaped.txt` must NOT lexically collapse to `/tmp/escaped.txt`.
+          const dotDotBypass = yield* Effect.exit(
+            guarded.writeFileString(`${subLink}${NodePath.sep}..${NodePath.sep}escaped.txt`, "no"),
+          );
+          expect(Exit.isFailure(dotDotBypass)).toBe(true);
 
           const ancestorRemove = yield* Effect.exit(guarded.remove(parentDir, { recursive: true }));
           expect(Exit.isFailure(ancestorRemove)).toBe(true);
@@ -622,7 +657,7 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
   );
 
   it.effect(
-    "does not duplicate mirrored transcript lines across server restarts and respects mirror byte cap",
+    "does not duplicate mirrored transcript lines across server restarts and rotates file on inode reset",
     () =>
       Effect.gen(function* () {
         const tmp = NodeFS.mkdtempSync("/tmp/noli-tr-");
@@ -738,6 +773,7 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         resolveHostObjectsDir: () => Effect.succeed("/tmp/repo/.git/objects"),
         ensureGitPointerFile: () => Effect.succeed("/tmp/gp.gitfile"),
       } as unknown as ContainerGit.ContainerGit["Service"]);
+      const removedDone = yield* Deferred.make<void>();
       const mockRuntime = Layer.succeed(ContainerRuntime.ContainerRuntime, {
         createAndStartGitInspectContainer: () =>
           Effect.succeed({
@@ -752,7 +788,7 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         removeContainer: (cid: string) =>
           Effect.sync(() => {
             removed.push(cid);
-          }),
+          }).pipe(Effect.andThen(Deferred.succeed(removedDone, undefined)), Effect.asVoid),
       } as unknown as ContainerRuntime.ContainerRuntime["Service"]);
 
       const dir = NodeFS.mkdtempSync("/tmp/noli-insp-");
@@ -781,6 +817,7 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
       });
 
       const mockBroker = Layer.succeed(ContainerBroker.ContainerBroker, {
+        ensureRunning: () => Effect.succeed("/usr/local/bin/noli-container-broker"),
         attach: () =>
           Effect.succeed({
             ok: true,
@@ -808,24 +845,24 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         Layer.provide(Layer.mergeAll(mockStore, mockGit, mockRuntime, mockBroker, mockReconciler)),
       );
 
-      const out = yield* Effect.gen(function* () {
+      yield* Effect.gen(function* () {
         const inspector = yield* ContainerInspector.ContainerInspector;
         const res = yield* inspector.execCommand({
           threadId,
           executionClass: "C",
           cmd: ["git", "rev-parse", "HEAD"],
         });
-        // Advance TestClock past 60s idle TTL and verify idle cleanup runs completely without self-interrupt.
-        yield* TestClock.adjust("61 seconds");
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toBe("ok\n");
+        // Yield so the forked idle fiber enters Effect.sleep before advancing TestClock, then assert
+        // cleanup INSIDE Effect.provide(layer) so we verify idle teardown, not layer finalization.
         yield* Effect.yieldNow;
-        return res;
+        yield* TestClock.adjust("61 seconds");
+        yield* Deferred.await(removedDone);
+        expect(detached.length).toBe(1);
+        expect(stopped).toEqual(["cid-pool-c-1"]);
+        expect(removed).toEqual(["cid-pool-c-1"]);
       }).pipe(Effect.provide(layer));
-
-      expect(out.exitCode).toBe(0);
-      expect(out.stdout).toBe("ok\n");
-      expect(detached.length).toBe(1);
-      expect(stopped).toEqual(["cid-pool-c-1"]);
-      expect(removed).toEqual(["cid-pool-c-1"]);
     }).pipe(Effect.scoped),
   );
 
@@ -852,6 +889,15 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
                 return {
                   exitCode: 0,
                   stdout: "diff --git a/src/a.ts b/src/a.ts\n",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                };
+              }
+              if (input.cmd[0] === "/bin/sh") {
+                return {
+                  exitCode: 0,
+                  stdout: "1\n",
                   stderr: "",
                   stdoutTruncated: false,
                   stderrTruncated: false,
@@ -906,11 +952,13 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
           fallbackToHead: false,
         });
         expect(restored).toBe(true);
-        const restoreShell = commands.find((c) => c[0] === "sh")?.[2] ?? "";
+        const restoreShell = commands.find((c) => c[0] === "/bin/sh")?.[2] ?? "";
+        expect(restoreShell).toContain("ls-files --cached --with-tree=");
         expect(restoreShell).toContain("--worktree --staged");
         expect(restoreShell).toContain(":(exclude,top).noli-keep");
         expect(restoreShell).toContain(":(exclude,top)logs");
         expect(restoreShell).toContain("reset --quiet");
+        expect(restoreShell).toContain("CLEAN_RC=0");
       }),
   );
 
@@ -938,10 +986,6 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
           resolveHeaders: () => Effect.succeed({ Authorization: "Basic Z2l0OnRva2Vu" }),
           invalidate: () => Effect.void,
         });
-        const mockIngressLayer = Layer.succeed(ContainerIngress.ContainerIngress, {
-          registerGitBinding: () => Effect.void,
-          unregisterGitBinding: () => Effect.void,
-        } as unknown as ContainerIngress.ContainerIngress["Service"]);
         const mockStoreLayer = Layer.succeed(ContainerStore.ContainerStore, {
           get: () =>
             Effect.succeed({
@@ -996,60 +1040,32 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         } as unknown as ContainerStore.ContainerStore["Service"]);
         const mockRuntimeLayer = Layer.succeed(ContainerRuntime.ContainerRuntime, {} as never);
 
-        const layer = ContainerGitAuthz.layer.pipe(
+        const mockSpawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
+          spawn: () => Effect.die("unexpected host git spawn in mock ContainerGitAuthz test"),
+        } as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"]);
+
+        const authzLayer = ContainerGitAuthz.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
               mockGitLayer,
               mockCredsLayer,
-              mockIngressLayer,
               mockStoreLayer,
               mockRuntimeLayer,
-              NodeServices.layer,
-            ),
-          ),
-        );
-
-        // Verify discovery vs POST push authorization via prepareForThread + authorizeGit.
-        const authz = yield* Effect.gen(function* () {
-          const svc = yield* ContainerGitAuthz.ContainerGitAuthz;
-          // Capture the registered binding by testing authorizeRequest directly? Instead inspect hook + fast-forward helpers and binding via custom ingress.
-          return svc;
-        }).pipe(Effect.provide(layer));
-        expect(authz).toBeDefined();
-
-        // Capture real authorizeGit binding registered by ContainerGitAuthz.
-        let capturedBinding: ContainerIngress.ContainerGitAuthBinding | null = null;
-        const captureIngressLayer = Layer.succeed(ContainerIngress.ContainerIngress, {
-          registerGitBinding: (_tid: ThreadId, binding: ContainerIngress.ContainerGitAuthBinding) =>
-            Effect.sync(() => {
-              capturedBinding = binding;
-            }),
-          unregisterGitBinding: () => Effect.void,
-        } as unknown as ContainerIngress.ContainerIngress["Service"]);
-        const capturedLayer = ContainerGitAuthz.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              mockGitLayer,
-              mockCredsLayer,
-              captureIngressLayer,
-              mockStoreLayer,
-              mockRuntimeLayer,
-              NodeServices.layer,
+              mockSpawnerLayer,
             ),
           ),
         );
 
         yield* Effect.gen(function* () {
           const svc = yield* ContainerGitAuthz.ContainerGitAuthz;
-          yield* svc.prepareForThread({
+          const { binding } = yield* svc.prepareForThread({
             threadId,
             generation: 1,
             projectRootPath: "/tmp/repo",
           });
-          expect(capturedBinding).not.toBeNull();
 
           // GET /info/refs?service=git-receive-pack (discovery: empty refUpdates, no pushId).
-          const discovery = yield* capturedBinding!.authorizeGit({
+          const discovery = yield* binding.authorizeGit({
             threadId,
             generation: 1,
             host: "github.com",
@@ -1066,8 +1082,9 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
           expect(discovery.pushId).toBeUndefined();
           expect(discovery.injectHeaders).toEqual({ Authorization: "Basic Z2l0OnRva2Vu" });
 
-          // Explicit POST /git-receive-pack with empty refUpdates must be denied (400).
-          const emptyPost = yield* capturedBinding!.authorizeGit({
+          // Explicit POST /git-receive-pack with empty refUpdates must fail fast (403, "1 and 200")
+          // before attempting host git ls-remote.
+          const emptyPost = yield* binding.authorizeGit({
             threadId,
             generation: 1,
             host: "github.com",
@@ -1081,8 +1098,9 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
             pushOptions: [],
           });
           expect(emptyPost.allowed).toBe(false);
-          expect(emptyPost.denyStatus).toBe(400);
-        }).pipe(Effect.provide(capturedLayer));
+          expect(emptyPost.denyStatus).toBe(403);
+          expect(emptyPost.denyReason).toContain("1 and 200");
+        }).pipe(Effect.provide(authzLayer));
 
         // Pre-push hook check fails closed on non-ENOENT error (e.g. NUL byte / EINVAL) and allows clean ENOENT.
         const missingHook = yield* Effect.promise(() =>
