@@ -1,4 +1,5 @@
 import {
+  EnvironmentId,
   EventId,
   NodeId,
   RuntimeRequestId,
@@ -20,6 +21,8 @@ import * as Schema from "effect/Schema";
 import {
   CONTAINER_APPROVAL_ANSWERED_NOTICE,
   CONTAINER_APPROVAL_WAITING_NOTICE,
+  CONTAINER_CONNECTION_REQUEST_PREFIX,
+  hideContainerApprovalsInShells,
   hideContainerApprovalsInShellStreamItem,
   hideContainerApprovalsInThreadStreamItem,
 } from "./containerApprovalsWire.ts";
@@ -335,5 +338,126 @@ describe("Container approvals wire filtering and Docker isolation", () => {
 
     const capableFrame = eventFrame(containerApproval, "turn-item.updated");
     expect(hideContainerApprovalsInThreadStreamItem(capableFrame, "rows")).toBe(capableFrame);
+  });
+
+  it("gates connection container approvals separately across notices, rows, and rows_with_connections", () => {
+    const connRequestId = RuntimeRequestId.make(`${CONTAINER_CONNECTION_REQUEST_PREFIX}req-1`);
+    const connApproval = decodeTurnItem({
+      id: TurnItemId.make("item-conn"),
+      type: "approval_request",
+      threadId,
+      runId: null,
+      nodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 12,
+      status: "waiting",
+      title: "Container connection",
+      startedAt: at,
+      completedAt: null,
+      updatedAt: at,
+      requestId: connRequestId,
+      requestKind: "container",
+      container: {
+        _tag: "connection",
+        direction: "local",
+        targetEnvironmentId: EnvironmentId.make("env-local"),
+        targetThreadId: ThreadId.make("thread-target"),
+        targetPort: 5432,
+        ttlMs: 3_600_000,
+        expiresAt: "2027-01-01T01:00:00.000Z",
+        answers: ["allowThread", "decline"],
+      },
+    });
+    const connRequest = {
+      id: connRequestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "container",
+      status: "pending",
+      responseCapability: { type: "server" },
+      createdAt: at,
+      resolvedAt: null,
+    } as unknown as OrchestrationV2RuntimeRequest;
+
+    const connItemFrame = eventFrame(connApproval, "turn-item.updated");
+    const connReqFrame = eventFrame(connRequest, "runtime-request.updated");
+    const siteShell = {
+      id: ThreadId.make("thread-site"),
+      pendingRuntimeRequest: { id: containerRequestId, kind: "container", createdAt: at },
+    } as unknown as OrchestrationV2ThreadShell;
+    const connShell = {
+      id: threadId,
+      pendingRuntimeRequest: { id: connRequestId, kind: "container", createdAt: at },
+    } as unknown as OrchestrationV2ThreadShell;
+
+    // notices: hides both site and connection approvals in thread and shell frames.
+    expect(hideContainerApprovalsInThreadStreamItem(connItemFrame, "notices")).toMatchObject({
+      event: { payload: { type: "system_notice", message: CONTAINER_APPROVAL_WAITING_NOTICE } },
+    });
+    expect(hideContainerApprovalsInThreadStreamItem(connReqFrame, "notices")).toBeUndefined();
+    expect(
+      hideContainerApprovalsInShells({ threads: [siteShell, connShell] }, "notices").threads.map(
+        (shell) => shell.pendingRuntimeRequest,
+      ),
+    ).toEqual([null, null]);
+
+    // rows: keeps site approvals visible, hides connection approvals in thread AND shell frames.
+    expect(hideContainerApprovalsInThreadStreamItem(connItemFrame, "rows")).toMatchObject({
+      event: { payload: { type: "system_notice", message: CONTAINER_APPROVAL_WAITING_NOTICE } },
+    });
+    expect(hideContainerApprovalsInThreadStreamItem(connReqFrame, "rows")).toBeUndefined();
+    const rowsShells = hideContainerApprovalsInShells({ threads: [siteShell, connShell] }, "rows");
+    expect(rowsShells.threads[0]?.pendingRuntimeRequest?.id).toBe(containerRequestId);
+    expect(rowsShells.threads[1]?.pendingRuntimeRequest).toBeNull();
+    expect(
+      hideContainerApprovalsInShellStreamItem(
+        { kind: "thread.updated", sequence: 13, location: "active", thread: connShell },
+        "rows",
+      ),
+    ).toMatchObject({ thread: { id: threadId, pendingRuntimeRequest: null } });
+    expect(
+      hideContainerApprovalsInShellStreamItem(
+        {
+          kind: "thread.patched",
+          sequence: 14,
+          location: "active",
+          threadId,
+          patch: { pendingRuntimeRequest: connShell.pendingRuntimeRequest },
+        } as OrchestrationV2ShellStreamItem,
+        "rows",
+      ),
+    ).toMatchObject({ patch: { pendingRuntimeRequest: null } });
+    const rowsSiteShellItem: OrchestrationV2ShellStreamItem = {
+      kind: "thread.updated",
+      sequence: 15,
+      location: "active",
+      thread: siteShell,
+    };
+    expect(hideContainerApprovalsInShellStreamItem(rowsSiteShellItem, "rows")).toBe(
+      rowsSiteShellItem,
+    );
+
+    // rows_with_connections: passes both thread and shell frames through untouched.
+    expect(hideContainerApprovalsInThreadStreamItem(connItemFrame, "rows_with_connections")).toBe(
+      connItemFrame,
+    );
+    expect(hideContainerApprovalsInThreadStreamItem(connReqFrame, "rows_with_connections")).toBe(
+      connReqFrame,
+    );
+    const fullShells = { threads: [siteShell, connShell] };
+    expect(hideContainerApprovalsInShells(fullShells, "rows_with_connections")).toBe(fullShells);
+    const fullConnShellItem: OrchestrationV2ShellStreamItem = {
+      kind: "thread.updated",
+      sequence: 16,
+      location: "active",
+      thread: connShell,
+    };
+    expect(
+      hideContainerApprovalsInShellStreamItem(fullConnShellItem, "rows_with_connections"),
+    ).toBe(fullConnShellItem);
   });
 });

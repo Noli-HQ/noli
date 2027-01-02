@@ -42,6 +42,7 @@ import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import * as ContainerVolumeInit from "./ContainerVolumeInit.ts";
 import {
+  CONTAINER_ANTIGRAVITY_MOUNT_ROOT,
   CONTAINER_CLAUDE_MOUNT_ROOT,
   CONTAINER_CODEX_MOUNT_ROOT,
   CONTAINER_INPUTS_DIR,
@@ -181,6 +182,7 @@ export interface CreatedThreadContainer {
   readonly claudeVolume: string;
   readonly codexVolume: string;
   readonly opencodeVolume: string;
+  readonly antigravityVolume?: string | null | undefined;
   readonly workspaceVolume: string | null;
   readonly gitdirVolume: string;
   readonly volumeLayout: number;
@@ -1271,6 +1273,7 @@ const make = Effect.gen(function* () {
         const claudeVolume = claudeVolumeName(input.threadId);
         const codexVolume = codexVolumeName(input.threadId);
         const opencodeVolume = opencodeVolumeName(input.threadId);
+        const antigravityVolume = antigravityVolumeName(input.threadId);
         const gitdirVolume = gitdirVolumeName(input.threadId);
 
         const caDir = yield* writeCABundle(input.threadId, input.caPem);
@@ -1294,6 +1297,7 @@ const make = Effect.gen(function* () {
           claudeVolume,
           codexVolume,
           opencodeVolume,
+          antigravityVolume,
           gitdirVolume,
           hostObjectsDir: isVolumeMode ? null : input.hostObjectsDir,
           passwdPath,
@@ -1483,6 +1487,14 @@ const make = Effect.gen(function* () {
                 ReadOnly: false,
                 VolumeOptions: { NoCopy: true },
               },
+              {
+                // Dedicated Antigravity home volume defeats rename(`antigravity-acp`) overlay bypasses (M2 Invariant #3).
+                Type: "volume",
+                Source: antigravityVolume,
+                Target: CONTAINER_ANTIGRAVITY_MOUNT_ROOT,
+                ReadOnly: false,
+                VolumeOptions: { NoCopy: true },
+              },
               ...(input.overlayMounts ?? []).map((overlay) => ({
                 Type: "bind",
                 Source: overlay.source,
@@ -1586,6 +1598,7 @@ const make = Effect.gen(function* () {
           claudeVolume,
           codexVolume,
           opencodeVolume,
+          antigravityVolume,
           workspaceVolume,
           gitdirVolume,
           volumeLayout: initResult.volumeLayout,

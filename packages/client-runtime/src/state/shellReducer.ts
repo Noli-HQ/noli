@@ -155,9 +155,41 @@ export function mergeShellSnapshotProjects(
       }
       return project;
     });
-    return projects.every((project, index) => project === previous.projects[index])
-      ? previous
-      : { ...previous, projects };
+    const projectsChanged = projects.some((project, index) => project !== previous.projects[index]);
+
+    let threads = previous.threads;
+    if (next.threads.length > 0 && previous.threads.length > 0) {
+      const containerStatusById = new Map<
+        OrchestrationV2ThreadShell["id"],
+        Exclude<OrchestrationV2ThreadShell["containerStatus"], undefined>
+      >();
+      for (const candidate of next.threads) {
+        if (candidate.containerStatus !== undefined) {
+          containerStatusById.set(candidate.id, candidate.containerStatus);
+        }
+      }
+      if (containerStatusById.size > 0) {
+        let threadsChanged = false;
+        const mapped = previous.threads.map((thread) => {
+          const nextStatus = containerStatusById.get(thread.id);
+          if (nextStatus === undefined || sameData(thread.containerStatus, nextStatus)) {
+            return thread;
+          }
+          threadsChanged = true;
+          return { ...thread, containerStatus: nextStatus };
+        });
+        if (threadsChanged) threads = mapped;
+      }
+    }
+
+    if (!projectsChanged && threads === previous.threads) {
+      return previous;
+    }
+    return {
+      ...previous,
+      ...(projectsChanged ? { projects } : {}),
+      ...(threads === previous.threads ? {} : { threads }),
+    };
   }
 
   const previousById = new Map(previous.projects.map((project) => [project.id, project] as const));

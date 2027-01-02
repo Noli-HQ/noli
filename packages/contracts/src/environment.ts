@@ -35,6 +35,8 @@ export const DOCKER_APPROVAL_ASKS_CAPABILITY = "dockerApprovalAsks";
  * a client without it never receives them and sees a system notice in their place.
  */
 export const CONTAINER_APPROVALS_CAPABILITY = "containerApprovals";
+/** Container connection approvals (`detail._tag === "connection"` on `container` approval rows). */
+export const CONTAINER_CONNECTION_APPROVALS_CAPABILITY = "containerConnectionApprovals";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",
@@ -173,6 +175,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   containers: Schema.optionalKey(Schema.Boolean),
   /** Serves `subscribeContainerStats`: live CPU and memory for confined thread containers. */
   containerStats: Schema.optionalKey(Schema.Boolean),
+  /** Serves monotonic remote confinement for linked container delegations over Mesh. */
+  containerConfinement: Schema.optionalKey(Schema.Boolean),
+  /** Serves container-to-container leased connections (local and paired Mesh). */
+  containerC2c: Schema.optionalKey(Schema.Boolean),
+  /** Serves host-terminated container SSH and editor attachment. */
+  containerEditorSsh: Schema.optionalKey(Schema.Boolean),
   threadProjectFromScratch: Schema.optionalKey(Schema.Boolean),
   threadTitleRegeneration: Schema.optionalKey(Schema.Boolean),
   threadVisitedTracking: Schema.optionalKey(Schema.Boolean),

@@ -217,6 +217,8 @@ export interface SettingsClient {
   readonly dockerApprovalAsks?: boolean;
   /** Reads Container approvals; without it a socket sees them as notices (`containerApprovalsWire`). */
   readonly containerApprovals?: boolean;
+  /** Reads Container connection approvals (`detail._tag === "connection"`). */
+  readonly containerConnectionApprovals?: boolean;
 }
 
 export function redactServerSettingsForClient(

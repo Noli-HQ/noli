@@ -772,6 +772,14 @@ export function dedupeShellEnrichment<E, R>(
           return true;
         }
         if (
+          item.resolvedRepositoryIdentityRoots !== undefined &&
+          item.resolvedRepositoryIdentityRoots.length === 0 &&
+          item.snapshot.projects.length === 0 &&
+          item.snapshot.threads.length > 0
+        ) {
+          return true;
+        }
+        if (
           item.resolvedRepositoryIdentityRoots === undefined ||
           item.snapshot.threads.length > 0 ||
           item.snapshot.archivedThreads.length > 0
@@ -815,6 +823,23 @@ export function shellStreamItemFromEnrichmentRefresh(input: {
       archivedThreads: [],
     },
     resolvedRepositoryIdentityRoots,
+  };
+}
+
+/** Non-sequenced enrichment refresh carrying updated `containerStatus` for existing shell threads. */
+export function shellStreamItemFromContainerStatusRefresh(
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }> {
+  return {
+    kind: "snapshot",
+    snapshot: {
+      schemaVersion: 1,
+      snapshotSequence: 0,
+      projects: [],
+      threads,
+      archivedThreads: [],
+    },
+    resolvedRepositoryIdentityRoots: [],
   };
 }
 

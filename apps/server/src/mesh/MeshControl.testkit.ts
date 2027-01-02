@@ -51,6 +51,16 @@ export const layer = (
           ? Effect.map(status, (current) => ({ seq: 1, status: current }))
           : Effect.never,
       statusStream: defaultStatusStream,
+      containerCapabilities: unavailable,
+      openContainerPolicy: unavailable,
+      c2cRegister: (session, input) => session.c2cRegister(input),
+      editorRegister: (session, input) => session.editorRegister(input),
+      grantRenew: (session, input) => session.grantRenew(input),
+      grantRevoke: (session, input) => session.grantRevoke(input),
+      brokerState: (session, input) => session.brokerState(input),
+      attachmentInvalidate: (session, input) => session.attachmentInvalidate(input),
+      sshContainerDial: unavailable,
+      sshInfoSelf: unavailable,
       ...overrides,
     }),
   );

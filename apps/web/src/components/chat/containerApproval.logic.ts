@@ -16,6 +16,11 @@ export const FOLDER_ANSWER_ORDER: readonly ContainerApprovalAnswer[] = [
   "allowRo",
 ];
 
+export const CONNECTION_ANSWER_ORDER: readonly ContainerApprovalAnswer[] = [
+  "decline",
+  "allowThread",
+];
+
 /**
  * Intersects server-offered container approval answers with per-answer client permissions,
  * preserving button order and guaranteeing a single primary choice (`allowThread` or `allowRo`).
@@ -27,10 +32,15 @@ export function resolveContainerApprovalChoices(
   readonly answers: ReadonlyArray<ContainerApprovalAnswer>;
   readonly primaryChoice: ContainerApprovalAnswer;
 } {
-  const order = detail._tag === "site" ? SITE_ANSWER_ORDER : FOLDER_ANSWER_ORDER;
+  const order =
+    detail._tag === "site"
+      ? SITE_ANSWER_ORDER
+      : detail._tag === "connection"
+        ? CONNECTION_ANSWER_ORDER
+        : FOLDER_ANSWER_ORDER;
   return {
     answers: order.filter((choice) => detail.answers.includes(choice) && permitted[choice]),
-    primaryChoice: detail._tag === "site" ? "allowThread" : "allowRo",
+    primaryChoice: detail._tag === "folder" ? "allowRo" : "allowThread",
   };
 }
 

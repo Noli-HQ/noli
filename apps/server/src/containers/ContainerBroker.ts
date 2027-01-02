@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 import {
+  CONTAINER_RESERVED_PORTS,
   ContainerEngineUnavailable,
   ContainerOperationError,
   type ContainerTaintReason,
@@ -26,6 +27,7 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import { meshEndpointAddress } from "../mesh/meshEndpoint.ts";
+import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 
 const RPC_TIMEOUT_MS = 15_000;
@@ -57,7 +59,63 @@ export const DEFAULT_FS_ROOTS: Readonly<Record<string, string>> = {
   home: "/noli/home",
 };
 
+const RESTRICTED_ENV_CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+const RESTRICTED_ENV_CANONICAL_INDEX = /^(?:0|[1-9][0-9]*)$/;
+const RESTRICTED_ENV_MAX_CONFIG_COUNT = 256;
+const RESTRICTED_ENV_MAX_VALUE_BYTES = 4096;
+const C2C_GRANT_ID_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Formats per-thread restricted env pairs matching `container-broker` PR #3's strict allowlist:
+ * `GIT_TERMINAL_PROMPT=0`, canonical `GIT_CONFIG_COUNT <= 256`, and paired `GIT_CONFIG_KEY/VALUE_<n>`
+ * (<= 4096 UTF-8 bytes); drops `GIT_CONFIG_PARAMETERS/GLOBAL/SYSTEM/NOSYSTEM` and orphaned keys.
+ */
+export function buildRestrictedGitEnv(
+  envMap: Readonly<Record<string, string>>,
+): ReadonlyArray<string> {
+  const out: Array<string> = [];
+  const rawPrompt = envMap.GIT_TERMINAL_PROMPT;
+  if (rawPrompt === "0") {
+    out.push("GIT_TERMINAL_PROMPT=0");
+  }
+
+  const rawCount = envMap.GIT_CONFIG_COUNT;
+  if (rawCount === undefined || !RESTRICTED_ENV_CANONICAL_INDEX.test(rawCount)) {
+    return out;
+  }
+  const configCount = Number.parseInt(rawCount, 10);
+  if (
+    !Number.isInteger(configCount) ||
+    configCount < 0 ||
+    configCount > RESTRICTED_ENV_MAX_CONFIG_COUNT
+  ) {
+    return out;
+  }
+
+  const pairs: Array<string> = [`GIT_CONFIG_COUNT=${configCount}`];
+  for (let i = 0; i < configCount; i += 1) {
+    const keyName = `GIT_CONFIG_KEY_${i}`;
+    const valueName = `GIT_CONFIG_VALUE_${i}`;
+    const keyVal = envMap[keyName];
+    const valueVal = envMap[valueName];
+    if (
+      keyVal === undefined ||
+      valueVal === undefined ||
+      keyVal.length === 0 ||
+      RESTRICTED_ENV_CONTROL_CHAR.test(keyVal) ||
+      RESTRICTED_ENV_CONTROL_CHAR.test(valueVal) ||
+      Buffer.byteLength(keyVal, "utf8") > RESTRICTED_ENV_MAX_VALUE_BYTES ||
+      Buffer.byteLength(valueVal, "utf8") > RESTRICTED_ENV_MAX_VALUE_BYTES
+    ) {
+      return out;
+    }
+    pairs.push(`${keyName}=${keyVal}`, `${valueName}=${valueVal}`);
+  }
+  return [...pairs, ...out].sort();
+}
+
 interface BrokerControlRequest {
+  readonly version?: number;
   readonly op: string;
   readonly thread_id?: string;
   readonly container_id?: string;
@@ -68,6 +126,16 @@ interface BrokerControlRequest {
   readonly allowed_hosts?: ReadonlyArray<string>;
   readonly gateway_hosts?: ReadonlyArray<string>;
   readonly git_hosts?: ReadonlyArray<string>;
+  readonly restricted_env?: ReadonlyArray<string>;
+  readonly server_id?: string;
+  readonly grant_id?: string;
+  readonly mode?: "local" | "mesh";
+  readonly source_thread_id?: string;
+  readonly source_generation?: number;
+  readonly target_thread_id?: string;
+  readonly target_generation?: number;
+  readonly target_port?: number;
+  readonly mesh_c2c_endpoint?: string;
   readonly user?: string;
   readonly working_dir?: string;
   readonly env?: ReadonlyArray<string>;
@@ -89,6 +157,56 @@ interface BrokerControlRequest {
   readonly max_duration_ms?: number;
 }
 
+export interface BrokerC2CBindingInfo {
+  readonly grant_id: string;
+  readonly listen_port: number;
+}
+
+export interface BrokerC2CListResult {
+  readonly bulk_epoch: number;
+  readonly bindings: ReadonlyArray<BrokerC2CBindingInfo>;
+}
+
+export interface BrokerC2CWatchFrame {
+  readonly ok?: boolean | undefined;
+  readonly error?: string | undefined;
+  readonly error_code?: string | undefined;
+  readonly type?: "snapshot" | "update" | undefined;
+  readonly generation?: number | undefined;
+  readonly bulk_epoch?: number | undefined;
+  readonly bindings?: ReadonlyArray<BrokerC2CBindingInfo> | undefined;
+}
+
+export type BrokerC2CBindInput =
+  | {
+      readonly grantId: string;
+      readonly mode: "local";
+      readonly sourceThreadId: ThreadId;
+      readonly sourceGeneration: number;
+      readonly targetThreadId: ThreadId;
+      readonly targetGeneration: number;
+      readonly targetPort: number;
+    }
+  | {
+      readonly grantId: string;
+      readonly mode: "mesh";
+      readonly sourceThreadId: ThreadId;
+      readonly sourceGeneration: number;
+      readonly meshC2cEndpoint: string;
+    };
+
+export interface BrokerC2CBindResult {
+  readonly listenPort: number;
+  readonly bulkEpoch?: number | undefined;
+}
+
+export interface BrokerRestrictedProbeResult {
+  readonly ok: boolean;
+  readonly meshBrokerApi?: number | undefined;
+  readonly ops?: ReadonlyArray<string> | undefined;
+  readonly error?: string | undefined;
+}
+
 export interface BrokerPreviewBinding {
   readonly thread_id: string;
   readonly container_port: number;
@@ -103,6 +221,8 @@ export interface BrokerContainerStateInfo {
   readonly generation: number;
   readonly tainted: boolean;
   readonly taint_reason?: string;
+  readonly bulk_epoch?: number;
+  readonly c2c_bindings?: ReadonlyArray<BrokerC2CBindingInfo>;
 }
 
 interface BrokerControlResponse {
@@ -120,6 +240,11 @@ interface BrokerControlResponse {
   readonly containers?: ReadonlyArray<BrokerContainerStateInfo>;
   readonly preview?: BrokerPreviewBinding;
   readonly previews?: ReadonlyArray<BrokerPreviewBinding>;
+  readonly listen_port?: number;
+  readonly bulk_epoch?: number;
+  readonly c2c_bindings?: ReadonlyArray<BrokerC2CBindingInfo>;
+  readonly mesh_broker_api?: number;
+  readonly ops?: ReadonlyArray<string>;
 }
 
 export interface BrokerPingResult {
@@ -146,6 +271,7 @@ export interface BrokerAttachInput {
   readonly allowedHosts: ReadonlyArray<string>;
   readonly gatewayHosts: ReadonlyArray<string>;
   readonly gitHosts?: ReadonlyArray<string> | undefined;
+  readonly restrictedEnv?: ReadonlyArray<string> | undefined;
 }
 
 export interface BrokerAttachResult {
@@ -624,6 +750,7 @@ export class ContainerBroker extends Context.Service<
       readonly allowedHosts: ReadonlyArray<string>;
       readonly gatewayHosts: ReadonlyArray<string>;
       readonly gitHosts?: ReadonlyArray<string> | undefined;
+      readonly restrictedEnv?: ReadonlyArray<string> | undefined;
     }) => Effect.Effect<void, ContainerOperationError>;
     readonly execStdioSpec: (input: {
       readonly threadId: ThreadId;
@@ -728,6 +855,42 @@ export class ContainerBroker extends Context.Service<
      * resources (such as preview host-port bindings) are invalidated immediately.
      */
     readonly onBrokerReset?: (listener: () => void) => Effect.Effect<void, never, Scope.Scope>;
+    /**
+     * Subscribes to broker startup/readiness notifications invoked when `ensureRunning`
+     * brings a broker process live so dependent services reconcile event-driven without polling.
+     */
+    readonly onBrokerReady?: (listener: () => void) => Effect.Effect<void, never, Scope.Scope>;
+    /** Owner-only restricted socket path passed via `--restricted-socket` for Mesh IPC 10. */
+    readonly restrictedSocketPath?: string | undefined;
+    /** Probes the restricted broker socket (`mesh_broker_api` and supported `ops`). */
+    readonly probeRestrictedSocket?: () => Effect.Effect<
+      BrokerRestrictedProbeResult,
+      ContainerOperationError
+    >;
+    /** Cancels active model-gateway streams for a thread/generation (`model_revoke`). */
+    readonly modelRevoke?: (input: {
+      readonly threadId: ThreadId;
+      readonly generation?: number | undefined;
+      readonly serverId?: string | undefined;
+    }) => Effect.Effect<void, ContainerOperationError>;
+    /** Binds a generation-pinned local or Mesh-backed C2C listener inside the source container. */
+    readonly c2cBind?: (
+      input: BrokerC2CBindInput,
+    ) => Effect.Effect<BrokerC2CBindResult, ContainerOperationError>;
+    /** Removes a C2C listener and terminates active streams for `grantId`. */
+    readonly c2cUnbind?: (input: {
+      readonly grantId: string;
+    }) => Effect.Effect<{ readonly drainTimeout: boolean }, ContainerOperationError>;
+    /** Lists installed C2C listeners and the current `bulk_epoch` for a thread/generation. */
+    readonly c2cList?: (input: {
+      readonly threadId: ThreadId;
+      readonly generation: number;
+    }) => Effect.Effect<BrokerC2CListResult, ContainerOperationError>;
+    /** Watches C2C binding updates and `bulk_epoch` transitions for a thread/generation. */
+    readonly c2cWatch?: (input: {
+      readonly threadId: ThreadId;
+      readonly generation: number;
+    }) => Stream.Stream<BrokerC2CWatchFrame, ContainerOperationError>;
   }
 >()("noli/containers/ContainerBroker") {}
 
@@ -774,14 +937,25 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const isExecutable = yield* HostProcess.IsExecutable;
   const executablePath = yield* HostProcess.ExecutablePath;
+  const restrictedSocketPath = MeshPaths.restrictedBrokerSocketPath(paths.controlSocketPath);
   const startupLock = Semaphore.makeUnsafe(1);
   const resetListeners = new Set<() => void>();
+  const readyListeners = new Set<() => void>();
   const notifyBrokerReset = () => {
     for (const listener of resetListeners) {
       try {
         listener();
       } catch {
         // Reset listeners are best-effort invalidation hooks.
+      }
+    }
+  };
+  const notifyBrokerReady = () => {
+    for (const listener of readyListeners) {
+      try {
+        listener();
+      } catch {
+        // Ready listeners are best-effort wake hooks.
       }
     }
   };
@@ -997,6 +1171,17 @@ const make = Effect.gen(function* () {
           yield* stopChildAndWait();
         }
 
+        const restrictedPathCheck = MeshPaths.validateUnixSocketPath(
+          restrictedSocketPath,
+          platform,
+        );
+        if (!restrictedPathCheck.ok) {
+          return yield* new ContainerEngineUnavailable({
+            engineKind: "broker_error",
+            reason: `Restricted broker socket path invalid: ${restrictedPathCheck.reason}`,
+          });
+        }
+
         const ingressAddr = yield* meshEndpointAddress(paths.ingressSocketPath).pipe(
           Effect.orElseSucceed(() => paths.ingressSocketPath),
         );
@@ -1006,6 +1191,8 @@ const make = Effect.gen(function* () {
             "serve",
             "--control",
             paths.controlSocketPath,
+            "--restricted-socket",
+            restrictedSocketPath,
             "--ingress",
             ingressAddr,
             "--docker",
@@ -1075,6 +1262,7 @@ const make = Effect.gen(function* () {
                 reason: `Incompatible noli-container-broker version: ${versionErr}`,
               });
             }
+            notifyBrokerReady();
             return binPath;
           }
           yield* Effect.sleep("50 millis");
@@ -1123,6 +1311,9 @@ const make = Effect.gen(function* () {
       allowed_hosts: input.allowedHosts,
       gateway_hosts: input.gatewayHosts,
       ...(input.gitHosts === undefined ? {} : { git_hosts: input.gitHosts }),
+      ...(input.restrictedEnv === undefined || input.restrictedEnv.length === 0
+        ? {}
+        : { restricted_env: input.restrictedEnv }),
     });
     if (
       resp.ok &&
@@ -1161,6 +1352,7 @@ const make = Effect.gen(function* () {
     readonly allowedHosts: ReadonlyArray<string>;
     readonly gatewayHosts: ReadonlyArray<string>;
     readonly gitHosts?: ReadonlyArray<string> | undefined;
+    readonly restrictedEnv?: ReadonlyArray<string> | undefined;
   }) {
     if (child === null || child.exitCode !== null) return;
     const resp = yield* rpc({
@@ -1169,6 +1361,7 @@ const make = Effect.gen(function* () {
       allowed_hosts: input.allowedHosts,
       gateway_hosts: input.gatewayHosts,
       ...(input.gitHosts === undefined ? {} : { git_hosts: input.gitHosts }),
+      ...(input.restrictedEnv === undefined ? {} : { restricted_env: input.restrictedEnv }),
     });
     if (!resp.ok) {
       return yield* new ContainerOperationError({
@@ -1522,6 +1715,198 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const onBrokerReady = Effect.fn("ContainerBroker.onBrokerReady")(function* (
+    listener: () => void,
+  ) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        readyListeners.add(listener);
+      }),
+      () =>
+        Effect.sync(() => {
+          readyListeners.delete(listener);
+        }),
+    );
+  });
+
+  const probeRestrictedSocket = Effect.fn("ContainerBroker.probeRestrictedSocket")(function* () {
+    const address = yield* meshEndpointAddress(restrictedSocketPath).pipe(
+      Effect.mapError(
+        (err) =>
+          new ContainerOperationError({
+            operation: "restricted_capabilities",
+            detail: err.message,
+          }),
+      ),
+    );
+    const resp = yield* Effect.tryPromise({
+      try: () => sendControlRpc<BrokerControlResponse>(address, { version: 1, op: "capabilities" }),
+      catch: (cause) =>
+        new ContainerOperationError({
+          operation: "restricted_capabilities",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        }),
+    });
+    return {
+      ok: resp.ok,
+      meshBrokerApi: resp.mesh_broker_api,
+      ops: resp.ops,
+      error: resp.error,
+    } satisfies BrokerRestrictedProbeResult;
+  });
+
+  const modelRevoke = Effect.fn("ContainerBroker.modelRevoke")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly generation?: number | undefined;
+    readonly serverId?: string | undefined;
+  }) {
+    const resp = yield* rpc({
+      op: "model_revoke",
+      thread_id: input.threadId,
+      ...(input.generation === undefined ? {} : { generation: input.generation }),
+      ...(input.serverId === undefined ? {} : { server_id: input.serverId }),
+    });
+    if (!resp.ok) {
+      return yield* new ContainerOperationError({
+        operation: "model_revoke",
+        detail: resp.error ?? resp.error_code ?? "model_revoke failed",
+      });
+    }
+  });
+
+  const c2cBind = Effect.fn("ContainerBroker.c2cBind")(function* (input: BrokerC2CBindInput) {
+    if (input.grantId.trim().length === 0) {
+      return yield* new ContainerOperationError({
+        operation: "c2c_bind",
+        detail: "grant_id is required",
+      });
+    }
+    if (input.mode === "local") {
+      if (
+        !Number.isInteger(input.targetPort) ||
+        input.targetPort < 1 ||
+        input.targetPort > 65535 ||
+        CONTAINER_RESERVED_PORTS.has(input.targetPort)
+      ) {
+        return yield* new ContainerOperationError({
+          operation: "c2c_bind",
+          detail: `target port ${input.targetPort} is invalid or reserved`,
+        });
+      }
+    } else {
+      if (!C2C_GRANT_ID_HEX_RE.test(input.grantId)) {
+        return yield* new ContainerOperationError({
+          operation: "c2c_bind",
+          detail: "mesh C2C grant_id must be 64 lowercase hexadecimal characters",
+        });
+      }
+      const endpointCheck = MeshPaths.validateUnixSocketPath(input.meshC2cEndpoint, platform);
+      if (!endpointCheck.ok) {
+        return yield* new ContainerOperationError({
+          operation: "c2c_bind",
+          detail: endpointCheck.reason,
+        });
+      }
+    }
+    const resp = yield* rpc({
+      op: "c2c_bind",
+      grant_id: input.grantId,
+      mode: input.mode,
+      source_thread_id: input.sourceThreadId,
+      source_generation: input.sourceGeneration,
+      ...(input.mode === "local"
+        ? {
+            target_thread_id: input.targetThreadId,
+            target_generation: input.targetGeneration,
+            target_port: input.targetPort,
+          }
+        : {
+            mesh_c2c_endpoint: input.meshC2cEndpoint,
+          }),
+    });
+    if (
+      !resp.ok ||
+      resp.listen_port === undefined ||
+      !Number.isInteger(resp.listen_port) ||
+      resp.listen_port < 1 ||
+      resp.listen_port > 65535
+    ) {
+      return yield* new ContainerOperationError({
+        operation: "c2c_bind",
+        detail: resp.error ?? resp.error_code ?? "c2c_bind failed",
+      });
+    }
+    return {
+      listenPort: resp.listen_port,
+      bulkEpoch: resp.bulk_epoch,
+    } satisfies BrokerC2CBindResult;
+  });
+
+  const c2cUnbind = Effect.fn("ContainerBroker.c2cUnbind")(function* (input: {
+    readonly grantId: string;
+  }) {
+    const resp = yield* rpc({
+      op: "c2c_unbind",
+      grant_id: input.grantId,
+    });
+    if (!resp.ok) {
+      if (resp.error_code === "drain_timeout") {
+        return { drainTimeout: true };
+      }
+      return yield* new ContainerOperationError({
+        operation: "c2c_unbind",
+        detail: resp.error ?? resp.error_code ?? "c2c_unbind failed",
+      });
+    }
+    return { drainTimeout: false };
+  });
+
+  const c2cList = Effect.fn("ContainerBroker.c2cList")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly generation: number;
+  }) {
+    const resp = yield* rpc({
+      op: "c2c_list",
+      thread_id: input.threadId,
+      generation: input.generation,
+    });
+    if (!resp.ok) {
+      return yield* new ContainerOperationError({
+        operation: "c2c_list",
+        detail: resp.error ?? resp.error_code ?? "c2c_list failed",
+      });
+    }
+    return {
+      bulk_epoch: resp.bulk_epoch ?? 0,
+      bindings: resp.c2c_bindings ?? [],
+    } satisfies BrokerC2CListResult;
+  });
+
+  const c2cWatch = (input: {
+    readonly threadId: ThreadId;
+    readonly generation: number;
+  }): Stream.Stream<BrokerC2CWatchFrame, ContainerOperationError> =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const { header, socket } = yield* openStream<BrokerC2CWatchFrame>({
+          op: "c2c_watch",
+          thread_id: input.threadId,
+          generation: input.generation,
+        });
+        if (header.ok === false) {
+          socket.destroy();
+          return yield* new ContainerOperationError({
+            operation: "c2c_watch",
+            detail: header.error ?? header.error_code ?? "c2c_watch stream rejected",
+          });
+        }
+        return Stream.concat(
+          Stream.make(header),
+          streamNdjsonSocket<BrokerC2CWatchFrame>(socket, "c2c_watch"),
+        );
+      }),
+    );
+
   return ContainerBroker.of({
     ensureRunning,
     ping,
@@ -1546,6 +1931,14 @@ const make = Effect.gen(function* () {
     blockedSnapshot,
     watchBlocked,
     onBrokerReset,
+    onBrokerReady,
+    restrictedSocketPath,
+    probeRestrictedSocket,
+    modelRevoke,
+    c2cBind,
+    c2cUnbind,
+    c2cList,
+    c2cWatch,
   });
 });
 

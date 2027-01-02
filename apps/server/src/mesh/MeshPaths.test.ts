@@ -1,6 +1,13 @@
 import { afterEach, assert, it } from "@effect/vitest";
 
-import { contextIngressPath, deriveMeshPaths } from "./MeshPaths.ts";
+import {
+  MAX_SOCKET_PATH_BYTES,
+  c2cControlPath,
+  contextIngressPath,
+  deriveMeshPaths,
+  restrictedBrokerSocketPath,
+  validateUnixSocketPath,
+} from "./MeshPaths.ts";
 
 const originalTmpdir = process.env.TMPDIR;
 afterEach(() => {
@@ -47,4 +54,21 @@ it("keeps the endpoints in the home on Windows, apart from the helper's state", 
   assert.strictEqual(paths.stateDir, `${stateDir}/mesh`);
   assert.strictEqual(paths.controlPath, `${stateDir}/mesh-ipc/mesh.sock`);
   assert.strictEqual(paths.ingressPath, `${stateDir}/mesh-ipc/mesh-ingress.sock`);
+});
+
+it("enforces the 100-byte Unix socket limit for .c2c and restricted broker socket paths", () => {
+  process.env.TMPDIR = `/${"t".repeat(49)}`;
+  const paths = deriveMeshPaths({
+    platform: "linux",
+    stateDir: "/home/someone/.noli/userdata",
+    runtimeDir: undefined,
+  });
+  assert.isAtMost(Buffer.byteLength(c2cControlPath(paths.controlPath)), MAX_SOCKET_PATH_BYTES);
+  assert.strictEqual(
+    restrictedBrokerSocketPath("/tmp/noli-cb/broker.sock"),
+    "/tmp/noli-cb/broker-r.sock",
+  );
+  assert.isTrue(validateUnixSocketPath("/tmp/noli-cb/broker-r.sock", "linux").ok);
+  assert.isFalse(validateUnixSocketPath(`/${"a".repeat(101)}`, "linux").ok);
+  assert.isTrue(validateUnixSocketPath(`/${"a".repeat(120)}`, "win32").ok);
 });

@@ -1175,4 +1175,20 @@ describe("container RPC and policy authorization", () => {
         expect(handled).toEqual(["thread.delete", "thread.delete", "project.delete"]);
       }).pipe(Effect.scoped),
   );
+
+  it("requires terminal:operate for C2C connection mutations and orchestration:read for listing", () => {
+    for (const method of [
+      WS_METHODS.containerRequestConnection,
+      WS_METHODS.containerRenewConnection,
+      WS_METHODS.containerRevokeConnection,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthTerminalOperateScope);
+      expect(CLIENT_GUARDED_RPC_SCOPES[method]).toBe(AuthTerminalOperateScope);
+      expect(clientRpcRequiredScopes(method, {})).toEqual([AuthTerminalOperateScope]);
+    }
+    expect(requiredScopeForRpcMethod(WS_METHODS.containerListConnections)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(WS_METHODS.containerListConnections in CLIENT_GUARDED_RPC_SCOPES).toBe(false);
+  });
 });

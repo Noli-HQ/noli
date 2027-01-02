@@ -16,6 +16,12 @@ import {
   NodeId,
   ProjectId,
 } from "@noli/contracts/baseSchemas";
+import type {
+  ContainerActualState,
+  ContainerEngineIssueKind,
+  ContainerShellStatus,
+  ContainerTaintReason,
+} from "@noli/contracts/containers";
 import { pendingGuestMessageCount } from "@noli/contracts/guestShare";
 import {
   isIntermediateCheckpointBaseline,
@@ -3017,6 +3023,7 @@ function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2S
 function shellFromState(input: {
   readonly state: ShellThreadState;
   readonly visibleItemCount: number;
+  readonly containerStatus?: ContainerShellStatus | undefined;
 }): OrchestrationV2ThreadShell {
   return {
     createdBy: input.state.thread.createdBy,
@@ -3033,6 +3040,7 @@ function shellFromState(input: {
     ...(input.state.thread.executionTarget === undefined
       ? {}
       : { executionTarget: input.state.thread.executionTarget }),
+    ...(input.containerStatus === undefined ? {} : { containerStatus: input.containerStatus }),
     pullRequests: threadPullRequestsOf(input.state.thread),
     ...(input.state.thread.linkedPullRequest === undefined
       ? {}
@@ -14580,6 +14588,47 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(shellSnapshotReadError),
       );
 
+    const selectShellContainerStatusRows = Effect.fn(
+      "ProjectionStore.selectShellContainerStatusRows",
+    )(function* (containerThreadIds: ReadonlyArray<ThreadId>) {
+      if (containerThreadIds.length === 0) {
+        return [] as ReadonlyArray<{
+          readonly thread_id: string;
+          readonly desired_state: string;
+          readonly actual_state: string;
+          readonly delete_blocked_reason: string | null;
+          readonly wait_reason: string | null;
+          readonly taint_reason: string | null;
+        }>;
+      }
+      const chunks: Array<{
+        readonly thread_id: string;
+        readonly desired_state: string;
+        readonly actual_state: string;
+        readonly delete_blocked_reason: string | null;
+        readonly wait_reason: string | null;
+        readonly taint_reason: string | null;
+      }> = [];
+      for (let i = 0; i < containerThreadIds.length; i += 200) {
+        const batch = containerThreadIds.slice(i, i + 200);
+        const rows = yield* sql<{
+          readonly thread_id: string;
+          readonly desired_state: string;
+          readonly actual_state: string;
+          readonly delete_blocked_reason: string | null;
+          readonly wait_reason: string | null;
+          readonly taint_reason: string | null;
+        }>`
+          SELECT thread_id, desired_state, actual_state, delete_blocked_reason, wait_reason, taint_reason
+          FROM thread_containers
+          WHERE execution_target = 'container'
+            AND ${sql.in("thread_id", batch)}
+        `.pipe(Effect.orElseSucceed(() => []));
+        chunks.push(...rows);
+      }
+      return chunks;
+    });
+
     const readShellRows = Effect.fn("ProjectionStore.readShellRows")(function* (
       threadRows: ReadonlyArray<ShellThreadRow>,
     ) {
@@ -14587,12 +14636,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const threadIds: Array<ThreadId> = [];
       const forkIds: Array<ThreadId> = [];
       const activeRunIds: Array<string> = [];
+      const containerThreadIds: Array<ThreadId> = [];
       for (const row of threadRows) {
         const id = ThreadId.make(row.thread_id);
         threadIds.push(id);
         if (row.inherits_history === 1) forkIds.push(id);
         if (row.active_run_id !== null && row.active_run_status === "running") {
           activeRunIds.push(row.active_run_id);
+        }
+        if (row.payload_json.includes('"executionTarget":"container"')) {
+          containerThreadIds.push(id);
         }
       }
       const forkRows = forkIds.length === 0 ? [] : yield* selectShellForkRows(forkIds);
@@ -14603,6 +14656,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         shellItemCountRows: yield* selectShellItemCounts(threadIds),
         providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
         pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds, activeRunIds),
+        containerStatusRows: yield* selectShellContainerStatusRows(containerThreadIds),
       };
     });
 
@@ -14614,6 +14668,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const itemCounts = new Map(
         rows.shellItemCountRows.map((row) => [row.thread_id, row.item_count]),
       );
+      const containerStatusByThread = new Map<string, ContainerShellStatus>();
+      for (const cRow of rows.containerStatusRows) {
+        const actualState: ContainerActualState =
+          cRow.desired_state === "deleted" &&
+          cRow.actual_state !== "deleted" &&
+          cRow.delete_blocked_reason !== null
+            ? "delete_pending_import"
+            : (cRow.actual_state as ContainerActualState);
+        containerStatusByThread.set(cRow.thread_id, {
+          actualState,
+          engineIssue:
+            actualState === "running" || actualState === "deleted"
+              ? null
+              : ((cRow.wait_reason ?? null) as ContainerEngineIssueKind | null),
+          taintReason: (cRow.taint_reason ?? null) as ContainerTaintReason | null,
+        });
+      }
       const background = yield* pendingBackgroundDataByThreadId(rows);
       const shells: Array<OrchestrationV2ThreadShell> = [];
       for (const row of rows.threadRows) {
@@ -14634,7 +14705,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             id = fork.sourceId;
           }
         }
-        shells.push(shellFromState({ state, visibleItemCount }));
+        const containerStatus =
+          state.thread.executionTarget === "container"
+            ? containerStatusByThread.get(row.thread_id)
+            : undefined;
+        shells.push(shellFromState({ state, visibleItemCount, containerStatus }));
       }
       return shells;
     });

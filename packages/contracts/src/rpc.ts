@@ -58,6 +58,8 @@ import {
 } from "./baseSchemas.ts";
 import {
   ContainerAnswerApprovalInput,
+  ContainerConnectionMutationResult,
+  ContainerConnectionRequestResult,
   ContainerEmptyInput,
   ContainerEngineStatus,
   ContainerError,
@@ -70,6 +72,8 @@ import {
   ContainerImportCommitsInput,
   ContainerListBlockedInput,
   ContainerListBlockedResult,
+  ContainerListConnectionsInput,
+  ContainerListConnectionsResult,
   ContainerLogEvent,
   ContainerOperationAccepted,
   ContainerPendingCleanupsResult,
@@ -79,7 +83,10 @@ import {
   ContainerProjectDeletionPreviewResult,
   ContainerRebuildInput,
   ContainerReleaseHeldFilesInput,
+  ContainerRenewConnectionInput,
+  ContainerRequestConnectionInput,
   ContainerRestartInput,
+  ContainerRevokeConnectionInput,
   ContainerRevokeGrantInput,
   ContainerStateEvent,
   ContainerStatsEvent,
@@ -788,6 +795,10 @@ export const WS_METHODS = {
   containerPrepareHostFork: "containers.prepareHostFork",
   containerForkToHost: "containers.forkToHost",
   containerReleaseHeldFiles: "containers.releaseHeldFiles",
+  containerRequestConnection: "containers.requestConnection",
+  containerRenewConnection: "containers.renewConnection",
+  containerRevokeConnection: "containers.revokeConnection",
+  containerListConnections: "containers.listConnections",
 
   serverProbe: "server.probe",
   serverGetConfig: "server.getConfig",
@@ -3065,6 +3076,30 @@ const WsContainerReleaseHeldFilesRpc = Rpc.make(WS_METHODS.containerReleaseHeldF
   error: containerRpcError,
 });
 
+const WsContainerRequestConnectionRpc = Rpc.make(WS_METHODS.containerRequestConnection, {
+  payload: ContainerRequestConnectionInput,
+  success: ContainerConnectionRequestResult,
+  error: containerRpcError,
+});
+
+const WsContainerRenewConnectionRpc = Rpc.make(WS_METHODS.containerRenewConnection, {
+  payload: ContainerRenewConnectionInput,
+  success: ContainerConnectionMutationResult,
+  error: containerRpcError,
+});
+
+const WsContainerRevokeConnectionRpc = Rpc.make(WS_METHODS.containerRevokeConnection, {
+  payload: ContainerRevokeConnectionInput,
+  success: ContainerConnectionMutationResult,
+  error: containerRpcError,
+});
+
+const WsContainerListConnectionsRpc = Rpc.make(WS_METHODS.containerListConnections, {
+  payload: ContainerListConnectionsInput,
+  success: ContainerListConnectionsResult,
+  error: containerRpcError,
+});
+
 const WsOrchestrationV2DispatchCommandRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
   payload: OrchestrationV2RpcSchemas.dispatchCommand.input,
   success: OrchestrationV2RpcSchemas.dispatchCommand.output,
@@ -3794,6 +3829,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsContainerPrepareHostForkRpc,
   WsContainerForkToHostRpc,
   WsContainerReleaseHeldFilesRpc,
+  WsContainerRequestConnectionRpc,
+  WsContainerRenewConnectionRpc,
+  WsContainerRevokeConnectionRpc,
+  WsContainerListConnectionsRpc,
   WsSubscribeServerConfigRpc,
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,

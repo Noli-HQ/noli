@@ -108,6 +108,10 @@ export interface McpClientSession {
   readonly peerLink: boolean;
   /** When a peer link's session ends unless it is used again; the linking side keeps this. */
   readonly linkExpiresAt?: DateTime.Utc;
+  /** Verified Mesh controller bound to this peer-link session (present only for Mesh peer links). */
+  readonly meshControllerId?: string | undefined;
+  /** Verified Mesh pairing generation bound to this peer-link session. */
+  readonly meshGeneration?: string | undefined;
 }
 
 /** What Connections calls a client session: its label, or its browser and system. */
@@ -1512,6 +1516,12 @@ export const make = Effect.gen(function* () {
               ? (session.runtimeModeCeiling ?? "approval-required")
               : "read-only",
             peerLink: session.peerLink === true,
+            ...(session.meshControllerId === undefined
+              ? {}
+              : { meshControllerId: session.meshControllerId }),
+            ...(session.meshGeneration === undefined
+              ? {}
+              : { meshGeneration: session.meshGeneration }),
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
           return {

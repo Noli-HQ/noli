@@ -1,14 +1,22 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- synchronous SHA-256 thread slug helper used in pure validation.
+import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+
+import { CONTAINER_C2C_MAX_TTL_MS, CONTAINER_RESERVED_PORTS } from "@noli/contracts/containers";
 
 import { FriendEntrance } from "@noli/contracts/friends";
 import {
@@ -25,8 +33,92 @@ import * as MeshPaths from "./MeshPaths.ts";
 const MAX_MESSAGE_BYTES = 1 << 20;
 const CONTROL_TIMEOUT = "30 seconds";
 const STATUS_STREAM_HANDSHAKE_TIMEOUT_MS = 30_000;
+const POLICY_EVENT_BUFFER_SIZE = 256;
 /** The helper's own cap on `status_wait`, kept under `CONTROL_TIMEOUT`. */
 export const MAX_STATUS_WAIT_MS = 25_000;
+
+export const MESH_DESKTOP_IPC_10 = 10;
+export const MESH_C2C_API_VERSION = 1;
+export const MESH_CONTAINER_SSH_API_VERSION = 1;
+export const MESH_DISCOVERY_C2C_HEADER = "noli-c2c";
+export const MESH_DISCOVERY_CONTAINER_SSH_HEADER = "noli-container-ssh";
+export const MESH_CONTAINER_LEASE_MAX_MS = CONTAINER_C2C_MAX_TTL_MS;
+export const MESH_CONTAINER_RESERVED_PORTS: ReadonlySet<number> = CONTAINER_RESERVED_PORTS;
+export const CONTAINER_THREAD_SLUG_RE = /^[0-9a-f]{24}$/;
+export const C2C_GRANT_ID_RE = /^[0-9a-f]{64}$/;
+const ASCII_CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * Parses `Noli-C2C` and `Noli-Container-SSH` discovery headers strictly (Mesh M4 §2.2).
+ * Rejects missing, duplicated, malformed, or unsupported values.
+ */
+export function parseDiscoveryContainerCapabilities(
+  headers: Readonly<Record<string, string | ReadonlyArray<string> | undefined>>,
+): { readonly c2c: boolean; readonly containerSsh: boolean } {
+  const singleExactOne = (name: string): boolean => {
+    const target = name.toLowerCase();
+    let found: string | undefined;
+    for (const [key, raw] of Object.entries(headers)) {
+      if (key.toLowerCase() !== target) continue;
+      if (Array.isArray(raw)) {
+        if (raw.length !== 1 || found !== undefined) return false;
+        found = raw[0];
+      } else if (typeof raw === "string") {
+        if (found !== undefined) return false;
+        found = raw;
+      } else {
+        return false;
+      }
+    }
+    return found === "1";
+  };
+  return {
+    c2c: singleExactOne(MESH_DISCOVERY_C2C_HEADER),
+    containerSsh: singleExactOne(MESH_DISCOVERY_CONTAINER_SSH_HEADER),
+  };
+}
+
+/** Validates a raw thread ID for JSON IPC payloads (1..512 UTF-8 bytes, no ASCII control chars, `%` allowed). */
+export function validateContainerThreadId(threadId: string): string | null {
+  const bytes = Buffer.byteLength(threadId, "utf8");
+  if (bytes < 1 || bytes > 512) {
+    return "Thread ID must be 1 to 512 UTF-8 bytes.";
+  }
+  if (ASCII_CONTROL_RE.test(threadId)) {
+    return "Thread ID must not contain ASCII control characters.";
+  }
+  return null;
+}
+
+/** Validates a container application port, rejecting reserved broker/gateway/harness ports (4096, 18080-18082). */
+export function validateContainerPort(port: number): string | null {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return `Container port ${String(port)} must be an integer between 1 and 65535.`;
+  }
+  if (MESH_CONTAINER_RESERVED_PORTS.has(port)) {
+    return `Container port ${port} is reserved and cannot be forwarded.`;
+  }
+  return null;
+}
+
+/** Validates an absolute UTC lease expiry against the hard 24h ceiling (rejects over-limit, never clamps). */
+export function validateContainerLease(expiresAtMs: number, nowMs: number): string | null {
+  if (!Number.isFinite(expiresAtMs) || !Number.isInteger(expiresAtMs)) {
+    return "Lease expires_at must be an integer Unix millisecond timestamp.";
+  }
+  const ttlMs = expiresAtMs - nowMs;
+  if (ttlMs <= 0) {
+    return "Lease expiry must be in the future.";
+  }
+  if (ttlMs > MESH_CONTAINER_LEASE_MAX_MS) {
+    return `Lease duration (${ttlMs}ms) exceeds maximum allowed duration (${MESH_CONTAINER_LEASE_MAX_MS}ms).`;
+  }
+  return null;
+}
+
+export function deriveContainerThreadSlug(threadId: string): string {
+  return NodeCrypto.createHash("sha256").update(threadId, "utf8").digest("hex").slice(0, 24);
+}
 
 /** The helper is not running, or its socket did not answer. Local work is unaffected. */
 export class MeshHelperUnavailableError extends Schema.TaggedError<MeshHelperUnavailableError>()(
@@ -244,10 +336,135 @@ export const HelperStatus = Schema.Struct({
   /** Present when the helper reset corrupt state on startup. */
   state_reset: Schema.optionalKey(Schema.String),
   ipc_version: Schema.optionalKey(Schema.Number),
+  c2c_api: Schema.optionalKey(Schema.Number),
+  container_ssh_api: Schema.optionalKey(Schema.Number),
   tailscale: Schema.optionalKey(HelperTailscaleStatus),
   lan: Schema.optionalKey(HelperLanStatus),
 });
 export type HelperStatus = typeof HelperStatus.Type;
+
+export const HelperContainerCapabilities = Schema.Struct({
+  desktop_ipc: Schema.Number,
+  c2c_api: Schema.optionalKey(Schema.Number),
+  container_ssh_api: Schema.optionalKey(Schema.Number),
+  broker_ready: Schema.optionalKey(Schema.Boolean),
+});
+export type HelperContainerCapabilities = typeof HelperContainerCapabilities.Type;
+
+export const isHelperIpc10 = (
+  value:
+    | Pick<HelperStatus, "ipc_version" | "c2c_api" | "container_ssh_api">
+    | HelperContainerCapabilities
+    | null
+    | undefined,
+): boolean => {
+  if (value === null || value === undefined) return false;
+  if ("desktop_ipc" in value) return value.desktop_ipc >= MESH_DESKTOP_IPC_10;
+  return (value.ipc_version ?? 0) >= MESH_DESKTOP_IPC_10;
+};
+
+export const helperSupportsC2c = (caps: HelperContainerCapabilities | null | undefined): boolean =>
+  isHelperIpc10(caps) && caps?.c2c_api === MESH_C2C_API_VERSION;
+
+export const helperSupportsContainerSsh = (
+  caps: HelperContainerCapabilities | null | undefined,
+): boolean => isHelperIpc10(caps) && caps?.container_ssh_api === MESH_CONTAINER_SSH_API_VERSION;
+
+export const ContainerPolicyGrantStateEvent = Schema.Struct({
+  event: Schema.Literal("grant_state"),
+  policy_epoch: Schema.Number,
+  grant_id: Schema.String,
+  state: Schema.Literals(["attached", "detached", "retired"]),
+  reason: Schema.String,
+});
+export type ContainerPolicyGrantStateEvent = typeof ContainerPolicyGrantStateEvent.Type;
+
+export const ContainerPolicyMutationResult = Schema.Struct({
+  seq: Schema.optionalKey(Schema.Number),
+  state: Schema.optionalKey(Schema.String),
+  expires_at: Schema.optionalKey(Schema.Number),
+  ttl_ms: Schema.optionalKey(Schema.Number),
+});
+export type ContainerPolicyMutationResult = typeof ContainerPolicyMutationResult.Type;
+
+export interface ContainerPolicyBrokerStateInput {
+  readonly ready: boolean;
+  readonly meshBrokerApi: number;
+  readonly c2c: boolean;
+  readonly containerSsh: boolean;
+}
+
+export interface ContainerPolicyC2CRegisterInput {
+  readonly direction: "outbound" | "inbound";
+  readonly targetPeerId: string;
+  readonly sourceGeneration?: number | undefined;
+  readonly targetGeneration?: number | undefined;
+  readonly grant: {
+    readonly grantId: string;
+    readonly sourcePeerId: string;
+    readonly sourceThreadId: string;
+    readonly targetThreadId: string;
+    readonly targetPort: number;
+    readonly expiresAtMs: number;
+  };
+}
+
+export interface ContainerPolicyEditorRegisterInput {
+  readonly grantId: string;
+  readonly direction: "outbound" | "inbound" | "local";
+  readonly sourcePeerId: string;
+  readonly targetPeerId: string;
+  readonly targetThreadId: string;
+  readonly targetSlug: string;
+  readonly targetGeneration?: number | undefined;
+  readonly expiresAtMs: number;
+}
+
+export interface ContainerPolicyGrantRenewInput {
+  readonly grantId: string;
+  readonly expiresAtMs: number;
+}
+
+export interface ContainerPolicyGrantRevokeInput {
+  readonly grantId: string;
+}
+
+export interface ContainerPolicyAttachmentInvalidateInput {
+  readonly threadId: string;
+  readonly generation: number;
+}
+
+export interface ContainerPolicySession {
+  readonly policyEpoch: number;
+  readonly events: Stream.Stream<ContainerPolicyGrantStateEvent, MeshControlError>;
+  readonly closed: Effect.Effect<void>;
+  readonly close: Effect.Effect<void>;
+  readonly brokerState: (
+    input: ContainerPolicyBrokerStateInput,
+  ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+  readonly c2cRegister: (
+    input: ContainerPolicyC2CRegisterInput,
+  ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+  readonly editorRegister: (
+    input: ContainerPolicyEditorRegisterInput,
+  ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+  readonly grantRenew: (
+    input: ContainerPolicyGrantRenewInput,
+  ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+  readonly grantRevoke: (
+    input: ContainerPolicyGrantRevokeInput,
+  ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+  readonly attachmentInvalidate: (
+    input: ContainerPolicyAttachmentInvalidateInput,
+  ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+}
+
+export interface SshContainerDialResult {
+  readonly socket: NodeNet.Socket;
+  readonly targetSlug: string;
+  readonly instanceId: string;
+  readonly containerSshApi: number;
+}
 
 export const isHelperIpc9 = (
   status: Pick<HelperStatus, "ipc_version" | "tailscale" | "lan">,
@@ -311,6 +528,8 @@ export const HelperStatusChanges = Schema.Struct({
   context_api: Schema.optionalKey(Schema.Number),
   state_reset: Schema.optionalKey(Schema.String),
   ipc_version: Schema.optionalKey(Schema.Number),
+  c2c_api: Schema.optionalKey(Schema.Number),
+  container_ssh_api: Schema.optionalKey(Schema.Number),
   tailscale: Schema.optionalKey(HelperTailscaleStatus),
   lan: Schema.optionalKey(HelperLanStatus),
 });
@@ -389,7 +608,7 @@ const normalizeLanStatus = (lan: HelperLanStatus): HelperLanStatus => ({
 export const applyHelperStatusDelta = (
   prev: HelperStatus,
   changes: HelperStatusChanges,
-  negotiatedIpc: 8 | 9 = isHelperIpc9(prev) ? 9 : 8,
+  negotiatedIpc: number = isHelperIpc9(prev) ? Math.max(9, prev.ipc_version ?? 9) : 8,
 ): HelperStatus | null => {
   if (Object.hasOwn(changes, "ipc_version") && changes.ipc_version !== prev.ipc_version) {
     return null;
@@ -405,6 +624,10 @@ export const applyHelperStatusDelta = (
   const rawTailnet = Object.hasOwn(changes, "tailnet") ? changes.tailnet : prev.tailnet;
   const tailnet = rawTailnet === undefined || rawTailnet === "" ? undefined : rawTailnet;
   const contextApi = Object.hasOwn(changes, "context_api") ? changes.context_api : prev.context_api;
+  const c2cApi = Object.hasOwn(changes, "c2c_api") ? changes.c2c_api : prev.c2c_api;
+  const containerSshApi = Object.hasOwn(changes, "container_ssh_api")
+    ? changes.container_ssh_api
+    : prev.container_ssh_api;
   const rawStateReset = Object.hasOwn(changes, "state_reset")
     ? changes.state_reset
     : prev.state_reset;
@@ -442,6 +665,8 @@ export const applyHelperStatusDelta = (
     ...(contextApi === undefined ? {} : { context_api: contextApi }),
     ...(stateReset === undefined ? {} : { state_reset: stateReset }),
     ...(prev.ipc_version === undefined ? {} : { ipc_version: prev.ipc_version }),
+    ...(c2cApi === undefined ? {} : { c2c_api: c2cApi }),
+    ...(containerSshApi === undefined ? {} : { container_ssh_api: containerSshApi }),
     ...(tailscale === undefined ? {} : { tailscale }),
     ...(lan === undefined ? {} : { lan }),
   };
@@ -499,6 +724,22 @@ const decodeStatusStreamFrameExit = Schema.decodeUnknownExit(StatusStreamFrame);
 const decodeDialReply = Schema.decodeUnknownEffect(Schema.Struct({ forwarded: Schema.Boolean }));
 const decodeForward = Schema.decodeUnknownEffect(HelperForward);
 const decodeForwardList = Schema.decodeUnknownEffect(Schema.Array(HelperForward));
+const decodeContainerCapabilities = Schema.decodeUnknownEffect(HelperContainerCapabilities);
+const decodePolicyHandshake = Schema.decodeUnknownEffect(
+  Schema.Struct({ policy_epoch: Schema.Number }),
+);
+const decodePolicyMutationResult = Schema.decodeUnknownEffect(ContainerPolicyMutationResult);
+const decodeGrantStateEventExit = Schema.decodeUnknownExit(
+  Schema.fromJsonString(ContainerPolicyGrantStateEvent),
+);
+const encodeJsonUnknown = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeSshContainerDialAck = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    instance_id: Schema.String,
+    target_slug: Schema.String,
+    container_ssh_api: Schema.Number,
+  }),
+);
 
 export type DialLane = "control" | "bulk";
 
@@ -579,6 +820,56 @@ export class MeshControl extends Context.Service<
       instanceId: string,
       payload: MeshContextRequest,
     ) => Effect.Effect<unknown, MeshControlError>;
+    /** Queries local IPC 10 container capabilities (`desktop_ipc: 10`, `c2c_api`, `container_ssh_api`, `broker_ready`). */
+    readonly containerCapabilities?: () => Effect.Effect<
+      HelperContainerCapabilities,
+      MeshControlError
+    >;
+    /** Opens the single-owner IPC 10 `container_policy` NDJSON session with `policy_epoch` and `grant_state` stream. */
+    readonly openContainerPolicy?: () => Effect.Effect<
+      ContainerPolicySession,
+      MeshControlError,
+      Scope.Scope
+    >;
+    /** IPC 10 `c2c_register` mutation sent on an active `container_policy` session. */
+    readonly c2cRegister?: (
+      session: ContainerPolicySession,
+      input: ContainerPolicyC2CRegisterInput,
+    ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+    /** IPC 10 `editor_register` mutation sent on an active `container_policy` session. */
+    readonly editorRegister?: (
+      session: ContainerPolicySession,
+      input: ContainerPolicyEditorRegisterInput,
+    ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+    /** IPC 10 `grant_renew` mutation sent on an active `container_policy` session. */
+    readonly grantRenew?: (
+      session: ContainerPolicySession,
+      input: ContainerPolicyGrantRenewInput,
+    ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+    /** IPC 10 `grant_revoke` mutation sent on an active `container_policy` session. */
+    readonly grantRevoke?: (
+      session: ContainerPolicySession,
+      input: ContainerPolicyGrantRevokeInput,
+    ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+    /** IPC 10 `broker_state` mutation sent on an active `container_policy` session. */
+    readonly brokerState?: (
+      session: ContainerPolicySession,
+      input: ContainerPolicyBrokerStateInput,
+    ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+    /** IPC 10 `attachment_invalidate` mutation sent on an active `container_policy` session. */
+    readonly attachmentInvalidate?: (
+      session: ContainerPolicySession,
+      input: ContainerPolicyAttachmentInvalidateInput,
+    ) => Effect.Effect<ContainerPolicyMutationResult, MeshControlError>;
+    /** IPC 10 `ssh_container_dial` with strict 24-hex `thread_slug` and explicit binding ACK (never falls back to `ssh_dial`). */
+    readonly sshContainerDial?: (input: {
+      readonly instanceId: string;
+      readonly threadSlug: string;
+    }) => Effect.Effect<SshContainerDialResult, MeshControlError>;
+    /** Local self host-key query (`ssh_info` with self `instance_id`), working even when Mesh networking is off. */
+    readonly sshInfoSelf?: (
+      selfInstanceId?: string,
+    ) => Effect.Effect<{ readonly instanceId: string; readonly hostKey: string }, MeshControlError>;
   }
 >()("noli/mesh/MeshControl") {}
 
@@ -587,62 +878,112 @@ export class MeshControl extends Context.Service<
  * tunnel a dial opened, so they are pushed back for whoever takes the socket.
  */
 const exchange = (address: string, request: object, keepOpen: boolean) =>
-  Effect.callback<{ readonly line: string; readonly socket: NodeNet.Socket }, MeshControlError>(
-    (resume) => {
-      const socket = NodeNet.createConnection(address);
-      let received = Buffer.alloc(0);
-      const fail = (cause: unknown) => {
-        socket.destroy();
-        resume(Effect.fail(new MeshHelperUnavailableError({ cause })));
-      };
-      const onData = (chunk: Buffer) => {
-        received = Buffer.concat([received, chunk]);
-        const newline = received.indexOf(0x0a);
-        if (newline < 0) {
-          if (received.length > MAX_MESSAGE_BYTES) {
-            socket.destroy();
-            resume(Effect.fail(new MeshHelperProtocolError({})));
-          }
-          return;
-        }
-        socket.off("data", onData);
-        socket.off("error", fail);
-        socket.off("close", fail);
-        socket.pause();
-        const rest = received.subarray(newline + 1);
-        if (rest.length > 0) socket.unshift(rest);
-        if (!keepOpen) socket.destroy();
-        resume(Effect.succeed({ line: received.subarray(0, newline).toString("utf8"), socket }));
-      };
-      socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-      socket.on("data", onData);
-      socket.once("error", fail);
-      socket.once("close", fail);
-      return Effect.sync(() => socket.destroy());
+  Effect.callback<
+    {
+      readonly line: string;
+      readonly socket: NodeNet.Socket;
+      readonly handoffState?: { closed: boolean; error: unknown; detach: () => void } | undefined;
     },
-  );
+    MeshControlError
+  >((resume) => {
+    const socket = NodeNet.createConnection(address);
+    let received = Buffer.alloc(0);
+    const fail = (cause: unknown) => {
+      socket.destroy();
+      resume(Effect.fail(new MeshHelperUnavailableError({ cause })));
+    };
+    const onData = (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      const newline = received.indexOf(0x0a);
+      if (newline < 0) {
+        if (received.length > MAX_MESSAGE_BYTES) {
+          socket.destroy();
+          resume(Effect.fail(new MeshHelperProtocolError({})));
+        }
+        return;
+      }
+      socket.off("data", onData);
+      socket.off("error", fail);
+      socket.off("close", fail);
+      socket.pause();
+      let handoffState: { closed: boolean; error: unknown; detach: () => void } | undefined;
+      if (keepOpen) {
+        const state = {
+          closed: false,
+          error: undefined as unknown,
+          detach: () => {
+            socket.off("error", onHandoffError);
+            socket.off("end", onHandoffClose);
+            socket.off("close", onHandoffClose);
+          },
+        };
+        const onHandoffError = (err: Error) => {
+          state.closed = true;
+          state.error = err;
+        };
+        const onHandoffClose = () => {
+          state.closed = true;
+        };
+        // Keep an error/close guard attached across async JSON decode so early resets never throw uncaught.
+        socket.on("error", onHandoffError);
+        socket.once("end", onHandoffClose);
+        socket.once("close", onHandoffClose);
+        handoffState = state;
+      }
+      const rest = received.subarray(newline + 1);
+      if (rest.length > 0) socket.unshift(rest);
+      if (!keepOpen) socket.destroy();
+      resume(
+        Effect.succeed({
+          line: received.subarray(0, newline).toString("utf8"),
+          socket,
+          handoffState,
+        }),
+      );
+    };
+    socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.on("data", onData);
+    socket.once("error", fail);
+    socket.once("close", fail);
+    return Effect.sync(() => socket.destroy());
+  });
 
 const make = Effect.gen(function* () {
   const paths = yield* MeshPaths.MeshPaths;
+  let observedIpcVersion: number | null = null;
+  const noteStatusIpc = (status: HelperStatus) => {
+    observedIpcVersion = isHelperIpc10(status) ? MESH_DESKTOP_IPC_10 : isHelperIpc9(status) ? 9 : 8;
+  };
 
   const call = Effect.fn("MeshControl.call")(function* (request: object, keepOpen: boolean) {
-    const { line, socket } = yield* meshEndpointAddress(paths.controlPath).pipe(
+    const { line, socket, handoffState } = yield* meshEndpointAddress(paths.controlPath).pipe(
       Effect.mapError((cause) => new MeshHelperUnavailableError({ cause })),
       Effect.flatMap((address) => exchange(address, request, keepOpen)),
       Effect.timeoutOrElse({
         duration: CONTROL_TIMEOUT,
         orElse: () => Effect.fail(new MeshHelperUnavailableError({})),
       }),
+      Effect.tapError((err) =>
+        Effect.sync(() => {
+          if (err._tag === "MeshHelperUnavailableError") observedIpcVersion = null;
+        }),
+      ),
     );
     const response = yield* decodeControlResponse(line).pipe(
       Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
-      Effect.tapError(() => Effect.sync(() => socket.destroy())),
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          handoffState?.detach();
+          socket.destroy();
+        }),
+      ),
     );
     if (!response.ok) {
+      handoffState?.detach();
       socket.destroy();
       return yield* helperRefusal(response.error);
     }
-    return { value: response.value, socket };
+    return { value: response.value, socket, handoffState };
   });
 
   const request: MeshControl["Service"]["request"] = (input) =>
@@ -651,10 +992,23 @@ const make = Effect.gen(function* () {
   const statusAfter: MeshControl["Service"]["statusAfter"] = (input) =>
     request(input).pipe(
       Effect.flatMap(decodeStatus),
+      Effect.tap((st) => Effect.sync(() => noteStatusIpc(st))),
       Effect.catchTags({
         SchemaError: (cause) => Effect.fail(new MeshHelperProtocolError({ cause })),
       }),
     );
+
+  // Never send IPC 10 container ops to an IPC 8/9 helper (Noli Rule #7 capability gating).
+  const requireHelperIpc10 = Effect.fnUntraced(function* () {
+    if (observedIpcVersion === null) {
+      yield* statusAfter({ op: "status" });
+    }
+    if ((observedIpcVersion ?? 0) < MESH_DESKTOP_IPC_10) {
+      return yield* new MeshHelperRejectedError({
+        detail: "Noli Mesh helper does not advertise desktop IPC 10 container support.",
+      });
+    }
+  });
 
   return MeshControl.of({
     request,
@@ -687,7 +1041,7 @@ const make = Effect.gen(function* () {
           },
           true,
         );
-      const { value, socket } = yield* sendDial(true).pipe(
+      const { value, socket, handoffState } = yield* sendDial(true).pipe(
         Effect.catchTags({
           MeshHelperRejectedError: (error) =>
             !options.forwarded &&
@@ -698,6 +1052,7 @@ const make = Effect.gen(function* () {
         }),
       );
       const echoed = yield* decodeDialReply(value).pipe(Effect.option);
+      handoffState?.detach();
       if (Option.isNone(echoed) || echoed.value.forwarded !== options.forwarded) {
         socket.destroy();
         return yield* new MeshHelperProtocolError({});
@@ -711,10 +1066,20 @@ const make = Effect.gen(function* () {
       )).host_key;
     }),
     shareDial: Effect.fn("MeshControl.shareDial")(function* (instanceId) {
-      return (yield* call({ op: "share_dial", instance_id: instanceId }, true)).socket;
+      const { socket, handoffState } = yield* call(
+        { op: "share_dial", instance_id: instanceId },
+        true,
+      );
+      handoffState?.detach();
+      return socket;
     }),
     sshDial: Effect.fn("MeshControl.sshDial")(function* (instanceId) {
-      return (yield* call({ op: "ssh_dial", instance_id: instanceId }, true)).socket;
+      const { socket, handoffState } = yield* call(
+        { op: "ssh_dial", instance_id: instanceId },
+        true,
+      );
+      handoffState?.detach();
+      return socket;
     }),
     statusWait: Effect.fn("MeshControl.statusWait")(function* (afterSeq, timeoutMs) {
       const timeout = Math.min(Math.max(0, Math.floor(timeoutMs)), MAX_STATUS_WAIT_MS);
@@ -722,9 +1087,13 @@ const make = Effect.gen(function* () {
         { op: "status_wait", after_seq: afterSeq, timeout_ms: timeout },
         false,
       );
-      return yield* decodeStatusWait(value).pipe(
+      const result = yield* decodeStatusWait(value).pipe(
         Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
       );
+      if (result.status !== null) {
+        noteStatusIpc(result.status);
+      }
+      return result;
     }),
     statusStream: (options) =>
       Stream.callback<HelperStatusUpdate, MeshControlError>(
@@ -739,7 +1108,7 @@ const make = Effect.gen(function* () {
                 let received: Buffer = Buffer.alloc(0);
                 let currentSeq = 0;
                 let currentStatus: HelperStatus | null = null;
-                let negotiatedIpc: 8 | 9 = 8;
+                let negotiatedIpc = 8;
                 let settled = false;
 
                 const finishWithError = (error: MeshControlError) => {
@@ -779,7 +1148,9 @@ const make = Effect.gen(function* () {
                       return;
                     }
                     nextStatus = payload.status;
-                    negotiatedIpc = isHelperIpc9(payload.status) ? 9 : 8;
+                    negotiatedIpc = isHelperIpc9(payload.status)
+                      ? Math.max(9, payload.status.ipc_version ?? 9)
+                      : 8;
                   } else {
                     if (
                       currentStatus === null ||
@@ -802,6 +1173,7 @@ const make = Effect.gen(function* () {
                   }
                   currentSeq = payload.seq;
                   currentStatus = nextStatus;
+                  noteStatusIpc(nextStatus);
                   const update: HelperStatusUpdate = { seq: payload.seq, status: nextStatus };
                   options?.onFrame?.(update);
                   Queue.offerUnsafe(queue, update);
@@ -903,6 +1275,430 @@ const make = Effect.gen(function* () {
         }),
       );
       return value;
+    }),
+    containerCapabilities: Effect.fn("MeshControl.containerCapabilities")(function* () {
+      yield* requireHelperIpc10();
+      const { value } = yield* call({ op: "container_capabilities" }, false);
+      const caps = yield* decodeContainerCapabilities(value).pipe(
+        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+      );
+      observedIpcVersion = caps.desktop_ipc;
+      return caps;
+    }),
+    openContainerPolicy: Effect.fn("MeshControl.openContainerPolicy")(function* () {
+      yield* requireHelperIpc10();
+      const { value, socket, handoffState } = yield* call({ op: "container_policy" }, true);
+      const handshake = yield* decodePolicyHandshake(value).pipe(
+        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            handoffState?.detach();
+            socket.destroy();
+          }),
+        ),
+      );
+      const policyEpoch = handshake.policy_epoch;
+      const eventQueue = yield* Queue.bounded<
+        ContainerPolicyGrantStateEvent,
+        MeshControlError | Cause.Done
+      >(POLICY_EVENT_BUFFER_SIZE);
+      const closedDeferred = yield* Deferred.make<void>();
+      const writeLock = Semaphore.makeUnsafe(1);
+
+      let nextSeq = 1;
+      let closed = false;
+      let received: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+      let pendingReply: {
+        readonly resolve: (value: unknown) => void;
+        readonly reject: (error: MeshControlError) => void;
+      } | null = null;
+
+      const terminate = (error: MeshControlError) => {
+        if (closed) return;
+        closed = true;
+        socket.destroy();
+        const waiter = pendingReply;
+        pendingReply = null;
+        waiter?.reject(error);
+        Queue.failCauseUnsafe(eventQueue, Cause.fail(error));
+        Deferred.doneUnsafe(closedDeferred, Exit.void);
+      };
+
+      const onLine = (line: string) => {
+        if (closed) return;
+        const trimmed = line.trim();
+        if (trimmed.length === 0) return;
+
+        const maybeEvent = decodeGrantStateEventExit(trimmed);
+        if (Exit.isSuccess(maybeEvent)) {
+          if (maybeEvent.value.policy_epoch !== policyEpoch) {
+            terminate(new MeshHelperProtocolError({}));
+            return;
+          }
+          if (!Queue.offerUnsafe(eventQueue, maybeEvent.value)) {
+            // Bounded event queue overflow: fence/close policy session cleanly (Mesh Addendum #4).
+            terminate(
+              new MeshHelperRejectedError({
+                detail: "container_policy grant_state queue overflowed",
+              }),
+            );
+          }
+          return;
+        }
+
+        const envelope = decodeControlResponseExit(trimmed);
+        if (Exit.isFailure(envelope)) {
+          terminate(new MeshHelperProtocolError({ cause: envelope.cause }));
+          return;
+        }
+        const waiter = pendingReply;
+        pendingReply = null;
+        if (waiter === null) {
+          terminate(new MeshHelperProtocolError({}));
+          return;
+        }
+        if (!envelope.value.ok) {
+          waiter.reject(helperRefusal(envelope.value.error));
+          return;
+        }
+        waiter.resolve(envelope.value.value);
+      };
+
+      const onData = (chunk: Buffer) => {
+        if (closed) return;
+        received = received.length === 0 ? Buffer.from(chunk) : Buffer.concat([received, chunk]);
+        let offset = 0;
+        while (!closed) {
+          const newline = received.indexOf(0x0a, offset);
+          if (newline < 0) break;
+          if (newline - offset > MAX_MESSAGE_BYTES) {
+            terminate(new MeshHelperProtocolError({}));
+            return;
+          }
+          const line = received.subarray(offset, newline).toString("utf8");
+          offset = newline + 1;
+          onLine(line);
+        }
+        if (closed) return;
+        if (offset >= received.length) {
+          received = Buffer.alloc(0);
+          return;
+        }
+        if (offset > 0) {
+          received = Buffer.from(received.subarray(offset));
+        }
+        if (received.length > MAX_MESSAGE_BYTES) {
+          terminate(new MeshHelperProtocolError({}));
+        }
+      };
+
+      const closeSession = Effect.sync(() => {
+        if (closed) return;
+        closed = true;
+        socket.destroy();
+        const waiter = pendingReply;
+        pendingReply = null;
+        waiter?.reject(new MeshHelperUnavailableError({}));
+        Queue.endUnsafe(eventQueue);
+        Deferred.doneUnsafe(closedDeferred, Exit.void);
+      });
+
+      socket.on("data", onData);
+      socket.once("error", (cause) => terminate(new MeshHelperUnavailableError({ cause })));
+      socket.once("end", () => terminate(new MeshHelperUnavailableError({})));
+      socket.once("close", () => terminate(new MeshHelperUnavailableError({})));
+      handoffState?.detach();
+      if (handoffState?.closed === true || socket.destroyed || !socket.readable) {
+        terminate(
+          new MeshHelperUnavailableError(
+            handoffState?.error === undefined ? {} : { cause: handoffState.error },
+          ),
+        );
+      } else {
+        socket.resume();
+      }
+
+      yield* Effect.addFinalizer(() => closeSession);
+
+      const sendMutation = Effect.fn("MeshControl.policyMutation")(function* (
+        payload: Record<string, unknown>,
+      ) {
+        return yield* writeLock.withPermits(1)(
+          Effect.gen(function* () {
+            if (closed) {
+              return yield* new MeshHelperUnavailableError({});
+            }
+            const seq = nextSeq++;
+            const encodedMutation = yield* encodeJsonUnknown({ ...payload, seq }).pipe(
+              Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+            );
+            const raw = yield* Effect.callback<unknown, MeshControlError>((resume) => {
+              if (closed) {
+                resume(Effect.fail(new MeshHelperUnavailableError({})));
+                return;
+              }
+              pendingReply = {
+                resolve: (val) => resume(Effect.succeed(val)),
+                reject: (err) => resume(Effect.fail(err)),
+              };
+              socket.write(`${encodedMutation}\n`, (err) => {
+                if (err) {
+                  terminate(new MeshHelperUnavailableError({ cause: err }));
+                }
+              });
+              return Effect.sync(() => {
+                if (pendingReply !== null) {
+                  terminate(new MeshHelperUnavailableError({}));
+                }
+              });
+            }).pipe(
+              Effect.timeoutOrElse({
+                duration: CONTROL_TIMEOUT,
+                orElse: () => {
+                  terminate(new MeshHelperUnavailableError({}));
+                  return Effect.fail(new MeshHelperUnavailableError({}));
+                },
+              }),
+            );
+            const decoded = yield* decodePolicyMutationResult(raw).pipe(
+              Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+            );
+            if (decoded.seq !== undefined && decoded.seq !== seq) {
+              terminate(new MeshHelperProtocolError({}));
+              return yield* new MeshHelperProtocolError({});
+            }
+            return decoded;
+          }),
+        );
+      });
+
+      const brokerState: ContainerPolicySession["brokerState"] = (input) =>
+        sendMutation({
+          op: "broker_state",
+          ready: input.ready,
+          mesh_broker_api: input.meshBrokerApi,
+          c2c: input.c2c,
+          container_ssh: input.containerSsh,
+        });
+
+      const c2cRegister: ContainerPolicySession["c2cRegister"] = Effect.fn(
+        "MeshControl.policy.c2cRegister",
+      )(function* (input) {
+        if (!C2C_GRANT_ID_RE.test(input.grant.grantId)) {
+          return yield* new MeshHelperRejectedError({
+            detail: "C2C grant_id must be 64 lowercase hexadecimal characters.",
+          });
+        }
+        const srcErr = validateContainerThreadId(input.grant.sourceThreadId);
+        if (srcErr !== null) return yield* new MeshHelperRejectedError({ detail: srcErr });
+        const dstErr = validateContainerThreadId(input.grant.targetThreadId);
+        if (dstErr !== null) return yield* new MeshHelperRejectedError({ detail: dstErr });
+        const portErr = validateContainerPort(input.grant.targetPort);
+        if (portErr !== null) return yield* new MeshHelperRejectedError({ detail: portErr });
+        const nowMs = yield* Clock.currentTimeMillis;
+        const leaseErr = validateContainerLease(input.grant.expiresAtMs, nowMs);
+        if (leaseErr !== null) return yield* new MeshHelperRejectedError({ detail: leaseErr });
+        if (input.direction === "outbound" && input.sourceGeneration === undefined) {
+          return yield* new MeshHelperRejectedError({
+            detail: "Outbound C2C registration requires source_generation.",
+          });
+        }
+        if (input.direction === "inbound" && input.targetGeneration === undefined) {
+          return yield* new MeshHelperRejectedError({
+            detail: "Inbound C2C registration requires target_generation.",
+          });
+        }
+        return yield* sendMutation({
+          op: "c2c_register",
+          direction: input.direction,
+          target_peer_id: input.targetPeerId,
+          ...(input.direction === "outbound" && input.sourceGeneration !== undefined
+            ? { source_generation: input.sourceGeneration }
+            : {}),
+          ...(input.direction === "inbound" && input.targetGeneration !== undefined
+            ? { target_generation: input.targetGeneration }
+            : {}),
+          grant: {
+            grant_id: input.grant.grantId,
+            source_peer_id: input.grant.sourcePeerId,
+            source_thread_id: input.grant.sourceThreadId,
+            target_thread_id: input.grant.targetThreadId,
+            target_port: input.grant.targetPort,
+            expires_at: input.grant.expiresAtMs,
+          },
+        });
+      });
+
+      const editorRegister: ContainerPolicySession["editorRegister"] = Effect.fn(
+        "MeshControl.policy.editorRegister",
+      )(function* (input) {
+        if (input.grantId.trim().length === 0) {
+          return yield* new MeshHelperRejectedError({ detail: "Editor grant_id is required." });
+        }
+        const threadErr = validateContainerThreadId(input.targetThreadId);
+        if (threadErr !== null) return yield* new MeshHelperRejectedError({ detail: threadErr });
+        if (!CONTAINER_THREAD_SLUG_RE.test(input.targetSlug)) {
+          return yield* new MeshHelperRejectedError({
+            detail: "Editor target_slug must be 24 lowercase hexadecimal characters.",
+          });
+        }
+        if (input.targetSlug !== deriveContainerThreadSlug(input.targetThreadId)) {
+          return yield* new MeshHelperRejectedError({
+            detail: "Editor target_slug does not match sha256(target_thread_id)[:24].",
+          });
+        }
+        const nowMs = yield* Clock.currentTimeMillis;
+        const leaseErr = validateContainerLease(input.expiresAtMs, nowMs);
+        if (leaseErr !== null) return yield* new MeshHelperRejectedError({ detail: leaseErr });
+        if (input.direction === "local" && input.sourcePeerId !== input.targetPeerId) {
+          return yield* new MeshHelperRejectedError({
+            detail: "Local editor registration requires source_peer_id === target_peer_id.",
+          });
+        }
+        if (
+          (input.direction === "inbound" || input.direction === "local") &&
+          input.targetGeneration === undefined
+        ) {
+          return yield* new MeshHelperRejectedError({
+            detail: "Inbound and local editor registrations require target_generation.",
+          });
+        }
+        return yield* sendMutation({
+          op: "editor_register",
+          grant_id: input.grantId,
+          direction: input.direction,
+          source_peer_id: input.sourcePeerId,
+          target_peer_id: input.targetPeerId,
+          target_thread_id: input.targetThreadId,
+          target_slug: input.targetSlug,
+          ...(input.direction !== "outbound" && input.targetGeneration !== undefined
+            ? { target_generation: input.targetGeneration }
+            : {}),
+          expires_at: input.expiresAtMs,
+        });
+      });
+
+      const grantRenew: ContainerPolicySession["grantRenew"] = Effect.fn(
+        "MeshControl.policy.grantRenew",
+      )(function* (input) {
+        if (input.grantId.trim().length === 0) {
+          return yield* new MeshHelperRejectedError({ detail: "grant_id is required." });
+        }
+        const nowMs = yield* Clock.currentTimeMillis;
+        const leaseErr = validateContainerLease(input.expiresAtMs, nowMs);
+        if (leaseErr !== null) return yield* new MeshHelperRejectedError({ detail: leaseErr });
+        return yield* sendMutation({
+          op: "grant_renew",
+          grant_id: input.grantId,
+          expires_at: input.expiresAtMs,
+        });
+      });
+
+      const grantRevoke: ContainerPolicySession["grantRevoke"] = Effect.fn(
+        "MeshControl.policy.grantRevoke",
+      )(function* (input) {
+        if (input.grantId.trim().length === 0) {
+          return yield* new MeshHelperRejectedError({ detail: "grant_id is required." });
+        }
+        return yield* sendMutation({
+          op: "grant_revoke",
+          grant_id: input.grantId,
+        });
+      });
+
+      const attachmentInvalidate: ContainerPolicySession["attachmentInvalidate"] = Effect.fn(
+        "MeshControl.policy.attachmentInvalidate",
+      )(function* (input) {
+        const threadErr = validateContainerThreadId(input.threadId);
+        if (threadErr !== null) return yield* new MeshHelperRejectedError({ detail: threadErr });
+        return yield* sendMutation({
+          op: "attachment_invalidate",
+          thread_id: input.threadId,
+          generation: input.generation,
+        });
+      });
+
+      return {
+        policyEpoch,
+        events: Stream.fromQueue(eventQueue),
+        closed: Deferred.await(closedDeferred),
+        close: closeSession,
+        brokerState,
+        c2cRegister,
+        editorRegister,
+        grantRenew,
+        grantRevoke,
+        attachmentInvalidate,
+      } satisfies ContainerPolicySession;
+    }),
+    c2cRegister: Effect.fn("MeshControl.c2cRegister")((session, input) =>
+      session.c2cRegister(input),
+    ),
+    editorRegister: Effect.fn("MeshControl.editorRegister")((session, input) =>
+      session.editorRegister(input),
+    ),
+    grantRenew: Effect.fn("MeshControl.grantRenew")((session, input) => session.grantRenew(input)),
+    grantRevoke: Effect.fn("MeshControl.grantRevoke")((session, input) =>
+      session.grantRevoke(input),
+    ),
+    brokerState: Effect.fn("MeshControl.brokerState")((session, input) =>
+      session.brokerState(input),
+    ),
+    attachmentInvalidate: Effect.fn("MeshControl.attachmentInvalidate")((session, input) =>
+      session.attachmentInvalidate(input),
+    ),
+    sshContainerDial: Effect.fn("MeshControl.sshContainerDial")(function* (input) {
+      if (!CONTAINER_THREAD_SLUG_RE.test(input.threadSlug)) {
+        return yield* new MeshHelperRejectedError({
+          detail:
+            "Container SSH selector must be a 24-character lowercase hexadecimal thread slug.",
+        });
+      }
+      yield* requireHelperIpc10();
+      const { value, socket, handoffState } = yield* call(
+        {
+          op: "ssh_container_dial",
+          instance_id: input.instanceId,
+          payload: { target_slug: input.threadSlug },
+        },
+        true,
+      );
+      const ack = yield* decodeSshContainerDialAck(value).pipe(
+        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            handoffState?.detach();
+            socket.destroy();
+          }),
+        ),
+      );
+      handoffState?.detach();
+      if (
+        ack.instance_id !== input.instanceId ||
+        ack.target_slug !== input.threadSlug ||
+        ack.container_ssh_api !== MESH_CONTAINER_SSH_API_VERSION
+      ) {
+        socket.destroy();
+        return yield* new MeshHelperProtocolError({});
+      }
+      return {
+        socket,
+        targetSlug: ack.target_slug,
+        instanceId: ack.instance_id,
+        containerSshApi: ack.container_ssh_api,
+      } satisfies SshContainerDialResult;
+    }),
+    sshInfoSelf: Effect.fn("MeshControl.sshInfoSelf")(function* (selfInstanceId) {
+      yield* requireHelperIpc10();
+      const instanceId =
+        selfInstanceId !== undefined && selfInstanceId.length > 0
+          ? selfInstanceId
+          : (yield* statusAfter({ op: "status" })).instance_id;
+      const { value } = yield* call({ op: "ssh_info", instance_id: instanceId }, false);
+      const hostKey = (yield* decodeSshInfo(value).pipe(
+        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+      )).host_key;
+      return { instanceId, hostKey };
     }),
   });
 });

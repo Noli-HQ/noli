@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   NodeId,
   ProjectId,
@@ -65,12 +66,15 @@ import {
   registerActiveContainerTerminal,
   unregisterActiveContainerTerminal,
 } from "./confinedWorktreeRegistry.ts";
+import * as ContainerAntigravityLaunch from "./ContainerAntigravityLaunch.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerCodexLaunch from "./ContainerCodexLaunch.ts";
+import * as ContainerConnections from "./ContainerConnections.ts";
 import * as ContainerEngineWatch from "./ContainerEngineWatch.ts";
 import * as ContainerExit from "./ContainerExit.ts";
 import * as ContainerGit from "./ContainerGit.ts";
+import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
 import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerLayers from "./ContainerLayers.ts";
@@ -81,6 +85,7 @@ import * as ContainerPreviews from "./ContainerPreviews.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerSystemRuntime from "./ContainerSystemRuntime.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import * as ContainerWorkspaceInspection from "./ContainerWorkspaceInspection.ts";
 import * as ContainerWorkspaceSeed from "./ContainerWorkspaceSeed.ts";
@@ -124,6 +129,7 @@ interface HarnessState {
   readonly stopGateByContainer: Map<string, Deferred.Deferred<void>>;
   prepareCACalls: number;
   attachCalls: number;
+  readonly attachInputs: Array<ContainerBroker.BrokerAttachInput>;
   createCalls: number;
   updatePolicyCalls: number;
   connectedEngineId: string;
@@ -201,6 +207,7 @@ const makeHarness = <TExtra = never>(options?: {
     stopGateByContainer: new Map(),
     prepareCACalls: 0,
     attachCalls: 0,
+    attachInputs: [],
     createCalls: 0,
     updatePolicyCalls: 0,
     connectedEngineId: "engine-1",
@@ -590,7 +597,7 @@ const makeHarness = <TExtra = never>(options?: {
       insertGrant: Effect.fn("TestStore.insertGrant")((grant) =>
         Effect.sync(() => {
           state.grants.set(grant.id, grant);
-          return grant.id;
+          return { status: "inserted" as const, id: grant.id };
         }),
       ),
       revokeGrant: Effect.fn("TestStore.revokeGrant")((grantId, revokedAt) =>
@@ -981,6 +988,7 @@ const makeHarness = <TExtra = never>(options?: {
           claudeVolume: ContainerRuntime.claudeVolumeName(input.threadId),
           codexVolume: ContainerRuntime.codexVolumeName(input.threadId),
           opencodeVolume: ContainerRuntime.opencodeVolumeName(input.threadId),
+          antigravityVolume: state.antigravityVolumeByThread.get(input.threadId) ?? null,
           workspaceVolume:
             input.workspaceMode === "volume"
               ? (input.workspaceVolume ?? ContainerRuntime.workspaceVolumeName(input.threadId))
@@ -1129,6 +1137,7 @@ const makeHarness = <TExtra = never>(options?: {
       attach: Effect.fn("TestBroker.attach")((input) =>
         Effect.sync(() => {
           state.attachCalls += 1;
+          state.attachInputs.push(input);
           // Only taint the thread's own container, never an ephemeral read-only inspect container.
           if (state.attachTaint !== null && !input.threadId.endsWith(":git-inspect")) {
             return {
@@ -4446,6 +4455,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const workspaceSeed = yield* ContainerWorkspaceSeed.ContainerWorkspaceSeed;
           const workspaceInspection =
             yield* ContainerWorkspaceInspection.ContainerWorkspaceInspection;
+          const antigravityLaunch = yield* ContainerAntigravityLaunch.ContainerAntigravityLaunch;
+          const systemRuntime = yield* ContainerSystemRuntime.ContainerSystemRuntime;
+          const connections = yield* ContainerConnections.ContainerConnections;
           expect(typeof engineWatch.park).toBe("function");
           expect(typeof hostFork.prepareHostFork).toBe("function");
           expect(typeof previews.bind).toBe("function");
@@ -4456,6 +4468,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           expect(typeof linuxHarnesses.lease).toBe("function");
           expect(typeof workspaceSeed.seedWorkspace).toBe("function");
           expect(typeof workspaceInspection.inspectWorkspace).toBe("function");
+          expect(typeof antigravityLaunch.prepare).toBe("function");
+          expect(typeof systemRuntime.reconcileOrphans).toBe("object");
+          expect(typeof connections.requestConnection).toBe("function");
         }).pipe(Effect.provide(fullLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
@@ -5388,6 +5403,305 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(drifted.actualState).toBe("delete_pending_import");
         expect(drifted.deleteBlockedReason).toBe("Workspace drifted");
       }).pipe(Effect.scoped, Effect.provide(sqliteStoreLayer));
+    },
+  );
+
+  it.effect(
+    "passes fsRoots.antigravity and restrictedEnv to broker.attach on both fresh start and running-container reuse",
+    () => {
+      const threadId = ThreadId.make("t-attach-parity");
+      const gitAuthzLayer = Layer.succeed(
+        ContainerGitAuthz.ContainerGitAuthz,
+        ContainerGitAuthz.ContainerGitAuthz.of({
+          prepareForThread: ({ generation }) =>
+            Effect.succeed({
+              remotes: [],
+              gitHosts: ["github.com"],
+              gitConfigEnv: {
+                GIT_TERMINAL_PROMPT: "0",
+                GIT_CONFIG_COUNT: "1",
+                GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+                GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic dGVzdA==",
+                GIT_CONFIG_PARAMETERS: "'core.sshCommand=evil'",
+              },
+              binding: {
+                generation,
+                authorizeGit: () => Effect.succeed({ allowed: false, denyReason: "test" }),
+                recordPushResult: () => Effect.succeed({ ok: false }),
+              },
+            }),
+          getActiveGitContext: () =>
+            Effect.succeed({ remotes: [], gitHosts: ["github.com"], gitConfigEnv: {} }),
+          resolveDefaultBranch: () => Effect.succeed("main"),
+          clearThreadTokens: () => Effect.void,
+        }),
+      );
+      const { state, layer } = makeHarness({ extraLayers: gitAuthzLayer });
+      state.antigravityVolumeByThread.set(
+        threadId,
+        ContainerRuntime.antigravityVolumeName(threadId),
+      );
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-attach-parity"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-attach-parity",
+        });
+
+        // 1. Fresh container start attaches with antigravity fsRoot and filtered restrictedEnv.
+        yield* reconciler.ensureRunning(threadId);
+        expect(state.createCalls).toBe(1);
+        expect(state.attachInputs).toHaveLength(1);
+        expect(state.attachInputs[0]?.fsRoots).toMatchObject({
+          antigravity: "/noli/antigravity-home",
+        });
+        expect(state.attachInputs[0]?.restrictedEnv).toEqual([
+          "GIT_CONFIG_COUNT=1",
+          "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+          "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic dGVzdA==",
+          "GIT_TERMINAL_PROMPT=0",
+        ]);
+
+        // 2. Running-container reuse must pass the exact same fsRoots.antigravity and restrictedEnv.
+        yield* reconciler.ensureRunning(threadId);
+        expect(state.createCalls).toBe(1);
+        expect(state.attachInputs).toHaveLength(2);
+        expect(state.attachInputs[1]?.fsRoots).toMatchObject({
+          antigravity: "/noli/antigravity-home",
+        });
+        expect(state.attachInputs[1]?.restrictedEnv).toEqual(state.attachInputs[0]?.restrictedEnv);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "compensates committed connection grant and wakes approval waiter when EventSink settlement fails on connection approval",
+    () => {
+      const threadId = ThreadId.make("t-conn-approve-comp");
+      const projectId = ProjectId.make("p-conn-approve-comp");
+      const failReqId = RuntimeRequestId.make("runtime-request:container:connection:fail-1");
+      const okReqId = RuntimeRequestId.make("runtime-request:container:connection:ok-1");
+      const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+      const pendingRequests = new Map<
+        RuntimeRequestId,
+        {
+          readonly request: OrchestrationV2RuntimeRequest;
+          readonly node: OrchestrationV2ExecutionNode;
+          readonly item: OrchestrationV2TurnItem;
+        }
+      >();
+      const addPendingConnection = (requestId: RuntimeRequestId, targetPort: number) => {
+        const nodeId = NodeId.make(`node:${requestId}`);
+        pendingRequests.set(requestId, {
+          request: {
+            id: requestId,
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "container",
+            status: "pending",
+            responseCapability: { type: "server" },
+            createdAt: now,
+            resolvedAt: null,
+          },
+          node: {
+            id: nodeId,
+            threadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: nodeId,
+            kind: "approval_request",
+            status: "waiting",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: requestId,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+          item: {
+            id: TurnItemId.make(`item:${requestId}`),
+            threadId,
+            runId: null,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 0,
+            status: "waiting",
+            title: "Container connection",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "approval_request",
+            requestId,
+            requestKind: "container",
+            container: {
+              _tag: "connection",
+              direction: "local",
+              targetEnvironmentId: EnvironmentId.make("env-local"),
+              targetThreadId: ThreadId.make("t-target-db"),
+              targetPort,
+              ttlMs: 3_600_000,
+              expiresAt: "2026-12-01T01:00:00.000Z",
+              answers: ["allowThread", "decline"],
+            },
+          },
+        });
+      };
+      addPendingConnection(failReqId, 5432);
+      addPendingConnection(okReqId, 5433);
+
+      let failSink = true;
+      const notified: Array<{ readonly requestId: RuntimeRequestId; readonly outcome: string }> =
+        [];
+      const trace: Array<string> = [];
+
+      const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+        getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+          Effect.succeed(pendingRequests.get(rid) ?? {}),
+        getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+          Effect.succeed(pendingRequests.get(rid)?.request),
+        getThreadRecords: () => Effect.succeed({ runs: [] }),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+      const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+        write: (input: { readonly events: ReadonlyArray<unknown> }) => {
+          if (failSink) {
+            return Effect.fail(
+              new ContainerOperationError({
+                operation: "eventSinkWrite",
+                detail: "simulated SQLite write failure",
+              }),
+            );
+          }
+          return Effect.sync(() => {
+            for (const ev of input.events) {
+              const typed = ev as {
+                readonly type?: string;
+                readonly payload?: { readonly id?: RuntimeRequestId };
+              };
+              if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                const cur = pendingRequests.get(typed.payload.id);
+                if (cur !== undefined) {
+                  pendingRequests.set(typed.payload.id, {
+                    ...cur,
+                    request: { ...cur.request, status: "resolved", resolvedAt: now },
+                  });
+                }
+              }
+            }
+            return input.events;
+          });
+        },
+      } as unknown as EventSink.EventSinkV2["Service"]);
+      let nextEventSeq = 1;
+      const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+        allocate: {
+          event: () => Effect.sync(() => EventId.make(`evt:conn-approval:${nextEventSeq++}`)),
+        },
+      } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+      const mockApprovalsLayer = Layer.succeed(
+        ContainerApprovals.ContainerApprovals,
+        ContainerApprovals.ContainerApprovals.of({
+          requestSite: () => Effect.succeed({ status: "refused" as const, message: "unused" }),
+          requestFolder: () => Effect.succeed({ status: "refused" as const, message: "unused" }),
+          requestConnection: () =>
+            Effect.succeed({ status: "refused" as const, message: "unused" }),
+          cancelForThread: () => Effect.void,
+          notifySettled: (requestId, outcome) =>
+            Effect.sync(() => {
+              notified.push({ requestId, outcome });
+            }),
+        }),
+      );
+
+      const { layer } = makeHarness({
+        extraLayers: Layer.mergeAll(
+          mockProjectionLayer,
+          mockEventSinkLayer,
+          mockIdLayer,
+          mockApprovalsLayer,
+        ),
+      });
+
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId,
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-conn-comp",
+        });
+
+        const unregister = reconciler.registerConnectionApprovalHandler?.({
+          prepare: (req) =>
+            Effect.sync(() => {
+              trace.push(`prepare:${req.requestId}`);
+              return {
+                requestId: req.requestId,
+                threadId: req.threadId,
+                answer: req.answer,
+                grantRow: null,
+                denialWindowCutoffIso: null,
+              };
+            }),
+          commit: (prepared) =>
+            Effect.sync(() => {
+              trace.push(`commit:${prepared.requestId}`);
+              return { grantId: `grant:${prepared.requestId}` };
+            }),
+          compensate: ({ requestId, grantId }) =>
+            Effect.sync(() => {
+              trace.push(`compensate:${requestId}:${grantId}`);
+            }),
+          onSettled: ({ requestId, grantId }) =>
+            Effect.sync(() => {
+              trace.push(`settled:${requestId}:${grantId}`);
+            }),
+        });
+        expect(unregister).toBeDefined();
+
+        // 1. When EventSink settlement fails, the committed grant is compensated, onSettled does
+        // NOT fire, and the pending approval waiter is left live/retryable (not cancelled).
+        const failExit = yield* Effect.exit(
+          reconciler.answerApproval({
+            threadId,
+            requestId: failReqId,
+            answer: "allowThread",
+          }),
+        );
+        expect(Exit.isFailure(failExit)).toBe(true);
+        expect(trace).toEqual([
+          `prepare:${failReqId}`,
+          `commit:${failReqId}`,
+          `compensate:${failReqId}:grant:${failReqId}`,
+        ]);
+        expect(notified).toEqual([]);
+
+        // 2. When EventSink settlement succeeds, no compensation runs, onSettled wakes reconcile
+        // AFTER settlement, and waiters wake with allowThread.
+        failSink = false;
+        trace.length = 0;
+        notified.length = 0;
+        yield* reconciler.answerApproval({
+          threadId,
+          requestId: okReqId,
+          answer: "allowThread",
+        });
+        expect(trace).toEqual([
+          `prepare:${okReqId}`,
+          `commit:${okReqId}`,
+          `settled:${okReqId}:grant:${okReqId}`,
+        ]);
+        expect(notified).toEqual([{ requestId: okReqId, outcome: "allowThread" }]);
+        unregister?.();
+      }).pipe(Effect.provide(layer));
     },
   );
 });

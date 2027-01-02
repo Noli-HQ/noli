@@ -125,6 +125,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import { assertRemoteConfinedChildAccess } from "../containers/ContainerConfinementPolicy.ts";
 import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -1921,6 +1922,16 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} was not found.`,
       );
     }
+    yield* assertRemoteConfinedChildAccess(scope.remoteConfinedPrincipal, shell).pipe(
+      Effect.mapError(
+        () =>
+          // oxlint-disable-next-line noli/require-error-cause -- uniform thread_not_found avoids Host thread existence oracle (§7.6)
+          new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: `Thread ${threadId} was not found.`,
+          }),
+      ),
+    );
     return yield* threadManagement
       .getProjectThreadRecords(
         { projectId: shell.projectId, threadId },
@@ -2033,6 +2044,16 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} is no longer available.`,
       );
     }
+    yield* assertRemoteConfinedChildAccess(scope.remoteConfinedPrincipal, shell).pipe(
+      Effect.mapError(
+        () =>
+          // oxlint-disable-next-line noli/require-error-cause -- uniform thread_not_found avoids Host thread existence oracle (§7.6)
+          new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: `Thread ${threadId} is no longer available.`,
+          }),
+      ),
+    );
     const input = { projectId: shell.projectId, threadId: shell.id };
     // Acknowledging a caller's child-task result matches it against every run and transfer.
     if (

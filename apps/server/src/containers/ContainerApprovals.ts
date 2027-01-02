@@ -40,6 +40,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import { CONTAINER_CONNECTION_REQUEST_PREFIX } from "../orchestration-v2/containerApprovalsWire.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -283,6 +284,15 @@ export class ContainerApprovals extends Context.Service<
       readonly mode: ContainerGrantMode;
       readonly reason: string;
     }) => Effect.Effect<ContainerRequestOutcome>;
+    /** Requests a directional container-to-container connection through the unified approval pipeline. */
+    readonly requestConnection?: (input: {
+      readonly threadId: ThreadId;
+      readonly target: string;
+      readonly detail: Extract<ContainerApprovalDetail, { readonly _tag: "connection" }>;
+      readonly prompt: string;
+      readonly reason: string;
+      readonly wait?: boolean | undefined;
+    }) => Effect.Effect<ContainerRequestOutcome>;
     /** Cancels every open container approval for a thread (archive, delete, clearHome). */
     readonly cancelForThread: (threadId: ThreadId) => Effect.Effect<void>;
     /** Wakes any in-flight MCP request waiting on `requestId` after reconciler settles it. */
@@ -347,7 +357,9 @@ const make = Effect.gen(function* () {
     readonly prompt: string;
     readonly reason: string;
   }) {
-    const uuid = input.requestId.replace(/^runtime-request:container:/, "");
+    const uuid = input.requestId
+      .replace(/^runtime-request:container:connection:/, "")
+      .replace(/^runtime-request:container:/, "");
     const nodeId = NodeId.make(`node:runtime-request:container:${uuid}`);
     const runId = yield* latestRunId(input.threadId);
     const now = yield* DateTime.now;
@@ -487,12 +499,14 @@ const make = Effect.gen(function* () {
   const enqueueAndWait = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly projectId: ProjectId;
-    readonly kind: "site" | "folder";
+    readonly kind: ContainerStore.ContainerApprovalKind;
     readonly target: string;
     readonly mode: ContainerGrantMode | null;
     readonly reason: string;
     readonly prompt: string;
     readonly detail: ContainerApprovalDetail;
+    readonly requestIdPrefix?: string | undefined;
+    readonly wait?: boolean | undefined;
   }): Effect.fn.Return<ContainerRequestOutcome> {
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
@@ -523,7 +537,9 @@ const make = Effect.gen(function* () {
     }
 
     const uuid = NodeCrypto.randomUUID();
-    const requestId = RuntimeRequestId.make(`runtime-request:container:${uuid}`);
+    const requestId = RuntimeRequestId.make(
+      `${input.requestIdPrefix ?? "runtime-request:container:"}${uuid}`,
+    );
     const expiresAt = DateTime.formatIso(
       DateTime.addDuration(now, Duration.millis(CONTAINER_APPROVAL_TTL_MS)),
     );
@@ -593,6 +609,15 @@ const make = Effect.gen(function* () {
       return {
         status: "refused",
         message: `Could not display the container access request for ${input.target} in this thread.`,
+      };
+    }
+
+    if (input.wait === false) {
+      waiters.delete(requestId);
+      return {
+        status: "pending",
+        requestId,
+        message: `Waiting for approval on ${input.target}.`,
       };
     }
 
@@ -802,6 +827,30 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const requestConnection: NonNullable<ContainerApprovals["Service"]["requestConnection"]> =
+    Effect.fn("ContainerApprovals.requestConnection")(function* (input) {
+      const record = yield* store.get(input.threadId).pipe(Effect.orElseSucceed(() => null));
+      if (record === null || record.executionTarget !== "container") {
+        return {
+          status: "refused",
+          message:
+            "Container connection requests are only available for confined container threads.",
+        };
+      }
+      return yield* enqueueAndWait({
+        threadId: input.threadId,
+        projectId: record.projectId,
+        kind: "connection",
+        target: input.target,
+        mode: null,
+        reason: input.reason.trim() || input.prompt,
+        prompt: input.prompt,
+        detail: input.detail,
+        requestIdPrefix: CONTAINER_CONNECTION_REQUEST_PREFIX,
+        wait: input.wait,
+      });
+    });
+
   const cancelForThread: ContainerApprovals["Service"]["cancelForThread"] = Effect.fn(
     "ContainerApprovals.cancelForThread",
   )(function* (threadId) {
@@ -834,6 +883,7 @@ const make = Effect.gen(function* () {
   return ContainerApprovals.of({
     requestSite,
     requestFolder,
+    requestConnection,
     cancelForThread,
     notifySettled,
   });

@@ -21,7 +21,11 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@noli/provider-core/server/mcpSession";
 import { formatThreadLink } from "@noli/shared/threadLinks";
-import { CONTAINER_CONFINEMENT_HEADER } from "../containers/ContainerConfinementPolicy.ts";
+import {
+  CONTAINER_CONFINEMENT_ENFORCED_HEADER,
+  CONTAINER_CONFINEMENT_HEADER,
+  type RemoteConfinedPrincipal,
+} from "../containers/ContainerConfinementPolicy.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -62,6 +66,12 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`Noli-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+  /** Verified Mesh controller bound to a Mesh peer-link session. */
+  readonly meshControllerId?: string | undefined;
+  /** Verified Mesh pairing generation bound to a Mesh peer-link session. */
+  readonly meshGeneration?: string | undefined;
+  /** Paired remote environment ID bound to the peer-link session when known. */
+  readonly peerEnvironmentId?: EnvironmentId | undefined;
 }
 
 /**
@@ -97,6 +107,11 @@ export const LINK_LABEL_HEADER = "noli-link-label";
 
 /** Monotonic confinement marker propagated across peer links (`noli-confinement: container`). */
 export const CONFINEMENT_HEADER = CONTAINER_CONFINEMENT_HEADER;
+
+/** Receiver-echoed confinement confirmation (`noli-confinement-enforced: container`). */
+export const CONFINEMENT_ENFORCED_HEADER = CONTAINER_CONFINEMENT_ENFORCED_HEADER;
+
+export type McpRemoteConfinedPrincipal = RemoteConfinedPrincipal;
 
 export interface ClientModes {
   readonly runtimeMode: RuntimeMode;
@@ -192,6 +207,11 @@ export interface McpInvocationScope {
    * Default-denies host-affecting MCP tools even when `runtimeMode` is `full-access`.
    */
   readonly confinement?: ContainerConfinement | undefined;
+  /**
+   * Authenticated remote confined principal for linked OAuth clients arriving over a verified
+   * Noli Mesh peer link with `Noli-Confinement: container` (§7.6).
+   */
+  readonly remoteConfinedPrincipal?: RemoteConfinedPrincipal | undefined;
 }
 
 /** The thread whose agent is calling: one here, or a linked environment's calling through its link. */
@@ -253,7 +273,7 @@ export const hiddenWithoutBackgroundWait = (): boolean => {
 export const hiddenFromThreads = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope?.thread === undefined;
+  return scope?.thread === undefined && scope?.confinement !== "container";
 };
 
 /**
@@ -284,7 +304,12 @@ export const hiddenWhileThreadGroupsOff = (): boolean => {
 export const hiddenUnlessWorkflowEvents = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope !== undefined && scope.thread === undefined && scope.workflows === true;
+  return (
+    scope !== undefined &&
+    scope.thread === undefined &&
+    scope.confinement !== "container" &&
+    scope.workflows === true
+  );
 };
 
 /** `McpSchema.EnabledWhen` for tools that act on the thread's forge, hidden where it has none. */

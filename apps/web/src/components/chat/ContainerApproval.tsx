@@ -45,8 +45,18 @@ export function ContainerApprovalReadOnlyNotice() {
   );
 }
 
+function formatConnectionTtl(ttlMs: number): string {
+  const totalMinutes = Math.max(1, Math.round(ttlMs / 60_000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0 && minutes > 0) return `${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h`;
+  return `${minutes}m`;
+}
+
 /**
- * What a Container approval asks: a site egress request or a host folder share request.
+ * What a Container approval asks: a site egress request, a host folder share request, or a
+ * container-to-container connection request.
  */
 export function ContainerApprovalQuestion({
   detail,
@@ -85,6 +95,58 @@ export function ContainerApprovalQuestion({
           </Fact>
           <Fact label={gt({ context: "Container approval fact: when a grant stops" })`ends`}>
             <T>When you revoke it in the Container tab.</T>
+          </Fact>
+        </Facts>
+      </div>
+    );
+  }
+
+  if (detail._tag === "connection") {
+    const targetName = detail.targetThreadTitle?.trim() || detail.targetThreadId;
+    const duration = formatConnectionTtl(detail.ttlMs);
+    return (
+      <div className="flex min-w-0 flex-col gap-2.5">
+        <Headline>
+          <T>
+            Let this container connect to{" "}
+            <Var>
+              <code dir="ltr" className="font-chrome text-sm">
+                <Exact text={targetName} />
+              </code>
+            </Var>
+            ?
+          </T>
+        </Headline>
+        <Facts>
+          <Fact label={gt({ context: "Container approval fact: target container" })`target`}>
+            <code dir="ltr" className="font-chrome text-xs">
+              <Exact text={targetName} />
+            </code>
+            {detail.direction === "outbound" && detail.targetEnvironmentLabel !== undefined ? (
+              <span className="block text-muted-foreground">
+                <T>
+                  on{" "}
+                  <bdi>
+                    <Var>{detail.targetEnvironmentLabel}</Var>
+                  </bdi>
+                </T>
+              </span>
+            ) : null}
+          </Fact>
+          <Fact label={gt({ context: "Container approval fact: TCP port number" })`port`}>
+            <code dir="ltr" className="font-chrome text-xs">
+              <Exact text={String(detail.targetPort)} />
+            </code>
+          </Fact>
+          <Fact
+            label={gt({ context: "Container approval fact: temporary grant duration" })`duration`}
+          >
+            <code dir="ltr" className="font-chrome text-xs">
+              <Exact text={duration} />
+            </code>
+          </Fact>
+          <Fact label={gt({ context: "Container approval fact: when a grant stops" })`ends`}>
+            <T>When the lease expires, you revoke it, or either container restarts.</T>
           </Fact>
         </Facts>
       </div>

@@ -69,6 +69,7 @@ const toStatus = (
   status: MeshControl.HelperStatus,
   coreVersion: string | null = null,
 ): MeshStatus => {
+  const ipc10 = MeshControl.isHelperIpc10(status);
   const ipc9 = MeshControl.isHelperIpc9(status);
   return {
     available: true,
@@ -108,7 +109,7 @@ const toStatus = (
       expiresMs: pairing.expires_ms,
       error: pairing.error,
     })),
-    ipcVersion: ipc9 ? 9 : 8,
+    ipcVersion: ipc10 ? 10 : ipc9 ? 9 : 8,
     ...(coreVersion === null ? {} : { coreVersion }),
     ...(status.tailscale === undefined
       ? {}

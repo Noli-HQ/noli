@@ -16,6 +16,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import { assertPeerSupportsConfinement } from "../containers/ContainerConfinementPolicy.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -121,6 +122,14 @@ class PeerGatewayError extends Schema.TaggedError<PeerGatewayError>()("PeerGatew
   toolRequestSent: Schema.Boolean,
 }) {}
 
+/** Confined-only refusal that must not pollute the shared peer link's `last_error`. */
+class ConfinedCallRefused extends Schema.TaggedError<ConfinedCallRefused>()("ConfinedCallRefused", {
+  message: Schema.String,
+}) {}
+
+const MAX_CACHED_SESSIONS = 256;
+const encodeSessionKey = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 /** A peer link problem, as the agent that asked hears it. */
 export const fromLinkError = (error: PeerLinkError) =>
   error.reason === "unreachable"
@@ -152,6 +161,21 @@ const responseJson = (contentType: string | undefined, text: string) =>
         .join("")
     : text;
 
+/** Verifies the receiver echoed `Noli-Confinement-Enforced: container` on every confined response. */
+const assertConfinementEcho = (
+  confinement: ContainerConfinement | undefined,
+  headers: Readonly<Record<string, string>>,
+  phase: "initialize" | "notifications/initialized" | "tools/call",
+): Effect.Effect<void, ConfinedCallRefused> =>
+  confinement === "container" &&
+  headers[McpInvocationContext.CONFINEMENT_ENFORCED_HEADER] !== "container"
+    ? Effect.fail(
+        new ConfinedCallRefused({
+          message: `The linked environment did not confirm container confinement (${McpInvocationContext.CONFINEMENT_ENFORCED_HEADER}: container) during ${phase}, so this confined call was refused.`,
+        }),
+      )
+    : Effect.void;
+
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const httpClient = yield* HttpClient.HttpClient;
@@ -159,6 +183,17 @@ const make = Effect.gen(function* () {
   // One MCP session per peer and address, reused across calls. The peer keeps
   // sessions in memory, so a restart there answers 404 and we start a new one.
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+  const cacheSession = (key: string, value: string) =>
+    Ref.update(sessions, (current) => {
+      const next = new Map(current);
+      next.delete(key);
+      if (next.size >= MAX_CACHED_SESSIONS) {
+        const oldest = next.keys().next().value;
+        if (oldest !== undefined) next.delete(oldest);
+      }
+      next.set(key, value);
+      return next;
+    });
 
   const post = (url: string, token: string, body: unknown, headers: Record<string, string>) =>
     httpClient.execute(
@@ -194,7 +229,8 @@ const make = Effect.gen(function* () {
   const openSession = Effect.fn("PeerMcpClient.openSession")(
     function* (
       { link, url, token }: PeerLinks.ResolvedPeerLink,
-      limitHeader: Record<string, string>,
+      initHeaders: Record<string, string>,
+      confinement: ContainerConfinement | undefined,
     ) {
       const initialized = yield* post(
         url,
@@ -209,10 +245,20 @@ const make = Effect.gen(function* () {
             clientInfo: { name: "noli-peer", version: "1" },
           },
         },
-        limitHeader,
+        initHeaders,
       );
       const sessionId = initialized.headers["mcp-session-id"];
-      if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
+      if (initialized.status === 403) {
+        if (confinement === "container") {
+          const text = yield* initialized.text.pipe(Effect.orElseSucceed(() => ""));
+          if (!text.includes("linked_environments_off")) {
+            return yield* new ConfinedCallRefused({
+              message: "The linked environment refused confined remote execution.",
+            });
+          }
+        }
+        return yield* linkedEnvironmentsOffThere;
+      }
       if (initialized.status >= 500) {
         return yield* new PeerGatewayError({ status: initialized.status, toolRequestSent: false });
       }
@@ -225,16 +271,42 @@ const make = Effect.gen(function* () {
               : `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
         });
       }
+      yield* assertConfinementEcho(confinement, initialized.headers, "initialize");
       yield* recordLinkExpiry(link, initialized.headers);
       const notified = yield* post(
         url,
         token,
         { jsonrpc: "2.0", method: "notifications/initialized" },
-        { ...limitHeader, "mcp-session-id": sessionId, "mcp-protocol-version": PROTOCOL_VERSION },
+        { ...initHeaders, "mcp-session-id": sessionId, "mcp-protocol-version": PROTOCOL_VERSION },
       );
+      if (notified.status === 401) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+        });
+      }
+      if (notified.status === 403) {
+        if (confinement === "container") {
+          const text = yield* notified.text.pipe(Effect.orElseSucceed(() => ""));
+          if (!text.includes("linked_environments_off")) {
+            return yield* new ConfinedCallRefused({
+              message: "The linked environment refused confined remote execution.",
+            });
+          }
+        }
+        return yield* linkedEnvironmentsOffThere;
+      }
       if (notified.status >= 500) {
         return yield* new PeerGatewayError({ status: notified.status, toolRequestSent: false });
       }
+      if (notified.status !== 200 && notified.status !== 202) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `The linked environment refused MCP initialization confirmation (HTTP ${notified.status}).`,
+        });
+      }
+      yield* assertConfinementEcho(confinement, notified.headers, "notifications/initialized");
       return sessionId;
     },
     // Only the handshake is bounded: a forwarded tool call may wait for minutes.
@@ -250,7 +322,22 @@ const make = Effect.gen(function* () {
 
   const call: PeerMcpClient["Service"]["call"] = Effect.fn("PeerMcpClient.call")(
     function* (input) {
-      const resolved = yield* links.resolve(input.environmentId);
+      const resolved = yield* links.resolve(
+        input.environmentId,
+        input.confinement === "container" ? { requireMesh: true } : undefined,
+      );
+      if (input.confinement === "container") {
+        yield* assertPeerSupportsConfinement(
+          input.confinement,
+          resolved.capabilities.containerConfinement === true,
+          resolved.mesh === true,
+        ).pipe(Effect.mapError((err) => new ConfinedCallRefused({ message: err.message })));
+        if (input.sender === undefined) {
+          return yield* new ConfinedCallRefused({
+            message: "Confined remote calls require an authenticated parent thread context.",
+          });
+        }
+      }
       const limitHeader = {
         [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
         ...(input.confinement === undefined
@@ -277,7 +364,25 @@ const make = Effect.gen(function* () {
           `${PeerLinks.LINK_CLIENT_NAME_PREFIX}${(yield* environment.getDescriptor).label}`.toWellFormed(),
         ),
       };
-      const sessionKey = `${input.environmentId} ${resolved.url}`;
+      const initHeaders =
+        input.confinement === "container"
+          ? { ...limitHeader, ...senderHeader, ...labelHeader }
+          : limitHeader;
+      // Confined sessions are strictly partitioned by link session, address, mode ceiling,
+      // confinement, and parent execution identity (§7.6) and never shared with unconfined traffic.
+      const sessionKey =
+        input.confinement === undefined
+          ? encodeSessionKey([input.environmentId, resolved.linkSessionId ?? "", resolved.url])
+          : encodeSessionKey([
+              input.environmentId,
+              resolved.linkSessionId ?? "",
+              resolved.url,
+              input.confinement,
+              input.limits.runtimeMode,
+              input.limits.interactionMode,
+              input.sender?.environmentId ?? "",
+              input.sender?.threadId ?? "",
+            ]);
       const callOnce = (sessionId: string) =>
         post(
           resolved.url,
@@ -300,15 +405,15 @@ const make = Effect.gen(function* () {
           },
         );
       const existing = (yield* Ref.get(sessions)).get(sessionKey);
-      const sessionId = existing ?? (yield* openSession(resolved, limitHeader));
+      const sessionId = existing ?? (yield* openSession(resolved, initHeaders, input.confinement));
       // The initialized session outlives a tool request, including a long wait or cancellation.
       if (existing === undefined) {
-        yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
+        yield* cacheSession(sessionKey, sessionId);
       }
       let response = yield* callOnce(sessionId);
       if (response.status === 404) {
-        const renewed = yield* openSession(resolved, limitHeader);
-        yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
+        const renewed = yield* openSession(resolved, initHeaders, input.confinement);
+        yield* cacheSession(sessionKey, renewed);
         response = yield* callOnce(renewed);
       }
       if (response.status === 401) {
@@ -318,7 +423,17 @@ const make = Effect.gen(function* () {
             "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
         });
       }
-      if (response.status === 403) return yield* linkedEnvironmentsOffThere;
+      if (response.status === 403) {
+        if (input.confinement === "container") {
+          const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+          if (!text.includes("linked_environments_off")) {
+            return yield* new ConfinedCallRefused({
+              message: "The linked environment refused confined remote execution.",
+            });
+          }
+        }
+        return yield* linkedEnvironmentsOffThere;
+      }
       if (response.status >= 500) {
         return yield* new PeerGatewayError({ status: response.status, toolRequestSent: true });
       }
@@ -328,6 +443,7 @@ const make = Effect.gen(function* () {
           message: `The linked environment answered HTTP ${response.status}.`,
         });
       }
+      yield* assertConfinementEcho(input.confinement, response.headers, "tools/call");
       yield* recordLinkExpiry(resolved.link, response.headers);
       const body = yield* decodeToolCallResponse(
         responseJson(response.headers["content-type"], yield* response.text),
@@ -387,16 +503,24 @@ const make = Effect.gen(function* () {
         Effect.tapError((error) =>
           // Listing checks again whether the peer answers, so a stored
           // "did not answer" would only outlast the peer waking up.
+          // Confined-only refusals do not mean the shared peer link itself is broken.
           error._tag === "HttpClientError" ||
           error._tag === "PeerSessionNotStarted" ||
           error._tag === "PeerGatewayError" ||
-          (error._tag === "PeerLinkError" && error.reason === "unreachable")
+          error._tag === "ConfinedCallRefused" ||
+          (error._tag === "PeerLinkError" &&
+            (error.reason === "unreachable" ||
+              (input.confinement === "container" && error.reason === "incompatible")))
             ? Effect.void
             : links.recordOutcome(input.environmentId, { error: error.message }),
         ),
         // A refusal is still an answer: the link works, so only this call fails.
         Effect.tap(() => links.recordOutcome(input.environmentId, { error: null })),
         Effect.catchTags({
+          ConfinedCallRefused: (error) =>
+            Effect.fail(
+              new OrchestratorMcpFailure({ code: "capability_denied", message: error.message }),
+            ),
           PeerLinkError: (error) => Effect.fail(fromLinkError(error)),
           PeerSessionNotStarted: () => Effect.fail(transportFailure.sessionNotStarted),
           PeerGatewayError: (error) =>

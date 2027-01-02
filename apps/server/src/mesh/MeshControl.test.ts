@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -723,3 +724,274 @@ it("IPC 9 delta folding keys peers by instance_id, preserves tailscale/lan, and 
     MeshControl.isUnsupportedControlError(MeshControl.helperRefusal("invalid control request")),
   ).toBe(true);
 });
+
+it("validates IPC 10 discovery headers, thread IDs with %, reserved ports, 24h ceiling, and IPC 9 gating", () => {
+  expect(
+    MeshControl.parseDiscoveryContainerCapabilities({
+      "Noli-C2C": "1",
+      "Noli-Container-SSH": "1",
+    }),
+  ).toEqual({ c2c: true, containerSsh: true });
+  expect(
+    MeshControl.parseDiscoveryContainerCapabilities({
+      "noli-c2c": "0",
+      "noli-container-ssh": "bogus",
+    }),
+  ).toEqual({ c2c: false, containerSsh: false });
+
+  expect(MeshControl.isHelperIpc10({ desktop_ipc: 9 })).toBe(false);
+  expect(MeshControl.isHelperIpc10({ desktop_ipc: 10 })).toBe(true);
+  expect(MeshControl.helperSupportsC2c({ desktop_ipc: 9, c2c_api: 1 })).toBe(false);
+  expect(MeshControl.helperSupportsC2c({ desktop_ipc: 10, c2c_api: 1 })).toBe(true);
+  expect(MeshControl.helperSupportsContainerSsh({ desktop_ipc: 10, container_ssh_api: 0 })).toBe(
+    false,
+  );
+  expect(MeshControl.helperSupportsContainerSsh({ desktop_ipc: 10, container_ssh_api: 1 })).toBe(
+    true,
+  );
+
+  // Thread IDs may contain `%` and `:` (real Noli thread IDs) while rejecting control bytes.
+  expect(MeshControl.validateContainerThreadId("thread:delegated-task:foo%3Abar")).toBeNull();
+  expect(MeshControl.validateContainerThreadId("")).not.toBeNull();
+  expect(MeshControl.validateContainerThreadId("bad\nthread")).not.toBeNull();
+
+  // Reserved infrastructure ports are always refused.
+  for (const port of [0, 4096, 18080, 18081, 18082, 65536]) {
+    expect(MeshControl.validateContainerPort(port)).not.toBeNull();
+  }
+  expect(MeshControl.validateContainerPort(8080)).toBeNull();
+
+  // Hard 24h ceiling: reject over-limit instead of clamping.
+  const baseMs = 1_800_000_000_000;
+  expect(MeshControl.validateContainerLease(baseMs, baseMs)).not.toBeNull();
+  expect(
+    MeshControl.validateContainerLease(baseMs + MeshControl.MESH_CONTAINER_LEASE_MAX_MS, baseMs),
+  ).toBeNull();
+  expect(
+    MeshControl.validateContainerLease(
+      baseMs + MeshControl.MESH_CONTAINER_LEASE_MAX_MS + 1,
+      baseMs,
+    ),
+  ).not.toBeNull();
+
+  // 24-hex lowercase container thread slug is deterministic.
+  const slug = MeshControl.deriveContainerThreadSlug("thread:delegated-task:foo%3Abar");
+  expect(slug).toMatch(MeshControl.CONTAINER_THREAD_SLUG_RE);
+  expect(MeshControl.deriveContainerThreadSlug("thread:delegated-task:foo%3Abar")).toBe(slug);
+});
+
+it.live(
+  "negotiates IPC 10 container_capabilities, ssh_info self, and ssh_container_dial with exact payload.target_slug wire format",
+  () =>
+    withHelper(
+      (request) => {
+        if (request.op === "status") {
+          return { ...STATUS, ipc_version: 10 };
+        }
+        if (request.op === "container_capabilities") {
+          return {
+            desktop_ipc: 10,
+            c2c_api: 1,
+            container_ssh_api: 1,
+            broker_ready: true,
+          };
+        }
+        if (request.op === "ssh_info" && request.instance_id === STATUS.instance_id) {
+          return { host_key: "ssh-ed25519 AAAAselfkey" };
+        }
+        if (request.op === "ssh_container_dial") {
+          const keys = Object.keys(request).toSorted();
+          const payload = request.payload as Record<string, unknown> | undefined;
+          if (
+            keys.join(",") !== "instance_id,op,payload" ||
+            payload === undefined ||
+            Object.keys(payload).join(",") !== "target_slug"
+          ) {
+            return new Refusal("invalid ssh_container_dial payload shape");
+          }
+          return {
+            instance_id: request.instance_id,
+            target_slug: payload.target_slug,
+            container_ssh_api: 1,
+          };
+        }
+        return new Refusal("unexpected op");
+      },
+      (control, sent) =>
+        Effect.gen(function* () {
+          const caps = yield* control.containerCapabilities!();
+          expect(caps).toEqual({
+            desktop_ipc: 10,
+            c2c_api: 1,
+            container_ssh_api: 1,
+            broker_ready: true,
+          });
+
+          const selfKey = yield* control.sshInfoSelf!();
+          expect(selfKey).toEqual({
+            instanceId: STATUS.instance_id,
+            hostKey: "ssh-ed25519 AAAAselfkey",
+          });
+
+          // Malformed slug fails closed before hitting the socket.
+          const badSlug = yield* Effect.exit(
+            control.sshContainerDial!({ instanceId: "inst-a", threadSlug: "not-24-hex" }),
+          );
+          expect(Exit.isFailure(badSlug)).toBe(true);
+
+          const slug = MeshControl.deriveContainerThreadSlug("thread:container-1");
+          const dialed = yield* control.sshContainerDial!({
+            instanceId: "inst-a",
+            threadSlug: slug,
+          });
+          expect(dialed.instanceId).toBe("inst-a");
+          expect(dialed.targetSlug).toBe(slug);
+          expect(dialed.containerSshApi).toBe(1);
+          dialed.socket.destroy();
+
+          expect(sent.map((entry) => entry.op)).toEqual([
+            "status",
+            "container_capabilities",
+            "status",
+            "ssh_info",
+            "ssh_container_dial",
+          ]);
+        }),
+    ),
+);
+
+it.live("sends zero IPC 10 ops to an IPC 9 helper and fails closed locally", () =>
+  withHelper(
+    (request) => {
+      if (request.op === "status") {
+        return { ...STATUS, ipc_version: 9 };
+      }
+      return new Refusal(`IPC 10 op ${String(request.op)} should never be sent to IPC 9 helper`);
+    },
+    (control, sent) =>
+      Effect.gen(function* () {
+        const slug = MeshControl.deriveContainerThreadSlug("thread:ipc9");
+        expect(Exit.isFailure(yield* Effect.exit(control.containerCapabilities!()))).toBe(true);
+        expect(
+          Exit.isFailure(yield* Effect.exit(Effect.scoped(control.openContainerPolicy!()))),
+        ).toBe(true);
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              control.sshContainerDial!({ instanceId: "inst-a", threadSlug: slug }),
+            ),
+          ),
+        ).toBe(true);
+        expect(Exit.isFailure(yield* Effect.exit(control.sshInfoSelf!()))).toBe(true);
+        // Only the initial status probe was sent; zero IPC 10 frames reached the IPC 9 helper.
+        expect(sent.map((entry) => entry.op)).toEqual(["status"]);
+      }),
+  ),
+);
+
+it.live(
+  "runs single-owner container_policy NDJSON mutations and delivers coalesced grant_state events",
+  () => {
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    const grantId = "a".repeat(64);
+    return withRawHelper(
+      (socket) => {
+        let buffer = "";
+        socket.on("data", (chunk) => {
+          buffer += chunk.toString("utf8");
+          let newline = buffer.indexOf("\n");
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            receivedFrames.push(msg);
+            if (msg.op === "status") {
+              socket.end(
+                `${JSON.stringify({ ok: true, value: { ...STATUS, ipc_version: 10 } })}\n`,
+              );
+            } else if (msg.op === "container_policy") {
+              socket.write(`${JSON.stringify({ ok: true, value: { policy_epoch: 7 } })}\n`);
+            } else if (msg.op === "broker_state") {
+              socket.write(
+                `${JSON.stringify({ ok: true, value: { seq: msg.seq, state: "ok" } })}\n`,
+              );
+            } else if (msg.op === "c2c_register") {
+              socket.write(
+                `${JSON.stringify({ ok: true, value: { seq: msg.seq, state: "registered" } })}\n`,
+              );
+              // Push an async Mesh -> Node grant_state event on the same policy stream.
+              socket.write(
+                `${JSON.stringify({
+                  event: "grant_state",
+                  policy_epoch: 7,
+                  grant_id: grantId,
+                  state: "attached",
+                  reason: "ready",
+                })}\n`,
+              );
+            } else if (msg.op === "grant_renew" || msg.op === "grant_revoke") {
+              socket.write(
+                `${JSON.stringify({ ok: true, value: { seq: msg.seq, state: "ok" } })}\n`,
+              );
+            }
+            newline = buffer.indexOf("\n");
+          }
+        });
+      },
+      (control) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const expiresAtMs = (yield* Clock.currentTimeMillis) + 3_600_000;
+            const session = yield* control.openContainerPolicy!();
+            expect(session.policyEpoch).toBe(7);
+
+            yield* session.brokerState({
+              ready: true,
+              meshBrokerApi: 1,
+              c2c: true,
+              containerSsh: false,
+            });
+            yield* session.c2cRegister({
+              direction: "outbound",
+              targetPeerId: "peer-b",
+              sourceGeneration: 1,
+              grant: {
+                grantId,
+                sourcePeerId: "peer-a",
+                sourceThreadId: "t-src",
+                targetThreadId: "t-dst",
+                targetPort: 8080,
+                expiresAtMs,
+              },
+            });
+            const c2cFrame = receivedFrames.find((frame) => frame.op === "c2c_register");
+            expect(c2cFrame).toBeDefined();
+            expect(Object.hasOwn(c2cFrame!, "target_generation")).toBe(false);
+            expect(c2cFrame?.source_generation).toBe(1);
+
+            const firstEvent = yield* session.events.pipe(Stream.take(1), Stream.runCollect);
+            expect([...firstEvent]).toEqual([
+              {
+                event: "grant_state",
+                policy_epoch: 7,
+                grant_id: grantId,
+                state: "attached",
+                reason: "ready",
+              },
+            ]);
+
+            yield* session.grantRenew({ grantId, expiresAtMs: expiresAtMs + 60_000 });
+            yield* session.grantRevoke({ grantId });
+            expect(receivedFrames.map((frame) => frame.op)).toEqual([
+              "status",
+              "container_policy",
+              "broker_state",
+              "c2c_register",
+              "grant_renew",
+              "grant_revoke",
+            ]);
+          }),
+        ),
+    );
+  },
+);

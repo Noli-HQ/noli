@@ -7,6 +7,7 @@ import {
   type EnvironmentId,
   type RunId,
 } from "@noli/contracts/baseSchemas";
+import { ContainerConfinementError } from "@noli/contracts/containers";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
 import {
   linkOriginIsFenced,
@@ -16,6 +17,7 @@ import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@noli/contracts/project";
 import type { ServerProvider } from "@noli/contracts/server";
 import * as ConfinedWorkspaces from "../../../containers/ConfinedWorkspaces.ts";
+import { assertRemoteConfinedChildAccess } from "../../../containers/ContainerConfinementPolicy.ts";
 import { NOLI_PROJECT_FILE_NAME } from "@noli/contracts/noliProjectFile";
 import type { TaskFolderError } from "@noli/contracts/workspaceFolders";
 import type * as Tool from "effect/ai/Tool";
@@ -72,6 +74,7 @@ import { ThreadToolkit } from "../thread/tools.ts";
 import { type ProjectListRow, ProjectToolkit } from "./tools.ts";
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
+const isContainerConfinementError = Schema.is(ContainerConfinementError);
 
 function projectFailure(error: Project.ProjectServiceError) {
   if (error._tag === "ProjectOperationError") return unavailable();
@@ -371,6 +374,50 @@ const launchesThread = McpToolAccess.startsThreads(
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const context = yield* readCaller();
       const { caller } = context;
+      const isConfined =
+        scope.confinement === "container" || scope.remoteConfinedPrincipal !== undefined;
+      if (isConfined) {
+        if (input.scratch === true) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Confined remote delegation requires an explicit target projectId.",
+          });
+        }
+        if (input.reviewPullRequest !== undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Confined delegations cannot launch pull-request review threads.",
+          });
+        }
+        if (input.workflowRun !== undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Confined delegations cannot bind launched threads to workflow runs.",
+          });
+        }
+        if (
+          input.workspaceStrategy?.type === "root" ||
+          input.workspaceStrategy?.type === "existing_worktree"
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              'Confined remote delegation requires an isolated container workspace; workspaceStrategy "root" and "existing_worktree" are refused.',
+          });
+        }
+        if (
+          scope.remoteConfinedPrincipal !== undefined &&
+          input.delegatedFrom !== undefined &&
+          (input.delegatedFrom.environmentId !==
+            scope.remoteConfinedPrincipal.parentEnvironmentId ||
+            input.delegatedFrom.threadId !== scope.remoteConfinedPrincipal.parentThreadId)
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "delegatedFrom must match the authenticated remote confined parent identity.",
+          });
+        }
+      }
       if (input.reviewPullRequest !== undefined && !scope.capabilities.has("pull-requests")) {
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
@@ -456,6 +503,9 @@ const launchesThread = McpToolAccess.startsThreads(
       const launchedModel =
         launched === null || launched.deletedAt !== null ? undefined : launched.modelSelection;
       const replaying = launchedModel !== undefined;
+      if (replaying && launched !== null) {
+        yield* assertRemoteConfinedChildAccess(scope.remoteConfinedPrincipal, launched);
+      }
       if (launched !== null && replaying && launched.projectId !== projectId)
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -480,24 +530,28 @@ const launchesThread = McpToolAccess.startsThreads(
                 }),
               ),
             );
+      const effectiveWorkspaceInput =
+        isConfined && input.workspaceStrategy === undefined
+          ? ({ type: "worktree" as const, startFromOrigin: true } as const)
+          : input.workspaceStrategy;
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree") {
+      if (project !== undefined && effectiveWorkspaceInput?.type === "existing_worktree") {
         workspaceStrategy = {
-          ...input.workspaceStrategy,
+          ...effectiveWorkspaceInput,
           worktreePath: yield* projectWorktreePath(
             project.workspaceRoot,
-            input.workspaceStrategy.worktreePath,
+            effectiveWorkspaceInput.worktreePath,
           ),
         };
-      } else if (input.workspaceStrategy?.type === "worktree") {
-        if (input.workspaceStrategy.baseRef !== undefined) {
+      } else if (effectiveWorkspaceInput?.type === "worktree") {
+        if (effectiveWorkspaceInput.baseRef !== undefined) {
           workspaceStrategy = {
-            ...input.workspaceStrategy,
-            baseRef: input.workspaceStrategy.baseRef,
+            ...effectiveWorkspaceInput,
+            baseRef: effectiveWorkspaceInput.baseRef,
           };
         } else if (replaying) {
           workspaceStrategy = {
-            ...input.workspaceStrategy,
+            ...effectiveWorkspaceInput,
             baseRef: GitRefName.make("HEAD"),
           };
         } else if (project !== undefined) {
@@ -522,12 +576,12 @@ const launchesThread = McpToolAccess.startsThreads(
             baseRef = fallback?.type === "worktree" ? fallback.baseRef : GitRefName.make("HEAD");
           }
           workspaceStrategy = {
-            ...input.workspaceStrategy,
+            ...effectiveWorkspaceInput,
             baseRef,
           };
         }
       } else {
-        workspaceStrategy = input.workspaceStrategy;
+        workspaceStrategy = effectiveWorkspaceInput;
       }
       const projectSettings =
         replaying || project === undefined
@@ -689,6 +743,14 @@ const launchesThread = McpToolAccess.startsThreads(
         });
       }
       const launchedFrom = McpInvocationContext.callerThread(scope);
+      const serverDelegatedFrom =
+        scope.remoteConfinedPrincipal !== undefined
+          ? {
+              environmentId: scope.remoteConfinedPrincipal.parentEnvironmentId,
+              threadId: scope.remoteConfinedPrincipal.parentThreadId,
+              title: scope.remoteConfinedPrincipal.parentTitle ?? "",
+            }
+          : input.delegatedFrom;
       const result = yield* ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -700,6 +762,7 @@ const launchesThread = McpToolAccess.startsThreads(
         modelSelection,
         runtimeMode: startedRuntimeMode,
         interactionMode,
+        ...(isConfined ? { executionTarget: "container" as const } : {}),
         // A worker gets its caller's tools as they are now; later changes stay with the caller.
         ...(caller?.toolOverrides === undefined ? {} : { toolOverrides: caller.toolOverrides }),
         workspaceStrategy: strategy ?? { type: "root" },
@@ -723,7 +786,7 @@ const launchesThread = McpToolAccess.startsThreads(
         creationSource: "mcp",
         ...(linkOrigin === undefined ? {} : { linkOrigin }),
         // Kept only alongside linkOrigin: thread.create drops it otherwise.
-        ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+        ...(serverDelegatedFrom === undefined ? {} : { delegatedFrom: serverDelegatedFrom }),
         ...(launchedFrom === undefined ? {} : { launchedFrom }),
         // A link's word for it, like `delegatedFrom`: nothing else may name a run.
         ...(linkOrigin === undefined || input.workflowRun === undefined
@@ -747,6 +810,12 @@ const launchesThread = McpToolAccess.startsThreads(
           if (error._tag === "ThreadLaunchError" && isAboveCeilingError(error.cause)) {
             return new OrchestratorMcpFailure({
               code: "invalid_request",
+              message: error.cause.message,
+            });
+          }
+          if (error._tag === "ThreadLaunchError" && isContainerConfinementError(error.cause)) {
+            return new OrchestratorMcpFailure({
+              code: "capability_denied",
               message: error.cause.message,
             });
           }
