@@ -3,31 +3,39 @@ import * as NodeFS from "node:fs";
 
 import { sign as signApplication, type SignOptions } from "@electron/osx-sign";
 
-const MESH_HELPER_SUFFIX = "/Contents/Resources/mesh/noli-mesh";
-export const MESH_HELPER_IDENTIFIER = "codes.noli.mesh";
+const HELPER_IDENTIFIERS = {
+  "/Contents/Resources/mesh/noli-mesh": "codes.noli.mesh",
+  "/Contents/Resources/mesh/noli-container-broker": "codes.noli.container-broker",
+};
 
-/** Signs the bundled Mesh helper under its own identifier with the hardened runtime, as Noli did. */
-export function withMeshHelperIdentity(options: SignOptions): SignOptions {
+/** Signs each bundled helper under its own identifier with the hardened runtime, as Noli did. */
+export function withHelperIdentities(options: SignOptions): SignOptions {
   const optionsForFile = options.optionsForFile;
   return {
     ...options,
     optionsForFile: (filePath, context) => {
       const fileOptions = optionsForFile?.(filePath, context) ?? {};
-      if (!filePath.endsWith(MESH_HELPER_SUFFIX)) return fileOptions;
+      const identifier = Object.entries(HELPER_IDENTIFIERS).find(([suffix]) =>
+        filePath.endsWith(suffix),
+      )?.[1];
+      if (identifier === undefined) return fileOptions;
       return {
         ...fileOptions,
         hardenedRuntime: true,
         additionalArguments: [
           ...(fileOptions.additionalArguments ?? []),
           "--identifier",
-          MESH_HELPER_IDENTIFIER,
+          identifier,
         ],
       };
     },
   };
 }
 
-const DATA_DIRECTORIES = [
+const DATA_PATHS = [
+  // Linux programs for containers: codesign can only sign them in extended attributes, which an
+  // archive drops.
+  "/Contents/Resources/mesh/noli-bridge-linux-",
   "/Contents/Resources/server-compile-cache/",
   "/Contents/Resources/app.asar.unpacked/apps/server/dist/client/assets/",
 ];
@@ -52,13 +60,13 @@ function isMachO(file: string): boolean {
 // osx-sign gives every binary-looking file its own timestamped signature. The app's signature
 // already seals its resources, so hundreds of data files only cost about 35s per build.
 function isSealedDataFile(file: string): boolean {
-  return DATA_DIRECTORIES.some((directory) => file.includes(directory)) && !isMachO(file);
+  return DATA_PATHS.some((path) => file.includes(path)) && !isMachO(file);
 }
 
 export default async function sign(options: SignOptions): Promise<void> {
   const { ignore } = options;
   await signApplication({
-    ...withMeshHelperIdentity(options),
+    ...withHelperIdentities(options),
     batchCodesignCalls: true,
     ignore: (file) =>
       isSealedDataFile(file) ||

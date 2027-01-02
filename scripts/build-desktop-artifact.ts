@@ -157,7 +157,7 @@ export function resourceMonitorExecutableName(platform: typeof BuildPlatform.Typ
   return platform === "win" ? "noli-resource-monitor.exe" : "noli-resource-monitor";
 }
 
-/** Mesh Core lock targets whose helper a desktop build ships; universal macOS joins both. */
+/** Lock targets whose Mesh helper and container broker a build ships; universal macOS joins both. */
 export function resolveMeshHelperTargets(
   platform: typeof BuildPlatform.Type,
   arch: typeof BuildArch.Type,
@@ -173,6 +173,16 @@ export function resolveMeshHelperTargets(
 export function meshHelperExecutableName(platform: typeof BuildPlatform.Type): string {
   return platform === "win" ? "noli-mesh.exe" : "noli-mesh";
 }
+
+export function containerBrokerExecutableName(platform: typeof BuildPlatform.Type): string {
+  return platform === "win" ? "noli-container-broker.exe" : "noli-container-broker";
+}
+
+/** Runs inside containers, so every platform ships both, whatever its own CPU. */
+export const CONTAINER_BRIDGES = [
+  { name: "noli-bridge-linux-arm64", arch: "arm64" },
+  { name: "noli-bridge-linux-amd64", arch: "x64" },
+] as const;
 
 // Noli's updater names its assets `Noli_<version>_<arch>…`, with Tauri's arch words.
 const MAC_ARTIFACT_ARCH = { arm64: "aarch64", x64: "x86_64", universal: "universal" } as const;
@@ -493,6 +503,24 @@ export class MeshHelperStageError extends Schema.TaggedError<MeshHelperStageErro
     return `Staging the pinned Noli Mesh helper for ${this.target} failed (exit ${String(this.exitCode)}):\n${this.output}`;
   }
 }
+
+export class ContainerBinariesStageError extends Schema.TaggedError<ContainerBinariesStageError>()(
+  "ContainerBinariesStageError",
+  { target: Schema.String, exitCode: Schema.Number, output: Schema.String },
+) {
+  override get message(): string {
+    return `Staging the pinned Noli Container Broker for ${this.target} failed (exit ${String(this.exitCode)}):\n${this.output}`;
+  }
+}
+
+const StagedContainerBinaries = Schema.Struct({
+  broker: Schema.String,
+  bridgeLinuxArm64: Schema.String,
+  bridgeLinuxAmd64: Schema.String,
+});
+const decodeStagedContainerBinaries = Schema.decodeEffect(
+  Schema.fromJsonString(StagedContainerBinaries),
+);
 
 const desktopIconPlatformNames = {
   mac: "macOS",
@@ -1162,6 +1190,7 @@ export const LINUX_BROWSER_SECRET_EXTRA_RESOURCES = [
 export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
   `resource-monitor/${resourceMonitorExecutableName("linux")}`,
   `mesh/${meshHelperExecutableName("linux")}`,
+  `mesh/${containerBrokerExecutableName("linux")}`,
   "kde-capture/noli-kde-snap-shot",
   "hyprland-capture/noli-hyprland-snap-shot",
   "browser-secret/noli-browser-secret",
@@ -2427,6 +2456,88 @@ export const stageMeshHelperResource = Effect.fn("stageMeshHelperResource")(func
   yield* Effect.log(`[desktop-artifact] Staged the Noli Mesh helper (${destinationPath}).`);
 });
 
+/**
+ * Adds the lock-verified container broker for this platform and both Linux bridges to `mesh/`,
+ * where the server looks for them. Runs after `stageMeshHelperResource`, which empties the folder.
+ * Their licence and notices go in `mesh/container-broker/`, on Windows in one file beside it.
+ */
+export const stageContainerBrokerResource = Effect.fn("stageContainerBrokerResource")(
+  function* (input: {
+    readonly stageResourcesDir: string;
+    readonly platform: typeof BuildPlatform.Type;
+    readonly arch: typeof BuildArch.Type;
+    readonly verbose: boolean;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = path.join(input.stageResourcesDir, "mesh");
+    const legal = path.join(directory, "container-broker");
+    yield* fs.makeDirectory(path.join(legal, "notices"), { recursive: true });
+
+    /** Each verified folder is named for its lock entry and holds its own licence and notices. */
+    const copyNotices = Effect.fnUntraced(function* (executable: string) {
+      const verified = path.dirname(executable);
+      yield* fs.copyFile(path.join(verified, "LICENSE"), path.join(legal, "LICENSE"));
+      yield* fs.copy(
+        path.join(verified, "notices"),
+        path.join(legal, "notices", path.basename(verified)),
+      );
+    });
+
+    const brokers: string[] = [];
+    let bridges: ReadonlyArray<string> = [];
+    for (const target of resolveMeshHelperTargets(input.platform, input.arch)) {
+      // In a child process for the same reason as mesh/stage-helper.ts above.
+      const result = yield* spawnAndCollectOutput(
+        ChildProcess.make(process.execPath, [
+          "--input-type=module",
+          "--eval",
+          "const { stageContainerBinaries } = await import(process.argv[1]); console.log(JSON.stringify(await stageContainerBinaries(process.argv[2])));",
+          NodeURL.pathToFileURL(path.join(yield* RepoRoot, "containers/stage-broker.ts")).href,
+          target,
+        ]),
+      );
+      const failed = new ContainerBinariesStageError({
+        target,
+        exitCode: result.exitCode,
+        output: `${result.stderr}${result.stdout}`.trim(),
+      });
+      if (result.exitCode !== 0) return yield* failed;
+      const staged = yield* decodeStagedContainerBinaries(
+        result.stdout.trim().split("\n").at(-1) ?? "",
+      ).pipe(Effect.mapError(() => failed));
+      yield* copyNotices(staged.broker);
+      brokers.push(staged.broker);
+      bridges = [staged.bridgeLinuxArm64, staged.bridgeLinuxAmd64];
+    }
+
+    const brokerPath = path.join(directory, containerBrokerExecutableName(input.platform));
+    if (brokers.length === 1) {
+      yield* fs.copyFile(brokers[0]!, brokerPath);
+    } else {
+      yield* runCommand(ChildProcess.make("lipo", ["-create", ...brokers, "-output", brokerPath]), {
+        label: "lipo container broker universal binary",
+        verbose: input.verbose,
+      });
+    }
+    const executables = [brokerPath];
+    for (const [index, bridge] of bridges.entries()) {
+      const destination = path.join(directory, CONTAINER_BRIDGES[index]!.name);
+      yield* copyNotices(bridge);
+      yield* fs.copyFile(bridge, destination);
+      executables.push(destination);
+    }
+    if (input.platform === "win") {
+      // x64 already ships nearly WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT loose files.
+      yield* fs.writeFileString(`${legal}.txt`, yield* joinTextFiles(legal));
+      yield* fs.remove(legal, { recursive: true });
+    } else {
+      for (const executable of executables) yield* fs.chmod(executable, 0o755);
+    }
+    yield* Effect.log(`[desktop-artifact] Staged the Noli Container Broker (${brokerPath}).`);
+  },
+);
+
 export const stageBrowserSecret = Effect.fn("stageBrowserSecret")(function* (input: {
   readonly repoRoot: string;
   readonly stageResourcesDir: string;
@@ -3597,6 +3708,29 @@ export class MacPackagedPayloadValidationError extends Schema.TaggedError<MacPac
 // 64-bit Mach-O (little-endian on disk) and a universal (fat) binary.
 const MACH_O_MAGICS = new Set([0xcffaedfe, 0xcafebabe]);
 
+const LINUX_ELF_MACHINES = { x64: 0x3e, arm64: 0xb7 } as const;
+
+/** Returns ELF e_machine, or undefined when the file is not ELF. */
+const readElfMachine = Effect.fn("desktopArtifact.readElfMachine")(function* (filePath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const header = yield* Effect.scoped(
+    fs.open(filePath).pipe(Effect.flatMap((file) => file.readAlloc(20))),
+  );
+  if (Option.isNone(header)) return undefined;
+  const bytes = header.value;
+  if (
+    bytes.length < 20 ||
+    bytes[0] !== 0x7f ||
+    bytes[1] !== 0x45 ||
+    bytes[2] !== 0x4c ||
+    bytes[3] !== 0x46
+  ) {
+    return undefined;
+  }
+  // EI_DATA 2 is big-endian.
+  return bytes[5] === 2 ? (bytes[18]! << 8) | bytes[19]! : bytes[18]! | (bytes[19]! << 8);
+});
+
 const findMacPackagedApps = Effect.fn("desktopArtifact.findMacPackagedApps")(function* (
   stageDistDir: string,
 ) {
@@ -3623,32 +3757,36 @@ export const validateMacPackagedPayload = Effect.fn("desktopArtifact.validateMac
     const path = yield* Path.Path;
     const appPaths = yield* findMacPackagedApps(input.stageDistDir);
     for (const appPath of appPaths) {
-      const helperPath = path.join(
-        appPath,
-        "Contents/Resources/mesh",
-        meshHelperExecutableName("mac"),
-      );
-      const stat = yield* fs.stat(helperPath).pipe(Effect.orElseSucceed(() => null));
-      const magic =
-        stat?.type === "File"
-          ? yield* Effect.scoped(
-              fs.open(helperPath).pipe(Effect.flatMap((file) => file.readAlloc(4))),
-            ).pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()))
-          : Option.none<Uint8Array>();
-      const problems = [
-        ...(stat?.type === "File" ? [] : ["missing Contents/Resources/mesh/noli-mesh"]),
-        ...(stat?.type === "File" && (stat.mode & 0o111) !== 0o111
-          ? ["Contents/Resources/mesh/noli-mesh is not executable"]
-          : []),
-        ...(stat?.type === "File" &&
-        !(
-          Option.isSome(magic) &&
-          magic.value.length === 4 &&
-          MACH_O_MAGICS.has(new DataView(magic.value.buffer, magic.value.byteOffset).getUint32(0))
-        )
-          ? ["Contents/Resources/mesh/noli-mesh is not a Mach-O executable"]
-          : []),
-      ];
+      const problems: string[] = [];
+      for (const name of [meshHelperExecutableName("mac"), containerBrokerExecutableName("mac")]) {
+        const helper = `Contents/Resources/mesh/${name}`;
+        const helperPath = path.join(appPath, helper);
+        const stat = yield* fs.stat(helperPath).pipe(Effect.orElseSucceed(() => null));
+        if (stat?.type !== "File") {
+          problems.push(`missing ${helper}`);
+          continue;
+        }
+        if ((stat.mode & 0o111) !== 0o111) problems.push(`${helper} is not executable`);
+        const magic = yield* Effect.scoped(
+          fs.open(helperPath).pipe(Effect.flatMap((file) => file.readAlloc(4))),
+        ).pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()));
+        if (
+          Option.isNone(magic) ||
+          magic.value.length !== 4 ||
+          !MACH_O_MAGICS.has(new DataView(magic.value.buffer, magic.value.byteOffset).getUint32(0))
+        ) {
+          problems.push(`${helper} is not a Mach-O executable`);
+        }
+      }
+      for (const { name, arch } of CONTAINER_BRIDGES) {
+        const bridge = `Contents/Resources/mesh/${name}`;
+        const machine = yield* readElfMachine(path.join(appPath, bridge)).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (machine !== LINUX_ELF_MACHINES[arch]) {
+          problems.push(`${bridge} is not a Linux ${arch} executable`);
+        }
+      }
       if (problems.length > 0) {
         return yield* new MacPackagedPayloadValidationError({ appPath, problems });
       }
@@ -3723,29 +3861,6 @@ export class LinuxPackagedPayloadValidationError extends Schema.TaggedError<Linu
   }
 }
 
-const LINUX_ELF_MACHINES = { x64: 0x3e, arm64: 0xb7 } as const;
-
-/** Returns ELF e_machine, or undefined when the file is not ELF. */
-const readElfMachine = Effect.fn("desktopArtifact.readElfMachine")(function* (filePath: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const header = yield* Effect.scoped(
-    fs.open(filePath).pipe(Effect.flatMap((file) => file.readAlloc(20))),
-  );
-  if (Option.isNone(header)) return undefined;
-  const bytes = header.value;
-  if (
-    bytes.length < 20 ||
-    bytes[0] !== 0x7f ||
-    bytes[1] !== 0x45 ||
-    bytes[2] !== 0x4c ||
-    bytes[3] !== 0x46
-  ) {
-    return undefined;
-  }
-  // EI_DATA 2 is big-endian.
-  return bytes[5] === 2 ? (bytes[18]! << 8) | bytes[19]! : bytes[18]! | (bytes[19]! << 8);
-});
-
 export const validateLinuxPackagedPayload = Effect.fn(
   "desktopArtifact.validateLinuxPackagedPayload",
 )(function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
@@ -3789,7 +3904,11 @@ export const validateLinuxPackagedPayload = Effect.fn(
     });
     const missingFiles: string[] = [];
     const wrongArchitectureFiles: string[] = [];
-    const checkFile = Effect.fn(function* (relativePath: string, mustBeElf: boolean) {
+    const checkFile = Effect.fn(function* (
+      relativePath: string,
+      mustBeElf: boolean,
+      requiredMachine: number = expectedMachine,
+    ) {
       const filePath = path.join(resourcesDir, ...relativePath.split("/"));
       const stat = yield* fs.stat(filePath).pipe(Effect.orElseSucceed(() => null));
       if (stat?.type !== "File") {
@@ -3799,7 +3918,7 @@ export const validateLinuxPackagedPayload = Effect.fn(
       const machine = yield* readElfMachine(filePath).pipe(
         Effect.mapError((cause) => invalid({ cause })),
       );
-      if (machine === undefined ? !mustBeElf : machine === expectedMachine) return;
+      if (machine === undefined ? !mustBeElf : machine === requiredMachine) return;
       // node-gyp-build picks prebuilds/<platform>-<arch>/ at runtime, so packages ship every arch's.
       const machineArch = Object.entries(LINUX_ELF_MACHINES).find(([, m]) => m === machine)?.[0];
       if (machineArch !== undefined && relativePath.includes(`/prebuilds/linux-${machineArch}/`)) {
@@ -3812,6 +3931,9 @@ export const validateLinuxPackagedPayload = Effect.fn(
     }
     for (const helper of LINUX_REQUIRED_RESOURCE_EXECUTABLES) {
       yield* checkFile(helper, true);
+    }
+    for (const { name, arch } of CONTAINER_BRIDGES) {
+      yield* checkFile(`mesh/${name}`, true, LINUX_ELF_MACHINES[arch]);
     }
     if (missingFiles.length > 0 || wrongArchitectureFiles.length > 0) {
       return yield* invalid({ missingFiles, wrongArchitectureFiles });
@@ -4041,6 +4163,12 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     verbose: options.verbose,
   });
   yield* stageMeshHelperResource({
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });
+  yield* stageContainerBrokerResource({
     stageResourcesDir,
     platform: options.platform,
     arch: options.arch,

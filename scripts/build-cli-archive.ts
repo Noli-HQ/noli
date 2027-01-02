@@ -25,12 +25,15 @@ import serverPackageJson from "../apps/server/package.json" with { type: "json" 
 
 import {
   assertStagedPathWithinStageDir,
+  CONTAINER_BRIDGES,
+  containerBrokerExecutableName,
   createStagePatchedDependencies,
   createStageWorkspaceConfig,
   meshHelperExecutableName,
   pruneOnnxBindings,
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
+  stageContainerBrokerResource,
   stageMeshHelperResource,
   pruneCursorSdkBuilds,
 } from "./build-desktop-artifact.ts";
@@ -439,6 +442,7 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         entry.endsWith(".node") ||
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
+        entry.endsWith("noli-container-broker") ||
         entry.endsWith("noli-resource-monitor"),
     )
     .map((entry) => path.join(input.contentDir, entry));
@@ -592,8 +596,9 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
 });
 
 /**
- * The pinned Mesh helper sits beside `noli`, where the packaged server looks for it; its licence
- * and notices go in `mesh/`. `install.sh` copies this folder into `~/.local/lib/noli/<version>`.
+ * The pinned Mesh helper, container broker and container bridges sit beside `noli`, where the
+ * packaged server looks for them; their licences and notices go in `mesh/`. `install.sh` copies
+ * this folder into `~/.local/lib/noli/<version>`.
  */
 const stageHeadlessFiles = Effect.fn("stageHeadlessFiles")(function* (input: {
   readonly repoRoot: string;
@@ -603,17 +608,21 @@ const stageHeadlessFiles = Effect.fn("stageHeadlessFiles")(function* (input: {
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  yield* stageMeshHelperResource({
+  const target = {
     stageResourcesDir: input.contentDir,
     platform: input.platform,
     arch: input.arch,
     verbose: false,
-  });
-  const helperName = meshHelperExecutableName(input.platform);
-  yield* fs.rename(
-    path.join(input.contentDir, "mesh", helperName),
-    path.join(input.contentDir, helperName),
-  );
+  };
+  yield* stageMeshHelperResource(target);
+  yield* stageContainerBrokerResource(target);
+  for (const name of [
+    meshHelperExecutableName(input.platform),
+    containerBrokerExecutableName(input.platform),
+    ...CONTAINER_BRIDGES.map((bridge) => bridge.name),
+  ]) {
+    yield* fs.rename(path.join(input.contentDir, "mesh", name), path.join(input.contentDir, name));
+  }
   for (const file of ["LICENSE", "NOTICE"]) {
     yield* fs.copyFile(path.join(input.repoRoot, file), path.join(input.contentDir, file));
   }
