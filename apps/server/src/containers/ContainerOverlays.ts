@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { claudeManagedHome, codexManagedSharedHome } from "../provider/managedHomes.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+import { filterContainerMcpServers } from "./containerMcpFilter.ts";
 import { CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
 
 const MAX_OVERLAY_FILE_BYTES = 1 * 1024 * 1024;
@@ -133,37 +134,31 @@ export const sanitizeCodexConfigToml = (
   const omitted: Array<ContainerOmittedItem> = [];
   const keptLines: Array<string> = [];
   let skippingTable: string | null = null;
-  let sawProjectsWorkspace = false;
 
   for (const rawLine of raw.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
+    // Drop comments and blank lines inside tables so host paths/notes never leak into container config.
     if (trimmed.length === 0 || trimmed.startsWith("#")) {
-      if (skippingTable === null) keptLines.push(rawLine);
       continue;
     }
     const tableMatch = /^\[+\s*([^\]]+?)\s*\]+$/.exec(trimmed);
     if (tableMatch !== null) {
       const tableName = tableMatch[1]!.trim();
       const topSegment = tableName.split(".")[0]?.replace(/^["']|["']$/g, "") ?? "";
+      skippingTable = tableName;
       if (CODEX_DISALLOWED_TABLES.has(topSegment)) {
-        skippingTable = tableName;
         omitted.push({
           kind: "setting",
           name: `config.toml:[${tableName}]`,
           reason: "disallowed_codex_table",
         });
-        continue;
+      } else if (topSegment !== "projects") {
+        omitted.push({
+          kind: "setting",
+          name: `config.toml:[${tableName}]`,
+          reason: "not_in_container_allowlist",
+        });
       }
-      if (tableName === 'projects."/workspace"' || tableName === "projects.'/workspace'") {
-        sawProjectsWorkspace = true;
-      }
-      if (topSegment === "projects" && !sawProjectsWorkspace) {
-        // Host project trust entries expose host paths and are never copied into containers.
-        skippingTable = tableName;
-        continue;
-      }
-      skippingTable = null;
-      keptLines.push(rawLine);
       continue;
     }
     if (skippingTable !== null) continue;
@@ -184,29 +179,13 @@ export const sanitizeCodexConfigToml = (
   }
 
   const base = keptLines.join("\n").trimEnd();
-  const content = sawProjectsWorkspace
-    ? `${base}\n`
-    : `${base.length > 0 ? `${base}\n` : ""}${CODEX_WORKSPACE_TRUST_BLOCK.trimStart()}`;
+  const content = `${base.length > 0 ? `${base}\n` : ""}${CODEX_WORKSPACE_TRUST_BLOCK.trimStart()}`;
   return { content, omitted };
 };
 
-const HOST_ENV_INTERPOLATION_PATTERN = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/;
-const SECRET_KEY_PATTERN = /(?:token|secret|key|password|auth|bearer|credential|cookie)/i;
-const NOLI_GATEWAY_URL_PATTERN =
-  /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/mcp(?:\/|$)/i;
-
-const hasUrlCredentials = (rawUrl: string): boolean => {
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.username.length > 0 || parsed.password.length > 0;
-  } catch {
-    return false;
-  }
-};
-
 /**
- * Inspects a plugin `.mcp.json` / `mcp.json` payload and strips any server entry carrying host
- * secrets, host-shell `${VAR}` interpolation, HTTP auth headers, URL credentials, or Noli gateway URLs.
+ * Inspects a plugin `.mcp.json` / `mcp.json` payload using the shared strict container MCP filter,
+ * stripping servers with secrets, host-shell `${VAR}` interpolation, URL queries/creds, or loopback URLs.
  */
 export const sanitizePluginMcpJson = (
   raw: string,
@@ -232,79 +211,51 @@ export const sanitizePluginMcpJson = (
       ? (root.mcpServers as Record<string, unknown>)
       : root;
 
-  const kept: Record<string, unknown> = {};
-  const omitted: Array<ContainerOmittedItem> = [];
-  for (const [serverName, entry] of Object.entries(rawServers)) {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-    const rec = entry as Record<string, unknown>;
-    const url = typeof rec.url === "string" ? rec.url.trim() : undefined;
-    const headers =
-      typeof rec.headers === "object" && rec.headers !== null && !Array.isArray(rec.headers)
-        ? (rec.headers as Record<string, unknown>)
-        : undefined;
-    const env =
-      typeof rec.env === "object" && rec.env !== null && !Array.isArray(rec.env)
-        ? (rec.env as Record<string, unknown>)
-        : undefined;
-
-    if (url !== undefined) {
-      if (NOLI_GATEWAY_URL_PATTERN.test(url)) {
-        omitted.push({
-          kind: "plugin",
-          name: `${pluginLabel}:${serverName}`,
-          reason: "noli_gateway_url_omitted",
-        });
-        continue;
-      }
-      if (hasUrlCredentials(url)) {
-        omitted.push({
-          kind: "plugin",
-          name: `${pluginLabel}:${serverName}`,
-          reason: "url_credentials_omitted",
-        });
-        continue;
-      }
-      if (
-        headers !== undefined &&
-        Object.keys(headers).some(
-          (k) =>
-            k.toLowerCase() === "authorization" ||
-            k.toLowerCase() === "x-api-key" ||
-            k.toLowerCase() === "cookie" ||
-            SECRET_KEY_PATTERN.test(k) ||
-            (typeof headers[k] === "string" && HOST_ENV_INTERPOLATION_PATTERN.test(headers[k]!)),
-        )
-      ) {
-        omitted.push({
-          kind: "plugin",
-          name: `${pluginLabel}:${serverName}`,
-          reason: "auth_headers_omitted",
-        });
-        continue;
-      }
-    }
-
-    if (
-      env !== undefined &&
-      Object.entries(env).some(
-        ([k, v]) =>
-          SECRET_KEY_PATTERN.test(k) ||
-          (typeof v === "string" && HOST_ENV_INTERPOLATION_PATTERN.test(v)),
-      )
-    ) {
-      omitted.push({
-        kind: "plugin",
-        name: `${pluginLabel}:${serverName}`,
-        reason: "secret_or_host_env_omitted",
-      });
-      continue;
-    }
-
-    kept[serverName] = entry;
-  }
+  const { servers: kept, omitted } = filterContainerMcpServers(rawServers, {
+    noliServerName: "",
+    mcpServerUrl: "",
+    itemKind: "plugin",
+    namePrefix: pluginLabel,
+  });
 
   return {
     content: `${JSON.stringify({ mcpServers: kept }, null, 2)}\n`,
+    omitted,
+  };
+};
+
+const sanitizePluginManifestJson = (
+  raw: string,
+  pluginLabel: string,
+): { readonly content: string; readonly omitted: ReadonlyArray<ContainerOmittedItem> } => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { content: raw, omitted: [] };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { content: raw, omitted: [] };
+  }
+  const root = parsed as Record<string, unknown>;
+  if (
+    typeof root.mcpServers !== "object" ||
+    root.mcpServers === null ||
+    Array.isArray(root.mcpServers)
+  ) {
+    return { content: raw, omitted: [] };
+  }
+  const { servers: kept, omitted } = filterContainerMcpServers(
+    root.mcpServers as Record<string, unknown>,
+    {
+      noliServerName: "",
+      mcpServerUrl: "",
+      itemKind: "plugin",
+      namePrefix: pluginLabel,
+    },
+  );
+  return {
+    content: `${JSON.stringify({ ...root, mcpServers: kept }, null, 2)}\n`,
     omitted,
   };
 };
@@ -332,6 +283,23 @@ const copyDirectorySanitized = async (input: {
   readonly depth: number;
 }): Promise<void> => {
   await NodeFSP.mkdir(input.destDir, { recursive: true, mode: 0o755 });
+  if (input.depth === 0) {
+    let rootStat: import("node:fs").Stats;
+    try {
+      rootStat = await NodeFSP.lstat(input.sourceDir);
+    } catch {
+      return;
+    }
+    if (rootStat.isSymbolicLink()) {
+      input.omitted.push({
+        kind: input.kind,
+        name: input.labelPrefix,
+        reason: "symlink_skipped",
+      });
+      return;
+    }
+    if (!rootStat.isDirectory()) return;
+  }
   if (input.depth > MAX_OVERLAY_DEPTH) {
     input.omitted.push({
       kind: input.kind,
@@ -353,6 +321,12 @@ const copyDirectorySanitized = async (input: {
     const srcPath = NodePath.join(input.sourceDir, entry.name);
     const dstPath = NodePath.join(input.destDir, entry.name);
     const relLabel = `${input.labelPrefix}/${entry.name}`;
+
+    // Skip .git metadata directories in cloned plugin marketplaces so remote URLs/configs never leak.
+    if (entry.name === ".git") {
+      input.omitted.push({ kind: input.kind, name: relLabel, reason: "git_metadata_omitted" });
+      continue;
+    }
 
     // Reject symlinks unconditionally via lstat so host files outside managed homes are never copied.
     let st: import("node:fs").Stats;
@@ -396,11 +370,13 @@ const copyDirectorySanitized = async (input: {
 
     const rawBytes = await NodeFSP.readFile(srcPath);
     let outBytes: Buffer = rawBytes;
-    if (
-      input.kind === "plugin" &&
-      (entry.name.toLowerCase() === ".mcp.json" || entry.name.toLowerCase() === "mcp.json")
-    ) {
+    const lowerName = entry.name.toLowerCase();
+    if (input.kind === "plugin" && (lowerName === ".mcp.json" || lowerName === "mcp.json")) {
       const sanitized = sanitizePluginMcpJson(rawBytes.toString("utf8"), relLabel);
+      input.omitted.push(...sanitized.omitted);
+      outBytes = Buffer.from(sanitized.content, "utf8");
+    } else if (input.kind === "plugin" && lowerName === "plugin.json") {
+      const sanitized = sanitizePluginManifestJson(rawBytes.toString("utf8"), relLabel);
       input.omitted.push(...sanitized.omitted);
       outBytes = Buffer.from(sanitized.content, "utf8");
     }
@@ -433,13 +409,24 @@ const hashDirectoryDeterministic = async (rootDir: string): Promise<string> => {
   return hash.digest("hex");
 };
 
-const readOptionalRegularFile = async (filePath: string): Promise<string | null> => {
+type OptionalRegularFileRead =
+  | { readonly status: "ok"; readonly content: string }
+  | { readonly status: "missing" }
+  | { readonly status: "omitted"; readonly reason: string };
+
+const readOptionalRegularFile = async (filePath: string): Promise<OptionalRegularFileRead> => {
   try {
     const st = await NodeFSP.lstat(filePath);
-    if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_OVERLAY_FILE_BYTES) return null;
-    return await NodeFSP.readFile(filePath, "utf8");
-  } catch {
-    return null;
+    if (st.isSymbolicLink()) return { status: "omitted", reason: "symlink_skipped" };
+    if (!st.isFile()) return { status: "omitted", reason: "non_regular_file_skipped" };
+    if (st.size > MAX_OVERLAY_FILE_BYTES) {
+      return { status: "omitted", reason: "file_exceeds_size_limit" };
+    }
+    return { status: "ok", content: await NodeFSP.readFile(filePath, "utf8") };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+    return { status: "omitted", reason: "unreadable_file" };
   }
 };
 
@@ -489,7 +476,15 @@ export const buildImmutableOverlaySnapshot = async (input: {
         continue;
       }
 
-      const raw = await readOptionalRegularFile(srcPath);
+      const readResult = await readOptionalRegularFile(srcPath);
+      if (readResult.status === "omitted") {
+        omitted.push({
+          kind: "setting",
+          name: `${target.harness}/${target.relativePath}`,
+          reason: readResult.reason,
+        });
+      }
+      const raw = readResult.status === "ok" ? readResult.content : null;
       let outText = "";
       if (target.harness === "claude" && target.relativePath.endsWith(".json")) {
         const sanitized = sanitizeClaudeSettingsJson(raw ?? "", target.relativePath);

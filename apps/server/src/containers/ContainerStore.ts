@@ -499,8 +499,17 @@ export class ContainerStore extends Context.Service<
       readonly repository: string;
       readonly refName: string;
     }) => Effect.Effect<boolean>;
+    readonly deletePushedRefsForThread: (threadId: ThreadId) => Effect.Effect<void>;
     /** Durable container site/folder approval store (Server v2 §11.2). */
     readonly insertApproval: (row: ContainerApprovalRow) => Effect.Effect<void>;
+    readonly insertApprovalIfUnderCap: (input: {
+      readonly row: ContainerApprovalRow;
+      readonly maxPending: number;
+    }) => Effect.Effect<
+      | { readonly status: "inserted" }
+      | { readonly status: "duplicate"; readonly existingRequestId: string }
+      | { readonly status: "cap_reached" }
+    >;
     readonly getApproval: (requestId: string) => Effect.Effect<ContainerApprovalRow | null>;
     readonly listPendingApprovals: (
       threadId: ThreadId,
@@ -1316,6 +1325,10 @@ const make = Effect.gen(function* () {
       DELETE FROM container_approvals
       WHERE settled_at IS NOT NULL AND settled_at < ${cutoffIso}
     `;
+    yield* sql`
+      DELETE FROM container_pushed_refs
+      WHERE thread_id NOT IN (SELECT thread_id FROM thread_containers)
+    `;
   }, Effect.orDie);
 
   const registerRuntimeResource = Effect.fn("ContainerStore.registerRuntimeResource")(function* (
@@ -1738,6 +1751,15 @@ const make = Effect.gen(function* () {
     return rows.length > 0;
   });
 
+  const deletePushedRefsForThread = Effect.fn("ContainerStore.deletePushedRefsForThread")(
+    function* (threadId: ThreadId) {
+      yield* sql`
+        DELETE FROM container_pushed_refs
+        WHERE thread_id = ${threadId}
+      `.pipe(Effect.orDie);
+    },
+  );
+
   const insertApproval = Effect.fn("ContainerStore.insertApproval")(function* (
     row: ContainerApprovalRow,
   ) {
@@ -1751,6 +1773,49 @@ const make = Effect.gen(function* () {
       )
     `.pipe(Effect.orDie);
   });
+
+  const insertApprovalIfUnderCap = Effect.fn("ContainerStore.insertApprovalIfUnderCap")(
+    function* (input: { readonly row: ContainerApprovalRow; readonly maxPending: number }) {
+      const { row, maxPending } = input;
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const existing = yield* sql<{ readonly request_id: string }>`
+              SELECT request_id FROM container_approvals
+              WHERE thread_id = ${row.threadId}
+                AND kind = ${row.kind}
+                AND target = ${row.target}
+                AND status = 'pending'
+              LIMIT 1
+            `;
+            if (existing[0] !== undefined) {
+              return {
+                status: "duplicate" as const,
+                existingRequestId: existing[0].request_id,
+              };
+            }
+            const countRows = yield* sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM container_approvals
+              WHERE thread_id = ${row.threadId} AND status = 'pending'
+            `;
+            if (Number(countRows[0]?.count ?? 0) >= maxPending) {
+              return { status: "cap_reached" as const };
+            }
+            yield* sql`
+              INSERT INTO container_approvals (
+                request_id, thread_id, kind, target, requested_mode, detail_json,
+                status, answer, created_at, expires_at, settled_at
+              ) VALUES (
+                ${row.requestId}, ${row.threadId}, ${row.kind}, ${row.target}, ${row.requestedMode},
+                ${row.detailJson}, ${row.status}, ${row.answer}, ${row.createdAt}, ${row.expiresAt}, ${row.settledAt}
+              )
+            `;
+            return { status: "inserted" as const };
+          }),
+        )
+        .pipe(Effect.orDie);
+    },
+  );
 
   const getApproval = Effect.fn("ContainerStore.getApproval")(function* (requestId: string) {
     const rows = yield* sql<ContainerApprovalSqlRow>`
@@ -1884,7 +1949,9 @@ const make = Effect.gen(function* () {
     listBlockedHits,
     recordConfirmedPushRefs,
     hasConfirmedPushRef,
+    deletePushedRefsForThread,
     insertApproval,
+    insertApprovalIfUnderCap,
     getApproval,
     listPendingApprovals,
     findPendingApprovalByTarget,
@@ -1973,7 +2040,13 @@ export const layerEmpty = Layer.succeed(
     hasConfirmedPushRef: Effect.fn("ContainerStore.hasConfirmedPushRef")(() =>
       Effect.succeed(false),
     ),
+    deletePushedRefsForThread: Effect.fn("ContainerStore.deletePushedRefsForThread")(
+      () => Effect.void,
+    ),
     insertApproval: Effect.fn("ContainerStore.insertApproval")(() => Effect.void),
+    insertApprovalIfUnderCap: Effect.fn("ContainerStore.insertApprovalIfUnderCap")(() =>
+      Effect.succeed({ status: "inserted" as const }),
+    ),
     getApproval: Effect.fn("ContainerStore.getApproval")(() => Effect.succeed(null)),
     listPendingApprovals: Effect.fn("ContainerStore.listPendingApprovals")(() =>
       Effect.succeed([]),

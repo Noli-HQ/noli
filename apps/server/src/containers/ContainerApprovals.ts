@@ -13,11 +13,11 @@ import {
   type ThreadId,
 } from "@noli/contracts/baseSchemas";
 import {
-  ContainerOperationError,
   type ContainerApprovalAnswer,
   type ContainerApprovalDetail,
   type ContainerGrantMode,
 } from "@noli/contracts/containers";
+import { resolveEffectiveContainerPolicy } from "@noli/shared/containerPolicy";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2ExecutionNode,
@@ -39,8 +39,10 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
+import * as ContainerGit from "./ContainerGit.ts";
+import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
 const VALID_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -280,19 +282,6 @@ export class ContainerApprovals extends Context.Service<
       readonly mode: ContainerGrantMode;
       readonly reason: string;
     }) => Effect.Effect<ContainerRequestOutcome>;
-    /** Human answers a pending container approval row from the UI / RPC. */
-    readonly answerApproval: (input: {
-      readonly threadId: ThreadId;
-      readonly requestId: RuntimeRequestId;
-      readonly answer: ContainerApprovalAnswer;
-      /** Optional callback invoked after a grant is persisted so reconciler can push policy or mark pendingRestart. */
-      readonly onApproved?: (effect: {
-        readonly kind: "site" | "folder";
-        readonly scope: "thread" | "project";
-        readonly target: string;
-        readonly mode: ContainerGrantMode | null;
-      }) => Effect.Effect<void>;
-    }) => Effect.Effect<void, ContainerOperationError>;
     /** Cancels every open container approval for a thread (archive, delete, clearHome). */
     readonly cancelForThread: (threadId: ThreadId) => Effect.Effect<void>;
     /** Wakes any in-flight MCP request waiting on `requestId` after reconciler settles it. */
@@ -313,7 +302,9 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
-  const gitAuthz = yield* Effect.serviceOption(ContainerGitAuthz.ContainerGitAuthz);
+  const containerGit = yield* Effect.serviceOption(ContainerGit.ContainerGit);
+  const containerRuntime = yield* Effect.serviceOption(ContainerRuntime.ContainerRuntime);
+  const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
 
   const waiters = new Map<
     RuntimeRequestId,
@@ -504,7 +495,18 @@ const make = Effect.gen(function* () {
   }): Effect.fn.Return<ContainerRequestOutcome> {
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
-    yield* store.expirePendingApprovals(nowIso).pipe(Effect.ignore);
+    const expiredRows = yield* store
+      .expirePendingApprovals(nowIso)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ContainerStore.ContainerApprovalRow>));
+    for (const expiredRow of expiredRows) {
+      const expiredId = RuntimeRequestId.make(expiredRow.requestId);
+      yield* settleApprovalRow(expiredRow.threadId, expiredId, "cancelled").pipe(Effect.ignore);
+      const expiredWaiter = waiters.get(expiredId);
+      if (expiredWaiter !== undefined) {
+        waiters.delete(expiredId);
+        yield* Deferred.succeed(expiredWaiter, "cancelled");
+      }
+    }
 
     const recentDeclineCutoff = DateTime.formatIso(
       DateTime.subtractDuration(now, Duration.millis(CONTAINER_APPROVAL_DECLINE_COOLDOWN_MS)),
@@ -519,72 +521,79 @@ const make = Effect.gen(function* () {
       };
     }
 
-    const existing = yield* store
-      .findPendingApprovalByTarget(input.threadId, input.kind, input.target)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (existing !== null) {
-      return {
-        status: "pending",
-        requestId: RuntimeRequestId.make(existing.requestId),
-        message: `A request for ${input.target} is already waiting for the user's answer in this thread.`,
-      };
-    }
-
-    const pending = yield* store
-      .listPendingApprovals(input.threadId)
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ContainerStore.ContainerApprovalRow>));
-    if (pending.length >= CONTAINER_APPROVAL_MAX_PENDING_PER_THREAD) {
-      return {
-        status: "refused",
-        message: `This thread already has ${CONTAINER_APPROVAL_MAX_PENDING_PER_THREAD} pending container requests. Wait for the user to answer them before requesting more.`,
-      };
-    }
-
     const uuid = NodeCrypto.randomUUID();
     const requestId = RuntimeRequestId.make(`runtime-request:container:${uuid}`);
     const expiresAt = DateTime.formatIso(
       DateTime.addDuration(now, Duration.millis(CONTAINER_APPROVAL_TTL_MS)),
     );
-    const inserted = yield* store
-      .insertApproval({
-        requestId,
-        threadId: input.threadId,
-        kind: input.kind,
-        target: input.target,
-        requestedMode: input.mode,
-        detailJson: encodeDetailJson(input.detail),
-        status: "pending",
-        answer: null,
-        createdAt: nowIso,
-        expiresAt,
-        settledAt: null,
+    const insertOutcome = yield* store
+      .insertApprovalIfUnderCap({
+        row: {
+          requestId,
+          threadId: input.threadId,
+          kind: input.kind,
+          target: input.target,
+          requestedMode: input.mode,
+          detailJson: encodeDetailJson(input.detail),
+          status: "pending",
+          answer: null,
+          createdAt: nowIso,
+          expiresAt,
+          settledAt: null,
+        },
+        maxPending: CONTAINER_APPROVAL_MAX_PENDING_PER_THREAD,
       })
-      .pipe(
-        Effect.as(true),
-        Effect.catchCause(() => Effect.succeed(false)),
-      );
-    if (!inserted) {
+      .pipe(Effect.catchCause(() => Effect.succeed({ status: "error" as const })));
+    if (insertOutcome.status === "duplicate") {
       return {
         status: "pending",
-        requestId,
+        requestId: RuntimeRequestId.make(insertOutcome.existingRequestId),
         message: `A request for ${input.target} is already waiting for the user's answer in this thread.`,
+      };
+    }
+    if (insertOutcome.status === "cap_reached") {
+      return {
+        status: "refused",
+        message: `This thread already has ${CONTAINER_APPROVAL_MAX_PENDING_PER_THREAD} pending container requests. Wait for the user to answer them before requesting more.`,
+      };
+    }
+    if (insertOutcome.status === "error") {
+      return {
+        status: "refused",
+        message: `Could not persist the container access request for ${input.target}.`,
       };
     }
 
     const waiter = yield* Deferred.make<ContainerApprovalAnswer | "cancelled">();
     waiters.set(requestId, waiter);
 
-    yield* emitPendingApprovalRow({
+    const emitted = yield* emitPendingApprovalRow({
       threadId: input.threadId,
       requestId,
       detail: input.detail,
       prompt: input.prompt,
       reason: input.reason,
     }).pipe(
+      Effect.as(true),
       Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to emit container approval row.", cause),
+        Effect.logWarning("Failed to emit container approval row.", cause).pipe(Effect.as(false)),
       ),
     );
+    if (!emitted) {
+      waiters.delete(requestId);
+      yield* store
+        .settleApproval({
+          requestId,
+          status: "cancelled",
+          answer: null,
+          settledAt: DateTime.formatIso(yield* DateTime.now),
+        })
+        .pipe(Effect.ignore);
+      return {
+        status: "refused",
+        message: `Could not display the container access request for ${input.target} in this thread.`,
+      };
+    }
 
     const outcome = yield* Deferred.await(waiter).pipe(
       Effect.timeoutOption(Duration.millis(CONTAINER_APPROVAL_WAIT_MS)),
@@ -635,15 +644,11 @@ const make = Effect.gen(function* () {
     }
 
     const gatewayGitHosts =
-      Option.isSome(gitAuthz) && record.projectRootPath !== null
+      Option.isSome(containerGit) && record.projectRootPath !== null
         ? new Set(
-            (yield* gitAuthz.value
-              .prepareForThread({
-                threadId: input.threadId,
-                generation: record.generation,
-                projectRootPath: record.projectRootPath,
-              })
-              .pipe(Effect.orElseSucceed(() => null)))?.gitHosts ?? [],
+            (yield* containerGit.value
+              .readHostRemotes(record.projectRootPath)
+              .pipe(Effect.orElseSucceed(() => []))).map((remote) => remote.host.toLowerCase()),
           )
         : undefined;
 
@@ -685,35 +690,102 @@ const make = Effect.gen(function* () {
       };
     }
 
-    const activeGrants = yield* store
-      .listActiveGrants(input.threadId, record.projectId)
-      .pipe(Effect.orElseSucceed(() => []));
-    const existingFolderPaths = activeGrants
-      .filter((grant) => grant.kind === "folder")
-      .map((grant) => grant.target);
-    const forbiddenRoots = [
+    const [threadGrants, settings, activeContainers, allProjects] = yield* Effect.all([
+      store.listActiveThreadGrants(input.threadId).pipe(Effect.orElseSucceed(() => [])),
+      serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)),
+      store.listAllActiveContainers().pipe(Effect.orElseSucceed(() => [])),
+      Option.isSome(projectStore)
+        ? projectStore.value.list().pipe(Effect.orElseSucceed(() => []))
+        : Effect.succeed([]),
+    ]);
+
+    const effectiveSharedFolders =
+      settings !== null
+        ? resolveEffectiveContainerPolicy({
+            policy: settings.containerPolicy,
+            projectId: record.projectId,
+            threadGrants,
+          }).effectiveSharedFolders
+        : threadGrants
+            .filter((grant) => grant.kind === "folder")
+            .map((grant) => ({ path: grant.target, mode: grant.mode ?? "ro" }));
+
+    let resolvedPath: string;
+    if (Option.isSome(containerRuntime)) {
+      const runtimeChecked = yield* containerRuntime.value
+        .validateSharedFolders({
+          folders: [{ path: input.path, mode: input.mode }],
+          projectRootPath: record.projectRootPath ?? undefined,
+          worktreePath: record.worktreePath ?? undefined,
+        })
+        .pipe(
+          Effect.map((mounts) =>
+            mounts[0] !== undefined
+              ? ({ ok: true as const, resolvedPath: mounts[0].source } as const)
+              : ({ ok: false as const, reason: "Shared folder failed validation." } as const),
+          ),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, reason: err.detail })),
+        );
+      if (!runtimeChecked.ok) {
+        return { status: "refused", message: runtimeChecked.reason };
+      }
+      resolvedPath = runtimeChecked.resolvedPath;
+    } else {
+      const fallbackChecked = yield* Effect.promise(() =>
+        validateRequestedFolder({
+          folderPath: input.path,
+          existingGrantPaths: effectiveSharedFolders.map((entry) => entry.path),
+          forbiddenRoots: [
+            serverConfig.stateDir,
+            serverConfig.baseDir,
+            ...(record.projectRootPath ? [record.projectRootPath] : []),
+            ...(record.worktreePath ? [record.worktreePath] : []),
+          ],
+          platform: hostPlatform,
+        }),
+      );
+      if (!fallbackChecked.ok) {
+        return { status: "refused", message: fallbackChecked.reason };
+      }
+      resolvedPath = fallbackChecked.resolvedPath;
+    }
+
+    const forbiddenCandidates = [
       serverConfig.stateDir,
       serverConfig.baseDir,
       ...(record.projectRootPath ? [record.projectRootPath] : []),
       ...(record.worktreePath ? [record.worktreePath] : []),
+      ...allProjects.map((project) => project.workspaceRoot),
+      ...activeContainers.flatMap((c) => [
+        ...(c.projectRootPath ? [c.projectRootPath] : []),
+        ...(c.worktreePath ? [c.worktreePath] : []),
+      ]),
     ];
-
-    const checked = yield* Effect.promise(() =>
-      validateRequestedFolder({
-        folderPath: input.path,
-        existingGrantPaths: existingFolderPaths,
-        forbiddenRoots,
-        platform: hostPlatform,
-      }),
-    );
-    if (!checked.ok) {
-      return { status: "refused", message: checked.reason };
+    for (const forbidden of forbiddenCandidates) {
+      if (forbidden.trim().length === 0) continue;
+      const forbiddenReal = yield* ContainerRuntime.resolveSharedFolderRealPath(forbidden);
+      if (ContainerRuntime.sharedFolderPathsOverlap(resolvedPath, forbiddenReal, hostPlatform)) {
+        return {
+          status: "refused",
+          message:
+            "Noli state, registered project, and container worktree folders cannot be shared.",
+        };
+      }
+    }
+    for (const existing of effectiveSharedFolders) {
+      const existingReal = yield* ContainerRuntime.resolveSharedFolderRealPath(existing.path);
+      if (ContainerRuntime.sharedFolderPathsOverlap(resolvedPath, existingReal, hostPlatform)) {
+        return {
+          status: "refused",
+          message: "Requested folder overlaps an existing shared folder.",
+        };
+      }
     }
 
     const detail: ContainerApprovalDetail = {
       _tag: "folder",
       path: input.path,
-      resolvedPath: checked.resolvedPath,
+      resolvedPath,
       requestedMode: input.mode,
       answers: ["allowRo", "allowRw", "decline"],
     };
@@ -721,120 +793,12 @@ const make = Effect.gen(function* () {
       threadId: input.threadId,
       projectId: record.projectId,
       kind: "folder",
-      target: checked.resolvedPath,
+      target: resolvedPath,
       mode: input.mode,
-      reason: input.reason.trim() || `Mount ${checked.resolvedPath} (${input.mode})`,
-      prompt: `Share host folder ${checked.resolvedPath} (${input.mode}) with this container?`,
+      reason: input.reason.trim() || `Mount ${resolvedPath} (${input.mode})`,
+      prompt: `Share host folder ${resolvedPath} (${input.mode}) with this container?`,
       detail,
     });
-  });
-
-  const answerApproval: ContainerApprovals["Service"]["answerApproval"] = Effect.fn(
-    "ContainerApprovals.answerApproval",
-  )(function* (input) {
-    const row = yield* store.getApproval(input.requestId);
-    if (row === null || row.threadId !== input.threadId) {
-      return yield* new ContainerOperationError({
-        operation: "answerApproval",
-        detail: "Container approval request not found.",
-      });
-    }
-    if (row.status !== "pending") {
-      // Idempotent on same answer; otherwise already settled.
-      if (row.answer === input.answer) return;
-      return yield* new ContainerOperationError({
-        operation: "answerApproval",
-        detail: `Container approval request is already ${row.status}.`,
-      });
-    }
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    if (row.expiresAt <= nowIso) {
-      yield* store.expirePendingApprovals(nowIso).pipe(Effect.ignore);
-      yield* settleApprovalRow(input.threadId, input.requestId, "cancelled").pipe(Effect.ignore);
-      return yield* new ContainerOperationError({
-        operation: "answerApproval",
-        detail: "Container approval request has expired.",
-      });
-    }
-
-    const allowedAnswers: ReadonlyArray<ContainerApprovalAnswer> =
-      row.kind === "site"
-        ? ["allowThread", "allowProject", "decline"]
-        : ["allowRo", "allowRw", "decline"];
-    if (!allowedAnswers.includes(input.answer)) {
-      return yield* new ContainerOperationError({
-        operation: "answerApproval",
-        detail: `Answer "${input.answer}" is not valid for a ${row.kind} request.`,
-      });
-    }
-
-    const nextStatus = input.answer === "decline" ? "declined" : "approved";
-    const settled = yield* store.settleApproval({
-      requestId: input.requestId,
-      status: nextStatus,
-      answer: input.answer,
-      settledAt: nowIso,
-    });
-    if (!settled) return;
-
-    yield* settleApprovalRow(input.threadId, input.requestId, input.answer).pipe(Effect.ignore);
-
-    if (input.answer !== "decline") {
-      const record = yield* store.get(input.threadId).pipe(Effect.orElseSucceed(() => null));
-      if (record !== null) {
-        const scope = input.answer === "allowProject" ? "project" : "thread";
-        const mode: ContainerGrantMode | null =
-          row.kind === "folder" ? (input.answer === "allowRw" ? "rw" : "ro") : null;
-        if (row.kind === "site" && scope === "project") {
-          // Persist project site allowance into containerPolicy under settings lock (§11.2).
-          yield* serverSettings
-            .updateContainerPolicy((current) => {
-              const existingProject = current.projects[record.projectId] ?? {
-                allowedSites: [],
-                sharedFolders: [],
-              };
-              const allowedSites = existingProject.allowedSites.includes(row.target)
-                ? existingProject.allowedSites
-                : [...existingProject.allowedSites, row.target];
-              return {
-                ...current,
-                projects: {
-                  ...current.projects,
-                  [record.projectId]: {
-                    ...existingProject,
-                    allowedSites,
-                  },
-                },
-              };
-            })
-            .pipe(Effect.ignore);
-        }
-        yield* store
-          .insertGrant({
-            id: `grant:${NodeCrypto.randomUUID()}`,
-            scope,
-            threadId: scope === "thread" ? input.threadId : null,
-            projectId: record.projectId,
-            kind: row.kind,
-            target: row.target,
-            mode,
-            createdAt: nowIso,
-            revokedAt: null,
-          })
-          .pipe(Effect.ignore);
-        if (input.onApproved !== undefined) {
-          yield* input
-            .onApproved({ kind: row.kind, scope, target: row.target, mode })
-            .pipe(Effect.ignore);
-        }
-      }
-    }
-
-    const waiter = waiters.get(input.requestId);
-    if (waiter !== undefined) {
-      waiters.delete(input.requestId);
-      yield* Deferred.succeed(waiter, input.answer);
-    }
   });
 
   const cancelForThread: ContainerApprovals["Service"]["cancelForThread"] = Effect.fn(
@@ -869,7 +833,6 @@ const make = Effect.gen(function* () {
   return ContainerApprovals.of({
     requestSite,
     requestFolder,
-    answerApproval,
     cancelForThread,
     notifySettled,
   });

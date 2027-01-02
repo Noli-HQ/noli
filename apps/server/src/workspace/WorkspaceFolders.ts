@@ -787,21 +787,34 @@ const make = Effect.gen(function* () {
     "WorkspaceFolders.submodules",
   )(function* (input) {
     // A worktree can outlive its project record; its submodules are then named by where they are.
+    const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
+    if (
+      own !== null &&
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(own))) !== null
+    ) {
+      return [];
+    }
     const projectRoot = yield* readProject(input.projectId).pipe(
       Effect.map((project) => path.resolve(project.workspaceRoot)),
       Effect.option,
     );
-    const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
     const root = own ?? Option.getOrNull(projectRoot);
     if (root === null) return [];
+    if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(root))) !== null) {
+      return [];
+    }
     const identity = Option.getOrElse(projectRoot, () => root);
+    const candidateFolders = input.folders.filter((folder) => folder.isGitRepository);
+    const confinedFlags = yield* Effect.forEach(
+      candidateFolders,
+      (folder) => Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(folder.path)),
+      { concurrency: DETECTION_CONCURRENCY },
+    );
     return yield* submodulesOf([
       { path: root, identity },
-      ...input.folders.flatMap((folder) =>
-        folder.isGitRepository
-          ? [{ path: folder.path, identity: folder.repositoryPath ?? folder.path }]
-          : [],
-      ),
+      ...candidateFolders
+        .filter((_, index) => confinedFlags[index] === null)
+        .map((folder) => ({ path: folder.path, identity: folder.repositoryPath ?? folder.path })),
     ]);
   });
 

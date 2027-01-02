@@ -2359,6 +2359,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     | { readonly kind: "container"; readonly ownerThreadId: ThreadId; readonly workingDir: string },
     TerminalCwdError
   > {
+    if (cwd.includes("\0")) {
+      return yield* new TerminalCwdNotDirectoryError({ cwd });
+    }
     const threadId = ThreadId.make(rawThreadId);
     const confinedCwd = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
     let ownerThreadId: ThreadId | null = null;
@@ -2370,15 +2373,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       if (resolved.target === "container") {
         ownerThreadId = resolved.ownerThreadId;
       }
-    } else if (Option.isSome(containerStore)) {
-      if (yield* containerStore.value.isConfinedThread(threadId)) {
-        ownerThreadId = threadId;
-      }
+    } else if (confinedCwd !== null) {
+      // Fail closed when ContainerTarget is unavailable and cwd points into a confined worktree.
+      return yield* new TerminalCwdNotDirectoryError({ cwd });
     }
-    if (ownerThreadId === null && confinedCwd === null) {
+    if (ownerThreadId === null) {
+      if (confinedCwd !== null) {
+        // Host threads must never open terminals inside another thread's confined worktree.
+        return yield* new TerminalCwdNotDirectoryError({ cwd });
+      }
       return { kind: "host" as const };
     }
-    const effectiveOwner = ownerThreadId ?? (confinedCwd!.threadId as ThreadId);
+    const effectiveOwner = ownerThreadId;
     if (Option.isNone(containerStore)) {
       return yield* new TerminalCwdNotFoundError({ cwd });
     }
@@ -2390,7 +2396,38 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
     // A confined thread's terminal outside its confined worktree is refused (Server v2 §7.1).
     if (cwd === "/workspace" || cwd.startsWith("/workspace/")) {
-      return { kind: "container" as const, ownerThreadId: effectiveOwner, workingDir: cwd };
+      const normalizedSegments: Array<string> = [];
+      for (const segment of cwd.split("/")) {
+        if (segment.length === 0 || segment === ".") continue;
+        if (segment === "..") {
+          normalizedSegments.pop();
+        } else {
+          normalizedSegments.push(segment);
+        }
+      }
+      const normalizedPosix = `/${normalizedSegments.join("/")}`;
+      if (normalizedPosix !== "/workspace" && !normalizedPosix.startsWith("/workspace/")) {
+        return yield* new TerminalCwdNotDirectoryError({ cwd });
+      }
+      return {
+        kind: "container" as const,
+        ownerThreadId: effectiveOwner,
+        workingDir: normalizedPosix,
+      };
+    }
+    if (confinedCwd !== null && confinedCwd.threadId === effectiveOwner) {
+      const posixRel = confinedCwd.relativePath
+        .split(/[\\/]/)
+        .filter((seg) => seg.length > 0 && seg !== ".")
+        .join("/");
+      if (posixRel.split("/").some((seg) => seg === "..")) {
+        return yield* new TerminalCwdNotDirectoryError({ cwd });
+      }
+      return {
+        kind: "container" as const,
+        ownerThreadId: effectiveOwner,
+        workingDir: posixRel.length === 0 ? "/workspace" : `/workspace/${posixRel}`,
+      };
     }
     if (record.worktreePath !== null) {
       const normalizedRoot = path.resolve(record.worktreePath);
@@ -5341,14 +5378,31 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     withThreadLock(
       input.threadId,
       Effect.gen(function* () {
-        const running = (yield* sessionsForThread(input.threadId)).filter(
+        const sessions = (yield* sessionsForThread(input.threadId)).filter(
+          (session) =>
+            (input.terminalId === undefined || session.terminalId === input.terminalId) &&
+            (input.expectedPid === undefined || session.pid === input.expectedPid),
+        );
+        // Clean up exited container shells and targeted container setup shells without invoking host `ps`.
+        const closableContainerSessions = sessions.filter(
+          (session) =>
+            session.process !== null &&
+            ContainerPtyAdapter.isContainerPtyProcess(session.process) &&
+            (session.status !== "running" || input.terminalId !== undefined),
+        );
+        if (closableContainerSessions.length > 0) {
+          yield* Effect.forEach(
+            closableContainerSessions,
+            (session) => closeSession(input.threadId, session.terminalId, false),
+            { discard: true },
+          );
+        }
+        const running = sessions.filter(
           (session): session is TerminalSessionState & { pid: number } =>
             session.status === "running" &&
             Number.isInteger(session.pid) &&
             (session.process === null ||
-              !ContainerPtyAdapter.isContainerPtyProcess(session.process)) &&
-            (input.terminalId === undefined || session.terminalId === input.terminalId) &&
-            (input.expectedPid === undefined || session.pid === input.expectedPid),
+              !ContainerPtyAdapter.isContainerPtyProcess(session.process)),
         );
         if (running.length === 0) return;
         const marks = new Map(

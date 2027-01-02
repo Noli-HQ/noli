@@ -16,6 +16,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
@@ -24,8 +25,36 @@ import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
 const INSPECT_IDLE_TTL_MS = 60_000;
+const INSPECT_CONCURRENCY_LIMIT = 6;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+/** Centralized hardened Git `-c` flags neutralizing repository hooks, fsmonitor, ext-diff, and pager. */
+export const HARDENED_CONTAINER_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
+  "-c",
+  "safe.directory=/workspace",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "protocol.ext.allow=never",
+  "-c",
+  "diff.external=",
+  "-c",
+  "diff.relative=false",
+];
+
+/** Centralized hardened Git env disabling system/global config and interactive prompts. */
+export const HARDENED_CONTAINER_GIT_ENV: ReadonlyArray<string> = [
+  "GIT_CONFIG_NOSYSTEM=1",
+  "GIT_CONFIG_GLOBAL=/dev/null",
+  "GIT_TERMINAL_PROMPT=0",
+];
 
 export type InspectClass = "C" | "W";
 export type ContainerExecClass = "C" | "W" | "R";
@@ -57,6 +86,7 @@ interface PooledInspectContainer {
   readonly containerId: string;
   readonly engineId: string | null;
   readonly harnessUser: string;
+  readonly semaphore: Semaphore.Semaphore;
   activeCount: number;
   idleFiber: Fiber.Fiber<void> | null;
   closed: boolean;
@@ -301,15 +331,34 @@ const make = Effect.gen(function* () {
     }
     const fiber = yield* Effect.sleep(Duration.millis(INSPECT_IDLE_TTL_MS)).pipe(
       Effect.andThen(
-        Effect.suspend(() =>
-          entry.closed || entry.activeCount > 0 ? Effect.void : destroyEntry(entry),
-        ),
+        Effect.suspend(() => {
+          if (entry.closed || entry.activeCount > 0) return Effect.void;
+          // Clear idleFiber BEFORE calling destroyEntry so the idle fiber never interrupts itself.
+          entry.idleFiber = null;
+          return destroyEntry(entry);
+        }),
       ),
       Effect.ignore,
       Effect.forkIn(cleanupScope),
     );
     entry.idleFiber = fiber;
   });
+
+  const invalidateThread = Effect.fn("ContainerInspector.invalidateThread")(function* (
+    threadId: ThreadId,
+  ) {
+    for (const cls of ["C", "W"] as const) {
+      const entry = pool.get(poolKey(threadId, cls));
+      if (entry !== undefined) {
+        yield* destroyEntry(entry);
+      }
+    }
+  });
+
+  const unregisterLifecycle = reconciler.registerLifecycleListener((threadId) =>
+    invalidateThread(threadId),
+  );
+  yield* Effect.addFinalizer(() => Effect.sync(unregisterLifecycle));
 
   const acquireInspectContainer = Effect.fnUntraced(function* (
     record: ContainerRecord,
@@ -357,19 +406,14 @@ const make = Effect.gen(function* () {
                     detail: `Thread ${record.threadId} has no worktreePath for Class W inspection.`,
                   });
                 }
-                const prepared = yield* git.prepareIsolation({
-                  threadId: record.threadId,
-                  projectRootPath: record.projectRootPath,
-                  worktreePath: record.worktreePath,
-                  existingBaseCommit: record.baseCommit,
-                });
+                const hostGitPointerFile = yield* git.ensureGitPointerFile(record.threadId);
                 created = yield* runtime.createAndStartWorkspaceInspectContainer({
                   threadId: record.threadId,
                   image: record.image,
                   gitdirVolume: record.gitdirVolume,
                   hostObjectsDir,
                   worktreePath: record.worktreePath,
-                  hostGitPointerFile: prepared.hostGitPointerFile,
+                  hostGitPointerFile,
                   expectedEngineId: record.engineId,
                 });
               } else {
@@ -379,21 +423,46 @@ const make = Effect.gen(function* () {
                   gitdirVolume: record.gitdirVolume,
                   hostObjectsDir,
                   expectedEngineId: record.engineId,
+                  containerNameOverride: ContainerRuntime.pooledClassCInspectContainerName(
+                    record.threadId,
+                  ),
                 });
               }
 
-              yield* broker.ensureRunning(created.dockerEndpoint);
-              const attached = yield* broker.attach({
-                dockerEndpoint: created.dockerEndpoint,
-                threadId: brokerThreadId,
-                containerId: created.containerId,
-                generation: record.generation,
-                bridgeUser: created.identity.bridgeUser,
-                harnessUser: created.identity.harnessUser,
-                allowedHosts: [],
-                gatewayHosts: [],
-              });
+              // Clean up created inspect container if broker startup/attach fails or is interrupted.
+              const attached = yield* Effect.onError(
+                Effect.gen(function* () {
+                  yield* broker.ensureRunning(created.dockerEndpoint);
+                  return yield* broker.attach({
+                    dockerEndpoint: created.dockerEndpoint,
+                    threadId: brokerThreadId,
+                    containerId: created.containerId,
+                    generation: record.generation,
+                    bridgeUser: created.identity.bridgeUser,
+                    harnessUser: created.identity.harnessUser,
+                    allowedHosts: [],
+                    gatewayHosts: [],
+                  });
+                }),
+                () =>
+                  broker
+                    .detach(brokerThreadId)
+                    .pipe(
+                      Effect.ignore,
+                      Effect.andThen(
+                        runtime
+                          .stopContainer(created.containerId, record.engineId)
+                          .pipe(Effect.ignore),
+                      ),
+                      Effect.andThen(
+                        runtime
+                          .removeContainer(created.containerId, record.engineId)
+                          .pipe(Effect.ignore),
+                      ),
+                    ),
+              );
               if (!attached.ok) {
+                yield* broker.detach(brokerThreadId).pipe(Effect.ignore);
                 yield* runtime
                   .stopContainer(created.containerId, record.engineId)
                   .pipe(Effect.ignore);
@@ -414,6 +483,7 @@ const make = Effect.gen(function* () {
                 containerId: created.containerId,
                 engineId: record.engineId,
                 harnessUser: created.identity.harnessUser,
+                semaphore: Semaphore.makeUnsafe(INSPECT_CONCURRENCY_LIMIT),
                 activeCount: 1,
                 idleFiber: null,
                 closed: false,
@@ -448,12 +518,7 @@ const make = Effect.gen(function* () {
     }
 
     // Class R always ensures the thread container is running.
-    // Class C and W reuse the thread container when it is already running (avoiding extra containers).
-    const useRunningThread =
-      input.executionClass === "R" ||
-      (record.actualState === "running" && record.containerId !== null);
-
-    if (useRunningThread) {
+    if (input.executionClass === "R") {
       const handle = yield* reconciler.ensureRunning(input.threadId);
       const workingDir = input.workingDir ?? "/workspace";
       const socket = yield* broker.openExecStream({
@@ -471,46 +536,67 @@ const make = Effect.gen(function* () {
       });
     }
 
-    // Stopped / archived thread: use pooled read-only inspect container (Class C or Class W).
+    // Class C and W NEVER call reconciler.ensureRunning (Server v2 §6.1): if the thread is
+    // currently running, try broker.openExecStream directly and fall back to the read-only inspect
+    // pool on not_attached or stopped state.
+    if (record.actualState === "running" && record.containerId !== null) {
+      const connected = yield* runtime
+        .connectEngine(record.engineId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (connected !== null) {
+        const directSocket = yield* broker
+          .openExecStream({
+            threadId: input.threadId,
+            user: connected.identity.harnessUser,
+            workingDir: input.workingDir ?? "/workspace",
+            env: input.env ?? [],
+            cmd: input.cmd,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (directSocket !== null) {
+          return yield* runFramedExecOnSocket({
+            socket: directSocket,
+            stdin: input.stdin,
+            timeoutMs: input.timeoutMs,
+            maxOutputBytes: input.maxOutputBytes,
+          });
+        }
+      }
+    }
+
+    // Stopped / archived / not-attached thread: use pooled read-only inspect container (Class C or W).
     const entry = yield* acquireInspectContainer(record, input.executionClass);
     return yield* Effect.ensuring(
-      Effect.gen(function* () {
-        const workingDir =
-          input.workingDir ?? (input.executionClass === "W" ? "/workspace" : "/tmp");
-        const baseEnv =
-          input.executionClass === "W"
-            ? ["GIT_OPTIONAL_LOCKS=0", ...(input.env ?? [])]
-            : (input.env ?? []);
-        const socket = yield* broker.openExecStream({
-          threadId: entry.brokerThreadId,
-          user: entry.harnessUser,
-          workingDir,
-          env: baseEnv,
-          cmd: input.cmd,
-        });
-        return yield* runFramedExecOnSocket({
-          socket,
-          stdin: input.stdin,
-          timeoutMs: input.timeoutMs,
-          maxOutputBytes: input.maxOutputBytes,
-        });
-      }),
+      entry.semaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const workingDir =
+            input.workingDir ?? (input.executionClass === "W" ? "/workspace" : "/tmp");
+          const baseEnv =
+            input.executionClass === "W"
+              ? ["GIT_OPTIONAL_LOCKS=0", ...(input.env ?? [])]
+              : (input.env ?? []);
+          const socket = yield* broker
+            .openExecStream({
+              threadId: entry.brokerThreadId,
+              user: entry.harnessUser,
+              workingDir,
+              env: baseEnv,
+              cmd: input.cmd,
+            })
+            .pipe(Effect.tapError(() => destroyEntry(entry)));
+          return yield* runFramedExecOnSocket({
+            socket,
+            stdin: input.stdin,
+            timeoutMs: input.timeoutMs,
+            maxOutputBytes: input.maxOutputBytes,
+          });
+        }),
+      ),
       Effect.gen(function* () {
         entry.activeCount = Math.max(0, entry.activeCount - 1);
         yield* scheduleIdleClose(entry);
       }),
     );
-  });
-
-  const invalidateThread = Effect.fn("ContainerInspector.invalidateThread")(function* (
-    threadId: ThreadId,
-  ) {
-    for (const cls of ["C", "W"] as const) {
-      const entry = pool.get(poolKey(threadId, cls));
-      if (entry !== undefined) {
-        yield* destroyEntry(entry);
-      }
-    }
   });
 
   return ContainerInspector.of({

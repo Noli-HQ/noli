@@ -109,6 +109,7 @@ export function buildRootVolumeInitScript(input: {
 /**
  * Generates the one-time M1 -> M2 `.claude` volume copy script run as the **harness user**
  * (never root!) when upgrading an existing M1 home volume to per-harness `.claude` volume.
+ * Copy errors fail the init container; completion is marked only after all entries succeed.
  */
 export function buildLegacyClaudeCopyScript(): string {
   const skipChecks = CONTAINER_OVERLAY_TARGETS.filter((t) => t.harness === "claude")
@@ -117,7 +118,11 @@ export function buildLegacyClaudeCopyScript(): string {
 
   return [
     "set -eu",
-    "if [ ! -d /noli/home/.claude ] || [ -L /noli/home/.claude ]; then exit 0; fi",
+    "if [ -f /noli/claude-vol/.noli-m1-migrated ]; then exit 0; fi",
+    "if [ ! -d /noli/home/.claude ] || [ -L /noli/home/.claude ]; then",
+    "  : > /noli/claude-vol/.noli-m1-migrated",
+    "  exit 0",
+    "fi",
     "for item in /noli/home/.claude/* /noli/home/.claude/.[!.]* /noli/home/.claude/..?*; do",
     '  [ -e "$item" ] || continue',
     '  name=$(basename -- "$item")',
@@ -125,26 +130,67 @@ export function buildLegacyClaudeCopyScript(): string {
     skipChecks,
     "  esac",
     '  if [ ! -e "/noli/claude-vol/$name" ] && [ ! -L "/noli/claude-vol/$name" ]; then',
-    '    cp -a -- "$item" "/noli/claude-vol/$name" || true',
+    '    cp -a -- "$item" "/noli/claude-vol/$name"',
     "  fi",
     "done",
+    ": > /noli/claude-vol/.noli-m1-migrated",
+  ].join("\n");
+}
+
+/**
+ * Validates a branch name before using it under `/noli/gitdir/refs/heads/` so path traversal,
+ * control chars, or invalid ref syntax can never write outside `refs/heads/`.
+ */
+export function isValidSeedBranchName(branch: string): boolean {
+  const trimmed = branch.trim();
+  if (trimmed.length === 0 || trimmed.length > 512) return false;
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
+    trimmed.endsWith(".lock") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("\\") ||
+    /[\x00-\x1f\x7f ~^:?*[\]]/.test(trimmed)
+  ) {
+    return false;
+  }
+  return trimmed
+    .split("/")
+    .every((seg) => seg.length > 0 && !seg.startsWith(".") && !seg.endsWith(".lock"));
+}
+
+/**
+ * Idempotent non-root home-volume seed script (Server v2 §5.4–§5.5).
+ * Runs separately from `git-seed` so `clearHome` always reseeds `.gitconfig` and `.claude.json`.
+ */
+export function buildHarnessHomeSeedScript(): string {
+  return [
+    "set -eu",
+    "if [ ! -e /noli/home/.gitconfig ] && [ ! -L /noli/home/.gitconfig ]; then",
+    '  printf "[safe]\\n\\tdirectory = /workspace\\n" > /noli/home/.gitconfig',
+    "fi",
+    "if [ ! -e /noli/home/.claude/.claude.json ] && [ ! -L /noli/home/.claude/.claude.json ]; then",
+    '  printf "{}\\n" > /noli/home/.claude/.claude.json',
+    "fi",
   ].join("\n");
 }
 
 /**
  * Builds the harness-user Git seeding script (Server v2 §5.2, §5.5).
- * Runs ONCE as the non-root `harnessUser` when host-recorded `gitdir_seeded_at IS NULL`,
- * mounting ONLY `/noli/gitdir`, `/noli/git-objects:ro`, `/noli/home`, and `/noli/home/.claude`
- * (NEVER `/workspace` and NEVER root!).
+ * Preserves existing `HEAD`, branch refs, and index when upgrading an M1 gitdir so commits are
+ * never orphaned, while ensuring alternates, core settings, and sanitized remotes are present.
  */
 export function buildHarnessGitSeedScript(input: {
   readonly remotes: ReadonlyArray<SanitizedContainerRemote>;
   readonly threadBranch: string | null;
 }): string {
+  const safeRemotes = input.remotes.filter((r) => /^[A-Za-z0-9._-]+$/.test(r.name));
   const remoteConfigLines: Array<string> = [];
-  for (const remote of input.remotes) {
-    // Only allow safe remote names and credential-free URLs.
-    if (!/^[A-Za-z0-9._-]+$/.test(remote.name)) continue;
+  for (const remote of safeRemotes) {
     remoteConfigLines.push(
       `[remote "${remote.name}"]`,
       `\turl = ${remote.fetchUrl}`,
@@ -166,36 +212,53 @@ export function buildHarnessGitSeedScript(input: {
     "",
   ].join("\n");
 
+  const mergeRemoteLines = safeRemotes.flatMap((remote) => [
+    `  if ! GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config --get ${shellQuote(`remote.${remote.name}.url`)} >/dev/null 2>&1; then`,
+    `    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config ${shellQuote(`remote.${remote.name}.url`)} ${shellQuote(remote.fetchUrl)}`,
+    `    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config ${shellQuote(`remote.${remote.name}.fetch`)} ${shellQuote(`+refs/heads/*:refs/remotes/${remote.name}/*`)}`,
+    "  fi",
+  ]);
+
   const lines: Array<string> = [
     "set -eu",
     "mkdir -p -- /noli/gitdir/objects/info /noli/gitdir/refs/heads /noli/gitdir/refs/tags",
     'printf "/noli/git-objects\\n" > /noli/gitdir/objects/info/alternates',
+    "if [ ! -e /noli/gitdir/config ] && [ ! -L /noli/gitdir/config ]; then",
     `cat <<'NOLI_GIT_CFG_EOF' > /noli/gitdir/config\n${gitConfigBody}NOLI_GIT_CFG_EOF`,
-    "if [ ! -e /noli/home/.gitconfig ] && [ ! -L /noli/home/.gitconfig ]; then",
-    '  printf "[safe]\\n\\tdirectory = /workspace\\n" > /noli/home/.gitconfig',
-    "fi",
-    // Seed `.claude.json` once without MCP servers (Server v2 §5.5).
-    "if [ ! -e /noli/home/.claude/.claude.json ] && [ ! -L /noli/home/.claude/.claude.json ]; then",
-    '  printf "{}\\n" > /noli/home/.claude/.claude.json',
+    "else",
+    "  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config core.worktree /workspace",
+    "  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config core.checkStat minimal",
+    "  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config core.trustctime false",
+    "  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git config --file /noli/gitdir/config core.fsmonitor false",
+    ...mergeRemoteLines,
     "fi",
   ];
 
-  if (input.threadBranch !== null && input.threadBranch.trim().length > 0) {
-    const branchRef = `refs/heads/${input.threadBranch.trim()}`;
+  const validBranch =
+    input.threadBranch !== null && isValidSeedBranchName(input.threadBranch)
+      ? input.threadBranch.trim()
+      : null;
+
+  // Preserve existing HEAD, branch ref, and index when upgrading an M1 gitdir volume (P0-2).
+  lines.push("if [ ! -e /noli/gitdir/HEAD ] && [ ! -L /noli/gitdir/HEAD ]; then");
+  if (validBranch !== null) {
+    const branchRef = `refs/heads/${validBranch}`;
     lines.push(
-      `branch_dir=$(dirname -- ${shellQuote(`/noli/gitdir/${branchRef}`)})`,
-      'mkdir -p -- "$branch_dir"',
-      `printf "%s\\n" "$NOLI_BASE_COMMIT" > ${shellQuote(`/noli/gitdir/${branchRef}`)}`,
-      `printf "ref: %s\\n" ${shellQuote(branchRef)} > /noli/gitdir/HEAD`,
+      `  branch_dir=$(dirname -- ${shellQuote(`/noli/gitdir/${branchRef}`)})`,
+      '  mkdir -p -- "$branch_dir"',
+      `  if [ ! -e ${shellQuote(`/noli/gitdir/${branchRef}`)} ]; then`,
+      `    printf "%s\\n" "$NOLI_BASE_COMMIT" > ${shellQuote(`/noli/gitdir/${branchRef}`)}`,
+      "  fi",
+      `  printf "ref: %s\\n" ${shellQuote(branchRef)} > /noli/gitdir/HEAD`,
     );
   } else {
-    lines.push('printf "%s\\n" "$NOLI_BASE_COMMIT" > /noli/gitdir/HEAD');
+    lines.push('  printf "%s\\n" "$NOLI_BASE_COMMIT" > /noli/gitdir/HEAD');
   }
-
   lines.push(
-    "rm -f /noli/gitdir/index.lock",
-    "if [ ! -e /noli/gitdir/index ] && [ ! -L /noli/gitdir/index ]; then",
-    '  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory=/noli/gitdir -c core.fsmonitor=false --git-dir=/noli/gitdir read-tree "$NOLI_BASE_COMMIT"',
+    "  rm -f /noli/gitdir/index.lock",
+    "  if [ ! -e /noli/gitdir/index ] && [ ! -L /noli/gitdir/index ]; then",
+    '    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory=/noli/gitdir -c core.fsmonitor=false --git-dir=/noli/gitdir read-tree "$NOLI_BASE_COMMIT"',
+    "  fi",
     "fi",
   );
   return lines.join("\n");
@@ -286,14 +349,52 @@ const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphemeralIni
             detail: `${input.role} container failed to start (HTTP ${started.status}).`,
           });
         }
-        const waited = yield* input.conn
-          .send(`wait:${input.role}`, "POST", `/containers/${encodeURIComponent(containerId)}/wait`)
-          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-        const exitCode = record(waited.body).StatusCode;
-        if (waited.status >= 300 || exitCode !== 0) {
+        // Retry /wait across DockerEngine's 30s per-request timeout while container is still running
+        // (up to 6x = 3 minutes) so large recursive chown or read-tree init runs never time out prematurely.
+        let exitCode: unknown = null;
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const waited = yield* input.conn
+            .send(
+              `wait:${input.role}`,
+              "POST",
+              `/containers/${encodeURIComponent(containerId)}/wait`,
+            )
+            .pipe(
+              Effect.map((res) => ({ _tag: "done" as const, res })),
+              Effect.catch((err) => Effect.succeed({ _tag: "error" as const, err })),
+            );
+          if (waited._tag === "done") {
+            if (waited.res.status >= 300) {
+              return yield* new ContainerOperationError({
+                operation: input.role,
+                detail: `${input.role} wait returned HTTP ${waited.res.status}.`,
+              });
+            }
+            exitCode = record(waited.res.body).StatusCode;
+            break;
+          }
+          const inspected = yield* input.conn
+            .send(
+              `inspect:${input.role}`,
+              "GET",
+              `/containers/${encodeURIComponent(containerId)}/json`,
+            )
+            .pipe(
+              Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+            );
+          if (inspected.status !== 200) {
+            return yield* new ContainerEngineUnavailable({ reason: waited.err.message });
+          }
+          const state = record(record(inspected.body).State);
+          if (state.Running !== true) {
+            exitCode = state.ExitCode;
+            break;
+          }
+        }
+        if (exitCode !== 0) {
           return yield* new ContainerOperationError({
             operation: input.role,
-            detail: `${input.role} exited with status ${String(exitCode ?? waited.status)}.`,
+            detail: `${input.role} exited with status ${String(exitCode ?? "timeout")}.`,
           });
         }
       }),
@@ -353,7 +454,9 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       [input.gitdirVolume, "gitdir"],
     ] as const;
 
+    let createdHomeFresh = false;
     let createdClaudeFresh = false;
+    let createdGitdirFresh = false;
     let homeExistedBefore = false;
 
     for (const [name, role] of volumeSpecs) {
@@ -393,10 +496,16 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
           detail: `Docker returned HTTP ${created.status} creating volume ${name}.`,
         });
       }
+      if (role === "home") createdHomeFresh = true;
       if (role === "claude") createdClaudeFresh = true;
+      if (role === "gitdir") createdGitdirFresh = true;
     }
 
-    const needsRecursiveChown = input.existingVolumeLayout < CURRENT_VOLUME_LAYOUT;
+    const needsRecursiveChown =
+      input.existingVolumeLayout < CURRENT_VOLUME_LAYOUT ||
+      createdHomeFresh ||
+      createdClaudeFresh ||
+      createdGitdirFresh;
 
     // 1. Unconditional root stub normalization in pinned image (NO skip condition, NO /workspace, NO git).
     yield* runEphemeralInitContainer({
@@ -437,8 +546,8 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       hooks: input.hooks,
     });
 
-    // 2. M1 -> M2 one-time `.claude` copy as harness user (preserves M1 transcripts when upgrading).
-    if (needsRecursiveChown && homeExistedBefore && createdClaudeFresh) {
+    // 2. M1 -> M2 one-time `.claude` copy as harness user (retried across crashes until marker exists).
+    if (input.existingVolumeLayout < CURRENT_VOLUME_LAYOUT && homeExistedBefore) {
       yield* runEphemeralInitContainer({
         conn: input.conn,
         threadId: input.threadId,
@@ -478,9 +587,50 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       });
     }
 
-    // 3. One-time Git seeding as harness user (NEVER root, NEVER mounting /workspace).
+    // 3. Idempotent non-root home seed (`.gitconfig` + `.claude.json`) so `clearHome` always reseeds.
+    if (createdHomeFresh || createdClaudeFresh || input.gitdirSeededAt === null) {
+      yield* runEphemeralInitContainer({
+        conn: input.conn,
+        threadId: input.threadId,
+        role: "home-seed",
+        pinnedImage: input.pinnedImage,
+        user: input.identity.harnessUser,
+        env: ["HOME=/noli/home"],
+        script: buildHarnessHomeSeedScript(),
+        capAdd: [],
+        mounts: [
+          {
+            Type: "bind",
+            Source: input.passwdPath,
+            Target: "/etc/passwd",
+            ReadOnly: true,
+          },
+          {
+            Type: "bind",
+            Source: input.groupPath,
+            Target: "/etc/group",
+            ReadOnly: true,
+          },
+          {
+            Type: "volume",
+            Source: input.homeVolume,
+            Target: "/noli/home",
+            VolumeOptions: { NoCopy: true },
+          },
+          {
+            Type: "volume",
+            Source: input.claudeVolume,
+            Target: "/noli/home/.claude",
+            VolumeOptions: { NoCopy: true },
+          },
+        ],
+        hooks: input.hooks,
+      });
+    }
+
+    // 4. One-time Git seeding as harness user (re-runs if a missing gitdir volume was recreated).
     let nextGitdirSeededAt = input.gitdirSeededAt;
-    if (nextGitdirSeededAt === null) {
+    if (nextGitdirSeededAt === null || createdGitdirFresh) {
       yield* runEphemeralInitContainer({
         conn: input.conn,
         threadId: input.threadId,
@@ -511,18 +661,6 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
             Source: input.groupPath,
             Target: "/etc/group",
             ReadOnly: true,
-          },
-          {
-            Type: "volume",
-            Source: input.homeVolume,
-            Target: "/noli/home",
-            VolumeOptions: { NoCopy: true },
-          },
-          {
-            Type: "volume",
-            Source: input.claudeVolume,
-            Target: "/noli/home/.claude",
-            VolumeOptions: { NoCopy: true },
           },
           {
             Type: "volume",

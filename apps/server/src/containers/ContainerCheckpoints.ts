@@ -11,7 +11,7 @@ import {
   type VcsCheckpointOps,
   type VcsCheckpointRange,
 } from "../vcs/VcsDriver.ts";
-import type * as ContainerInspector from "./ContainerInspector.ts";
+import * as ContainerInspector from "./ContainerInspector.ts";
 
 export type CheckpointExecutionClass = "C" | "W" | "R";
 
@@ -76,6 +76,10 @@ const buildExcludePathspecs = (
     .filter((entry) => entry.length > 0 && !entry.includes("\0"))
     .map((entry) => `:(exclude,top)${entry}`);
 
+const { HARDENED_CONTAINER_GIT_CONFIG_ARGS, HARDENED_CONTAINER_GIT_ENV } = ContainerInspector;
+
+const HARDENED_GIT_SH_FLAGS = HARDENED_CONTAINER_GIT_CONFIG_ARGS.join(" ");
+
 /**
  * Builds `VcsCheckpointOps` executing strictly inside a confined container thread via
  * `ContainerInspector` (Class C/W/R, Server v2 §6.1–§6.2).
@@ -107,13 +111,10 @@ export function makeContainerCheckpointOps(input: {
           "git",
           "--git-dir=/noli/gitdir",
           ...(executionClass === "C" ? [] : ["--work-tree=/workspace"]),
-          "-c",
-          "safe.directory=/workspace",
-          "-c",
-          "core.fsmonitor=false",
+          ...HARDENED_CONTAINER_GIT_CONFIG_ARGS,
           ...args,
         ],
-        env: ["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", ...(options?.env ?? [])],
+        env: [...HARDENED_CONTAINER_GIT_ENV, ...(options?.env ?? [])],
         stdin: options?.stdin,
         maxOutputBytes: options?.maxOutputBytes,
       })
@@ -137,7 +138,7 @@ export function makeContainerCheckpointOps(input: {
         executionClass,
         workingDir: executionClass === "C" ? "/tmp" : "/workspace",
         cmd: ["/bin/sh", "-c", script],
-        env: ["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", ...(env ?? [])],
+        env: [...HARDENED_CONTAINER_GIT_ENV, ...(env ?? [])],
       })
       .pipe(
         mapInspectorError(operation, cwd),
@@ -164,11 +165,11 @@ export function makeContainerCheckpointOps(input: {
     const prevRef = args.previousCheckpointRef ?? "";
     const script = [
       "set -eu",
-      'GIT="git --git-dir=/noli/gitdir --work-tree=/workspace -c safe.directory=/workspace -c core.fsmonitor=false"',
-      'TMP_IDX="/tmp/noli-ckpt-idx-$$-$(date +%s%N 2>/dev/null || echo 0)"',
+      `GIT="git --git-dir=/noli/gitdir --work-tree=/workspace ${HARDENED_GIT_SH_FLAGS}"`,
+      "TMP_IDX=$(mktemp /tmp/noli-ckpt.XXXXXX)",
       'trap \'rm -f "$TMP_IDX" "${TMP_IDX}.lock"\' EXIT',
       "HEAD_SHA=$($GIT rev-parse --verify --quiet HEAD^{commit} || true)",
-      'if [ -f /noli/gitdir/index ]; then cp /noli/gitdir/index "$TMP_IDX"; fi',
+      'if [ -f /noli/gitdir/index ]; then cp /noli/gitdir/index "$TMP_IDX"; else rm -f "$TMP_IDX"; fi',
       'export GIT_INDEX_FILE="$TMP_IDX"',
       excludeArgs.length > 0 ? `$GIT add -A -- . ${excludeArgs}` : "$GIT add -A -- .",
       "TREE=$($GIT write-tree)",
@@ -228,7 +229,7 @@ export function makeContainerCheckpointOps(input: {
       "W",
       [
         "set -eu",
-        'GIT="git --git-dir=/noli/gitdir --work-tree=/workspace -c safe.directory=/workspace -c core.fsmonitor=false"',
+        `GIT="git --git-dir=/noli/gitdir --work-tree=/workspace ${HARDENED_GIT_SH_FLAGS}"`,
         "HEAD_SHA=$($GIT rev-parse --verify --quiet HEAD^{commit} || true)",
         'if [ -z "$HEAD_SHA" ]; then exit 0; fi',
         "STATUS=$($GIT status --porcelain=v1 --untracked-files=normal)",
@@ -252,8 +253,8 @@ export function makeContainerCheckpointOps(input: {
         : [];
     const script = [
       "set -eu",
-      'GIT="git --git-dir=/noli/gitdir -c safe.directory=/workspace -c core.fsmonitor=false"',
-      'TREE=$($GIT rev-parse --verify "${NOLI_HEAD}^{tree}")',
+      `GIT="git --git-dir=/noli/gitdir ${HARDENED_GIT_SH_FLAGS}"`,
+      'TREE=$($GIT rev-parse --verify --end-of-options "${NOLI_HEAD}^{tree}")',
       'export GIT_AUTHOR_NAME="Noli Checkpoint" GIT_AUTHOR_EMAIL="checkpoint@noli.local" GIT_COMMITTER_NAME="Noli Checkpoint" GIT_COMMITTER_EMAIL="checkpoint@noli.local"',
       'COMMIT=$(printf "noli head checkpoint\\n" | $GIT commit-tree "$TREE" -p "$NOLI_HEAD")',
       '$GIT update-ref -- "$NOLI_CKPT_REF" "$COMMIT"',
@@ -271,7 +272,7 @@ export function makeContainerCheckpointOps(input: {
     const res = yield* execGit(
       "hasCheckpointRef",
       "C",
-      ["rev-parse", "--verify", "--quiet", `${args.checkpointRef}^{commit}`],
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", `${args.checkpointRef}^{commit}`],
       { allowNonZero: true },
     );
     return res.exitCode === 0 && SHA_PATTERN.test(res.stdout.trim());
@@ -282,9 +283,10 @@ export function makeContainerCheckpointOps(input: {
   )(function* (args) {
     const script = [
       "set -eu",
-      'GIT="git --git-dir=/noli/gitdir -c safe.directory=/workspace -c core.fsmonitor=false"',
-      'if $GIT rev-parse --verify --quiet "${NOLI_TO}^{commit}" >/dev/null; then printf "0\\n"; exit 0; fi',
-      'SRC=$($GIT rev-parse --verify --quiet "${NOLI_FROM}^{commit}" || true)',
+      `GIT="git --git-dir=/noli/gitdir ${HARDENED_GIT_SH_FLAGS}"`,
+      // Match host behavior: return true when the target checkpoint ref already exists.
+      'if $GIT rev-parse --verify --quiet --end-of-options "${NOLI_TO}^{commit}" >/dev/null; then printf "1\\n"; exit 0; fi',
+      'SRC=$($GIT rev-parse --verify --quiet --end-of-options "${NOLI_FROM}^{commit}" || true)',
       'if [ -z "$SRC" ]; then printf "0\\n"; exit 0; fi',
       '$GIT update-ref -- "$NOLI_TO" "$SRC"',
       'printf "1\\n"',
@@ -303,15 +305,15 @@ export function makeContainerCheckpointOps(input: {
     const excludeArgs = excludeSpecs.map((spec) => shellQuote(spec)).join(" ");
     const script = [
       "set -eu",
-      'GIT="git --git-dir=/noli/gitdir --work-tree=/workspace -c safe.directory=/workspace -c core.fsmonitor=false"',
-      'SRC=$($GIT rev-parse --verify --quiet "${NOLI_FROM}^{commit}" || true)',
+      `GIT="git --git-dir=/noli/gitdir --work-tree=/workspace ${HARDENED_GIT_SH_FLAGS}"`,
+      'SRC=$($GIT rev-parse --verify --quiet --end-of-options "${NOLI_FROM}^{commit}" || true)',
       'if [ -z "$SRC" ]; then printf "0\\n"; exit 0; fi',
       "HEAD_SHA=$($GIT rev-parse --verify --quiet HEAD^{commit} || true)",
       'SRC_HEAD=$($GIT rev-parse --verify --quiet "${SRC}^1" || true)',
       'if [ "$HEAD_SHA" != "$SRC_HEAD" ]; then printf "0\\n"; exit 0; fi',
-      'TMP_IDX="/tmp/noli-ckpt-chk-$$"',
+      "TMP_IDX=$(mktemp /tmp/noli-ckpt.XXXXXX)",
       'trap \'rm -f "$TMP_IDX" "${TMP_IDX}.lock"\' EXIT',
-      'if [ -f /noli/gitdir/index ]; then cp /noli/gitdir/index "$TMP_IDX"; fi',
+      'if [ -f /noli/gitdir/index ]; then cp /noli/gitdir/index "$TMP_IDX"; else rm -f "$TMP_IDX"; fi',
       'export GIT_INDEX_FILE="$TMP_IDX"',
       excludeArgs.length > 0 ? `$GIT add -A -- . ${excludeArgs}` : "$GIT add -A -- .",
       "CUR_TREE=$($GIT write-tree)",
@@ -334,23 +336,23 @@ export function makeContainerCheckpointOps(input: {
   const restoreCheckpoint: VcsCheckpointOps["restoreCheckpoint"] = Effect.fn(
     "ContainerCheckpoints.restoreCheckpoint",
   )(function* (args) {
-    const excludeCleanFlags = (args.excludePaths ?? [])
-      .map((entry) => entry.replace(/^\/+/, "").replace(/\/+$/, ""))
-      .filter((entry) => entry.length > 0)
-      .map((entry) => `-e ${shellQuote(entry)}`)
-      .join(" ");
+    const excludeSpecs = buildExcludePathspecs(args.excludePaths);
+    const excludeArgs = excludeSpecs.map((spec) => shellQuote(spec)).join(" ");
+    const scopePathspecs = excludeArgs.length > 0 ? `. ${excludeArgs}` : ".";
     const script = [
       "set -eu",
-      'GIT="git --git-dir=/noli/gitdir --work-tree=/workspace -c safe.directory=/workspace -c core.fsmonitor=false"',
-      'TARGET=$($GIT rev-parse --verify --quiet "${NOLI_CKPT_REF}^{commit}" || true)',
+      `GIT="git --git-dir=/noli/gitdir --work-tree=/workspace ${HARDENED_GIT_SH_FLAGS}"`,
+      'TARGET=$($GIT rev-parse --verify --quiet --end-of-options "${NOLI_CKPT_REF}^{commit}" || true)',
       'if [ -z "$TARGET" ]; then',
       '  if [ "$NOLI_FALLBACK_HEAD" = "1" ]; then',
       "    TARGET=$($GIT rev-parse --verify --quiet HEAD^{commit} || true)",
       "  fi",
       "fi",
       'if [ -z "$TARGET" ]; then printf "0\\n"; exit 0; fi',
-      '$GIT read-tree --reset -u "${TARGET}^{tree}"',
-      `$GIT clean -fd ${excludeCleanFlags}`.trim(),
+      // Match host restore behavior: scope tracked restore + untracked clean + index reset by excludePaths.
+      `$GIT restore --source "\${TARGET}^{tree}" --worktree --staged -- ${scopePathspecs}`,
+      `$GIT clean -fd -- ${scopePathspecs}`,
+      `$GIT reset --quiet -- ${scopePathspecs}`,
       'printf "1\\n"',
     ].join("\n");
     const res = yield* execSh("restoreCheckpoint", "R", script, [
@@ -390,7 +392,7 @@ export function makeContainerCheckpointOps(input: {
       const check = yield* execGit(
         "diffCheckpoints.verifyFrom",
         "C",
-        ["rev-parse", "--verify", "--quiet", `${fromRev}^{commit}`],
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", `${fromRev}^{commit}`],
         { allowNonZero: true },
       );
       if (check.exitCode !== 0) resolvedFrom = "HEAD";
@@ -399,8 +401,12 @@ export function makeContainerCheckpointOps(input: {
       "diff",
       "--no-color",
       "--no-ext-diff",
-      ...(args.format === "numstat" ? ["--numstat"] : ["--patch", "--binary"]),
+      "--no-textconv",
+      ...(args.format === "numstat"
+        ? ["--numstat", "-z"]
+        : ["--patch", "--binary", "--src-prefix=a/", "--dst-prefix=b/"]),
       ...(args.ignoreWhitespace ? ["-w"] : []),
+      "--end-of-options",
       `${resolvedFrom}..${toRev}`,
     ];
     const pathspecs: Array<string> = [
@@ -413,6 +419,17 @@ export function makeContainerCheckpointOps(input: {
     const res = yield* execGit("diffCheckpoints", "C", diffArgs, {
       maxOutputBytes: args.maxOutputBytes ?? CHECKPOINT_DIFF_MAX_OUTPUT_BYTES,
     });
+    if (args.format === "numstat" && res.stdoutTruncated) {
+      return yield* new VcsProcessExitError({
+        operation: "diffCheckpoints",
+        command: "git",
+        cwd,
+        exitCode: 1,
+        detail: "Container checkpoint numstat output exceeded maxOutputBytes.",
+        stderrLength: 0,
+        stderrTruncated: false,
+      });
+    }
     return res.stdout;
   });
 
@@ -424,7 +441,15 @@ export function makeContainerCheckpointOps(input: {
     const res = yield* execGit(
       "listAuthoredPaths",
       "C",
-      ["diff", "--name-only", "-z", `${fromRev}..${toRev}`],
+      [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--end-of-options",
+        `${fromRev}..${toRev}`,
+      ],
       { allowNonZero: true },
     );
     if (res.exitCode !== 0) return null;

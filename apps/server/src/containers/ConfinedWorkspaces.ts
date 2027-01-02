@@ -13,22 +13,44 @@ import * as Layer from "effect/Layer";
 import * as ContainerStore from "./ContainerStore.ts";
 import {
   currentConfinedWorktreeRoots,
+  matchConfinedWorktreeOverlap,
   matchConfinedWorktreeRoot,
   type ConfinedRootMatch,
 } from "./confinedWorktreeRegistry.ts";
 
+const MAX_SYMLINK_HOPS = 40;
+
 const isCaseInsensitivePlatform = (platform: NodeJS.Platform): boolean =>
   platform === "darwin" || platform === "win32";
 
-async function resolveNearestRealpathAsync(targetPath: string): Promise<string> {
+/**
+ * Resolves the realpath of `targetPath` even across dangling symlinks (lstat + readlink up to
+ * 40 hops on ENOENT) so `/tmp/link -> <confinedWorktree>/new.txt` cannot bypass host guards.
+ */
+async function resolveNearestRealpathAsync(targetPath: string, depth = 0): Promise<string> {
   const resolved = NodePath.resolve(targetPath);
+  if (depth >= MAX_SYMLINK_HOPS) return resolved;
   const tail: Array<string> = [];
   let cursor = resolved;
   while (true) {
     try {
       const real = await NodeFSP.realpath(cursor);
       return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        try {
+          const lst = await NodeFSP.lstat(cursor);
+          if (lst.isSymbolicLink()) {
+            const linkTarget = await NodeFSP.readlink(cursor);
+            const expanded = NodePath.resolve(NodePath.dirname(cursor), linkTarget);
+            const next = tail.length === 0 ? expanded : NodePath.join(expanded, ...tail.reverse());
+            return resolveNearestRealpathAsync(next, depth + 1);
+          }
+        } catch {
+          // Cursor itself does not exist; step up to parent.
+        }
+      }
       const parent = NodePath.dirname(cursor);
       if (parent === cursor) return resolved;
       tail.push(NodePath.basename(cursor));
@@ -37,15 +59,30 @@ async function resolveNearestRealpathAsync(targetPath: string): Promise<string> 
   }
 }
 
-function resolveNearestRealpathSync(targetPath: string): string {
+function resolveNearestRealpathSync(targetPath: string, depth = 0): string {
   const resolved = NodePath.resolve(targetPath);
+  if (depth >= MAX_SYMLINK_HOPS) return resolved;
   const tail: Array<string> = [];
   let cursor = resolved;
   while (true) {
     try {
       const real = NodeFS.realpathSync(cursor);
       return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        try {
+          const lst = NodeFS.lstatSync(cursor);
+          if (lst.isSymbolicLink()) {
+            const linkTarget = NodeFS.readlinkSync(cursor);
+            const expanded = NodePath.resolve(NodePath.dirname(cursor), linkTarget);
+            const next = tail.length === 0 ? expanded : NodePath.join(expanded, ...tail.reverse());
+            return resolveNearestRealpathSync(next, depth + 1);
+          }
+        } catch {
+          // Cursor itself does not exist; step up to parent.
+        }
+      }
       const parent = NodePath.dirname(cursor);
       if (parent === cursor) return resolved;
       tail.push(NodePath.basename(cursor));
@@ -78,6 +115,19 @@ export const matchConfinedPathAsync = async (
   if (direct !== null) return direct;
   const real = await resolveNearestRealpathAsync(targetPath);
   return matchConfinedWorktreeRoot(real, caseInsensitive);
+};
+
+/** Bidirectional overlap match catching ancestors of confined worktrees (rename/copy/watch/recursive remove). */
+export const matchConfinedOverlapAsync = async (
+  targetPath: string,
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): Promise<ConfinedRootMatch | null> => {
+  if (currentConfinedWorktreeRoots().size === 0) return null;
+  const caseInsensitive = isCaseInsensitivePlatform(platform);
+  const direct = matchConfinedWorktreeOverlap(targetPath, caseInsensitive);
+  if (direct !== null) return direct;
+  const real = await resolveNearestRealpathAsync(targetPath);
+  return matchConfinedWorktreeOverlap(real, caseInsensitive);
 };
 
 export type ResolvedConfinedPath =

@@ -39,19 +39,36 @@ const isWithinRoot = (candidate: string, root: string, caseInsensitive: boolean)
   return normCandidate.startsWith(prefix);
 };
 
+const MAX_SYMLINK_HOPS = 40;
+
 /**
- * Resolves the nearest existing ancestor via `realpath` so symlinks targeting a confined worktree
- * (even when the leaf file does not exist yet) are caught before host execution.
+ * Resolves the nearest existing ancestor via `realpath` (following dangling symlinks via
+ * `lstat`/`readlink` up to 40 hops) so symlinks targeting a confined worktree are always caught.
  */
-async function resolveNearestRealpath(targetPath: string): Promise<string> {
+async function resolveNearestRealpath(targetPath: string, depth = 0): Promise<string> {
   const resolved = NodePath.resolve(targetPath);
+  if (depth >= MAX_SYMLINK_HOPS) return resolved;
   const tail: Array<string> = [];
   let cursor = resolved;
   while (true) {
     try {
       const real = await NodeFSP.realpath(cursor);
       return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        try {
+          const lst = await NodeFSP.lstat(cursor);
+          if (lst.isSymbolicLink()) {
+            const linkTarget = await NodeFSP.readlink(cursor);
+            const expanded = NodePath.resolve(NodePath.dirname(cursor), linkTarget);
+            const next = tail.length === 0 ? expanded : NodePath.join(expanded, ...tail.reverse());
+            return resolveNearestRealpath(next, depth + 1);
+          }
+        } catch {
+          // Cursor itself does not exist; step up to parent.
+        }
+      }
       const parent = NodePath.dirname(cursor);
       if (parent === cursor) return resolved;
       tail.push(NodePath.basename(cursor));

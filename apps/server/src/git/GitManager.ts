@@ -926,7 +926,17 @@ export const make = Effect.gen(function* () {
   // Server v2 §6.2: forge CLI calls for confined container worktrees run from the host project root
   // with explicit repository/head arguments so host `gh`/`glab` never spawns inside a confined folder.
   const hostForgeCwd = Effect.fnUntraced(function* (cwd: string) {
-    if (Option.isNone(confinedWorkspaces)) return cwd;
+    if (Option.isNone(confinedWorkspaces)) {
+      if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) !== null) {
+        return yield* new GitManagerError({
+          operation: "hostForgeCwd",
+          cwd,
+          detail:
+            "Confined container workspace cannot run host forge commands without ConfinedWorkspaces.",
+        });
+      }
+      return cwd;
+    }
     const resolved = yield* confinedWorkspaces.value.resolvePath(cwd);
     if (resolved.kind === "host") return cwd;
     if (resolved.kind === "container" && resolved.record.projectRootPath !== null) {

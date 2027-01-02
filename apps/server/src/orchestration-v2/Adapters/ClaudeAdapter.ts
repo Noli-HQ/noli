@@ -2269,7 +2269,10 @@ export const makeClaudeQueryRunner = (
       if (containerClaudeLaunch === undefined) {
         const confined =
           (yield* isNonHostThread(input.threadId)) ||
-          (sdkOptions.cwd !== undefined && isInsideConfinedWorktree(sdkOptions.cwd));
+          (sdkOptions.cwd !== undefined &&
+            (yield* Effect.promise(() =>
+              ConfinedWorkspaces.matchConfinedPathAsync(sdkOptions.cwd!),
+            )) !== null);
         if (confined) {
           return yield* queryRunnerError(
             new ContainerConfinementError({
@@ -2345,6 +2348,7 @@ export const makeClaudeQueryRunner = (
           {
             noliServerName: CLAUDE_NOLI_MCP_SERVER,
             mcpServerUrl: preparedContainer.mcpServerUrl,
+            resolvedServers: input.mcpSession?.tools?.servers,
           },
         );
         preparedContainer.reportOmittedMcpServers(omitted);
@@ -7646,15 +7650,33 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
   const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
   const adapterContainerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
-  const adapterContainerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const resolveAdapterContainerOwner = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    cwd?: string | null,
+  ): Effect.fn.Return<
+    | { readonly kind: "host" }
+    | { readonly kind: "container"; readonly ownerThreadId: ThreadId }
+    | { readonly kind: "unknown" }
+  > {
+    if (Option.isSome(adapterContainerTarget)) {
+      const resolved = yield* adapterContainerTarget.value.resolveThread(threadId);
+      if (resolved.target === "container") {
+        return { kind: "container" as const, ownerThreadId: resolved.ownerThreadId };
+      }
+      if (resolved.target === "unknown") return { kind: "unknown" as const };
+      return { kind: "host" as const };
+    }
+    if (
+      cwd !== undefined &&
+      cwd !== null &&
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) !== null
+    ) {
+      return { kind: "unknown" as const };
+    }
+    return { kind: "host" as const };
+  });
   const isAdapterConfinedThread = (threadId: ThreadId) =>
-    Option.isSome(adapterContainerTarget)
-      ? adapterContainerTarget.value
-          .resolveThread(threadId)
-          .pipe(Effect.map((r) => r.target !== "host"))
-      : Option.isSome(adapterContainerStore)
-        ? adapterContainerStore.value.isConfinedThread(threadId)
-        : Effect.succeed(false);
+    resolveAdapterContainerOwner(threadId).pipe(Effect.map((r) => r.kind !== "host"));
   const safeHostSettingsCwd = Effect.fnUntraced(function* (cwd: string | null) {
     if (cwd === null) return null;
     if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) === null) {
@@ -15498,7 +15520,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   liveQuery.containerTaskOutput !== undefined && Option.isSome(containerFiles)
                     ? tailContainerClaudeTaskOutput({
                         threadId: liveQuery.containerTaskOutput.threadId,
-                        containerUid: liveQuery.containerTaskOutput.containerUid,
+                        containerUid: ContainerClaudeLaunch.getHarnessUidForThread(
+                          liveQuery.containerTaskOutput.threadId,
+                        ),
                         sessionId: message.session_id,
                         taskId: message.task_id,
                         stop,
@@ -17934,13 +17958,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const closed = yield* Deferred.make<void, never>();
           // A new process reads its own compaction point; the old one's is not carried over.
           autoCompactThresholds.delete(nativeThreadId);
-          const turnIsConfined = yield* isAdapterConfinedThread(turnInput.threadId);
-          const containerTaskOutput = turnIsConfined
-            ? {
-                threadId: turnInput.threadId,
-                containerUid: ContainerClaudeLaunch.getHarnessUidForThread(turnInput.threadId),
-              }
-            : undefined;
+          const containerOwner = yield* resolveAdapterContainerOwner(
+            turnInput.threadId,
+            turnInput.runtimePolicy.cwd,
+          );
+          const turnIsConfined = containerOwner.kind !== "host";
+          const containerTaskOutput =
+            containerOwner.kind === "container"
+              ? {
+                  threadId: containerOwner.ownerThreadId,
+                  containerUid: ContainerClaudeLaunch.getHarnessUidForThread(
+                    containerOwner.ownerThreadId,
+                  ),
+                }
+              : undefined;
           const context: ClaudeLiveQueryContext = {
             processId: nextProcessId++,
             options: queryOptions,

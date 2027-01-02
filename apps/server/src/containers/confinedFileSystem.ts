@@ -5,7 +5,11 @@ import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 
-import { matchConfinedPathAsync, matchConfinedPathSync } from "./ConfinedWorkspaces.ts";
+import {
+  matchConfinedOverlapAsync,
+  matchConfinedPathAsync,
+  matchConfinedPathSync,
+} from "./ConfinedWorkspaces.ts";
 import { currentConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
 
 const makeDeniedError = (method: string, targetPath: string): PlatformError.PlatformError =>
@@ -29,6 +33,19 @@ export const assertHostPathAllowed = (
 ): Effect.Effect<void, PlatformError.PlatformError> => {
   if (currentConfinedWorktreeRoots().size === 0) return Effect.void;
   return Effect.promise(() => matchConfinedPathAsync(targetPath)).pipe(
+    Effect.flatMap((matched) =>
+      matched === null ? Effect.void : Effect.fail(makeDeniedError(method, targetPath)),
+    ),
+  );
+};
+
+/** Refuses paths inside OR containing (ancestor of) a confined worktree (rename/copy/watch/recursive remove). */
+export const assertHostPathNoOverlap = (
+  method: string,
+  targetPath: string,
+): Effect.Effect<void, PlatformError.PlatformError> => {
+  if (currentConfinedWorktreeRoots().size === 0) return Effect.void;
+  return Effect.promise(() => matchConfinedOverlapAsync(targetPath)).pipe(
     Effect.flatMap((matched) =>
       matched === null ? Effect.void : Effect.fail(makeDeniedError(method, targetPath)),
     ),
@@ -70,6 +87,17 @@ export function wrapConfinedFileSystem(inner: FileSystem.FileSystem): FileSystem
       Effect.andThen(Effect.suspend(eff)),
     );
 
+  const guardTwoOverlap = <A, E, R>(
+    method: string,
+    firstPath: string,
+    secondPath: string,
+    eff: () => Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E | PlatformError.PlatformError, R> =>
+    assertHostPathNoOverlap(method, firstPath).pipe(
+      Effect.andThen(assertHostPathNoOverlap(method, secondPath)),
+      Effect.andThen(Effect.suspend(eff)),
+    );
+
   return FileSystem.FileSystem.of({
     ...inner,
     access: Effect.fn("FileSystem.FileSystem.access")((path, options) =>
@@ -82,7 +110,7 @@ export function wrapConfinedFileSystem(inner: FileSystem.FileSystem): FileSystem
       guardOne("chown", path, () => inner.chown(path, uid, gid)),
     ),
     copy: Effect.fn("FileSystem.FileSystem.copy")((fromPath, toPath, options) =>
-      guardTwo("copy", fromPath, toPath, () => inner.copy(fromPath, toPath, options)),
+      guardTwoOverlap("copy", fromPath, toPath, () => inner.copy(fromPath, toPath, options)),
     ),
     copyFile: Effect.fn("FileSystem.FileSystem.copyFile")((fromPath, toPath) =>
       guardTwo("copyFile", fromPath, toPath, () => inner.copyFile(fromPath, toPath)),
@@ -140,10 +168,14 @@ export function wrapConfinedFileSystem(inner: FileSystem.FileSystem): FileSystem
       guardOne("realPath", path, () => inner.realPath(path)),
     ),
     remove: Effect.fn("FileSystem.FileSystem.remove")((path, options) =>
-      guardOne("remove", path, () => inner.remove(path, options)),
+      options?.recursive === true
+        ? assertHostPathNoOverlap("remove", path).pipe(
+            Effect.andThen(Effect.suspend(() => inner.remove(path, options))),
+          )
+        : guardOne("remove", path, () => inner.remove(path, options)),
     ),
     rename: Effect.fn("FileSystem.FileSystem.rename")((oldPath, newPath) =>
-      guardTwo("rename", oldPath, newPath, () => inner.rename(oldPath, newPath)),
+      guardTwoOverlap("rename", oldPath, newPath, () => inner.rename(oldPath, newPath)),
     ),
     sink: (path, options) =>
       Sink.unwrap(assertHostPathAllowed("sink", path).pipe(Effect.as(inner.sink(path, options)))),
@@ -168,7 +200,7 @@ export function wrapConfinedFileSystem(inner: FileSystem.FileSystem): FileSystem
     ),
     watch: (path, options) =>
       Stream.unwrap(
-        assertHostPathAllowed("watch", path).pipe(Effect.as(inner.watch(path, options))),
+        assertHostPathNoOverlap("watch", path).pipe(Effect.as(inner.watch(path, options))),
       ),
     writeFile: Effect.fn("FileSystem.FileSystem.writeFile")((path, data, options) =>
       guardOne("writeFile", path, () => inner.writeFile(path, data, options)),

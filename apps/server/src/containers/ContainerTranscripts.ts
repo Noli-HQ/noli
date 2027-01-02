@@ -4,12 +4,15 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { ThreadId } from "@noli/contracts/baseSchemas";
+import * as KeyedLock from "@noli/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as ContainerFiles from "./ContainerFiles.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+import * as ContainerReconciler from "./ContainerReconciler.ts";
 import { CONTAINER_TMP_DIR } from "./overlayTargets.ts";
 
 export const MAX_TRANSCRIPT_MIRROR_BYTES = 64 * 1024 * 1024;
@@ -66,7 +69,9 @@ export class ContainerTranscripts extends Context.Service<
 const make = Effect.gen(function* () {
   const files = yield* ContainerFiles.ContainerFiles;
   const paths = yield* ContainerPaths.ContainerPaths;
+  const reconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
   const cursors = new Map<string, TranscriptMirrorCursor>();
+  const syncLocks = yield* KeyedLock.make<string>();
 
   const cursorKey = (threadId: ThreadId, homeRelativePath: string): string =>
     `${threadId}\0${homeRelativePath}`;
@@ -89,102 +94,152 @@ const make = Effect.gen(function* () {
     readonly homeRelativePath: string;
   }) {
     const key = cursorKey(input.threadId, input.homeRelativePath);
-    let cursor: TranscriptMirrorCursor = cursors.get(key) ?? {
-      ino: null,
-      offset: 0,
-      generation: 1,
-    };
-
-    const dir = ContainerPaths.transcriptMirrorsDirFor(paths.stateDir, input.threadId);
-    yield* Effect.tryPromise({
-      try: () => NodeFSP.mkdir(dir, { recursive: true, mode: 0o700 }),
-      catch: (cause) =>
-        new ContainerFiles.ContainerFileError({
-          code: "fs_error",
-          detail: cause instanceof Error ? cause.message : String(cause),
-        }),
-    });
-
-    let totalAppended = 0;
-    let resetReason: "truncated" | "replaced" | null = null;
-    let mirrorFilePath = mirrorFileFor(input.threadId, input.homeRelativePath, cursor.generation);
-
-    while (true) {
-      const ev = yield* files.transcripts.tailOneShot({
-        threadId: input.threadId,
-        homeRelativePath: input.homeRelativePath,
-        offset: cursor.offset,
-        expectedIno: cursor.ino ?? undefined,
-        maxBytes: SYNC_CHUNK_BYTES,
-      });
-
-      if (ev.event === "reset") {
-        resetReason = ev.reason === "replaced" ? "replaced" : "truncated";
-        const previousFile = mirrorFilePath;
-        cursor = {
-          ino: ev.ino ?? null,
+    return yield* syncLocks.withLock(
+      key,
+      Effect.gen(function* () {
+        const existingCursor = cursors.get(key);
+        let cursor: TranscriptMirrorCursor = existingCursor ?? {
+          ino: null,
           offset: 0,
-          generation: cursor.generation + 1,
+          generation: 1,
         };
-        mirrorFilePath = mirrorFileFor(input.threadId, input.homeRelativePath, cursor.generation);
-        yield* Effect.promise(() => NodeFSP.rm(previousFile, { force: true }).catch(() => {}));
-      }
 
-      const chunkBytes =
-        ev.data_base64 && ev.data_base64.length > 0
-          ? Buffer.from(ev.data_base64, "base64")
-          : Buffer.alloc(0);
-
-      if (chunkBytes.length > 0) {
-        if (cursor.offset + chunkBytes.length > MAX_TRANSCRIPT_MIRROR_BYTES) {
-          const allowed = Math.max(0, MAX_TRANSCRIPT_MIRROR_BYTES - cursor.offset);
-          if (allowed > 0) {
-            const slice = chunkBytes.subarray(0, allowed);
-            yield* Effect.tryPromise({
-              try: () => NodeFSP.appendFile(mirrorFilePath, slice, { mode: 0o600 }),
-              catch: (cause) =>
-                new ContainerFiles.ContainerFileError({
-                  code: "fs_error",
-                  detail: cause instanceof Error ? cause.message : String(cause),
-                }),
-            });
-            totalAppended += slice.length;
-            cursor = {
-              ...cursor,
-              ino: ev.ino ?? cursor.ino,
-              offset: cursor.offset + slice.length,
-            };
-          }
-          break;
-        }
-
+        const dir = ContainerPaths.transcriptMirrorsDirFor(paths.stateDir, input.threadId);
         yield* Effect.tryPromise({
-          try: () => NodeFSP.appendFile(mirrorFilePath, chunkBytes, { mode: 0o600 }),
+          try: () => NodeFSP.mkdir(dir, { recursive: true, mode: 0o700 }),
           catch: (cause) =>
             new ContainerFiles.ContainerFileError({
               code: "fs_error",
               detail: cause instanceof Error ? cause.message : String(cause),
             }),
         });
-        totalAppended += chunkBytes.length;
-      }
 
-      cursor = {
-        ...cursor,
-        ino: ev.ino ?? cursor.ino,
-        offset: ev.next_offset ?? cursor.offset + chunkBytes.length,
-      };
+        let totalAppended = 0;
+        let resetReason: "truncated" | "replaced" | null = null;
+        let mirrorFilePath = mirrorFileFor(
+          input.threadId,
+          input.homeRelativePath,
+          cursor.generation,
+        );
 
-      if (ev.eof === true || chunkBytes.length === 0) break;
-    }
+        // Short-circuit cleanly once the mirror has reached its byte cap.
+        if (cursor.offset >= MAX_TRANSCRIPT_MIRROR_BYTES) {
+          return {
+            mirrorFilePath,
+            bytesAppended: 0,
+            resetReason: null,
+            cursor,
+          } satisfies SyncedTranscriptMirror;
+        }
 
-    cursors.set(key, cursor);
-    return {
-      mirrorFilePath,
-      bytesAppended: totalAppended,
-      resetReason,
-      cursor,
-    } satisfies SyncedTranscriptMirror;
+        // Fresh cursor starting at offset 0 (e.g. after server restart) overwrites any stale mirror
+        // file so lines are never duplicated across restarts.
+        let needsFreshFile = existingCursor === undefined && cursor.offset === 0;
+
+        while (true) {
+          const ev = yield* files.transcripts.tailOneShot({
+            threadId: input.threadId,
+            homeRelativePath: input.homeRelativePath,
+            offset: cursor.offset,
+            expectedIno: cursor.ino ?? undefined,
+            maxBytes: SYNC_CHUNK_BYTES,
+          });
+
+          if (ev.event === "reset") {
+            resetReason = ev.reason === "replaced" ? "replaced" : "truncated";
+            const previousFile = mirrorFilePath;
+            cursor = {
+              ino: ev.ino ?? null,
+              offset: 0,
+              generation: cursor.generation + 1,
+            };
+            mirrorFilePath = mirrorFileFor(
+              input.threadId,
+              input.homeRelativePath,
+              cursor.generation,
+            );
+            needsFreshFile = true;
+            yield* Effect.promise(() => NodeFSP.rm(previousFile, { force: true }).catch(() => {}));
+          }
+
+          const chunkBytes =
+            ev.data_base64 && ev.data_base64.length > 0
+              ? Buffer.from(ev.data_base64, "base64")
+              : Buffer.alloc(0);
+
+          if (chunkBytes.length > 0) {
+            const writeChunk = (buf: Buffer) =>
+              Effect.tryPromise({
+                try: () =>
+                  needsFreshFile
+                    ? NodeFSP.writeFile(mirrorFilePath, buf, { mode: 0o600 })
+                    : NodeFSP.appendFile(mirrorFilePath, buf, { mode: 0o600 }),
+                catch: (cause) =>
+                  new ContainerFiles.ContainerFileError({
+                    code: "fs_error",
+                    detail: cause instanceof Error ? cause.message : String(cause),
+                  }),
+              }).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    needsFreshFile = false;
+                  }),
+                ),
+              );
+
+            if (cursor.offset + chunkBytes.length > MAX_TRANSCRIPT_MIRROR_BYTES) {
+              const allowed = Math.max(0, MAX_TRANSCRIPT_MIRROR_BYTES - cursor.offset);
+              if (allowed > 0) {
+                const slice = chunkBytes.subarray(0, allowed);
+                yield* writeChunk(slice);
+                totalAppended += slice.length;
+                cursor = {
+                  ...cursor,
+                  ino: ev.ino ?? cursor.ino,
+                  offset: cursor.offset + slice.length,
+                };
+              }
+              break;
+            }
+
+            yield* writeChunk(chunkBytes);
+            totalAppended += chunkBytes.length;
+          } else if (needsFreshFile) {
+            yield* Effect.tryPromise({
+              try: () => NodeFSP.writeFile(mirrorFilePath, Buffer.alloc(0), { mode: 0o600 }),
+              catch: (cause) =>
+                new ContainerFiles.ContainerFileError({
+                  code: "fs_error",
+                  detail: cause instanceof Error ? cause.message : String(cause),
+                }),
+            });
+            needsFreshFile = false;
+          }
+
+          cursor = {
+            ...cursor,
+            ino: ev.ino ?? cursor.ino,
+            offset: ev.next_offset ?? cursor.offset + chunkBytes.length,
+          };
+
+          if (
+            ev.eof === true ||
+            chunkBytes.length === 0 ||
+            cursor.offset >= MAX_TRANSCRIPT_MIRROR_BYTES
+          ) {
+            break;
+          }
+        }
+
+        cursors.set(key, cursor);
+        return {
+          mirrorFilePath,
+          bytesAppended: totalAppended,
+          resetReason,
+          cursor,
+        } satisfies SyncedTranscriptMirror;
+      }),
+    );
   });
 
   const removeThreadMirrors = Effect.fn("ContainerTranscripts.removeThreadMirrors")(function* (
@@ -196,6 +251,12 @@ const make = Effect.gen(function* () {
     const dir = ContainerPaths.transcriptMirrorsDirFor(paths.stateDir, threadId);
     yield* Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {}));
   });
+
+  if (Option.isSome(reconciler)) {
+    reconciler.value.registerLifecycleListener((threadId, reason) =>
+      reason === "delete" ? removeThreadMirrors(threadId) : Effect.void,
+    );
+  }
 
   return ContainerTranscripts.of({
     syncMirror,

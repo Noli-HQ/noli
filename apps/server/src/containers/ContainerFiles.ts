@@ -174,6 +174,9 @@ export interface ContainerWorkspaceFilesCapability {
     readonly threadId: ThreadId;
     readonly query: string;
     readonly limit?: number | undefined;
+    readonly caseSensitive?: boolean | undefined;
+    readonly wholeWord?: boolean | undefined;
+    readonly useRegex?: boolean | undefined;
   }) => Effect.Effect<
     { readonly matches: ReadonlyArray<ContainerGrepMatch>; readonly truncated: boolean },
     ContainerFileError
@@ -484,17 +487,14 @@ const make = Effect.gen(function* () {
             "git",
             "--git-dir=/noli/gitdir",
             "--work-tree=/workspace",
-            "-c",
-            "safe.directory=/workspace",
-            "-c",
-            "core.fsmonitor=false",
+            ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
             "ls-files",
             "--cached",
             "--others",
             "--exclude-standard",
             "-z",
           ],
-          env: ["GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0"],
+          env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
           maxOutputBytes: 8 * 1024 * 1024,
         })
         .pipe(
@@ -524,6 +524,18 @@ const make = Effect.gen(function* () {
       const query = input.query;
       if (query.length === 0) return { matches: [], truncated: false };
       const limit = Math.max(1, input.limit ?? 200);
+      const grepArgs: Array<string> = [
+        "grep",
+        "--untracked",
+        "--line-number",
+        "--no-color",
+        "--no-textconv",
+        "-I",
+        "-z",
+      ];
+      if (input.caseSensitive === false) grepArgs.push("-i");
+      if (input.wholeWord === true) grepArgs.push("-w");
+      grepArgs.push(input.useRegex === true ? "-E" : "-F", "-e", query);
       const res = yield* inspector
         .execCommand({
           threadId: input.threadId,
@@ -533,20 +545,10 @@ const make = Effect.gen(function* () {
             "git",
             "--git-dir=/noli/gitdir",
             "--work-tree=/workspace",
-            "-c",
-            "safe.directory=/workspace",
-            "-c",
-            "core.fsmonitor=false",
-            "grep",
-            "--untracked",
-            "--line-number",
-            "--no-color",
-            "-I",
-            "-F",
-            "-e",
-            query,
+            ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
+            ...grepArgs,
           ],
-          env: ["GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0"],
+          env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
           maxOutputBytes: CONTAINER_GREP_MAX_OUTPUT_BYTES,
         })
         .pipe(
@@ -562,19 +564,20 @@ const make = Effect.gen(function* () {
       }
       const matches: Array<ContainerGrepMatch> = [];
       let truncated = res.stdoutTruncated;
+      // With `git grep -n -z`, each line is `<path>\0<lineNumber>\0<text>`.
       for (const line of res.stdout.split("\n")) {
         if (line.length === 0) continue;
-        const firstColon = line.indexOf(":");
-        if (firstColon <= 0) continue;
-        const secondColon = line.indexOf(":", firstColon + 1);
-        if (secondColon <= firstColon + 1) continue;
-        const filePath = line.slice(0, firstColon);
-        const lineNum = Number.parseInt(line.slice(firstColon + 1, secondColon), 10);
+        const firstNul = line.indexOf("\0");
+        if (firstNul <= 0) continue;
+        const secondNul = line.indexOf("\0", firstNul + 1);
+        if (secondNul <= firstNul + 1) continue;
+        const filePath = line.slice(0, firstNul);
+        const lineNum = Number.parseInt(line.slice(firstNul + 1, secondNul), 10);
         if (!Number.isFinite(lineNum)) continue;
         matches.push({
           path: filePath,
           line: lineNum,
-          text: line.slice(secondColon + 1),
+          text: line.slice(secondNul + 1),
         });
         if (matches.length >= limit) {
           truncated = true;

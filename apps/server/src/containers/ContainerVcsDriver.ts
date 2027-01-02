@@ -44,8 +44,9 @@ import { GitNothingToCommitError } from "../vcs/GitVcsDriver.ts";
 import type * as VcsDriver from "../vcs/VcsDriver.ts";
 import type * as ConfinedWorkspaces from "./ConfinedWorkspaces.ts";
 import { makeContainerCheckpointOps } from "./ContainerCheckpoints.ts";
+import type * as ContainerFiles from "./ContainerFiles.ts";
 import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
-import type * as ContainerInspector from "./ContainerInspector.ts";
+import * as ContainerInspector from "./ContainerInspector.ts";
 import type * as ContainerRuntime from "./ContainerRuntime.ts";
 import type * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerWorktreeRemoval from "./ContainerWorktreeRemoval.ts";
@@ -364,8 +365,33 @@ export interface ContainerVcsDeps {
   readonly gitAuthz: ContainerGitAuthz.ContainerGitAuthz["Service"];
   readonly runtime: ContainerRuntime.ContainerRuntime["Service"];
   readonly store: ContainerStore.ContainerStore["Service"];
+  readonly files?: ContainerFiles.ContainerFiles["Service"] | undefined;
   readonly spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"] | undefined;
 }
+
+const REMOTE_GIT_TIMEOUT_MS = 300_000;
+const { HARDENED_CONTAINER_GIT_CONFIG_ARGS, HARDENED_CONTAINER_GIT_ENV } = ContainerInspector;
+
+const isSafeGitArg = (value: string): boolean =>
+  value.length > 0 && !value.startsWith("-") && !/[\x00\r\n]/.test(value);
+
+const parsePorcelainZPaths = (raw: string): Set<string> => {
+  const changed = new Set<string>();
+  const tokens = raw.split("\0");
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i]!;
+    if (entry.length < 4) continue;
+    const x = entry[0]!;
+    const y = entry[1]!;
+    const filePath = entry.slice(3);
+    if (filePath.length > 0) changed.add(filePath);
+    // Rename/copy entries are followed by a second NUL-terminated original path token.
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      i += 1;
+    }
+  }
+  return changed;
+};
 
 const makeFreshness = Effect.map(DateTime.now, (observedAt): VcsFreshness => ({
   source: "live-local",
@@ -426,23 +452,18 @@ export function wrapGitVcsDriver(
     readonly allowNonZeroExit?: boolean | undefined;
     readonly includeGatewayEnv?: boolean | undefined;
   }): Effect.fn.Return<ExecuteGitResult, GitCommandError> {
-    let extraEnv: Array<string> = [
-      "GIT_CONFIG_NOSYSTEM=1",
-      "GIT_TERMINAL_PROMPT=0",
-      ...(input.env ?? []),
-    ];
+    let extraEnv: Array<string> = [...HARDENED_CONTAINER_GIT_ENV, ...(input.env ?? [])];
     if (input.includeGatewayEnv === true && input.projectRootPath !== null) {
-      const prepared = yield* deps.gitAuthz
-        .prepareForThread({
+      const activeGit = yield* deps.gitAuthz
+        .getActiveGitContext({
           threadId: input.threadId,
-          generation: 0,
           projectRootPath: input.projectRootPath,
         })
         .pipe(Effect.orElseSucceed(() => null));
-      if (prepared !== null) {
+      if (activeGit !== null) {
         extraEnv = [
           ...extraEnv,
-          ...Object.entries(prepared.gitConfigEnv).map(([k, v]) => `${k}=${v}`),
+          ...Object.entries(activeGit.gitConfigEnv).map(([k, v]) => `${k}=${v}`),
         ];
       }
     }
@@ -455,10 +476,7 @@ export function wrapGitVcsDriver(
           "git",
           "--git-dir=/noli/gitdir",
           ...(input.executionClass === "C" ? [] : ["--work-tree=/workspace"]),
-          "-c",
-          "safe.directory=/workspace",
-          "-c",
-          "core.fsmonitor=false",
+          ...HARDENED_CONTAINER_GIT_CONFIG_ARGS,
           ...input.args,
         ],
         env: extraEnv,
@@ -524,7 +542,7 @@ export function wrapGitVcsDriver(
         threadId,
         projectRootPath,
         executionClass: "W",
-        args: ["status", "--porcelain=v1", "--untracked-files=normal"],
+        args: ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
       }),
       projectRootPath !== null
         ? deps.gitAuthz.resolveDefaultBranch(projectRootPath).pipe(Effect.orElseSucceed(() => null))
@@ -536,14 +554,7 @@ export function wrapGitVcsDriver(
         ? headRes.stdout.trim()
         : undefined;
 
-    const changedPaths = new Set<string>();
-    for (const line of porcelainRes.stdout.split("\n")) {
-      if (line.length < 4) continue;
-      const rawPath = line.slice(3).trim();
-      const arrowIdx = rawPath.indexOf(" -> ");
-      const filePath = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
-      if (filePath.length > 0) changedPaths.add(filePath);
-    }
+    const changedPaths = parsePorcelainZPaths(porcelainRes.stdout);
 
     let files: Array<{ path: string; insertions: number; deletions: number }> = [];
     let insertions = 0;
@@ -556,7 +567,10 @@ export function wrapGitVcsDriver(
           threadId,
           projectRootPath,
           executionClass: "W",
-          args: headSha !== undefined ? ["diff", "--numstat", headSha] : ["diff", "--numstat"],
+          args:
+            headSha !== undefined
+              ? ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "--end-of-options", headSha]
+              : ["diff", "--no-ext-diff", "--no-textconv", "--numstat"],
           allowNonZeroExit: true,
         });
         const parsed = parseNumstatTotals(diffRes.stdout);
@@ -683,10 +697,24 @@ export function wrapGitVcsDriver(
     removeWorktree: Effect.fn("ContainerVcsDriver.removeWorktree")(function* (input) {
       const target = yield* resolveTarget("removeWorktree", input.path);
       if (target.kind === "host") return yield* hostDriver.removeWorktree(input);
+      if (target.record.desiredState !== "deleted") {
+        return yield* refusedGitError(
+          "removeWorktree",
+          input.path,
+          "Refusing to remove confined container worktree while thread is not marked deleted.",
+        );
+      }
+      if (target.relativePath.length > 0 || target.record.worktreePath === null) {
+        return yield* refusedGitError(
+          "removeWorktree",
+          input.path,
+          "removeWorktree must target the exact confined worktree root.",
+        );
+      }
       yield* ContainerWorktreeRemoval.removeConfinedWorktree(
         {
           threadId: target.threadId,
-          worktreePath: target.record.worktreePath ?? input.path,
+          worktreePath: target.record.worktreePath,
           projectRootPath: target.record.projectRootPath,
           containerId: target.record.containerId,
           engineId: target.record.engineId,
@@ -972,6 +1000,9 @@ export function wrapGitVcsDriver(
     readRangeContext: Effect.fn("ContainerVcsDriver.readRangeContext")(function* (cwd, baseRef) {
       const t = yield* resolveTarget("readRangeContext", cwd);
       if (t.kind === "host") return yield* hostDriver.readRangeContext(cwd, baseRef);
+      if (!isSafeGitArg(baseRef)) {
+        return yield* refusedGitError("readRangeContext", cwd, `Invalid baseRef "${baseRef}".`);
+      }
       const range = `${baseRef}...HEAD`;
       const [commitRes, summaryRes, patchRes] = yield* Effect.all([
         runContainerGit({
@@ -980,7 +1011,7 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "C",
-          args: ["log", "--oneline", "--max-count=100", range],
+          args: ["log", "--oneline", "--max-count=100", "--end-of-options", range, "--"],
         }),
         runContainerGit({
           operation: "readRangeContext.stat",
@@ -988,7 +1019,15 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "C",
-          args: ["diff", "--stat", range],
+          args: [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            "--end-of-options",
+            range,
+            "--",
+          ],
         }),
         runContainerGit({
           operation: "readRangeContext.patch",
@@ -996,7 +1035,15 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "C",
-          args: ["diff", "--no-color", range],
+          args: [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--end-of-options",
+            range,
+            "--",
+          ],
           maxOutputBytes: 512 * 1024,
         }),
       ]);
@@ -1010,6 +1057,13 @@ export function wrapGitVcsDriver(
       function* (input) {
         const t = yield* resolveTarget("getReviewBranchCommits", input.cwd);
         if (t.kind === "host") return yield* hostDriver.getReviewBranchCommits(input);
+        if (input.baseRef !== undefined && !isSafeGitArg(input.baseRef)) {
+          return yield* refusedGitError(
+            "getReviewBranchCommits",
+            input.cwd,
+            `Invalid baseRef "${input.baseRef}".`,
+          );
+        }
         const range = input.baseRef ? `${input.baseRef}..HEAD` : "HEAD";
         const res = yield* runContainerGit({
           operation: "getReviewBranchCommits",
@@ -1017,7 +1071,14 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "C",
-          args: ["log", "--max-count=201", "--format=%H%x1f%s%x1f%cI", range],
+          args: [
+            "log",
+            "--max-count=201",
+            "--format=%H%x1f%s%x1f%cI",
+            "--end-of-options",
+            range,
+            "--",
+          ],
           allowNonZeroExit: true,
         });
         const commits: Array<{ sha: string; subject: string; committedAt: string }> = [];
@@ -1057,7 +1118,13 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "C",
-          args: ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}^{commit}`],
+          args: [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            `refs/remotes/origin/${branch}^{commit}`,
+          ],
           allowNonZeroExit: true,
         });
         return res.exitCode === 0 ? `origin/${branch}` : null;
@@ -1074,7 +1141,7 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "C",
-          args: ["rev-parse", "--verify", `${remoteRefName}^{commit}`],
+          args: ["rev-parse", "--verify", "--end-of-options", `${remoteRefName}^{commit}`],
         });
         return { commitSha: res.stdout.trim(), remoteRefName };
       },
@@ -1092,6 +1159,7 @@ export function wrapGitVcsDriver(
           "rev-parse",
           "--verify",
           "--quiet",
+          "--end-of-options",
           `refs/remotes/${input.remoteName}/${input.refName}^{commit}`,
         ],
         allowNonZeroExit: true,
@@ -1192,9 +1260,8 @@ export function wrapGitVcsDriver(
       if (t.kind === "host") return yield* hostDriver.resolvePushTarget(cwd, current);
       if (t.record.projectRootPath === null) return null;
       const remotes = yield* deps.gitAuthz
-        .prepareForThread({
+        .getActiveGitContext({
           threadId: t.threadId,
-          generation: t.record.generation,
           projectRootPath: t.record.projectRootPath,
         })
         .pipe(Effect.map((ctx) => ctx.remotes));
@@ -1209,6 +1276,20 @@ export function wrapGitVcsDriver(
     getReviewDiffPreview: Effect.fn("ContainerVcsDriver.getReviewDiffPreview")(function* (input) {
       const t = yield* resolveTarget("getReviewDiffPreview", input.cwd);
       if (t.kind === "host") return yield* hostDriver.getReviewDiffPreview(input);
+      if (input.commitSha !== undefined && !isSafeGitArg(input.commitSha)) {
+        return yield* refusedGitError(
+          "getReviewDiffPreview",
+          input.cwd,
+          `Invalid commitSha "${input.commitSha}".`,
+        );
+      }
+      if (input.baseRef !== undefined && !isSafeGitArg(input.baseRef)) {
+        return yield* refusedGitError(
+          "getReviewDiffPreview",
+          input.cwd,
+          `Invalid baseRef "${input.baseRef}".`,
+        );
+      }
       const now = yield* DateTime.now;
       const ignoreWs = input.ignoreWhitespace === true ? ["-w"] : [];
       const diffTarget =
@@ -1217,7 +1298,7 @@ export function wrapGitVcsDriver(
           : input.sourceKind === "branch-range" && input.baseRef !== undefined
             ? [`${input.baseRef}...HEAD`]
             : ["HEAD"];
-      const fileArgs = input.file ? ["--", input.file.path] : [];
+      const fileArgs = input.file ? ["--", input.file.path] : ["--"];
       const [patchRes, numstatRes] = yield* Effect.all([
         runContainerGit({
           operation: "getReviewDiffPreview.patch",
@@ -1225,7 +1306,16 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "W",
-          args: ["diff", "--no-color", ...ignoreWs, ...diffTarget, ...fileArgs],
+          args: [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            ...ignoreWs,
+            "--end-of-options",
+            ...diffTarget,
+            ...fileArgs,
+          ],
           maxOutputBytes: 4 * 1024 * 1024,
           allowNonZeroExit: true,
         }),
@@ -1235,7 +1325,16 @@ export function wrapGitVcsDriver(
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "W",
-          args: ["diff", "--numstat", ...ignoreWs, ...diffTarget, ...fileArgs],
+          args: [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            ...ignoreWs,
+            "--end-of-options",
+            ...diffTarget,
+            ...fileArgs,
+          ],
           allowNonZeroExit: true,
         }),
       ]);
@@ -1280,6 +1379,14 @@ export function wrapGitVcsDriver(
         const t = yield* resolveTarget("getReviewDiffFileContents", input.cwd);
         if (t.kind === "host") return yield* hostDriver.getReviewDiffFileContents(input);
         const oldRev = input.baseRef ?? "HEAD";
+        const newRev = input.headRef ?? "HEAD";
+        if (!isSafeGitArg(oldRev) || !isSafeGitArg(newRev)) {
+          return yield* refusedGitError(
+            "getReviewDiffFileContents",
+            input.cwd,
+            "Invalid revision for review diff file contents.",
+          );
+        }
         const [oldRes, newRes] = yield* Effect.all([
           input.changeType === "new"
             ? Effect.succeed({ stdout: "" })
@@ -1289,24 +1396,34 @@ export function wrapGitVcsDriver(
                 threadId: t.threadId,
                 projectRootPath: t.record.projectRootPath,
                 executionClass: "W",
-                args: ["show", `${oldRev}:${input.oldPath}`],
+                args: ["show", "--no-textconv", "--end-of-options", `${oldRev}:${input.oldPath}`],
                 allowNonZeroExit: true,
               }),
           input.changeType === "deleted"
             ? Effect.succeed({ stdout: "" })
             : input.sourceKind === "working-tree"
-              ? deps.inspector
-                  .execCommand({
-                    threadId: t.threadId,
-                    executionClass: "W",
-                    workingDir: "/workspace",
-                    cmd: ["cat", "--", input.newPath],
-                    maxOutputBytes: 4 * 1024 * 1024,
-                  })
-                  .pipe(
-                    Effect.map((r) => ({ stdout: r.exitCode === 0 ? r.stdout : "" })),
-                    Effect.mapError((err) =>
-                      refusedGitError("getReviewDiffFileContents.new", input.cwd, err.message),
+              ? deps.files !== undefined
+                ? deps.files.workspace
+                    .readAllBounded({
+                      threadId: t.threadId,
+                      relativePath: input.newPath,
+                      maxBytes: 4 * 1024 * 1024,
+                    })
+                    .pipe(
+                      Effect.map((r) => ({ stdout: r.data.toString("utf8") })),
+                      Effect.catchIf(
+                        (err) => err.code === "not_found",
+                        () => Effect.succeed({ stdout: "" }),
+                      ),
+                      Effect.mapError((err) =>
+                        refusedGitError("getReviewDiffFileContents.new", input.cwd, err.detail),
+                      ),
+                    )
+                : Effect.fail(
+                    refusedGitError(
+                      "getReviewDiffFileContents.new",
+                      input.cwd,
+                      "ContainerFiles service is unavailable for confined workspace file reads.",
                     ),
                   )
               : runContainerGit({
@@ -1315,7 +1432,7 @@ export function wrapGitVcsDriver(
                   threadId: t.threadId,
                   projectRootPath: t.record.projectRootPath,
                   executionClass: "W",
-                  args: ["show", `${input.headRef ?? "HEAD"}:${input.newPath}`],
+                  args: ["show", "--no-textconv", "--end-of-options", `${newRev}:${input.newPath}`],
                   allowNonZeroExit: true,
                 }),
         ]);
@@ -1454,13 +1571,27 @@ export function wrapGitVcsDriver(
           );
         }
         const remoteName = options?.remoteName ?? "origin";
+        if (!isSafeGitArg(remoteName) || !isSafeGitArg(branch)) {
+          return yield* refusedGitError(
+            "pushCurrentBranch",
+            cwd,
+            "Invalid remote or branch name for push.",
+          );
+        }
         const res = yield* runContainerGit({
           operation: "pushCurrentBranch",
           cwd,
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "R",
-          args: ["push", "--set-upstream", remoteName, `refs/heads/${branch}:refs/heads/${branch}`],
+          args: [
+            "push",
+            "--set-upstream",
+            "--",
+            remoteName,
+            `refs/heads/${branch}:refs/heads/${branch}`,
+          ],
+          timeoutMs: REMOTE_GIT_TIMEOUT_MS,
           includeGatewayEnv: true,
         });
         const upToDate = /everything up-to-date/i.test(`${res.stdout}\n${res.stderr}`);
@@ -1486,6 +1617,7 @@ export function wrapGitVcsDriver(
         projectRootPath: t.record.projectRootPath,
         executionClass: "R",
         args: ["pull", "--ff-only"],
+        timeoutMs: REMOTE_GIT_TIMEOUT_MS,
         includeGatewayEnv: true,
       });
       const upToDate = /already up to date/i.test(res.stdout);
@@ -1498,19 +1630,43 @@ export function wrapGitVcsDriver(
     fetchRemote: Effect.fn("ContainerVcsDriver.fetchRemote")(function* (input) {
       const t = yield* resolveTarget("fetchRemote", input.cwd);
       if (t.kind === "host") return yield* hostDriver.fetchRemote(input);
+      if (
+        !isSafeGitArg(input.remoteName) ||
+        (input.refName !== undefined && !isSafeGitArg(input.refName))
+      ) {
+        return yield* refusedGitError("fetchRemote", input.cwd, "Invalid remote or ref name.");
+      }
       yield* runContainerGit({
         operation: "fetchRemote",
         cwd: input.cwd,
         threadId: t.threadId,
         projectRootPath: t.record.projectRootPath,
         executionClass: "R",
-        args: ["fetch", "--no-tags", input.remoteName, ...(input.refName ? [input.refName] : [])],
+        args: [
+          "fetch",
+          "--no-tags",
+          "--",
+          input.remoteName,
+          ...(input.refName ? [input.refName] : []),
+        ],
+        timeoutMs: REMOTE_GIT_TIMEOUT_MS,
         includeGatewayEnv: true,
       });
     }),
     fetchRemoteBranch: Effect.fn("ContainerVcsDriver.fetchRemoteBranch")(function* (input) {
       const t = yield* resolveTarget("fetchRemoteBranch", input.cwd);
       if (t.kind === "host") return yield* hostDriver.fetchRemoteBranch(input);
+      if (
+        !isSafeGitArg(input.remoteName) ||
+        !isSafeGitArg(input.remoteBranch) ||
+        !isSafeGitArg(input.localBranch)
+      ) {
+        return yield* refusedGitError(
+          "fetchRemoteBranch",
+          input.cwd,
+          "Invalid remote or branch name.",
+        );
+      }
       yield* runContainerGit({
         operation: "fetchRemoteBranch",
         cwd: input.cwd,
@@ -1520,9 +1676,11 @@ export function wrapGitVcsDriver(
         args: [
           "fetch",
           "--no-tags",
+          "--",
           input.remoteName,
           `refs/heads/${input.remoteBranch}:refs/heads/${input.localBranch}`,
         ],
+        timeoutMs: REMOTE_GIT_TIMEOUT_MS,
         includeGatewayEnv: true,
       });
     }),
@@ -1530,6 +1688,13 @@ export function wrapGitVcsDriver(
       function* (input) {
         const t = yield* resolveTarget("fetchRemoteTrackingBranch", input.cwd);
         if (t.kind === "host") return yield* hostDriver.fetchRemoteTrackingBranch(input);
+        if (!isSafeGitArg(input.remoteName) || !isSafeGitArg(input.remoteBranch)) {
+          return yield* refusedGitError(
+            "fetchRemoteTrackingBranch",
+            input.cwd,
+            "Invalid remote or branch name.",
+          );
+        }
         yield* runContainerGit({
           operation: "fetchRemoteTrackingBranch",
           cwd: input.cwd,
@@ -1539,9 +1704,11 @@ export function wrapGitVcsDriver(
           args: [
             "fetch",
             "--no-tags",
+            "--",
             input.remoteName,
             `refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
           ],
+          timeoutMs: REMOTE_GIT_TIMEOUT_MS,
           includeGatewayEnv: true,
         });
       },
@@ -1550,13 +1717,17 @@ export function wrapGitVcsDriver(
       const t = yield* resolveTarget("fetchRefCommit", input.cwd);
       if (t.kind === "host") return yield* hostDriver.fetchRefCommit(input);
       const remoteName = input.remoteName ?? "origin";
+      if (!isSafeGitArg(remoteName) || !isSafeGitArg(input.ref)) {
+        return yield* refusedGitError("fetchRefCommit", input.cwd, "Invalid remote or ref name.");
+      }
       yield* runContainerGit({
         operation: "fetchRefCommit",
         cwd: input.cwd,
         threadId: t.threadId,
         projectRootPath: t.record.projectRootPath,
         executionClass: "R",
-        args: ["fetch", "--no-tags", remoteName, input.ref],
+        args: ["fetch", "--no-tags", "--", remoteName, input.ref],
+        timeoutMs: REMOTE_GIT_TIMEOUT_MS,
         includeGatewayEnv: true,
       });
       const shaRes = yield* runContainerGit({
@@ -1572,6 +1743,13 @@ export function wrapGitVcsDriver(
     setBranchUpstream: Effect.fn("ContainerVcsDriver.setBranchUpstream")(function* (input) {
       const t = yield* resolveTarget("setBranchUpstream", input.cwd);
       if (t.kind === "host") return yield* hostDriver.setBranchUpstream(input);
+      if (
+        !isSafeGitArg(input.remoteName) ||
+        !isSafeGitArg(input.remoteBranch) ||
+        !isSafeGitArg(input.branch)
+      ) {
+        return yield* refusedGitError("setBranchUpstream", input.cwd, "Invalid branch or remote.");
+      }
       yield* runContainerGit({
         operation: "setBranchUpstream",
         cwd: input.cwd,
@@ -1580,8 +1758,8 @@ export function wrapGitVcsDriver(
         executionClass: "R",
         args: [
           "branch",
-          "--set-upstream-to",
-          `${input.remoteName}/${input.remoteBranch}`,
+          `--set-upstream-to=${input.remoteName}/${input.remoteBranch}`,
+          "--",
           input.branch,
         ],
       });
@@ -1589,6 +1767,9 @@ export function wrapGitVcsDriver(
     createBranch: Effect.fn("ContainerVcsDriver.createBranch")(function* (input) {
       const t = yield* resolveTarget("createBranch", input.cwd);
       if (t.kind === "host") return yield* hostDriver.createBranch(input);
+      if (!isSafeGitArg(input.branch) || !isSafeGitArg(input.startPoint)) {
+        return yield* refusedGitError("createBranch", input.cwd, "Invalid branch or startPoint.");
+      }
       yield* runContainerGit({
         operation: "createBranch",
         cwd: input.cwd,
@@ -1601,9 +1782,21 @@ export function wrapGitVcsDriver(
     createRef: Effect.fn("ContainerVcsDriver.createRef")(function* (input) {
       const t = yield* resolveTarget("createRef", input.cwd);
       if (t.kind === "host") return yield* hostDriver.createRef(input);
+      if (
+        !isSafeGitArg(input.refName) ||
+        (input.startPoint !== undefined && !isSafeGitArg(input.startPoint))
+      ) {
+        return yield* refusedGitError("createRef", input.cwd, "Invalid refName or startPoint.");
+      }
       const args =
         input.switchRef === true
-          ? ["checkout", "-b", input.refName, ...(input.startPoint ? [input.startPoint] : [])]
+          ? [
+              "checkout",
+              "-b",
+              input.refName,
+              ...(input.startPoint ? ["--end-of-options", input.startPoint] : []),
+              "--",
+            ]
           : ["branch", "--", input.refName, ...(input.startPoint ? [input.startPoint] : [])];
       yield* runContainerGit({
         operation: "createRef",
@@ -1618,13 +1811,25 @@ export function wrapGitVcsDriver(
     switchRef: Effect.fn("ContainerVcsDriver.switchRef")(function* (input) {
       const t = yield* resolveTarget("switchRef", input.cwd);
       if (t.kind === "host") return yield* hostDriver.switchRef(input);
+      if (!isSafeGitArg(input.refName)) {
+        return yield* refusedGitError("switchRef", input.cwd, `Invalid ref "${input.refName}".`);
+      }
+      // Verify ref resolves to a commit before checkout -- so a same-named file is never reverted.
+      yield* runContainerGit({
+        operation: "switchRef.verify",
+        cwd: input.cwd,
+        threadId: t.threadId,
+        projectRootPath: t.record.projectRootPath,
+        executionClass: "R",
+        args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${input.refName}^{commit}`],
+      });
       yield* runContainerGit({
         operation: "switchRef",
         cwd: input.cwd,
         threadId: t.threadId,
         projectRootPath: t.record.projectRootPath,
         executionClass: "R",
-        args: ["checkout", input.refName],
+        args: ["checkout", "--end-of-options", input.refName, "--"],
       });
       const cur = yield* readCurrentBranchInContainer(
         input.cwd,
@@ -1682,13 +1887,20 @@ export function wrapGitVcsDriver(
         if (headCommit === input.targetCommit) {
           return { headCommit, moved: false, onTarget: true };
         }
+        if (!isSafeGitArg(input.targetCommit)) {
+          return yield* refusedGitError(
+            "refreshCheckedOutBranch",
+            input.cwd,
+            `Invalid targetCommit "${input.targetCommit}".`,
+          );
+        }
         const ff = yield* runContainerGit({
           operation: "refreshCheckedOutBranch.ff",
           cwd: input.cwd,
           threadId: t.threadId,
           projectRootPath: t.record.projectRootPath,
           executionClass: "R",
-          args: ["merge", "--ff-only", input.targetCommit],
+          args: ["merge", "--ff-only", "--end-of-options", input.targetCommit],
           allowNonZeroExit: true,
         });
         const nextHead = (yield* runContainerGit({
@@ -1728,7 +1940,7 @@ export function wrapGitVcsDriver(
           Effect.flatMap((t) =>
             t.kind === "host"
               ? hostDriver.prepareWorktreeCheckout(cwd, refName)
-              : Effect.succeed(undefined as never),
+              : Effect.succeed(Effect.succeed(null)),
           ),
         ),
     updateWorktreeSubmodules: (worktreePath, options) =>
@@ -1976,6 +2188,24 @@ export function wrapVcsDriver(
       if (!checked.ok) {
         return yield* refusedVcsError(input.operation, checked.reason);
       }
+      let extraEnv: Array<string> = [
+        ...HARDENED_CONTAINER_GIT_ENV,
+        ...filterContainerGitEnv(input.env),
+      ];
+      if (checked.executionClass === "R" && t.record.projectRootPath !== null) {
+        const activeGit = yield* deps.gitAuthz
+          .getActiveGitContext({
+            threadId: t.threadId,
+            projectRootPath: t.record.projectRootPath,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (activeGit !== null) {
+          extraEnv = [
+            ...extraEnv,
+            ...Object.entries(activeGit.gitConfigEnv).map(([k, v]) => `${k}=${v}`),
+          ];
+        }
+      }
       const res = yield* deps.inspector
         .execCommand({
           threadId: t.threadId,
@@ -1985,17 +2215,10 @@ export function wrapVcsDriver(
             "git",
             "--git-dir=/noli/gitdir",
             "--work-tree=/workspace",
-            "-c",
-            "safe.directory=/workspace",
-            "-c",
-            "core.fsmonitor=false",
+            ...HARDENED_CONTAINER_GIT_CONFIG_ARGS,
             ...input.args,
           ],
-          env: [
-            "GIT_CONFIG_NOSYSTEM=1",
-            "GIT_TERMINAL_PROMPT=0",
-            ...filterContainerGitEnv(input.env),
-          ],
+          env: extraEnv,
           stdin: input.stdin,
           timeoutMs: input.timeoutMs,
           maxOutputBytes: input.maxOutputBytes,

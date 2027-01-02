@@ -82,6 +82,9 @@ export const gitdirVolumeName = (threadId: ThreadId): string =>
 export const gitInspectContainerName = (threadId: ThreadId): string =>
   `noli-git-inspect-${ContainerPaths.containerThreadSlug(threadId)}`;
 
+export const pooledClassCInspectContainerName = (threadId: ThreadId): string =>
+  `noli-pool-c-${ContainerPaths.containerThreadSlug(threadId)}`;
+
 export const workspaceInspectContainerName = (threadId: ThreadId): string =>
   `noli-ws-inspect-${ContainerPaths.containerThreadSlug(threadId)}`;
 
@@ -165,6 +168,7 @@ export interface CreateGitInspectContainerInput {
   readonly gitdirVolume: string;
   readonly hostObjectsDir: string;
   readonly expectedEngineId?: string | null | undefined;
+  readonly containerNameOverride?: string | undefined;
 }
 
 export interface CreateWorkspaceInspectContainerInput extends CreateGitInspectContainerInput {
@@ -436,6 +440,9 @@ export class ContainerRuntime extends Context.Service<
       threadId: ThreadId,
       expectedEngineId?: string | null,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
+    readonly currentToolsVolumeName: (
+      expectedEngineId?: string | null,
+    ) => Effect.Effect<string, ContainerEngineUnavailable | ContainerOperationError>;
     readonly startExistingContainer: (
       containerId: string,
       expectedEngineId?: string | null,
@@ -861,7 +868,7 @@ const make = Effect.gen(function* () {
       conn: DockerEngine.DockerConnection,
       containerName: string,
       threadId: ThreadId,
-      expectedManaged: "thread-container" | "git-inspect" | "workspace-inspect",
+      expectedManaged: "thread-container" | "git-inspect" | "pool-c-inspect" | "workspace-inspect",
     ) {
       const inspected = yield* conn.send(
         "inspectOrphanContainer",
@@ -1264,13 +1271,14 @@ const make = Effect.gen(function* () {
       identity.gid,
     );
 
-    const inspectName = gitInspectContainerName(input.threadId);
-    yield* removeConflictingOrphan(connection, inspectName, input.threadId, "git-inspect");
+    const inspectName = input.containerNameOverride ?? gitInspectContainerName(input.threadId);
+    const role = input.containerNameOverride !== undefined ? "pool-c-inspect" : "git-inspect";
+    yield* removeConflictingOrphan(connection, inspectName, input.threadId, role);
     yield* recordRuntimeResource({
       engineId: connection.info.id,
       kind: "container",
       name: inspectName,
-      role: "git-inspect",
+      role,
       threadId: input.threadId,
       dockerId: null,
     });
@@ -1556,6 +1564,21 @@ const make = Effect.gen(function* () {
       kind: "container",
       name: inspectName,
     });
+    const pooledName = pooledClassCInspectContainerName(threadId);
+    yield* removeConflictingOrphan(connection, pooledName, threadId, "pool-c-inspect");
+    yield* forgetRuntimeResource({
+      engineId: connection.info.id,
+      kind: "container",
+      name: pooledName,
+    });
+  });
+
+  const currentToolsVolumeName = Effect.fn("ContainerRuntime.currentToolsVolumeName")(function* (
+    expectedEngineId?: string | null,
+  ) {
+    const { connection } = yield* connectEngine(expectedEngineId);
+    const { volumeName } = yield* tools.ensureToolsVolume(connection);
+    return volumeName;
   });
 
   const removeWorkspaceInspectOrphan = Effect.fn("ContainerRuntime.removeWorkspaceInspectOrphan")(
@@ -1723,6 +1746,7 @@ const make = Effect.gen(function* () {
     createAndStartWorkspaceInspectContainer,
     removeGitInspectOrphan,
     removeWorkspaceInspectOrphan,
+    currentToolsVolumeName,
     startExistingContainer,
     stopContainer,
     removeContainer,

@@ -8,6 +8,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerSettings from "../serverSettings.ts";
 import { GitCredentialHelpers } from "../vcs/VcsProcess.ts";
 
 const CREDENTIAL_TTL_MS = 60_000;
@@ -64,7 +65,17 @@ export class ContainerGitCredentials extends Context.Service<
 const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const credentialHelpers = yield* Effect.serviceOption(GitCredentialHelpers);
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const cache = new Map<string, CachedCredential>();
+
+  // Invalidate cached host credentials whenever settings/accounts change.
+  if (Option.isSome(serverSettings)) {
+    const changes = yield* serverSettings.value.subscribeChanges;
+    yield* Stream.runForEach(changes, () => Effect.sync(() => cache.clear())).pipe(
+      Effect.ignoreCause,
+      Effect.forkScoped,
+    );
+  }
 
   const cacheKey = (projectRootPath: string, host: string, repoPath: string): string =>
     `${projectRootPath}\0${host.toLowerCase()}\0${repoPath}`;
@@ -85,6 +96,13 @@ const make = Effect.gen(function* () {
     readonly host: string;
     readonly repoPath: string;
   }) {
+    if (
+      /[\r\n\0]/.test(input.host) ||
+      /[\r\n\0]/.test(input.repoPath) ||
+      input.host.trim().length === 0
+    ) {
+      return null;
+    }
     const normalizedHost = input.host.trim().toLowerCase();
     const key = cacheKey(input.projectRootPath, normalizedHost, input.repoPath);
     const nowMs = yield* Clock.currentTimeMillis;
@@ -137,11 +155,14 @@ const make = Effect.gen(function* () {
     );
 
     const parsed = output === null ? null : parseGitCredentialOutput(output);
-    pruneExpired(nowMs);
-    cache.set(key, {
-      credential: parsed,
-      expiresAtMs: nowMs + CREDENTIAL_TTL_MS,
-    });
+    // Only cache resolved credentials; never pin transient failures/timeouts for 60s.
+    if (parsed !== null) {
+      pruneExpired(nowMs);
+      cache.set(key, {
+        credential: parsed,
+        expiresAtMs: nowMs + CREDENTIAL_TTL_MS,
+      });
+    }
     return parsed === null ? null : { authorization: parsed.authHeader };
   });
 

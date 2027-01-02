@@ -48,6 +48,11 @@ import migration012 from "../persistence/NoliMigrations/012_ContainerThreadsM2A.
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
+import {
+  registerActiveContainerTerminal,
+  unregisterActiveContainerTerminal,
+} from "./confinedWorktreeRegistry.ts";
+import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
@@ -61,6 +66,11 @@ interface HarnessState {
   readonly records: Map<string, ContainerRecord>;
   readonly grants: Map<string, ContainerGrant>;
   readonly operations: Map<string, ContainerOperationRecord & { readonly threadId: ThreadId }>;
+  readonly approvals: Map<string, ContainerStore.ContainerApprovalRow>;
+  readonly blockedHits: Map<string, ContainerStore.ContainerBlockedHitRow>;
+  readonly blockedOverflowByThread: Map<string, number>;
+  readonly clearHomePendingByThread: Map<string, boolean>;
+  readonly deletePushedRefsCalls: Array<string>;
   readonly stopped: Array<string>;
   readonly removedContainers: Array<string>;
   readonly removedVolumes: Array<string>;
@@ -76,6 +86,7 @@ interface HarnessState {
   createCalls: number;
   updatePolicyCalls: number;
   connectedEngineId: string;
+  currentToolsVolume: string;
   engineUnavailable: boolean;
   stopFails: boolean;
   removeContainerFails: boolean;
@@ -90,6 +101,12 @@ interface HarnessState {
         ContainerOperationError
       >)
     | null;
+  blockedWatchStreamFactory:
+    | ((input: {
+        readonly threadId: ThreadId;
+        readonly generation: number;
+      }) => Stream.Stream<ContainerBroker.BrokerBlockedWatchFrame, ContainerOperationError>)
+    | null;
   attachTaint: "port_squat" | null;
   unimportedCommits: number;
   postImportRemainingCommits: number;
@@ -99,17 +116,20 @@ interface HarnessState {
   createGate: Deferred.Deferred<void> | null;
 }
 
-const makeHarness = (options?: {
+const makeHarness = <TExtra = never>(options?: {
   readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly settingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
-  readonly extraLayers?: Layer.Layer<
-    ProjectionStore.ProjectionStoreV2 | EventSink.EventSinkV2 | IdAllocator.IdAllocatorV2
-  >;
+  readonly extraLayers?: Layer.Layer<TExtra>;
 }) => {
   const state: HarnessState = {
     records: new Map(),
     grants: new Map(),
     operations: new Map(),
+    approvals: new Map(),
+    blockedHits: new Map(),
+    blockedOverflowByThread: new Map(),
+    clearHomePendingByThread: new Map(),
+    deletePushedRefsCalls: [],
     stopped: [],
     removedContainers: [],
     removedVolumes: [],
@@ -125,12 +145,14 @@ const makeHarness = (options?: {
     createCalls: 0,
     updatePolicyCalls: 0,
     connectedEngineId: "engine-1",
+    currentToolsVolume: "noli-tools-linux-arm64-deadbeefcafe",
     engineUnavailable: false,
     stopFails: false,
     removeContainerFails: false,
     updatePolicyFails: false,
     verifyAbsent: true,
     validateFolderOverride: null,
+    blockedWatchStreamFactory: null,
     attachTaint: null,
     unimportedCommits: 0,
     postImportRemainingCommits: 0,
@@ -307,6 +329,9 @@ const makeHarness = (options?: {
         Effect.sync(() => {
           const cur = state.records.get(threadId);
           if (cur === undefined) return;
+          if (patch.clearHomePending !== undefined) {
+            state.clearHomePendingByThread.set(threadId, patch.clearHomePending);
+          }
           const nextBlocked =
             patch.deleteBlockedReason !== undefined
               ? patch.deleteBlockedReason
@@ -440,30 +465,162 @@ const makeHarness = (options?: {
       listRecentOperations: Effect.fn("TestStore.listRecentOperations")((threadId) =>
         Effect.succeed([...state.operations.values()].filter((op) => op.threadId === threadId)),
       ),
-      getRuntimeMeta: Effect.fn("TestStore.getRuntimeMeta")(() => Effect.succeed(null)),
-      upsertBlockedHits: Effect.fn("TestStore.upsertBlockedHits")(() =>
-        Effect.succeed({ total: 0, overflow: 0 }),
+      getRuntimeMeta: Effect.fn("TestStore.getRuntimeMeta")((threadId) =>
+        Effect.succeed({
+          threadId,
+          claudeVolume: ContainerRuntime.claudeVolumeName(threadId),
+          codexVolume: ContainerRuntime.codexVolumeName(threadId),
+          volumeLayout: 2,
+          gitdirSeededAt: "2026-12-01T00:00:00.000Z",
+          threadBranch: null,
+          overlayDesired: null,
+          overlayMounted: null,
+          clearHomePending: state.clearHomePendingByThread.get(threadId) === true,
+          blockedOverflow: state.blockedOverflowByThread.get(threadId) ?? 0,
+        }),
       ),
-      listBlockedHits: Effect.fn("TestStore.listBlockedHits")(() =>
-        Effect.succeed({ rows: [], total: 0, overflow: 0, nextCursor: null }),
+      upsertBlockedHits: Effect.fn("TestStore.upsertBlockedHits")((input) =>
+        Effect.sync(() => {
+          for (const entry of input.hits) {
+            const key = `${input.threadId}\u0000${entry.host}\u0000${entry.port}`;
+            const cur = state.blockedHits.get(key);
+            state.blockedHits.set(key, {
+              threadId: input.threadId,
+              host: entry.host,
+              port: entry.port,
+              reason: entry.reason,
+              count: (cur?.count ?? 0) + entry.countDelta,
+              lastSeenAt: entry.lastSeenAt,
+            });
+          }
+          const overflow =
+            (state.blockedOverflowByThread.get(input.threadId) ?? 0) + (input.extraOverflow ?? 0);
+          state.blockedOverflowByThread.set(input.threadId, overflow);
+          const rows = [...state.blockedHits.values()].filter((r) => r.threadId === input.threadId);
+          return { total: rows.length, overflow };
+        }),
+      ),
+      listBlockedHits: Effect.fn("TestStore.listBlockedHits")((input) =>
+        Effect.sync(() => {
+          const rows = [...state.blockedHits.values()]
+            .filter((r) => r.threadId === input.threadId)
+            .toSorted((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+          return {
+            rows: rows.slice(0, input.limit ?? 50),
+            total: rows.length,
+            overflow: state.blockedOverflowByThread.get(input.threadId) ?? 0,
+            nextCursor: null,
+          };
+        }),
       ),
       recordConfirmedPushRefs: Effect.fn("TestStore.recordConfirmedPushRefs")(() => Effect.void),
       hasConfirmedPushRef: Effect.fn("TestStore.hasConfirmedPushRef")(() => Effect.succeed(false)),
-      insertApproval: Effect.fn("TestStore.insertApproval")(() => Effect.void),
-      getApproval: Effect.fn("TestStore.getApproval")(() => Effect.succeed(null)),
-      listPendingApprovals: Effect.fn("TestStore.listPendingApprovals")(() => Effect.succeed([])),
-      findPendingApprovalByTarget: Effect.fn("TestStore.findPendingApprovalByTarget")(() =>
-        Effect.succeed(null),
+      deletePushedRefsForThread: Effect.fn("TestStore.deletePushedRefsForThread")((threadId) =>
+        Effect.sync(() => {
+          state.deletePushedRefsCalls.push(threadId);
+        }),
       ),
-      findRecentDeclinedApproval: Effect.fn("TestStore.findRecentDeclinedApproval")(() =>
-        Effect.succeed(null),
+      insertApproval: Effect.fn("TestStore.insertApproval")((row) =>
+        Effect.sync(() => {
+          state.approvals.set(row.requestId, row);
+        }),
       ),
-      settleApproval: Effect.fn("TestStore.settleApproval")(() => Effect.succeed(false)),
-      cancelPendingApprovalsForThread: Effect.fn("TestStore.cancelPendingApprovalsForThread")(() =>
-        Effect.succeed([]),
+      insertApprovalIfUnderCap: Effect.fn("TestStore.insertApprovalIfUnderCap")((input) =>
+        Effect.sync(() => {
+          const pendingForThread = [...state.approvals.values()].filter(
+            (r) => r.threadId === input.row.threadId && r.status === "pending",
+          );
+          const dup = pendingForThread.find(
+            (r) => r.kind === input.row.kind && r.target === input.row.target,
+          );
+          if (dup !== undefined) {
+            return { status: "duplicate" as const, existingRequestId: dup.requestId };
+          }
+          if (pendingForThread.length >= input.maxPending) {
+            return { status: "cap_reached" as const };
+          }
+          state.approvals.set(input.row.requestId, input.row);
+          return { status: "inserted" as const };
+        }),
       ),
-      expirePendingApprovals: Effect.fn("TestStore.expirePendingApprovals")(() =>
-        Effect.succeed([]),
+      getApproval: Effect.fn("TestStore.getApproval")((requestId) =>
+        Effect.succeed(state.approvals.get(requestId) ?? null),
+      ),
+      listPendingApprovals: Effect.fn("TestStore.listPendingApprovals")((threadId) =>
+        Effect.succeed(
+          [...state.approvals.values()].filter(
+            (r) => r.threadId === threadId && r.status === "pending",
+          ),
+        ),
+      ),
+      findPendingApprovalByTarget: Effect.fn("TestStore.findPendingApprovalByTarget")(
+        (threadId, kind, target) =>
+          Effect.succeed(
+            [...state.approvals.values()].find(
+              (r) =>
+                r.threadId === threadId &&
+                r.kind === kind &&
+                r.target === target &&
+                r.status === "pending",
+            ) ?? null,
+          ),
+      ),
+      findRecentDeclinedApproval: Effect.fn("TestStore.findRecentDeclinedApproval")(
+        (threadId, kind, target, sinceIso) =>
+          Effect.succeed(
+            [...state.approvals.values()].find(
+              (r) =>
+                r.threadId === threadId &&
+                r.kind === kind &&
+                r.target === target &&
+                r.status === "declined" &&
+                (r.settledAt ?? "") >= sinceIso,
+            ) ?? null,
+          ),
+      ),
+      settleApproval: Effect.fn("TestStore.settleApproval")((input) =>
+        Effect.sync(() => {
+          const cur = state.approvals.get(input.requestId);
+          if (cur === undefined || cur.status !== "pending") return false;
+          state.approvals.set(input.requestId, {
+            ...cur,
+            status: input.status,
+            answer: input.answer ?? null,
+            settledAt: input.settledAt,
+          });
+          return true;
+        }),
+      ),
+      cancelPendingApprovalsForThread: Effect.fn("TestStore.cancelPendingApprovalsForThread")(
+        (threadId, settledAt) =>
+          Effect.sync(() => {
+            const cancelled: Array<ContainerStore.ContainerApprovalRow> = [];
+            for (const [id, row] of state.approvals.entries()) {
+              if (row.threadId === threadId && row.status === "pending") {
+                const updated: ContainerStore.ContainerApprovalRow = {
+                  ...row,
+                  status: "cancelled",
+                  settledAt,
+                };
+                state.approvals.set(id, updated);
+                cancelled.push(updated);
+              }
+            }
+            return cancelled;
+          }),
+      ),
+      expirePendingApprovals: Effect.fn("TestStore.expirePendingApprovals")((nowIso) =>
+        Effect.sync(() => {
+          const expired: Array<ContainerStore.ContainerApprovalRow> = [];
+          for (const [id, row] of state.approvals.entries()) {
+            if (row.status === "pending" && row.expiresAt <= nowIso) {
+              const updated = { ...row, status: "expired" as const, settledAt: nowIso };
+              state.approvals.set(id, updated);
+              expired.push(updated);
+            }
+          }
+          return expired;
+        }),
       ),
     }),
   );
@@ -489,6 +646,9 @@ const makeHarness = (options?: {
     ContainerGit.ContainerGit.of({
       resolveHostObjectsDir: Effect.fn("TestGit.resolveHostObjectsDir")((projectRootPath) =>
         Effect.succeed(`${projectRootPath}/.git/objects`),
+      ),
+      ensureGitPointerFile: Effect.fn("TestGit.ensureGitPointerFile")((threadId) =>
+        Effect.succeed(`/tmp/noli-test-ctr/gp/${threadId}.gitfile`),
       ),
       readHostRemotes: Effect.fn("TestGit.readHostRemotes")(() => Effect.succeed([])),
       prepareIsolation: Effect.fn("TestGit.prepareIsolation")((input) =>
@@ -568,6 +728,12 @@ const makeHarness = (options?: {
           identity,
         };
       }),
+      currentToolsVolumeName: Effect.fn("TestRuntime.currentToolsVolumeName")(
+        function* (expectedEngineId) {
+          yield* requireEngine(expectedEngineId);
+          return state.currentToolsVolume;
+        },
+      ),
       probeEngineStatus: (retainedDeletes = 0) =>
         Effect.succeed({
           status: state.engineUnavailable ? ("docker_stopped" as const) : ("ready" as const),
@@ -799,12 +965,15 @@ const makeHarness = (options?: {
           url: "http://127.0.0.1:0",
         }),
       ),
-      previewUnbind: Effect.fn("TestBroker.previewUnbind")(() => Effect.succeed({ ok: true })),
+      previewUnbind: Effect.fn("TestBroker.previewUnbind")(() => Effect.void),
       previewList: Effect.fn("TestBroker.previewList")(() => Effect.succeed([])),
       blockedSnapshot: Effect.fn("TestBroker.blockedSnapshot")(() =>
         Effect.succeed({ ok: true, entries: [], overflow: 0 }),
       ),
-      watchBlocked: () => Stream.empty,
+      watchBlocked: (input) =>
+        state.blockedWatchStreamFactory !== null
+          ? state.blockedWatchStreamFactory(input)
+          : Stream.empty,
     }),
   );
 
@@ -2869,5 +3038,384 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           }
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "settles container_approvals and wakes waiter on decline/allow, enforces 3-pending cap & cooldown, and defers folder-approval recreate while active",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("t-approval-m2a");
+        const projectId = ProjectId.make("p-approval-m2a");
+        const declineReqId = RuntimeRequestId.make("req:m2a-decline");
+        const folderReqId = RuntimeRequestId.make("req:m2a-folder");
+        const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+        const nowIso = DateTime.formatIso(now);
+        const expiresAt = DateTime.formatIso(DateTime.makeUnsafe(Date.parse(nowIso) + 3_600_000));
+
+        const pendingRequests = new Map<
+          RuntimeRequestId,
+          {
+            readonly request: OrchestrationV2RuntimeRequest;
+            readonly node: OrchestrationV2ExecutionNode;
+            readonly item: OrchestrationV2TurnItem;
+          }
+        >();
+        const addPending = (
+          requestId: RuntimeRequestId,
+          container:
+            | {
+                readonly _tag: "site";
+                readonly host: string;
+                readonly port: number;
+                readonly answers: ReadonlyArray<"allowThread" | "allowProject" | "decline">;
+              }
+            | {
+                readonly _tag: "folder";
+                readonly path: string;
+                readonly requestedMode: "ro" | "rw";
+                readonly answers: ReadonlyArray<"allowRo" | "allowRw" | "allowProject" | "decline">;
+              },
+        ) => {
+          const nodeId = NodeId.make(`node:${requestId}`);
+          pendingRequests.set(requestId, {
+            request: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "container",
+              status: "pending",
+              responseCapability: { type: "server" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+            node: {
+              id: nodeId,
+              threadId,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "approval_request",
+              status: "waiting",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: requestId,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+            item: {
+              id: TurnItemId.make(`item:${requestId}`),
+              threadId,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              status: "waiting",
+              title: "Container access",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "approval_request",
+              requestId,
+              requestKind: "container",
+              container,
+            },
+          });
+        };
+        addPending(declineReqId, {
+          _tag: "site",
+          host: "registry.npmjs.org",
+          port: 443,
+          answers: ["allowThread", "allowProject", "decline"],
+        });
+        addPending(folderReqId, {
+          _tag: "folder",
+          path: "/tmp/shared-docs",
+          requestedMode: "ro",
+          answers: ["allowRo", "allowRw", "allowProject", "decline"],
+        });
+
+        const notifiedAnswers: Array<{ readonly id: string; readonly answer: string }> = [];
+        const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid) ?? {}),
+          getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid)?.request),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+        const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+          write: () => Effect.succeed({}),
+        } as unknown as EventSink.EventSinkV2["Service"]);
+        let evSeq = 0;
+        const mockIdsLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+          allocate: {
+            event: () => Effect.succeed(EventId.make(`ev-${++evSeq}`)),
+          },
+        } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+        const mockApprovalsLayer = Layer.succeed(ContainerApprovals.ContainerApprovals, {
+          notifySettled: (requestId: RuntimeRequestId, answer: string) =>
+            Effect.sync(() => {
+              notifiedAnswers.push({ id: requestId, answer });
+            }),
+        } as unknown as ContainerApprovals.ContainerApprovals["Service"]);
+
+        const { state, layer } = makeHarness({
+          extraLayers: Layer.mergeAll(
+            mockProjectionLayer,
+            mockEventSinkLayer,
+            mockIdsLayer,
+            mockApprovalsLayer,
+          ),
+        });
+
+        // Pre-seed container_approvals rows for both requests.
+        state.approvals.set(declineReqId, {
+          requestId: declineReqId,
+          threadId,
+          kind: "site",
+          target: "registry.npmjs.org:443",
+          requestedMode: null,
+          detailJson: "{}",
+          status: "pending",
+          answer: null,
+          createdAt: nowIso,
+          expiresAt,
+          settledAt: null,
+        });
+        state.approvals.set(folderReqId, {
+          requestId: folderReqId,
+          threadId,
+          kind: "folder",
+          target: "/tmp/shared-docs",
+          requestedMode: "ro",
+          detailJson: "{}",
+          status: "pending",
+          answer: null,
+          createdAt: nowIso,
+          expiresAt,
+          settledAt: null,
+        });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const store = yield* ContainerStore.ContainerStore;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId,
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-appr",
+          });
+          yield* reconciler.ensureRunning(threadId);
+          expect(state.createCalls).toBe(1);
+
+          // 1. Declining a site settles container_approvals and notifies waiter (enabling 10m cooldown).
+          yield* reconciler.answerApproval({
+            threadId,
+            requestId: declineReqId,
+            answer: "decline",
+          });
+          expect(state.approvals.get(declineReqId)?.status).toBe("declined");
+          expect(state.approvals.get(declineReqId)?.answer).toBe("decline");
+          expect(notifiedAnswers).toContainEqual({ id: declineReqId, answer: "decline" });
+
+          // 2. Approving a folder while a container terminal is active sets pendingRestart WITHOUT tearing down!
+          registerActiveContainerTerminal(threadId);
+          try {
+            yield* reconciler.answerApproval({
+              threadId,
+              requestId: folderReqId,
+              answer: "allowRo",
+            });
+            expect(state.approvals.get(folderReqId)?.status).toBe("approved");
+            expect(notifiedAnswers).toContainEqual({ id: folderReqId, answer: "allowRo" });
+            expect(state.stopped.length).toBe(0);
+            expect(state.createCalls).toBe(1);
+            const firstEvent = yield* Stream.runHead(reconciler.subscribeState(threadId));
+            expect(Option.isSome(firstEvent)).toBe(true);
+            if (Option.isSome(firstEvent) && firstEvent.value.type === "snapshot") {
+              expect(firstEvent.value.snapshot.pendingRestart).toBe(true);
+            }
+          } finally {
+            unregisterActiveContainerTerminal(threadId);
+          }
+
+          // 3. Atomic 3-pending cap check enforces maxPending=3 cleanly.
+          for (let i = 1; i <= 3; i += 1) {
+            const res = yield* store.insertApprovalIfUnderCap({
+              row: {
+                requestId: `req:cap-${i}`,
+                threadId,
+                kind: "site",
+                target: `host${i}.example.com:443`,
+                requestedMode: null,
+                detailJson: "{}",
+                status: "pending",
+                answer: null,
+                createdAt: nowIso,
+                expiresAt,
+                settledAt: null,
+              },
+              maxPending: 3,
+            });
+            expect(res.status).toBe("inserted");
+          }
+          const fourth = yield* store.insertApprovalIfUnderCap({
+            row: {
+              requestId: "req:cap-4",
+              threadId,
+              kind: "site",
+              target: "host4.example.com:443",
+              requestedMode: null,
+              detailJson: "{}",
+              status: "pending",
+              answer: null,
+              createdAt: nowIso,
+              expiresAt,
+              settledAt: null,
+            },
+            maxPending: 3,
+          });
+          expect(fourth.status).toBe("cap_reached");
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "ingests live blocked_watch update frames without ok field, prevents double-counting on snapshot re-attach, and handles eviction resets",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("t-blocked-watch");
+        const projectId = ProjectId.make("p-blocked-watch");
+        const { state, layer } = makeHarness();
+
+        // Pre-populate persisted count of 2 for evil.example:443 so re-attach snapshot of count=2 must NOT double-count.
+        state.blockedHits.set(`${threadId}\u0000evil.example\u0000443`, {
+          threadId,
+          host: "evil.example",
+          port: 443,
+          reason: "host_not_allowed",
+          count: 2,
+          lastSeenAt: "2026-12-01T00:00:00.000Z",
+        });
+
+        state.blockedWatchStreamFactory = () =>
+          Stream.fromIterable<ContainerBroker.BrokerBlockedWatchFrame>([
+            // Initial snapshot matching existing persisted count -> delta must be 0.
+            {
+              ok: true,
+              type: "snapshot",
+              generation: 1,
+              entries: [
+                {
+                  host: "evil.example",
+                  port: 443,
+                  reason: "host_not_allowed",
+                  count: 2,
+                  last_at: "2026-12-01T00:00:00.000Z",
+                },
+              ],
+              overflow: 0,
+            },
+            // Live update frame OMITTING `ok` (per Go broker wire format) increments count 2 -> 5 (+3).
+            {
+              type: "update",
+              generation: 1,
+              entries: [
+                {
+                  host: "evil.example",
+                  port: 443,
+                  reason: "host_not_allowed",
+                  count: 5,
+                  last_at: "2026-12-01T00:01:00.000Z",
+                },
+              ],
+              overflow: 0,
+            },
+            // Eviction reset: count drops from 5 -> 1 -> delta is 1 (total becomes 6).
+            {
+              type: "update",
+              generation: 1,
+              entries: [
+                {
+                  host: "evil.example",
+                  port: 443,
+                  reason: "host_not_allowed",
+                  count: 1,
+                  last_at: "2026-12-01T00:02:00.000Z",
+                },
+              ],
+              overflow: 1,
+            },
+          ]);
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId,
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-blocked",
+          });
+          yield* reconciler.ensureRunning(threadId);
+          // Let the forked watchBlocked fiber drain the finite mock stream.
+          for (let i = 0; i < 10; i += 1) {
+            yield* Effect.yieldNow;
+          }
+          const page = yield* reconciler.listBlocked({
+            threadId,
+            cursor: null,
+            limit: 50,
+          });
+          expect(page.entries.length).toBe(1);
+          expect(page.entries[0]?.hostPort).toBe("evil.example:443");
+          expect(page.entries[0]?.count).toBe(6);
+          expect(state.blockedOverflowByThread.get(threadId)).toBe(1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "persists clearHomePending on requestRebuild({ clearHome: true }) and stops/removes container before removing home volumes",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("t-clear-home");
+        const projectId = ProjectId.make("p-clear-home");
+        const { state, layer } = makeHarness();
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId,
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-clear",
+          });
+          yield* reconciler.ensureRunning(threadId);
+          const originalContainerId = state.records.get(threadId)!.containerId!;
+          expect(state.createCalls).toBe(1);
+
+          yield* reconciler.requestRebuild({
+            threadId,
+            commandId: CommandId.make("cmd-rebuild-clear"),
+            clearHome: true,
+          });
+          // Let background rebuild run.
+          for (let i = 0; i < 15; i += 1) {
+            yield* Effect.yieldNow;
+          }
+          expect(state.stopped).toContain(originalContainerId);
+          expect(state.removedContainers).toContain(originalContainerId);
+          expect(state.removedVolumes).toContain(ContainerRuntime.homeVolumeName(threadId));
+          expect(state.removedVolumes).toContain(ContainerRuntime.claudeVolumeName(threadId));
+          expect(state.removedVolumes).toContain(ContainerRuntime.codexVolumeName(threadId));
+          expect(state.createCalls).toBe(2);
+          expect(state.clearHomePendingByThread.get(threadId)).toBe(false);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

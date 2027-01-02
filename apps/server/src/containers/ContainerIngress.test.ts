@@ -290,9 +290,15 @@ it.live(
             confinement: "container",
             host: "github.com",
             repo_path: "/acme/app.git",
-            operation: "push",
-            method: "POST",
-            path: "/acme/app.git/git-receive-pack",
+            service: "git-receive-pack",
+            is_push: true,
+            ref_updates: [
+              {
+                old_oid: "0".repeat(40),
+                new_oid: "a".repeat(40),
+                ref: "refs/heads/feat-1",
+              },
+            ],
           },
         ),
       );
@@ -300,7 +306,7 @@ it.live(
       expect(gitAuthOk.json.allowed).toBe(true);
       expect(gitAuthOk.json.push_id).toBe("push-once-1");
 
-      // Cross-channel call: /authorize-git over "git-push-result" channel MUST be rejected.
+      // Cross-channel call: /authorize-git over "git-push-result" channel MUST be rejected (403).
       const wrongChannel = yield* Effect.promise(() =>
         sendIngressPost(
           paths.ingressSocketPath,
@@ -315,7 +321,7 @@ it.live(
           { version: 1, thread_id: threadB, generation: 2 },
         ),
       );
-      expect(wrongChannel.status).toBe(404);
+      expect(wrongChannel.status).toBe(403);
 
       // Dedicated git-push-result channel records once and rejects replay.
       const pushBody = {
@@ -366,19 +372,27 @@ it.live(
       expect(pushReplay.json.ok).toBe(false);
 
       // WebSocket upgrade on authorize-provider is denied by default unless allowWebSocketUpgrade is set.
+      yield* ingress.registerProviderBinding(threadB, {
+        generation: 2,
+        allowedHosts: new Set(["api.anthropic.com"]),
+        authorize: async () => ({
+          allowed: true,
+          injectHeaders: { Authorization: "Bearer host-secret-token" },
+        }),
+      });
       const wsDenied = yield* Effect.promise(() =>
         sendIngressAuth(
           paths.ingressSocketPath,
           {
             version: 1,
-            thread_id: threadA,
+            thread_id: threadB,
             generation: 2,
             confinement: "container",
             channel: "authorize-provider",
           },
           {
             version: 1,
-            thread_id: threadA,
+            thread_id: threadB,
             generation: 2,
             confinement: "container",
             host: "api.anthropic.com",
@@ -388,6 +402,8 @@ it.live(
           },
         ),
       );
+      expect(wsDenied.status).toBe(403);
       expect(wsDenied.json.allowed).toBe(false);
+      expect(wsDenied.json.inject_headers).toBeUndefined();
     }).pipe(Effect.scoped, Effect.provide(layerIngressTest)),
 );

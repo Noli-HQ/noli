@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- canonical path comparison and chmod 0444 for read-only host .git pointer files.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -186,6 +187,33 @@ const collectBoundedText = (
   );
 
 /**
+ * Guards fast-forwarding a host thread branch on commit import (Server v2 §6.5):
+ * only on explicit import, never onto the default branch (fails closed when defaultBranch is null).
+ */
+export function shouldFastForwardHostBranch(
+  ff:
+    | {
+        readonly threadBranch: string | null;
+        readonly defaultBranch: string | null;
+        readonly explicitImport: boolean;
+      }
+    | undefined,
+): ff is {
+  readonly threadBranch: string;
+  readonly defaultBranch: string;
+  readonly explicitImport: true;
+} {
+  return (
+    ff?.explicitImport === true &&
+    ff.defaultBranch !== null &&
+    ff.threadBranch !== null &&
+    ff.threadBranch.trim().length > 0 &&
+    ff.threadBranch !== ff.defaultBranch &&
+    !ff.threadBranch.startsWith("-")
+  );
+}
+
+/**
  * Container threads require a dedicated worktree so the owner's main checkout and shared `.git`
  * stay unreachable from inside the container.
  */
@@ -218,6 +246,10 @@ export class ContainerGit extends Context.Service<
   {
     readonly resolveHostObjectsDir: (
       projectRootPath: string,
+    ) => Effect.Effect<string, ContainerOperationError>;
+    /** Ensures the read-only host `.git` pointer file exists without unlinking an active bind mount. */
+    readonly ensureGitPointerFile: (
+      threadId: ThreadId,
     ) => Effect.Effect<string, ContainerOperationError>;
     readonly readHostRemotes: (
       projectRootPath: string,
@@ -447,6 +479,33 @@ const make = Effect.gen(function* () {
     return { baseCommit: fallback, threadBranch };
   });
 
+  const ensureGitPointerFile = Effect.fn("ContainerGit.ensureGitPointerFile")(function* (
+    threadId: ThreadId,
+  ) {
+    const pointerFile = paths.gitPointerPathFor(threadId);
+    const expected = "gitdir: /noli/gitdir\n";
+    yield* Effect.tryPromise({
+      try: async () => {
+        try {
+          const existing = await NodeFSP.readFile(pointerFile, "utf8");
+          if (existing === expected) return;
+        } catch {
+          // Missing or unreadable — write fresh atomically.
+        }
+        const tmpFile = `${pointerFile}.${NodeCrypto.randomBytes(4).toString("hex")}.tmp`;
+        await NodeFSP.writeFile(tmpFile, expected, { mode: 0o444 });
+        await NodeFSP.chmod(tmpFile, 0o444);
+        await NodeFSP.rename(tmpFile, pointerFile);
+      },
+      catch: (cause) =>
+        new ContainerOperationError({
+          operation: "writeGitPointer",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        }),
+    });
+    return pointerFile;
+  });
+
   const prepareIsolation = Effect.fn("ContainerGit.prepareIsolation")(function* (input: {
     readonly threadId: ThreadId;
     readonly projectRootPath: string;
@@ -505,19 +564,7 @@ const make = Effect.gen(function* () {
     ]);
 
     // Write a Noli-owned read-only pointer outside the worktree; Docker mounts it `:ro` at `/workspace/.git` (A1).
-    const pointerFile = paths.gitPointerPathFor(input.threadId);
-    yield* Effect.tryPromise({
-      try: async () => {
-        await NodeFSP.rm(pointerFile, { force: true });
-        await NodeFSP.writeFile(pointerFile, "gitdir: /noli/gitdir\n", { mode: 0o444 });
-        await NodeFSP.chmod(pointerFile, 0o444);
-      },
-      catch: (cause) =>
-        new ContainerOperationError({
-          operation: "writeGitPointer",
-          detail: cause instanceof Error ? cause.message : String(cause),
-        }),
-    });
+    const pointerFile = yield* ensureGitPointerFile(input.threadId);
 
     return {
       hostObjectsDir,
@@ -686,16 +733,11 @@ const make = Effect.gen(function* () {
     }
 
     // Server v2 §6.5: fast-forward the recorded host thread branch ONLY on explicit import,
-    // never on delete, never onto the default branch, and strictly via CAS ancestry check.
+    // never on delete, never onto the default branch (fail closed when defaultBranch is null),
+    // and strictly via CAS ancestry check.
     let fastForwardedBranch: string | null = null;
     const ff = input.fastForward;
-    if (
-      ff?.explicitImport === true &&
-      ff.threadBranch !== null &&
-      ff.threadBranch.trim().length > 0 &&
-      ff.threadBranch !== ff.defaultBranch &&
-      !ff.threadBranch.startsWith("-")
-    ) {
+    if (shouldFastForwardHostBranch(ff)) {
       const hostBranchRef = `refs/heads/${ff.threadBranch}`;
       const oldHostTip = yield* runGitInProjectRoot(
         "resolveHostThreadBranch",
@@ -789,6 +831,7 @@ const make = Effect.gen(function* () {
 
   return ContainerGit.of({
     resolveHostObjectsDir,
+    ensureGitPointerFile,
     readHostRemotes,
     prepareIsolation,
     importCommits,

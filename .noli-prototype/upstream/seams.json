@@ -273,7 +273,7 @@
   },
   {
     "file": "apps/server/src/workspace/WorkspaceFileSystem.ts",
-    "symbol": "isInsideConfinedWorktree, ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
+    "symbol": "ConfinedWorkspaces.matchConfinedPathAsync, ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
     "purpose": "Route confined container workspace file reads and metadata through ContainerFiles.workspace and refuse writes as container_read_only"
   },
   {

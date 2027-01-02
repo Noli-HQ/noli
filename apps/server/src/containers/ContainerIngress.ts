@@ -76,6 +76,9 @@ export interface ContainerGitAuthInput {
   readonly service: "git-upload-pack" | "git-receive-pack";
   readonly isPush: boolean;
   readonly isProbe: boolean;
+  readonly method?: string | undefined;
+  readonly path?: string | undefined;
+  readonly isInfoRefs?: boolean | undefined;
   readonly refUpdates: ReadonlyArray<ContainerGitRefUpdate>;
   readonly pushOptions: ReadonlyArray<string>;
 }
@@ -156,8 +159,11 @@ const GitAuthRequestSchema = Schema.fromJsonString(
     service: Schema.Literals(["git-upload-pack", "git-receive-pack"]),
     is_push: Schema.Boolean,
     is_probe: Schema.optionalKey(Schema.Boolean),
-    ref_updates: Schema.optionalKey(Schema.Array(GitRefUpdateSchema)),
-    push_options: Schema.optionalKey(Schema.Array(Schema.String)),
+    method: Schema.optionalKey(Schema.String),
+    path: Schema.optionalKey(Schema.String),
+    is_info_refs: Schema.optionalKey(Schema.Boolean),
+    ref_updates: Schema.optionalKey(Schema.NullOr(Schema.Array(GitRefUpdateSchema))),
+    push_options: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
   }),
 );
 const decodeGitAuthRequest = Schema.decodeUnknownOption(GitAuthRequestSchema);
@@ -168,7 +174,7 @@ const GitPushResultRequestSchema = Schema.fromJsonString(
     thread_id: Schema.NonEmptyString,
     generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
     push_id: Schema.NonEmptyString,
-    confirmed_refs: Schema.Array(GitRefUpdateSchema),
+    confirmed_refs: Schema.NullOr(Schema.Array(GitRefUpdateSchema)),
   }),
 );
 const decodeGitPushResultRequest = Schema.decodeUnknownOption(GitPushResultRequestSchema);
@@ -299,8 +305,13 @@ const make = Effect.gen(function* () {
     payload: unknown,
   ) => {
     if (req.socket.destroyed || res.writableEnded) return;
-    res.writeHead(status, { "content-type": "application/json", connection: "close" });
-    res.end(JSON.stringify(payload));
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body, "utf8")),
+      connection: "close",
+    });
+    res.end(body);
   };
 
   const handleAuthorizeProvider = async (
@@ -440,6 +451,9 @@ const make = Effect.gen(function* () {
             service: payload.service,
             isPush: payload.is_push,
             isProbe: payload.is_probe === true,
+            ...(payload.method === undefined ? {} : { method: payload.method }),
+            ...(payload.path === undefined ? {} : { path: payload.path }),
+            ...(payload.is_info_refs === undefined ? {} : { isInfoRefs: payload.is_info_refs }),
             refUpdates: payload.ref_updates ?? [],
             pushOptions: payload.push_options ?? [],
           })
@@ -520,7 +534,7 @@ const make = Effect.gen(function* () {
           threadId: socketIdentity.threadId,
           generation: socketIdentity.generation,
           pushId: payload.push_id,
-          confirmedRefs: payload.confirmed_refs,
+          confirmedRefs: payload.confirmed_refs ?? [],
         }),
       );
       safeJsonReply(req, res, outcome.ok ? 200 : 403, {
@@ -606,6 +620,7 @@ const make = Effect.gen(function* () {
       const rest = received.subarray(newline + 1);
       if (rest.length > 0) socket.unshift(rest);
       targetServer.emit("connection", socket);
+      socket.resume();
     };
     socket.on("data", onData);
     socket.once("error", () => socket.destroy());

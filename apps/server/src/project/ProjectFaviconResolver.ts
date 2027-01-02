@@ -592,11 +592,24 @@ const make = Effect.gen(function* () {
       if (hostRoot === null) return null;
       effectiveCwd = hostRoot;
     }
-    const safeFaviconPath =
-      faviconPath !== undefined &&
-      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(faviconPath))) !== null
-        ? undefined
-        : faviconPath;
+    let safeFaviconPath = faviconPath;
+    if (faviconPath !== undefined) {
+      const candidateFromEffective = path.isAbsolute(faviconPath)
+        ? faviconPath
+        : path.resolve(effectiveCwd, faviconPath);
+      const candidateFromCwd = path.isAbsolute(faviconPath)
+        ? faviconPath
+        : path.resolve(cwd, faviconPath);
+      const [confinedEffective, confinedOrigin] = yield* Effect.all([
+        Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(candidateFromEffective)),
+        candidateFromCwd === candidateFromEffective
+          ? Effect.succeed(null)
+          : Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(candidateFromCwd)),
+      ]);
+      if (confinedEffective !== null || confinedOrigin !== null) {
+        safeFaviconPath = undefined;
+      }
+    }
     const projectCwd = yield* workspacePaths.normalizeWorkspaceRoot(effectiveCwd).pipe(
       Effect.mapError(
         (cause) =>

@@ -32,7 +32,6 @@ import * as Semaphore from "effect/Semaphore";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import * as ContainerFiles from "../containers/ContainerFiles.ts";
-import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
@@ -817,25 +816,35 @@ export const make = Effect.gen(function* () {
         requested.replaceAll(path.sep, "/"),
       );
     }
-    if (path.isAbsolute(input.relativePath)) {
-      const confinedTarget = yield* resolveConfinedPath(input.relativePath);
-      if (confinedTarget.kind === "unknown") {
-        return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-        });
-      }
-      if (confinedTarget.kind === "container") {
-        return yield* readConfinedFile(
-          input,
-          confinedTarget.resolved.threadId,
-          confinedTarget.files,
-          confinedTarget.resolved.relativePath,
-        );
-      }
+    const expandedRequested =
+      input.relativePath.startsWith("~/") || input.relativePath.startsWith("~\\")
+        ? expandHomePath(input.relativePath, yield* HostProcess.HomeDirectory)
+        : yield* toHostPath(input.relativePath);
+    const candidateTarget = path.isAbsolute(expandedRequested)
+      ? expandedRequested
+      : path.resolve(input.cwd, expandedRequested);
+    const confinedTarget = yield* resolveConfinedPath(candidateTarget);
+    if (confinedTarget.kind === "unknown") {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
+    if (confinedTarget.kind === "container") {
+      return yield* readConfinedFile(
+        input,
+        confinedTarget.resolved.threadId,
+        confinedTarget.files,
+        confinedTarget.resolved.relativePath,
+      );
     }
     const target = yield* resolveReadTarget(input);
-    if (target.realTargetPath !== null && isInsideConfinedWorktree(target.realTargetPath)) {
+    if (
+      target.realTargetPath !== null &&
+      (yield* Effect.promise(() =>
+        ConfinedWorkspaces.matchConfinedPathAsync(target.realTargetPath!),
+      )) !== null
+    ) {
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -1023,13 +1032,23 @@ export const make = Effect.gen(function* () {
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
     // Saving from the Files panel is read-only for confined container worktrees in M2.
-    const confinedWrite = yield* resolveConfinedPath(input.cwd);
-    if (confinedWrite.kind !== "host") {
+    const expandedRequested =
+      input.relativePath.startsWith("~/") || input.relativePath.startsWith("~\\")
+        ? expandHomePath(input.relativePath, yield* HostProcess.HomeDirectory)
+        : yield* toHostPath(input.relativePath);
+    const candidateTarget = path.isAbsolute(expandedRequested)
+      ? expandedRequested
+      : path.resolve(input.cwd, expandedRequested);
+    const [confinedWrite, confinedTarget] = yield* Effect.all([
+      resolveConfinedPath(input.cwd),
+      resolveConfinedPath(candidateTarget),
+    ]);
+    if (confinedWrite.kind !== "host" || confinedTarget.kind !== "host") {
       return yield* new WorkspaceFileSystemOperationError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
-        resolvedPath: path.resolve(input.cwd, input.relativePath),
-        operationPath: path.resolve(input.cwd, input.relativePath),
+        resolvedPath: candidateTarget,
+        operationPath: candidateTarget,
         operation: "write-file",
         cause: new ContainerFiles.ContainerFileError({
           code: "container_read_only",
@@ -1039,7 +1058,11 @@ export const make = Effect.gen(function* () {
     }
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
-    if (isInsideConfinedWorktree(target.realTargetPath)) {
+    if (
+      (yield* Effect.promise(() =>
+        ConfinedWorkspaces.matchConfinedPathAsync(target.realTargetPath),
+      )) !== null
+    ) {
       return yield* new WorkspaceFileSystemOperationError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,

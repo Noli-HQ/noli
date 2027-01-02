@@ -70,4 +70,14 @@ export default Effect.gen(function* () {
     ON container_approvals (settled_at)
     WHERE settled_at IS NOT NULL
   `;
+  yield* sql`
+    CREATE INDEX container_approvals_pending_expires
+    ON container_approvals (expires_at)
+    WHERE status = 'pending'
+  `;
+  yield* sql`
+    CREATE INDEX thread_containers_clear_home_pending
+    ON thread_containers (updated_at ASC)
+    WHERE clear_home_pending = 1 AND actual_state != 'deleted'
+  `;
 });

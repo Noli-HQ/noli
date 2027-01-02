@@ -45,6 +45,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { isSlashCommand } from "@noli/shared/composerTrigger";
 import { splitsSurrogatePair } from "@noli/shared/assistantCitations";
@@ -66,7 +67,9 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerGitAuthz from "../containers/ContainerGitAuthz.ts";
 import * as ContainerInspector from "../containers/ContainerInspector.ts";
+import { buildContainerTerminalEnv } from "../containers/ContainerPtyAdapter.ts";
 import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -1467,13 +1470,27 @@ export const layer = Layer.effect(
           if (Option.isNone(containerInspector)) {
             return "Gate script could not run: container executor is unavailable.";
           }
+          const gitAuthz = yield* Effect.serviceOption(ContainerGitAuthz.ContainerGitAuthz);
+          const gitConfigEnv =
+            Option.isSome(gitAuthz) && root !== undefined
+              ? (yield* gitAuthz.value
+                  .getActiveGitContext({
+                    threadId: target.ownerThreadId,
+                    projectRootPath: root,
+                  })
+                  .pipe(Effect.orElseSucceed(() => null)))?.gitConfigEnv
+              : undefined;
+          const gateEnv = Object.entries(buildContainerTerminalEnv({ gitConfigEnv })).map(
+            ([k, v]) => `${k}=${v}`,
+          );
           const execResult = yield* containerInspector.value
             .execCommand({
               threadId: target.ownerThreadId,
               executionClass: "R",
               workingDir: "/workspace",
+              env: gateEnv,
               cmd: ["/bin/sh", "-c", script],
-              timeoutMs: 60_000,
+              timeoutMs: Duration.toMillis(GATE_TIMEOUT),
               maxOutputBytes: 4096,
             })
             .pipe(Effect.result);

@@ -74,6 +74,7 @@ import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import type { PreparedCheckout } from "./worktreeCheckoutCache.ts";
 import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import * as ContainerGitAuthz from "../containers/ContainerGitAuthz.ts";
 import * as ContainerInspector from "../containers/ContainerInspector.ts";
 import * as ContainerRuntime from "../containers/ContainerRuntime.ts";
@@ -4150,12 +4151,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 });
 
 const resolveOptionalContainerVcsDeps = Effect.gen(function* () {
-  const [workspaces, inspector, gitAuthz, runtime, store, spawner] = yield* Effect.all([
+  const [workspaces, inspector, gitAuthz, runtime, store, files, spawner] = yield* Effect.all([
     Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces),
     Effect.serviceOption(ContainerInspector.ContainerInspector),
     Effect.serviceOption(ContainerGitAuthz.ContainerGitAuthz),
     Effect.serviceOption(ContainerRuntime.ContainerRuntime),
     Effect.serviceOption(ContainerStore.ContainerStore),
+    Effect.serviceOption(ContainerFiles.ContainerFiles),
     Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner),
   ]);
   if (
@@ -4171,6 +4173,7 @@ const resolveOptionalContainerVcsDeps = Effect.gen(function* () {
       gitAuthz: gitAuthz.value,
       runtime: runtime.value,
       store: store.value,
+      files: Option.getOrUndefined(files),
       spawner: Option.getOrUndefined(spawner),
     } satisfies ContainerVcsDriver.ContainerVcsDeps;
   }

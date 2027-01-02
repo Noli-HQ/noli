@@ -76,6 +76,7 @@ import {
   scheduledResponseContext,
   withInlineContext,
 } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
+import { isMcpToolAllowedForConfinement } from "../../apps/server/src/containers/ContainerConfinementPolicy.ts";
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
 import { ContainersToolkit } from "../../apps/server/src/mcp/toolkits/containers/tools.ts";
 import { DeviceToolkit } from "../../apps/server/src/mcp/toolkits/device/tools.ts";
@@ -635,13 +636,19 @@ const visibleNoliTools = (options: {
   readonly confined?: boolean;
   readonly arm?: Arm;
 }) =>
-  noliTools.filter(
-    (tool) =>
+  noliTools.filter((tool) => {
+    const bareName = tool.name.startsWith(NOLI_PREFIX)
+      ? tool.name.slice(NOLI_PREFIX.length)
+      : tool.name;
+    return (
       !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
-      (options.confined === true || !confinedThreadsOnly.has(tool.name)) &&
-      !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
-  );
+      (options.confined === true
+        ? isMcpToolAllowedForConfinement("container", bareName)
+        : !confinedThreadsOnly.has(tool.name)) &&
+      !(options.subagent === true && hiddenFromSubagents.has(tool.name))
+    );
+  });
 
 /**
  * Noli's Claude Code options for an eval thread: its system prompt append and its hooks. `device` and

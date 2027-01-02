@@ -2,7 +2,12 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
-import { CommandId, ThreadId, type ProjectId } from "@noli/contracts/baseSchemas";
+import {
+  CommandId,
+  ThreadId,
+  type ProjectId,
+  type RuntimeRequestId,
+} from "@noli/contracts/baseSchemas";
 import {
   ContainerConfinementError,
   ContainerDeleteConfirmationStaleError,
@@ -95,6 +100,7 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerWorktreeRemoval from "./ContainerWorktreeRemoval.ts";
+import { hasActiveContainerTerminal } from "./confinedWorktreeRegistry.ts";
 
 /** Provider gateway hosts routed via host TLS broker (never reachable via generic CONNECT). */
 export const M1_GATEWAY_HOSTS: ReadonlyArray<string> = CONTAINER_DEFAULT_GATEWAY_HOSTS;
@@ -464,6 +470,13 @@ export class ContainerReconciler extends Context.Service<
     readonly releaseHeldFiles: (
       input: ContainerReleaseHeldFilesInput,
     ) => Effect.Effect<ContainerOperationAccepted, ContainerError>;
+    /** Registers a synchronous lifecycle hook invoked on stop/rebuild/import/delete. */
+    readonly registerLifecycleListener: (
+      listener: (
+        threadId: ThreadId,
+        reason: "stop" | "rebuild" | "import" | "delete",
+      ) => Effect.Effect<void>,
+    ) => () => void;
     /** Snapshot of bounded recent operations for a thread. */
     readonly recentOperations: (threadId: ThreadId) => ReadonlyArray<ContainerOperationRecord>;
   }
@@ -536,6 +549,68 @@ const make = Effect.gen(function* () {
   const recentOps = new RecentOperationsBuffer();
   const pendingRestartByThread = new Set<string>();
   const deleteTokens = new Map<string, IssuedDeleteConfirmation>();
+  const blockedHighWaterByThread = new Map<
+    string,
+    { generation: number; counts: Map<string, number>; overflow: number }
+  >();
+  const lifecycleListeners = new Set<
+    (threadId: ThreadId, reason: "stop" | "rebuild" | "import" | "delete") => Effect.Effect<void>
+  >();
+  const registerLifecycleListener = (
+    listener: (
+      threadId: ThreadId,
+      reason: "stop" | "rebuild" | "import" | "delete",
+    ) => Effect.Effect<void>,
+  ): (() => void) => {
+    lifecycleListeners.add(listener);
+    return () => {
+      lifecycleListeners.delete(listener);
+    };
+  };
+  const notifyLifecycleListeners = (
+    threadId: ThreadId,
+    reason: "stop" | "rebuild" | "import" | "delete",
+  ): Effect.Effect<void> =>
+    Effect.forEach(
+      [...lifecycleListeners],
+      (listener) => listener(threadId, reason).pipe(Effect.ignoreCause),
+      { discard: true },
+    );
+
+  const resolveGitHostsForRecord = Effect.fnUntraced(function* (
+    record: Pick<ContainerRecord, "threadId" | "projectRootPath">,
+  ): Effect.fn.Return<ReadonlySet<string>> {
+    const cached = threadGitHosts.get(record.threadId);
+    if (cached !== undefined) return cached;
+    if (record.projectRootPath === null) return new Set<string>();
+    const remotes = yield* git
+      .readHostRemotes(record.projectRootPath)
+      .pipe(Effect.orElseSucceed(() => []));
+    const hostSet = new Set(remotes.map((r) => r.host.toLowerCase()));
+    if (hostSet.size > 0) {
+      threadGitHosts.set(record.threadId, hostSet);
+    }
+    return hostSet;
+  });
+
+  const isThreadActiveForRestart = Effect.fnUntraced(function* (threadId: ThreadId) {
+    if (hasActiveContainerTerminal(threadId)) return true;
+    if (Option.isNone(projectionStore)) return false;
+    const runs = yield* projectionStore.value.getThreadRecords(threadId, ["runs"]).pipe(
+      Effect.map((r) => r.runs),
+      Effect.orElseSucceed(() => []),
+    );
+    return runs.some(
+      (run) =>
+        run.completedAt === null &&
+        (run.status === "preparing" ||
+          run.status === "queued" ||
+          run.status === "starting" ||
+          run.status === "running" ||
+          run.status === "waiting"),
+    );
+  });
+
   const statePubSub = yield* PubSub.unbounded<{
     readonly threadId: ThreadId;
     readonly event: ContainerStateEvent;
@@ -564,11 +639,13 @@ const make = Effect.gen(function* () {
   const classifyBlockedRow = (
     threadId: ThreadId,
     row: ContainerStore.ContainerBlockedHitRow,
+    gitHosts?: ReadonlySet<string>,
   ): ContainerBlockedEntry => {
     const host = row.host.trim().toLowerCase();
+    const effectiveGitHosts = gitHosts ?? threadGitHosts.get(threadId);
     const isGatewayOnly =
       CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(host) ||
-      (threadGitHosts.get(threadId)?.has(host) ?? false) ||
+      (effectiveGitHosts?.has(host) ?? false) ||
       row.reason === "gateway_only";
     const isPrivateIp =
       !isGatewayOnly &&
@@ -592,35 +669,77 @@ const make = Effect.gen(function* () {
     return Fiber.interrupt(existing).pipe(Effect.asVoid);
   };
 
-  const startBlockedWatcher = Effect.fnUntraced(function* (threadId: ThreadId, generation: number) {
+  const startBlockedWatcher = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    generation: number,
+    isReattach: boolean,
+  ) {
     yield* stopBlockedWatcher(threadId);
-    const seenCounts = new Map<string, number>();
-    let seenOverflow = 0;
+    let state = blockedHighWaterByThread.get(threadId);
+    const hadInMemoryStateForGeneration = state !== undefined && state.generation === generation;
+    if (!hadInMemoryStateForGeneration) {
+      state = { generation, counts: new Map<string, number>(), overflow: 0 };
+      blockedHighWaterByThread.set(threadId, state);
+    }
+    // On server-restart re-attach to an already-running container, reconcile the first broker
+    // snapshot against persisted counts so cumulative broker counters are never double-counted.
+    let needsDbReconcileOnSnapshot = isReattach && !hadInMemoryStateForGeneration;
+    const hw = state!;
     const fiber = yield* broker.watchBlocked({ threadId, generation }).pipe(
       Stream.runForEach((event) =>
         Effect.gen(function* () {
-          if (!event.ok) return;
+          // Broker Addendum #11: `ok` is sent on snapshots and omitted on live `"update"` frames.
+          if (event.ok === false) return;
           if (event.generation !== undefined && event.generation !== generation) return;
+          if (event.type === "snapshot" && needsDbReconcileOnSnapshot) {
+            needsDbReconcileOnSnapshot = false;
+            const persisted = yield* store
+              .listBlockedHits({ threadId, cursor: null, limit: 200 })
+              .pipe(
+                Effect.orElseSucceed(() => ({ rows: [], total: 0, overflow: 0, nextCursor: null })),
+              );
+            for (const row of persisted.rows) {
+              const key = `${row.host.toLowerCase()}:${row.port}:${row.reason || "policy_denied"}`;
+              hw.counts.set(key, Math.max(hw.counts.get(key) ?? 0, row.count));
+            }
+            hw.overflow = Math.max(hw.overflow, persisted.overflow);
+          }
+
           const deltas: Array<ContainerStore.ContainerBlockedHitInput> = [];
           for (const entry of event.entries ?? []) {
             const host = entry.host.trim().toLowerCase();
             if (host.length === 0) continue;
-            const key = `${host}:${entry.port}`;
-            const prev = seenCounts.get(key) ?? 0;
-            const delta = entry.count > prev ? entry.count - prev : 0;
+            const reason = entry.reason || "policy_denied";
+            const key = `${host}:${entry.port}:${reason}`;
+            const prev = hw.counts.get(key);
+            // If broker evicted the host from its 50-entry table and it re-entered with a smaller
+            // count, treat the smaller count as a fresh post-eviction delta.
+            const delta =
+              prev === undefined
+                ? entry.count
+                : entry.count > prev
+                  ? entry.count - prev
+                  : entry.count < prev
+                    ? entry.count
+                    : 0;
+            hw.counts.set(key, entry.count);
             if (delta <= 0) continue;
-            seenCounts.set(key, entry.count);
             deltas.push({
               host,
               port: entry.port,
-              reason: entry.reason || "policy_denied",
+              reason,
               countDelta: delta,
               lastSeenAt: entry.last_at || (yield* nowIso),
             });
           }
           const nextOverflow = event.overflow ?? 0;
-          const overflowDelta = nextOverflow > seenOverflow ? nextOverflow - seenOverflow : 0;
-          if (overflowDelta > 0) seenOverflow = nextOverflow;
+          const overflowDelta =
+            nextOverflow > hw.overflow
+              ? nextOverflow - hw.overflow
+              : nextOverflow < hw.overflow
+                ? nextOverflow
+                : 0;
+          hw.overflow = nextOverflow;
           if (deltas.length === 0 && overflowDelta === 0) return;
           const updated = yield* store.upsertBlockedHits({
             threadId,
@@ -633,7 +752,7 @@ const make = Effect.gen(function* () {
               host: d.host,
               port: d.port,
               reason: d.reason,
-              count: seenCounts.get(`${d.host}:${d.port}`) ?? d.countDelta,
+              count: hw.counts.get(`${d.host}:${d.port}:${d.reason}`) ?? d.countDelta,
               lastSeenAt: d.lastSeenAt,
             }),
           );
@@ -705,14 +824,31 @@ const make = Effect.gen(function* () {
     if (Option.isSome(approvals)) {
       yield* approvals.value.cancelForThread(threadId);
     }
-    const volumes = [
-      record.homeVolume,
-      meta?.claudeVolume ?? null,
-      meta?.codexVolume ?? null,
-    ].filter((v): v is string => v !== null);
-    if (volumes.length > 0) {
-      yield* runtime.removeVolumes(volumes, record.engineId);
+    // Always detach/stop/remove any existing container before removing volumes to avoid 409 in-use.
+    const latest = (yield* store.get(threadId)) ?? record;
+    yield* notifyLifecycleListeners(threadId, "rebuild");
+    if (latest.containerId !== null) {
+      yield* stopBlockedWatcher(threadId);
+      if (Option.isSome(gitAuthz)) {
+        yield* gitAuthz.value.clearThreadTokens(threadId);
+      }
+      yield* broker.detach(threadId);
+      yield* ingress.closeThread(threadId);
+      yield* runtime.stopContainer(latest.containerId, latest.engineId);
+      yield* runtime.removeContainer(latest.containerId, latest.engineId);
+      yield* store.updateState(threadId, {
+        containerId: null,
+        configDigest: null,
+        actualState: "absent",
+        updatedAt: yield* nowIso,
+      });
     }
+    const volumes = [
+      latest.homeVolume ?? ContainerRuntime.homeVolumeName(threadId),
+      meta?.claudeVolume ?? ContainerRuntime.claudeVolumeName(threadId),
+      meta?.codexVolume ?? ContainerRuntime.codexVolumeName(threadId),
+    ];
+    yield* runtime.removeVolumes(volumes, latest.engineId);
     yield* store.updateState(threadId, {
       clearHomePending: false,
       updatedAt: yield* nowIso,
@@ -936,8 +1072,43 @@ const make = Effect.gen(function* () {
     const { effective, preferences } = yield* resolveEffectiveForRecord(record);
     const runtimeMeta = yield* store.getRuntimeMeta(record.threadId);
     const effectiveClearHome = clearHome || runtimeMeta?.clearHomePending === true;
-    const preparedGitCtx = yield* prepareGitContextForThread(record, record.generation);
-    const allowedHosts = subtractGatewayHosts(effective.allowedHosts, preparedGitCtx.gitHosts);
+    const currentToolsVolume = yield* runtime
+      .currentToolsVolumeName(record.engineId)
+      .pipe(Effect.orElseSucceed(() => null));
+    const toolsVolumeDrifted =
+      record.containerId !== null &&
+      currentToolsVolume !== null &&
+      record.toolsVolume !== null &&
+      record.toolsVolume !== currentToolsVolume;
+    // Recompute overlay digest on cold start of stopped containers so edited skills/settings trigger recreate (§5.3).
+    let prebuiltOverlay: ContainerOverlays.BuiltContainerOverlay | null = null;
+    let overlayDrifted =
+      runtimeMeta !== null &&
+      runtimeMeta.overlayDesired !== null &&
+      runtimeMeta.overlayMounted !== null &&
+      runtimeMeta.overlayDesired !== runtimeMeta.overlayMounted;
+    if (
+      Option.isSome(overlays) &&
+      record.containerId !== null &&
+      record.actualState !== "running" &&
+      !forceRecreate
+    ) {
+      prebuiltOverlay = yield* overlays.value.buildForThread(record.threadId);
+      overlayOmittedByThread.set(record.threadId, prebuiltOverlay.omitted);
+      if (runtimeMeta?.overlayDesired !== prebuiltOverlay.digest) {
+        yield* store.updateState(record.threadId, {
+          overlayDesired: prebuiltOverlay.digest,
+          updatedAt: yield* nowIso,
+        });
+      }
+      if (
+        runtimeMeta?.overlayMounted !== null &&
+        runtimeMeta?.overlayMounted !== undefined &&
+        runtimeMeta.overlayMounted !== prebuiltOverlay.digest
+      ) {
+        overlayDrifted = true;
+      }
+    }
     // Dynamic image resolution: project/machine policy -> NOLI_CONTAINER_IMAGE -> DEFAULT_CONTAINER_IMAGE.
     const effectiveImage = effective.image ?? defaultImage;
     const desiredConfigDigest = computeContainerConfigDigest({
@@ -947,9 +1118,15 @@ const make = Effect.gen(function* () {
     });
     const configDrifted =
       record.containerId !== null && record.configDigest !== desiredConfigDigest;
-    const mustRecreate = forceRecreate || configDrifted || effectiveClearHome;
+    const mustRecreate =
+      forceRecreate || configDrifted || effectiveClearHome || toolsVolumeDrifted || overlayDrifted;
 
     if (!mustRecreate && record.actualState === "running" && record.containerId !== null) {
+      const reusedGitCtx = yield* prepareGitContextForThread(record, record.generation);
+      const reusedAllowedHosts = subtractGatewayHosts(
+        effective.allowedHosts,
+        reusedGitCtx.gitHosts,
+      );
       const reused = yield* broker
         .attach({
           dockerEndpoint,
@@ -958,16 +1135,16 @@ const make = Effect.gen(function* () {
           generation: record.generation,
           bridgeUser: identity.bridgeUser,
           harnessUser: identity.harnessUser,
-          allowedHosts,
+          allowedHosts: reusedAllowedHosts,
           gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
-          gitHosts: preparedGitCtx.gitHosts,
+          gitHosts: reusedGitCtx.gitHosts,
         })
         .pipe(Effect.orElseSucceed(() => null));
       if (reused !== null && reused.ok) {
         if (reused.caPem !== undefined) {
           yield* runtime.writeCABundle(record.threadId, reused.caPem);
         }
-        yield* startBlockedWatcher(record.threadId, record.generation);
+        yield* startBlockedWatcher(record.threadId, record.generation, true);
         const latest = yield* store.get(record.threadId);
         if (latest !== null && latest.desiredState !== "running") {
           return yield* new ContainerOperationError({
@@ -996,8 +1173,10 @@ const make = Effect.gen(function* () {
     let current = record;
     let containerId = mustRecreate ? null : record.containerId;
     let generation = mustRecreate ? record.generation + 1 : record.generation;
+    let createdFreshContainer = false;
 
     if (mustRecreate && record.containerId !== null) {
+      yield* notifyLifecycleListeners(record.threadId, "rebuild");
       yield* stopBlockedWatcher(record.threadId);
       if (Option.isSome(gitAuthz)) {
         yield* gitAuthz.value.clearThreadTokens(record.threadId);
@@ -1024,11 +1203,6 @@ const make = Effect.gen(function* () {
       yield* clearHomeVolumesSafe(record.threadId, record);
     }
 
-    const activeGitCtx =
-      generation === record.generation
-        ? preparedGitCtx
-        : yield* prepareGitContextForThread(record, generation);
-
     if (containerId !== null) {
       const caPem = yield* broker.prepareCA(dockerEndpoint, record.threadId, generation);
       yield* runtime.writeCABundle(record.threadId, caPem);
@@ -1039,7 +1213,11 @@ const make = Effect.gen(function* () {
       }
     }
 
+    // Prepare Git authorization + remotes ONCE with the final generation (avoiding 3x fan-out).
+    const activeGitCtx = yield* prepareGitContextForThread(record, generation);
+
     if (containerId === null) {
+      createdFreshContainer = true;
       const beforeCreate = yield* store.get(record.threadId);
       if (beforeCreate !== null && beforeCreate.desiredState !== "running") {
         return yield* new ContainerOperationError({
@@ -1061,9 +1239,9 @@ const make = Effect.gen(function* () {
         existingBaseCommit: record.baseCommit,
         existingThreadBranch: runtimeMeta?.threadBranch ?? null,
       });
-      const builtOverlay = Option.isSome(overlays)
-        ? yield* overlays.value.buildForThread(record.threadId)
-        : null;
+      const builtOverlay =
+        prebuiltOverlay ??
+        (Option.isSome(overlays) ? yield* overlays.value.buildForThread(record.threadId) : null);
       if (builtOverlay !== null) {
         overlayOmittedByThread.set(record.threadId, builtOverlay.omitted);
       }
@@ -1130,11 +1308,7 @@ const make = Effect.gen(function* () {
       current = (yield* store.get(record.threadId)) ?? record;
     }
 
-    const finalGitCtx =
-      generation === record.generation
-        ? preparedGitCtx
-        : yield* prepareGitContextForThread(record, generation);
-    const finalAllowedHosts = subtractGatewayHosts(effective.allowedHosts, finalGitCtx.gitHosts);
+    const finalAllowedHosts = subtractGatewayHosts(effective.allowedHosts, activeGitCtx.gitHosts);
 
     const attached = yield* broker.attach({
       dockerEndpoint,
@@ -1145,7 +1319,7 @@ const make = Effect.gen(function* () {
       harnessUser: identity.harnessUser,
       allowedHosts: finalAllowedHosts,
       gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
-      gitHosts: finalGitCtx.gitHosts,
+      gitHosts: activeGitCtx.gitHosts,
     });
 
     if (!attached.ok) {
@@ -1207,7 +1381,7 @@ const make = Effect.gen(function* () {
       lastError: null,
       updatedAt: yield* nowIso,
     });
-    yield* startBlockedWatcher(record.threadId, generation);
+    yield* startBlockedWatcher(record.threadId, generation, !createdFreshContainer);
     const updated = (yield* store.get(record.threadId)) ?? current;
     yield* publishThreadUpdate(record.threadId, {
       type: "update",
@@ -1249,6 +1423,7 @@ const make = Effect.gen(function* () {
     const record = yield* store.get(threadId);
     if (record === null || record.executionTarget !== "container") return;
     if (record.desiredState !== "stopped") return;
+    yield* notifyLifecycleListeners(threadId, "stop");
     yield* stopBlockedWatcher(threadId);
     if (Option.isSome(gitAuthz)) {
       yield* gitAuthz.value.clearThreadTokens(threadId);
@@ -1284,6 +1459,7 @@ const make = Effect.gen(function* () {
     const record = yield* store.get(threadId);
     if (record === null || record.executionTarget !== "container") return;
     if (record.desiredState !== "absent") return;
+    yield* notifyLifecycleListeners(threadId, "stop");
     yield* stopBlockedWatcher(threadId);
     if (Option.isSome(gitAuthz)) {
       yield* gitAuthz.value.clearThreadTokens(threadId);
@@ -1572,6 +1748,7 @@ const make = Effect.gen(function* () {
               reason: `Container thread still has ${remaining} unimported commit(s) after import. Preserving volumes unless deletion is forced.`,
             });
           }
+          yield* notifyLifecycleListeners(record.threadId, "import");
         }
         return 0;
       }),
@@ -1664,6 +1841,7 @@ const make = Effect.gen(function* () {
     }
 
     const deleteMeta = yield* store.getRuntimeMeta(threadId);
+    yield* notifyLifecycleListeners(threadId, "delete");
     const cleanupErr = yield* Effect.gen(function* () {
       yield* runtime.removeGitInspectOrphan(threadId, record.engineId);
       yield* runtime.removeWorkspaceInspectOrphan(threadId, record.engineId);
@@ -1713,8 +1891,10 @@ const make = Effect.gen(function* () {
         force: true,
       }).catch(() => {}),
     );
+    yield* store.deletePushedRefsForThread(threadId);
     overlayOmittedByThread.delete(threadId);
     threadGitHosts.delete(threadId);
+    blockedHighWaterByThread.delete(threadId);
     clearOmittedMcpServersForThread(threadId);
     const retainContainerIdForWorktreeRemoval =
       force && record.worktreePath !== null && record.worktreeRemovedAt === null;
@@ -2144,6 +2324,38 @@ const make = Effect.gen(function* () {
     yield* Stream.runForEach(changes, (nextSettings) =>
       Effect.gen(function* () {
         const nextPolicy = nextSettings.containerPolicy;
+        // Re-check managed-home overlays on settings changes so edited skills/configs flag pendingRestart.
+        if (Option.isSome(overlays)) {
+          const allRunning = yield* store.listRunning();
+          yield* Effect.forEach(
+            allRunning,
+            (rec) =>
+              Effect.gen(function* () {
+                const meta = yield* store.getRuntimeMeta(rec.threadId);
+                if (meta?.overlayMounted === null || meta?.overlayMounted === undefined) return;
+                const built = yield* overlays.value
+                  .buildForThread(rec.threadId)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (built === null) return;
+                overlayOmittedByThread.set(rec.threadId, built.omitted);
+                if (meta.overlayDesired !== built.digest) {
+                  yield* store.updateState(rec.threadId, {
+                    overlayDesired: built.digest,
+                    updatedAt: yield* nowIso,
+                  });
+                }
+                if (built.digest !== meta.overlayMounted) {
+                  pendingRestartByThread.add(rec.threadId);
+                  yield* publishThreadUpdate(rec.threadId, {
+                    type: "update",
+                    pendingRestart: true,
+                    omitted: [...built.omitted, ...getOmittedMcpServersForThread(rec.threadId)],
+                  });
+                }
+              }),
+            { concurrency: 4, discard: true },
+          );
+        }
         if (sameContainerPolicy(previousPolicy, nextPolicy)) return;
         const prev = previousPolicy;
         previousPolicy = nextPolicy;
@@ -2229,7 +2441,7 @@ const make = Effect.gen(function* () {
         detail: `Thread ${threadId} is not a container thread.`,
       });
     }
-    const [engineStatus, resolved, meta, runtimeMeta, blockedPage] = yield* Effect.all([
+    const [engineStatus, resolved, meta, runtimeMeta, blockedPage, gitHosts] = yield* Effect.all([
       getEngineStatus(),
       resolveEffectiveForRecord(record),
       record.containerId !== null && record.actualState === "running"
@@ -2237,6 +2449,7 @@ const make = Effect.gen(function* () {
         : Effect.succeed({ startedAt: null, imageDigest: null }),
       store.getRuntimeMeta(threadId),
       store.listBlockedHits({ threadId, cursor: null, limit: 50 }),
+      resolveGitHostsForRecord(record),
     ]);
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -2268,7 +2481,7 @@ const make = Effect.gen(function* () {
       grants: resolved.effective.effectiveGrants,
       accounts: [],
       ports: [],
-      blocked: blockedPage.rows.map((row) => classifyBlockedRow(threadId, row)),
+      blocked: blockedPage.rows.map((row) => classifyBlockedRow(threadId, row, gitHosts)),
       blockedTotal: blockedPage.total,
       blockedNextCursor: blockedPage.nextCursor,
       unimportedCommits: null,
@@ -2307,13 +2520,15 @@ const make = Effect.gen(function* () {
   const listBlocked = Effect.fn("ContainerReconciler.listBlocked")(function* (
     input: ContainerListBlockedInput,
   ): Effect.fn.Return<ContainerListBlockedResult, ContainerError> {
+    const record = yield* store.get(input.threadId);
+    const gitHosts = record !== null ? yield* resolveGitHostsForRecord(record) : new Set<string>();
     const page = yield* store.listBlockedHits({
       threadId: input.threadId,
       cursor: input.cursor ?? null,
       limit: input.limit ?? 50,
     });
     return {
-      entries: page.rows.map((row) => classifyBlockedRow(input.threadId, row)),
+      entries: page.rows.map((row) => classifyBlockedRow(input.threadId, row, gitHosts)),
       total: page.total,
       nextCursor: page.nextCursor,
     };
@@ -2475,6 +2690,13 @@ const make = Effect.gen(function* () {
         detail: `Thread ${input.threadId} is not a container thread.`,
       });
     }
+    // Rule #1 & Server v2 §5.4: durably persist clearHome intent BEFORE acknowledging acceptance.
+    if (input.clearHome === true) {
+      yield* store.updateState(input.threadId, {
+        clearHomePending: true,
+        updatedAt: yield* nowIso,
+      });
+    }
     return yield* runBackgroundOperation({
       threadId: input.threadId,
       commandId: input.commandId,
@@ -2528,7 +2750,12 @@ const make = Effect.gen(function* () {
       });
     }
     const normalized = normalizeContainerSiteHost(input.host);
-    if (normalized === null || CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized)) {
+    const gitHosts = yield* resolveGitHostsForRecord(existing);
+    if (
+      normalized === null ||
+      CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized) ||
+      gitHosts.has(normalized)
+    ) {
       return yield* new ContainerOperationError({
         operation: "grantSite",
         detail: `Site ${input.host} cannot be granted for generic container egress.`,
@@ -2807,7 +3034,64 @@ const make = Effect.gen(function* () {
         detail: `Thread ${input.threadId} is not an active container thread.`,
       });
     }
+    const approvalRow = yield* store.getApproval(input.requestId);
+    if (approvalRow !== null && approvalRow.expiresAt <= (yield* nowIso)) {
+      yield* store.expirePendingApprovals(yield* nowIso).pipe(Effect.ignore);
+      yield* settleContainerApproval(input.threadId, request, context, "decline").pipe(
+        Effect.ignore,
+      );
+      if (Option.isSome(approvals)) {
+        yield* approvals.value.notifySettled(input.requestId, "cancelled");
+      }
+      return yield* new ContainerOperationError({
+        operation: "answerApproval",
+        detail: `Container approval ${input.requestId} has expired.`,
+      });
+    }
     return { context, request, detail, record };
+  });
+
+  const mirrorApprovalSettled = Effect.fnUntraced(function* (
+    requestId: RuntimeRequestId,
+    answer: ContainerAnswerApprovalInput["answer"],
+  ) {
+    yield* store
+      .settleApproval({
+        requestId,
+        status: answer === "decline" ? "declined" : "approved",
+        answer,
+        settledAt: yield* nowIso,
+      })
+      .pipe(Effect.ignore);
+    if (Option.isSome(approvals)) {
+      yield* approvals.value.notifySettled(requestId, answer);
+    }
+  });
+
+  // Server v2 §11.1: approved folder mounts apply immediately only when idle; if a run or
+  // terminal is active, mark pendingRestart and never kill the running turn.
+  const applyApprovedFolderMount = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    opCommandId: CommandId,
+    grantId?: string,
+  ) {
+    const active = yield* isThreadActiveForRestart(threadId);
+    const latestRec = yield* store.get(threadId);
+    if (active && latestRec?.actualState === "running") {
+      pendingRestartByThread.add(threadId);
+      yield* publishThreadUpdate(threadId, { type: "update", pendingRestart: true });
+      return;
+    }
+    yield* runBackgroundOperation({
+      threadId,
+      commandId: opCommandId,
+      kind: "restart",
+      ...(grantId === undefined ? {} : { grantId }),
+      work: Effect.gen(function* () {
+        yield* reconcileMountChange(threadId);
+        yield* syncEgressPolicy(threadId);
+      }),
+    });
   });
 
   const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
@@ -2830,10 +3114,11 @@ const make = Effect.gen(function* () {
       }
       if (initial.detail._tag === "site") {
         const normalized = normalizeContainerSiteHost(initial.detail.host);
+        const gitHosts = yield* resolveGitHostsForRecord(initial.record);
         if (
           normalized === null ||
           CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized) ||
-          (threadGitHosts.get(input.threadId)?.has(normalized) ?? false)
+          gitHosts.has(normalized)
         ) {
           return yield* new ContainerOperationError({
             operation: "answerApproval",
@@ -3031,6 +3316,7 @@ const make = Effect.gen(function* () {
                   latest.context,
                   input.answer,
                 );
+                yield* mirrorApprovalSettled(input.requestId, input.answer);
                 if (input.answer === "decline") return;
 
                 const opCommandId = CommandId.make(`container-approval-op:${input.requestId}`);
@@ -3068,16 +3354,7 @@ const make = Effect.gen(function* () {
                     createdAt: yield* nowIso,
                     revokedAt: null,
                   });
-                  yield* runBackgroundOperation({
-                    threadId: input.threadId,
-                    commandId: opCommandId,
-                    kind: "restart",
-                    grantId: persistedGrantId,
-                    work: Effect.gen(function* () {
-                      yield* reconcileMountChange(input.threadId);
-                      yield* syncEgressPolicy(input.threadId);
-                    }),
-                  });
+                  yield* applyApprovedFolderMount(input.threadId, opCommandId, persistedGrantId);
                 }
               }),
             );
@@ -3268,6 +3545,7 @@ const make = Effect.gen(function* () {
               }
               return yield* Effect.failCause(settleExit.cause);
             }
+            yield* mirrorApprovalSettled(input.requestId, input.answer);
             if (validatedSiteHost !== null) {
               yield* runBackgroundOperation({
                 threadId: input.threadId,
@@ -3276,27 +3554,7 @@ const make = Effect.gen(function* () {
                 work: syncEgressPolicy(input.threadId),
               });
             } else if (validatedFolder !== null) {
-              yield* runBackgroundOperation({
-                threadId: input.threadId,
-                commandId: opCommandId,
-                kind: "restart",
-                work: Effect.gen(function* () {
-                  yield* reconcileMountChange(input.threadId);
-                  yield* syncEgressPolicy(input.threadId);
-                }),
-              });
-            }
-            // Mirror settlement into durable container_approvals + wake waiting MCP tool call.
-            yield* store
-              .settleApproval({
-                requestId: input.requestId,
-                status: input.answer === "decline" ? "declined" : "approved",
-                answer: input.answer,
-                settledAt: yield* nowIso,
-              })
-              .pipe(Effect.ignore);
-            if (Option.isSome(approvals)) {
-              yield* approvals.value.notifySettled(input.requestId, input.answer);
+              yield* applyApprovedFolderMount(input.threadId, opCommandId);
             }
             return { _tag: "done" as const };
           }),
@@ -3749,6 +4007,7 @@ const make = Effect.gen(function* () {
     prepareHostFork,
     forkToHost,
     releaseHeldFiles,
+    registerLifecycleListener,
     recentOperations: (threadId) => recentOps.list(threadId),
   });
 });

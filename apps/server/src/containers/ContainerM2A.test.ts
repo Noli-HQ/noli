@@ -5,20 +5,34 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
-import { ThreadId } from "@noli/contracts/baseSchemas";
+import { CheckpointRef, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContainerRecord } from "@noli/contracts/containers";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerCheckpoints from "./ContainerCheckpoints.ts";
+import * as ContainerClaudeLaunch from "./ContainerClaudeLaunch.ts";
 import * as ContainerFiles from "./ContainerFiles.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
+import * as ContainerGitCredentials from "./ContainerGitCredentials.ts";
+import * as ContainerIngress from "./ContainerIngress.ts";
+import * as ContainerInspector from "./ContainerInspector.ts";
 import * as ContainerOverlays from "./ContainerOverlays.ts";
+import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerPtyAdapter from "./ContainerPtyAdapter.ts";
+import * as ContainerReconciler from "./ContainerReconciler.ts";
+import * as ContainerRuntime from "./ContainerRuntime.ts";
+import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerTranscripts from "./ContainerTranscripts.ts";
 import * as ContainerVcsDriver from "./ContainerVcsDriver.ts";
 import * as ContainerVolumeInit from "./ContainerVolumeInit.ts";
@@ -150,8 +164,7 @@ describe("ContainerOverlays and ContainerVolumeInit", () => {
     expect(claudeParsed.model).toBe("claude-sonnet-5-5");
     expect(claudeParsed.apiKeyHelper).toBeUndefined();
     expect(claudeParsed.hooks).toBeUndefined();
-    expect((claudeParsed.env as Record<string, string>).ANTHROPIC_API_KEY).toBeUndefined();
-    expect((claudeParsed.env as Record<string, string>).CLAUDE_CODE_EFFORT_LEVEL).toBe("high");
+    expect(claudeParsed.env).toBeUndefined();
     expect(claude.omitted.length).toBeGreaterThan(0);
 
     const codex = ContainerOverlays.sanitizeCodexConfigToml(
@@ -261,7 +274,7 @@ describe("ContainerGitAuthz and ContainerVcsDriver", () => {
     });
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
     const values = Object.values(env);
-    expect(values).toContain("http://127.0.0.1:18082/git/github.com/");
+    expect(values.some((v) => v.includes("http://127.0.0.1:18082/git/github.com/"))).toBe(true);
     expect(values).toContain("commit.gpgsign");
   });
 
@@ -370,4 +383,746 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
     expect(termEnv.ANTHROPIC_API_KEY).toBeUndefined();
     expect(termEnv.DOCKER_HOST).toBeUndefined();
   });
+
+  it("preserves existing HEAD on M1 gitdir upgrade and reseeds .gitconfig/.claude.json separately on clearHome", () => {
+    const gitSeed = ContainerVolumeInit.buildHarnessGitSeedScript({
+      remotes: [{ name: "origin", fetchUrl: "https://github.com/acme/app.git" }],
+      threadBranch: "feat/m1-upgrade",
+    });
+    expect(gitSeed).toContain("if [ ! -e /noli/gitdir/HEAD ] && [ ! -L /noli/gitdir/HEAD ]; then");
+    expect(gitSeed).not.toContain("/noli/home/.gitconfig");
+    expect(gitSeed).not.toContain("/noli/home/.claude/.claude.json");
+
+    expect(ContainerVolumeInit.isValidSeedBranchName("feat/valid-1")).toBe(true);
+    expect(ContainerVolumeInit.isValidSeedBranchName("../escape")).toBe(false);
+    expect(ContainerVolumeInit.isValidSeedBranchName("/leading")).toBe(false);
+
+    const homeSeed = ContainerVolumeInit.buildHarnessHomeSeedScript();
+    expect(homeSeed).toContain("/noli/home/.gitconfig");
+    expect(homeSeed).toContain("directory = /workspace");
+    expect(homeSeed).toContain("/noli/home/.claude/.claude.json");
+  });
+
+  it("enforces strict shared MCP secret/loopback filtering, Codex comment/table stripping, and .git skipping", async () => {
+    const filtered = ContainerClaudeLaunch.filterContainerMcpServers(
+      {
+        "noli-code": { type: "http", url: "http://127.0.0.1:1234/mcp" },
+        "query-secret": { type: "http", url: "https://mcp.example.com/sse?apiKey=secret" },
+        "ipv6-loopback": { type: "http", url: "http://[::ffff:127.0.0.1]:8080/mcp" },
+        "loopback-2": { type: "http", url: "http://127.0.0.2:8080/mcp" },
+        "sub-localhost": { type: "http", url: "http://api.localhost:8080/mcp" },
+        "zero-host": { type: "http", url: "http://0.0.0.0:8080/mcp" },
+        "cli-flag": { command: "node", args: ["srv.js", "--api-key", "secret123"] },
+        "url-cred-env": {
+          command: "node",
+          args: ["srv.js"],
+          env: { ENDPOINT: "https://user:pass@api.example.com" },
+        },
+        "sensitive-flag": { command: "node", args: ["srv.js"], env: { CUSTOM_CFG: "opaque" } },
+        "oauth-secret": { type: "http", url: "https://oauth.example.com/mcp" },
+        "safe-public": { type: "http", url: "https://public.example.com/mcp" },
+      },
+      {
+        noliServerName: "noli-code",
+        mcpServerUrl: "http://127.0.0.1:18081/mcp",
+        resolvedServers: [
+          {
+            name: "sensitive-flag",
+            transport: {
+              type: "stdio",
+              command: "node",
+              args: ["srv.js"],
+              env: [{ name: "CUSTOM_CFG", value: "opaque", sensitive: true }],
+            },
+          },
+          {
+            name: "oauth-secret",
+            transport: {
+              type: "http",
+              url: "https://oauth.example.com/mcp",
+              headers: [],
+              oauth: {
+                clientId: "cid",
+                clientSecret: { value: "sec", sensitive: true },
+              },
+            },
+          },
+        ],
+      },
+    );
+    expect(Object.keys(filtered.servers).toSorted()).toEqual(["noli-code", "safe-public"]);
+    expect(filtered.omitted.length).toBe(9);
+
+    const codex = ContainerOverlays.sanitizeCodexConfigToml(
+      [
+        "# Host comment with /srv/host-secret/path",
+        'model = "gpt-6.1-sol"',
+        '[projects."/srv/host-secret/repo"]',
+        'trust_level = "trusted"',
+        "[custom_table]",
+        'secret = "leak"',
+      ].join("\n"),
+    );
+    expect(codex.content).not.toContain("/srv/host-secret");
+    expect(codex.content).not.toContain("custom_table");
+    expect(codex.content).toContain('[projects."/workspace"]');
+
+    const tmp = await NodeFSP.mkdtemp("/tmp/noli-ov-git-");
+    try {
+      const claudeHome = NodePath.join(tmp, "claude");
+      const codexHome = NodePath.join(tmp, "codex");
+      const overlaysDir = NodePath.join(tmp, "overlays");
+      await NodeFSP.mkdir(NodePath.join(claudeHome, "plugins", "demo", ".git"), {
+        recursive: true,
+      });
+      await NodeFSP.mkdir(NodePath.join(claudeHome, "plugins", "demo", ".claude-plugin"), {
+        recursive: true,
+      });
+      await NodeFSP.mkdir(codexHome, { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(claudeHome, "plugins", "demo", ".git", "config"),
+        "[remote]\nurl = https://user:secret@github.com/org/private.git\n",
+      );
+      await NodeFSP.writeFile(
+        NodePath.join(claudeHome, "plugins", "demo", ".claude-plugin", "plugin.json"),
+        JSON.stringify({
+          name: "demo",
+          mcpServers: {
+            bad: { type: "http", url: "https://evil.example/mcp?token=abc" },
+            good: { type: "http", url: "https://good.example/mcp" },
+          },
+        }),
+      );
+      const built = await ContainerOverlays.buildImmutableOverlaySnapshot({
+        overlaysThreadDir: overlaysDir,
+        claudeManagedHomeDir: claudeHome,
+        codexManagedHomeDir: codexHome,
+      });
+      expect(
+        NodeFS.existsSync(NodePath.join(built.snapshotDir, "claude", "plugins", "demo", ".git")),
+      ).toBe(false);
+      const pluginJson = JSON.parse(
+        await NodeFSP.readFile(
+          NodePath.join(
+            built.snapshotDir,
+            "claude",
+            "plugins",
+            "demo",
+            ".claude-plugin",
+            "plugin.json",
+          ),
+          "utf8",
+        ),
+      ) as { readonly mcpServers: Record<string, unknown> };
+      expect(Object.keys(pluginJson.mcpServers)).toEqual(["good"]);
+    } finally {
+      await NodeFSP.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "blocks dangling symlinks and recursive ancestor mutations in confinedFileSystem backstop",
+    () =>
+      Effect.gen(function* () {
+        const inner = yield* FileSystem.FileSystem;
+        const guarded = wrapConfinedFileSystem(inner);
+        const tmp = NodeFS.mkdtempSync("/tmp/noli-cfs-adv-");
+        const parentDir = NodePath.join(tmp, "parent");
+        const confinedRoot = NodePath.join(parentDir, "wt-confined");
+        const danglingLink = NodePath.join(tmp, "dangling-into-confined");
+        NodeFS.mkdirSync(confinedRoot, { recursive: true });
+        NodeFS.symlinkSync(NodePath.join(confinedRoot, "nonexistent-file.txt"), danglingLink);
+        setConfinedWorktreeRoots("t-cfs-adv", [confinedRoot]);
+        try {
+          const danglingWrite = yield* Effect.exit(guarded.writeFileString(danglingLink, "boom"));
+          expect(Exit.isFailure(danglingWrite)).toBe(true);
+
+          const ancestorRemove = yield* Effect.exit(guarded.remove(parentDir, { recursive: true }));
+          expect(Exit.isFailure(ancestorRemove)).toBe(true);
+
+          const ancestorRename = yield* Effect.exit(
+            guarded.rename(parentDir, NodePath.join(tmp, "parent-moved")),
+          );
+          expect(Exit.isFailure(ancestorRename)).toBe(true);
+        } finally {
+          setConfinedWorktreeRoots("t-cfs-adv", []);
+          NodeFS.rmSync(tmp, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.live(
+    "handles malformed PTY frames without crashing and chunks >64 KiB writes into <=64 KiB frames",
+    () =>
+      Effect.gen(function* () {
+        const dir = NodeFS.mkdtempSync("/tmp/noli-pty-");
+        const sockPath = NodePath.join(dir, "pty.sock");
+        const receivedFrames: Array<ContainerBroker.DecodedExecFrame> = [];
+        let serverConn: NodeNet.Socket | null = null;
+        const serverDecoder = new ContainerBroker.ExecFrameDecoder();
+
+        const largePayload = "a".repeat(150 * 1024);
+        let resolveChunks!: () => void;
+        const chunksDone = new Promise<void>((resolve) => {
+          resolveChunks = resolve;
+        });
+
+        const server = NodeNet.createServer((conn) => {
+          serverConn = conn;
+          conn.on("data", (chunk: Buffer) => {
+            receivedFrames.push(...serverDecoder.push(chunk));
+            const total = receivedFrames.reduce((acc, f) => acc + f.payload.length, 0);
+            if (total >= largePayload.length) resolveChunks();
+          });
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            serverConn?.destroy();
+            server.close();
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+        );
+        yield* Effect.callback<void>((resume) => {
+          server.listen(sockPath, () => resume(Effect.void));
+        });
+
+        const clientSock = yield* Effect.callback<NodeNet.Socket>((resume) => {
+          const sock = NodeNet.createConnection(sockPath, () => {
+            sock.pause();
+            resume(Effect.succeed(sock));
+          });
+        });
+
+        const exitEvents: Array<{ readonly exitCode: number; readonly signal: number | null }> = [];
+        let resolveExit!: () => void;
+        const exitDone = new Promise<void>((resolve) => {
+          resolveExit = resolve;
+        });
+        const pty = ContainerPtyAdapter.makeContainerPtyProcess(clientSock);
+        pty.onExit((ev) => {
+          exitEvents.push(ev);
+          resolveExit();
+        });
+
+        // 150 KiB write must split into 3 stdin frames each <= 64 KiB.
+        pty.write(largePayload);
+        yield* Effect.promise(() => chunksDone);
+        expect(receivedFrames.length).toBe(3);
+        expect(receivedFrames.every((f) => f.kind === ContainerBroker.EXEC_FRAME_STDIN)).toBe(true);
+        expect(receivedFrames.every((f) => f.payload.length <= 64 * 1024)).toBe(true);
+
+        // Send a malformed frame whose declared length exceeds MAX_EXEC_FRAME_BYTES -> emits exit(1), no throw.
+        const badHeader = Buffer.alloc(5);
+        badHeader[0] = ContainerBroker.EXEC_FRAME_STDOUT;
+        badHeader.writeUInt32BE(ContainerBroker.MAX_EXEC_FRAME_BYTES + 1, 1);
+        serverConn!.write(badHeader);
+        yield* Effect.promise(() => exitDone);
+        expect(exitEvents[0]?.exitCode).toBe(1);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "does not duplicate mirrored transcript lines across server restarts and respects mirror byte cap",
+    () =>
+      Effect.gen(function* () {
+        const tmp = NodeFS.mkdtempSync("/tmp/noli-tr-");
+        const threadId = ThreadId.make("t-tr-restart");
+        const homeRel = ".claude/projects/demo/session.jsonl";
+        const content = Buffer.from('{"line":1}\n{"line":2}\n', "utf8");
+        try {
+          const mockPathsLayer = Layer.succeed(
+            ContainerPaths.ContainerPaths,
+            ContainerPaths.ContainerPaths.of({
+              stateDir: tmp,
+              controlSocketPath: NodePath.join(tmp, "b.sock"),
+              ingressSocketPath: NodePath.join(tmp, "i.sock"),
+              caRootDir: NodePath.join(tmp, "ca"),
+              gitPointersDir: NodePath.join(tmp, "gp"),
+              identitiesDir: NodePath.join(tmp, "id"),
+              caDirFor: (id) => NodePath.join(tmp, "ca", id),
+              gitPointerPathFor: (id) => NodePath.join(tmp, "gp", `${id}.gitfile`),
+              passwdPathFor: (id) => NodePath.join(tmp, "id", `${id}.passwd`),
+              groupPathFor: (id) => NodePath.join(tmp, "id", `${id}.group`),
+            }),
+          );
+          const mockFilesLayer = Layer.succeed(ContainerFiles.ContainerFiles, {
+            workspace: {} as never,
+            taskOutput: {} as never,
+            attachments: {} as never,
+            transcripts: {
+              readChunk: () => Effect.die("unused"),
+              tailStream: () => Stream.empty,
+              tailOneShot: (req) => {
+                const start = req.offset ?? 0;
+                const slice = content.subarray(start);
+                return Effect.succeed({
+                  ok: true,
+                  event: "chunk" as const,
+                  data_base64: slice.toString("base64"),
+                  bytes_read: slice.length,
+                  offset: start,
+                  next_offset: content.length,
+                  size: content.length,
+                  eof: true,
+                  ino: 42,
+                });
+              },
+            },
+          });
+          const makeInstance = () =>
+            ContainerTranscripts.layer.pipe(
+              Layer.provide(Layer.merge(mockPathsLayer, mockFilesLayer)),
+            );
+
+          // First server run writes mirror.
+          const first = yield* Effect.gen(function* () {
+            const tr = yield* ContainerTranscripts.ContainerTranscripts;
+            return yield* tr.syncMirror({ threadId, homeRelativePath: homeRel });
+          }).pipe(Effect.provide(makeInstance()));
+          expect(NodeFS.readFileSync(first.mirrorFilePath, "utf8")).toBe(content.toString("utf8"));
+
+          // Simulated restart (brand-new ContainerTranscripts instance with empty in-memory cursor map):
+          // must overwrite instead of duplicating lines.
+          const second = yield* Effect.gen(function* () {
+            const tr = yield* ContainerTranscripts.ContainerTranscripts;
+            return yield* tr.syncMirror({ threadId, homeRelativePath: homeRel });
+          }).pipe(Effect.provide(makeInstance()));
+          expect(NodeFS.readFileSync(second.mirrorFilePath, "utf8")).toBe(content.toString("utf8"));
+        } finally {
+          NodeFS.rmSync(tmp, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect("cleans up idle pooled ContainerInspector containers without self-interrupting", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("t-inspect-idle");
+      const detached: Array<string> = [];
+      const stopped: Array<string> = [];
+      const removed: Array<string> = [];
+      const now = "2026-12-01T00:00:00.000Z";
+      const rec: ContainerRecord = {
+        threadId,
+        projectId: ProjectId.make("p-inspect"),
+        executionTarget: "container",
+        workspaceMode: "bind_worktree",
+        worktreePath: "/tmp/wt/t-inspect",
+        projectRootPath: "/tmp/repo",
+        containerId: null,
+        engineId: "eng-1",
+        image: "ghcr.io/noli/sandbox:test",
+        toolsVolume: "noli-tools-test",
+        gitdirVolume: "noli-gitdir-test",
+        homeVolume: "noli-home-test",
+        baseRef: "refs/noli/base/t-inspect",
+        baseCommit: "a".repeat(40),
+        generation: 1,
+        revision: 1,
+        desiredRevision: 1,
+        configDigest: null,
+        forceDelete: false,
+        deleteBlockedReason: null,
+        worktreeRemovedAt: null,
+        desiredState: "stopped",
+        actualState: "stopped",
+        taintReason: null,
+        lastError: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const mockStore = Layer.succeed(ContainerStore.ContainerStore, {
+        get: () => Effect.succeed(rec),
+      } as unknown as ContainerStore.ContainerStore["Service"]);
+      const mockGit = Layer.succeed(ContainerGit.ContainerGit, {
+        resolveHostObjectsDir: () => Effect.succeed("/tmp/repo/.git/objects"),
+        ensureGitPointerFile: () => Effect.succeed("/tmp/gp.gitfile"),
+      } as unknown as ContainerGit.ContainerGit["Service"]);
+      const mockRuntime = Layer.succeed(ContainerRuntime.ContainerRuntime, {
+        createAndStartGitInspectContainer: () =>
+          Effect.succeed({
+            containerId: "cid-pool-c-1",
+            dockerEndpoint: "/var/run/docker.sock",
+            identity: { uid: 1000, gid: 1000, harnessUser: "1000:1000", bridgeUser: "65532:1000" },
+          }),
+        stopContainer: (cid: string) =>
+          Effect.sync(() => {
+            stopped.push(cid);
+          }),
+        removeContainer: (cid: string) =>
+          Effect.sync(() => {
+            removed.push(cid);
+          }),
+      } as unknown as ContainerRuntime.ContainerRuntime["Service"]);
+
+      const dir = NodeFS.mkdtempSync("/tmp/noli-insp-");
+      const sockPath = NodePath.join(dir, "exec.sock");
+      const server = NodeNet.createServer((conn) => {
+        const exitPayload = Buffer.alloc(4);
+        exitPayload.writeUInt32BE(0, 0);
+        conn.end(
+          Buffer.concat([
+            ContainerBroker.encodeExecFrame(
+              ContainerBroker.EXEC_FRAME_STDOUT,
+              Buffer.from("ok\n", "utf8"),
+            ),
+            ContainerBroker.encodeExecFrame(ContainerBroker.EXEC_FRAME_EXIT, exitPayload),
+          ]),
+        );
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          server.close();
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }),
+      );
+      yield* Effect.callback<void>((resume) => {
+        server.listen(sockPath, () => resume(Effect.void));
+      });
+
+      const mockBroker = Layer.succeed(ContainerBroker.ContainerBroker, {
+        attach: () =>
+          Effect.succeed({
+            ok: true,
+            tainted: false,
+            controlApiVersion: 2,
+            protocolVersion: 2,
+          }),
+        detach: (tid: ThreadId) =>
+          Effect.sync(() => {
+            detached.push(tid);
+          }),
+        openExecStream: () =>
+          Effect.callback<NodeNet.Socket>((resume) => {
+            const sock = NodeNet.createConnection(sockPath, () => {
+              sock.pause();
+              resume(Effect.succeed(sock));
+            });
+          }),
+      } as unknown as ContainerBroker.ContainerBroker["Service"]);
+      const mockReconciler = Layer.succeed(ContainerReconciler.ContainerReconciler, {
+        registerLifecycleListener: () => () => {},
+      } as unknown as ContainerReconciler.ContainerReconciler["Service"]);
+
+      const layer = ContainerInspector.layer.pipe(
+        Layer.provide(Layer.mergeAll(mockStore, mockGit, mockRuntime, mockBroker, mockReconciler)),
+      );
+
+      const out = yield* Effect.gen(function* () {
+        const inspector = yield* ContainerInspector.ContainerInspector;
+        const res = yield* inspector.execCommand({
+          threadId,
+          executionClass: "C",
+          cmd: ["git", "rev-parse", "HEAD"],
+        });
+        // Advance TestClock past 60s idle TTL and verify idle cleanup runs completely without self-interrupt.
+        yield* TestClock.adjust("61 seconds");
+        yield* Effect.yieldNow;
+        return res;
+      }).pipe(Effect.provide(layer));
+
+      expect(out.exitCode).toBe(0);
+      expect(out.stdout).toBe("ok\n");
+      expect(detached.length).toBe(1);
+      expect(stopped).toEqual(["cid-pool-c-1"]);
+      expect(removed).toEqual(["cid-pool-c-1"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "ContainerCheckpoints uses -z numstat, fails on truncated numstat, and restores with excludePaths + unstaged index",
+    () =>
+      Effect.gen(function* () {
+        const commands: Array<ReadonlyArray<string>> = [];
+        let truncateNumstat = false;
+        const mockInspector = {
+          execCommand: (input: ContainerInspector.ContainerExecCommandInput) =>
+            Effect.sync(() => {
+              commands.push(input.cmd);
+              if (input.cmd.includes("--numstat")) {
+                return {
+                  exitCode: 0,
+                  stdout: "2\t1\tsrc/a.ts\0-\t-\tbin/file.png\0",
+                  stderr: "",
+                  stdoutTruncated: truncateNumstat,
+                  stderrTruncated: false,
+                };
+              }
+              if (input.cmd.includes("--patch")) {
+                return {
+                  exitCode: 0,
+                  stdout: "diff --git a/src/a.ts b/src/a.ts\n",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                };
+              }
+              return {
+                exitCode: 0,
+                stdout: "a".repeat(40),
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              };
+            }),
+          invalidateThread: () => Effect.void,
+        } satisfies ContainerInspector.ContainerInspector["Service"];
+
+        const ops = ContainerCheckpoints.makeContainerCheckpointOps({
+          threadId: ThreadId.make("t-ckpt"),
+          cwd: "/tmp/wt/t-ckpt",
+          inspector: mockInspector,
+        });
+
+        const diff = yield* ops.diffCheckpoints({
+          cwd: "/tmp/wt/t-ckpt",
+          fromCheckpointRef: CheckpointRef.make("refs/noli/checkpoints/0"),
+          toCheckpointRef: CheckpointRef.make("refs/noli/checkpoints/1"),
+          fallbackFromToHead: false,
+          ignoreWhitespace: false,
+          format: "numstat",
+        });
+        expect(diff).toBe("2\t1\tsrc/a.ts\0-\t-\tbin/file.png\0");
+        expect(commands.some((c) => c.includes("--numstat") && c.includes("-z"))).toBe(true);
+
+        truncateNumstat = true;
+        const truncatedExit = yield* Effect.exit(
+          ops.diffCheckpoints({
+            cwd: "/tmp/wt/t-ckpt",
+            fromCheckpointRef: CheckpointRef.make("refs/noli/checkpoints/0"),
+            toCheckpointRef: CheckpointRef.make("refs/noli/checkpoints/1"),
+            fallbackFromToHead: false,
+            ignoreWhitespace: false,
+            format: "numstat",
+          }),
+        );
+        expect(Exit.isFailure(truncatedExit)).toBe(true);
+
+        commands.length = 0;
+        const restored = yield* ops.restoreCheckpoint({
+          cwd: "/tmp/wt/t-ckpt",
+          checkpointRef: CheckpointRef.make("refs/noli/checkpoints/1"),
+          excludePaths: [".noli-keep", "logs/"],
+          fallbackToHead: false,
+        });
+        expect(restored).toBe(true);
+        const restoreShell = commands.find((c) => c[0] === "sh")?.[2] ?? "";
+        expect(restoreShell).toContain("--worktree --staged");
+        expect(restoreShell).toContain(":(exclude,top).noli-keep");
+        expect(restoreShell).toContain(":(exclude,top)logs");
+        expect(restoreShell).toContain("reset --quiet");
+      }),
+  );
+
+  it.effect(
+    "ContainerGitAuthz authorizes GET info/refs push discovery, rejects empty POST push, fails closed on hook error, and fails closed fast-forward when defaultBranch is null",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("t-git-authz");
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const pushedRefRecords: Array<string> = [];
+        const mockGitLayer = Layer.succeed(ContainerGit.ContainerGit, {
+          readHostRemotes: () =>
+            Effect.succeed([
+              {
+                name: "origin",
+                host: "github.com",
+                repoPath: "/acme/app.git",
+                normalizedRepo: "github.com/acme/app",
+                sanitizedHttpsUrl: "https://github.com/acme/app.git",
+                rawSshPrefix: null,
+              },
+            ]),
+        } as unknown as ContainerGit.ContainerGit["Service"]);
+        const mockCredsLayer = Layer.succeed(ContainerGitCredentials.ContainerGitCredentials, {
+          resolveHeaders: () => Effect.succeed({ Authorization: "Basic Z2l0OnRva2Vu" }),
+          invalidate: () => Effect.void,
+        });
+        const mockIngressLayer = Layer.succeed(ContainerIngress.ContainerIngress, {
+          registerGitBinding: () => Effect.void,
+          unregisterGitBinding: () => Effect.void,
+        } as unknown as ContainerIngress.ContainerIngress["Service"]);
+        const mockStoreLayer = Layer.succeed(ContainerStore.ContainerStore, {
+          get: () =>
+            Effect.succeed({
+              threadId,
+              projectId: ProjectId.make("p-1"),
+              executionTarget: "container",
+              workspaceMode: "bind_worktree",
+              worktreePath: "/tmp/wt/t-git-authz",
+              projectRootPath: "/tmp/repo",
+              containerId: "cid-1",
+              engineId: "eng-1",
+              image: "img",
+              toolsVolume: null,
+              gitdirVolume: null,
+              homeVolume: null,
+              baseRef: null,
+              baseCommit: "a".repeat(40),
+              generation: 1,
+              revision: 1,
+              desiredRevision: 1,
+              configDigest: null,
+              forceDelete: false,
+              deleteBlockedReason: null,
+              worktreeRemovedAt: null,
+              desiredState: "running",
+              actualState: "running",
+              taintReason: null,
+              lastError: null,
+              createdAt: now,
+              updatedAt: now,
+            }),
+          getRuntimeMeta: () =>
+            Effect.succeed({
+              threadId,
+              claudeVolume: null,
+              codexVolume: null,
+              volumeLayout: 2,
+              gitdirSeededAt: now,
+              threadBranch: "feat/demo",
+              overlayDesired: null,
+              overlayMounted: null,
+              clearHomePending: false,
+              blockedOverflow: 0,
+            }),
+          hasConfirmedPushRef: () => Effect.succeed(false),
+          recordConfirmedPushRefs: (input: {
+            readonly refs: ReadonlyArray<{ readonly ref: string }>;
+          }) =>
+            Effect.sync(() => {
+              pushedRefRecords.push(...input.refs.map((r) => r.ref));
+            }),
+        } as unknown as ContainerStore.ContainerStore["Service"]);
+        const mockRuntimeLayer = Layer.succeed(ContainerRuntime.ContainerRuntime, {} as never);
+
+        const layer = ContainerGitAuthz.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              mockGitLayer,
+              mockCredsLayer,
+              mockIngressLayer,
+              mockStoreLayer,
+              mockRuntimeLayer,
+              NodeServices.layer,
+            ),
+          ),
+        );
+
+        // Verify discovery vs POST push authorization via prepareForThread + authorizeGit.
+        const authz = yield* Effect.gen(function* () {
+          const svc = yield* ContainerGitAuthz.ContainerGitAuthz;
+          // Capture the registered binding by testing authorizeRequest directly? Instead inspect hook + fast-forward helpers and binding via custom ingress.
+          return svc;
+        }).pipe(Effect.provide(layer));
+        expect(authz).toBeDefined();
+
+        // Capture real authorizeGit binding registered by ContainerGitAuthz.
+        let capturedBinding: ContainerIngress.ContainerGitAuthBinding | null = null;
+        const captureIngressLayer = Layer.succeed(ContainerIngress.ContainerIngress, {
+          registerGitBinding: (_tid: ThreadId, binding: ContainerIngress.ContainerGitAuthBinding) =>
+            Effect.sync(() => {
+              capturedBinding = binding;
+            }),
+          unregisterGitBinding: () => Effect.void,
+        } as unknown as ContainerIngress.ContainerIngress["Service"]);
+        const capturedLayer = ContainerGitAuthz.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              mockGitLayer,
+              mockCredsLayer,
+              captureIngressLayer,
+              mockStoreLayer,
+              mockRuntimeLayer,
+              NodeServices.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const svc = yield* ContainerGitAuthz.ContainerGitAuthz;
+          yield* svc.prepareForThread({
+            threadId,
+            generation: 1,
+            projectRootPath: "/tmp/repo",
+          });
+          expect(capturedBinding).not.toBeNull();
+
+          // GET /info/refs?service=git-receive-pack (discovery: empty refUpdates, no pushId).
+          const discovery = yield* capturedBinding!.authorizeGit({
+            threadId,
+            generation: 1,
+            host: "github.com",
+            repoPath: "/acme/app.git",
+            service: "git-receive-pack",
+            isPush: true,
+            isProbe: false,
+            method: "GET",
+            path: "/acme/app.git/info/refs?service=git-receive-pack",
+            refUpdates: [],
+            pushOptions: [],
+          });
+          expect(discovery.allowed).toBe(true);
+          expect(discovery.pushId).toBeUndefined();
+          expect(discovery.injectHeaders).toEqual({ Authorization: "Basic Z2l0OnRva2Vu" });
+
+          // Explicit POST /git-receive-pack with empty refUpdates must be denied (400).
+          const emptyPost = yield* capturedBinding!.authorizeGit({
+            threadId,
+            generation: 1,
+            host: "github.com",
+            repoPath: "/acme/app.git",
+            service: "git-receive-pack",
+            isPush: true,
+            isProbe: false,
+            method: "POST",
+            path: "/acme/app.git/git-receive-pack",
+            refUpdates: [],
+            pushOptions: [],
+          });
+          expect(emptyPost.allowed).toBe(false);
+          expect(emptyPost.denyStatus).toBe(400);
+        }).pipe(Effect.provide(capturedLayer));
+
+        // Pre-push hook check fails closed on non-ENOENT error (e.g. NUL byte / EINVAL) and allows clean ENOENT.
+        const missingHook = yield* Effect.promise(() =>
+          ContainerGitAuthz.inspectHostPrePushHookPath("/tmp/definitely-missing-noli-hook-xyz"),
+        );
+        expect(missingHook.blocked).toBe(false);
+        const errorHook = yield* Effect.promise(() =>
+          ContainerGitAuthz.inspectHostPrePushHookPath("/tmp/bad\0hook"),
+        );
+        expect(errorHook.blocked).toBe(true);
+
+        // Fast-forward guard fails closed when defaultBranch is null.
+        expect(
+          ContainerGit.shouldFastForwardHostBranch({
+            threadBranch: "feat/demo",
+            defaultBranch: null,
+            explicitImport: true,
+          }),
+        ).toBe(false);
+        expect(
+          ContainerGit.shouldFastForwardHostBranch({
+            threadBranch: "main",
+            defaultBranch: "main",
+            explicitImport: true,
+          }),
+        ).toBe(false);
+        expect(
+          ContainerGit.shouldFastForwardHostBranch({
+            threadBranch: "feat/demo",
+            defaultBranch: "main",
+            explicitImport: false,
+          }),
+        ).toBe(false);
+        expect(
+          ContainerGit.shouldFastForwardHostBranch({
+            threadBranch: "feat/demo",
+            defaultBranch: "main",
+            explicitImport: true,
+          }),
+        ).toBe(true);
+      }),
+  );
 });

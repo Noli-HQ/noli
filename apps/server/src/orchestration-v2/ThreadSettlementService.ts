@@ -6,7 +6,7 @@ import {
 import { resolveProjectScripts, settleProjectScript } from "@noli/shared/projectScripts";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
 import { visibleThreadPullRequests } from "@noli/shared/threadPullRequests";
-import { CommandId, type RunId, type ThreadId } from "@noli/contracts/baseSchemas";
+import { CommandId, type ProjectId, type RunId, type ThreadId } from "@noli/contracts/baseSchemas";
 import {
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
@@ -410,6 +410,51 @@ function autoSettlementSettingsKey(
       ]),
   ]);
 }
+
+export const runConfinedSettlementCleanup = Effect.fn(
+  "ThreadSettlementServiceV2.runConfinedSettlementCleanup",
+)(function* (input: {
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId;
+  readonly worktreePath: string | null;
+  readonly resolvedTarget:
+    | { readonly target: "container"; readonly ownerThreadId: ThreadId }
+    | { readonly target: "unknown"; readonly reason: string };
+  readonly terminals: Pick<TerminalManager.TerminalManager["Service"], "closeOnSettle">;
+  readonly containerStore: Option.Option<Pick<ContainerStore.ContainerStore["Service"], "get">>;
+  readonly containerReconciler: Option.Option<
+    Pick<ContainerReconciler.ContainerReconciler["Service"], "stopForSettle">
+  >;
+  readonly runSettleScript: (args: {
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+    readonly worktreePath: string;
+  }) => Effect.Effect<void>;
+}) {
+  // Server v2 §7.3: subagents never run the parent's settle script or stop the parent's
+  // container; only close the settling subagent's own terminals.
+  if (input.resolvedTarget.target === "container" && Option.isSome(input.containerReconciler)) {
+    const ownerThreadId = input.resolvedTarget.ownerThreadId;
+    if (ownerThreadId !== input.threadId) {
+      yield* input.terminals.closeOnSettle({ threadId: input.threadId });
+      return;
+    }
+    const record = Option.isSome(input.containerStore)
+      ? yield* input.containerStore.value.get(ownerThreadId).pipe(Effect.orElseSucceed(() => null))
+      : null;
+    if (record?.actualState === "running" && input.worktreePath !== null) {
+      yield* input.runSettleScript({
+        threadId: input.threadId,
+        projectId: input.projectId,
+        worktreePath: input.worktreePath,
+      });
+    }
+    yield* input.terminals.closeOnSettle({ threadId: input.threadId });
+    yield* input.containerReconciler.value.stopForSettle(ownerThreadId);
+  } else {
+    yield* input.terminals.closeOnSettle({ threadId: input.threadId });
+  }
+});
 
 export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1104,43 +1149,51 @@ export const make = Effect.gen(function* () {
     function* (threadId: ThreadId) {
       const settled = yield* projections.getThread(threadId);
       if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
-      // Confined (or unknown-target) threads stop their container on settle and never run host settle scripts.
-      const resolvedTarget = Option.isSome(containerTarget)
+      // Confined (or unknown-target) threads never run host settle scripts.
+      let resolvedTarget = Option.isSome(containerTarget)
         ? yield* containerTarget.value.resolveThread(threadId)
         : Option.isSome(containerStore) && (yield* containerStore.value.isConfinedThread(threadId))
-          ? ({ target: "container" } as const)
+          ? ({ target: "unknown", reason: "container_target_unavailable" } as const)
           : ({ target: "host" } as const);
+      if (
+        resolvedTarget.target === "host" &&
+        Option.isNone(containerTarget) &&
+        settled.worktreePath !== null &&
+        (yield* Effect.promise(() =>
+          ConfinedWorkspaces.matchConfinedPathAsync(settled.worktreePath!),
+        )) !== null
+      ) {
+        resolvedTarget = { target: "unknown", reason: "container_target_unavailable" } as const;
+      }
       if (resolvedTarget.target !== "host") {
-        // Server v2 §7.3: if the container is already stopped, skip the settle script;
-        // otherwise run the settle script inside a container terminal within a bounded wait, then stop the container.
-        if (resolvedTarget.target === "container" && Option.isSome(containerReconciler)) {
-          const ownerThreadId =
-            "ownerThreadId" in resolvedTarget ? resolvedTarget.ownerThreadId : threadId;
-          const record = Option.isSome(containerStore)
-            ? yield* containerStore.value.get(ownerThreadId).pipe(Effect.orElseSucceed(() => null))
-            : null;
-          if (record?.actualState === "running" && settled.worktreePath !== null) {
-            const settleRun = yield* projectScripts
-              .runForThread({
-                threadId,
-                projectId: settled.projectId,
-                worktreePath: settled.worktreePath,
-                trigger: "settle",
-                observeCompletion: {},
-              })
-              .pipe(Effect.orElseSucceed(() => null));
-            if (settleRun?.status === "started" && settleRun.completion !== undefined) {
-              yield* settleRun.completion.pipe(
-                Effect.timeoutOption(SETTLE_SCRIPT_SLOT_TIMEOUT),
-                Effect.ignore,
-              );
-            }
-          }
-          yield* terminals.closeOnSettle({ threadId });
-          yield* containerReconciler.value.stopForSettle(ownerThreadId);
-        } else {
-          yield* terminals.closeOnSettle({ threadId });
-        }
+        yield* runConfinedSettlementCleanup({
+          threadId,
+          projectId: settled.projectId,
+          worktreePath: settled.worktreePath,
+          resolvedTarget,
+          terminals,
+          containerStore,
+          containerReconciler,
+          runSettleScript: Effect.fn("ThreadSettlementServiceV2.runConfinedSettleScript")(
+            function* ({ threadId: tid, projectId, worktreePath }) {
+              const settleRun = yield* projectScripts
+                .runForThread({
+                  threadId: tid,
+                  projectId,
+                  worktreePath,
+                  trigger: "settle",
+                  observeCompletion: {},
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+              if (settleRun?.status === "started" && settleRun.completion !== undefined) {
+                yield* settleRun.completion.pipe(
+                  Effect.timeoutOption(SETTLE_SCRIPT_SLOT_TIMEOUT),
+                  Effect.ignore,
+                );
+              }
+            },
+          ),
+        });
         return;
       }
       const settledAt =

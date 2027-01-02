@@ -18,7 +18,10 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerTarget from "./ContainerTarget.ts";
+import { filterContainerMcpServers, isLoopbackOrUnspecifiedHost } from "./containerMcpFilter.ts";
 import { CONTAINER_TMP_DIR } from "./overlayTargets.ts";
+
+export { filterContainerMcpServers, isLoopbackOrUnspecifiedHost };
 
 const CLAUDE_PLACEHOLDER_OAUTH_TOKEN = "noli-container-oauth-placeholder";
 const CLAUDE_PLACEHOLDER_API_KEY = "sk-ant-noli-container-placeholder";
@@ -43,157 +46,6 @@ const CONTAINER_PASSTHROUGH_CLAUDE_ENV_KEYS = [
   "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
   "CLAUDE_CODE_RESUME_REASON",
 ] as const;
-
-const SENSITIVE_KEY_PATTERN =
-  /token|secret|password|passwd|api[_-]?key|auth|credential|private[_-]?key|cookie|session/i;
-const HOST_VAR_REF_PATTERN = /\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/;
-const SECRET_REF_VALUE_PATTERN = /^(?:secret:|vault:|op:\/\/)/i;
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-
-/**
- * Filters MCP servers for an in-container harness (Server v2 §7.2): rewrites Noli's server to
- * `CONTAINER_MCP_SERVER_URL`, omits servers carrying secrets/auth/loopback URLs, and records omissions.
- */
-export function filterContainerMcpServers<T>(
-  servers: Readonly<Record<string, T>> | undefined,
-  options: {
-    readonly noliServerName: string;
-    readonly mcpServerUrl: string;
-  },
-): {
-  readonly servers: Record<string, T>;
-  readonly omitted: ReadonlyArray<ContainerOmittedItem>;
-} {
-  const kept: Record<string, T> = {};
-  const omitted: Array<ContainerOmittedItem> = [];
-  if (servers === undefined) return { servers: kept, omitted };
-
-  for (const [name, raw] of Object.entries(servers)) {
-    if (name === options.noliServerName) {
-      kept[name] =
-        typeof raw === "object" && raw !== null && "url" in raw
-          ? ({ ...(raw as Record<string, unknown>), url: options.mcpServerUrl } as T)
-          : raw;
-      continue;
-    }
-
-    if (typeof raw !== "object" || raw === null) continue;
-    const cfg = raw as Record<string, unknown>;
-    const rawType = typeof cfg.type === "string" ? cfg.type.toLowerCase() : undefined;
-    const isHttp =
-      rawType === "http" ||
-      rawType === "sse" ||
-      rawType === "streamable-http" ||
-      (rawType === undefined && typeof cfg.url === "string");
-
-    if (isHttp) {
-      const urlStr = typeof cfg.url === "string" ? cfg.url.trim() : "";
-      const parsed = URL.parse(urlStr);
-      if (parsed === null) {
-        omitted.push({
-          kind: "mcp_server",
-          name,
-          reason: "Invalid MCP server URL.",
-        });
-        continue;
-      }
-      if (parsed.username.length > 0 || parsed.password.length > 0) {
-        omitted.push({
-          kind: "mcp_server",
-          name,
-          reason: "Omitted in container: URL carries embedded credentials.",
-        });
-        continue;
-      }
-      if (LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
-        omitted.push({
-          kind: "mcp_server",
-          name,
-          reason: "Omitted in container: targets a host loopback or Noli gateway URL.",
-        });
-        continue;
-      }
-      if (HOST_VAR_REF_PATTERN.test(urlStr)) {
-        omitted.push({
-          kind: "mcp_server",
-          name,
-          reason: "Omitted in container: URL references host environment variables.",
-        });
-        continue;
-      }
-      const headers =
-        typeof cfg.headers === "object" && cfg.headers !== null && !Array.isArray(cfg.headers)
-          ? (cfg.headers as Record<string, unknown>)
-          : undefined;
-      let headerReason: string | null = null;
-      if (headers !== undefined) {
-        for (const [headerKey, headerVal] of Object.entries(headers)) {
-          const valStr = typeof headerVal === "string" ? headerVal : "";
-          if (SENSITIVE_KEY_PATTERN.test(headerKey)) {
-            headerReason = "Omitted in container: uses authentication headers.";
-            break;
-          }
-          if (HOST_VAR_REF_PATTERN.test(valStr) || SECRET_REF_VALUE_PATTERN.test(valStr)) {
-            headerReason = "Omitted in container: header references host secrets or variables.";
-            break;
-          }
-        }
-      }
-      if (headerReason !== null) {
-        omitted.push({ kind: "mcp_server", name, reason: headerReason });
-        continue;
-      }
-      kept[name] = raw;
-      continue;
-    }
-
-    // Stdio server checks
-    let stdioReason: string | null = null;
-    if (typeof cfg.command === "string" && HOST_VAR_REF_PATTERN.test(cfg.command)) {
-      stdioReason = "Omitted in container: command references host environment variables.";
-    }
-    if (stdioReason === null && Array.isArray(cfg.args)) {
-      for (const arg of cfg.args) {
-        if (
-          typeof arg === "string" &&
-          (HOST_VAR_REF_PATTERN.test(arg) || SECRET_REF_VALUE_PATTERN.test(arg))
-        ) {
-          stdioReason = "Omitted in container: arguments reference host secrets or variables.";
-          break;
-        }
-      }
-    }
-    if (
-      stdioReason === null &&
-      typeof cfg.env === "object" &&
-      cfg.env !== null &&
-      !Array.isArray(cfg.env)
-    ) {
-      for (const [envKey, envVal] of Object.entries(cfg.env as Record<string, unknown>)) {
-        const valStr = typeof envVal === "string" ? envVal : "";
-        if (SENSITIVE_KEY_PATTERN.test(envKey)) {
-          stdioReason = `Omitted in container: carries sensitive variable "${envKey}".`;
-          break;
-        }
-        if (SECRET_REF_VALUE_PATTERN.test(valStr)) {
-          stdioReason = `Omitted in container: variable "${envKey}" references a host secret.`;
-          break;
-        }
-        if (HOST_VAR_REF_PATTERN.test(valStr)) {
-          stdioReason = `Omitted in container: variable "${envKey}" expands from host shell.`;
-          break;
-        }
-      }
-    }
-    if (stdioReason !== null) {
-      omitted.push({ kind: "mcp_server", name, reason: stdioReason });
-      continue;
-    }
-    kept[name] = raw;
-  }
-
-  return { servers: kept, omitted };
-}
 
 /** Host-side credential resolver supplied by ClaudeAdapter when launching a confined Claude turn. */
 export interface ClaudeHostCredentialResolver {
@@ -415,9 +267,8 @@ const make = Effect.gen(function* () {
     const gitConfigEnv =
       Option.isSome(gitAuthz) && handle.record.projectRootPath !== null
         ? (yield* gitAuthz.value
-            .prepareForThread({
+            .getActiveGitContext({
               threadId: ownerThreadId,
-              generation: handle.record.generation,
               projectRootPath: handle.record.projectRootPath,
             })
             .pipe(Effect.orElseSucceed(() => null)))?.gitConfigEnv

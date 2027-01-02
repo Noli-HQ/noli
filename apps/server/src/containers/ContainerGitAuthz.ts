@@ -17,6 +17,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { GitCredentialHelpers } from "../vcs/VcsProcess.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerGitCredentials from "./ContainerGitCredentials.ts";
 import type {
@@ -166,7 +167,60 @@ export const gitHostsFromRemotes = (
 
 export type HostPushHookCheck =
   | { readonly blocked: false }
-  | { readonly blocked: true; readonly isLfs: boolean; readonly hookPath: string };
+  | {
+      readonly blocked: true;
+      readonly isLfs: boolean;
+      readonly hookPath: string;
+      readonly reason?: string | undefined;
+    };
+
+/**
+ * Inspects a host repo's resolved `pre-push` hook path (from `git rev-parse --git-path hooks/pre-push`).
+ * Fails closed on any non-ENOENT error so secret-scanning or LFS hooks are never silently bypassed (§6.4).
+ */
+export const inspectHostPrePushHookPath = async (
+  resolvedHookPath: string,
+  platform: NodeJS.Platform = "linux",
+): Promise<HostPushHookCheck> => {
+  const trimmed = resolvedHookPath.trim();
+  if (trimmed === "/dev/null" || trimmed.toLowerCase() === "nul") {
+    return { blocked: false };
+  }
+  try {
+    const st = await NodeFSP.stat(trimmed);
+    if (!st.isFile()) return { blocked: false };
+    if (platform !== "win32") {
+      try {
+        await NodeFSP.access(trimmed, NodeFS.constants.X_OK);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "EACCES" || code === "ENOENT") {
+          return { blocked: false };
+        }
+        return {
+          blocked: true,
+          isLfs: false,
+          hookPath: trimmed,
+          reason: "Could not verify execute permissions on host pre-push hook.",
+        };
+      }
+    }
+    const snippet = await NodeFSP.readFile(trimmed, "utf8").catch(() => "");
+    const isLfs = /\bgit[- ]lfs\b/i.test(snippet);
+    return { blocked: true, isLfs, hookPath: trimmed };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { blocked: false };
+    }
+    return {
+      blocked: true,
+      isLfs: false,
+      hookPath: trimmed,
+      reason: "Could not inspect host pre-push hook.",
+    };
+  }
+};
 
 /** Inspects host repo's `pre-push` hook path; detects Git LFS hooks for a specific message (§6.4). */
 export const inspectHostPrePushHook = async (
@@ -180,24 +234,7 @@ export const inspectHostPrePushHook = async (
     configuredHooksPath !== null && configuredHooksPath.trim().length > 0
       ? NodePath.resolve(projectRootPath, configuredHooksPath.trim())
       : NodePath.join(commonDir, "hooks");
-  const hookPath = NodePath.join(hooksDir, "pre-push");
-  try {
-    const st = await NodeFSP.stat(hookPath);
-    if (!st.isFile()) return { blocked: false };
-    // Check execute permission on POSIX (or presence on Windows).
-    if (platform !== "win32") {
-      try {
-        await NodeFSP.access(hookPath, NodeFS.constants.X_OK);
-      } catch {
-        return { blocked: false };
-      }
-    }
-    const snippet = await NodeFSP.readFile(hookPath, "utf8").catch(() => "");
-    const isLfs = /\bgit[- ]lfs\b/i.test(snippet);
-    return { blocked: true, isLfs, hookPath };
-  } catch {
-    return { blocked: false };
-  }
+  return inspectHostPrePushHookPath(NodePath.join(hooksDir, "pre-push"), platform);
 };
 
 export interface PreparedContainerGitContext {
@@ -205,6 +242,12 @@ export interface PreparedContainerGitContext {
   readonly gitHosts: ReadonlyArray<string>;
   readonly gitConfigEnv: Readonly<Record<string, string>>;
   readonly binding: ContainerGitAuthBinding;
+}
+
+export interface ActiveContainerGitEnv {
+  readonly remotes: ReadonlyArray<ContainerGit.HostGitRemoteDescriptor>;
+  readonly gitHosts: ReadonlyArray<string>;
+  readonly gitConfigEnv: Readonly<Record<string, string>>;
 }
 
 export class ContainerGitAuthz extends Context.Service<
@@ -220,6 +263,11 @@ export class ContainerGitAuthz extends Context.Service<
       readonly generation: number;
       readonly projectRootPath: string;
     }) => Effect.Effect<PreparedContainerGitContext>;
+    /** Returns cached `gitConfigEnv` + `remotes` for a thread (avoiding 3x git spawns per VCS op). */
+    readonly getActiveGitContext: (input: {
+      readonly threadId: ThreadId;
+      readonly projectRootPath: string;
+    }) => Effect.Effect<ActiveContainerGitEnv>;
     /** Resolves the upstream default branch name for a host project root (cached 10 min). */
     readonly resolveDefaultBranch: (
       projectRootPath: string,
@@ -236,19 +284,41 @@ const make = Effect.gen(function* () {
   const git = yield* ContainerGit.ContainerGit;
   const credentials = yield* ContainerGitCredentials.ContainerGitCredentials;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const credentialHelpers = yield* Effect.serviceOption(GitCredentialHelpers);
 
   const defaultBranchCache = new Map<string, CachedDefaultBranch>();
   const pendingPushes = new Map<string, PendingPushToken>();
+  const activeContextCache = new Map<
+    string,
+    {
+      readonly projectRootPath: string;
+      readonly context: ActiveContainerGitEnv;
+      readonly expiresAtMs: number;
+    }
+  >();
+  const ACTIVE_CONTEXT_TTL_MS = 60_000;
 
   const runHostGitQuick = Effect.fnUntraced(function* (
     projectRootPath: string,
     args: ReadonlyArray<string>,
     timeout: Duration.Input = LS_REMOTE_TIMEOUT,
+    withCredentials = false,
   ) {
     return yield* Effect.scoped(
       Effect.gen(function* () {
+        const extraConfigArgs: Array<string> = [];
+        if (withCredentials) {
+          const helperFn = Option.getOrNull(credentialHelpers);
+          const helperConfig =
+            helperFn !== null
+              ? yield* helperFn(projectRootPath).pipe(Effect.orElseSucceed(() => []))
+              : [];
+          for (const [k, v] of helperConfig) {
+            extraConfigArgs.push("-c", `${k}=${v}`);
+          }
+        }
         const handle = yield* spawner.spawn(
-          ChildProcess.make("git", ["-C", projectRootPath, ...args], {
+          ChildProcess.make("git", ["-C", projectRootPath, ...extraConfigArgs, ...args], {
             cwd: projectRootPath,
             extendEnv: true,
             env: { GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "false" },
@@ -281,11 +351,12 @@ const make = Effect.gen(function* () {
       return cached.branch;
     }
 
-    // 1. Ask upstream via `ls-remote --symref` from the host project root (5s limit).
+    // 1. Ask upstream via `ls-remote --symref` from the host project root using forge helpers (5s limit).
     const lsOut = yield* runHostGitQuick(
       projectRootPath,
-      ["ls-remote", "--symref", remoteName, "HEAD"],
+      ["ls-remote", "--symref", "--", remoteName, "HEAD"],
       LS_REMOTE_TIMEOUT,
+      true,
     );
     if (lsOut !== null) {
       for (const line of lsOut.split("\n")) {
@@ -379,6 +450,28 @@ const make = Effect.gen(function* () {
       return { allowed: true };
     }
 
+    // Smart-HTTP push ref discovery (`GET /info/refs?service=git-receive-pack`): verify repository
+    // membership and inject upstream credentials without minting a one-use push_id (P0-4/P0-5).
+    const explicitPost = req.method?.toUpperCase() === "POST" || req.isInfoRefs === false;
+    const isReceivePackDiscovery =
+      !explicitPost &&
+      (req.isInfoRefs === true ||
+        req.method?.toUpperCase() === "GET" ||
+        req.path?.endsWith("/info/refs") === true ||
+        (req.method === undefined && req.isInfoRefs === undefined && req.refUpdates.length === 0));
+    if (isReceivePackDiscovery) {
+      const injectHeaders = yield* credentials.resolveHeaders({
+        projectRootPath: input.projectRootPath,
+        host: matchedRemote.host,
+        repoPath: matchedRemote.repoPath,
+      });
+      return {
+        allowed: true,
+        ...(injectHeaders === null ? {} : { injectHeaders }),
+        stripHeaders: ["authorization", "cookie"],
+      };
+    }
+
     // 3. Push only: default branch MUST be known before any credential lookup.
     const defaultBranch = yield* resolveDefaultBranch(input.projectRootPath, matchedRemote.name);
     if (defaultBranch === null) {
@@ -449,32 +542,38 @@ const make = Effect.gen(function* () {
     }
 
     // 6. Refuse push if host repository defines an executable pre-push hook (specific LFS message).
-    const [commonDirRaw, hooksPathRaw] = yield* Effect.all([
-      runHostGitQuick(
-        input.projectRootPath,
-        ["rev-parse", "--git-common-dir"],
-        Duration.seconds(2),
-      ),
-      runHostGitQuick(
-        input.projectRootPath,
-        ["config", "--get", "core.hooksPath"],
-        Duration.seconds(2),
-      ),
-    ]);
-    if (commonDirRaw !== null) {
-      const commonDir = NodePath.resolve(input.projectRootPath, commonDirRaw);
-      const hookCheck = yield* Effect.promise(() =>
-        inspectHostPrePushHook(input.projectRootPath, commonDir, hooksPathRaw, hostPlatform),
-      );
-      if (hookCheck.blocked) {
-        return {
-          allowed: false,
-          denyStatus: 403,
-          denyReason: hookCheck.isLfs
+    // Resolve via `git rev-parse --git-path hooks/pre-push` so `core.hooksPath` & `~/` expand properly,
+    // and fail CLOSED on any git/stat error or timeout (Server v2 §6.4 step 6).
+    const hookPathRaw = yield* runHostGitQuick(
+      input.projectRootPath,
+      ["rev-parse", "--git-path", "hooks/pre-push"],
+      Duration.seconds(2),
+    );
+    if (hookPathRaw === null || hookPathRaw.length === 0) {
+      return {
+        allowed: false,
+        denyStatus: 403,
+        denyReason:
+          "Could not verify host pre-push hooks for this repository. Import commits and push from the Host.",
+      };
+    }
+    const resolvedHookPath =
+      hookPathRaw === "/dev/null"
+        ? "/dev/null"
+        : NodePath.resolve(input.projectRootPath, hookPathRaw);
+    const hookCheck = yield* Effect.promise(() =>
+      inspectHostPrePushHookPath(resolvedHookPath, hostPlatform),
+    );
+    if (hookCheck.blocked) {
+      return {
+        allowed: false,
+        denyStatus: 403,
+        denyReason:
+          hookCheck.reason ??
+          (hookCheck.isLfs
             ? "This repository uses a Git LFS pre-push hook that cannot run inside containers. Import commits and push from the Host."
-            : "This repository has a host pre-push hook that cannot run inside containers. Import commits and push from the Host.",
-        };
-      }
+            : "This repository has a host pre-push hook that cannot run inside containers. Import commits and push from the Host."),
+      };
     }
 
     // All policy checks passed — look up credentials and issue one-use push_id (Addendum #6).
@@ -572,6 +671,13 @@ const make = Effect.gen(function* () {
       recordPushResult: (req) => handlePushResult(req),
     };
 
+    const nowMs = yield* Clock.currentTimeMillis;
+    activeContextCache.set(input.threadId, {
+      projectRootPath: input.projectRootPath,
+      context: { remotes, gitHosts, gitConfigEnv },
+      expiresAtMs: nowMs + ACTIVE_CONTEXT_TTL_MS,
+    });
+
     return {
       remotes,
       gitHosts,
@@ -580,8 +686,42 @@ const make = Effect.gen(function* () {
     } satisfies PreparedContainerGitContext;
   });
 
+  const getActiveGitContext = Effect.fn("ContainerGitAuthz.getActiveGitContext")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly projectRootPath: string;
+  }) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const cached = activeContextCache.get(input.threadId);
+    if (
+      cached !== undefined &&
+      cached.projectRootPath === input.projectRootPath &&
+      cached.expiresAtMs > nowMs
+    ) {
+      return cached.context;
+    }
+    const [remotes, userName, userEmail] = yield* Effect.all([
+      git.readHostRemotes(input.projectRootPath).pipe(Effect.orElseSucceed(() => [])),
+      runHostGitQuick(input.projectRootPath, ["config", "--get", "user.name"], Duration.seconds(2)),
+      runHostGitQuick(
+        input.projectRootPath,
+        ["config", "--get", "user.email"],
+        Duration.seconds(2),
+      ),
+    ]);
+    const gitHosts = gitHostsFromRemotes(remotes);
+    const gitConfigEnv = buildContainerGitConfigEnv({ remotes, userName, userEmail });
+    const context: ActiveContainerGitEnv = { remotes, gitHosts, gitConfigEnv };
+    activeContextCache.set(input.threadId, {
+      projectRootPath: input.projectRootPath,
+      context,
+      expiresAtMs: nowMs + ACTIVE_CONTEXT_TTL_MS,
+    });
+    return context;
+  });
+
   const clearThreadTokens = Effect.fn("ContainerGitAuthz.clearThreadTokens")((threadId: ThreadId) =>
     Effect.sync(() => {
+      activeContextCache.delete(threadId);
       for (const [pushId, entry] of pendingPushes) {
         if (entry.threadId === threadId) pendingPushes.delete(pushId);
       }
@@ -590,6 +730,7 @@ const make = Effect.gen(function* () {
 
   return ContainerGitAuthz.of({
     prepareForThread,
+    getActiveGitContext,
     resolveDefaultBranch,
     clearThreadTokens,
   });

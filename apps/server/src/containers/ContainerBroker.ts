@@ -275,8 +275,10 @@ export const encodeExecFrame = (kind: number, payload?: Uint8Array): Buffer => {
 
 /** Encodes a Frame 7 (`ExecFrameResize`) payload as 4-byte `uint16 BE` `cols || rows`. */
 export const encodeExecResizeFrame = (cols: number, rows: number): Buffer => {
-  const clampedCols = Math.max(MIN_PTY_COLS, Math.min(MAX_PTY_COLS, Math.trunc(cols)));
-  const clampedRows = Math.max(MIN_PTY_ROWS, Math.min(MAX_PTY_ROWS, Math.trunc(rows)));
+  const safeCols = Number.isFinite(cols) ? Math.trunc(cols) : 80;
+  const safeRows = Number.isFinite(rows) ? Math.trunc(rows) : 24;
+  const clampedCols = Math.max(MIN_PTY_COLS, Math.min(MAX_PTY_COLS, safeCols));
+  const clampedRows = Math.max(MIN_PTY_ROWS, Math.min(MAX_PTY_ROWS, safeRows));
   const payload = Buffer.allocUnsafe(4);
   payload.writeUInt16BE(clampedCols, 0);
   payload.writeUInt16BE(clampedRows, 2);
@@ -361,18 +363,27 @@ export const openControlStream = <THeader>(
   options?: {
     readonly timeoutMs?: number | undefined;
     readonly maxHeaderBytes?: number | undefined;
+    readonly signal?: AbortSignal | undefined;
   },
 ): Promise<OpenedControlStream<THeader>> =>
   new Promise((resolve, reject) => {
+    if (options?.signal?.aborted) {
+      reject(new Error(`broker control stream ${request.op} aborted`));
+      return;
+    }
     const socket = NodeNet.createConnection(socketAddress);
     const timeoutMs = options?.timeoutMs ?? RPC_TIMEOUT_MS;
     const maxHeaderBytes = options?.maxHeaderBytes ?? MAX_CONTROL_HEADER_LINE_BYTES;
     let settled = false;
     let received: Buffer<ArrayBufferLike> = Buffer.alloc(0);
 
+    const onAbort = () => fail(new Error(`broker control stream ${request.op} aborted`));
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
+
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      options?.signal?.removeEventListener("abort", onAbort);
       socket.off("data", onData);
       socket.off("error", onError);
       socket.off("close", onClose);
@@ -402,10 +413,13 @@ export const openControlStream = <THeader>(
       // Pause BEFORE removing handshake listeners and unshifting trailing binary bytes (Addendum #8).
       socket.pause();
       socket.setTimeout(0);
+      options?.signal?.removeEventListener("abort", onAbort);
       socket.off("data", onData);
       socket.off("error", onError);
       socket.off("close", onClose);
       socket.off("timeout", onTimeout);
+      // Keep an error listener attached so a socket error before the caller attaches never crashes Node.
+      socket.on("error", () => {});
 
       let header: THeader;
       try {
@@ -830,28 +844,44 @@ const make = Effect.gen(function* () {
 
   const openStream = Effect.fnUntraced(function* <THeader>(request: BrokerControlRequest) {
     const address = yield* controlAddress(request.op);
-    return yield* Effect.tryPromise({
-      try: () => openControlStream<THeader>(address, request),
-      catch: (cause) =>
-        new ContainerOperationError({
-          operation: request.op,
-          detail: cause instanceof Error ? cause.message : String(cause),
-        }),
-    });
+    return yield* Effect.callback<OpenedControlStream<THeader>, ContainerOperationError>(
+      (resume) => {
+        const ac = new AbortController();
+        let interrupted = false;
+        void openControlStream<THeader>(address, request, { signal: ac.signal }).then(
+          (opened) => {
+            if (interrupted) {
+              opened.socket.destroy();
+              return;
+            }
+            resume(Effect.succeed(opened));
+          },
+          (cause) => {
+            if (interrupted) return;
+            resume(
+              Effect.fail(
+                new ContainerOperationError({
+                  operation: request.op,
+                  detail: cause instanceof Error ? cause.message : String(cause),
+                }),
+              ),
+            );
+          },
+        );
+        return Effect.sync(() => {
+          interrupted = true;
+          ac.abort();
+        });
+      },
+    );
   });
 
   const verifyBrokerVersions = (resp: BrokerControlResponse): string | null => {
-    if (
-      resp.control_api_version !== undefined &&
-      resp.control_api_version !== BROKER_CONTROL_API_VERSION
-    ) {
-      return `broker control API version ${resp.control_api_version} != required ${BROKER_CONTROL_API_VERSION}`;
+    if (resp.control_api_version !== BROKER_CONTROL_API_VERSION) {
+      return `broker control API version ${String(resp.control_api_version)} != required ${BROKER_CONTROL_API_VERSION}`;
     }
-    if (
-      resp.protocol_version !== undefined &&
-      resp.protocol_version !== BROKER_BRIDGE_PROTOCOL_VERSION
-    ) {
-      return `broker bridge protocol version ${resp.protocol_version} != required ${BROKER_BRIDGE_PROTOCOL_VERSION}`;
+    if (resp.protocol_version !== BROKER_BRIDGE_PROTOCOL_VERSION) {
+      return `broker bridge protocol version ${String(resp.protocol_version)} != required ${BROKER_BRIDGE_PROTOCOL_VERSION}`;
     }
     return null;
   };
@@ -1056,10 +1086,8 @@ const make = Effect.gen(function* () {
     });
     if (
       resp.ok &&
-      ((resp.protocol_version !== undefined &&
-        resp.protocol_version !== BROKER_BRIDGE_PROTOCOL_VERSION) ||
-        (resp.control_api_version !== undefined &&
-          resp.control_api_version !== BROKER_CONTROL_API_VERSION))
+      (resp.protocol_version !== BROKER_BRIDGE_PROTOCOL_VERSION ||
+        resp.control_api_version !== BROKER_CONTROL_API_VERSION)
     ) {
       return {
         ok: false,
@@ -1252,6 +1280,17 @@ const make = Effect.gen(function* () {
     if (!header.ok) {
       socket.destroy();
       return { header, data: Buffer.alloc(0) } satisfies BrokerFSReadResult;
+    }
+    if (
+      !Number.isInteger(header.bytes_read) ||
+      header.bytes_read < 0 ||
+      header.bytes_read > 1024 * 1024
+    ) {
+      socket.destroy();
+      return yield* new ContainerOperationError({
+        operation: "fs_read",
+        detail: `invalid fs_read bytes_read=${String(header.bytes_read)}`,
+      });
     }
     const data = yield* readExactBytesFromSocket(socket, header.bytes_read, RPC_TIMEOUT_MS);
     return { header, data } satisfies BrokerFSReadResult;

@@ -10,10 +10,15 @@ import * as Option from "effect/Option";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
+import {
+  registerActiveContainerTerminal,
+  unregisterActiveContainerTerminal,
+} from "./confinedWorktreeRegistry.ts";
 import { CONTAINER_TMP_DIR } from "./overlayTargets.ts";
 
 const CONTAINER_EGRESS_PROXY_URL = "http://127.0.0.1:18080";
 const DEFAULT_CONTAINER_SHELL = "/bin/bash";
+const MAX_PTY_STDIN_CHUNK_BYTES = 64 * 1024;
 
 /** Non-secret display/terminal runtime env keys safe to forward into a container shell. */
 const SAFE_CONTAINER_TERMINAL_RUNTIME_KEYS: ReadonlySet<string> = new Set([
@@ -118,8 +123,16 @@ export interface ContainerPtySpawnInput {
  */
 export function makeContainerPtyProcess(
   socket: NodeNet.Socket,
-  pid = allocateVirtualPid(),
+  pidOrOptions?:
+    | number
+    | {
+        readonly pid?: number | undefined;
+        readonly onExitCleanup?: (() => void) | undefined;
+      },
 ): PtyAdapter.PtyProcess {
+  const pid =
+    typeof pidOrOptions === "number" ? pidOrOptions : (pidOrOptions?.pid ?? allocateVirtualPid());
+  const onExitCleanup = typeof pidOrOptions === "object" ? pidOrOptions.onExitCleanup : undefined;
   const dataListeners = new Set<(data: string) => void>();
   const exitListeners = new Set<(event: PtyAdapter.PtyExitEvent) => void>();
   const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -131,6 +144,7 @@ export function makeContainerPtyProcess(
     if (exited) return;
     exited = true;
     exitEvent = event;
+    onExitCleanup?.();
     const tail = decoder.decode();
     if (tail.length > 0) {
       for (const listener of dataListeners) listener(tail);
@@ -140,7 +154,14 @@ export function makeContainerPtyProcess(
   };
 
   socket.on("data", (chunk: Buffer) => {
-    for (const frame of frameDecoder.push(chunk)) {
+    let frames: ReadonlyArray<ContainerBroker.DecodedExecFrame>;
+    try {
+      frames = frameDecoder.push(chunk);
+    } catch {
+      emitExit({ exitCode: 1, signal: null });
+      return;
+    }
+    for (const frame of frames) {
       if (
         frame.kind === ContainerBroker.EXEC_FRAME_STDOUT ||
         frame.kind === ContainerBroker.EXEC_FRAME_STDERR
@@ -152,7 +173,7 @@ export function makeContainerPtyProcess(
           }
         }
       } else if (frame.kind === ContainerBroker.EXEC_FRAME_EXIT) {
-        const exitCode = frame.payload.length >= 4 ? frame.payload.readInt32BE(0) : 0;
+        const exitCode = frame.payload.length >= 4 ? frame.payload.readUInt32BE(0) : 0;
         emitExit({ exitCode, signal: null });
       }
     }
@@ -174,7 +195,13 @@ export function makeContainerPtyProcess(
       if (exited || socket.destroyed) return;
       const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
       if (bytes.length === 0) return;
-      socket.write(ContainerBroker.encodeExecFrame(ContainerBroker.EXEC_FRAME_STDIN, bytes));
+      for (let offset = 0; offset < bytes.length; offset += MAX_PTY_STDIN_CHUNK_BYTES) {
+        const slice = bytes.subarray(
+          offset,
+          Math.min(bytes.length, offset + MAX_PTY_STDIN_CHUNK_BYTES),
+        );
+        socket.write(ContainerBroker.encodeExecFrame(ContainerBroker.EXEC_FRAME_STDIN, slice));
+      }
     },
     resize(cols, rows) {
       if (exited || socket.destroyed) return;
@@ -183,14 +210,17 @@ export function makeContainerPtyProcess(
     kill(signal) {
       if (exited || socket.destroyed) return;
       const sigName = signalNameFor(signal);
-      socket.write(
-        ContainerBroker.encodeExecFrame(
-          ContainerBroker.EXEC_FRAME_SIGNAL,
-          Buffer.from(sigName, "utf8"),
-        ),
+      const frame = ContainerBroker.encodeExecFrame(
+        ContainerBroker.EXEC_FRAME_SIGNAL,
+        Buffer.from(sigName, "utf8"),
       );
       if (sigName === "KILL") {
-        socket.destroy();
+        // Flush the SIGKILL frame to the broker before destroying the control socket.
+        socket.write(frame, () => {
+          socket.destroy();
+        });
+      } else {
+        socket.write(frame);
       }
     },
     onData(callback) {
@@ -250,9 +280,8 @@ const make = Effect.gen(function* () {
     const gitConfigEnv =
       Option.isSome(gitAuthz) && handle.record.projectRootPath !== null
         ? (yield* gitAuthz.value
-            .prepareForThread({
+            .getActiveGitContext({
               threadId: input.threadId,
-              generation: handle.record.generation,
               projectRootPath: handle.record.projectRootPath,
             })
             .pipe(Effect.orElseSucceed(() => null)))?.gitConfigEnv
@@ -286,7 +315,10 @@ const make = Effect.gen(function* () {
         ),
       );
 
-    const process = makeContainerPtyProcess(stream);
+    registerActiveContainerTerminal(input.threadId);
+    const process = makeContainerPtyProcess(stream, {
+      onExitCleanup: () => unregisterActiveContainerTerminal(input.threadId),
+    });
     return {
       process,
       shell: cmd[0] ?? DEFAULT_CONTAINER_SHELL,

@@ -124,6 +124,26 @@ export class WorkspaceEntries extends Context.Service<
   }
 >()("noli/workspace/WorkspaceEntries") {}
 
+const compileContainerSearchRegex = (input: {
+  readonly query: string;
+  readonly caseSensitive?: boolean | undefined;
+  readonly wholeWord?: boolean | undefined;
+  readonly useRegex?: boolean | undefined;
+}): RegExp | null => {
+  if (input.query.length === 0 || (!input.useRegex && !input.wholeWord)) return null;
+  try {
+    const pattern = input.useRegex
+      ? input.query
+      : input.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(
+      input.wholeWord ? `\\b(?:${pattern})\\b` : pattern,
+      input.caseSensitive ? "" : "i",
+    );
+  } catch {
+    return null;
+  }
+};
+
 /** Ignored files offered for copying; more than this is a build folder, not config. */
 const IGNORED_FILES_LIMIT = 200;
 
@@ -386,17 +406,25 @@ export const make = Effect.gen(function* () {
         }
       }
       if (symlinkCandidates.length > 0) {
-        const resolvedSymlinks = yield* Effect.forEach(
+        const confinedSymlinkFlags = yield* Effect.forEach(
           symlinkCandidates,
-          (candidate) =>
-            Effect.promise(() => statSymlinkTarget(candidate)).pipe(
-              Effect.timeoutOption(SYMLINK_TARGET_STAT_TIMEOUT),
-              Effect.map(Option.getOrNull),
-            ),
-          { concurrency: MAX_PENDING_SYMLINK_TARGET_STATS },
+          (candidate) => Effect.promise(() => isInsideConfinedWorktreeAsync(candidate.fullPath)),
+          { concurrency: 16 },
         );
-        for (const candidate of resolvedSymlinks) {
-          if (candidate !== null) entries.push(candidate);
+        const safeSymlinks = symlinkCandidates.filter((_, index) => !confinedSymlinkFlags[index]);
+        if (safeSymlinks.length > 0) {
+          const resolvedSymlinks = yield* Effect.forEach(
+            safeSymlinks,
+            (candidate) =>
+              Effect.promise(() => statSymlinkTarget(candidate)).pipe(
+                Effect.timeoutOption(SYMLINK_TARGET_STAT_TIMEOUT),
+                Effect.map(Option.getOrNull),
+              ),
+            { concurrency: MAX_PENDING_SYMLINK_TARGET_STATS },
+          );
+          for (const candidate of resolvedSymlinks) {
+            if (candidate !== null) entries.push(candidate);
+          }
         }
       }
 
@@ -421,11 +449,12 @@ export const make = Effect.gen(function* () {
       if (confined.kind === "unknown") return { entries: [], truncated: false };
       if (confined.kind === "container") {
         const normalizedQuery = input.query.trim().replace(PATH_QUERY_PREFIX_PATTERN, "");
+        const needsPostFilter = input.kind === "directory" || input.imageOnly === true;
         const paths = yield* confined.files.workspace
           .searchPaths({
             threadId: confined.threadId,
             query: normalizedQuery,
-            limit: input.limit + 1,
+            limit: needsPostFilter ? 50_000 : input.limit + 1,
           })
           .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
         let entries: Array<ProjectEntry>;
@@ -584,18 +613,31 @@ export const make = Effect.gen(function* () {
           threadId: confined.threadId,
           query: input.query,
           limit: input.limit,
+          caseSensitive: input.caseSensitive,
+          wholeWord: input.wholeWord,
+          useRegex: input.useRegex,
         })
         .pipe(Effect.orElseSucceed(() => ({ matches: [], truncated: false })));
+      const regex = compileContainerSearchRegex(input);
       const needle = input.caseSensitive ? input.query : input.query.toLowerCase();
       return {
         matches: result.matches.map((match) => {
-          const haystack = input.caseSensitive ? match.text : match.text.toLowerCase();
-          const idx = needle.length > 0 ? haystack.indexOf(needle) : -1;
+          let matchRanges: Array<{ readonly start: number; readonly end: number }> = [];
+          if (regex !== null) {
+            const found = regex.exec(match.text);
+            if (found !== null && found[0].length > 0) {
+              matchRanges = [{ start: found.index, end: found.index + found[0].length }];
+            }
+          } else if (needle.length > 0) {
+            const haystack = input.caseSensitive ? match.text : match.text.toLowerCase();
+            const idx = haystack.indexOf(needle);
+            if (idx >= 0) matchRanges = [{ start: idx, end: idx + needle.length }];
+          }
           return {
             path: match.path,
             lineNumber: match.line,
             lineContent: match.text,
-            matchRanges: idx >= 0 ? [{ start: idx, end: idx + needle.length }] : [],
+            matchRanges,
           };
         }),
         truncated: result.truncated,

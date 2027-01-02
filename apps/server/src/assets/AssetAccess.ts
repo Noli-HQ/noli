@@ -227,7 +227,7 @@ export type ResolvedAsset =
   | {
       readonly kind: "bytes";
       readonly bytes: Uint8Array;
-      readonly mimeType: string;
+      readonly mimeType?: string;
       readonly path?: string;
       readonly download?: boolean;
       readonly fileName?: string;
@@ -789,6 +789,23 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+  const normalizeWorkspaceRootOrConfined = Effect.fnUntraced(function* (
+    rawWorkspaceRoot: string,
+    resource: AssetResource,
+  ) {
+    const confined = yield* resolveConfinedContext(rawWorkspaceRoot);
+    if (confined.kind === "unknown") {
+      return yield* new AssetWorkspaceAssetNotFoundError({ resource });
+    }
+    if (confined.kind === "container") {
+      return confined.resolved.worktreeRoot;
+    }
+    return yield* workspacePaths
+      .normalizeWorkspaceRoot(rawWorkspaceRoot)
+      .pipe(
+        Effect.mapError((cause) => new AssetWorkspaceRootNormalizationError({ resource, cause })),
+      );
+  });
   let expiresAt = (yield* Clock.currentTimeMillis) + ASSET_TOKEN_TTL_MS;
   let claims: AssetClaims;
   let fileName: string;
@@ -806,14 +823,10 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         if (!input.workspaceRoot) {
           return yield* new AssetWorkspaceContextNotFoundError({ resource: input.resource });
         }
-        const workspaceRoot = yield* workspacePaths
-          .normalizeWorkspaceRoot(input.workspaceRoot)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new AssetWorkspaceRootNormalizationError({ resource: input.resource, cause }),
-            ),
-          );
+        const workspaceRoot = yield* normalizeWorkspaceRootOrConfined(
+          input.workspaceRoot,
+          input.resource,
+        );
         requestedPath = path.resolve(workspaceRoot, requestedPath);
       }
       const finalized = yield* finalizeAbsoluteMediaFileAsset({
@@ -834,14 +847,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           resource: input.resource,
         });
       }
-      const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(input.workspaceRoot).pipe(
-        Effect.mapError(
-          (cause) =>
-            new AssetWorkspaceRootNormalizationError({
-              resource: input.resource,
-              cause,
-            }),
-        ),
+      const workspaceRoot = yield* normalizeWorkspaceRootOrConfined(
+        input.workspaceRoot,
+        input.resource,
       );
       const finalized = yield* finalizeWorkspaceFileAsset({
         workspaceRoot,
@@ -874,14 +882,9 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         fileRevision = finalized.fileRevision;
         break;
       }
-      const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(draftWorkspaceRoot).pipe(
-        Effect.mapError(
-          (cause) =>
-            new AssetWorkspaceRootNormalizationError({
-              resource: input.resource,
-              cause,
-            }),
-        ),
+      const workspaceRoot = yield* normalizeWorkspaceRootOrConfined(
+        draftWorkspaceRoot,
+        input.resource,
       );
       const finalized = yield* finalizeWorkspaceFileAsset({
         workspaceRoot,
@@ -1384,6 +1387,10 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     if (confinedExact.kind === "unknown") return null;
     if (confinedExact.kind === "container") {
       if (!isWorkspacePreviewEntryPath(claims.relativePath)) return null;
+      const stat = yield* confinedExact.files.workspace
+        .stat(confinedExact.resolved.threadId, claims.relativePath)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (stat === null || !stat.exists || stat.kind !== "file") return null;
       const read = yield* confinedExact.files.workspace
         .readAllBounded({
           threadId: confinedExact.resolved.threadId,
@@ -1392,12 +1399,11 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
         .pipe(Effect.orElseSucceed(() => null));
       if (read === null) return null;
       const mimeType =
-        hostPreviewMimeTypeFromExtension(path.extname(claims.relativePath)) ??
-        "application/octet-stream";
+        hostPreviewMimeTypeFromExtension(path.extname(claims.relativePath)) ?? undefined;
       return {
         kind: "bytes",
         bytes: read.data,
-        mimeType,
+        ...(mimeType !== undefined ? { mimeType } : {}),
         path: claims.relativePath,
       } satisfies ResolvedAsset;
     }
@@ -1430,6 +1436,13 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   const confinedPreview = yield* resolveConfinedContext(claims.workspaceRoot);
   if (confinedPreview.kind === "unknown") return null;
   if (confinedPreview.kind === "container") {
+    const cleanDecoded = ContainerFiles.normalizeContainerRelPath(decodedPath);
+    if (cleanDecoded === null || cleanDecoded === ".") return null;
+    // Require a regular file (never a symlink escaping previewBaseRelativePath).
+    const stat = yield* confinedPreview.files.workspace
+      .stat(confinedPreview.resolved.threadId, joinedRelativePath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (stat === null || !stat.exists || stat.kind !== "file") return null;
     const read = yield* confinedPreview.files.workspace
       .readAllBounded({
         threadId: confinedPreview.resolved.threadId,
@@ -1437,13 +1450,13 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       })
       .pipe(Effect.orElseSucceed(() => null));
     if (read === null) return null;
+    // Leave mimeType unset when not in hostPreviewMimeTypeFromExtension so http.ts infers CSS/JS/fonts via Mime.getType.
     const mimeType =
-      hostPreviewMimeTypeFromExtension(path.extname(joinedRelativePath)) ??
-      "application/octet-stream";
+      hostPreviewMimeTypeFromExtension(path.extname(joinedRelativePath)) ?? undefined;
     return {
       kind: "bytes",
       bytes: read.data,
-      mimeType,
+      ...(mimeType !== undefined ? { mimeType } : {}),
       path: joinedRelativePath,
       renderIntent: "file-preview",
     } satisfies ResolvedAsset;
