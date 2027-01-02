@@ -2527,18 +2527,30 @@ const make = Effect.gen(function* () {
     let casRetries = 0;
     while (true) {
       let reserved = false;
-      const releaseReservation = Effect.sync(() => {
-        if (!reserved) return;
-        reserved = false;
-        inFlightApprovalRequests.delete(input.requestId);
-        const projectFolders = inFlightApprovalFoldersByProject.get(initial.record.projectId);
-        if (projectFolders !== undefined) {
-          projectFolders.delete(input.requestId);
-          if (projectFolders.size === 0) {
-            inFlightApprovalFoldersByProject.delete(initial.record.projectId);
-          }
-        }
-      });
+      // Serialize reservation removal with withProjectApprovalLock so a concurrent thread-scoped
+      // approval cannot read pre-update settings, suspend on SQLite, and then miss a reservation
+      // that was cleared outside the lock.
+      const releaseReservation = Effect.suspend(() =>
+        reserved
+          ? withProjectApprovalLock(
+              initial.record.projectId,
+              Effect.sync(() => {
+                if (!reserved) return;
+                reserved = false;
+                inFlightApprovalRequests.delete(input.requestId);
+                const projectFolders = inFlightApprovalFoldersByProject.get(
+                  initial.record.projectId,
+                );
+                if (projectFolders !== undefined) {
+                  projectFolders.delete(input.requestId);
+                  if (projectFolders.size === 0) {
+                    inFlightApprovalFoldersByProject.delete(initial.record.projectId);
+                  }
+                }
+              }),
+            )
+          : Effect.void,
+      );
 
       const step = yield* Effect.gen(function* () {
         const outcome = yield* withProjectApprovalLock(
@@ -2692,20 +2704,47 @@ const make = Effect.gen(function* () {
         }
 
         // 3. Commit project-wide policy OUTSIDE withProjectApprovalLock using expectedRevision CAS.
+        // If conditional approval settlement fails after persistence (e.g. request closed externally
+        // during fsync), compensate containerPolicy before releasing the in-flight reservation.
         const { latest, expectedRevision } = outcome;
         const record = latest.record;
         const opCommandId = CommandId.make(`container-approval-op:${input.requestId}`);
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
+            let appliedChange:
+              | {
+                  readonly kind: "site";
+                  readonly host: string;
+                  readonly existed: boolean;
+                  readonly projectExisted: boolean;
+                }
+              | {
+                  readonly kind: "folder";
+                  readonly path: string;
+                  readonly mode: "ro" | "rw";
+                  readonly previous: ContainerSharedFolderRule | undefined;
+                  readonly projectExisted: boolean;
+                }
+              | null = null;
+
             const persisted = yield* settingsService!
               .updateContainerPolicy(
                 (policy) => {
-                  const currentProject = policy.projects[record.projectId] ?? {
+                  const existingProject = policy.projects[record.projectId];
+                  const projectExisted = existingProject !== undefined;
+                  const currentProject = existingProject ?? {
                     allowedSites: [],
                     sharedFolders: [],
                   };
                   if (validatedSiteHost !== null) {
-                    const nextSites = currentProject.allowedSites.includes(validatedSiteHost)
+                    const existed = currentProject.allowedSites.includes(validatedSiteHost);
+                    appliedChange = {
+                      kind: "site",
+                      host: validatedSiteHost,
+                      existed,
+                      projectExisted,
+                    };
+                    const nextSites = existed
                       ? currentProject.allowedSites
                       : [...currentProject.allowedSites, validatedSiteHost];
                     return {
@@ -2719,6 +2758,16 @@ const make = Effect.gen(function* () {
                       },
                     };
                   }
+                  const previous = currentProject.sharedFolders.find(
+                    (entry) => entry.path === validatedFolder!.path,
+                  );
+                  appliedChange = {
+                    kind: "folder",
+                    path: validatedFolder!.path,
+                    mode: validatedFolder!.mode,
+                    previous,
+                    projectExisted,
+                  };
                   const nextFolders = currentProject.sharedFolders.filter(
                     (entry) => entry.path !== validatedFolder!.path,
                   );
@@ -2755,12 +2804,66 @@ const make = Effect.gen(function* () {
             if (!persisted.ok) {
               return { _tag: "retry_cas" as const };
             }
+
+            const compensatePolicy = Effect.suspend(() => {
+              const change = appliedChange;
+              if (change === null) return Effect.void;
+              if (change.kind === "site" && change.existed) return Effect.void;
+              if (change.kind === "folder" && change.previous?.mode === change.mode) {
+                return Effect.void;
+              }
+              return settingsService!
+                .updateContainerPolicy((policy) => {
+                  const currentProject = policy.projects[record.projectId];
+                  if (currentProject === undefined) return policy;
+                  const nextProject =
+                    change.kind === "site"
+                      ? {
+                          ...currentProject,
+                          allowedSites: currentProject.allowedSites.filter(
+                            (host) => host !== change.host,
+                          ),
+                        }
+                      : {
+                          ...currentProject,
+                          sharedFolders:
+                            change.previous !== undefined
+                              ? currentProject.sharedFolders.map((entry) =>
+                                  entry.path === change.path && entry.mode === change.mode
+                                    ? change.previous!
+                                    : entry,
+                                )
+                              : currentProject.sharedFolders.filter(
+                                  (entry) =>
+                                    !(entry.path === change.path && entry.mode === change.mode),
+                                ),
+                        };
+                  if (
+                    !change.projectExisted &&
+                    nextProject.allowedSites.length === 0 &&
+                    nextProject.sharedFolders.length === 0 &&
+                    nextProject.image === undefined
+                  ) {
+                    const { [record.projectId]: _removed, ...restProjects } = policy.projects;
+                    return { ...policy, projects: restProjects };
+                  }
+                  return {
+                    ...policy,
+                    projects: {
+                      ...policy.projects,
+                      [record.projectId]: nextProject,
+                    },
+                  };
+                })
+                .pipe(Effect.ignoreCause);
+            });
+
             yield* settleContainerApproval(
               input.threadId,
               latest.request,
               latest.context,
               input.answer,
-            );
+            ).pipe(Effect.onError(() => compensatePolicy));
             if (validatedSiteHost !== null) {
               yield* runBackgroundOperation({
                 threadId: input.threadId,

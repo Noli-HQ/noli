@@ -2349,8 +2349,15 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             Effect.succeed(pendingRequests.get(rid)?.request),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
         const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
-          write: (input: { readonly events: ReadonlyArray<unknown> }) =>
-            Effect.sync(() => {
+          write: (input: {
+            readonly events: ReadonlyArray<unknown>;
+            readonly onlyIf?: Effect.Effect<boolean>;
+          }) =>
+            Effect.gen(function* () {
+              if (input.onlyIf !== undefined) {
+                const allowed = yield* input.onlyIf;
+                if (!allowed) return [];
+              }
               for (const ev of input.events) {
                 const typed = ev as {
                   readonly type?: string;
@@ -2472,14 +2479,17 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         const parentDir = pathSvc.join(tmpRoot, "shared-parent");
         const childDir = pathSvc.join(parentDir, "nested");
         const siblingDir = pathSvc.join(tmpRoot, "sibling-decline");
+        const closedDir = pathSvc.join(tmpRoot, "closed-during-fsync");
         yield* fs.makeDirectory(childDir, { recursive: true });
         yield* fs.makeDirectory(siblingDir, { recursive: true });
+        yield* fs.makeDirectory(closedDir, { recursive: true });
 
         const threadId = ThreadId.make("thread-fsync-1");
         const projectId = ProjectId.make("project-fsync-1");
         const parentReqId = RuntimeRequestId.make("req:fsync-parent");
         const overlapReqId = RuntimeRequestId.make("req:fsync-overlap");
         const declineReqId = RuntimeRequestId.make("req:fsync-decline");
+        const closedReqId = RuntimeRequestId.make("req:fsync-closed");
         const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
 
         const pendingRequests = new Map<
@@ -2551,6 +2561,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         addPendingFolder(parentReqId, parentDir);
         addPendingFolder(overlapReqId, childDir);
         addPendingFolder(declineReqId, siblingDir);
+        addPendingFolder(closedReqId, closedDir);
 
         const settledRequestIds: Array<RuntimeRequestId> = [];
         const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
@@ -2560,8 +2571,15 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             Effect.succeed(pendingRequests.get(rid)?.request),
         } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
         const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
-          write: (input: { readonly events: ReadonlyArray<unknown> }) =>
-            Effect.sync(() => {
+          write: (input: {
+            readonly events: ReadonlyArray<unknown>;
+            readonly onlyIf?: Effect.Effect<boolean>;
+          }) =>
+            Effect.gen(function* () {
+              if (input.onlyIf !== undefined) {
+                const allowed = yield* input.onlyIf;
+                if (!allowed) return [];
+              }
               for (const ev of input.events) {
                 const typed = ev as {
                   readonly type?: string;
@@ -2590,7 +2608,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
 
         const persistStarted = yield* Deferred.make<void>();
         const persistRelease = yield* Deferred.make<void>();
-        let gatedFirstPersist = false;
+        const closedPersistStarted = yield* Deferred.make<void>();
+        const closedPersistRelease = yield* Deferred.make<void>();
+        let persistCallCount = 0;
         const gatedSettingsLayer = Layer.effect(
           ServerSettings.ServerSettingsService,
           Effect.gen(function* () {
@@ -2599,10 +2619,13 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
               ...base,
               updateContainerPolicy: (update, options) =>
                 Effect.gen(function* () {
-                  if (!gatedFirstPersist) {
-                    gatedFirstPersist = true;
+                  persistCallCount += 1;
+                  if (persistCallCount === 1) {
                     yield* Deferred.succeed(persistStarted, undefined);
                     yield* Deferred.await(persistRelease);
+                  } else if (persistCallCount === 2) {
+                    yield* Deferred.succeed(closedPersistStarted, undefined);
+                    yield* Deferred.await(closedPersistRelease);
                   }
                   return yield* base.updateContainerPolicy(update, options);
                 }),
@@ -2660,6 +2683,29 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           yield* Deferred.succeed(persistRelease, undefined);
           yield* Fiber.join(persistFiber);
           expect(settledRequestIds).toContain(parentReqId);
+          expect(
+            (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+          ).toEqual([{ path: parentDir, mode: "ro" }]);
+
+          // 5. If the approval request is closed externally while updateContainerPolicy is in
+          // flight, settlement fails and containerPolicy is compensated cleanly (no leaked grant).
+          const closedFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId,
+              requestId: closedReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(closedPersistStarted);
+          const closedEntry = pendingRequests.get(closedReqId)!;
+          pendingRequests.set(closedReqId, {
+            ...closedEntry,
+            request: { ...closedEntry.request, status: "resolved", resolvedAt: now },
+          });
+          yield* Deferred.succeed(closedPersistRelease, undefined);
+          const closedExit = yield* Effect.exit(Fiber.join(closedFiber));
+          expect(Exit.isFailure(closedExit)).toBe(true);
+          expect(settledRequestIds).not.toContain(closedReqId);
           expect(
             (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
           ).toEqual([{ path: parentDir, mode: "ro" }]);
