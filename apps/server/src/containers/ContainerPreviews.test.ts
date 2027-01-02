@@ -243,6 +243,21 @@ it.effect("what an earlier container's preview was waiting for never touches the
       expect(unbound).toEqual([]);
       expect(previews.list(thread)).toHaveLength(1);
 
+      // Same race when the replacement completes first and reuses the same host port.
+      yield* previews.closeThread(thread);
+      unbound.length = 0;
+      const stale = yield* fork(bind);
+      const staleAsk = yield* Queue.take(asked);
+      yield* previews.closeThread(thread);
+      const replacement = yield* fork(bind);
+      const replacementAsk = yield* Queue.take(asked);
+      yield* Deferred.succeed(replacementAsk.answer, undefined);
+      expect(yield* Fiber.join(replacement)).toMatchObject({ _tag: "Success" });
+      yield* Deferred.succeed(staleAsk.answer, undefined);
+      expect(yield* Fiber.join(stale)).toMatchObject(closed);
+      expect(unbound).toEqual([]);
+      expect(previews.list(thread)).toHaveLength(1);
+
       // With no next container, a late listener is closed again.
       yield* previews.closeThread(thread);
       const alone = yield* fork(bind);

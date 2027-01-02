@@ -329,32 +329,18 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
-  const isPortReplaced = (
-    threadId: ThreadId,
-    owner: ThreadPreviews,
-    port: number,
-    expectedHostPort?: number,
-  ): boolean => {
+  const isPortReplaced = (threadId: ThreadId, owner: ThreadPreviews, port: number): boolean => {
     const current = threads.get(threadId);
-    if (current === undefined || current === owner) return false;
-    if (current.pending.has(port)) return true;
-    const active = current.bound.get(port);
     return (
-      active !== undefined &&
-      (expectedHostPort === undefined || active.hostPort !== expectedHostPort)
+      current !== undefined &&
+      current !== owner &&
+      (current.pending.has(port) || current.bound.has(port))
     );
   };
 
-  const releaseIfUnreplaced = (
-    threadId: ThreadId,
-    owner: ThreadPreviews,
-    port: number,
-    expectedHostPort?: number,
-  ) =>
+  const releaseIfUnreplaced = (threadId: ThreadId, owner: ThreadPreviews, port: number) =>
     Effect.suspend(() =>
-      isPortReplaced(threadId, owner, port, expectedHostPort)
-        ? Effect.void
-        : release(threadId, port),
+      isPortReplaced(threadId, owner, port) ? Effect.void : release(threadId, port),
     );
 
   const requestBind = Effect.fnUntraced(function* (
@@ -375,7 +361,7 @@ const make = Effect.gen(function* () {
       bound?.thread_id === threadId && bound.host === host && bound.container_port === port;
     if (!answersThis || previews.closed || threads.get(threadId) !== previews) {
       // The thread's next container may have bound the port by now, and then it is that one's.
-      if (!isPortReplaced(threadId, previews, port, bound?.host_port)) {
+      if (!isPortReplaced(threadId, previews, port)) {
         yield* release(threadId, port);
       }
       return yield* new ContainerPreviewError({
@@ -423,12 +409,9 @@ const make = Effect.gen(function* () {
   const unbind: ContainerPreviews["Service"]["unbind"] = Effect.fn("ContainerPreviews.unbind")(
     function* ({ threadId, port }) {
       const previews = threads.get(threadId);
-      if (previews === undefined) return;
-      const existing = previews.bound.get(port);
-      if (existing === undefined) return;
-      previews.bound.delete(port);
+      if (previews === undefined || !previews.bound.delete(port)) return;
       forgetEmpty(threadId, previews);
-      yield* releaseIfUnreplaced(threadId, previews, port, existing.hostPort);
+      yield* releaseIfUnreplaced(threadId, previews, port);
     },
   );
 
@@ -522,19 +505,15 @@ const make = Effect.gen(function* () {
     if (previews === undefined) return;
     threads.delete(threadId);
     previews.closed = true;
-    const evicted = [...previews.bound.entries()];
+    const evicted = [...previews.bound.keys()];
     previews.bound.clear();
     // Viewers first: what shows a page must not wait for the broker.
     for (const closed of previews.watchers) Deferred.doneUnsafe(closed, Effect.void);
     // Detaching the container closes these too, so a broker that hangs does not hold up its stop.
-    yield* Effect.forEach(
-      evicted,
-      ([port, preview]) => releaseIfUnreplaced(threadId, previews, port, preview.hostPort),
-      {
-        concurrency: "unbounded",
-        discard: true,
-      },
-    ).pipe(Effect.timeoutOption(CLOSE_TIMEOUT));
+    yield* Effect.forEach(evicted, (port) => releaseIfUnreplaced(threadId, previews, port), {
+      concurrency: "unbounded",
+      discard: true,
+    }).pipe(Effect.timeoutOption(CLOSE_TIMEOUT));
   });
 
   return ContainerPreviews.of({

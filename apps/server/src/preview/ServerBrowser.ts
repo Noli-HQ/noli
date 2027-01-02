@@ -1415,13 +1415,21 @@ const make = Effect.gen(function* () {
       containerOwnerThreadId !== null
         ? await runPromise(ensureContainerCloseWatcher(containerOwnerThreadId))
         : null;
-    const assertContainerStillOpen = async () => {
-      if (containerOwnerThreadId === null || containerWatcher === null) return;
-      if (
-        containerWatcher.isClosed() ||
-        containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope
-      ) {
+    const closeContainerIfUnreplaced = async () => {
+      if (containerOwnerThreadId === null) return;
+      const activeWatcher = containerWatchers.get(containerOwnerThreadId);
+      if (activeWatcher === undefined || activeWatcher.isClosed()) {
         await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+      }
+    };
+    const isContainerStale = () =>
+      containerOwnerThreadId !== null &&
+      containerWatcher !== null &&
+      (containerWatcher.isClosed() ||
+        containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope);
+    const assertContainerStillOpen = async () => {
+      if (isContainerStale()) {
+        await closeContainerIfUnreplaced();
         throw new ServerBrowserPage.ServerBrowserOperationError({
           tag: "PreviewAutomationExecutionError",
           message: "Container preview closed while opening tab.",
@@ -1773,14 +1781,9 @@ const make = Effect.gen(function* () {
       await control.close().catch(Function.constVoid);
       throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
     }
-    if (
-      containerOwnerThreadId !== null &&
-      containerWatcher !== null &&
-      (containerWatcher.isClosed() ||
-        containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope)
-    ) {
+    if (isContainerStale()) {
       await control.close().catch(Function.constVoid);
-      await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+      await closeContainerIfUnreplaced();
       throw new ServerBrowserPage.ServerBrowserOperationError({
         tag: "PreviewAutomationExecutionError",
         message: "Container preview closed while opening tab.",
@@ -1805,14 +1808,9 @@ const make = Effect.gen(function* () {
               resolveContainerPreviewUrl(containerOwnerThreadId, snapshot.navStatus.url),
             )
           : snapshot.navStatus.url;
-      if (
-        containerOwnerThreadId !== null &&
-        containerWatcher !== null &&
-        (containerWatcher.isClosed() ||
-          containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope)
-      ) {
+      if (isContainerStale()) {
         dropTab(tab, true);
-        await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+        await closeContainerIfUnreplaced();
         throw new ServerBrowserPage.ServerBrowserOperationError({
           tag: "PreviewAutomationExecutionError",
           message: "Container preview closed while opening tab.",

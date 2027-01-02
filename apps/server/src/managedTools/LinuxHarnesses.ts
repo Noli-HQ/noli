@@ -129,22 +129,13 @@ export const make = Effect.fn("LinuxHarnesses.make")(function* (options: {
         if (running !== undefined) return yield* restore(Deferred.await(running));
         const flight = Deferred.makeUnsafe<void, LinuxHarnessError>();
         flights.set(tool, flight);
-        const fiber = yield* fetchNewest(harness, arch).pipe(
-          Effect.onExit((exit) =>
-            Effect.suspend(() => {
-              if (flights.get(tool) === flight) flights.delete(tool);
-              return Deferred.done(flight, exit);
-            }),
-          ),
-          Effect.forkIn(scope),
-        );
-        // If `scope` was already closed, forkIn returns an interrupted fiber without running its
-        // onExit finalizer; settle and evict `flight` immediately so waiters never hang.
-        const immediateExit = fiber.pollUnsafe();
-        if (immediateExit !== undefined) {
+        const fiber = yield* fetchNewest(harness, arch).pipe(Effect.forkIn(scope));
+        // Observer fires immediately if `scope` was already closed, and also if `scope` closes
+        // before the fiber starts, so waiters on `flight` never hang.
+        fiber.addObserver((exit) => {
           if (flights.get(tool) === flight) flights.delete(tool);
-          Deferred.doneUnsafe(flight, immediateExit);
-        }
+          Deferred.doneUnsafe(flight, exit);
+        });
         return yield* restore(Deferred.await(flight));
       }),
     );

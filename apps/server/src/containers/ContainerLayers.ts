@@ -258,61 +258,63 @@ export const layerHostForkPorts = Layer.effect(
           "noli-hf-ws",
           record.threadId,
         );
-        const inspect = yield* runtime.createAndStartWorkspaceInspectContainer({
-          threadId: record.threadId,
-          image: record.image,
-          gitdirVolume: record.gitdirVolume!,
-          hostObjectsDir,
-          worktreePath: record.worktreePath!,
-          hostGitPointerFile,
-          expectedEngineId: record.engineId,
-          containerNameOverride,
-        });
-        return yield* Effect.ensuring(
-          Effect.gen(function* () {
-            yield* broker.ensureRunning(inspect.dockerEndpoint);
-            const attached = yield* broker.attach({
-              dockerEndpoint: inspect.dockerEndpoint,
-              threadId: inspectThreadId,
-              containerId: inspect.containerId,
-              generation: record.generation,
-              bridgeUser: inspect.identity.bridgeUser,
-              harnessUser: inspect.identity.harnessUser,
-              allowedHosts: [],
-              gatewayHosts: [],
-            });
-            if (!attached.ok) return null;
-            const socket = yield* broker.openExecStream({
-              threadId: inspectThreadId,
-              user: inspect.identity.harnessUser,
-              workingDir: "/workspace",
-              env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
-              cmd: [
-                "git",
-                ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
-                "-C",
-                "/workspace",
-                "status",
-                "--porcelain=v1",
-                "-z",
-              ],
-            });
-            const result = yield* ContainerInspector.runFramedExecOnSocket({
-              socket,
-              timeoutMs: 15_000,
-            });
-            return result.exitCode === 0 ? countPorcelainZEntries(result.stdout) : null;
+        return yield* Effect.acquireUseRelease(
+          runtime.createAndStartWorkspaceInspectContainer({
+            threadId: record.threadId,
+            image: record.image,
+            gitdirVolume: record.gitdirVolume!,
+            hostObjectsDir,
+            worktreePath: record.worktreePath!,
+            hostGitPointerFile,
+            expectedEngineId: record.engineId,
+            containerNameOverride,
           }),
-          broker
-            .detach(inspectThreadId)
-            .pipe(
-              Effect.andThen(
-                runtime.stopContainer(inspect.containerId, record.engineId).pipe(Effect.ignore),
+          (inspect) =>
+            Effect.gen(function* () {
+              yield* broker.ensureRunning(inspect.dockerEndpoint);
+              const attached = yield* broker.attach({
+                dockerEndpoint: inspect.dockerEndpoint,
+                threadId: inspectThreadId,
+                containerId: inspect.containerId,
+                generation: record.generation,
+                bridgeUser: inspect.identity.bridgeUser,
+                harnessUser: inspect.identity.harnessUser,
+                allowedHosts: [],
+                gatewayHosts: [],
+              });
+              if (!attached.ok) return null;
+              const socket = yield* broker.openExecStream({
+                threadId: inspectThreadId,
+                user: inspect.identity.harnessUser,
+                workingDir: "/workspace",
+                env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
+                cmd: [
+                  "git",
+                  ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
+                  "-C",
+                  "/workspace",
+                  "status",
+                  "--porcelain=v1",
+                  "-z",
+                ],
+              });
+              const result = yield* ContainerInspector.runFramedExecOnSocket({
+                socket,
+                timeoutMs: 15_000,
+              });
+              return result.exitCode === 0 ? countPorcelainZEntries(result.stdout) : null;
+            }),
+          (inspect) =>
+            broker
+              .detach(inspectThreadId)
+              .pipe(
+                Effect.andThen(
+                  runtime.stopContainer(inspect.containerId, record.engineId).pipe(Effect.ignore),
+                ),
+                Effect.andThen(
+                  runtime.removeContainer(inspect.containerId, record.engineId).pipe(Effect.ignore),
+                ),
               ),
-              Effect.andThen(
-                runtime.removeContainer(inspect.containerId, record.engineId).pipe(Effect.ignore),
-              ),
-            ),
         );
       }).pipe(Effect.orElseSucceed(() => null));
     });
@@ -351,56 +353,58 @@ export const layerHostForkPorts = Layer.effect(
         "noli-hf-git",
         threadId,
       );
-      const inspectContainer = yield* runtime.createAndStartGitInspectContainer({
-        threadId,
-        image: record.image,
-        gitdirVolume: record.gitdirVolume,
-        hostObjectsDir,
-        expectedEngineId: record.engineId,
-        containerNameOverride,
-      });
-      const imported = yield* Effect.ensuring(
-        Effect.gen(function* () {
-          const brokerBin = yield* broker.ensureRunning(inspectContainer.dockerEndpoint);
-          const attached = yield* broker.attach({
-            dockerEndpoint: inspectContainer.dockerEndpoint,
-            threadId: execThreadId,
-            containerId: inspectContainer.containerId,
-            generation: record.generation,
-            bridgeUser: inspectContainer.identity.bridgeUser,
-            harnessUser: inspectContainer.identity.harnessUser,
-            allowedHosts: [],
-            gatewayHosts: [],
-          });
-          if (!attached.ok) {
-            return yield* new ContainerOperationError({
-              operation: "prepareHostFork",
-              detail: attached.error ?? "Failed to attach bridge to git inspection container.",
-            });
-          }
-          return yield* git.importCommits({
-            threadId,
-            execThreadId,
-            projectRootPath: record.projectRootPath,
-            brokerBin,
-            controlSocketPath: paths.controlSocketPath,
-            containerUser: inspectContainer.identity.harnessUser,
-          });
+      const imported = yield* Effect.acquireUseRelease(
+        runtime.createAndStartGitInspectContainer({
+          threadId,
+          image: record.image,
+          gitdirVolume: record.gitdirVolume,
+          hostObjectsDir,
+          expectedEngineId: record.engineId,
+          containerNameOverride,
         }),
-        broker
-          .detach(execThreadId)
-          .pipe(
-            Effect.andThen(
-              runtime
-                .stopContainer(inspectContainer.containerId, record.engineId)
-                .pipe(Effect.ignore),
+        (inspectContainer) =>
+          Effect.gen(function* () {
+            const brokerBin = yield* broker.ensureRunning(inspectContainer.dockerEndpoint);
+            const attached = yield* broker.attach({
+              dockerEndpoint: inspectContainer.dockerEndpoint,
+              threadId: execThreadId,
+              containerId: inspectContainer.containerId,
+              generation: record.generation,
+              bridgeUser: inspectContainer.identity.bridgeUser,
+              harnessUser: inspectContainer.identity.harnessUser,
+              allowedHosts: [],
+              gatewayHosts: [],
+            });
+            if (!attached.ok) {
+              return yield* new ContainerOperationError({
+                operation: "prepareHostFork",
+                detail: attached.error ?? "Failed to attach bridge to git inspection container.",
+              });
+            }
+            return yield* git.importCommits({
+              threadId,
+              execThreadId,
+              projectRootPath: record.projectRootPath,
+              brokerBin,
+              controlSocketPath: paths.controlSocketPath,
+              containerUser: inspectContainer.identity.harnessUser,
+            });
+          }),
+        (inspectContainer) =>
+          broker
+            .detach(execThreadId)
+            .pipe(
+              Effect.andThen(
+                runtime
+                  .stopContainer(inspectContainer.containerId, record.engineId)
+                  .pipe(Effect.ignore),
+              ),
+              Effect.andThen(
+                runtime
+                  .removeContainer(inspectContainer.containerId, record.engineId)
+                  .pipe(Effect.ignore),
+              ),
             ),
-            Effect.andThen(
-              runtime
-                .removeContainer(inspectContainer.containerId, record.engineId)
-                .pipe(Effect.ignore),
-            ),
-          ),
       );
       const uncommittedFiles = yield* countUncommittedFilesBestEffort(record, hostObjectsDir);
       return { commitSha: imported.importedCommit, uncommittedFiles };
@@ -417,73 +421,75 @@ export const layerHostForkPorts = Layer.effect(
         "noli-hf-chk",
         input.threadId,
       );
-      const inspectContainer = yield* runtime.createAndStartGitInspectContainer({
-        threadId: input.threadId,
-        image: record.image,
-        gitdirVolume: record.gitdirVolume,
-        hostObjectsDir,
-        expectedEngineId: record.engineId,
-        containerNameOverride,
-      });
-      const containerHead = yield* Effect.ensuring(
-        Effect.gen(function* () {
-          yield* broker.ensureRunning(inspectContainer.dockerEndpoint);
-          const attached = yield* broker.attach({
-            dockerEndpoint: inspectContainer.dockerEndpoint,
-            threadId: execThreadId,
-            containerId: inspectContainer.containerId,
-            generation: record.generation,
-            bridgeUser: inspectContainer.identity.bridgeUser,
-            harnessUser: inspectContainer.identity.harnessUser,
-            allowedHosts: [],
-            gatewayHosts: [],
-          });
-          if (!attached.ok) {
-            return yield* new ContainerOperationError({
-              operation: "forkToHost",
-              detail: attached.error ?? "Failed to attach bridge to git inspection container.",
-            });
-          }
-          const socket = yield* broker.openExecStream({
-            threadId: execThreadId,
-            user: inspectContainer.identity.harnessUser,
-            workingDir: "/tmp",
-            env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV],
-            cmd: [
-              "git",
-              ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
-              "--git-dir=/noli/gitdir",
-              "rev-parse",
-              "--verify",
-              "HEAD^{commit}",
-            ],
-          });
-          const result = yield* ContainerInspector.runFramedExecOnSocket({
-            socket,
-            timeoutMs: 15_000,
-          });
-          if (result.exitCode !== 0) {
-            return yield* new ContainerOperationError({
-              operation: "forkToHost",
-              detail: `Could not read container HEAD (${result.stderr.trim() || `exit ${result.exitCode}`}).`,
-            });
-          }
-          return result.stdout.trim();
+      const containerHead = yield* Effect.acquireUseRelease(
+        runtime.createAndStartGitInspectContainer({
+          threadId: input.threadId,
+          image: record.image,
+          gitdirVolume: record.gitdirVolume,
+          hostObjectsDir,
+          expectedEngineId: record.engineId,
+          containerNameOverride,
         }),
-        broker
-          .detach(execThreadId)
-          .pipe(
-            Effect.andThen(
-              runtime
-                .stopContainer(inspectContainer.containerId, record.engineId)
-                .pipe(Effect.ignore),
+        (inspectContainer) =>
+          Effect.gen(function* () {
+            yield* broker.ensureRunning(inspectContainer.dockerEndpoint);
+            const attached = yield* broker.attach({
+              dockerEndpoint: inspectContainer.dockerEndpoint,
+              threadId: execThreadId,
+              containerId: inspectContainer.containerId,
+              generation: record.generation,
+              bridgeUser: inspectContainer.identity.bridgeUser,
+              harnessUser: inspectContainer.identity.harnessUser,
+              allowedHosts: [],
+              gatewayHosts: [],
+            });
+            if (!attached.ok) {
+              return yield* new ContainerOperationError({
+                operation: "forkToHost",
+                detail: attached.error ?? "Failed to attach bridge to git inspection container.",
+              });
+            }
+            const socket = yield* broker.openExecStream({
+              threadId: execThreadId,
+              user: inspectContainer.identity.harnessUser,
+              workingDir: "/tmp",
+              env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV],
+              cmd: [
+                "git",
+                ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
+                "--git-dir=/noli/gitdir",
+                "rev-parse",
+                "--verify",
+                "HEAD^{commit}",
+              ],
+            });
+            const result = yield* ContainerInspector.runFramedExecOnSocket({
+              socket,
+              timeoutMs: 15_000,
+            });
+            if (result.exitCode !== 0) {
+              return yield* new ContainerOperationError({
+                operation: "forkToHost",
+                detail: `Could not read container HEAD (${result.stderr.trim() || `exit ${result.exitCode}`}).`,
+              });
+            }
+            return result.stdout.trim();
+          }),
+        (inspectContainer) =>
+          broker
+            .detach(execThreadId)
+            .pipe(
+              Effect.andThen(
+                runtime
+                  .stopContainer(inspectContainer.containerId, record.engineId)
+                  .pipe(Effect.ignore),
+              ),
+              Effect.andThen(
+                runtime
+                  .removeContainer(inspectContainer.containerId, record.engineId)
+                  .pipe(Effect.ignore),
+              ),
             ),
-            Effect.andThen(
-              runtime
-                .removeContainer(inspectContainer.containerId, record.engineId)
-                .pipe(Effect.ignore),
-            ),
-          ),
       );
       if (!SHA_PATTERN.test(containerHead)) return true;
       if (containerHead === input.commitSha) return false;

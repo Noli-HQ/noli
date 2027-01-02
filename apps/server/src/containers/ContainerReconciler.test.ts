@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
@@ -33,6 +34,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -41,16 +43,20 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import * as DockerEngine from "../docker/DockerEngine.ts";
 import type { DockerConnection } from "../docker/DockerEngine.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as LinuxHarnesses from "../managedTools/LinuxHarnesses.ts";
+import * as ManagedToolStore from "../managedTools/ManagedToolStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import migration010 from "../persistence/NoliMigrations/010_ThreadContainers.ts";
 import migration011 from "../persistence/NoliMigrations/011_ContainerThreadsM2.ts";
 import migration012 from "../persistence/NoliMigrations/012_ContainerThreadsM2A.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
 import {
   registerActiveContainerTerminal,
@@ -58,10 +64,13 @@ import {
 } from "./confinedWorktreeRegistry.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
+import * as ContainerCodexLaunch from "./ContainerCodexLaunch.ts";
 import * as ContainerEngineWatch from "./ContainerEngineWatch.ts";
+import * as ContainerExit from "./ContainerExit.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
+import * as ContainerLayers from "./ContainerLayers.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerPreviews from "./ContainerPreviews.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
@@ -77,6 +86,12 @@ interface HarnessState {
   readonly blockedHits: Map<string, ContainerStore.ContainerBlockedHitRow>;
   readonly blockedOverflowByThread: Map<string, number>;
   readonly clearHomePendingByThread: Map<string, boolean>;
+  readonly runtimeResources: Map<string, ContainerStore.ContainerRuntimeResourceRow>;
+  readonly removedRegisteredOrphans: Array<{
+    readonly containerName: string;
+    readonly role: ContainerRuntime.ContainerInspectOrphanRole;
+  }>;
+  readonly cleanupOrder: Array<string>;
   readonly deletePushedRefsCalls: Array<string>;
   readonly stopped: Array<string>;
   readonly removedContainers: Array<string>;
@@ -139,6 +154,9 @@ const makeHarness = <TExtra = never>(options?: {
     blockedHits: new Map(),
     blockedOverflowByThread: new Map(),
     clearHomePendingByThread: new Map(),
+    runtimeResources: new Map(),
+    removedRegisteredOrphans: [],
+    cleanupOrder: [],
     deletePushedRefsCalls: [],
     stopped: [],
     removedContainers: [],
@@ -431,15 +449,27 @@ const makeHarness = <TExtra = never>(options?: {
         }),
       ),
       confinedWorktreeRoots: () => new Set(),
-      registerRuntimeResource: Effect.fn("TestStore.registerRuntimeResource")(() => Effect.void),
+      registerRuntimeResource: Effect.fn("TestStore.registerRuntimeResource")((row) =>
+        Effect.sync(() => {
+          state.runtimeResources.set(`${row.engineId}:${row.kind}:${row.name}`, row);
+        }),
+      ),
       setRuntimeResourceDockerId: Effect.fn("TestStore.setRuntimeResourceDockerId")(
         () => Effect.void,
       ),
-      removeRuntimeResource: Effect.fn("TestStore.removeRuntimeResource")(() => Effect.void),
+      removeRuntimeResource: Effect.fn("TestStore.removeRuntimeResource")((input) =>
+        Effect.sync(() => {
+          state.runtimeResources.delete(`${input.engineId}:${input.kind}:${input.name}`);
+        }),
+      ),
       removeRuntimeResourceByDockerId: Effect.fn("TestStore.removeRuntimeResourceByDockerId")(
         () => Effect.void,
       ),
-      listRuntimeResources: Effect.fn("TestStore.listRuntimeResources")(() => Effect.succeed([])),
+      listRuntimeResources: Effect.fn("TestStore.listRuntimeResources")((engineId) =>
+        Effect.succeed(
+          [...state.runtimeResources.values()].filter((row) => row.engineId === engineId),
+        ),
+      ),
       isRuntimeResource: () => false,
       recordOperationIfAbsent: Effect.fn("TestStore.recordOperationIfAbsent")((input) =>
         Effect.sync(() => {
@@ -819,6 +849,19 @@ const makeHarness = <TExtra = never>(options?: {
           yield* requireEngine(expectedEngineId);
         },
       ),
+      removeRegisteredInspectOrphan: Effect.fn("TestRuntime.removeRegisteredInspectOrphan")(
+        function* (input) {
+          yield* requireEngine(input.expectedEngineId);
+          state.removedRegisteredOrphans.push({
+            containerName: input.containerName,
+            role: input.role,
+          });
+          state.cleanupOrder.push(`orphan:${input.containerName}`);
+          state.runtimeResources.delete(
+            `${state.connectedEngineId}:container:${input.containerName}`,
+          );
+        },
+      ),
       startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(
         function* (_cid, expectedEngineId) {
           yield* requireEngine(expectedEngineId);
@@ -848,6 +891,7 @@ const makeHarness = <TExtra = never>(options?: {
       }),
       removeVolumes: Effect.fn("TestRuntime.removeVolumes")(function* (vols, expectedEngineId) {
         yield* requireEngine(expectedEngineId);
+        state.cleanupOrder.push(`volumes:${vols.join(",")}`);
         state.removedVolumes.push(...vols);
       }),
       verifyContainerAbsent: Effect.fn("TestRuntime.verifyContainerAbsent")(
@@ -4071,5 +4115,117 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           });
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect(
+    "deleteThread removes leftover random-named noli-hf-* inspect containers before removing volumes",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("t-hf-orphan");
+        const otherThreadId = ThreadId.make("t-hf-other");
+        const { layer, state } = makeHarness();
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const store = yield* ContainerStore.ContainerStore;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId: ProjectId.make("p-hf-orphan"),
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-hf-orphan",
+          });
+          yield* reconciler.ensureRunning(threadId);
+
+          yield* store.registerRuntimeResource({
+            engineId: state.connectedEngineId,
+            kind: "container",
+            name: "noli-hf-git-t-hf-orphan-deadbeef",
+            role: "pool-c-inspect",
+            threadId,
+            dockerId: "cid-hf-git-1",
+            createdAt: "2026-12-01T00:00:00.000Z",
+          });
+          yield* store.registerRuntimeResource({
+            engineId: state.connectedEngineId,
+            kind: "container",
+            name: "noli-hf-ws-t-hf-orphan-cafebabe",
+            role: "workspace-inspect",
+            threadId,
+            dockerId: "cid-hf-ws-1",
+            createdAt: "2026-12-01T00:00:00.000Z",
+          });
+          yield* store.registerRuntimeResource({
+            engineId: state.connectedEngineId,
+            kind: "container",
+            name: "noli-hf-git-t-hf-other-feedface",
+            role: "pool-c-inspect",
+            threadId: otherThreadId,
+            dockerId: "cid-hf-other-1",
+            createdAt: "2026-12-01T00:00:00.000Z",
+          });
+
+          yield* reconciler.deleteThread(threadId);
+
+          expect(state.removedRegisteredOrphans).toEqual([
+            { containerName: "noli-hf-git-t-hf-orphan-deadbeef", role: "pool-c-inspect" },
+            { containerName: "noli-hf-ws-t-hf-orphan-cafebabe", role: "workspace-inspect" },
+          ]);
+          const volumesIdx = state.cleanupOrder.findIndex((step) => step.startsWith("volumes:"));
+          const gitOrphanIdx = state.cleanupOrder.indexOf(
+            "orphan:noli-hf-git-t-hf-orphan-deadbeef",
+          );
+          const wsOrphanIdx = state.cleanupOrder.indexOf("orphan:noli-hf-ws-t-hf-orphan-cafebabe");
+          expect(gitOrphanIdx).toBeGreaterThanOrEqual(0);
+          expect(wsOrphanIdx).toBeGreaterThanOrEqual(0);
+          expect(volumesIdx).toBeGreaterThan(gitOrphanIdx);
+          expect(volumesIdx).toBeGreaterThan(wsOrphanIdx);
+          expect(yield* store.listRuntimeResources(state.connectedEngineId)).toEqual([
+            expect.objectContaining({
+              name: "noli-hf-git-t-hf-other-feedface",
+              threadId: otherThreadId,
+            }),
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("ContainerLayers.layer resolves all M2 services over real test base layers", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "noli-layers-graph-" });
+        const baseLayer = Layer.mergeAll(
+          DockerEngine.layer,
+          ManagedToolStore.layer,
+          VcsProcess.layer,
+          IdAllocator.layer,
+          RuntimeLayer.layerEventSink,
+          ProjectionStore.layer,
+          ServerSettings.layerTest(),
+        ).pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+          Layer.provideMerge(ServerConfig.layerTest(tmpDir, { prefix: "noli-layers-cfg-" })),
+          Layer.provideMerge(
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer),
+          ),
+        );
+        const fullLayer = ContainerLayers.layer.pipe(Layer.provide(baseLayer));
+
+        return yield* Effect.gen(function* () {
+          const engineWatch = yield* ContainerEngineWatch.ContainerEngineWatch;
+          const hostFork = yield* ContainerHostFork.ContainerHostFork;
+          const previews = yield* ContainerPreviews.ContainerPreviews;
+          const exit = yield* ContainerExit.ContainerExit;
+          const codexLaunch = yield* ContainerCodexLaunch.ContainerCodexLaunch;
+          const linuxHarnesses = yield* LinuxHarnesses.LinuxHarnesses;
+          expect(typeof engineWatch.park).toBe("function");
+          expect(typeof hostFork.prepareHostFork).toBe("function");
+          expect(typeof previews.bind).toBe("function");
+          expect(typeof exit.classify).toBe("function");
+          expect(typeof codexLaunch.prepare).toBe("function");
+          expect(typeof linuxHarnesses.lease).toBe("function");
+        }).pipe(Effect.provide(fullLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
   );
 });

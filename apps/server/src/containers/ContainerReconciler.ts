@@ -1929,6 +1929,24 @@ const make = Effect.gen(function* () {
     const cleanupErr = yield* Effect.gen(function* () {
       yield* runtime.removeGitInspectOrphan(threadId, record.engineId);
       yield* runtime.removeWorkspaceInspectOrphan(threadId, record.engineId);
+      if (record.engineId !== null) {
+        const resources = yield* store.listRuntimeResources(record.engineId);
+        for (const resource of resources) {
+          if (
+            resource.kind !== "container" ||
+            resource.threadId !== threadId ||
+            !ContainerRuntime.isInspectOrphanRole(resource.role)
+          ) {
+            continue;
+          }
+          yield* runtime.removeRegisteredInspectOrphan({
+            threadId,
+            containerName: resource.name,
+            role: resource.role,
+            expectedEngineId: record.engineId,
+          });
+        }
+      }
       if (record.containerId !== null) {
         if (!force) {
           yield* runtime.stopContainer(record.containerId, record.engineId);
