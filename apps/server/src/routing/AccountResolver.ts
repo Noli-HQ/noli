@@ -8,6 +8,7 @@ import {
   ANY_ACCOUNT_DRIVERS,
   accountScheduleFor,
   anyAccountDriverOf,
+  isApiKeyAccountKind,
   type OrchestrationV2AccountRoute,
 } from "@noli/contracts/accountRouting";
 import {
@@ -20,6 +21,7 @@ import type { ProjectId } from "@noli/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES } from "@noli/contracts/model";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
 import { ProviderDriverKind, type ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -28,6 +30,12 @@ import * as Schema from "effect/Schema";
 import { exhaustedUsageWindow, sameModelNames } from "@noli/shared/usageLimits";
 
 import * as AccountStore from "../accounts/AccountStore.ts";
+import {
+  CHATGPT_UNSUPPORTED_REASON,
+  driverServesTarget,
+  type TurnTarget,
+  unsupportedDriverReason,
+} from "../containers/providerContainerSupport.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -72,6 +80,24 @@ export class AccountPinUnavailableError extends Schema.TaggedError<AccountPinUna
   }
 }
 
+/** The turn runs in a container, or its target is unclear, and this harness cannot run there. */
+export class AccountTargetUnsupportedError extends Schema.TaggedError<AccountTargetUnsupportedError>()(
+  "AccountTargetUnsupportedError",
+  {
+    driver: Schema.optional(ProviderDriverKind),
+    /** The harness can run there, but not on a ChatGPT sign-in. */
+    chatGpt: Schema.optional(Schema.Boolean),
+  },
+) {
+  override get message(): string {
+    const { driver } = this;
+    if (this.chatGpt === true) return CHATGPT_UNSUPPORTED_REASON;
+    return unsupportedDriverReason(
+      driver === undefined ? "This provider" : (PROVIDER_DISPLAY_NAMES[driver] ?? driver),
+    );
+  }
+}
+
 /** What the user picked for a run: "any account" when the router chose its account. */
 export const pickedSelectionOf = (run: {
   readonly modelSelection: ModelSelection;
@@ -101,6 +127,8 @@ export interface AccountResolveInput {
    * than served. Fallback selection skips such an entry; a user's own pin never sets this.
    */
   readonly refuseOutPin?: boolean | undefined;
+  /** Where the turn runs. Only accounts whose harness can run there serve it; absent means the host. */
+  readonly target?: TurnTarget | undefined;
 }
 
 export interface AccountResolution {
@@ -132,7 +160,7 @@ export class AccountResolver extends Context.Service<
       input: AccountResolveInput,
     ) => Effect.Effect<
       AccountResolution,
-      AccountRouteUnavailableError | AccountPinUnavailableError
+      AccountRouteUnavailableError | AccountPinUnavailableError | AccountTargetUnsupportedError
     >;
   }
 >()("noli/routing/AccountResolver") {}
@@ -152,6 +180,13 @@ export const make = Effect.gen(function* () {
     const kind = list.find((account) => account.id === id)?.kind;
     return kind === undefined ? {} : { accountKind: kind };
   };
+  /** How a Codex account is signed in, by its last probe or else by how it was added. */
+  const isChatGpt = (
+    account: { readonly id: AccountId; readonly kind: AccountKind },
+    providerList: ReadonlyArray<ServerProvider>,
+  ) =>
+    (providerList.find((provider) => accountIdOfInstance(provider.instanceId) === account.id)?.auth
+      .type ?? (account.kind === "codex" ? "chatgpt" : undefined)) === "chatgpt";
   const routeAny = Effect.fn("AccountResolver.routeAny")(function* (
     driver: ProviderDriverKind,
     input: AccountResolveInput,
@@ -160,8 +195,25 @@ export const make = Effect.gen(function* () {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     const coolingUntil = yield* cooldowns.read;
     const schedule = accountScheduleFor(current.accountRouting, driver);
-    const routable = yield* accounts.list;
     const providerList = yield* providers.getProviders;
+    const all = yield* accounts.list;
+    const cannotRunThere = (account: (typeof all)[number]) =>
+      accountDriverKind(account.kind) === driver &&
+      !driverServesTarget(driver, input.target, { chatGpt: isChatGpt(account, providerList) });
+    // A subscription that cannot run there still keeps the user's API keys from being billed in its
+    // place, unless they allowed that: then a key must be picked by name.
+    const keysWithheld =
+      !current.accountRouting.apiKeyFallback &&
+      all.some((account) => account.enabled && cannotRunThere(account));
+    const routable = all.filter(
+      (account) => !cannotRunThere(account) && !(keysWithheld && isApiKeyAccountKind(account.kind)),
+    );
+    if (
+      all.some(cannotRunThere) &&
+      !routable.some((account) => accountDriverKind(account.kind) === driver)
+    ) {
+      return yield* new AccountTargetUnsupportedError({ driver, chatGpt: true });
+    }
     const decision = routeAccount(
       {
         driver,
@@ -237,8 +289,30 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  /** A harness that cannot run where the turn does would be refused, or worse, start on the host. */
+  const requireTarget = Effect.fnUntraced(function* (input: AccountResolveInput) {
+    if (input.target === undefined || input.target === "host") return;
+    const { instanceId } = input.selection;
+    const accountId = accountIdOfInstance(instanceId);
+    const account =
+      accountId === undefined
+        ? undefined
+        : (yield* accounts.list).find((candidate) => candidate.id === accountId);
+    const driver =
+      (account === undefined ? undefined : accountDriverKind(account.kind)) ??
+      (yield* instances.getInstance(instanceId))?.driverKind ??
+      anyAccountDriverOf(instanceId);
+    const chatGpt = account !== undefined && isChatGpt(account, yield* providers.getProviders);
+    if (driverServesTarget(driver, input.target, { chatGpt })) return;
+    return yield* new AccountTargetUnsupportedError({
+      ...(driver === undefined ? {} : { driver }),
+      ...(driverServesTarget(driver, input.target) ? { chatGpt } : {}),
+    });
+  });
+
   return AccountResolver.of({
     resolve: Effect.fn("AccountResolver.resolve")(function* (input) {
+      yield* requireTarget(input);
       const pinnedAccountId = accountIdOfInstance(input.selection.instanceId);
       if (pinnedAccountId !== undefined) {
         const pinned = (yield* accounts.list).find((account) => account.id === pinnedAccountId);

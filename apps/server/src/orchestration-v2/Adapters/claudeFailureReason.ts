@@ -4,6 +4,8 @@ import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts/orche
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { containerFailureInText } from "../../containers/ContainerExit.ts";
+
 const decodeClaudeApiErrorEnvelope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -81,7 +83,12 @@ export function claudeFailureReason(input: {
   readonly usageLimited?: boolean;
 }): OrchestrationV2ProviderFailureReason | undefined {
   // Container engine downtime never triggers account, model, or host fallback.
-  if (input.result.includes(CONTAINER_ENGINE_UNAVAILABLE_PREFIX)) return "other";
+  if (
+    input.result.includes(CONTAINER_ENGINE_UNAVAILABLE_PREFIX) ||
+    containerFailureInText(input.result) !== undefined
+  ) {
+    return "other";
+  }
   if (input.usageLimited === true) return "usage_limit";
   const { status } = input;
   const error = claudeApiError(input.result);

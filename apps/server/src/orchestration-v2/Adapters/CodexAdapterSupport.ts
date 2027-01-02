@@ -152,6 +152,8 @@ export interface CodexAppServerClientOpenInput {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly settings: CodexSessionSettings;
   readonly environment: NodeJS.ProcessEnv;
+  /** Runs the app-server in the thread's container with this command, not the host's release. */
+  readonly container?: { readonly command: string; readonly args: ReadonlyArray<string> };
 }
 
 export interface CodexAppServerClientFactoryShape {

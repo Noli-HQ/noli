@@ -33,6 +33,12 @@ import type * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
 import { isProcessAlive } from "../serverRuntimeState.ts";
 import {
+  ELF_HEADER_BYTES,
+  isLinuxExecutable,
+  linuxHarnessArch,
+  type LinuxHarnessArch,
+} from "./linuxHarness.ts";
+import {
   downloadManagedTool,
   formatDigest,
   type ManagedToolDigest,
@@ -164,6 +170,8 @@ export class ManagedToolPackageError extends Schema.TaggedError<ManagedToolPacka
       "manifest",
       /** The executable changed while it was probed. */
       "changed",
+      /** A container harness that is not a Linux program for its CPU. */
+      "architecture",
     ]),
     archiveCode: Schema.NullOr(Schema.String),
     cause: Schema.optional(Schema.Defect()),
@@ -239,7 +247,7 @@ export interface ManagedToolInstallPlan {
   };
   /**
    * Exact `--version` output, for example `codex-cli 0.177.3`, or a pattern for tools that also
-   * print a build date or commit.
+   * print a build date or commit. A container harness is never run: its ELF header is read instead.
    */
   readonly versionOutput: string | RegExp;
 }
@@ -394,6 +402,20 @@ async function hashFile(path: string): Promise<string> {
       hash.update(chunk);
     }
     return hash.digest("hex");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function isLinuxExecutableFile(path: string, arch: LinuxHarnessArch): Promise<boolean> {
+  const handle = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const header = Buffer.alloc(ELF_HEADER_BYTES);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    return isLinuxExecutable(header.subarray(0, bytesRead), arch);
   } finally {
     await handle.close();
   }
@@ -888,10 +910,28 @@ const make = Effect.gen(function* () {
 
     const home = NodePath.join(staging, "smoke-home");
     yield* phase("verifying");
-    yield* probeVersion({ executable, home, expected: plan.versionOutput }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    );
+    const linuxArch = linuxHarnessArch(tool);
+    if (linuxArch === null) {
+      yield* probeVersion({ executable, home, expected: plan.versionOutput }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+    } else {
+      const native = yield* attempt(tool, "stage", async () => {
+        for (const file of [plan.executable, ...(plan.companions ?? [])]) {
+          const path = NodePath.join(files, ...file.split("/"));
+          if (!(await isLinuxExecutableFile(path, linuxArch))) return false;
+        }
+        return true;
+      });
+      if (!native) {
+        return yield* new ManagedToolPackageError({
+          tool,
+          reason: "architecture",
+          archiveCode: null,
+        });
+      }
+    }
     // Correct output cannot vouch for an executable that rewrote itself while it ran.
     const unchanged = yield* attempt(tool, "stage", async () => {
       const stat = await lstatOrNull(executable);

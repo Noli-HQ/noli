@@ -8,11 +8,13 @@ import {
   AuthTerminalOperateScope,
   type AuthEnvironmentScope,
 } from "@noli/contracts/auth";
+import { ThreadId } from "@noli/contracts/baseSchemas";
 import type { ManagedPolicySummary } from "@noli/contracts/managedPolicy";
 import * as NodeNet from "node:net";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
@@ -20,6 +22,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ContainerPreviews from "../containers/ContainerPreviews.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -50,8 +53,30 @@ const listen = (onConnection: (socket: NodeNet.Socket) => void) =>
       ),
   ).pipe(Effect.map(({ server }) => ({ port: (server.address() as NodeNet.AddressInfo).port })));
 
+/** Previews of a container whose broker dials the given port in place of the container's own. */
+const layerContainer = (port: number) =>
+  ContainerPreviews.layer.pipe(
+    Layer.provide(
+      Layer.succeed(
+        ContainerPreviews.ContainerPreviewBroker,
+        ContainerPreviews.ContainerPreviewBroker.of({
+          open: () =>
+            Effect.acquireRelease(
+              Effect.sync(() => ({
+                reply: { ok: true },
+                socket: NodeNet.createConnection(port, "127.0.0.1"),
+              })),
+              ({ socket }) => Effect.sync(() => socket.destroy()),
+            ),
+        }),
+      ),
+    ),
+  );
+
 /** Serves the tunnel route with real settings, auth, and session store over SQLite. */
 const serveTunnel = (options?: {
+  /** Where the container's port answers on this machine; absent when the server has no containers. */
+  readonly containerPort?: number;
   readonly enablePreviewTunnel?: boolean;
   readonly managedPolicy?: ManagedPolicySummary;
 }) =>
@@ -82,11 +107,17 @@ const serveTunnel = (options?: {
       HttpRouter.serve(PreviewTunnel.routeLayer, { disableListenLog: true }).pipe(
         Layer.provideMerge(NodeHttpServer.layerTest),
         Layer.provideMerge(PreviewTunnel.layer.pipe(Layer.provideMerge(settingsLayer))),
+        Layer.provideMerge(
+          options?.containerPort === undefined
+            ? Layer.empty
+            : layerContainer(options.containerPort),
+        ),
         Layer.provideMerge(layerAuth),
       ),
     );
     const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
     const settings = Context.get(services, ServerSettings.ServerSettingsService);
+    const previews = Context.getOption(services, ContainerPreviews.ContainerPreviews);
     const origin = new URL(
       HttpServer.formatAddress(Context.get(services, HttpServer.HttpServer).address),
     );
@@ -106,6 +137,7 @@ const serveTunnel = (options?: {
       port: Number(origin.port),
       auth,
       settings,
+      previews,
       ticketFor,
     };
   });
@@ -206,6 +238,53 @@ it.effect("closes an open tunnel when its session is revoked", () =>
     yield* Effect.promise(() => new Promise((resolve) => client.once("open", resolve)));
     const clientClosed = new Promise((resolve) => client.once("close", resolve));
     yield* tunnel.auth.revokeSession(sessionId);
+    yield* Effect.promise(() => Promise.all([clientClosed, upstreamClosed.promise]));
+  }),
+);
+
+it.effect("never dials this machine for a container's port", () =>
+  Effect.gen(function* () {
+    let dialled = 0;
+    const listed = yield* listen((socket) => {
+      dialled++;
+      socket.destroy();
+    });
+    const tunnel = yield* serveTunnel();
+    for (const query of [
+      `threadId=thread-1&port=${listed.port}`,
+      `threadId=&port=${listed.port}`,
+    ]) {
+      const { ticket } = yield* tunnel.ticketFor();
+      const client = yield* openTunnel(
+        `${tunnel.origin}/api/preview/tunnel?${query}&wsTicket=${ticket}`,
+      );
+      const { status } = yield* refusal(client);
+      expect(status).toBe(query.startsWith("threadId=&") ? 400 : 404);
+    }
+    expect(dialled).toBe(0);
+  }),
+);
+
+it.effect("carries a container's port, and closes with the container", () =>
+  Effect.gen(function* () {
+    const upstreamClosed = Promise.withResolvers<void>();
+    const container = yield* listen((socket) => {
+      socket.write("container");
+      socket.on("close", () => upstreamClosed.resolve());
+    });
+    const tunnel = yield* serveTunnel({ containerPort: container.port });
+    const { ticket } = yield* tunnel.ticketFor();
+    // The container's own 3000, whatever this machine has there.
+    const client = yield* openTunnel(
+      `${tunnel.origin}/api/preview/tunnel?threadId=thread-1&port=3000&wsTicket=${ticket}`,
+    );
+    const first = yield* Effect.promise(
+      () => new Promise<string>((resolve) => client.once("message", (data) => resolve(`${data}`))),
+    );
+    expect(first).toBe("container");
+    const clientClosed = new Promise((resolve) => client.once("close", resolve));
+    const previews = Option.getOrThrow(tunnel.previews);
+    yield* previews.closeThread(ThreadId.make("thread-1"));
     yield* Effect.promise(() => Promise.all([clientClosed, upstreamClosed.promise]));
   }),
 );

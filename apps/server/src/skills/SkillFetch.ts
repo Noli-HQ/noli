@@ -14,7 +14,7 @@ import * as NodeNet from "node:net";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { isGloballyRoutable } from "../mcp/McpWebhookTransport.ts";
+import { isGloballyRoutable } from "@noli/shared/publicAddress";
 
 const MAX_REDIRECTS = 5;
 const CONNECT_TIMEOUT_MS = 10_000;

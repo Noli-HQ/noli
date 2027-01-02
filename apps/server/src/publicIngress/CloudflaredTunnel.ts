@@ -35,7 +35,7 @@ import {
   ManagedToolRecordError,
   ManagedToolStore,
 } from "../managedTools/ManagedToolStore.ts";
-import { isGloballyRoutable } from "../mcp/McpWebhookTransport.ts";
+import { isGloballyRoutable } from "@noli/shared/publicAddress";
 import { isProcessAlive } from "../serverRuntimeState.ts";
 
 export const CLOUDFLARED_TOKEN_SECRET = "friends-cloudflared-token";

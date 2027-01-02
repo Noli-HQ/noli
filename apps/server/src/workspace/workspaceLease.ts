@@ -14,7 +14,7 @@ const EXCLUSIVE = Number.MAX_SAFE_INTEGER;
 
 // Resolve symlinks on the nearest existing ancestor so symlinked parents and
 // removed-then-recreated checkouts share one semaphore key across callers.
-const canonicalizeLeaseKey = async (cwd: string) => {
+export const canonicalWorkspacePath = async (cwd: string) => {
   let candidate = cwd;
   const missingSuffix: Array<string> = [];
   let links = 0;
@@ -57,7 +57,7 @@ const leaseKey = (cwd: string) =>
   Effect.promise(() => {
     const pending = pendingKeys.get(cwd);
     if (pending) return pending;
-    const key = canonicalizeLeaseKey(cwd).finally(() => pendingKeys.delete(cwd));
+    const key = canonicalWorkspacePath(cwd).finally(() => pendingKeys.delete(cwd));
     pendingKeys.set(cwd, key);
     return key;
   });

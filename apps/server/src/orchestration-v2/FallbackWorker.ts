@@ -23,10 +23,13 @@ import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as ContainerExit from "../containers/ContainerExit.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AccountCooldowns from "../routing/AccountCooldowns.ts";
 import * as AccountResolver from "../routing/AccountResolver.ts";
@@ -105,6 +108,8 @@ export const layer = Layer.effectDiscard(
     const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
     const roleThreads = yield* RoleThreads.RoleThreads;
     const scheduler = yield* Scheduler.Scheduler;
+    const containerTargets = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+    const containerExits = yield* Effect.serviceOption(ContainerExit.ContainerExit);
     // Threads whose failed run waits on background work or on another try.
     const waiting = new Map<
       ThreadId,
@@ -197,6 +202,23 @@ export const layer = Layer.effectDiscard(
       if (retryAtMs !== undefined && retryAtMs > DateTime.toEpochMillis(yield* DateTime.now))
         return null;
       const failure = latestRootProviderFailure(source.run, detail.turnItems);
+      const runsIn = Option.isNone(containerTargets)
+        ? head.thread.executionTarget
+        : (yield* containerTargets.value.resolveThread(threadId)).target;
+      // A limit, a sign-in or an overload is the provider's word. A lost connection may be the
+      // container's: another account would fail in it the same way.
+      if (
+        runsIn !== undefined &&
+        runsIn !== "host" &&
+        (ContainerExit.containerFailureInText(failure?.message) !== undefined ||
+          (source.reason === "transient" &&
+            Option.isSome(containerExits) &&
+            (yield* containerExits.value.classify({ threadId })) !== null))
+      ) {
+        waiting.delete(threadId);
+        if (standing !== null) yield* record(head.thread, null);
+        return failed.id;
+      }
       // An API key out of credit moves as a usage limit does, but shows no limit banner.
       const limitBanner = failure?.class === "usage_limit";
       const accepted = standing?.runId === source.run.id && standing.status === "accepted";
@@ -226,8 +248,10 @@ export const layer = Layer.effectDiscard(
               excludeAccountIds: excludeInstanceIds.flatMap(
                 (instanceId) => accountIdOfInstance(instanceId) ?? [],
               ),
-              // A chain entry pinned to an account that cannot serve the model is skipped.
+              // A chain entry pinned to an account that cannot serve the model is skipped, and so is
+              // one whose harness cannot run where this thread does.
               refuseOutPin: true,
+              ...(runsIn === undefined ? {} : { target: runsIn }),
               // The router keeps the accepted account while it can serve, under any schedule.
               ...(accepted && standing !== null ? { lastInstanceId: standing.to.instanceId } : {}),
             })

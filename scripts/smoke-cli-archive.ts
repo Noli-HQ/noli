@@ -100,15 +100,27 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   const contentDir = path.join(scratch, root);
   const executable = path.join(contentDir, platform === "win32" ? "noli.exe" : "noli");
   const meshHelper = path.join(contentDir, platform === "win32" ? "noli-mesh.exe" : "noli-mesh");
+  const containerBinaries = [
+    platform === "win32" ? "noli-container-broker.exe" : "noli-container-broker",
+    "noli-bridge-linux-arm64",
+    "noli-bridge-linux-amd64",
+  ].map((name) => path.join(contentDir, name));
   const installer = path.join(contentDir, "install.sh");
   const bundledLibatomic = path.join(contentDir, "lib/libatomic.so.1");
   for (const required of [
     executable,
     meshHelper,
+    ...containerBinaries,
     path.join(contentDir, "LICENSE"),
     path.join(contentDir, "NOTICE"),
     path.join(contentDir, "mesh/LICENSE"),
     path.join(contentDir, "mesh/notices"),
+    ...(platform === "win32"
+      ? [path.join(contentDir, "mesh/container-broker.txt")]
+      : [
+          path.join(contentDir, "mesh/container-broker/LICENSE"),
+          path.join(contentDir, "mesh/container-broker/notices"),
+        ]),
     path.join(contentDir, "client/index.html"),
     path.join(contentDir, "client/.vite/manifest.json"),
     ...(platform === "linux" ? [bundledLibatomic, `${bundledLibatomic}.LICENSE`] : []),
@@ -122,7 +134,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     }
   }
   if (platform !== "win32") {
-    for (const required of [meshHelper, installer]) {
+    for (const required of [meshHelper, ...containerBinaries, installer]) {
       if (((yield* fs.stat(required)).mode & 0o111) === 0) {
         return yield* new CliArchiveSmokeError({
           step: "checking the archive layout",

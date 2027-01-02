@@ -37,7 +37,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as FleetDatabase from "../fleet/FleetDatabase.ts";
-import { isGloballyRoutable } from "../mcp/McpWebhookTransport.ts";
+import { isGloballyRoutable } from "@noli/shared/publicAddress";
 import { sharedEntry, sharedHistory, sharedItem } from "./timeline.ts";
 import { initialAndChanges, failure, unavailable, Join } from "./FriendStore.ts";
 

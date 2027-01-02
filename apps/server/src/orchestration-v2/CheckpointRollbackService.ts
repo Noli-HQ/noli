@@ -22,6 +22,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as ServerSettings from "../serverSettings.ts";
@@ -138,6 +139,24 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const checkpoints = yield* CheckpointServiceV2;
     const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
+    const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
+    const recreateCheckout = Effect.fn("CheckpointRollbackService.recreateCheckout")(
+      function* (checkout: {
+        readonly cwd: string;
+        readonly worktreePath: string;
+        readonly branch: string;
+      }) {
+        const { cwd, worktreePath, branch } = checkout;
+        // A fork of a container's work comes back without the files nobody released yet.
+        if (Option.isSome(hostForks) && (yield* hostForks.value.recreateWorktree(checkout))) return;
+        yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath, branch });
+        yield* gitWorkflow.createWorktree(
+          { cwd, refName: branch, path: worktreePath },
+          // The restore that follows needs index.lock.
+          { refreshIndexBeforeReturning: true },
+        );
+      },
+    );
     const eventSink = yield* EventSinkV2;
     const ids = yield* IdAllocator.IdAllocatorV2;
     const projections = yield* ProjectionStoreV2;
@@ -327,21 +346,11 @@ export const layer: Layer.Layer<
           branch,
           projectCommands: TaskFolders.projectCommandsForLink(context.thread.linkOrigin),
           recreate: (checkout) =>
-            gitWorkflow
-              .pruneWorktrees({
-                cwd: checkout.repositoryPath,
-                path: checkout.worktreePath,
-                branch,
-              })
-              .pipe(
-                Effect.andThen(
-                  gitWorkflow.createWorktree(
-                    { cwd: checkout.repositoryPath, refName: branch, path: checkout.worktreePath },
-                    // The restore that follows needs index.lock.
-                    { refreshIndexBeforeReturning: true },
-                  ),
-                ),
-              ),
+            recreateCheckout({
+              cwd: checkout.repositoryPath,
+              worktreePath: checkout.worktreePath,
+              branch,
+            }),
         });
       } else if (worktreePath != null && branch != null) {
         // Recreated only where the server would have made it, as turn start does.
@@ -357,16 +366,11 @@ export const layer: Layer.Layer<
           yield* ensureProviderCanOpen;
           const project = yield* projects.get(context.thread.projectId);
           if (Option.isSome(project)) {
-            const recreate = gitWorkflow
-              .pruneWorktrees({ cwd: project.value.workspaceRoot, path: worktreePath, branch })
-              .pipe(
-                Effect.andThen(
-                  gitWorkflow.createWorktree(
-                    { cwd: project.value.workspaceRoot, refName: branch, path: worktreePath },
-                    { refreshIndexBeforeReturning: true },
-                  ),
-                ),
-              );
+            const recreate = recreateCheckout({
+              cwd: project.value.workspaceRoot,
+              worktreePath,
+              branch,
+            });
             if (leftover) {
               if (!(yield* isolated)) return yield* sharedWorkspace();
               yield* Effect.uninterruptible(

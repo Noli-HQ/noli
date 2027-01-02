@@ -15,6 +15,7 @@ import { withAnyAccountProviders } from "./anyAccountProviders.ts";
 
 const signedIn = AccountId.make("00000000-0000-4000-8000-000000000001");
 const signedOut = AccountId.make("00000000-0000-4000-8000-000000000002");
+const keyed = AccountId.make("00000000-0000-4000-8000-000000000003");
 const codex = ProviderDriverKind.make("codex");
 
 const account = (id: AccountId, state: AccountRecord["state"], order: number): AccountRecord => ({
@@ -47,17 +48,23 @@ const snapshot = (id: AccountId) =>
 
 const providers = [snapshot(signedIn), snapshot(signedOut)];
 
-const layer = AccountResolver.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      AccountResolverTestkit.layerAccounts(
-        [account(signedOut, "needs_sign_in", 0), account(signedIn, "ready", 1)],
-        providers,
+const layerWith = (
+  accounts: ReadonlyArray<AccountRecord>,
+  snapshots: ReadonlyArray<ServerProvider>,
+  settings: Parameters<typeof ServerSettings.layerTest>[0] = {},
+) =>
+  Layer.fresh(AccountResolver.layer).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        AccountResolverTestkit.layerAccounts(accounts, snapshots),
+        ServerSettings.layerTest(settings),
+        ProviderInstanceRegistry.layerEmpty,
       ),
-      ServerSettings.layerTest({}),
-      ProviderInstanceRegistry.layerEmpty,
     ),
-  ),
+  );
+const layer = layerWith(
+  [account(signedOut, "needs_sign_in", 0), account(signedIn, "ready", 1)],
+  providers,
 );
 
 it.layer(layer)("AccountResolver", (it) => {
@@ -90,6 +97,76 @@ it.layer(layer)("AccountResolver", (it) => {
       });
       expect(resolved).toEqual({ selection });
     }),
+  );
+
+  it.effect.each([
+    ["claudeAgent", "container", false],
+    // Both Codex accounts here are ChatGPT sign-ins.
+    ["codex", "container", true],
+    ["opencode", "container", true],
+    ["antigravity", "container", true],
+    ["codex", "unknown", true],
+    ["opencode", "host", false],
+  ] as const)("a %s turn in a %s target is refused: %s", ([driver, target, refused]) =>
+    Effect.gen(function* () {
+      const resolution = yield* (yield* AccountResolver.AccountResolver)
+        .resolve({
+          selection: { instanceId: ProviderInstanceId.make(driver), model: "gpt-5" },
+          projectId: null,
+          target,
+        })
+        .pipe(Effect.result);
+      // An account that is missing here fails too, but never for where the turn runs.
+      expect(
+        resolution._tag === "Failure" &&
+          resolution.failure._tag === "AccountTargetUnsupportedError",
+      ).toBe(refused);
+    }),
+  );
+
+  it.effect.each([
+    { apiKeyFallback: true, pick: "codex", served: true },
+    // The user's keys are never billed in a subscription's place without their say.
+    { apiKeyFallback: false, pick: "codex", served: false },
+    { apiKeyFallback: false, pick: accountInstanceId(keyed), served: true },
+    { apiKeyFallback: true, pick: accountInstanceId(signedIn), served: false },
+  ])(
+    "a container turn on $pick runs on the API key, never on ChatGPT (fallback $apiKeyFallback)",
+    ({ apiKeyFallback, pick, served }) =>
+      Effect.gen(function* () {
+        const resolver = yield* AccountResolver.AccountResolver;
+        const selection = { instanceId: ProviderInstanceId.make(pick), model: "gpt-5" };
+        const contained = yield* resolver
+          .resolve({ selection, projectId: null, target: "container" })
+          .pipe(Effect.result);
+        if (served) {
+          expect(contained).toMatchObject({
+            _tag: "Success",
+            success: { selection: { instanceId: accountInstanceId(keyed) } },
+          });
+        } else {
+          expect(contained).toMatchObject({
+            _tag: "Failure",
+            failure: { _tag: "AccountTargetUnsupportedError", chatGpt: true },
+          });
+        }
+        // On the host nothing changes: the subscription leads.
+        const host = yield* resolver.resolve({ selection, projectId: null });
+        expect(host.selection.instanceId).toBe(
+          pick === accountInstanceId(keyed) ? pick : accountInstanceId(signedIn),
+        );
+      }).pipe(
+        Effect.provide(
+          layerWith(
+            [
+              account(signedIn, "ready", 0),
+              { ...account(keyed, "ready", 1), kind: "codex-api-key" },
+            ],
+            [snapshot(signedIn), snapshot(keyed)],
+            { accountRouting: { apiKeyFallback } },
+          ),
+        ),
+      ),
   );
 
   it.effect("treats an excluded account as cooling, before any cooldown is recorded", () =>

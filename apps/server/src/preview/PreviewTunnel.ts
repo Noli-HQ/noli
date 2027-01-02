@@ -1,8 +1,10 @@
 // Carries a remote desktop's preview traffic to this machine's loopback ports, one TCP
 // connection per WebSocket. Raw bytes, so pages keep their own origin, HMR sockets and TLS.
+// With a thread id it reaches a port in that thread's container, and never one of this machine's.
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import { AuthTerminalOperateScope } from "@noli/contracts/auth";
+import { ThreadId } from "@noli/contracts/baseSchemas";
 import { allowsPreviewTunnel } from "@noli/contracts/managedPolicy";
 import type * as NodeNet from "node:net";
 import * as Context from "effect/Context";
@@ -19,6 +21,7 @@ import type * as Socket from "effect/socket/Socket";
 
 import { authenticateMediaRequest } from "../auth/http.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as ContainerPreviews from "../containers/ContainerPreviews.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 
@@ -32,6 +35,7 @@ export const PREVIEW_TUNNEL_PORT_REFUSED_HEADER = "x-noli-tunnel-port-refused";
 export const PREVIEW_TUNNEL_DISABLED_HEADER = "x-noli-tunnel-disabled";
 
 const CONNECT_TIMEOUT = "5 seconds";
+const MAX_THREAD_ID_LENGTH = 512;
 
 export class PreviewTunnelPortRefusedError extends Schema.TaggedError<PreviewTunnelPortRefusedError>()(
   "PreviewTunnelPortRefusedError",
@@ -60,28 +64,49 @@ export class PreviewTunnelConnectError extends Schema.TaggedError<PreviewTunnelC
   }
 }
 
+/** Too many tunnels are open. Unlike a dead port, the same request can work in a moment. */
+export class PreviewTunnelBusyError extends Schema.TaggedError<PreviewTunnelBusyError>()(
+  "PreviewTunnelBusyError",
+  { port: Schema.Number, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "Too many preview tunnels are open.";
+  }
+}
+
 export class PreviewTunnel extends Context.Service<
   PreviewTunnel,
   {
-    /** Connects to a loopback port. `servedPort` is the port the request arrived on. */
+    /**
+     * Connects to a loopback port, or to a port in `threadId`'s container. `servedPort` is the port
+     * the request arrived on.
+     */
     readonly connect: (input: {
       readonly port: number;
       readonly servedPort: number | undefined;
+      readonly threadId?: ThreadId | undefined;
     }) => Effect.Effect<
       { readonly reader: Socket.Reader; readonly writer: Socket.Writer },
-      PreviewTunnelDisabledError | PreviewTunnelPortRefusedError | PreviewTunnelConnectError,
+      | PreviewTunnelDisabledError
+      | PreviewTunnelPortRefusedError
+      | PreviewTunnelConnectError
+      | PreviewTunnelBusyError,
       Scope.Scope
     >;
     /**
      * Subscribes now, before `connect` reads the setting, so a switch-off during dialling isn't
-     * missed. The returned effect completes once the tunnel is switched off.
+     * missed. The returned effect completes once the tunnel is switched off, or the thread's
+     * container closes.
      */
-    readonly watchTurnedOff: Effect.Effect<Effect.Effect<void>, never, Scope.Scope>;
+    readonly watchTurnedOff: (
+      threadId?: ThreadId,
+    ) => Effect.Effect<Effect.Effect<void>, never, Scope.Scope>;
   }
 >()("noli/preview/PreviewTunnel") {}
 
 const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettingsService;
+  const containerPreviews = yield* Effect.serviceOption(ContainerPreviews.ContainerPreviews);
   const managedPolicy = serverSettings.managedPolicy;
   const allowedBy = (settings: { readonly enablePreviewTunnel: boolean }) =>
     allowsPreviewTunnel({ settings, managedPolicy });
@@ -90,7 +115,7 @@ const make = Effect.gen(function* () {
     Effect.map(allowedBy),
     Effect.orElseSucceed(() => false),
   );
-  const watchTurnedOff = serverSettings.subscribeChanges.pipe(
+  const watchSetting = serverSettings.subscribeChanges.pipe(
     Effect.map((changes) =>
       changes.pipe(
         Stream.filter((settings) => !allowedBy(settings)),
@@ -101,15 +126,44 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  const watchTurnedOff: PreviewTunnel["Service"]["watchTurnedOff"] = (threadId) =>
+    threadId === undefined || Option.isNone(containerPreviews)
+      ? watchSetting
+      : Effect.zipWith(
+          watchSetting,
+          containerPreviews.value.watchClosed(threadId),
+          (turnedOff, closed) => Effect.raceFirst(turnedOff, closed),
+        );
+
+  const dialContainer = Effect.fnUntraced(function* (threadId: ThreadId, port: number) {
+    if (Option.isNone(containerPreviews)) {
+      return yield* new PreviewTunnelConnectError({
+        port,
+        cause: new Error("This server runs no containers."),
+      });
+    }
+    return yield* containerPreviews.value
+      .dial({ threadId, port })
+      .pipe(
+        Effect.mapError((cause) =>
+          cause.code === "stream_limit_exceeded"
+            ? new PreviewTunnelBusyError({ port, cause })
+            : new PreviewTunnelConnectError({ port, cause }),
+        ),
+      );
+  });
+
   const dial = Effect.fnUntraced(function* (host: string, port: number) {
     const socket = yield* NodeSocket.makeNet({ host, port, openTimeout: CONNECT_TIMEOUT });
     return { reader: yield* socket.reader, writer: yield* socket.writer };
   });
 
   const connect: PreviewTunnel["Service"]["connect"] = Effect.fn("PreviewTunnel.connect")(
-    function* ({ port, servedPort }) {
+    function* ({ port, servedPort, threadId }) {
       yield* Effect.annotateCurrentSpan({ port });
       if (!(yield* enabled)) return yield* new PreviewTunnelDisabledError();
+      // Decided before any loopback dial, so a container's port never falls back to this machine.
+      if (threadId !== undefined) return yield* dialContainer(threadId, port);
       // Tunnelling to this server would hand the page an unauthenticated loopback client.
       if (port === servedPort) {
         return yield* new PreviewTunnelPortRefusedError({ port });
@@ -160,8 +214,12 @@ const pump =
 const handler = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const url = requestUrl(request);
-  const port = Number(Option.getOrUndefined(url)?.searchParams.get("port") ?? Number.NaN);
+  const query = Option.getOrUndefined(url)?.searchParams;
+  const port = Number(query?.get("port") ?? Number.NaN);
+  const thread = query?.get("threadId");
   if (
+    thread === "" ||
+    (thread != null && thread.length > MAX_THREAD_ID_LENGTH) ||
     request.headers.upgrade?.toLowerCase() !== "websocket" ||
     !Number.isInteger(port) ||
     port < 1 ||
@@ -169,15 +227,16 @@ const handler = Effect.gen(function* () {
   ) {
     return HttpServerResponse.text("Bad Request", { status: 400 });
   }
+  const threadId = thread == null ? undefined : ThreadId.make(thread);
   const session = yield* authenticateMediaRequest(AuthTerminalOperateScope);
   const sessions = yield* SessionStore.SessionStore;
   const tunnel = yield* PreviewTunnel;
   const connection = NodeHttpServerRequest.toIncomingMessage(request).socket;
   const servedPort = connection.localPort;
   return yield* Effect.gen(function* () {
-    const turnedOff = yield* tunnel.watchTurnedOff;
+    const turnedOff = yield* tunnel.watchTurnedOff(threadId);
     // Dialled before the upgrade so a dead port fails the handshake instead of an open socket.
-    const upstream = yield* tunnel.connect({ port, servedPort });
+    const upstream = yield* tunnel.connect({ port, servedPort, threadId });
     const client = yield* request.upgrade;
     const clientReader = yield* client.reader;
     const clientWriter = yield* client.writer;
@@ -211,6 +270,8 @@ const handler = Effect.gen(function* () {
         Effect.succeed(
           HttpServerResponse.text(error.message, { status: 404, headers: PORT_REFUSED_HEADERS }),
         ),
+      PreviewTunnelBusyError: (error) =>
+        Effect.succeed(HttpServerResponse.text(error.message, { status: 429 })),
     }),
   );
 });

@@ -9,6 +9,7 @@ import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { DesktopPortForward, DesktopPreviewTunnelAccessRequest } from "@noli/contracts/ipc";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as NetService from "@noli/shared/Net";
+import { resolvePublicAddress } from "@noli/shared/publicAddress";
 import type * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -27,6 +28,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Socket from "effect/socket/Socket";
 
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL } from "../ipc/channels.ts";
 
@@ -36,6 +38,8 @@ const MAX_FORWARD_CONNECTIONS = 64;
 const CONNECT_TIMEOUT = "10 seconds";
 const OWNER_LOOKUP_TIMEOUT = "5 seconds";
 const EPHEMERAL_BIND_ATTEMPTS = 8;
+/** One listener per previewed container; a partition of its own keeps its cookies apart. */
+const MAX_CONTAINER_LISTENERS = 32;
 
 const REPLY_SUCCEEDED = 0;
 const REPLY_FAILURE = 1;
@@ -76,7 +80,22 @@ const sendUnspecifiedToLocalhost = (
   callback({ redirectURL: url.toString() });
 };
 
-type SocksRequest = { readonly port: number } | { readonly refusal: number };
+type SocksRequest =
+  | {
+      /** A lowercase name without its trailing dot, or an address. */
+      readonly host: string;
+      readonly port: number;
+      readonly loopback: boolean;
+      /** What the client sent along with the request instead of after the answer. */
+      readonly rest: Buffer;
+    }
+  | { readonly refusal: number };
+
+/** The container a partition shows, and the one name its pages are served at. */
+export interface TunnelledContainer {
+  readonly threadId: string;
+  readonly host: string;
+}
 
 /** Undefined until the whole request has arrived. */
 const parseConnect = (data: Buffer): SocksRequest | undefined => {
@@ -87,14 +106,24 @@ const parseConnect = (data: Buffer): SocksRequest | undefined => {
   if (hostLength < 0) return { refusal: REPLY_ADDRESS_NOT_SUPPORTED };
   if (data.length < 4 + hostLength + 2) return undefined;
   if (data[0] !== 5 || data[1] !== 1) return { refusal: REPLY_COMMAND_NOT_SUPPORTED };
-  const host = data.subarray(4, 4 + hostLength);
-  const loopback =
+  const bytes = data.subarray(4, 4 + hostLength);
+  const destination = {
+    port: data.readUInt16BE(4 + hostLength),
+    rest: data.subarray(4 + hostLength + 2),
+  };
+  if (addressType === 3) {
+    const host = bytes.subarray(1).toString("latin1").toLowerCase().replace(/\.$/, "");
+    return { ...destination, host, loopback: isLoopbackName(host) };
+  }
+  const address =
     addressType === 1
-      ? NetAddress.isLoopback(NetAddress.ipv4FromBytesUnsafe(host))
-      : addressType === 4
-        ? NetAddress.isLoopback(NetAddress.ipv6FromBytesUnsafe(host))
-        : isLoopbackName(host.subarray(1).toString("latin1").toLowerCase());
-  return loopback ? { port: data.readUInt16BE(4 + hostLength) } : { refusal: REPLY_NOT_ALLOWED };
+      ? NetAddress.ipv4FromBytesUnsafe(bytes)
+      : NetAddress.ipv6FromBytesUnsafe(bytes);
+  return {
+    ...destination,
+    host: NetAddress.formatIp(address),
+    loopback: NetAddress.isLoopback(address),
+  };
 };
 
 /** Answers the greeting and reads the CONNECT; undefined when the client offers no usable auth. */
@@ -144,9 +173,11 @@ const PORT_REFUSED_HEADER = "x-noli-tunnel-port-refused";
 const dialDestination = Effect.fn("LoopbackTunnel.dialDestination")(function* (
   tunnelUrl: string,
   port: number,
-  onPortRefused?: () => void,
+  options: { readonly onPortRefused?: () => void; readonly containerThreadId?: string } = {},
 ) {
-  if (isTunnelEndpoint(tunnelUrl, port)) {
+  const { onPortRefused, containerThreadId } = options;
+  // A container's port is never this machine's, even where the numbers are the same.
+  if (containerThreadId === undefined && isTunnelEndpoint(tunnelUrl, port)) {
     const endpoint = yield* NodeSocket.makeNet({
       ...tunnelEndpoint(tunnelUrl),
       openTimeout: CONNECT_TIMEOUT,
@@ -155,6 +186,7 @@ const dialDestination = Effect.fn("LoopbackTunnel.dialDestination")(function* (
   }
   const url = new URL(tunnelUrl);
   url.searchParams.set("port", String(port));
+  if (containerThreadId !== undefined) url.searchParams.set("threadId", containerThreadId);
   const tunnel = yield* Effect.acquireRelease(
     Effect.sync(() => {
       // Closing before the handshake finishes emits an error after Socket's listeners are gone.
@@ -303,7 +335,18 @@ export class LoopbackTunnel extends Context.Service<
       readonly environmentId: string;
       readonly session: Electron.Session;
       readonly tunnelled: boolean;
+      /**
+       * Confines the session to this container and the public web: nothing of this machine, its
+       * network or its environment answers. Give it before the partition has a page. `tunnelled`
+       * must be true: on the container's own machine pages load directly.
+       */
+      readonly container?: TunnelledContainer | undefined;
     }) => Effect.Effect<void, LoopbackTunnelRouteError>;
+    /** Ends a container's listener and every connection through it. Its pages then fail closed. */
+    readonly closeContainer: (input: {
+      readonly environmentId: string;
+      readonly threadId: string;
+    }) => Effect.Effect<void>;
     readonly resolveAccess: (input: {
       readonly requestId: string;
       readonly url: string | null;
@@ -332,6 +375,7 @@ export class LoopbackTunnel extends Context.Service<
 >()("@noli/desktop/preview/LoopbackTunnel") {}
 
 const make = Effect.gen(function* () {
+  const electronApp = yield* ElectronApp.ElectronApp;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const fileSystem = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
@@ -350,9 +394,24 @@ const make = Effect.gen(function* () {
     (forwards: ReadonlyArray<DesktopPortForward>) => Effect.Effect<void>
   >();
   const pending = new Map<string, Deferred.Deferred<string | null>>();
-  const listenerPorts = new Map<string, number>();
-  const routed = new WeakSet<Electron.Session>();
+  const listeners = new Map<string, { readonly port: number; readonly scope: Scope.Closeable }>();
+  const containerListeners = new Set<string>();
+  /** The listener each session's loopback traffic goes to. */
+  const routed = new WeakMap<Electron.Session, string>();
+  /** Sessions of a container's pages, which must not get around their proxy. */
+  const confined = new WeakSet<Electron.Session>();
   let requestCount = 0;
+
+  // WebRTC sends UDP, which no SOCKS listener here carries. The policy is each page's own, popups
+  // included, and a page gets its session before it loads anything.
+  yield* electronApp.on(
+    "web-contents-created",
+    (_event: Electron.Event, contents: Electron.WebContents) => {
+      if (confined.has(contents.session)) {
+        contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      }
+    },
+  );
 
   // The renderer owns environment credentials and the selected route, so it is asked per
   // connection; it decides how long a ticket is reused.
@@ -426,8 +485,47 @@ const make = Effect.gen(function* () {
       : yield* isOwnMacConnection(client, listener);
   });
 
+  /** A loopback port of the environment, or of one of its containers under that one's own name. */
+  const dialEnvironment = Effect.fn("LoopbackTunnel.dialEnvironment")(function* (
+    environmentId: string,
+    request: { readonly port: number; readonly loopback: boolean },
+    container: TunnelledContainer | undefined,
+  ) {
+    if (!request.loopback) return yield* Effect.fail("refused" as const);
+    const tunnelUrl = yield* requestAccess(environmentId);
+    if (tunnelUrl === null) return yield* Effect.fail("unreachable" as const);
+    return yield* dialDestination(
+      tunnelUrl,
+      request.port,
+      container === undefined ? {} : { containerThreadId: container.threadId },
+    ).pipe(Effect.mapError(() => "unreachable" as const));
+  });
+
+  /**
+   * The rest of the web, for a container's page: every address must be public, and the one that was
+   * checked is the one dialled. This machine's own ports, its network and its tailnet are not.
+   */
+  const dialPublic = Effect.fn("LoopbackTunnel.dialPublic")(function* (request: {
+    readonly host: string;
+    readonly port: number;
+  }) {
+    const address = yield* Effect.tryPromise({
+      try: () => resolvePublicAddress(request.host),
+      catch: () => "unreachable" as const,
+    });
+    if (address === null) return yield* Effect.fail("refused" as const);
+    return yield* Effect.gen(function* () {
+      const socket = yield* NodeSocket.makeNet({
+        host: address,
+        port: request.port,
+        openTimeout: CONNECT_TIMEOUT,
+      });
+      return { pull: yield* Socket.readerBytes(socket), writer: yield* socket.writer };
+    }).pipe(Effect.mapError(() => "unreachable" as const));
+  });
+
   /** Serves one SOCKS connection; never falls back to a direct local connection. */
-  const serve = (environmentId: string) =>
+  const serve = (environmentId: string, container: TunnelledContainer | undefined) =>
     Effect.fn("LoopbackTunnel.serve")(
       function* (socket: Socket.Socket) {
         const pull = yield* Socket.readerBytes(socket);
@@ -437,14 +535,21 @@ const make = Effect.gen(function* () {
         const request = yield* readSocksRequest(pull, writer);
         if (request === undefined) return;
         if ("refusal" in request) return yield* writer.write(socksReply(request.refusal));
-        const tunnelUrl = yield* requestAccess(environmentId);
-        if (tunnelUrl === null) return yield* writer.write(socksReply(REPLY_FAILURE));
-        const destination = yield* dialDestination(tunnelUrl, request.port).pipe(Effect.option);
-        if (Option.isNone(destination)) return yield* writer.write(socksReply(REPLY_FAILURE));
+        const destination = yield* (
+          container !== undefined && request.host !== container.host.toLowerCase()
+            ? dialPublic(request)
+            : dialEnvironment(environmentId, request, container)
+        ).pipe(Effect.result);
+        if (Result.isFailure(destination)) {
+          return yield* writer.write(
+            socksReply(destination.failure === "refused" ? REPLY_NOT_ALLOWED : REPLY_FAILURE),
+          );
+        }
         yield* writer.write(socksReply(REPLY_SUCCEEDED));
+        if (request.rest.length > 0) yield* destination.success.writer.write(request.rest);
         return yield* Effect.raceFirst(
-          pump(pull, destination.value.writer.writeAll),
-          pump(destination.value.pull, writer.writeAll),
+          pump(pull, destination.success.writer.writeAll),
+          pump(destination.success.pull, writer.writeAll),
         );
       },
       Effect.scoped,
@@ -522,8 +627,10 @@ const make = Effect.gen(function* () {
       const destination = yield* dialDestination(
         tunnelUrl,
         (probe.address as NetAddress.InetAddress).port,
-        () => {
-          portRefused = true;
+        {
+          onPortRefused: () => {
+            portRefused = true;
+          },
         },
       ).pipe(Effect.option);
       if (Option.isNone(destination)) {
@@ -636,27 +743,59 @@ const make = Effect.gen(function* () {
       () => Effect.sync(() => forwardListeners.delete(listener)),
     ).pipe(Effect.asVoid);
 
-  const listen = Effect.fn("LoopbackTunnel.listen")(function* (environmentId: string) {
-    const existing = listenerPorts.get(environmentId);
-    if (existing !== undefined) return existing;
-    // Listeners live as long as the app: a session can be routed back through at any time.
+  const listenerKey = (environmentId: string, threadId?: string) =>
+    threadId === undefined ? environmentId : JSON.stringify([environmentId, threadId]);
+
+  const listen = Effect.fn("LoopbackTunnel.listen")(function* (
+    environmentId: string,
+    container: TunnelledContainer | undefined,
+  ) {
+    const key = listenerKey(environmentId, container?.threadId);
+    const existing = listeners.get(key);
+    if (existing !== undefined) return existing.port;
+    if (container !== undefined && containerListeners.size >= MAX_CONTAINER_LISTENERS) {
+      return yield* new LoopbackTunnelRouteError({
+        environmentId,
+        cause: new Error("Too many container previews are open."),
+      });
+    }
+    // An environment's listener lives as long as the app: a session can be routed back through at
+    // any time. A container's ends with the container.
+    const scope = yield* Scope.fork(listenerScope);
     const server = yield* NodeSocketServer.make({ port: 0, host: "127.0.0.1" }).pipe(
-      Scope.provide(listenerScope),
+      Scope.provide(scope),
+      Effect.onError(() => Scope.close(scope, Exit.void)),
       Effect.mapError((cause) => new LoopbackTunnelRouteError({ environmentId, cause })),
     );
-    yield* server.run(serve(environmentId)).pipe(Effect.forkIn(listenerScope));
+    yield* server.run(serve(environmentId, container)).pipe(Effect.forkIn(scope));
     const port = (server.address as NetAddress.InetAddress).port;
-    listenerPorts.set(environmentId, port);
+    listeners.set(key, { port, scope });
+    if (container !== undefined) containerListeners.add(key);
     return port;
   });
+
+  const closeContainer: LoopbackTunnel["Service"]["closeContainer"] = Effect.fn(
+    "LoopbackTunnel.closeContainer",
+  )(function* ({ environmentId, threadId }) {
+    const key = listenerKey(environmentId, threadId);
+    const listener = listeners.get(key);
+    if (listener === undefined) return;
+    listeners.delete(key);
+    containerListeners.delete(key);
+    yield* Scope.close(listener.scope, Exit.void);
+  }, routing.withPermits(1));
 
   const route: LoopbackTunnel["Service"]["route"] = Effect.fn("LoopbackTunnel.route")(function* ({
     environmentId,
     session,
     tunnelled,
+    container,
   }) {
-    if (routed.has(session) === tunnelled) return;
-    const port = tunnelled ? yield* listen(environmentId) : null;
+    const key = tunnelled ? listenerKey(environmentId, container?.threadId) : undefined;
+    // A listener that closed with its container is opened again for the next one.
+    if (routed.get(session) === key && (key === undefined || listeners.has(key))) return;
+    const port = tunnelled ? yield* listen(environmentId, container) : null;
+    if (port !== null && container !== undefined) confined.add(session);
     yield* Effect.tryPromise({
       try: async () => {
         await session.setProxy(
@@ -669,7 +808,11 @@ const make = Effect.gen(function* () {
                 // here: `*` sends everything direct, and the later `<-loopback>` takes loopback
                 // back out of that bypass, along with link-local, which the CIDRs return. The
                 // last matching rule wins. A fixed proxy has no direct retry.
-                proxyBypassRules: "*,<-loopback>,169.254.0.0/16,fe80::/10",
+                proxyBypassRules:
+                  container === undefined
+                    ? "*,<-loopback>,169.254.0.0/16,fe80::/10"
+                    : // A name can resolve to anywhere, so a container's page opens nothing direct.
+                      "<-loopback>",
               },
         );
         // The bypass rules don't cover the unspecified address, so it would reach this machine.
@@ -684,8 +827,8 @@ const make = Effect.gen(function* () {
       },
       catch: (cause) => new LoopbackTunnelRouteError({ environmentId, cause }),
     });
-    if (tunnelled) routed.add(session);
-    else routed.delete(session);
+    if (key === undefined) routed.delete(session);
+    else routed.set(session, key);
   }, routing.withPermits(1));
 
   const resolveAccess: LoopbackTunnel["Service"]["resolveAccess"] = ({ requestId, url }) => {
@@ -695,6 +838,7 @@ const make = Effect.gen(function* () {
 
   return LoopbackTunnel.of({
     route,
+    closeContainer,
     resolveAccess,
     forward,
     stopForward,

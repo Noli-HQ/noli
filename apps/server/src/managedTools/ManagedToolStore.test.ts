@@ -28,7 +28,7 @@ const DEAD_PID = 2_147_483_646;
 interface Entry {
   readonly name: string;
   readonly type?: "0" | "2" | "5";
-  readonly body?: string;
+  readonly body?: string | Buffer;
   readonly link?: string;
 }
 
@@ -75,6 +75,15 @@ const toolArchive = (output: string, extra = "") =>
       ].join("\n"),
     },
   ]);
+
+/** The header is all the store reads of a program it cannot run. */
+const elf = (machine: number, bits: 32 | 64 = 64) => {
+  const header = Buffer.alloc(64);
+  header.set([0x7f, 0x45, 0x4c, 0x46, bits === 64 ? 2 : 1, 1, 1]);
+  header.writeUInt16LE(3, 16);
+  header.writeUInt16LE(machine, 18);
+  return header;
+};
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -336,6 +345,45 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("ManagedToolSto
         expect(readActive(f.root)).toStrictEqual(before);
         expect(releasesOf(f.root)).toStrictEqual(releases);
         expect(leftovers(f.root)).toStrictEqual([]);
+      }),
+    ),
+  );
+
+  it.live("takes a container's Linux harness by its ELF header, never by running it", () =>
+    withStore((f, tools) =>
+      Effect.gen(function* () {
+        const AMD64 = 0x3e;
+        const ARM64 = 0xb7;
+        const tool = "codex-linux-arm64";
+        const plan = (program: string | Buffer, helper: string | Buffer) => ({
+          ...f.publish(
+            "1.2.3",
+            tarGz([
+              { name: "package/bin/tool", body: program },
+              { name: "package/bin/helper", body: helper },
+            ]),
+          ),
+          tool,
+          companions: ["package/bin/helper"],
+        });
+        for (const [program, helper] of [
+          ["#!/bin/sh\nprintf 'codex-cli 1.2.3\\n'\n", elf(ARM64)],
+          [elf(AMD64), elf(ARM64)],
+          [elf(ARM64, 32), elf(ARM64)],
+          [elf(ARM64), elf(AMD64)],
+          [elf(ARM64), elf(ARM64).subarray(0, 8)],
+        ] as const) {
+          expect(yield* Effect.flip(tools.install(plan(program, helper)))).toMatchObject({
+            _tag: "ManagedToolPackageError",
+            reason: "architecture",
+          });
+        }
+        expect((yield* tools.inspect(tool))._tag).toBe("Missing");
+
+        yield* tools.install(plan(elf(ARM64), elf(ARM64)));
+        expect((yield* tools.inspect(tool))._tag).toBe("Ready");
+        // This machine's own Codex is a separate tool.
+        expect((yield* tools.inspect(TOOL))._tag).toBe("Missing");
       }),
     ),
   );

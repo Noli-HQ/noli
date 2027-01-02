@@ -25,12 +25,15 @@ import serverPackageJson from "../apps/server/package.json" with { type: "json" 
 
 import {
   assertStagedPathWithinStageDir,
+  CONTAINER_BRIDGES,
+  containerBrokerExecutableName,
   createStagePatchedDependencies,
   createStageWorkspaceConfig,
   meshHelperExecutableName,
   pruneOnnxBindings,
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
+  stageContainerBrokerResource,
   stageMeshHelperResource,
   pruneCursorSdkBuilds,
 } from "./build-desktop-artifact.ts";
@@ -439,6 +442,7 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         entry.endsWith(".node") ||
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
+        entry.endsWith("noli-container-broker") ||
         entry.endsWith("noli-resource-monitor"),
     )
     .map((entry) => path.join(input.contentDir, entry));
@@ -467,15 +471,27 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     return;
   }
   // notarytool requires an archive; bare executables rely on online tickets because they cannot be stapled.
-  const notarizeZip = path.join(path.dirname(input.executablePath), ".notarize-noli.zip");
-  yield* runCommand(
-    ChildProcess.make("ditto", ["-c", "-k", "--keepParent", input.executablePath, notarizeZip]),
-    "ditto (notarization zip)",
-  );
-  const submission = yield* notarytool(
-    ["submit", notarizeZip, ...(deferred === undefined ? ["--wait"] : [])],
-    credentials.value,
-  ).pipe(Effect.ensuring(fs.remove(notarizeZip, { force: true }).pipe(Effect.ignore)));
+  // Every program signed above runs as its own process, so Gatekeeper asks for a ticket for each:
+  // signing gives one a new hash, and the lock's container broker comes without a ticket anyway.
+  const submission = yield* Effect.gen(function* () {
+    const staging = yield* fs.makeTempDirectoryScoped({ prefix: "noli-notarize-" });
+    const programs = path.join(staging, "noli");
+    const isLibrary = (file: string) => file.endsWith(".node") || file.endsWith(".dylib");
+    for (const program of [...libraries.filter((file) => !isLibrary(file)), input.executablePath]) {
+      const copy = path.join(programs, path.relative(input.contentDir, program));
+      yield* fs.makeDirectory(path.dirname(copy), { recursive: true });
+      yield* fs.copyFile(program, copy);
+    }
+    const notarizeZip = path.join(staging, "noli.zip");
+    yield* runCommand(
+      ChildProcess.make("ditto", ["-c", "-k", "--keepParent", programs, notarizeZip]),
+      "ditto (notarization zip)",
+    );
+    return yield* notarytool(
+      ["submit", notarizeZip, ...(deferred === undefined ? ["--wait"] : [])],
+      credentials.value,
+    );
+  }).pipe(Effect.scoped);
   if (deferred === undefined) {
     yield* requireAccepted(submission);
     return;
@@ -592,8 +608,9 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
 });
 
 /**
- * The pinned Mesh helper sits beside `noli`, where the packaged server looks for it; its licence
- * and notices go in `mesh/`. `install.sh` copies this folder into `~/.local/lib/noli/<version>`.
+ * The pinned Mesh helper, container broker and container bridges sit beside `noli`, where the
+ * packaged server looks for them; their licences and notices go in `mesh/`. `install.sh` copies
+ * this folder into `~/.local/lib/noli/<version>`.
  */
 const stageHeadlessFiles = Effect.fn("stageHeadlessFiles")(function* (input: {
   readonly repoRoot: string;
@@ -603,17 +620,21 @@ const stageHeadlessFiles = Effect.fn("stageHeadlessFiles")(function* (input: {
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  yield* stageMeshHelperResource({
+  const target = {
     stageResourcesDir: input.contentDir,
     platform: input.platform,
     arch: input.arch,
     verbose: false,
-  });
-  const helperName = meshHelperExecutableName(input.platform);
-  yield* fs.rename(
-    path.join(input.contentDir, "mesh", helperName),
-    path.join(input.contentDir, helperName),
-  );
+  };
+  yield* stageMeshHelperResource(target);
+  yield* stageContainerBrokerResource(target);
+  for (const name of [
+    meshHelperExecutableName(input.platform),
+    containerBrokerExecutableName(input.platform),
+    ...CONTAINER_BRIDGES.map((bridge) => bridge.name),
+  ]) {
+    yield* fs.rename(path.join(input.contentDir, "mesh", name), path.join(input.contentDir, name));
+  }
   for (const file of ["LICENSE", "NOTICE"]) {
     yield* fs.copyFile(path.join(input.repoRoot, file), path.join(input.contentDir, file));
   }

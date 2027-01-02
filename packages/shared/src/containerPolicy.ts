@@ -10,11 +10,21 @@ import type {
 } from "@noli/contracts/containers";
 import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 
+/**
+ * Codex on a ChatGPT sign-in stays out of containers until its gateway has run against the live
+ * service, over HTTPS and WebSocket. Codex on an API key does not depend on this.
+ */
+export const CONTAINER_CODEX_CHATGPT_ENABLED: boolean = false;
+
 /** Single authoritative provider container-support decision shared by launch, registry, and UI. */
 export function evaluateProviderContainerSupport(
   driver: ProviderDriverKind,
+  /** Whether the account is signed in with ChatGPT, where that is known. */
+  account: { readonly chatGpt?: boolean | undefined } = {},
 ): "supported" | "unsupported" {
-  return driver === "claudeAgent" ? "supported" : "unsupported";
+  if (driver === "claudeAgent") return "supported";
+  if (driver !== "codex") return "unsupported";
+  return account.chatGpt === true && !CONTAINER_CODEX_CHATGPT_ENABLED ? "unsupported" : "supported";
 }
 
 /** Provider API hosts that must always route through the host gateway, never generic CONNECT. */

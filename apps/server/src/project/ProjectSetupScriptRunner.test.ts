@@ -20,10 +20,12 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as ServerConfig from "../config.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -37,6 +39,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
@@ -100,8 +103,47 @@ class FakePtyProcess implements PtyAdapter.PtyProcess {
   }
 }
 
+/** A stored fork of a container's work in this thread, as a server start finds it. */
+const layerStoredHostFork = (options: { readonly releasedAt: string | null }) =>
+  ContainerHostFork.layer.pipe(
+    Layer.provide(
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const held = `{"projectRootPath":"/repo","projectCommands":[],"projectPatterns":null,"reviewed":{"commits":1,"uncommittedFiles":null,"held":[],"heldMore":0,"entries":[],"extraPaths":[]}}`;
+          yield* sql`
+            INSERT INTO container_host_forks (
+              operation_id, source_thread_id, target_thread_id, base_commit, commit_sha, digest,
+              held_json, held_count, status, created_at, updated_at, released_at
+            ) VALUES (
+              'host-fork:1', 'container', ${threadId}, 'base', 'tip', 'digest',
+              ${held}, 0, 'done', '2027-01-01', '2027-01-01', ${options.releasedAt}
+            )
+          `;
+        }),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        ContainerHostFork.ContainerHostForkPorts,
+        ContainerHostFork.ContainerHostForkPorts.of({
+          source: () =>
+            Effect.succeed({ projectRootPath: "/repo", baseCommit: "base", projectCommands: [] }),
+          importCommits: () => Effect.succeed({ commitSha: "tip", uncommittedFiles: 0 }),
+          hasNewerCommits: () => Effect.succeed(false),
+          isBusy: () => Effect.succeed(false),
+          createHostThread: () => Effect.void,
+        }),
+      ),
+    ),
+    Layer.provide(VcsProcess.layer),
+  );
+
 const makeHarness = Effect.fn(function* (options: {
   readonly canWriteCommand?: Effect.Effect<boolean>;
+  /** Makes the thread a fork of a container's work, released at this time or not yet. */
+  readonly hostFork?: { readonly releasedAt: string | null };
+  readonly trigger?: "setup" | "settle";
   readonly command?: string;
   readonly opening?: Deferred.Deferred<void>;
   readonly previousSessionHistory?: string;
@@ -284,6 +326,11 @@ const makeHarness = Effect.fn(function* (options: {
           layerProjectionStore,
           layerSettings,
           layerNode,
+          options.hostFork === undefined
+            ? Layer.empty
+            : layerStoredHostFork(options.hostFork).pipe(
+                Layer.provide(Layer.mergeAll(layerDatabase, layerConfig, layerNode)),
+              ),
         ),
       ),
     ),
@@ -293,6 +340,7 @@ const makeHarness = Effect.fn(function* (options: {
     threadId,
     worktreePath,
     ...(options.canWriteCommand ? { canWriteCommand: options.canWriteCommand } : {}),
+    ...(options.trigger ? { trigger: options.trigger } : {}),
     observeCompletion: { onOutputLine: (line) => Queue.offer(outputLines, line) },
     project: {
       id: ProjectId.make("project-1"),
@@ -304,6 +352,7 @@ const makeHarness = Effect.fn(function* (options: {
           command: options.command ?? "vp i",
           icon: "configure",
           runOnWorktreeCreate: true,
+          runOnSettle: true,
         },
       ],
     },
@@ -376,6 +425,19 @@ const setup = Effect.fn(function* (
 });
 
 describe("ProjectSetupScriptRunner", () => {
+  it.effect.each(["setup", "settle"] as const)(
+    "opens no shell for the %s script while the folder holds a container's files back",
+    (trigger) =>
+      Effect.gen(function* () {
+        const held = yield* makeHarness({ trigger, hostFork: { releasedAt: null } });
+        expect(yield* held.start).toEqual({ status: "skipped-for-held-files" });
+        expect(held.processes).toEqual([]);
+
+        const released = yield* makeHarness({ trigger, hostFork: { releasedAt: "2027-01-02" } });
+        expect((yield* released.start).status).toBe("started");
+      }),
+  );
+
   it.effect("writes immediately when the spawned fallback is PowerShell", () =>
     Effect.gen(function* () {
       const { writes } = yield* setup({

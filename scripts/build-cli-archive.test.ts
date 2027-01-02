@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the command stub looks into a folder synchronously.
+import * as NodeFS from "node:fs";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -24,11 +27,21 @@ type NotaryReply = { readonly exitCode: number; readonly stdout?: string };
 /** Stands in for `xcrun notarytool`, codesign and ditto; records each invocation. */
 function stubSpawner(notary: (subcommand: string) => NotaryReply) {
   const calls: Array<ReadonlyArray<string>> = [];
+  /** The files in each folder ditto packs, which is gone once the submission is made. */
+  const packed: Array<ReadonlyArray<string>> = [];
   const spawner = ChildProcessSpawner.make((command) => {
     const argv = ChildProcess.isStandardCommand(command)
       ? [command.command, ...command.args.map(String)]
       : [];
     calls.push(argv);
+    if (argv[0] === "ditto") {
+      packed.push(
+        NodeFS.readdirSync(argv.at(-2)!, { recursive: true, withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map((entry) => entry.name)
+          .toSorted(),
+      );
+    }
     const reply = argv[1] === "notarytool" ? notary(argv[2] ?? "") : { exitCode: 0 };
     return Effect.succeed(
       ChildProcessSpawner.makeHandle({
@@ -50,7 +63,7 @@ function stubSpawner(notary: (subcommand: string) => NotaryReply) {
       }),
     );
   });
-  return { calls, spawner };
+  return { calls, packed, spawner };
 }
 
 const withStubs = <A, E, R>(
@@ -70,7 +83,12 @@ const makeContent = Effect.fn("test.makeContent")(function* () {
   const contentDir = path.join(root, "content");
   yield* fs.makeDirectory(contentDir);
   const executablePath = path.join(contentDir, "noli");
-  yield* fs.writeFileString(executablePath, "noli");
+  for (const name of ["noli", "noli-container-broker", "noli-mesh", "native.node"]) {
+    yield* fs.writeFileString(path.join(contentDir, name), name);
+  }
+  const monitor = path.join(contentDir, "resource-monitor", "darwin-arm64");
+  yield* fs.makeDirectory(monitor, { recursive: true });
+  yield* fs.writeFileString(path.join(monitor, "noli-resource-monitor"), "monitor");
   return { root, contentDir, executablePath, submissionFile: path.join(root, "submission") };
 });
 
@@ -107,6 +125,9 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
         const [submit] = notarySubcommands(stub.calls);
         assert.equal(submit?.[0], "submit");
         assert.isFalse(submit?.includes("--wait"));
+        // Each program it signed is submitted. Apple rejects one without a Developer ID signature,
+        // which the Mesh helper does not get here.
+        assert.deepEqual(stub.packed, [["noli", "noli-container-broker", "noli-resource-monitor"]]);
 
         yield* withStubs(awaitCliNotarization(content.submissionFile), stub);
         assert.deepEqual(notarySubcommands(stub.calls)[1]?.slice(0, 2), ["wait", "new-id"]);

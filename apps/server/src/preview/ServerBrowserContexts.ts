@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 import type { Browser, BrowserContext, BrowserType, CDPSession, Page } from "playwright-core";
 
 import { rawAsset } from "../rawAsset.ts";
+import { openContainerBrowserProxy } from "./ContainerBrowserProxy.ts";
 import { sandboxDisabled } from "./PreviewBrowserHost.ts";
 
 // Playwright needs its files on disk. createRequire also resolves it from a Node SEA executable.
@@ -140,6 +141,8 @@ export const presentAsChrome = async (
 };
 
 const previewPermissions = new WeakMap<BrowserContext, Promise<void>>();
+/** Pages of these are a container's, which may not reach this machine's own servers. */
+const containerContexts = new WeakSet<BrowserContext>();
 
 /**
  * Chromium drops a context's overrides when the session that set them detaches, and a later grant
@@ -183,7 +186,9 @@ const setPreviewPermissions = async (context: BrowserContext, page: Page) => {
     if (closed) throw new Error("The preview context closed.");
     await created.send("Browser.grantPermissions", {
       ...(browserContextId ? { browserContextId } : {}),
-      permissions: ["clipboardSanitizedWrite", "loopbackNetwork"],
+      permissions: containerContexts.has(context)
+        ? ["clipboardSanitizedWrite"]
+        : ["clipboardSanitizedWrite", "loopbackNetwork"],
     });
   } catch (cause) {
     await created.detach().catch(Function.constVoid);
@@ -231,17 +236,105 @@ export const pagePainting = async (page: Page) => {
   };
 };
 
+/** The thread whose container serves the page, and which local addresses are its own previews. */
+export interface ContainerBrowserTarget {
+  readonly threadId: string;
+  readonly isOwnOrigin: (host: string, port: number) => boolean;
+}
+
+const contextKey = (profileId: string, isolationKey?: string) =>
+  JSON.stringify([profileId, isolationKey ?? null]);
+// An array of another length than a profile's key, so no profile or tab name can equal one.
+const containerKey = (threadId: string) => JSON.stringify(["container", "thread", threadId]);
+
+const CONTEXT_OPTIONS = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
+
+/** One browser for many contexts, started by the first and closed once it has been idle. */
+class SharedBrowser {
+  private readonly launch: () => Promise<Browser>;
+  private readonly idleMs: number | undefined;
+  private browser: Promise<Browser> | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingContexts = 0;
+  private closed = false;
+
+  constructor(launch: () => Promise<Browser>, idleMs: number | undefined) {
+    this.launch = launch;
+    this.idleMs = idleMs;
+  }
+
+  private launched() {
+    if (!this.browser) {
+      const launched = this.launch().then((browser) => {
+        stubWorkerBadges(browser);
+        browser.on("disconnected", () => {
+          if (this.browser === launched) this.browser = undefined;
+        });
+        return browser;
+      });
+      this.browser = launched;
+      void launched.catch(() => {
+        if (this.browser === launched) this.browser = undefined;
+      });
+    }
+    return this.browser;
+  }
+
+  async newContext(options?: Parameters<Browser["newContext"]>[0]) {
+    clearTimeout(this.idleTimer);
+    this.pendingContexts++;
+    const launched = this.launched();
+    try {
+      const context = await (await launched).newContext(options);
+      context.on("close", () => this.retireWhenIdle(launched));
+      return context;
+    } finally {
+      this.pendingContexts--;
+      this.retireWhenIdle(launched);
+    }
+  }
+
+  private retireWhenIdle(launched: Promise<Browser>) {
+    if (this.idleMs === undefined || this.closed || this.pendingContexts > 0) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => void this.retire(launched), this.idleMs);
+    this.idleTimer.unref();
+  }
+
+  private async retire(launched: Promise<Browser>) {
+    const browser = await launched.catch(() => undefined);
+    if (!browser || this.browser !== launched || this.pendingContexts > 0) return;
+    if (browser.contexts().length > 0) return;
+    // Cleared first, so a request during the close launches a fresh browser.
+    this.browser = undefined;
+    await browser.close().catch(Function.constVoid);
+  }
+
+  /** From now on nothing retires it; `close` ends it once its contexts are closed. */
+  stopRetiring() {
+    this.closed = true;
+    clearTimeout(this.idleTimer);
+  }
+
+  async close() {
+    const browser = await this.browser?.catch(() => undefined);
+    await browser?.close().catch(Function.constVoid);
+  }
+}
+
 export class ServerBrowserContexts {
   private readonly options: Options;
   private readonly contexts = new Map<string, Promise<BrowserContext>>();
   private readonly clearing = new Map<string, Promise<void>>();
-  private browser: Promise<Browser> | undefined;
+  private readonly shared: SharedBrowser;
+  /** Containers' pages, in a browser of their own: what confines them would break other pages. */
+  private readonly contained: SharedBrowser;
   private closing: Promise<void> | undefined;
-  private idleTimer: ReturnType<typeof setTimeout> | undefined;
-  private pendingSharedContexts = 0;
 
   constructor(options: Options) {
     this.options = options;
+    this.shared = new SharedBrowser(() => this.launchShared(false), options.idleBrowserMs);
+    this.contained = new SharedBrowser(() => this.launchShared(true), options.idleBrowserMs);
   }
 
   private chromium() {
@@ -286,68 +379,76 @@ export class ServerBrowserContexts {
     }
   }
 
-  private sharedBrowser() {
-    if (!this.browser) {
-      const launched = this.launchOptions().then(async ({ executable, ...options }) => {
-        const chromium = this.chromium();
-        const browser = await this.launch(executable, (executablePath) =>
-          chromium.launch({ ...options, executablePath }),
-        );
-        stubWorkerBadges(browser);
-        browser.on("disconnected", () => {
-          if (this.browser === launched) this.browser = undefined;
-        });
-        return browser;
-      });
-      this.browser = launched;
-      void launched.catch(() => {
-        if (this.browser === launched) this.browser = undefined;
-      });
-    }
-    return this.browser;
-  }
-
-  private async sharedContext(options?: Parameters<Browser["newContext"]>[0]) {
-    clearTimeout(this.idleTimer);
-    this.pendingSharedContexts++;
-    const launched = this.sharedBrowser();
-    try {
-      const context = await (await launched).newContext(options);
-      context.on("close", () => this.retireWhenIdle(launched));
-      return context;
-    } finally {
-      this.pendingSharedContexts--;
-      this.retireWhenIdle(launched);
-    }
-  }
-
-  private retireWhenIdle(launched: Promise<Browser>) {
-    const delay = this.options.idleBrowserMs;
-    if (delay === undefined || this.closing || this.pendingSharedContexts > 0) return;
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => void this.retire(launched), delay);
-    this.idleTimer.unref();
-  }
-
-  private async retire(launched: Promise<Browser>) {
-    const browser = await launched.catch(() => undefined);
-    if (!browser || this.browser !== launched || this.pendingSharedContexts > 0) return;
-    if (browser.contexts().length > 0) return;
-    // Cleared first, so a request during the close launches a fresh browser.
-    this.browser = undefined;
-    await browser.close().catch(Function.constVoid);
+  private async launchShared(contained: boolean) {
+    const { executable, ...options } = await this.launchOptions();
+    const { PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK: _, ...containedEnv } = options.env;
+    const chromium = this.chromium();
+    return this.launch(executable, (executablePath) =>
+      chromium.launch({
+        ...options,
+        ...(contained
+          ? {
+              env: containedEnv,
+              // WebRTC would otherwise send UDP, which no proxy carries.
+              args: [...options.args, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+              // Chromium on Windows takes a context's own proxy only when it starts with one.
+              proxy: { server: "per-context" },
+            }
+          : {}),
+        executablePath,
+      }),
+    );
   }
 
   contextFor(profileId: string, isolationKey?: string): Promise<BrowserContext> {
+    return this.openContext(contextKey(profileId, isolationKey), () =>
+      this.createContext(profileId, isolationKey),
+    );
+  }
+
+  /**
+   * One context for a thread's container, apart from every profile: it holds none of the user's
+   * sign-ins, and reaches this machine only at the thread's own previews.
+   */
+  containerContextFor(target: ContainerBrowserTarget): Promise<BrowserContext> {
+    return this.openContext(containerKey(target.threadId), async () => {
+      const proxy = await openContainerBrowserProxy(target.isOwnOrigin);
+      try {
+        const context = await this.contained.newContext({
+          ...CONTEXT_OPTIONS,
+          // Playwright adds this itself, unless the variable that turns it off is set in this
+          // process, which the launch environment above does not change.
+          proxy: { server: proxy.server, bypass: "<-loopback>" },
+        });
+        containerContexts.add(context);
+        context.on("close", () => void proxy.close());
+        return context;
+      } catch (cause) {
+        await proxy.close();
+        throw cause;
+      }
+    });
+  }
+
+  /** Closes the pages of a thread whose container stopped, was rebuilt or is gone. */
+  async closeContainer(threadId: string) {
+    const key = containerKey(threadId);
+    const pending = this.contexts.get(key);
+    if (!pending) return;
+    this.contexts.delete(key);
+    const context = await pending.catch(() => undefined);
+    await context?.close().catch(Function.constVoid);
+  }
+
+  private openContext(key: string, create: () => Promise<BrowserContext>): Promise<BrowserContext> {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
-    const key = JSON.stringify([profileId, isolationKey ?? null]);
     const cached = this.contexts.get(key);
     if (cached) return cached;
     const cleared = this.clearing.get(key)?.catch(Function.constVoid) ?? Promise.resolve();
     const pending = cleared
       .then(() => {
         if (this.closing) throw new Error("The preview browser is closed.");
-        return this.createContext(profileId, isolationKey);
+        return create();
       })
       .then(async (context) => {
         context.on("close", () => {
@@ -370,9 +471,8 @@ export class ServerBrowserContexts {
   }
 
   private async createContext(profileId: string, isolationKey?: string) {
-    const contextOptions = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
     if (isolationKey !== undefined || profileId === INCOGNITO_BROWSER_PROFILE_ID) {
-      return this.sharedContext(contextOptions);
+      return this.shared.newContext(CONTEXT_OPTIONS);
     }
     const directory = this.profileDirectory(profileId);
     await this.fs().mkdir(directory, { recursive: true });
@@ -381,7 +481,7 @@ export class ServerBrowserContexts {
     const context = await this.launch(executable, (executablePath) =>
       chromium.launchPersistentContext(directory, {
         ...options,
-        ...contextOptions,
+        ...CONTEXT_OPTIONS,
         executablePath,
       }),
     );
@@ -399,7 +499,7 @@ export class ServerBrowserContexts {
 
   async scratchPage() {
     if (this.closing) throw new Error("The preview browser is closed.");
-    const context = await this.sharedContext();
+    const context = await this.shared.newContext();
     try {
       const page = await context.newPage();
       page.once("close", () => void context.close().catch(Function.constVoid));
@@ -424,7 +524,7 @@ export class ServerBrowserContexts {
 
   async clearProfile(profileId: string) {
     if (profileId === INCOGNITO_BROWSER_PROFILE_ID) return;
-    const key = JSON.stringify([profileId, null]);
+    const key = contextKey(profileId);
     const existing = this.clearing.get(key);
     if (existing) return existing;
     const clearing = (async () => {
@@ -450,13 +550,13 @@ export class ServerBrowserContexts {
   }
 
   private async dispose() {
-    clearTimeout(this.idleTimer);
+    this.shared.stopRetiring();
+    this.contained.stopRetiring();
     await Promise.allSettled([
       ...this.clearing.values(),
       ...[...this.contexts.values()].map(async (pending) => (await pending).close()),
     ]);
-    const browser = await this.browser?.catch(() => undefined);
-    await browser?.close().catch(Function.constVoid);
+    await Promise.all([this.shared.close(), this.contained.close()]);
     this.contexts.clear();
   }
 }

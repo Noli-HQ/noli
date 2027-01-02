@@ -110,7 +110,9 @@ const withLivePresentation = (
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
-    const containerSupport = evaluateProviderContainerSupport(created.driver);
+    const containerSupport = evaluateProviderContainerSupport(created.driver, {
+      chatGpt: snapshot.auth.type === "chatgpt",
+    });
     const next: { -readonly [K in keyof S]: S[K] } = {
       ...snapshot,
       investigatesCheckout: instance.investigatesCheckout === true,

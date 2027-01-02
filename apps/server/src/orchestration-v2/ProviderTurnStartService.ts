@@ -9,7 +9,10 @@ import {
   type ProviderTurnId,
 } from "@noli/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@noli/contracts/chatAttachment";
-import { CONTAINER_ENGINE_UNAVAILABLE_PREFIX } from "@noli/contracts/containers";
+import {
+  CONTAINER_ENGINE_UNAVAILABLE_PREFIX,
+  type ContainerEngineIssueKind,
+} from "@noli/contracts/containers";
 import {
   WORKSPACE_MISSING_ERROR_CODE,
   missingWorkspaceMessage,
@@ -51,10 +54,14 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import * as ContainerEngineWatch from "../containers/ContainerEngineWatch.ts";
+import { engineIssueOf } from "../containers/ContainerExit.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -571,6 +578,124 @@ export const layer: Layer.Layer<
     const autoEffort = yield* AutoEffort.AutoEffort;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const engineWatch = yield* Effect.serviceOption(ContainerEngineWatch.ContainerEngineWatch);
+    const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
+    const serviceScope = yield* Effect.scope;
+
+    const moveRun = Effect.fnUntraced(function* (input: {
+      readonly run: OrchestrationV2Run;
+      readonly from: "starting" | "preparing";
+      readonly to: "starting" | "preparing";
+    }) {
+      const { run, from, to } = input;
+      if (run.activeAttemptId === null) return undefined;
+      const eventId = yield* idAllocator.allocate.event({ threadId: run.threadId });
+      const written = yield* eventSink.writeIfRunCurrent({
+        threadId: run.threadId,
+        runId: run.id,
+        activeAttemptId: run.activeAttemptId,
+        expectedStatus: from,
+        events: [
+          {
+            id: eventId,
+            type: "run.updated",
+            threadId: run.threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: yield* DateTime.now,
+            payload: { ...run, status: to },
+          },
+        ],
+        ...(to === "preparing"
+          ? {}
+          : {
+              effects: [
+                {
+                  id: `effect:container-engine-ready:${eventId}`,
+                  commandId: CommandId.make(`command:container-engine-ready:${eventId}`),
+                  threadId: run.threadId,
+                  request: { type: "provider-turn.start" as const, runId: run.id },
+                },
+              ],
+            }),
+      });
+      return written.committed ? written.storedEvents.at(-1)?.sequence : undefined;
+    });
+
+    /**
+     * Stop, archive and delete move a waiting run on, and that ends its wait at once. The fiber
+     * lives as long as the wait, whichever of the two ends first.
+     */
+    const endWaitWithRun = (
+      watch: ContainerEngineWatch.ContainerEngineWatch["Service"],
+      wait: ContainerEngineWatch.ContainerEngineWait,
+      afterSequence: number,
+    ) =>
+      eventSink.stream({ threadId: wait.threadId, eventType: "run.updated", afterSequence }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === wait.runId &&
+            event.payload.status !== "preparing",
+        ),
+        Stream.runHead,
+        Effect.andThen(watch.cancel(wait)),
+        Effect.raceFirst(watch.settled(wait)),
+        Effect.ignore({ log: true }),
+        Effect.forkIn(serviceScope),
+      );
+
+    /** Puts the run back to `preparing` until the engine is ready. It holds no effect worker. */
+    const waitForEngine = Effect.fn("ProviderTurnStartService.waitForEngine")(function* (
+      run: OrchestrationV2Run,
+      reason: ContainerEngineIssueKind,
+    ) {
+      if (Option.isNone(engineWatch)) return false;
+      let sequence: number | undefined;
+      const wait = yield* engineWatch.value.park(
+        { threadId: run.threadId, runId: run.id, stage: "turn", reason },
+        moveRun({ run, from: "starting", to: "preparing" }).pipe(
+          Effect.map((written) => {
+            sequence = written;
+            return written !== undefined;
+          }),
+        ),
+      );
+      if (wait === null) return false;
+      if (sequence !== undefined) yield* endWaitWithRun(engineWatch.value, wait, sequence);
+      return true;
+    });
+
+    /** The run a wait names, or undefined once it or its whole thread is gone. */
+    const waitingRun = (
+      wait: Pick<ContainerEngineWatch.ContainerEngineWait, "threadId" | "runId">,
+    ) =>
+      projectionStore
+        .getRun(wait.threadId, wait.runId)
+        .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }));
+
+    if (Option.isSome(engineWatch)) {
+      const latest = yield* eventSink.latestSequence().pipe(Effect.orElseSucceed(() => 0));
+      for (const wait of yield* engineWatch.value.waits) {
+        if (wait.stage !== "turn") continue;
+        const run = yield* Effect.option(waitingRun(wait));
+        // The run ended while the server was down, so no event will ever end its wait.
+        if (Option.isSome(run) && run.value?.status !== "preparing") {
+          yield* engineWatch.value.cancel(wait);
+        } else {
+          yield* endWaitWithRun(engineWatch.value, wait, latest);
+        }
+      }
+      yield* engineWatch.value.onReady(
+        ["turn"],
+        Effect.fnUntraced(function* (wait) {
+          const run = yield* waitingRun(wait);
+          // A run that moved on has nothing to start.
+          if (run?.status !== "preparing") return;
+          yield* moveRun({ run, from: "preparing", to: "starting" });
+        }),
+      );
+    }
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1078,6 +1203,7 @@ export const layer: Layer.Layer<
       cwd: string | undefined,
       admissionValid: Effect.Effect<boolean> | undefined,
       sharedPaths: ReadonlySet<string> | undefined,
+      setupDeferredForHeldFiles = false,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -1528,6 +1654,26 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      // Files a Host fork holds back are refused here, before anything is prepared for the turn.
+      const heldFiles = Option.isNone(hostForks)
+        ? undefined
+        : yield* hostForks.value
+            .readyForHarness(projection.thread)
+            .pipe(Effect.flip, Effect.option);
+      if (heldFiles !== undefined && Option.isSome(heldFiles)) {
+        yield* settleStartFailure({
+          signal: "host-fork-held-files",
+          title: "This thread's files are not ready",
+          error: heldFiles.value,
+          message: heldFiles.value.message,
+          reason: "other",
+        });
+        return;
+      }
+      if (projection.thread.executionTarget === "container" && Option.isSome(engineWatch)) {
+        const issue = yield* engineWatch.value.issue;
+        if (issue !== null && (yield* waitForEngine(run, issue))) return;
+      }
       const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
@@ -1549,13 +1695,19 @@ export const layer: Layer.Layer<
       }
       if (recreateResult.success !== undefined)
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
-      if (recreated !== undefined) {
+      const recreated = setupDeferredForHeldFiles
+        ? undefined
+        : (recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread)));
+      const skipSetupForHeldFiles =
+        recreated !== undefined &&
+        Option.isSome(hostForks) &&
+        (yield* hostForks.value.holdsCommands(projection.thread));
+      if (recreated !== undefined && !skipSetupForHeldFiles) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
         return {
           worktreeSetup: Effect.gen(function* () {
+            let deferredForHeldFiles = false;
             const setupResult = yield* Effect.result(
               worktreeRestore.runSetupOnce(
                 worktreePath,
@@ -1568,6 +1720,11 @@ export const layer: Layer.Layer<
                     project,
                     observeCompletion: {},
                   });
+                  // Still pending, so it runs on the first turn after the files are released.
+                  if (setup.status === "skipped-for-held-files") {
+                    deferredForHeldFiles = true;
+                    return;
+                  }
                   if (setup.status === "started" && setup.completion) {
                     if (setup.async) {
                       // A composer may have scanned the worktree before the script linked its skills.
@@ -1603,9 +1760,9 @@ export const layer: Layer.Layer<
                 error: setupResult.failure,
                 message: setupResult.failure.message,
               });
-              return false;
+              return "failed" as const;
             }
-            return true;
+            return deferredForHeldFiles ? ("deferred-for-held-files" as const) : ("done" as const);
           }),
         };
       }
@@ -1831,6 +1988,9 @@ export const layer: Layer.Layer<
           failure.cause.requiresSignIn === true;
         const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
         const containerFailure = isContainerStartError(failure);
+        // Docker can stop between the check above and here.
+        const engineIssue = containerFailure ? engineIssueOf(failure) : undefined;
+        if (engineIssue !== undefined && (yield* waitForEngine(run, engineIssue))) return;
         if (input.willRetry === true && !requiresSignIn && !workspaceMissing && !containerFailure)
           return yield* failure;
         // A missing workspace has its own recovery; any account would find it missing too.
@@ -4022,6 +4182,7 @@ export const layer: Layer.Layer<
           }
           const admissionValid = admission?.valid;
           let policyPaths: ReadonlyArray<string> = [];
+          let setupDeferredForHeldFiles = false;
           const withLease = Effect.gen(function* () {
             const project =
               thread.worktreePath === null
@@ -4039,6 +4200,7 @@ export const layer: Layer.Layer<
               cwd,
               admissionValid,
               shared?.paths,
+              setupDeferredForHeldFiles,
             );
             const startSettled = startAttempt.pipe(
               Effect.filterOrElse(
@@ -4074,7 +4236,11 @@ export const layer: Layer.Layer<
               // A policy override can name a cwd outside the project. Lease it on retry, but
               // resolve grants again under the new leases in case a folder was removed.
               policyPaths = providerTurn.retryCheckout.policyPaths;
-            } else if (!(yield* providerTurn.worktreeSetup)) return;
+            } else {
+              const setupOutcome = yield* providerTurn.worktreeSetup;
+              if (setupOutcome === "failed") return;
+              if (setupOutcome === "deferred-for-held-files") setupDeferredForHeldFiles = true;
+            }
             providerTurn = yield* withLease;
           }
           if (providerTurn !== undefined) {

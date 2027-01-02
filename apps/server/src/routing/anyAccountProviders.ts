@@ -47,6 +47,14 @@ export const withAnyAccountProviders = (
       badgeLabel: _badgeLabel,
       ...shared
     } = lead;
+    // The router passes over the accounts that cannot run there, so one that can is enough.
+    const contained = members.find(
+      (member) => member.enabled && member.containerSupport === "supported",
+    );
+    if (contained !== undefined) {
+      shared.containerSupport = "supported";
+      delete shared.containerUnsupportedReason;
+    }
     return [
       {
         ...shared,

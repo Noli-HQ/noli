@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -64,9 +65,18 @@ export interface ProjectSetupScriptRunnerResultSkippedForLink {
   readonly status: "skipped-for-link";
 }
 
+/**
+ * The worktree continues a container's work and still holds files back. The user's own script would
+ * run whatever the container put behind it, such as a changed `package.json`.
+ */
+export interface ProjectSetupScriptRunnerResultSkippedForHeldFiles {
+  readonly status: "skipped-for-held-files";
+}
+
 export type ProjectSetupScriptRunnerResult =
   | ProjectSetupScriptRunnerResultNoScript
   | ProjectSetupScriptRunnerResultSkippedForLink
+  | ProjectSetupScriptRunnerResultSkippedForHeldFiles
   | ProjectSetupScriptRunnerResultStarted;
 
 export interface ProjectSetupScriptRunnerInput {
@@ -292,6 +302,7 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const random = yield* SecureRandom.SecureRandom;
   const serviceScope = yield* Effect.scope;
+  const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
 
   const observeTerminalCompletion = Effect.fn("ProjectSetupScriptRunner.observeTerminalCompletion")(
     function* (input: {
@@ -485,6 +496,14 @@ export const make = Effect.gen(function* () {
     );
     if (thread?.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin))
       return { status: "skipped-for-link" } as const;
+    if (
+      Option.isSome(hostForks) &&
+      (yield* hostForks.value.holdsCommands({
+        id: ThreadId.make(input.threadId),
+        worktreePath: input.worktreePath,
+      }))
+    )
+      return { status: "skipped-for-held-files" } as const;
     const suppliedProject = input.project;
     const projectById =
       suppliedProject ??

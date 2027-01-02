@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
+  CommandId,
   CheckpointScopeId,
   EventId,
   NodeId,
@@ -28,6 +29,7 @@ import * as Path from "effect/Path";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -153,7 +155,10 @@ const initGitRepo = (cwd: string, files: Record<string, string>) =>
     const git = (...args: ReadonlyArray<string>) =>
       vcsProcess
         .run({ operation: "CheckpointRestoreSafety.test.git", command: "git", cwd, args })
-        .pipe(Effect.asVoid, Effect.orDie);
+        .pipe(
+          Effect.map((result) => result.stdout.trim()),
+          Effect.orDie,
+        );
     yield* fs.makeDirectory(cwd, { recursive: true });
     for (const [relativePath, content] of Object.entries(files)) {
       const target = path.join(cwd, relativePath);
@@ -173,6 +178,8 @@ const makeRealGitRollbackLayer = (options: {
   readonly worktreesDir: string;
   readonly instanceId: ProviderInstanceId;
   readonly onRollbackThread?: () => Effect.Effect<void>;
+  /** Turns Continue on Host on. */
+  readonly hostForkPorts?: ContainerHostFork.ContainerHostForkPorts["Service"];
 }) => {
   const databaseLayer = SqlitePersistence.layerMemory;
   const serverConfigLayer = Layer.effect(
@@ -191,6 +198,18 @@ const makeRealGitRollbackLayer = (options: {
     Layer.provide(serverConfigLayer),
     Layer.provide(NodeServices.layer),
   );
+  const hostForkLayer =
+    options.hostForkPorts === undefined
+      ? Layer.empty
+      : ContainerHostFork.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ContainerHostFork.ContainerHostForkPorts, options.hostForkPorts),
+          ),
+          Layer.provide(
+            Layer.mergeAll(vcsProcessLayer, serverConfigLayer, databaseLayer, NodeServices.layer),
+          ),
+          Layer.provide(NodeServices.layer),
+        );
   const workflowLayer = GitWorkflowService.layerGitOnly.pipe(
     Layer.provide(vcsLayer),
     Layer.provide(gitDriverLayer),
@@ -240,9 +259,11 @@ const makeRealGitRollbackLayer = (options: {
     projectStoreLayer,
     runtimeLayer,
     checkpointsLayer,
+    hostForkLayer,
     Layer.fresh(CheckpointRollbackService.layer).pipe(
       Layer.provide(
         Layer.mergeAll(
+          hostForkLayer,
           NodeServices.layer,
           serverConfigLayer,
           ServerSettings.layerTest(),
@@ -1004,4 +1025,96 @@ it.effect(
         );
       }).pipe(Effect.provide(layerTest));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a rewind recreates a fork of a container's work without the files it holds back", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "noli-v2-restore-fork-" }),
+    );
+    const repoDir = path.join(parent, "repo");
+    const worktreesDir = path.join(parent, "worktrees");
+    const projectId = ProjectId.make("restore-project");
+    const providerThreadId = ProviderThreadId.make("restore-provider");
+    const instanceId = ProviderInstanceId.make("restore-instance");
+    const checkpointId = CheckpointId.make("restore-checkpoint");
+    const scopeId = CheckpointScopeId.make("restore-scope");
+    const commits = { base: "", tip: "" };
+    let made: ContainerHostFork.HostForkThread | undefined;
+    const layerTest = makeRealGitRollbackLayer({
+      worktreesDir,
+      instanceId,
+      hostForkPorts: {
+        source: () =>
+          Effect.sync(() => ({
+            projectRootPath: repoDir,
+            baseCommit: commits.base,
+            projectCommands: [],
+          })),
+        importCommits: () => Effect.sync(() => ({ commitSha: commits.tip, uncommittedFiles: 0 })),
+        hasNewerCommits: () => Effect.succeed(false),
+        isBusy: () => Effect.succeed(false),
+        createHostThread: (thread) =>
+          Effect.sync(() => {
+            made = thread;
+          }),
+      },
+    });
+
+    yield* Effect.gen(function* () {
+      const git = yield* initGitRepo(repoDir, { "README.md": "start\n" });
+      commits.base = yield* git("rev-parse", "HEAD");
+      yield* git("switch", "-c", "box");
+      yield* fs.makeDirectory(path.join(repoDir, ".claude"));
+      yield* fs.writeFileString(path.join(repoDir, ".claude", "settings.json"), "{}");
+      yield* git("add", ".");
+      yield* git("commit", "-m", "container work");
+      commits.tip = yield* git("rev-parse", "HEAD");
+      yield* git("switch", "main");
+
+      const forks = yield* ContainerHostFork.ContainerHostFork;
+      const source = ThreadId.make("container");
+      const review = yield* forks.prepareHostFork({
+        commandId: CommandId.make("prepare"),
+        threadId: source,
+      });
+      const { threadId } = yield* forks.forkToHost({
+        commandId: CommandId.make("confirm"),
+        threadId: source,
+        operationId: review.operationId,
+        confirmedCommit: review.commitSha,
+        confirmedDigest: review.digest,
+      });
+      yield* forks.awaitSettled(review.operationId);
+      const { worktreePath, branch } = made!;
+      yield* fs.writeFileString(path.join(worktreePath, "README.md"), "checkpoint\n");
+      yield* seedRealGitRollbackThread({
+        prefix: "fork",
+        threadId,
+        projectId,
+        workspaceRoot: repoDir,
+        instanceId,
+        providerThreadId,
+        providerSessionId: ProviderSessionId.make("restore-session"),
+        scopeId,
+        checkpointId,
+        worktreePath,
+        branch,
+      });
+
+      yield* fs.remove(worktreePath, { recursive: true });
+      const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      yield* service.execute({
+        threadId,
+        providerThreadId,
+        checkpointId,
+        scopeId,
+        restoreFiles: true,
+      });
+      assert.equal(yield* fs.readFileString(path.join(worktreePath, "README.md")), "checkpoint\n");
+      assert.isFalse(yield* fs.exists(path.join(worktreePath, ".claude")));
+    }).pipe(Effect.provide(layerTest));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

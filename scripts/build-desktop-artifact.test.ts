@@ -97,12 +97,26 @@ const makeLinuxCliArchiveFixture = Effect.fn("test.makeLinuxCliArchiveFixture")(
   return path.join(input.root, archiveName);
 });
 
+const elfHeader = (machine: number) => {
+  const header = new Uint8Array(64);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  header[16] = 3;
+  header[18] = machine & 0xff;
+  header[19] = machine >> 8;
+  return header;
+};
+const ELF_MACHINE_AARCH64 = 0xb7;
+const ELF_MACHINE_X86_64 = 0x3e;
+
 const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(function* (input: {
   readonly copyUnpackedNatives: boolean;
   readonly serverEntrySource?: string;
   readonly wslRuntime?: "valid" | "loose-server-tree" | "missing-pty" | "bad-digest";
   readonly targetArch?: "x64" | "arm64";
   readonly ptyPrebuildArch?: "x64" | "arm64";
+  /** What to do to the staged helpers before the payload is checked. */
+  readonly amd64BridgeMachine?: number;
+  readonly containerBroker?: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -134,6 +148,17 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   yield* fs.writeFileString(
     path.join(resourcesDir, "resource-monitor/noli-resource-monitor.exe"),
     "monitor",
+  );
+  const mesh = path.join(resourcesDir, "mesh");
+  yield* fs.makeDirectory(mesh, { recursive: true });
+  yield* fs.writeFileString(path.join(mesh, "noli-mesh.exe"), "mesh");
+  if (input.containerBroker ?? true) {
+    yield* fs.writeFileString(path.join(mesh, "noli-container-broker.exe"), "broker");
+  }
+  yield* fs.writeFile(path.join(mesh, "noli-bridge-linux-arm64"), elfHeader(ELF_MACHINE_AARCH64));
+  yield* fs.writeFile(
+    path.join(mesh, "noli-bridge-linux-amd64"),
+    elfHeader(input.amd64BridgeMachine ?? ELF_MACHINE_X86_64),
   );
   const appExecutableName = "noli.exe";
   yield* fs.writeFileString(path.join(packagedAppDir, appExecutableName), "electron");
@@ -183,7 +208,8 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
 const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function* (input: {
   readonly serverEntrySource?: string;
   readonly resourcesPath?: string;
-  readonly meshHelper?: boolean;
+  readonly helpers?: boolean;
+  readonly amd64BridgeMachine?: number;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -202,25 +228,23 @@ const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function
   yield* Effect.promise(() =>
     createPackageWithOptions(sourceDir, path.join(resourcesDir, "app.asar"), {}),
   );
-  if (input.meshHelper ?? true) {
-    const helperPath = path.join(resourcesDir, "mesh/noli-mesh");
-    yield* fs.makeDirectory(path.dirname(helperPath), { recursive: true });
+  if (input.helpers ?? true) {
+    const mesh = path.join(resourcesDir, "mesh");
+    yield* fs.makeDirectory(mesh, { recursive: true });
     // A 64-bit Mach-O header is all the validator reads.
-    yield* fs.writeFile(helperPath, new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 0x01]));
-    yield* fs.chmod(helperPath, 0o755);
+    const machO = new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 0x01]);
+    for (const name of ["noli-mesh", "noli-container-broker"]) {
+      yield* fs.writeFile(path.join(mesh, name), machO);
+      yield* fs.chmod(path.join(mesh, name), 0o755);
+    }
+    yield* fs.writeFile(path.join(mesh, "noli-bridge-linux-arm64"), elfHeader(ELF_MACHINE_AARCH64));
+    yield* fs.writeFile(
+      path.join(mesh, "noli-bridge-linux-amd64"),
+      elfHeader(input.amd64BridgeMachine ?? ELF_MACHINE_X86_64),
+    );
   }
   return { stageDistDir } as const;
 });
-
-const elfHeader = (machine: number) => {
-  const header = new Uint8Array(64);
-  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
-  header[16] = 3;
-  header[18] = machine & 0xff;
-  header[19] = machine >> 8;
-  return header;
-};
-const ELF_MACHINE_AARCH64 = 0xb7;
 
 const makeLinuxPackagedAppFixture = Effect.fn("test.makeLinuxPackagedAppFixture")(
   function* (input: { readonly nativeElfMachine: number }) {
@@ -360,6 +384,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       to: "mesh",
     });
     assert.include(LINUX_REQUIRED_RESOURCE_EXECUTABLES, "mesh/noli-mesh");
+    assert.include(LINUX_REQUIRED_RESOURCE_EXECUTABLES, "mesh/noli-container-broker");
   });
 
   it.effect("decodes the repo allowBuilds and every file: tarball it names exists", () =>
@@ -685,6 +710,31 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       ),
   );
 
+  it.effect("rejects a Windows package without its broker, or with a bridge for another CPU", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeWindowsPayloadFixture({
+          copyUnpackedNatives: true,
+          containerBroker: false,
+          amd64BridgeMachine: ELF_MACHINE_AARCH64,
+        });
+        const error = yield* validateWindowsPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          appExecutableName: fixture.appExecutableName,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          targetArch: "x64",
+        }).pipe(Effect.flip);
+
+        assert.instanceOf(error, WindowsPackagedPayloadValidationError);
+        assert.equal(error.reason, "helpers-missing");
+        assert.deepStrictEqual(error.missingFiles, [
+          "mesh/noli-container-broker.exe",
+          "mesh/noli-bridge-linux-amd64",
+        ]);
+      }),
+    ),
+  );
+
   it.effect("rejects a Windows package missing its expected WSL runtime", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -804,16 +854,30 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("rejects a macOS app that does not ship the Mesh helper", () =>
+  it.effect("rejects a macOS app without its helpers, or with a bridge for the wrong CPU", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const fixture = yield* makePackagedAppFixture({ meshHelper: false });
-        const error = yield* validateMacPackagedPayload({
-          stageDistDir: fixture.stageDistDir,
-        }).pipe(Effect.flip);
+        const problemsOf = (input: Parameters<typeof makePackagedAppFixture>[0]) =>
+          Effect.gen(function* () {
+            const fixture = yield* makePackagedAppFixture(input);
+            const error = yield* validateMacPackagedPayload({
+              stageDistDir: fixture.stageDistDir,
+            }).pipe(Effect.flip);
+            assert.instanceOf(error, MacPackagedPayloadValidationError);
+            return error.problems;
+          });
+        const wrongBridge =
+          "Contents/Resources/mesh/noli-bridge-linux-amd64 is not a Linux x64 executable";
 
-        assert.instanceOf(error, MacPackagedPayloadValidationError);
-        assert.deepEqual(error.problems, ["missing Contents/Resources/mesh/noli-mesh"]);
+        assert.deepEqual(yield* problemsOf({ helpers: false }), [
+          "missing Contents/Resources/mesh/noli-mesh",
+          "missing Contents/Resources/mesh/noli-container-broker",
+          "Contents/Resources/mesh/noli-bridge-linux-arm64 is not a Linux arm64 executable",
+          wrongBridge,
+        ]);
+        assert.deepEqual(yield* problemsOf({ amd64BridgeMachine: ELF_MACHINE_AARCH64 }), [
+          wrongBridge,
+        ]);
       }),
     ),
   );

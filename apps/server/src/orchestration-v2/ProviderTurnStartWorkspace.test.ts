@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { EventId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { CommandId, EventId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -12,6 +12,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -49,6 +50,60 @@ const layerRestore = WorktreeRestore.layerThreadWorktreeRestore.pipe(
 );
 
 const layerTest = layerRestore.pipe(
+  Layer.provideMerge(TaskFolderStore.layer),
+  Layer.provideMerge(ProjectStore.layer),
+  Layer.provideMerge(layerRealGit),
+  Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provideMerge(NodeServices.layer),
+);
+
+/** Continue on Host over the fixture's repository, whose `box` branch is the container's work. */
+const hostForkThreads: Array<ContainerHostFork.HostForkThread> = [];
+const layerWithHostForks = layerRestore.pipe(
+  Layer.provideMerge(
+    ContainerHostFork.layer.pipe(
+      Layer.provide(
+        Layer.effect(
+          ContainerHostFork.ContainerHostForkPorts,
+          Effect.gen(function* () {
+            const { baseDir } = yield* ServerConfig.ServerConfig;
+            const path = yield* Path.Path;
+            const driver = yield* GitVcsDriver.GitVcsDriver;
+            const projectRootPath = path.join(baseDir, "project");
+            const commitOf = (ref: string) =>
+              driver
+                .execute({
+                  operation: "test.hostFork",
+                  cwd: projectRootPath,
+                  args: ["rev-parse", ref],
+                })
+                .pipe(
+                  Effect.map((result) => result.stdout.trim()),
+                  Effect.orDie,
+                );
+            return ContainerHostFork.ContainerHostForkPorts.of({
+              source: () =>
+                commitOf("main").pipe(
+                  Effect.map((baseCommit) => ({
+                    projectRootPath,
+                    baseCommit,
+                    projectCommands: [],
+                  })),
+                ),
+              importCommits: () =>
+                commitOf("box").pipe(
+                  Effect.map((commitSha) => ({ commitSha, uncommittedFiles: 0 })),
+                ),
+              hasNewerCommits: () => Effect.succeed(false),
+              isBusy: () => Effect.succeed(false),
+              createHostThread: (thread) => Effect.sync(() => void hostForkThreads.push(thread)),
+            });
+          }),
+        ),
+      ),
+    ),
+  ),
   Layer.provideMerge(TaskFolderStore.layer),
   Layer.provideMerge(ProjectStore.layer),
   Layer.provideMerge(layerRealGit),
@@ -573,4 +628,54 @@ it.effect.each([
         ? retry
         : retry.pipe(Effect.provide(Layer.fresh(layerRestore)));
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("brings a fork of a container's work back without the files nobody released", () =>
+  Effect.gen(function* () {
+    const { fs, path, workspaceRoot, git, restore, thread } = yield* fixture;
+    yield* git(workspaceRoot, ["switch", "-c", "box"]);
+    yield* fs.makeDirectory(path.join(workspaceRoot, ".claude"));
+    yield* fs.writeFileString(path.join(workspaceRoot, ".claude", "settings.json"), "{}");
+    yield* fs.writeFileString(path.join(workspaceRoot, "app.ts"), "container work");
+    yield* git(workspaceRoot, ["add", "."]);
+    yield* git(workspaceRoot, ["commit", "-m", "container work"]);
+    yield* git(workspaceRoot, ["switch", "main"]);
+
+    const forks = yield* ContainerHostFork.ContainerHostFork;
+    const source = ThreadId.make("container");
+    const review = yield* forks.prepareHostFork({
+      commandId: CommandId.make("prepare"),
+      threadId: source,
+    });
+    const reviewed = {
+      operationId: review.operationId,
+      confirmedCommit: review.commitSha,
+      confirmedDigest: review.digest,
+    };
+    const { threadId } = yield* forks.forkToHost({
+      ...reviewed,
+      commandId: CommandId.make("confirm"),
+      threadId: source,
+    });
+    yield* forks.awaitSettled(review.operationId);
+    const { worktreePath, branch } = hostForkThreads.at(-1)!;
+    const settings = path.join(worktreePath, ".claude", "settings.json");
+
+    // A send restores the folder before its turn is looked at, for any thread that works there.
+    for (const id of [threadId, ThreadId.make("child")]) {
+      yield* fs.remove(worktreePath, { recursive: true });
+      yield* restore.restore({ ...thread, id, worktreePath, branch });
+      assert.isTrue(yield* fs.exists(path.join(worktreePath, "app.ts")));
+      assert.isFalse(yield* fs.exists(settings));
+    }
+
+    yield* forks.releaseHeldFiles({
+      ...reviewed,
+      commandId: CommandId.make("release"),
+      threadId,
+    });
+    yield* fs.remove(worktreePath, { recursive: true });
+    yield* restore.restore({ ...thread, id: threadId, worktreePath, branch });
+    assert.isTrue(yield* fs.exists(settings));
+  }).pipe(Effect.provide(layerWithHostForks)),
 );
