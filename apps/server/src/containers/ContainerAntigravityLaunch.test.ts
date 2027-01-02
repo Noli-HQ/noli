@@ -6,8 +6,13 @@ import * as NodeSqlite from "node:sqlite";
 import { assert, describe, expect, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerRecord } from "@noli/contracts/containers";
+import * as HostProcess from "@noli/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
 import { linuxHarnessArch, isStaticLinuxExecutable } from "../managedTools/linuxHarness.ts";
@@ -35,7 +40,7 @@ import * as ContainerOverlays from "./ContainerOverlays.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerTarget from "./ContainerTarget.ts";
 import { fakeExecSocket, type FakeExecResult } from "./framedExec.testkit.ts";
-import { CONTAINER_ANTIGRAVITY_MOUNT_ROOT } from "./overlayTargets.ts";
+import { antigravityVolumeInitLines, CONTAINER_ANTIGRAVITY_MOUNT_ROOT } from "./overlayTargets.ts";
 import { antigravityContainerQualified } from "./providerContainerSupport.ts";
 
 const THREAD = ThreadId.make("thread-antigravity");
@@ -99,8 +104,12 @@ const makeContainer = (home: string, manifest: CloudCodeManifest = QUALIFIED) =>
     /** Replaces the next `sqlite3` answers. */
     sqlite: undefined as (() => FakeExecResult) | undefined,
     onSqlite: undefined as (() => void) | undefined,
+    vaultFails: false,
     lifecycle: undefined as
-      | ((threadId: ThreadId, reason: "stop") => Effect.Effect<void>)
+      | ((
+          threadId: ThreadId,
+          reason: "stop" | "rebuild" | "import" | "delete",
+        ) => Effect.Effect<void>)
       | undefined,
   };
   const record = () =>
@@ -146,6 +155,16 @@ const makeContainer = (home: string, manifest: CloudCodeManifest = QUALIFIED) =>
             _threadId: ThreadId,
             binding: ContainerIngress.ContainerProviderAuthBinding,
           ) => Effect.sync(() => void (state.binding = binding)),
+          unregisterProviderBinding: (
+            _threadId: ThreadId,
+            held: {
+              readonly binding: ContainerIngress.ContainerProviderAuthBinding;
+              readonly successor?: ContainerIngress.ContainerProviderAuthBinding;
+            },
+          ) =>
+            Effect.sync(() => {
+              if (state.binding === held.binding) state.binding = held.successor;
+            }),
         } as unknown as ContainerIngress.ContainerIngress["Service"]),
         Layer.succeed(ContainerBroker.ContainerBroker, {
           openExecStream: (input: { readonly user: string; readonly cmd: ReadonlyArray<string> }) =>
@@ -209,7 +228,11 @@ const makeContainer = (home: string, manifest: CloudCodeManifest = QUALIFIED) =>
       threadId: THREAD,
       authMethod: "oauth-personal",
       hostEnvironment: { GOOGLE_API_KEY: "host-key", DISPLAY: ":0" },
-      readCredential: Effect.sync(() => state.credential),
+      readCredential: Effect.suspend(() =>
+        state.vaultFails
+          ? Effect.fail({ message: "the vault is busy" })
+          : Effect.succeed(state.credential),
+      ),
     });
   });
   return { state, layer, prepare };
@@ -362,6 +385,9 @@ describe("a container session's outcome", () => {
         expect(yield* codeOf(locked, { stopReason: "cancelled" })).toBeUndefined();
         expect(yield* codeOf(locked, { stopReason: "refusal" })).toBe("QUOTA_EXHAUSTED");
 
+        // The log reads well and says nothing at all about this turn.
+        expect(yield* codeOf(() => {})).toBe("OUTCOME_INSPECTION_FAILED");
+
         const check = yield* watchAntigravityPromptOutcome(profile, SESSION);
         yield* state.lifecycle!(THREAD, "stop");
         const stale = yield* check(END_TURN);
@@ -486,6 +512,79 @@ describe("the session inspector", () => {
   );
 });
 
+describe("the session inspector under load", () => {
+  it.effect("returns planner steps that together outgrow one answer", () =>
+    Effect.gen(function* () {
+      const home = yield* tempHome;
+      const log = yield* logIn(home);
+      const sizes = Array.from({ length: 6 }, (_, index) => 1024 * 1024 - index);
+      for (const size of sizes) log.append(PLANNER_RESPONSE, new Uint8Array(size));
+      const { state, layer, prepare } = makeContainer(home);
+      yield* Effect.gen(function* () {
+        const { inspect } = (yield* prepare)!.profile;
+        const steps = yield* Effect.promise(() =>
+          inspect.plannerSteps(SESSION, [0, 1, 2, 3, 4, 5, 99]),
+        );
+        expect(steps.map((step) => step?.byteLength)).toEqual([...sizes, undefined]);
+        expect(state.sqliteRuns).toBe(2);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps a place for a settling turn, and an answer to the file it came from", () =>
+    Effect.gen(function* () {
+      const blocked = yield* Deferred.make<void>();
+      let scans = 0;
+      const { inspectorFor } = yield* makeContainerAntigravityInspector({
+        geminiHome: CONTAINER_ANTIGRAVITY_MOUNT_ROOT,
+        exec: ({ cmd }) => {
+          const answer = {
+            exitCode: 0,
+            stdout: '{"steps":1,"format":1}\n{"index":3}\n',
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          };
+          if (!cmd.at(-1)!.includes("withinBounds")) return Effect.succeed(answer);
+          scans += 1;
+          return Deferred.await(blocked).pipe(
+            Effect.as({ ...answer, stdout: '{"steps":1,"format":1}\n{"withinBounds":true}\n' }),
+          );
+        },
+      });
+      const scan = (file: string) => Effect.promise(() => inspectorFor(file).invokeSteps(SESSION));
+      const polls = yield* Effect.forkChild(
+        Effect.all([scan("1:1"), scan("1:2"), scan("1:1")], { concurrency: "unbounded" }),
+      );
+      expect(yield* Effect.promise(() => inspectorFor("1:1").lastStepIndex(SESSION))).toBe(3);
+      yield* Deferred.succeed(blocked, undefined);
+      yield* Fiber.join(polls);
+      expect(scans).toBe(2);
+    }),
+  );
+
+  it.effect("refuses a profile path that could change the address or climb", () =>
+    Effect.gen(function* () {
+      for (const geminiHome of [
+        "noli/antigravity-home",
+        "/noli/../etc",
+        "/noli/./home",
+        "/noli//home",
+        "/noli/home/",
+        "/noli/home?mode=rwc",
+        "/noli/home#x",
+        "/noli/%2e%2e",
+        "/noli/home\n",
+      ]) {
+        const refused = yield* Effect.flip(
+          makeContainerAntigravityInspector({ geminiHome, exec: () => Effect.never }),
+        );
+        expect(refused.reason).toBe("invalid_request");
+      }
+    }),
+  );
+});
+
 describe("ContainerAntigravityLaunch", () => {
   it.effect("refuses what has no qualified gateway before it starts a container", () =>
     Effect.gen(function* () {
@@ -580,11 +679,79 @@ describe("ContainerAntigravityLaunch", () => {
         };
         expect(yield* authorization).toBe(401);
 
+        // A vault that cannot be read says nothing about the account.
         state.credential = signIn("access-5");
+        state.vaultFails = true;
+        expect(yield* authorization).toBe(503);
+        expect(yield* prepared.bindingChanged).toBe(false);
+        state.vaultFails = false;
+
         state.generation += 1;
         expect(yield* prepared.bindingChanged).toBe(true);
-        yield* prepared.release;
-        expect(yield* authorization).toBe(403);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("ends a session with its container, and not when commits are imported from it", () =>
+    Effect.gen(function* () {
+      const home = yield* tempHome;
+      const log = yield* logIn(home);
+      log.append(USER_INPUT, "Go.");
+      const { state, layer, prepare } = makeContainer(home);
+      yield* Effect.gen(function* () {
+        const lastStep = (
+          prepared: ContainerAntigravityLaunch.PreparedContainerAntigravityLaunch,
+        ): Effect.Effect<unknown> =>
+          Effect.promise(() =>
+            prepared.profile.inspect.lastStepIndex(SESSION).catch((cause: unknown) => cause),
+          );
+        const stale = { reason: "stale_binding" };
+        for (const reason of ["stop", "rebuild", "delete"] as const) {
+          const prepared = (yield* prepare)!;
+          yield* state.lifecycle!(THREAD, "import");
+          expect(yield* lastStep(prepared)).toBe(0);
+          expect(yield* prepared.bindingChanged).toBe(false);
+          yield* state.lifecycle!(THREAD, reason);
+          expect(yield* lastStep(prepared)).toMatchObject(stale);
+        }
+        // A replaced container whose notice never came is not this session's either.
+        const prepared = (yield* prepare)!;
+        state.generation += 1;
+        expect(yield* lastStep(prepared)).toMatchObject(stale);
+        const reached = yield* Effect.flip(
+          prepared.profile.withLanguageServer(40_000, () => Effect.void),
+        );
+        expect(reached).toMatchObject(stale);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves the gateway to the thread's other session, and to nobody after the last", () =>
+    Effect.gen(function* () {
+      const home = yield* tempHome;
+      const { state, layer, prepare } = makeContainer(home);
+      yield* Effect.gen(function* () {
+        const first = (yield* prepare)!;
+        const firstBinding = state.binding;
+        const second = (yield* prepare)!;
+        const secondBinding = state.binding;
+        expect(secondBinding).not.toBe(firstBinding);
+        yield* second.release;
+        expect(state.binding).toBe(firstBinding);
+        // Another harness took the gateway since, and keeps it.
+        const other = { ...firstBinding! };
+        state.binding = other;
+        yield* first.release;
+        expect(state.binding).toBe(other);
+        const last = (yield* prepare)!;
+        yield* last.release;
+        expect(state.binding).toBeUndefined();
+        for (const port of [0, 4096, 18_080, 18_081, 18_082, 65_536, 1.5]) {
+          const refused = yield* Effect.flip(
+            last.profile.withLanguageServer(port, () => Effect.void),
+          );
+          expect(refused).toMatchObject({ reason: "invalid_request" });
+        }
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped),
   );
@@ -596,8 +763,9 @@ describe("ContainerAntigravityLaunch", () => {
       request: { readonly host?: string; readonly method?: string; readonly path: string },
       manifest?: CloudCodeManifest,
     ) => ContainerIngress.fixedProviderRefusal({ host, method: "POST", ...request }, manifest);
-    // Nothing has been recorded yet.
+    // Nothing has been recorded yet, and a route without its recording counts for nothing.
     expect(refusal({ path })?.denyStatus).toBe(403);
+    expect(refusal({ path }, { ...QUALIFIED, recordedWith: null })?.denyStatus).toBe(403);
     expect(refusal({ path }, QUALIFIED)).toBeNull();
     expect(refusal({ path: `${path}?alt=sse` }, QUALIFIED)).toBeNull();
     for (const request of [
@@ -621,6 +789,13 @@ describe("Antigravity's container files", () => {
       const claude = NodePath.join(root, "claude");
       NodeFS.mkdirSync(NodePath.join(claude, "skills", "demo"), { recursive: true });
       NodeFS.writeFileSync(NodePath.join(claude, "skills", "demo", "SKILL.md"), "# Demo");
+      NodeFS.cpSync(
+        NodePath.join(claude, "skills", "demo"),
+        NodePath.join(claude, "skills", "off"),
+        {
+          recursive: true,
+        },
+      );
       NodeFS.writeFileSync(NodePath.join(claude, "CLAUDE.md"), "Be brief.");
       const build = (antigravity: boolean) =>
         Effect.promise(() =>
@@ -628,7 +803,7 @@ describe("Antigravity's container files", () => {
             overlaysThreadDir: NodePath.join(root, "overlays"),
             claudeManagedHomeDir: claude,
             codexManagedHomeDir: NodePath.join(root, "codex"),
-            options: { antigravity },
+            options: { antigravity, disabledSkills: ["off"] },
           }),
         );
       const inProfile = (built: ContainerOverlays.BuiltContainerOverlay) =>
@@ -647,11 +822,46 @@ describe("Antigravity's container files", () => {
         NodeFS.readFileSync(NodePath.join(built.snapshotDir, "antigravity", path), "utf8");
       expect(contents("config/GEMINI.md")).toBe("Be brief.");
       expect(contents("config/skills/demo/SKILL.md")).toBe("# Demo");
+      expect(
+        NodeFS.readdirSync(NodePath.join(built.snapshotDir, "antigravity/config/skills")),
+      ).toEqual(["demo"]);
       expect(JSON.parse(contents("config/mcp_config.json"))).toEqual({ mcpServers: {} });
       expect(contents("antigravity-acp/antigravity-oauth-token")).toBe(
         antigravityPlaceholderToken(),
       );
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives the agent its folders but not the one that holds them", () =>
+    Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
+      const volume = NodePath.join(yield* tempHome, "volume");
+      NodeFS.mkdirSync(NodePath.join(volume, "antigravity-acp"), { recursive: true });
+      // What an agent may have left: a link, and a folder where a file belongs.
+      NodeFS.symlinkSync("/etc", NodePath.join(volume, "config"));
+      NodeFS.mkdirSync(NodePath.join(volume, "antigravity-acp", "settings.json"));
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const output = yield* spawner.string(
+        ChildProcess.make("/bin/sh", [
+          "-c",
+          // Only root can give a file away, so the order it would happen in is printed.
+          [
+            "set -eu",
+            "NOLI_UID=1000 NOLI_GID=1000",
+            'chown() { echo "$2 $3"; }',
+            ...antigravityVolumeInitLines(volume),
+          ].join("\n"),
+        ]),
+      );
+      const owners = output.trim().split("\n");
+      expect(owners.at(-1)).toBe(`0:0 ${volume}`);
+      expect(owners.slice(0, -1).every((line) => line.startsWith("1000:1000 "))).toBe(true);
+      expect(NodeFS.lstatSync(NodePath.join(volume, "config")).isDirectory()).toBe(true);
+      expect(
+        NodeFS.lstatSync(NodePath.join(volume, "antigravity-acp", "settings.json")).isFile(),
+      ).toBe(true);
+      expect(NodeFS.statSync(volume).mode & 0o777).toBe(0o755);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it("takes only a Linux sqlite3 that needs nothing from the image", () => {

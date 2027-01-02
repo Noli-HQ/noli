@@ -5,13 +5,18 @@
  */
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 import type { ChatAttachment } from "@noli/contracts/chatAttachment";
-import { ContainerConfinementError } from "@noli/contracts/containers";
+import {
+  ContainerConfinementError,
+  type ContainerOperationError,
+} from "@noli/contracts/containers";
 import { ProviderDriverKind } from "@noli/contracts/providerInstance";
 import { ProviderSetupError } from "@noli/contracts/providerSetup";
 import type { AntigravityAuthMethod } from "@noli/contracts/settings";
 import type * as AcpSessionRuntime from "@noli/provider-acp/server/AcpSessionRuntime";
+import { unknownRecord } from "@noli/provider-acp/server/clientPolicy";
 import { AgentThreadEnvironment } from "@noli/provider-core/server/AgentThreadEnvironment";
 import { makeProviderFailure } from "@noli/provider-core/server/failure";
+import type { McpProviderSessionConfig } from "@noli/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@noli/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@noli/provider-core/server/ProviderHost";
@@ -35,11 +40,12 @@ import {
   makeAntigravityAcpRuntime,
   readAntigravityProfileMcpNames,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
-import type { AntigravityTokenFile } from "../../provider/antigravitySignIn.ts";
 import { type AntigravityAdapterOptions, makeAntigravityAdapter } from "./AntigravityAdapter.ts";
 import { containedMcpSession } from "./codexContainerSession.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
+
+type RuntimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy;
 
 type AdapterServices = Exclude<
   Effect.Services<ReturnType<typeof makeAntigravityAdapter>>,
@@ -51,7 +57,7 @@ export interface AntigravityContainerSessionOptions {
   readonly adapter: AntigravityAdapterOptions;
   readonly authMethod: AntigravityAuthMethod;
   /** The account's sign-in in the vault, as it is when asked. */
-  readonly readCredential: Effect.Effect<AntigravityTokenFile | undefined>;
+  readonly readCredential: ContainerAntigravityLaunch.ReadAntigravityCredential;
   readonly hostEnvironment: NodeJS.ProcessEnv;
   readonly childProcessSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
   /** The driver's own rules for a runtime: its session modes and the releases it refuses. */
@@ -68,17 +74,17 @@ export interface AntigravityContainerSessionOptions {
 /** Attachments as the container names them, staged before a turn that carries them starts. */
 const makeStagedAttachments = (
   host: ProviderHost.ProviderHost["Service"],
-  stage: (
-    hostPath: string,
-  ) => Effect.Effect<StagedContainerInput, ProviderAdapter.ProviderAdapterProtocolError>,
+  stage: (hostPath: string) => Effect.Effect<StagedContainerInput, ContainerOperationError>,
 ) => {
   const byHostPath = new Map<string, StagedContainerInput>();
   const byContainerPath = new Map<string, { readonly staged: string; readonly original: string }>();
+  const copies = new Set<string>();
   const stagePath = Effect.fnUntraced(function* (hostPath: string) {
     const known = byHostPath.get(hostPath);
     if (known !== undefined) return known;
     const staged = yield* stage(hostPath);
     byHostPath.set(hostPath, staged);
+    copies.add(staged.hostPath);
     byContainerPath.set(staged.containerPath, { staged: staged.hostPath, original: hostPath });
     return staged;
   });
@@ -92,6 +98,7 @@ const makeStagedAttachments = (
         },
         { discard: true },
       ),
+    isStaged: (hostPath: string) => copies.has(hostPath),
     hostPathOf: (containerPath: string) =>
       byContainerPath.get(containerPath)?.staged ?? containerPath,
     /** The host as the container sees it: only staged files have a path, and it is a container's. */
@@ -116,20 +123,99 @@ const makeStagedAttachments = (
   };
 };
 
-/** A container's own path names some other file here, if any, so it is never looked up. */
-const withoutContainerPaths = (fileSystem: FileSystem.FileSystem): FileSystem.FileSystem => ({
-  ...fileSystem,
-  stat: (path) =>
-    /^\/(?:workspace|noli)(?:\/|$)/.test(path)
-      ? Effect.fail(
-          PlatformError.systemError({
-            _tag: "NotFound",
-            module: "FileSystem",
-            method: "stat",
-            pathOrDescriptor: path,
-          }),
-        )
-      : fileSystem.stat(path),
+/**
+ * This machine's files as a container session may see them: the staged copies of its attachments.
+ * The agent names every path the adapter looks up, so any other answer would tell it what exists here.
+ */
+export const stagedFilesOnly = (
+  fileSystem: FileSystem.FileSystem,
+  isStaged: (hostPath: string) => boolean,
+): FileSystem.FileSystem => {
+  const missing = (method: string, path: string) =>
+    PlatformError.systemError({
+      _tag: "NotFound",
+      module: "FileSystem",
+      method,
+      pathOrDescriptor: path,
+    });
+  const refuse = (method: string) => (path: string) => Effect.fail(missing(method, path));
+  return {
+    ...fileSystem,
+    stat: (path) => (isStaged(path) ? fileSystem.stat(path) : refuse("stat")(path)),
+    readFile: (path) => (isStaged(path) ? fileSystem.readFile(path) : refuse("readFile")(path)),
+    stream: (path, options) =>
+      isStaged(path) ? fileSystem.stream(path, options) : Stream.fail(missing("stream", path)),
+    exists: () => Effect.succeed(false),
+    access: refuse("access"),
+    open: refuse("open"),
+    readFileString: refuse("readFileString"),
+    readDirectory: refuse("readDirectory"),
+    readDirectoryEntries: refuse("readDirectoryEntries"),
+    readLink: refuse("readLink"),
+    realPath: refuse("realPath"),
+  };
+};
+
+/**
+ * The run's policy as the container sees it: its one workspace, without the host's folders or the
+ * workspace's variables, which can hold a token. What the run may do, read-only included, stays.
+ */
+export const containedRuntimePolicy = (policy: RuntimePolicy): RuntimePolicy => {
+  const sandbox = unknownRecord(policy.sandboxPolicy);
+  const { writableRoots: _hostFolders, ...sandboxPolicy } = sandbox ?? {};
+  return {
+    runtimeMode: policy.runtimeMode,
+    interactionMode: policy.interactionMode,
+    cwd: CONTAINER_WORKSPACE,
+    ...(policy.approvalPolicy === undefined ? {} : { approvalPolicy: policy.approvalPolicy }),
+    ...(policy.sandboxPolicy === undefined
+      ? {}
+      : { sandboxPolicy: sandbox === undefined ? policy.sandboxPolicy : sandboxPolicy }),
+    ...(policy.maxRuntimeMode === undefined ? {} : { maxRuntimeMode: policy.maxRuntimeMode }),
+  };
+};
+
+/** Noli's own server over the bridge, and the user's that are reached over HTTP. */
+export const containedAntigravityMcpSession = (
+  session: McpProviderSessionConfig,
+  endpoint: string,
+): McpProviderSessionConfig => {
+  const contained = containedMcpSession(session, endpoint);
+  if (session.tools === undefined) return contained;
+  // A stdio server is a program on the host, configured with its paths and variables.
+  const remote = session.tools.servers.filter((server) => server.transport.type === "http");
+  return {
+    ...contained,
+    tools: { ...session.tools, servers: filterContainerOpenCodeMcpServers(remote) },
+  };
+};
+
+const httpOnlyActivation = (
+  activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined,
+): AcpSessionRuntime.AcpSessionActivationOptions | undefined =>
+  activation === undefined
+    ? undefined
+    : {
+        mcpServers: activation.httpMcpServers ?? [],
+        acpMcpServers: [],
+        httpMcpServers: activation.httpMcpServers ?? [],
+      };
+
+/**
+ * Every session the runtime opens, loads or copies names its MCP servers again. Only the HTTP ones
+ * exist in a container: the others start Noli's own relay, a program on the host.
+ */
+export const withHttpMcpOnly = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+): AcpSessionRuntime.AcpSessionRuntime["Service"] => ({
+  ...runtime,
+  newSession: (activation) => runtime.newSession(httpOnlyActivation(activation)),
+  loadSession: (sessionId, activation) =>
+    runtime.loadSession(sessionId, httpOnlyActivation(activation)),
+  resumeSession: (sessionId, activation) =>
+    runtime.resumeSession(sessionId, httpOnlyActivation(activation)),
+  forkSession: (sessionId, activation, meta) =>
+    runtime.forkSession(sessionId, httpOnlyActivation(activation), meta),
 });
 
 const withContainerExit = (
@@ -164,6 +250,111 @@ const withContainerExit = (
   return Effect.succeed(event);
 };
 
+/**
+ * A session whose every call to the agent first takes the thread's gateway back from another
+ * harness in the same container, and carries only what the container may see.
+ */
+export const confineSession = (
+  session: ProviderAdapter.ProviderAdapterSessionRuntime,
+  container: {
+    readonly bindGateway: Effect.Effect<void>;
+    readonly stageAttachments: (
+      attachments: ReadonlyArray<ChatAttachment>,
+    ) => Effect.Effect<void, ContainerOperationError>;
+    readonly classifyExit: (
+      text?: string,
+    ) => Effect.Effect<ContainerExit.ContainerExitReason | null>;
+  },
+): ProviderAdapter.ProviderAdapterSessionRuntime => {
+  const { bindGateway } = container;
+  const bound =
+    <Input, A, E>(run: (input: Input) => Effect.Effect<A, E>) =>
+    (input: Input) =>
+      Effect.andThen(bindGateway, run(input));
+  const contained = <Input extends { readonly runtimePolicy?: RuntimePolicy | undefined }>(
+    input: Input,
+  ): Input =>
+    input.runtimePolicy === undefined
+      ? input
+      : { ...input, runtimePolicy: containedRuntimePolicy(input.runtimePolicy) };
+  const startWith =
+    (run: ProviderAdapter.ProviderAdapterSessionRuntime["startTurn"]) =>
+    (input: ProviderAdapter.ProviderAdapterTurnInput) =>
+      bindGateway.pipe(
+        Effect.andThen(container.stageAttachments(input.message.attachments)),
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: DRIVER,
+              threadId: input.threadId,
+              providerThreadId: input.providerThread.id,
+              runId: input.runId,
+              cause,
+              refusedBeforePrompt: true,
+            }),
+        ),
+        Effect.andThen(run(contained(input))),
+      );
+  const transform = (event: ProviderAdapter.ProviderAdapterEvent) =>
+    withContainerExit(container.classifyExit, event);
+  const {
+    compactThread,
+    ensureThread,
+    forkThread,
+    resumeThread,
+    resumeTurn,
+    steerTurn,
+    subscribeEvents,
+  } = session;
+  // `providerSession` is a getter, so the fields are replaced in place rather than spread.
+  return Object.assign(session, {
+    ensureThread: bound((input: ProviderAdapter.ProviderAdapterEnsureThreadInput) =>
+      ensureThread(contained(input)),
+    ),
+    resumeThread: bound((input: Parameters<typeof resumeThread>[0]) =>
+      resumeThread(contained(input)),
+    ),
+    forkThread: bound((input: ProviderAdapter.ProviderAdapterForkThreadInput) =>
+      forkThread(contained(input)),
+    ),
+    rollbackThread: bound(session.rollbackThread),
+    readThreadSnapshot: bound(session.readThreadSnapshot),
+    startTurn: startWith(session.startTurn),
+    ...(compactThread === undefined ? {} : { compactThread: startWith(compactThread) }),
+    ...(resumeTurn === undefined
+      ? {}
+      : {
+          resumeTurn: bound((input: ProviderAdapter.ProviderAdapterResumeTurnInput) =>
+            resumeTurn(contained(input)),
+          ),
+        }),
+    steerTurn: (input: ProviderAdapter.ProviderAdapterSteerInput) =>
+      bindGateway.pipe(
+        Effect.andThen(container.stageAttachments(input.message.attachments)),
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapter.ProviderAdapterSteerRunError({
+              driver: DRIVER,
+              providerThreadId: input.providerThread.id,
+              providerTurnId: input.providerTurnId,
+              cause,
+            }),
+        ),
+        Effect.andThen(steerTurn(input)),
+      ),
+    events: Stream.mapEffect(session.events, transform),
+    ...(subscribeEvents === undefined
+      ? {}
+      : {
+          subscribeEvents: (accept?: (event: ProviderAdapter.ProviderAdapterEvent) => boolean) =>
+            Effect.map(subscribeEvents(accept), (subscription) => ({
+              ...subscription,
+              events: Stream.mapEffect(subscription.events, transform),
+            })),
+        }),
+  });
+};
+
 export const makeAntigravityAdapterWithContainers = Effect.fn(
   "makeAntigravityAdapterWithContainers",
 )(function* (options: AntigravityContainerSessionOptions) {
@@ -189,19 +380,7 @@ export const makeAntigravityAdapterWithContainers = Effect.fn(
     prepared: ContainerAntigravityLaunch.PreparedContainerAntigravityLaunch,
   ) {
     yield* Effect.addFinalizer(() => prepared.release);
-    const attachments = makeStagedAttachments(host, (hostPath) =>
-      prepared.stageAttachment(hostPath).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderAdapter.ProviderAdapterProtocolError({
-              driver: DRIVER,
-              detail: "Could not copy an attachment into the container",
-              reason: "attachment_unreadable",
-              cause,
-            }),
-        ),
-      ),
-    );
+    const attachments = makeStagedAttachments(host, prepared.stageAttachment);
 
     const makeRuntime: AntigravityAdapterOptions["makeRuntime"] = Effect.fn(
       "AntigravityContainerSession.makeRuntime",
@@ -235,7 +414,7 @@ export const makeAntigravityAdapterWithContainers = Effect.fn(
       );
       const runtime = yield* makeAntigravityAcpRuntime({
         ...rest,
-        // Only HTTP reaches Noli from a container: the stdio relay is a program on the host.
+        // The same as `withHttpMcpOnly`, for the session the runtime itself starts.
         mcpServers: httpMcpServers ?? [],
         httpMcpServers: httpMcpServers ?? [],
         authMethod: options.authMethod,
@@ -248,7 +427,7 @@ export const makeAntigravityAdapterWithContainers = Effect.fn(
         },
         profileMcpNames,
       });
-      return options.withRuntimePolicy(runtime);
+      return withHttpMcpOnly(options.withRuntimePolicy(runtime));
     });
 
     const {
@@ -273,21 +452,16 @@ export const makeAntigravityAdapterWithContainers = Effect.fn(
           ...mcpSessions,
           read: Effect.fn("AntigravityContainerSession.readMcpSession")(function* (threadId) {
             const mcpSession = yield* mcpSessions.read(threadId);
-            if (mcpSession === undefined) return undefined;
-            const contained = containedMcpSession(mcpSession, prepared.mcpServerUrl);
-            return mcpSession.tools === undefined
-              ? contained
-              : {
-                  ...contained,
-                  tools: {
-                    ...mcpSession.tools,
-                    servers: filterContainerOpenCodeMcpServers(mcpSession.tools.servers),
-                  },
-                };
+            return mcpSession === undefined
+              ? undefined
+              : containedAntigravityMcpSession(mcpSession, prepared.mcpServerUrl);
           }),
         }),
       ),
-      Effect.provideService(FileSystem.FileSystem, withoutContainerPaths(fileSystem)),
+      Effect.provideService(
+        FileSystem.FileSystem,
+        stagedFilesOnly(fileSystem, attachments.isStaged),
+      ),
       // A container thread gets neither this machine's Docker socket nor its command paths.
       Effect.provideService(
         AgentThreadEnvironment,
@@ -301,37 +475,13 @@ export const makeAntigravityAdapterWithContainers = Effect.fn(
     );
     const session = yield* adapter.openSession({
       ...input,
-      runtimePolicy: { ...input.runtimePolicy, cwd: CONTAINER_WORKSPACE },
+      runtimePolicy: containedRuntimePolicy(input.runtimePolicy),
     });
 
-    const transform = (event: ProviderAdapter.ProviderAdapterEvent) =>
-      withContainerExit(prepared.classifyExit, event);
-    const beforeMessage = (message: { readonly attachments: ReadonlyArray<ChatAttachment> }) =>
-      Effect.andThen(prepared.bindGateway, attachments.stageAll(message.attachments));
-    const { subscribeEvents, compactThread, resumeTurn } = session;
-    // `providerSession` is a getter, so the fields are replaced in place rather than spread.
-    return Object.assign(session, {
-      startTurn: wrapTurn(session.startTurn, beforeMessage),
-      steerTurn: wrapTurn(session.steerTurn, beforeMessage),
-      ...(compactThread === undefined
-        ? {}
-        : { compactThread: wrapTurn(compactThread, beforeMessage) }),
-      ...(resumeTurn === undefined
-        ? {}
-        : {
-            resumeTurn: (turn: ProviderAdapter.ProviderAdapterResumeTurnInput) =>
-              Effect.andThen(prepared.bindGateway, resumeTurn(turn)),
-          }),
-      events: Stream.mapEffect(session.events, transform),
-      ...(subscribeEvents === undefined
-        ? {}
-        : {
-            subscribeEvents: (accept?: (event: ProviderAdapter.ProviderAdapterEvent) => boolean) =>
-              Effect.map(subscribeEvents(accept), (subscription) => ({
-                ...subscription,
-                events: Stream.mapEffect(subscription.events, transform),
-              })),
-          }),
+    return confineSession(session, {
+      bindGateway: prepared.bindGateway,
+      stageAttachments: attachments.stageAll,
+      classifyExit: prepared.classifyExit,
     });
   });
 
@@ -362,13 +512,3 @@ export const makeAntigravityAdapterWithContainers = Effect.fn(
     }),
   });
 });
-
-const wrapTurn =
-  <Input extends { readonly message: { readonly attachments: ReadonlyArray<ChatAttachment> } }, E>(
-    run: (input: Input) => Effect.Effect<void, E>,
-    before: (
-      message: Input["message"],
-    ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>,
-  ) =>
-  (input: Input) =>
-    Effect.andThen(before(input.message), run(input));

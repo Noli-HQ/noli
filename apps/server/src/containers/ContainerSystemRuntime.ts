@@ -17,12 +17,14 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type { DockerConnection } from "../docker/DockerEngine.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ANTIGRAVITY_MANAGED_ENVIRONMENT } from "../managedTools/managedExecutable.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { antigravityPlaceholderToken } from "./antigravityPlaceholder.ts";
@@ -111,6 +113,11 @@ export class ContainerSystemRuntime extends Context.Service<
       },
       use: (result: ContainerReadResult) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ContainerSystemError, R>;
+    /**
+     * Removes what an earlier run of the server left on the engine, at most `MAX_ORPHANS` of them.
+     * For startup too: it heeds no policy, as one turned off since still has containers to clear.
+     */
+    readonly reconcileOrphans: Effect.Effect<void, ContainerSystemError>;
   }
 >()("noli/containers/ContainerSystemRuntime") {}
 
@@ -149,6 +156,10 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
   const paths = yield* ContainerPaths.ContainerPaths;
   const settings = yield* ServerSettings.ServerSettingsService;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironmentIdentity);
+  const environmentId = Option.isSome(environment)
+    ? yield* environment.value.getEnvironmentId
+    : undefined;
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
 
   const requireIsolation = Effect.fnUntraced(function* (operation: string) {
@@ -161,53 +172,65 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     }
   });
 
-  const removeContainer = (connection: DockerConnection, name: string) =>
+  /** Containers of this run that may still exist. */
+  const live = new Set<string>();
+  // Engines with nothing left from an earlier run. One that could not be cleared is tried again.
+  const swept = new Set<string>();
+
+  const removeHostFiles = (name: string) =>
+    Effect.forEach(
+      [paths.caDirFor(name), paths.passwdPathFor(name), paths.groupPathFor(name)],
+      (path) =>
+        Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true }).catch(() => {})),
+      { discard: true },
+    );
+
+  /** Whether the container is gone, and its files with it. */
+  const removeContainer = (connection: DockerConnection, name: string): Effect.Effect<boolean> =>
     connection
       .send("removeSystemContainer", "DELETE", `/containers/${encodeURIComponent(name)}?force=true`)
       .pipe(
         Effect.flatMap((response) =>
           // Its record stays while it may still exist, so the next start of Noli removes it.
           response.status < 300 || response.status === 404
-            ? store.removeRuntimeResource({
-                engineId: connection.info.id,
-                kind: "container",
-                name,
-              })
+            ? removeHostFiles(name).pipe(
+                Effect.andThen(
+                  store.removeRuntimeResource({
+                    engineId: connection.info.id,
+                    kind: "container",
+                    name,
+                  }),
+                ),
+                Effect.as(true),
+              )
             : Effect.logWarning("container-system-runtime.remove-failed", {
                 status: response.status,
-              }),
+              }).pipe(Effect.as(false)),
         ),
-        Effect.catch(() => Effect.logWarning("container-system-runtime.remove-failed")),
+        Effect.catch(() =>
+          Effect.logWarning("container-system-runtime.remove-failed").pipe(Effect.as(false)),
+        ),
+        Effect.tap((removed) =>
+          // It has something to clear again.
+          Effect.sync(() => void (removed || swept.delete(connection.info.id))),
+        ),
       );
 
-  // What an earlier run of the server left on an engine is removed once, before the first operation
-  // there. Nothing of this run's is among it, since nothing of this run's has started yet.
-  const swept = new Map<string, Effect.Effect<void>>();
-  const sweepOrphans = Effect.fnUntraced(function* (connection: DockerConnection) {
+  const sweepOrphans = Effect.fn("ContainerSystemRuntime.sweepOrphans")(function* (
+    connection: DockerConnection,
+  ) {
     const engineId = connection.info.id;
-    let sweep = swept.get(engineId);
-    if (sweep === undefined) {
-      sweep = yield* Effect.cached(
-        store.listRuntimeResources(engineId).pipe(
-          Effect.map((resources) =>
-            resources
-              .filter(
-                (resource) => resource.kind === "container" && SYSTEM_ROLES.has(resource.role),
-              )
-              .slice(0, MAX_ORPHANS),
-          ),
-          Effect.flatMap(
-            Effect.forEach((resource) => removeContainer(connection, resource.name), {
-              discard: true,
-            }),
-          ),
-        ),
-      );
-      const concurrent = swept.get(engineId);
-      if (concurrent === undefined) swept.set(engineId, sweep);
-      else sweep = concurrent;
-    }
-    yield* sweep;
+    if (swept.has(engineId)) return;
+    const orphans = (yield* store.listRuntimeResources(engineId)).filter(
+      (resource) =>
+        resource.kind === "container" &&
+        SYSTEM_ROLES.has(resource.role) &&
+        !live.has(resource.name),
+    );
+    const removed = yield* Effect.forEach(orphans.slice(0, MAX_ORPHANS), (orphan) =>
+      removeContainer(connection, orphan.name),
+    );
+    if (orphans.length <= MAX_ORPHANS && removed.every(Boolean)) swept.add(engineId);
   });
 
   /** A running container with a bridge, removed with everything that was made for it. */
@@ -235,14 +258,10 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     const name = `noli-${input.role}-${NodeCrypto.randomBytes(8).toString("hex")}`;
     const brokerThreadId = ThreadId.make(name);
     // Registered first and removed last: each step below may already have run when one fails.
-    yield* Effect.addFinalizer(() =>
-      Effect.forEach(
-        [paths.caDirFor(name), paths.passwdPathFor(name), paths.groupPathFor(name)],
-        (path) =>
-          Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true }).catch(() => {})),
-        { discard: true },
-      ),
-    );
+    yield* Effect.addFinalizer(() => removeHostFiles(name));
+    // Live until the container is gone, so no sweep takes it for an earlier run's.
+    live.add(name);
+    yield* Effect.addFinalizer(() => Effect.sync(() => live.delete(name)));
     yield* ingress.registerProviderBinding(brokerThreadId, { ...input.binding, generation: 1 });
     yield* Effect.addFinalizer(() => ingress.closeThread(brokerThreadId));
 
@@ -282,7 +301,11 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
             User: "0:0",
             WorkingDir: "/tmp",
             Entrypoint: ["/noli/bin/noli-bridge", "init"],
-            Labels: { "noli.managed": input.role, "codes.noli.owner": "runtime" },
+            Labels: {
+              "noli.managed": input.role,
+              "codes.noli.owner": "runtime",
+              ...(environmentId === undefined ? {} : { "codes.noli.environment": environmentId }),
+            },
             HostConfig: {
               NetworkMode: "none",
               CapDrop: ["ALL"],
@@ -394,6 +417,15 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     return Effect.gen(function* () {
       yield* requireIsolation(operation);
       yield* Effect.annotateCurrentSpan({ purpose: input.purpose });
+      // Settled before Docker hears of it: an unproven refresh can spend a grant and lose the
+      // token, and a sign-in's account check has nothing to ask until its operations are recorded.
+      if (
+        input.purpose === "refresh"
+          ? !manifest.issuerOnlyRefreshQualified
+          : !isCloudCodeQualified(manifest)
+      ) {
+        return yield* failed(operation, "Antigravity cannot do this in a container yet.");
+      }
       const container = yield* acquire({
         operation,
         role: ROLES.exchange,
@@ -487,7 +519,12 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
                     }
                   : {
                       allowed: true,
-                      stripHeaders: ["authorization", "x-goog-api-key", "cookie"],
+                      stripHeaders: [
+                        "authorization",
+                        "proxy-authorization",
+                        "x-goog-api-key",
+                        "cookie",
+                      ],
                       injectHeaders: { Authorization: `Bearer ${token}` },
                     },
               ),
@@ -522,7 +559,12 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     use,
   ) => Effect.flatMap(readUsage(input.accessToken), use);
 
-  return ContainerSystemRuntime.of({ withAuthExchange, withReadOnlyOperation });
+  const reconcileOrphans = Effect.gen(function* () {
+    const { connection } = yield* runtime.connectEngine();
+    yield* sweepOrphans(connection);
+  }).pipe(Effect.withSpan("ContainerSystemRuntime.reconcileOrphans"));
+
+  return ContainerSystemRuntime.of({ withAuthExchange, withReadOnlyOperation, reconcileOrphans });
 });
 
 export const layer = Layer.effect(ContainerSystemRuntime, make());

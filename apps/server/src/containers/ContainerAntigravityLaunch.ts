@@ -67,10 +67,16 @@ export type ContainerAuthState = { readonly authTier: "host_gateway" };
  * `docker exec` starts from the image's environment, so leaving these out of ours is not enough.
  */
 const UNSET_VARIABLES = [
+  "ALL_PROXY",
+  "all_proxy",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
   "AGY_ACP_CCPA_PROJECT",
   "AGY_ACP_ENABLE_OAUTH",
   "CLOUDSDK_ACTIVE_CONFIG_NAME",
   "CLOUDSDK_AUTH_ACCESS_TOKEN",
+  "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
   "CLOUDSDK_CONFIG",
   "CLOUDSDK_CORE_ACCOUNT",
   "CLOUDSDK_CORE_PROJECT",
@@ -85,6 +91,7 @@ const UNSET_VARIABLES = [
   "GOOGLE_CLOUD_LOCATION",
   "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_CLOUD_REGION",
   "GOOGLE_GEMINI_BASE_URL",
   "GOOGLE_GENAI_USE_VERTEXAI",
   "GOOGLE_VERTEX_BASE_URL",
@@ -199,6 +206,15 @@ export class AntigravityContainerSignedOutError extends Schema.TaggedError<Antig
   }
 }
 
+/**
+ * The account's sign-in in the vault, as it is when asked. Undefined means signed out; a vault that
+ * could not be read fails instead, which says nothing about the account.
+ */
+export type ReadAntigravityCredential = Effect.Effect<
+  AntigravityTokenFile | undefined,
+  { readonly message: string }
+>;
+
 export interface PreparedContainerAntigravityLaunch {
   /** The thread that owns the container. */
   readonly threadId: ThreadId;
@@ -247,7 +263,7 @@ export class ContainerAntigravityLaunch extends Context.Service<
       readonly authMethod: AntigravityAuthMethod;
       readonly hostEnvironment: Readonly<Record<string, string | undefined>>;
       /** The account's sign-in as it is now: read again for every request the gateway serves. */
-      readonly readCredential: Effect.Effect<AntigravityTokenFile | undefined>;
+      readonly readCredential: ReadAntigravityCredential;
     }) => Effect.Effect<
       PreparedContainerAntigravityLaunch | null,
       PrepareContainerAntigravityError
@@ -399,6 +415,14 @@ const sessionFilePaths = (sessionId: string) => {
   ];
 };
 
+interface LiveSession {
+  active: boolean;
+  readonly binding: ContainerIngress.ContainerProviderAuthBinding;
+}
+
+// The bridge's own listeners, and OpenCode's server: none of them is agy's.
+const RESERVED_PORTS: ReadonlySet<number> = new Set([4096, 18_080, 18_081, 18_082]);
+
 /** `manifest` is the recorded Cloud Code operations; only tests and a qualification run pass one. */
 export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
   manifest: CloudCodeManifest = ANTIGRAVITY_CLOUD_CODE_MANIFEST,
@@ -413,9 +437,11 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
 
   // The thread's live sessions, so a stopped or replaced container ends all of them at once.
-  const sessions = new Map<ThreadId, Set<{ active: boolean }>>();
-  const unregister = reconciler.registerLifecycleListener((threadId) =>
+  const sessions = new Map<ThreadId, Set<LiveSession>>();
+  const unregister = reconciler.registerLifecycleListener((threadId, reason) =>
     Effect.sync(() => {
+      // Importing commits leaves the container, and the session in it, as they are.
+      if (reason === "import") return;
       for (const session of sessions.get(threadId) ?? []) session.active = false;
     }),
   );
@@ -438,7 +464,15 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
         reason: ANTIGRAVITY_UNSUPPORTED_REASONS[input.authMethod],
       });
     }
-    const credential = yield* input.readCredential;
+    const credential = yield* input.readCredential.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ContainerOperationError({
+            operation: "antigravityLaunch",
+            detail: `Noli could not read this account's sign-in: ${cause.message}`,
+          }),
+      ),
+    );
     if (credential === undefined) return yield* new AntigravityContainerSignedOutError();
     const account = accountOf(credential);
 
@@ -447,7 +481,35 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
       .pipe(Effect.catchTags({ ContainerEngineUnavailable: (error) => markedUnavailable(error) }));
     const threadId = target.ownerThreadId;
     const { generation } = handle.record;
-    const session = { active: true };
+    const session: LiveSession = {
+      active: true,
+      binding: {
+        generation,
+        allowedHosts: new Set<string>(CLOUD_CODE_HOSTS),
+        cloudCodeManifest: manifest,
+        authorize: () =>
+          runPromise(
+            Effect.suspend(() =>
+              session.active
+                ? Effect.all([input.readCredential, Clock.currentTimeMillis]).pipe(
+                    Effect.map(([current, now]) =>
+                      antigravityGatewayDecision({ credential: current, account, now }),
+                    ),
+                    Effect.orElseSucceed(() => ({
+                      allowed: false,
+                      denyStatus: 503,
+                      denyReason: "This machine could not read the Antigravity sign-in.",
+                    })),
+                  )
+                : Effect.succeed({
+                    allowed: false,
+                    denyStatus: 403,
+                    denyReason: "no active provider binding for thread",
+                  }),
+            ),
+          ),
+      },
+    };
 
     const exec = (command: {
       readonly cmd: ReadonlyArray<string>;
@@ -480,7 +542,17 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
       session.active = false;
       siblings.delete(session);
       if (siblings.size === 0 && sessions.get(threadId) === siblings) sessions.delete(threadId);
-    });
+    }).pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          // Another session of this account can still be open in the same container.
+          ingress.unregisterProviderBinding(threadId, {
+            binding: session.binding,
+            successor: [...siblings].findLast((sibling) => sibling.active)?.binding,
+          }),
+        ),
+      ),
+    );
 
     const preflight = yield* exec({
       cmd: ["/bin/sh", "-c", PREFLIGHT_SCRIPT],
@@ -498,38 +570,36 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
       });
     }
 
-    const bindGateway = ingress.registerProviderBinding(threadId, {
-      generation,
-      allowedHosts: new Set<string>(CLOUD_CODE_HOSTS),
-      cloudCodeManifest: manifest,
-      authorize: () =>
-        runPromise(
-          Effect.gen(function* () {
-            if (!session.active) {
-              return {
-                allowed: false,
-                denyStatus: 403,
-                denyReason: "no active provider binding for thread",
-              };
-            }
-            const current = yield* input.readCredential;
-            const now = yield* Clock.currentTimeMillis;
-            return antigravityGatewayDecision({ credential: current, account, now });
-          }),
-        ),
-    });
+    const bindGateway = ingress.registerProviderBinding(threadId, session.binding);
     yield* bindGateway;
 
-    const { inspector } = yield* makeContainerAntigravityInspector({
+    const { inspectorFor } = yield* makeContainerAntigravityInspector({
       geminiHome: CONTAINER_ANTIGRAVITY_MOUNT_ROOT,
       exec,
-    });
+    }).pipe(Effect.orDie);
     const isActive = () => session.active;
+    const readCurrent = Effect.map(
+      targets.resolveThread(threadId),
+      (current) =>
+        session.active &&
+        current.target === "container" &&
+        current.record.generation === generation,
+    );
+    // A missed notice must not let a read answer from another generation's container. Questions
+    // asked in one tick share a lookup, which starts after all of them.
+    let lookup: Promise<boolean> | undefined;
+    const isCurrent = () =>
+      session.active
+        ? (lookup ??= Promise.resolve().then(() => {
+            lookup = undefined;
+            return runPromise(readCurrent);
+          }))
+        : Promise.resolve(false);
     const profile = makeConfinedAntigravityProfileAccess({
       binding: { threadId, generation, geminiHome: CONTAINER_ANTIGRAVITY_MOUNT_ROOT },
-      isActive,
+      isCurrent,
       bridge: makeProfileBridge(broker, threadId, runPromise),
-      inspect: inspector,
+      inspect: inspectorFor,
       readClientFile: makeClientFileReader(files, threadId, runPromise),
       removeSession: async (sessionId) => {
         const removed = await runPromise(
@@ -544,6 +614,18 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
       withLanguageServer: (port, use) =>
         Effect.scoped(
           Effect.gen(function* () {
+            if (!Number.isInteger(port) || port < 1 || port > 65_535 || RESERVED_PORTS.has(port)) {
+              return yield* new AntigravityInspectionError({
+                reason: "invalid_request",
+                detail: "the port is not its language server's.",
+              });
+            }
+            if (!(yield* readCurrent)) {
+              return yield* new AntigravityInspectionError({
+                reason: "stale_binding",
+                detail: "the container this session ran in was replaced or stopped.",
+              });
+            }
             const origin = `http://127.0.0.1:${port}`;
             const { client } = yield* Effect.acquireRelease(
               makeContainerLoopbackHttpClient({
@@ -559,11 +641,12 @@ export const make = Effect.fn("ContainerAntigravityLaunch.make")(function* (
     });
 
     const bindingChanged = Effect.gen(function* () {
-      if (!session.active) return true;
-      const current = yield* targets.resolveThread(input.threadId);
-      if (current.target !== "container" || current.record.generation !== generation) return true;
-      const signIn = yield* input.readCredential;
-      return signIn === undefined || accountOf(signIn) !== account;
+      if (!(yield* readCurrent)) return true;
+      return yield* input.readCredential.pipe(
+        Effect.map((signIn) => signIn === undefined || accountOf(signIn) !== account),
+        // An unreadable vault is not a sign-out, and reopening would only fail on it too.
+        Effect.orElseSucceed(() => false),
+      );
     });
 
     return {

@@ -326,7 +326,17 @@ export class ContainerIngress extends Context.Service<
       threadId: ThreadId,
       binding: ContainerProviderAuthBinding,
     ) => Effect.Effect<void>;
-    readonly unregisterProviderBinding: (threadId: ThreadId) => Effect.Effect<void>;
+    /**
+     * With `held`, only that binding gives way, to `successor` when there is one: another harness
+     * may have taken the thread's gateway since.
+     */
+    readonly unregisterProviderBinding: (
+      threadId: ThreadId,
+      held?: {
+        readonly binding: ContainerProviderAuthBinding;
+        readonly successor?: ContainerProviderAuthBinding | undefined;
+      },
+    ) => Effect.Effect<void>;
     /** Binds a thread's host-side Git gateway authorizer for `/authorize-git` and `/git-push-result`. */
     readonly registerGitBinding: (
       threadId: ThreadId,
@@ -935,9 +945,11 @@ const make = Effect.gen(function* () {
         }),
     ),
     unregisterProviderBinding: Effect.fn("ContainerIngress.unregisterProviderBinding")(
-      (threadId: ThreadId) =>
+      (threadId, held) =>
         Effect.sync(() => {
-          providerBindings.delete(threadId);
+          if (held !== undefined && providerBindings.get(threadId) !== held.binding) return;
+          if (held?.successor === undefined) providerBindings.delete(threadId);
+          else providerBindings.set(threadId, held.successor);
         }),
     ),
     registerGitBinding: Effect.fn("ContainerIngress.registerGitBinding")(

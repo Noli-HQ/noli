@@ -5,6 +5,8 @@ import * as NodeStream from "node:stream";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
 
+const STDOUT_FRAME_BYTES = 1024 * 1024;
+
 export interface FakeExecResult {
   readonly exitCode?: number;
   readonly stdout?: string;
@@ -25,12 +27,19 @@ export const fakeExecSocket = (run: (stdin: string) => FakeExecResult | null): N
         if (result === null) continue;
         const exit = Buffer.alloc(4);
         exit.writeUInt32BE(result.exitCode ?? 0);
-        socket.push(
-          Buffer.concat([
+        const stdout = Buffer.from(result.stdout ?? "");
+        const frames: Array<Buffer> = [];
+        for (let offset = 0; offset < stdout.length; offset += STDOUT_FRAME_BYTES) {
+          frames.push(
             ContainerBroker.encodeExecFrame(
               ContainerBroker.EXEC_FRAME_STDOUT,
-              Buffer.from(result.stdout ?? ""),
+              stdout.subarray(offset, offset + STDOUT_FRAME_BYTES),
             ),
+          );
+        }
+        socket.push(
+          Buffer.concat([
+            ...frames,
             ContainerBroker.encodeExecFrame(
               ContainerBroker.EXEC_FRAME_STDERR,
               Buffer.from(result.stderr ?? ""),

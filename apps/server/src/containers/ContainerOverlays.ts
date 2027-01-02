@@ -5,13 +5,16 @@ import * as NodePath from "node:path";
 
 import type { ThreadId } from "@noli/contracts/baseSchemas";
 import { ContainerOperationError, type ContainerOmittedItem } from "@noli/contracts/containers";
+import { isSkillDisabled } from "@noli/shared/agentTools";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
 import { claudeManagedHome, codexManagedSharedHome } from "../provider/managedHomes.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import { filterContainerMcpServers } from "./containerMcpFilter.ts";
 import {
@@ -301,6 +304,8 @@ const copyDirectorySanitized = async (input: {
   readonly omitted: Array<ContainerOmittedItem>;
   readonly budget: { remaining: number };
   readonly depth: number;
+  /** Top-level entries to leave out. */
+  readonly skip?: ((name: string) => boolean) | undefined;
 }): Promise<void> => {
   await NodeFSP.mkdir(input.destDir, { recursive: true, mode: 0o755 });
   if (input.depth === 0) {
@@ -338,6 +343,7 @@ const copyDirectorySanitized = async (input: {
 
   for (const entry of entries) {
     if (entry.name === "." || entry.name === "..") continue;
+    if (input.skip?.(entry.name) === true) continue;
     const srcPath = NodePath.join(input.sourceDir, entry.name);
     const dstPath = NodePath.join(input.destDir, entry.name);
     const relLabel = `${input.labelPrefix}/${entry.name}`;
@@ -464,6 +470,7 @@ const buildAntigravityOverlay = async (input: {
   readonly root: string;
   readonly instructionsFile: string;
   readonly skillsDir: string;
+  readonly disabledSkills: ReadonlyArray<string>;
   readonly omitted: Array<ContainerOmittedItem>;
 }): Promise<void> => {
   const config = NodePath.join(input.root, "config");
@@ -503,12 +510,16 @@ const buildAntigravityOverlay = async (input: {
     omitted: input.omitted,
     budget: { remaining: MAX_OVERLAY_TOTAL_BYTES },
     depth: 0,
+    // Antigravity has no switch of its own for a skill, so a disabled one is left out.
+    skip: (name) => isSkillDisabled(input.disabledSkills, name),
   });
 };
 
 export interface ContainerOverlayOptions {
   /** The container mounts `antigravity_volume`, so its immutable files are mounted over it. */
   readonly antigravity?: boolean | undefined;
+  /** Skills the user turned off. `buildForThread` reads them from the settings. */
+  readonly disabledSkills?: ReadonlyArray<string> | undefined;
 }
 
 export const buildImmutableOverlaySnapshot = async (input: {
@@ -632,6 +643,7 @@ export const buildImmutableOverlaySnapshot = async (input: {
         // `AgentInstructions` writes the user's instructions to every harness's home alike.
         instructionsFile: NodePath.join(input.claudeManagedHomeDir, "CLAUDE.md"),
         skillsDir: NodePath.join(input.claudeManagedHomeDir, "skills"),
+        disabledSkills: input.options?.disabledSkills ?? [],
         omitted,
       });
     }
@@ -693,6 +705,7 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const paths = yield* ContainerPaths.ContainerPaths;
   const pathService = yield* Path.Path;
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const claudeHome = claudeManagedHome(pathService, config.stateDir);
   const codexHome = codexManagedSharedHome(pathService, config.stateDir);
 
@@ -701,13 +714,26 @@ const make = Effect.gen(function* () {
     options?: ContainerOverlayOptions,
   ) {
     const overlaysThreadDir = ContainerPaths.overlaysDirFor(paths.stateDir, threadId);
+    const disabledSkills =
+      options?.antigravity !== true || Option.isNone(settings)
+        ? options?.disabledSkills
+        : yield* settings.value.getSettings.pipe(
+            Effect.map((current) => current.disabledSkills),
+            Effect.mapError(
+              (cause) =>
+                new ContainerOperationError({
+                  operation: "buildOverlay",
+                  detail: `Noli could not read which skills are turned off: ${cause.message}`,
+                }),
+            ),
+          );
     return yield* Effect.tryPromise({
       try: () =>
         buildImmutableOverlaySnapshot({
           overlaysThreadDir,
           claudeManagedHomeDir: claudeHome,
           codexManagedHomeDir: codexHome,
-          options,
+          options: { ...options, disabledSkills },
         }),
       catch: (cause) =>
         new ContainerOperationError({

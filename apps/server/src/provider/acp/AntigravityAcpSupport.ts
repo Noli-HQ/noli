@@ -532,16 +532,16 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       );
     }
     // A staged container path holds only URL-safe characters, and is POSIX whatever this machine is.
-    const uri = yield* (
+    const invalidPath = () =>
+      EffectAcpErrors.AcpRequestError.invalidParams(`Invalid attachment '${attachment.name}'.`);
+    const uri =
       input.hostPathOf === undefined
-        ? path.toFileUrl(attachmentPath)
-        : Effect.succeed(new URL(`file://${attachmentPath}`))
-    ).pipe(
-      Effect.map((url) => url.href),
-      Effect.mapError(() =>
-        EffectAcpErrors.AcpRequestError.invalidParams(`Invalid attachment '${attachment.name}'.`),
-      ),
-    );
+        ? (yield* path.toFileUrl(attachmentPath).pipe(Effect.mapError(invalidPath))).href
+        : // The agent's path is POSIX, whatever this machine is.
+          yield* Effect.try({
+            try: () => new URL(`file://${attachmentPath}`).href,
+            catch: invalidPath,
+          });
     if (pdf) {
       blocks.push({ type: "resource_link", uri, name: attachment.name, mimeType, size });
       continue;

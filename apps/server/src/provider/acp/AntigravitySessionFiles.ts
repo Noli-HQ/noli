@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- container paths are POSIX, whatever Effect's Path is here.
+import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
@@ -121,15 +123,15 @@ const sessionWorkspaceMatches = Effect.fnUntraced(function* (input: {
           : profile.readChild(conversations, name, MAX_SIDECAR_BYTES),
       catch: asAntigravityInspectionError,
     });
-    if (sidecar !== undefined) return (yield* decodeSessionMetadata(sidecar)).cwd === input.cwd;
+    // Container paths mean nothing to this machine's disk, so only their spelling is evened out.
+    const cwd = NodePath.posix.resolve(input.cwd);
+    const isCwd = (workspace: string) => NodePath.posix.resolve(workspace) === cwd;
+    if (sidecar !== undefined) return isCwd((yield* decodeSessionMetadata(sidecar)).cwd);
     const workspaces = yield* Effect.promise(() =>
       readDatabaseWorkspacePaths(profile, input.sessionId),
     );
     if (workspaces === undefined || workspaces.length === 0) return undefined;
-    // Container paths mean nothing to this machine's disk, so they compare as written.
-    return input.some === true
-      ? workspaces.includes(input.cwd)
-      : workspaces.every((workspace) => workspace === input.cwd);
+    return input.some === true ? workspaces.some(isCwd) : workspaces.every(isCwd);
   }
   const base = path.join(
     profile.profileDirectory,

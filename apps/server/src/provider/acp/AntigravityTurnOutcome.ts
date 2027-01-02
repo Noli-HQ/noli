@@ -661,7 +661,9 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
           Effect.orElseSucceed(() => undefined),
         )
       : undefined;
-    if (confined && evidence === undefined) return yield* unproven(result, options);
+    // agy logs at least the message it was sent, and a checkpoint when it compacts. A log that gained
+    // nothing says as little about the turn as one that could not be read.
+    if (confined && evidence?.last === undefined) return yield* unproven(result, options);
     const step = evidence === undefined ? undefined : lastStepOf(evidence, turnStart !== undefined);
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const retired = options?.retired === true;

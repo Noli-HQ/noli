@@ -22,6 +22,11 @@ export interface CloudCodeManifest {
   readonly authMethod: "oauth-personal";
   /** The release the routes were recorded with; null before any was. */
   readonly recordedWith: { readonly version: string; readonly sha256: string } | null;
+  /**
+   * A real run has shown that agy renews and saves a token when it can reach only Google's token
+   * endpoint. Until then a refresh in a container could spend a grant and lose what it got.
+   */
+  readonly issuerOnlyRefreshQualified: boolean;
   readonly routes: Readonly<Record<CloudCodeHost, ReadonlyArray<CloudCodeRoute>>>;
 }
 
@@ -29,6 +34,7 @@ export const ANTIGRAVITY_CLOUD_CODE_MANIFEST: CloudCodeManifest = {
   version: 1,
   authMethod: "oauth-personal",
   recordedWith: null,
+  issuerOnlyRefreshQualified: false,
   routes: { "cloudcode-pa.googleapis.com": [], "daily-cloudcode-pa.googleapis.com": [] },
 };
 
@@ -44,6 +50,7 @@ export const isAllowedCloudCodeRequest = (
   manifest: CloudCodeManifest,
   request: { readonly host: string; readonly method: string; readonly path: string },
 ): boolean => {
+  if (manifest.recordedWith === null) return false;
   const host = request.host.toLowerCase();
   if (!isCloudCodeHost(host)) return false;
   const mark = request.path.indexOf("?");

@@ -39,6 +39,7 @@ import { ANTIGRAVITY_CREDENTIAL_NAMESPACE } from "./ProviderCredentialStore.ts";
 const PROXY_VARIABLE = /^(?:https?|all|no)_proxy$/i;
 // A grant Google no longer honours; anything else may pass and is retried.
 const INVALID_GRANT = /invalid_grant/i;
+const CONTAINER_COMMAND_LIMIT = Duration.seconds(25);
 const PLEASE_SIGN_IN = /please sign in/i;
 
 /** The access token's expiry, or null for a record the refresher cannot renew. */
@@ -68,9 +69,16 @@ export const provenAntigravityRotation = (
     return undefined;
   }
   const refreshToken = after.token.refresh_token || before.token.refresh_token;
-  return refreshToken === undefined
-    ? after
-    : { ...after, token: { ...after.token, refresh_token: refreshToken } };
+  const email = after.id_token_email?.trim() ? after.id_token_email : before.id_token_email;
+  return {
+    ...after,
+    // A session tells by it whether the account is still the one it started on.
+    ...(email === undefined ? {} : { id_token_email: email }),
+    token: {
+      ...after.token,
+      ...(refreshToken === undefined ? {} : { refresh_token: refreshToken }),
+    },
+  };
 };
 
 /** The record as the client's file, marked an hour past due, as Noli's worker marks it. */
@@ -118,42 +126,53 @@ export const makeAntigravityRefresh = Effect.gen(function* () {
           "This machine renews sign-ins only in a container, and it cannot run one. Turn that off in Settings, or renew on another machine.",
       });
     }
-    return yield* systemRuntime.value.withAuthExchange(
-      {
-        accountId,
-        purpose: "refresh",
-        credentialFile: dueTokenFile(before, yield* DateTime.now),
-      },
-      Effect.fnUntraced(function* (exchange) {
-        const child = yield* exchange.start;
-        const [, stderr, exitCode] = yield* Effect.all(
-          [
-            collectUint8StreamText({ stream: child.stdout, maxBytes: 256 * 1024 }),
-            collectUint8StreamText({ stream: child.stderr, maxBytes: 16 * 1024 }),
-            child.exitCode,
-          ],
-          { concurrency: "unbounded" },
-        );
-        const file = yield* exchange.readCredentialFile;
-        const renewed = provenAntigravityRotation(
-          before,
-          file === undefined ? undefined : parseAntigravityTokenFile(file),
-          yield* Clock.currentTimeMillis,
-        );
-        if (renewed !== undefined) return encodeAntigravityCredential(renewed);
-        const refused = INVALID_GRANT.test(stderr.text);
-        yield* Effect.annotateCurrentSpan({
-          refusal: refused ? "invalid_grant" : "none",
-          exitCode,
-        });
-        return yield* new AccountRefreshError({
-          reason: refused ? "rejected" : "transient",
-          detail: refused
-            ? "Antigravity did not renew the account's sign-in."
-            : "Antigravity could not renew the account's sign-in in a container.",
-        });
-      }),
-    );
+    return yield* systemRuntime.value
+      .withAuthExchange(
+        {
+          accountId,
+          purpose: "refresh",
+          credentialFile: dueTokenFile(before, yield* DateTime.now),
+        },
+        Effect.fnUntraced(function* (exchange) {
+          const child = yield* exchange.start;
+          // The token is renewed first. The usage request after it can hang on the network it is
+          // denied, so the command's end is not waited for beyond this.
+          const ended = yield* Effect.all(
+            [
+              collectUint8StreamText({ stream: child.stdout, maxBytes: 256 * 1024 }),
+              collectUint8StreamText({ stream: child.stderr, maxBytes: 16 * 1024 }),
+              child.exitCode,
+            ],
+            { concurrency: "unbounded" },
+          ).pipe(Effect.timeoutOption(CONTAINER_COMMAND_LIMIT));
+          const file = yield* exchange.readCredentialFile;
+          const renewed = provenAntigravityRotation(
+            before,
+            file === undefined ? undefined : parseAntigravityTokenFile(file),
+            yield* Clock.currentTimeMillis,
+          );
+          if (renewed !== undefined) return encodeAntigravityCredential(renewed);
+          const refused = Option.isSome(ended) && INVALID_GRANT.test(ended.value[1].text);
+          yield* Effect.annotateCurrentSpan({
+            refusal: refused ? "invalid_grant" : "none",
+            exitCode: Option.isSome(ended) ? ended.value[2] : "timeout",
+          });
+          return yield* new AccountRefreshError({
+            reason: refused ? "rejected" : "transient",
+            detail: refused
+              ? "Antigravity did not renew the account's sign-in."
+              : "Antigravity could not renew the account's sign-in in a container.",
+          });
+        }),
+      )
+      .pipe(
+        Effect.catchTags({
+          ContainerOperationError: (cause) =>
+            Effect.fail(
+              new AccountRefreshError({ reason: "transient", detail: cause.detail, cause }),
+            ),
+        }),
+      );
   });
 
   const refresh = Effect.fn("AntigravityRefresh.refresh")(

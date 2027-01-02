@@ -493,17 +493,18 @@ export const confinedAntigravityPath = (segments: ReadonlyArray<string>): string
 
 export const makeConfinedAntigravityProfileAccess = (input: {
   readonly binding: AntigravityProfileBinding;
-  /** False once the container's generation, or the account it runs on, is no longer this one. */
-  readonly isActive: () => boolean;
+  /** Whether the thread still runs this generation, and the session in it has not ended. */
+  readonly isCurrent: () => Promise<boolean>;
   readonly bridge: AntigravityProfileBridge;
-  readonly inspect: AntigravitySessionInspector;
+  /** The inspector for one session log, told apart from another file put in its place. */
+  readonly inspect: (fileIdentity: string) => AntigravitySessionInspector;
   readonly readClientFile: ConfinedAntigravityProfileAccess["readClientFile"];
   readonly removeSession: ConfinedAntigravityProfileAccess["removeSession"];
   readonly withLanguageServer: ConfinedAntigravityProfileAccess["withLanguageServer"];
 }): ConfinedAntigravityProfileAccess => {
   const { binding, bridge } = input;
-  const requireActive = () => {
-    if (input.isActive()) return;
+  const requireCurrent = async () => {
+    if (await input.isCurrent()) return;
     throw new AntigravityInspectionError({
       reason: "stale_binding",
       detail: "the container this session ran in was replaced or stopped.",
@@ -511,9 +512,9 @@ export const makeConfinedAntigravityProfileAccess = (input: {
   };
   /** An answer that arrives after the binding went stale is another generation's. */
   const bound = async <A>(read: () => Promise<A>): Promise<A> => {
-    requireActive();
+    await requireCurrent();
     const value = await read();
-    requireActive();
+    await requireCurrent();
     return value;
   };
   const requireSession = (sessionId: string) => {
@@ -535,7 +536,10 @@ export const makeConfinedAntigravityProfileAccess = (input: {
     return proven ? entries.at(-1) : undefined;
   };
   // The agent owns the file, so it must be the same plain file on both sides of the query.
-  const inspecting = <A>(sessionId: string, read: () => Promise<A>) =>
+  const inspecting = <A>(
+    sessionId: string,
+    read: (inspect: AntigravitySessionInspector) => Promise<A>,
+  ) =>
     bound(async () => {
       requireSession(sessionId);
       const segments = sessionDatabaseSegments(sessionId);
@@ -546,7 +550,7 @@ export const makeConfinedAntigravityProfileAccess = (input: {
           detail: "its session log is not a plain file.",
         });
       }
-      const value = await read();
+      const value = await read(input.inspect(`${before.dev}:${before.ino}`));
       const after = await prove(segments, "file");
       if (after === undefined || after.dev !== before.dev || after.ino !== before.ino) {
         throw new AntigravityInspectionError({
@@ -576,31 +580,43 @@ export const makeConfinedAntigravityProfileAccess = (input: {
       bound(async () => {
         const entry = await prove(segments, "file");
         if (entry === undefined) return undefined;
-        const start = Math.max(0, entry.size - maxBytes);
-        const read = await bridge.read(segments.join("/"), start, entry.size - start);
-        return read === undefined ? undefined : { bytes: read.bytes, size: entry.size, start };
+        let { size } = entry;
+        for (;;) {
+          if (size === 0) return { bytes: Buffer.alloc(0), size: 0, start: 0 };
+          const start = Math.max(0, size - maxBytes);
+          const read = await bridge.read(segments.join("/"), start, size - start);
+          if (read === undefined) return undefined;
+          // The agent may still be writing. A file that grew is answered as it was when measured, so
+          // `start` and `size` describe the same bytes; one that shrank is measured again.
+          if (read.size >= size) return { bytes: read.bytes, size, start };
+          size = read.size;
+        }
       }),
     // The runtime records its own paths, so the URI must spell the container path exactly.
-    names: async (uri, segments) => {
-      const url = URL.parse(uri);
-      return (
-        url?.protocol === "file:" &&
-        url.host === "" &&
-        url.pathname === `${binding.geminiHome}/${confinedAntigravityPath(segments)}`
-      );
-    },
+    names: (uri, segments) =>
+      bound(async () => {
+        const url = URL.parse(uri);
+        return (
+          url?.protocol === "file:" &&
+          url.host === "" &&
+          url.search === "" &&
+          url.hash === "" &&
+          url.pathname === `${binding.geminiHome}/${confinedAntigravityPath(segments)}`
+        );
+      }),
     inspect: {
       lastStepIndex: (sessionId) =>
-        inspecting(sessionId, () => input.inspect.lastStepIndex(sessionId)),
+        inspecting(sessionId, (inspect) => inspect.lastStepIndex(sessionId)),
       stepsAfter: (sessionId, after) =>
-        inspecting(sessionId, () => input.inspect.stepsAfter(sessionId, after)),
+        inspecting(sessionId, (inspect) => inspect.stepsAfter(sessionId, after)),
       plannerSteps: (sessionId, indexes) =>
-        inspecting(sessionId, () => input.inspect.plannerSteps(sessionId, indexes)),
+        inspecting(sessionId, (inspect) => inspect.plannerSteps(sessionId, indexes)),
       findInvokeStep: (sessionId, index, match) =>
-        inspecting(sessionId, () => input.inspect.findInvokeStep(sessionId, index, match)),
-      invokeSteps: (sessionId) => inspecting(sessionId, () => input.inspect.invokeSteps(sessionId)),
+        inspecting(sessionId, (inspect) => inspect.findInvokeStep(sessionId, index, match)),
+      invokeSteps: (sessionId) =>
+        inspecting(sessionId, (inspect) => inspect.invokeSteps(sessionId)),
       trajectoryMetadata: (sessionId) =>
-        inspecting(sessionId, () => input.inspect.trajectoryMetadata(sessionId)),
+        inspecting(sessionId, (inspect) => inspect.trajectoryMetadata(sessionId)),
     },
     readClientFile: (path, maxBytes) => bound(() => input.readClientFile(path, maxBytes)),
     removeSession: (sessionId) =>

@@ -1002,7 +1002,7 @@ export const AntigravityDriver: ProviderDriver<
           launches: containerLaunches,
           targets: containerTargets,
           authMethod: auth.authMethod,
-          readCredential: vaultToken.pipe(Effect.orElseSucceed(() => undefined)),
+          readCredential: vaultToken,
           hostEnvironment: processEnvironment,
           childProcessSpawner: spawner,
           withRuntimePolicy,

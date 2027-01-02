@@ -38,6 +38,8 @@ const MAX_PLANNER_INDEXES = 64;
 const LINE_OVERHEAD_BYTES = 1_024;
 // Settling a turn and one subagent check may overlap. More would eat into the container's process limit.
 const MAX_CONCURRENT_READS = 2;
+const MAX_RECENT_ANSWERS = 16;
+const MAX_RECENT_BYTES = 16 * 1024 * 1024;
 // Subagent checks repeat while a child works; its launch record does not change that often.
 const SUBAGENT_READ_INTERVAL_MS = 2_000;
 
@@ -102,19 +104,25 @@ FROM (SELECT newest.idx AS i, newest.step_type AS t,
   WHERE newest.idx > ${index} ORDER BY newest.idx DESC LIMIT 1)`;
     }
     case "planner-steps":
-      return `SELECT json_object('index', idx, 'payload', ${blob("step_payload")}) FROM steps
-WHERE idx IN (${[...new Set(inspection.indexes)].join(", ")}) AND step_format = 0 AND length(step_payload) <= ${MAX_STEP_BYTES}`;
+      // Rows past the scan's size come back by name only, for the caller to ask again.
+      return `SELECT json_object('index', idx, 'deferred', json(CASE WHEN total > ${MAX_CONTAINER_SCAN_BYTES} THEN 'true' ELSE 'false' END),
+  'payload', CASE WHEN total <= ${MAX_CONTAINER_SCAN_BYTES} THEN ${blob("step_payload")} END)
+FROM (SELECT idx, step_payload, sum(length(step_payload)) OVER (ORDER BY idx) AS total FROM steps
+  WHERE idx IN (${[...new Set(inspection.indexes)].join(", ")}) AND step_format = 0 AND length(step_payload) <= ${MAX_STEP_BYTES})
+ORDER BY idx`;
     case "invoke-steps-after":
       // The running totals stop the scan at the first row past a bound, as the host's reader does.
       return `SELECT json_object('payload', ${blob("step_payload")}) FROM (
   SELECT idx, step_payload, row_number() OVER scan AS n,
     sum(length(step_payload)) OVER scan AS total, max(length(step_payload)) OVER scan AS largest
-  FROM steps WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE} AND step_format = 0 AND idx > ${inspection.index}
+  FROM (SELECT idx, step_payload FROM steps
+    WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE} AND step_format = 0 AND idx > ${inspection.index}
+    ORDER BY idx LIMIT ${MAX_INVOKE_ROWS + 1})
   WINDOW scan AS (ORDER BY idx))
 WHERE n <= ${MAX_INVOKE_ROWS} AND coalesce(total, 0) <= ${MAX_CONTAINER_SCAN_BYTES} AND coalesce(largest, 0) <= ${MAX_STEP_BYTES} ORDER BY idx`;
     case "invoke-steps": {
       const bounds = `SELECT count(*) <= ${MAX_INVOKE_ROWS} AND coalesce(sum(length(step_payload)), 0) <= ${MAX_CONTAINER_SCAN_BYTES}
-  AND coalesce(max(length(step_payload)), 0) <= ${MAX_STEP_BYTES} AND coalesce(sum(step_format != 0), 0) = 0
+  AND coalesce(max(length(step_payload)), 0) <= ${MAX_STEP_BYTES} AND coalesce(sum(step_format IS NOT 0), 0) = 0
   FROM steps WHERE step_type = ${INVOKE_SUBAGENT_STEP_TYPE}`;
       return `SELECT json_object('withinBounds', json(CASE WHEN (${bounds}) THEN 'true' ELSE 'false' END));
 SELECT json_object('payload', ${blob("step_payload")}) FROM steps
@@ -139,28 +147,34 @@ const maxOutputBytes = (inspection: AntigravityInspection): number => {
   }
 };
 
+// It goes into a `file:` URI, where `?`, `#` and `%` mean something, and it must not climb.
+const PROFILE_PATH = /^(?:\/(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+)+$/;
+
 /** The exact command for one inspection, which is already validated. */
 export const antigravityInspectionCommand = (
   geminiHome: string,
   inspection: AntigravityInspection,
-): ReadonlyArray<string> => [
-  CONTAINER_SQLITE3_BIN,
-  "-batch",
-  "-bail",
-  // The agent owns its home, and `~/.sqliterc` may hold shell commands.
-  "-init",
-  "/dev/null",
-  "-safe",
-  "-readonly",
-  "-noheader",
-  "-list",
-  "-cmd",
-  `.timeout ${BUSY_TIMEOUT_MS}`,
-  `file:${geminiHome}/${CONVERSATION_SEGMENTS.join("/")}/${inspection.sessionId}.db?mode=ro`,
-  inspection.op === "trajectory-metadata"
-    ? `${query(inspection)};`
-    : `BEGIN;\n${SCHEMA_PROBE};\n${query(inspection)};\nCOMMIT;`,
-];
+): ReadonlyArray<string> => {
+  if (!PROFILE_PATH.test(geminiHome)) throw invalidProfilePath;
+  return [
+    CONTAINER_SQLITE3_BIN,
+    "-batch",
+    "-bail",
+    // The agent owns its home, and `~/.sqliterc` may hold shell commands.
+    "-init",
+    "/dev/null",
+    "-safe",
+    "-readonly",
+    "-noheader",
+    "-list",
+    "-cmd",
+    `.timeout ${BUSY_TIMEOUT_MS}`,
+    `file:${geminiHome}/${CONVERSATION_SEGMENTS.join("/")}/${inspection.sessionId}.db?mode=ro`,
+    inspection.op === "trajectory-metadata"
+      ? `${query(inspection)};`
+      : `BEGIN;\n${SCHEMA_PROBE};\n${query(inspection)};\nCOMMIT;`,
+  ];
+};
 
 const Hex = Schema.NullOr(
   Schema.String.check(
@@ -190,7 +204,7 @@ const decodeStep = Schema.decodeUnknownOption(
   ),
 );
 const decodeIndexedPayload = Schema.decodeUnknownOption(
-  line(Schema.Struct({ index: StepIndex, payload: Hex })),
+  line(Schema.Struct({ index: StepIndex, deferred: Schema.Boolean, payload: Hex })),
 );
 const decodePayload = Schema.decodeUnknownOption(line(Schema.Struct({ payload: Hex })));
 const decodeBounds = Schema.decodeUnknownOption(
@@ -203,6 +217,7 @@ const bytesOf = (hex: string | null) =>
 const failure = (reason: AntigravityInspectionError["reason"], detail: string) =>
   new AntigravityInspectionError({ reason, detail });
 
+const invalidProfilePath = failure("invalid_request", "the profile is not a plain absolute path.");
 const invalidOutput = failure("invalid_output", "its session log gave an unexpected answer.");
 
 // Only which failure it was: sqlite's own text can quote the agent's data.
@@ -253,8 +268,9 @@ const decodeAll = <A>(
   return decoded.map((entry) => entry.value);
 };
 
-const inspectionKey = (inspection: AntigravityInspection) =>
+const inspectionKey = (fileIdentity: string, inspection: AntigravityInspection) =>
   [
+    fileIdentity,
     inspection.op,
     inspection.sessionId,
     "index" in inspection ? inspection.index : "",
@@ -273,8 +289,11 @@ export const makeContainerAntigravityInspector = Effect.fn("ContainerAntigravity
       readonly maxOutputBytes: number;
     }) => Effect.Effect<ContainerExecCommandOutput, ContainerOperationError>;
   }) {
+    if (!PROFILE_PATH.test(input.geminiHome)) return yield* invalidProfilePath;
     const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
     const reads = yield* Semaphore.make(MAX_CONCURRENT_READS);
+    // Subagent checks never hold more than one of them, so a turn can always settle.
+    const sharedReads = yield* Semaphore.make(1);
 
     const inspect = Effect.fn("ContainerAntigravityInspector.inspect")(function* (
       request: unknown,
@@ -309,13 +328,28 @@ export const makeContainerAntigravityInspector = Effect.fn("ContainerAntigravity
       string,
       Deferred.Deferred<InspectionRows, AntigravityInspectionError>
     >();
-    const recent = new Map<string, { readonly at: number; readonly rows: InspectionRows }>();
+    const recent = new Map<
+      string,
+      { readonly at: number; readonly bytes: number; readonly rows: InspectionRows }
+    >();
+    const remember = (key: string, at: number, rows: InspectionRows) => {
+      const bytes = rows.lines.reduce((total, text) => total + text.length, 0);
+      recent.set(key, { at, bytes, rows });
+      let total = 0;
+      for (const answer of recent.values()) total += answer.bytes;
+      for (const [oldest, answer] of recent) {
+        if (recent.size <= MAX_RECENT_ANSWERS && total <= MAX_RECENT_BYTES) break;
+        recent.delete(oldest);
+        total -= answer.bytes;
+      }
+    };
 
     /** For checks that repeat while subagents work: one process per question, and not too often. */
     const inspectShared = Effect.fn("ContainerAntigravityInspector.inspectShared")(function* (
+      fileIdentity: string,
       inspection: AntigravityInspection,
     ) {
-      const key = inspectionKey(inspection);
+      const key = inspectionKey(fileIdentity, inspection);
       const now = yield* Clock.currentTimeMillis;
       for (const [other, { at }] of recent) {
         if (now - at >= SUBAGENT_READ_INTERVAL_MS) recent.delete(other);
@@ -326,25 +360,28 @@ export const makeContainerAntigravityInspector = Effect.fn("ContainerAntigravity
       if (running !== undefined) return yield* Deferred.await(running);
       const flight = Deferred.makeUnsafe<InspectionRows, AntigravityInspectionError>();
       flights.set(key, flight);
-      return yield* inspect(inspection).pipe(
-        Effect.tap((rows) =>
-          Effect.map(Clock.currentTimeMillis, (at) => void recent.set(key, { at, rows })),
-        ),
-        Effect.onExit((exit) =>
-          Effect.sync(() => {
-            flights.delete(key);
-            Deferred.doneUnsafe(
-              flight,
-              Exit.isSuccess(exit) || Exit.hasFails(exit)
-                ? exit
-                : Exit.fail(failure("unavailable", "the read was stopped.")),
-            );
-          }),
-        ),
-      );
+      return yield* sharedReads
+        .withPermits(1)(inspect(inspection))
+        .pipe(
+          Effect.tap((rows) =>
+            Effect.map(Clock.currentTimeMillis, (at) => remember(key, at, rows)),
+          ),
+          Effect.onExit((exit) =>
+            Effect.sync(() => {
+              flights.delete(key);
+              Deferred.doneUnsafe(
+                flight,
+                Exit.isSuccess(exit) || Exit.hasFails(exit)
+                  ? exit
+                  : Exit.fail(failure("unavailable", "the read was stopped.")),
+              );
+            }),
+          ),
+        );
     });
 
-    const inspector: AntigravitySessionInspector = {
+    /** Reads of one session log. `fileIdentity` keeps another file's answers from passing for its own. */
+    const inspectorFor = (fileIdentity: string): AntigravitySessionInspector => ({
       lastStepIndex: async (sessionId) => {
         const { probe, lines } = await runPromise(inspect({ op: "last-step", sessionId }));
         if (!probe.steps) return undefined;
@@ -378,18 +415,26 @@ export const makeContainerAntigravityInspector = Effect.fn("ContainerAntigravity
         };
       },
       plannerSteps: async (sessionId, indexes) => {
-        const { probe, lines } = await runPromise(
-          inspectShared({ op: "planner-steps", sessionId, indexes }),
-        );
-        if (!probe.steps) throw noStepsYet;
-        const payloads = new Map(
-          decodeAll(lines, decodeIndexedPayload).map((row) => [row.index, bytesOf(row.payload)]),
-        );
+        const payloads = new Map<number, Uint8Array | undefined>();
+        let wanted: ReadonlyArray<number> = [...new Set(indexes)];
+        while (wanted.length > 0) {
+          const asked = wanted.slice(0, MAX_PLANNER_INDEXES);
+          const { probe, lines } = await runPromise(
+            inspectShared(fileIdentity, { op: "planner-steps", sessionId, indexes: asked }),
+          );
+          if (!probe.steps) throw noStepsYet;
+          const rows = decodeAll(lines, decodeIndexedPayload);
+          const deferred = rows.flatMap((row) => (row.deferred ? [row.index] : []));
+          // One step always fits, so an answer that defers all it names is not sqlite's.
+          if (deferred.length > 0 && deferred.length === rows.length) throw invalidOutput;
+          for (const row of rows) if (!row.deferred) payloads.set(row.index, bytesOf(row.payload));
+          wanted = [...deferred, ...wanted.slice(MAX_PLANNER_INDEXES)];
+        }
         return indexes.map((index) => payloads.get(index));
       },
       findInvokeStep: async (sessionId, index, match) => {
         const { probe, lines } = await runPromise(
-          inspectShared({ op: "invoke-steps-after", sessionId, index }),
+          inspectShared(fileIdentity, { op: "invoke-steps-after", sessionId, index }),
         );
         if (!probe.steps) throw noStepsYet;
         for (const { payload } of decodeAll(lines, decodePayload)) {
@@ -400,7 +445,9 @@ export const makeContainerAntigravityInspector = Effect.fn("ContainerAntigravity
         return undefined;
       },
       invokeSteps: async (sessionId) => {
-        const { probe, lines } = await runPromise(inspectShared({ op: "invoke-steps", sessionId }));
+        const { probe, lines } = await runPromise(
+          inspectShared(fileIdentity, { op: "invoke-steps", sessionId }),
+        );
         if (!probe.steps) throw noStepsYet;
         const [bounds] = decodeAll(lines.slice(0, 1), decodeBounds);
         if (bounds === undefined) throw invalidOutput;
@@ -412,7 +459,7 @@ export const makeContainerAntigravityInspector = Effect.fn("ContainerAntigravity
         const { lines } = await runPromise(inspect({ op: "trajectory-metadata", sessionId }));
         return decodeAll(lines, decodePayload).flatMap(({ payload }) => bytesOf(payload) ?? []);
       },
-    };
-    return { inspect, inspector };
+    });
+    return { inspect, inspectorFor };
   },
 );

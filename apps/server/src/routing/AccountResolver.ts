@@ -357,7 +357,11 @@ export const make = Effect.gen(function* () {
     const chatGpt = account !== undefined && isChatGpt(account, providerList);
     const antigravityQualified =
       account === undefined
-        ? driver === "antigravity" && antigravityContainerQualified("oauth-personal")
+        ? driver === "antigravity" &&
+          antigravityContainerQualified(
+            providerList.find((provider) => provider.instanceId === instanceId)?.auth.type ??
+              "oauth-personal",
+          )
         : isAntigravityQualified(account, providerList);
     const currentSettings = yield* settings.getSettings.pipe(Effect.orDie);
     const openCodeEndpointSupported =

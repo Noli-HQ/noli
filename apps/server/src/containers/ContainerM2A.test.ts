@@ -382,7 +382,14 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         gatewayGitHosts: new Set(["github.com"]),
       }).ok,
     ).toBe(false);
-    expect(ContainerApprovals.validateRequestedSite({ host: "api.anthropic.com" }).ok).toBe(false);
+    for (const host of [
+      "api.anthropic.com",
+      "cloudcode-pa.googleapis.com",
+      "daily-cloudcode-pa.googleapis.com",
+      "play.googleapis.com",
+    ]) {
+      expect(ContainerApprovals.validateRequestedSite({ host }).ok).toBe(false);
+    }
     expect(ContainerApprovals.validateRequestedSite({ host: "*.npmjs.org" }).ok).toBe(false);
     expect(ContainerApprovals.validateRequestedSite({ host: "127.0.0.1" }).ok).toBe(false);
     expect(ContainerApprovals.validateRequestedSite({ host: "internal.local" }).ok).toBe(false);

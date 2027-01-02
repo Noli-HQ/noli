@@ -6,12 +6,14 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { AccountId } from "@noli/contracts/accounts";
 import { ContainerEngineUnavailable } from "@noli/contracts/containers";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
@@ -21,6 +23,7 @@ import { makeAntigravityRefresh } from "../provider/antigravityRefresh.ts";
 import {
   decodeAntigravityCredential,
   encodeAntigravityCredential,
+  startIsolatedAntigravityCodeLogin,
 } from "../provider/antigravitySignIn.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ANTIGRAVITY_CLOUD_CODE_MANIFEST, type CloudCodeManifest } from "./cloudCodeManifest.ts";
@@ -31,12 +34,13 @@ import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerSystemRuntime from "./ContainerSystemRuntime.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
-import { fakeExecSocket } from "./framedExec.testkit.ts";
+import { fakeExecSocket, type FakeExecResult } from "./framedExec.testkit.ts";
 
 const ACCOUNT = AccountId.make("8c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f");
 const QUALIFIED: CloudCodeManifest = {
   ...ANTIGRAVITY_CLOUD_CODE_MANIFEST,
   recordedWith: { version: "1.5.31", sha256: "0".repeat(64) },
+  issuerOnlyRefreshQualified: true,
   routes: {
     "cloudcode-pa.googleapis.com": [{ method: "POST", path: "/v1internal:retrieveUserQuota" }],
     "daily-cloudcode-pa.googleapis.com": [],
@@ -54,8 +58,11 @@ const RECORD = {
 interface CommandResult {
   readonly exitCode?: number;
   readonly stderr?: string;
+  readonly stdout?: string;
   /** What the command leaves in its token file. */
   readonly tokenFile?: string;
+  /** It never ends by itself. */
+  readonly hangs?: boolean;
 }
 
 /** An engine and bridge that record what was asked of them. */
@@ -64,6 +71,10 @@ const makeMachine = (options: {
   readonly isolated?: boolean;
   readonly manifest?: CloudCodeManifest;
   readonly command?: CommandResult;
+  /** What the refresh-free `usage --json` answers. */
+  readonly usage?: FakeExecResult;
+  /** Docker answers a removal with an error. */
+  readonly removalFails?: () => boolean;
   readonly engineDown?: boolean;
   readonly leftovers?: ReadonlyArray<string>;
 }) => {
@@ -79,6 +90,8 @@ const makeMachine = (options: {
     /** What went over a command's input. */
     inputs: [] as Array<string>,
     tokenFile: undefined as string | undefined,
+    /** Completes once someone waits for the command to end. */
+    awaited: Deferred.makeUnsafe<void>(),
   };
   const { stateDir } = options;
   const connection = {
@@ -90,6 +103,9 @@ const makeMachine = (options: {
         if (operation === "createSystemContainer") {
           state.created.push(body ?? {});
           return { status: 201, body: { Id: "container-id" } };
+        }
+        if (operation === "removeSystemContainer" && options.removalFails?.() === true) {
+          return { status: 500, body: null };
         }
         return { status: operation === "inspectSystemImage" ? 200 : 204, body: null };
       }),
@@ -184,7 +200,7 @@ const makeMachine = (options: {
                   state.tokenFile = stdin;
                   return {};
                 }
-                return { stdout: '{"status":"SUCCESS"}' };
+                return options.usage ?? { stdout: '{"status":"SUCCESS"}' };
               });
             }),
         } as unknown as ContainerBroker.ContainerBroker["Service"]),
@@ -192,11 +208,22 @@ const makeMachine = (options: {
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() =>
             Effect.sync(() => {
-              const { exitCode = 0, stderr = "", tokenFile } = options.command ?? {};
+              const {
+                exitCode = 0,
+                stderr = "",
+                stdout = "",
+                tokenFile,
+                hangs = false,
+              } = options.command ?? {};
+              const open = hangs ? Stream.never : Stream.empty;
               if (tokenFile !== undefined) state.tokenFile = tokenFile;
               return ChildProcessSpawner.makeHandle({
                 pid: ChildProcessSpawner.ProcessId(1),
-                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+                exitCode: Deferred.succeed(state.awaited, undefined).pipe(
+                  Effect.andThen(
+                    hangs ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+                  ),
+                ),
                 exitStatus: Effect.succeed({
                   _tag: "Exited",
                   code: ChildProcessSpawner.ExitCode(exitCode),
@@ -204,8 +231,8 @@ const makeMachine = (options: {
                 isRunning: Effect.succeed(false),
                 kill: () => Effect.void,
                 stdin: Sink.drain,
-                stdout: Stream.empty,
-                stderr: Stream.make(new TextEncoder().encode(stderr)),
+                stdout: Stream.concat(Stream.make(new TextEncoder().encode(stdout)), open),
+                stderr: Stream.concat(Stream.make(new TextEncoder().encode(stderr)), open),
                 all: Stream.empty,
                 getInputFd: () => Sink.drain,
                 getOutputFd: () => Stream.empty,
@@ -379,15 +406,164 @@ describe("ContainerSystemRuntime", () => {
       expect(open.state.docker).toEqual([]);
       const unqualified = makeMachine({ stateDir, manifest: ANTIGRAVITY_CLOUD_CODE_MANIFEST });
       yield* Effect.flip(read.pipe(Effect.provide(unqualified.layer)));
+      yield* Effect.flip(exchange.pipe(Effect.provide(unqualified.layer)));
       expect(unqualified.state.docker).toEqual([]);
+      // Recorded routes do not show that a token renewed without them is saved.
+      const unproven = makeMachine({
+        stateDir,
+        manifest: { ...QUALIFIED, issuerOnlyRefreshQualified: false },
+      });
+      const refused = yield* ContainerSystemRuntime.ContainerSystemRuntime.pipe(
+        Effect.flatMap((runtime) =>
+          runtime.withAuthExchange(
+            { accountId: ACCOUNT, purpose: "refresh", credentialFile: "refresh-secret" },
+            (session) => session.readCredentialFile,
+          ),
+        ),
+        Effect.flip,
+        Effect.provide(unproven.layer),
+      );
+      expect(refused.message).toContain("cannot do this in a container yet");
+      expect([unproven.state.docker, unproven.state.inputs]).toEqual([[], []]);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("clears an earlier run's containers whatever the policy, until they are gone", () =>
+    Effect.gen(function* () {
+      const stateDir = yield* tempState;
+      const orphan = "left-by-a-crash";
+      NodeFS.mkdirSync(NodePath.join(stateDir, "ca", orphan), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(stateDir, `${orphan}.passwd`), "");
+      let failing = true;
+      const machine = makeMachine({
+        stateDir,
+        isolated: false,
+        leftovers: [orphan],
+        removalFails: () => failing,
+      });
+      const { state } = machine;
+      yield* Effect.gen(function* () {
+        const { reconcileOrphans } = yield* ContainerSystemRuntime.ContainerSystemRuntime;
+        yield* reconcileOrphans;
+        expect([...state.registered]).toEqual([orphan]);
+        failing = false;
+        yield* reconcileOrphans;
+        machine.expectNothingLeft();
+        const asked = state.docker.length;
+        yield* reconcileOrphans;
+        expect(state.docker).toHaveLength(asked);
+      }).pipe(Effect.provide(machine.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not take a running container for an earlier run's", () =>
+    Effect.gen(function* () {
+      const stateDir = yield* tempState;
+      // A removal that fails keeps the engine unswept, so the next sweep looks again.
+      let failing = true;
+      const machine = makeMachine({
+        stateDir,
+        leftovers: ["left-by-a-crash"],
+        removalFails: () => failing,
+      });
+      yield* Effect.gen(function* () {
+        const runtime = yield* ContainerSystemRuntime.ContainerSystemRuntime;
+        yield* runtime.withAuthExchange({ accountId: ACCOUNT, purpose: "sign-in" }, () =>
+          Effect.gen(function* () {
+            failing = false;
+            yield* runtime.reconcileOrphans;
+            expect(machine.state.registered.size).toBe(1);
+            expect([...machine.state.registered][0]).toMatch(/^noli-system-auth-exchange-/);
+          }),
+        );
+        machine.expectNothingLeft();
+      }).pipe(Effect.provide(machine.layer));
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("Antigravity sign-in in a container", () => {
+  const LINK = "https://accounts.google.com/o/oauth2/auth?state=fixture";
+  const minted = JSON.stringify(RECORD);
+  const signInOn = Effect.fn("signInOn")(function* (
+    machine: ReturnType<typeof makeMachine>,
+    launchTokenPath: string,
+  ) {
+    const vault: Array<string> = [];
+    const link = yield* Deferred.make<string>();
+    const login = yield* startIsolatedAntigravityCodeLogin({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      accountId: ACCOUNT,
+      runtime: yield* ContainerSystemRuntime.ContainerSystemRuntime,
+      launchTokenPath,
+      vault: {
+        binding: { owner: "noli", key: "fixture" },
+        get: Effect.succeedNone,
+        set: (record) => Effect.sync(() => void vault.push(new TextDecoder().decode(record))),
+        remove: Effect.void,
+      },
+      onAuthorizationUrl: (url) => Effect.asVoid(Deferred.succeed(link, url)),
+      onVerificationUrl: () => Effect.void,
+    });
+    expect(yield* Deferred.await(link)).toBe(LINK);
+    yield* login.submit("code");
+    return { vault, completed: login.completed, machine };
+  });
+
+  it.effect("keeps the refresh token to the exchange and the vault", () =>
+    Effect.gen(function* () {
+      const stateDir = yield* tempState;
+      const launchTokenPath = NodePath.join(yield* tempState, "token");
+      const machine = makeMachine({
+        stateDir,
+        command: { stdout: `${LINK}\n`, tokenFile: minted },
+      });
+      const { vault, completed } = yield* signInOn(machine, launchTokenPath).pipe(
+        Effect.provide(machine.layer),
+      );
+      yield* completed;
+      expect(vault).toHaveLength(1);
+      expect(vault[0]).toContain("refresh-1");
+      expect(NodeFS.readFileSync(launchTokenPath, "utf8")).not.toContain("refresh-1");
+      // Two containers, and the one that checked the account was given a placeholder.
+      expect(machine.state.created).toHaveLength(2);
+      expect(machine.state.inputs.join("\n")).not.toMatch(/refresh|access-1/);
+      machine.expectNothingLeft();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("leaves the vault alone when the account fails its check or the user stops", () =>
+    Effect.gen(function* () {
+      const stateDir = yield* tempState;
+      const launchTokenPath = NodePath.join(yield* tempState, "token");
+      const refused = makeMachine({
+        stateDir,
+        command: { stdout: `${LINK}\n`, tokenFile: minted },
+        usage: { exitCode: 1, stderr: "no access" },
+      });
+      const checked = yield* signInOn(refused, launchTokenPath).pipe(Effect.provide(refused.layer));
+      yield* Effect.flip(checked.completed);
+      refused.expectNothingLeft();
+
+      const waiting = makeMachine({
+        stateDir,
+        command: { stdout: `${LINK}\n`, hangs: true },
+      });
+      const stopped = yield* Effect.scoped(
+        signInOn(waiting, launchTokenPath).pipe(
+          Effect.tap(() => Effect.sync(() => expect(waiting.state.registered.size).toBe(1))),
+        ),
+      ).pipe(Effect.provide(waiting.layer));
+      waiting.expectNothingLeft();
+      expect([...checked.vault, ...stopped.vault]).toEqual([]);
+      expect(NodeFS.existsSync(launchTokenPath)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 
 describe("Antigravity refresh in a container", () => {
   const renewed = JSON.stringify({
     token: { access_token: "access-2", expiry: "2099-06-01T00:00:00Z" },
-    id_token_email: "person@example.com",
   });
   const refreshOn = Effect.fn("refreshOn")(function* (
     machine: ReturnType<typeof makeMachine>,
@@ -435,7 +611,17 @@ describe("Antigravity refresh in a container", () => {
         access_token: "access-2",
         refresh_token: "refresh-1",
       });
+      // Without it, a running session would take the renewal for another account.
+      expect(record?.id_token_email).toBe("person@example.com");
       machine.expectNothingLeft();
+
+      // The denied usage request can also just hang.
+      const stalled = makeMachine({ stateDir, command: { hangs: true, tokenFile: renewed } });
+      const fiber = yield* Effect.forkChild(refreshOn(stalled));
+      yield* Deferred.await(stalled.state.awaited);
+      yield* TestClock.adjust("25 seconds");
+      expect((yield* Fiber.join(fiber)).result._tag).toBe("Success");
+      stalled.expectNothingLeft();
     }).pipe(
       Effect.scoped,
       Effect.provide(
