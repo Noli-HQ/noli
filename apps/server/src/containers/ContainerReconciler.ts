@@ -2490,7 +2490,7 @@ const make = Effect.gen(function* () {
   if (Option.isSome(modelGateway) && modelGateway.value.changes !== undefined) {
     yield* modelGateway.value.changes.pipe(
       Stream.runForEach((threadId) => syncEgressPolicy(threadId).pipe(Effect.ignoreCause)),
-      Effect.forkIn(bgScope),
+      Effect.forkIn(bgScope, { startImmediately: true }),
     );
   }
 

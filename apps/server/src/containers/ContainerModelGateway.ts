@@ -273,7 +273,9 @@ export interface BindThreadModelAccountInput {
   readonly generation: number;
   readonly projectId: ProjectId;
   readonly accountId: AccountId;
-  readonly onRevoked?: ((reason: string) => Effect.Effect<void>) | undefined;
+  readonly onRevoked?:
+    | ((reason: string, bindingRevision: number) => Effect.Effect<void>)
+    | undefined;
 }
 
 export class ContainerModelGateway extends Context.Service<
@@ -295,7 +297,9 @@ export class ContainerModelGateway extends Context.Service<
 >()("noli/containers/ContainerModelGateway") {}
 
 interface ActiveThreadModelBinding extends BoundThreadModelAccount {
-  readonly onRevoked?: ((reason: string) => Effect.Effect<void>) | undefined;
+  readonly onRevoked?:
+    | ((reason: string, bindingRevision: number) => Effect.Effect<void>)
+    | undefined;
 }
 
 const make = Effect.gen(function* () {
@@ -421,7 +425,7 @@ const make = Effect.gen(function* () {
         yield* ingress.closeModelStreamsForThread(threadId);
       }
       if (existing.onRevoked !== undefined) {
-        yield* existing.onRevoked(reason).pipe(Effect.ignoreCause);
+        yield* existing.onRevoked(reason, existing.bindingRevision).pipe(Effect.ignoreCause);
       }
     });
   });

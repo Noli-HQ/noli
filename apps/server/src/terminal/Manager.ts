@@ -4414,6 +4414,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               rows,
             },
             "started",
+            terminalTarget,
           ),
         ),
         Effect.uninterruptible,

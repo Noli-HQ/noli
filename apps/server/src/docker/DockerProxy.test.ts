@@ -3795,41 +3795,112 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         const enginePath = `${runtimeDir}/engine.sock`;
         const threadA = ThreadId.make("thread-e1-agent");
         const unlabelledRuntimeCtrId = "a".repeat(64);
+        const createdAgentCtrId = "b".repeat(64);
         const runtimeVolName = "noli-opencode-secret-vol";
         const forwardedCreates: Array<Record<string, unknown>> = [];
+        const mutatingEngineCalls: Array<string> = [];
+
+        const unlabelledCtrListing = {
+          Id: unlabelledRuntimeCtrId,
+          Names: ["/unlabelled-runtime-ctr"],
+          Image: "buildpack-deps:noble-scm",
+          State: "running",
+          Labels: {},
+        };
+        const unlabelledCtrInspect = {
+          Id: unlabelledRuntimeCtrId,
+          Name: "/unlabelled-runtime-ctr",
+          Created: "2027-01-01T00:00:00Z",
+          State: { Running: true },
+          Config: { Image: "buildpack-deps:noble-scm", Labels: {} },
+          HostConfig: {},
+          NetworkSettings: { Networks: {} },
+          Mounts: [],
+        };
+        const unlabelledVolEntry = {
+          Name: runtimeVolName,
+          Driver: "local",
+          CreatedAt: "2027-01-01T00:00:00Z",
+          Mountpoint: "/var/lib/docker/volumes/noli-opencode-secret-vol/_data",
+          Labels: {},
+        };
+
+        // Real Unix HTTP server answering proxied Docker API calls (list & container create).
+        yield* listenUnix(enginePath, (socket) => {
+          let buf = Buffer.alloc(0);
+          socket.on("data", (chunk: Buffer) => {
+            buf = Buffer.concat([buf, chunk]);
+            const sep = buf.indexOf("\r\n\r\n");
+            if (sep < 0) return;
+            const head = buf.subarray(0, sep).toString("latin1");
+            const firstLine = head.split("\r\n")[0] ?? "";
+            const contentLength = Number(/content-length:\s*(\d+)/i.exec(head)?.[1] ?? 0);
+            if (buf.length < sep + 4 + contentLength) return;
+            const rawBody = buf.subarray(sep + 4, sep + 4 + contentLength).toString("utf8");
+            const writeJson = (status: number, reason: string, data: unknown) => {
+              const payload = JSON.stringify(data);
+              socket.end(
+                `HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\nConnection: close\r\n\r\n${payload}`,
+              );
+            };
+            if (firstLine.startsWith("GET ") && firstLine.includes("/containers/json")) {
+              writeJson(200, "OK", [unlabelledCtrListing]);
+              return;
+            }
+            if (firstLine.startsWith("GET ") && firstLine.includes("/volumes")) {
+              writeJson(200, "OK", { Volumes: [unlabelledVolEntry], Warnings: null });
+              return;
+            }
+            if (firstLine.startsWith("POST ") && firstLine.includes("/containers/create")) {
+              forwardedCreates.push(
+                (rawBody ? JSON.parse(rawBody) : {}) as Record<string, unknown>,
+              );
+              writeJson(201, "Created", { Id: createdAgentCtrId });
+              return;
+            }
+            writeJson(404, "Not Found", { message: `unexpected ${firstLine}` });
+          });
+        });
 
         const engine = fakeEngine(
-          (op, method, path, body) =>
+          (op, method, path) =>
             Effect.sync(() => {
-              if (method === "POST" && path.includes("/containers/create")) {
-                forwardedCreates.push((body ?? {}) as Record<string, unknown>);
-                return { status: 201, body: { Id: "b".repeat(64) } };
+              if (
+                method === "GET" &&
+                (path === `/containers/${unlabelledRuntimeCtrId}/json` ||
+                  path === "/containers/unlabelled-runtime-ctr/json")
+              ) {
+                return { status: 200, body: unlabelledCtrInspect };
               }
-              if (method === "POST" && path.includes("/volumes/create")) {
-                return { status: 201, body: { Name: "agent-vol" } };
+              if (method === "GET" && path === `/containers/${createdAgentCtrId}/json`) {
+                return {
+                  status: 200,
+                  body: {
+                    Id: createdAgentCtrId,
+                    Name: "/agent-spoof-create",
+                    Created: "2027-01-01T00:00:00Z",
+                    Config: { Image: "alpine:3.20", Labels: {} },
+                    HostConfig: {},
+                    NetworkSettings: { Networks: {} },
+                    Mounts: [],
+                  },
+                };
+              }
+              if (method === "GET" && path === `/volumes/${runtimeVolName}`) {
+                return { status: 200, body: unlabelledVolEntry };
+              }
+              if (method === "POST" || method === "DELETE") {
+                mutatingEngineCalls.push(`${method} ${path}`);
               }
               return { status: 404, body: { message: `unexpected ${op} ${method} ${path}` } };
             }),
           enginePath,
           [
             // Registered in container_runtime_resources with ZERO Docker labels!
-            {
-              Id: unlabelledRuntimeCtrId,
-              Names: ["/unlabelled-runtime-ctr"],
-              Image: "buildpack-deps:noble-scm",
-              State: "running",
-              Labels: {},
-            },
+            unlabelledCtrListing,
           ],
           {
-            volumes: [
-              {
-                Name: runtimeVolName,
-                Driver: "local",
-                Mountpoint: "/var/lib/docker/volumes/noli-opencode-secret-vol/_data",
-                Labels: {},
-              },
-            ],
+            volumes: [unlabelledVolEntry],
           },
         );
 
@@ -3840,6 +3911,9 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         const context = yield* buildProxy(runtimeDir, {
           engine,
           runtimeMode: "full-access",
+          threads: new Map<ThreadId, StubThreadShell>([
+            [threadA, { projectId, worktreePath: null, runtimeMode: "full-access" }],
+          ]),
           containerStoreLayer,
         });
         const containerStore = Context.get(context, ContainerStore.ContainerStore);
@@ -3875,7 +3949,8 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         expect(listedEntries.some((entry) => entry.id === unlabelledRuntimeCtrId)).toBe(false);
         expect(listedEntries.some((entry) => entry.id === runtimeVolName)).toBe(false);
 
-        // 0b. Direct DockerProxy mutations refuse runtime resources even for non-agent (user) actors.
+        // 0b. Direct DockerProxy mutations refuse runtime resources even for non-agent (user) actors,
+        // without ever forwarding stop/DELETE to the engine despite 200 inspect responses.
         expect(
           Exit.isFailure(
             yield* Effect.exit(
@@ -3897,8 +3972,10 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
             ),
           ),
         ).toBe(true);
+        expect(mutatingEngineCalls).toEqual([]);
 
         const binding = yield* proxy.hold(threadA, "session:e1");
+        expect(binding).not.toBeNull();
 
         // 1. Unlabelled registered runtime container & volume are hidden from agent inventory.
         const listCtrs = yield* sendUnixHttp(

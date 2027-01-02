@@ -817,8 +817,8 @@ describe("ContainerOpenCodeLaunch env, spec-stdin, dial_local HttpClient, and pe
             directory: "/workspace",
             readImage: () => Effect.die("readImage should not be called when external=false"),
           }).pipe(
-            Effect.provide(NodeServices.layer),
             Effect.provideService(FileSystem.FileSystem, spyFs),
+            Effect.provide(NodeServices.layer),
           ),
         );
         expect(Exit.isFailure(confinedExit)).toBe(true);
@@ -833,8 +833,8 @@ describe("ContainerOpenCodeLaunch env, spec-stdin, dial_local HttpClient, and pe
           directory: tmpDir,
           readImage: () => Effect.die("unused"),
         }).pipe(
-          Effect.provide(NodeServices.layer),
           Effect.provideService(FileSystem.FileSystem, spyFs),
+          Effect.provide(NodeServices.layer),
         );
         expect(hostPreview.mime).toBe("image/png");
         expect(statCalls).toBe(1);
@@ -1019,6 +1019,7 @@ process.on("SIGTERM", () => { clearInterval(timer); process.exit(0); });
           registerLifecycleListener: () => () => {},
         } as unknown as ContainerReconciler.ContainerReconciler["Service"]);
 
+        const hangDialEntered = yield* Deferred.make<void>();
         const brokerLayer = Layer.succeed(ContainerBroker.ContainerBroker, {
           execStdioSpec: (spec: { readonly env: ReadonlyArray<string> }) =>
             Effect.succeed({
@@ -1027,15 +1028,20 @@ process.on("SIGTERM", () => { clearInterval(timer); process.exit(0); });
               stdinSpecLine: `${JSON.stringify({ env: spec.env })}\n`,
             }),
           dialLocal: (input: { readonly generation?: number | undefined }) =>
-            Effect.callback<NodeNet.Socket>((resume) => {
-              spawnedGenerations.push(input.generation);
-              const s = NodeNet.createConnection(sockPath, () => {
-                s.pause();
-                resume(Effect.succeed(s));
-              });
-              s.once("error", () => {
-                s.destroy();
-                resume(Effect.die("socket not ready"));
+            Effect.gen(function* () {
+              if (spawnHangChild) {
+                yield* Deferred.succeed(hangDialEntered, undefined).pipe(Effect.ignore);
+              }
+              return yield* Effect.callback<NodeNet.Socket>((resume) => {
+                spawnedGenerations.push(input.generation);
+                const s = NodeNet.createConnection(sockPath, () => {
+                  s.pause();
+                  resume(Effect.succeed(s));
+                });
+                s.once("error", () => {
+                  s.destroy();
+                  resume(Effect.die("socket not ready"));
+                });
               });
             }).pipe(
               Effect.catchCause(() =>
@@ -1074,7 +1080,7 @@ process.on("SIGTERM", () => { clearInterval(timer); process.exit(0); });
           const hangFiber = yield* Effect.forkChild(
             hangingPrepared.server.withConnection(() => Effect.void),
           );
-          yield* Effect.yieldNow;
+          yield* Deferred.await(hangDialEntered);
           yield* Fiber.interrupt(hangFiber);
           expect(yield* launch.activeOwnerForThread(threadId)).toBeNull();
 

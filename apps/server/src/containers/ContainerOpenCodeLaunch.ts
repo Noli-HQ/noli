@@ -425,11 +425,24 @@ const appendBoundedTail = (current: string, chunk: string): string => {
 const isPortOccupiedError = (output: string): boolean =>
   /eaddrinuse|address already in use|port 4096/i.test(output);
 
+const waitForChildExit = (child: NodeChildProcess.ChildProcess): Effect.Effect<void> =>
+  child.exitCode !== null || child.signalCode !== null
+    ? Effect.void
+    : Effect.callback<void>((resume) => {
+        const done = () => resume(Effect.void);
+        child.once("exit", done);
+        child.once("close", done);
+        return Effect.sync(() => {
+          child.off("exit", done);
+          child.off("close", done);
+        });
+      });
+
 const terminateProcess = Effect.fn("ContainerOpenCodeLaunch.terminateProcess")(function* (
   child: NodeChildProcess.ChildProcess,
 ) {
   if (child.exitCode !== null || child.signalCode !== null) return;
-  const waitForExit = Effect.callback<void>((resume) => {
+  const waitTerm = Effect.callback<void>((resume) => {
     const done = () => resume(Effect.void);
     child.once("exit", done);
     child.once("close", done);
@@ -443,7 +456,7 @@ const terminateProcess = Effect.fn("ContainerOpenCodeLaunch.terminateProcess")(f
       child.off("close", done);
     });
   });
-  const exitedInTime = yield* waitForExit.pipe(
+  const exitedInTime = yield* waitTerm.pipe(
     Effect.as(true),
     Effect.timeoutOption(Duration.seconds(2)),
   );
@@ -455,6 +468,8 @@ const terminateProcess = Effect.fn("ContainerOpenCodeLaunch.terminateProcess")(f
         // Process already exited.
       }
     });
+    // Bounded wait after SIGKILL so the child is reaped and port 4096 is released before respawn.
+    yield* waitForChildExit(child).pipe(Effect.timeoutOption(Duration.millis(500)));
   }
 });
 
@@ -523,49 +538,72 @@ const make = Effect.gen(function* () {
     yield* Deferred.await(flight.done);
   });
 
+  const retireThreadIfRevision = Effect.fn("ContainerOpenCodeLaunch.retireThreadIfRevision")(
+    function* (threadId: ThreadId, expectedBindingRevision?: number) {
+      let flightToAwait: ThreadFlight | undefined;
+      yield* withThreadTransition(
+        threadId,
+        Effect.gen(function* () {
+          const flight = flightsByThread.get(threadId);
+          if (
+            flight !== undefined &&
+            (expectedBindingRevision === undefined ||
+              flight.owner.bindingRevision === expectedBindingRevision)
+          ) {
+            flight.superseded = true;
+            flightsByThread.delete(threadId);
+            flightToAwait = flight;
+            if (flight.child !== null) {
+              yield* terminateProcess(flight.child);
+            }
+          }
+          const existing = activeByThread.get(threadId);
+          if (
+            existing !== undefined &&
+            (expectedBindingRevision === undefined ||
+              existing.owner.bindingRevision === expectedBindingRevision)
+          ) {
+            activeByThread.delete(threadId);
+            yield* stopRunningProcess(existing);
+          }
+          yield* modelGateway.unbindThread(threadId, expectedBindingRevision);
+        }),
+      );
+      if (flightToAwait !== undefined) {
+        yield* Deferred.await(flightToAwait.done);
+      }
+    },
+  );
+
   const retireThread = Effect.fn("ContainerOpenCodeLaunch.retireThread")(function* (
     threadId: ThreadId,
   ) {
-    let flightToAwait: ThreadFlight | undefined;
-    yield* withThreadTransition(
-      threadId,
-      Effect.gen(function* () {
-        const flight = flightsByThread.get(threadId);
-        if (flight !== undefined) {
-          flight.superseded = true;
-          flightsByThread.delete(threadId);
-          flightToAwait = flight;
-          if (flight.child !== null) {
-            yield* terminateProcess(flight.child);
-          }
-        }
-        const existing = activeByThread.get(threadId);
-        if (existing !== undefined) {
-          activeByThread.delete(threadId);
-          yield* stopRunningProcess(existing);
-        }
-        yield* modelGateway.unbindThread(threadId);
-      }),
-    );
-    if (flightToAwait !== undefined) {
-      yield* Deferred.await(flightToAwait.done);
-    }
+    yield* retireThreadIfRevision(threadId);
   });
 
   const unregisterLifecycle = reconciler.registerLifecycleListener((threadId, _reason) =>
     retireThread(threadId).pipe(Effect.ignoreCause),
   );
   yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       unregisterLifecycle();
-    }).pipe(
-      Effect.andThen(
-        Effect.forEach([...activeByThread.values()], (proc) => stopRunningProcess(proc), {
-          concurrency: "unbounded",
-          discard: true,
-        }),
-      ),
-    ),
+      const inFlight = [...flightsByThread.values()];
+      flightsByThread.clear();
+      const activeProcs = [...activeByThread.values()];
+      activeByThread.clear();
+      yield* Effect.forEach(
+        inFlight,
+        (flight) => {
+          flight.superseded = true;
+          return flight.child === null ? Effect.void : terminateProcess(flight.child);
+        },
+        { concurrency: "unbounded", discard: true },
+      );
+      yield* Effect.forEach(activeProcs, (proc) => stopRunningProcess(proc), {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    }),
   );
 
   const startContainerOpenCodeProcess = Effect.fn(
@@ -630,6 +668,12 @@ const make = Effect.gen(function* () {
     // the 15s readiness poll always terminates the child, closes HTTP sockets, and settles `exited`.
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        if (!input.isStartupActive()) {
+          return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+            operation: "container.verify",
+            detail: "Container OpenCode startup was superseded before process spawn.",
+          });
+        }
         const exited = yield* Deferred.make<void>();
         let stdioTail = "";
         let childExited = false;
@@ -808,7 +852,8 @@ const make = Effect.gen(function* () {
       generation,
       projectId: handle.record.projectId,
       accountId: input.accountId,
-      onRevoked: () => retireThread(ownerThreadId),
+      onRevoked: (_reason, revokedRevision) =>
+        retireThreadIfRevision(ownerThreadId, revokedRevision),
     });
 
     const owner: ContainerOpenCodeOwnerKey = {
@@ -851,89 +896,98 @@ const make = Effect.gen(function* () {
         RunningContainerOpenCodeProcess,
         OpenCodeRuntime.OpenCodeRuntimeError
       > {
-        yield* verifyCurrentBinding();
+        // Wrap flight acquisition + registration + startup in one uninterruptibleMask so an
+        // interruption between flightsByThread.set and startup can never leak an unsettled flight.
+        return yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            yield* restore(verifyCurrentBinding());
 
-        // 1. Check active runtime cache; independently verify ALL owner fields before reuse.
-        const existing = activeByThread.get(owner.threadId);
-        if (existing !== undefined && !existing.retired && existing.isAlive()) {
-          if (sameOwner(existing.owner, owner)) {
-            return existing;
-          }
-          // Account, session, generation, or binding changed: retire the previous server BEFORE
-          // starting a replacement on container port 4096.
-          yield* withThreadTransition(
-            owner.threadId,
-            Effect.gen(function* () {
-              yield* verifyCurrentBinding();
-              const current = activeByThread.get(owner.threadId);
-              if (current !== undefined && !sameOwner(current.owner, owner)) {
-                activeByThread.delete(owner.threadId);
-                yield* stopRunningProcess(current);
+            // 1. Check active runtime cache; independently verify ALL owner fields before reuse.
+            const existing = activeByThread.get(owner.threadId);
+            if (existing !== undefined && !existing.retired && existing.isAlive()) {
+              if (sameOwner(existing.owner, owner)) {
+                return existing;
               }
-            }),
-          );
-        }
-
-        // 2. Coalesce concurrent opens for the same owner OR wait for any superseded flight to exit
-        // before spawning a replacement on port 4096.
-        let flight: ThreadFlight | null = null;
-        while (flight === null) {
-          yield* verifyCurrentBinding();
-          const existingFlight = flightsByThread.get(owner.threadId);
-          if (existingFlight !== undefined) {
-            if (!existingFlight.superseded && sameOwner(existingFlight.owner, owner)) {
-              return yield* Deferred.await(existingFlight.ready).pipe(
-                Effect.mapError((err) =>
-                  OpenCodeRuntime.isOpenCodeRuntimeError(err)
-                    ? err
-                    : new OpenCodeRuntime.OpenCodeRuntimeError({
-                        operation: "container.start",
-                        detail: err.message,
-                        cause: err,
-                      }),
+              // Account, session, generation, or binding changed: retire the previous server BEFORE
+              // starting a replacement on container port 4096.
+              yield* restore(
+                withThreadTransition(
+                  owner.threadId,
+                  Effect.gen(function* () {
+                    yield* verifyCurrentBinding();
+                    const current = activeByThread.get(owner.threadId);
+                    if (current !== undefined && !sameOwner(current.owner, owner)) {
+                      activeByThread.delete(owner.threadId);
+                      yield* stopRunningProcess(current);
+                    }
+                  }),
                 ),
               );
             }
-            yield* supersedeFlight(existingFlight);
-            continue;
-          }
-          // Re-check active cache in case a previous owner finished while we waited.
-          const afterWait = activeByThread.get(owner.threadId);
-          if (afterWait !== undefined && !afterWait.retired && afterWait.isAlive()) {
-            if (sameOwner(afterWait.owner, owner)) {
-              return afterWait;
-            }
-            yield* withThreadTransition(
-              owner.threadId,
-              Effect.gen(function* () {
-                yield* verifyCurrentBinding();
-                const current = activeByThread.get(owner.threadId);
-                if (current !== undefined && !sameOwner(current.owner, owner)) {
-                  activeByThread.delete(owner.threadId);
-                  yield* stopRunningProcess(current);
-                }
-              }),
-            );
-          }
-          const createdFlight: ThreadFlight = {
-            owner,
-            ready: yield* Deferred.make<
-              RunningContainerOpenCodeProcess,
-              OpenCodeRuntime.OpenCodeRuntimeError | ContainerConfinementError
-            >(),
-            done: yield* Deferred.make<void>(),
-            superseded: false,
-            child: null,
-          };
-          flightsByThread.set(owner.threadId, createdFlight);
-          flight = createdFlight;
-        }
 
-        const activeFlight = flight;
-        // 3. Perform startup and readiness check OUTSIDE the state lock (Rule #3), guaranteeing
-        // cleanup & Deferred settlement even when this fiber is interrupted mid-startup.
-        return yield* Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* () {
+            // 2. Coalesce concurrent opens for the same owner OR wait for any superseded flight to exit
+            // before spawning a replacement on port 4096.
+            let flight: ThreadFlight | null = null;
+            while (flight === null) {
+              yield* restore(verifyCurrentBinding());
+              const existingFlight = flightsByThread.get(owner.threadId);
+              if (existingFlight !== undefined) {
+                if (!existingFlight.superseded && sameOwner(existingFlight.owner, owner)) {
+                  return yield* restore(
+                    Deferred.await(existingFlight.ready).pipe(
+                      Effect.mapError((err) =>
+                        OpenCodeRuntime.isOpenCodeRuntimeError(err)
+                          ? err
+                          : new OpenCodeRuntime.OpenCodeRuntimeError({
+                              operation: "container.start",
+                              detail: err.message,
+                              cause: err,
+                            }),
+                      ),
+                    ),
+                  );
+                }
+                yield* restore(supersedeFlight(existingFlight));
+                continue;
+              }
+              // Re-check active cache in case a previous owner finished while we waited.
+              const afterWait = activeByThread.get(owner.threadId);
+              if (afterWait !== undefined && !afterWait.retired && afterWait.isAlive()) {
+                if (sameOwner(afterWait.owner, owner)) {
+                  return afterWait;
+                }
+                yield* restore(
+                  withThreadTransition(
+                    owner.threadId,
+                    Effect.gen(function* () {
+                      yield* verifyCurrentBinding();
+                      const current = activeByThread.get(owner.threadId);
+                      if (current !== undefined && !sameOwner(current.owner, owner)) {
+                        activeByThread.delete(owner.threadId);
+                        yield* stopRunningProcess(current);
+                      }
+                    }),
+                  ),
+                );
+                continue;
+              }
+              const createdFlight: ThreadFlight = {
+                owner,
+                ready: yield* Deferred.make<
+                  RunningContainerOpenCodeProcess,
+                  OpenCodeRuntime.OpenCodeRuntimeError | ContainerConfinementError
+                >(),
+                done: yield* Deferred.make<void>(),
+                superseded: false,
+                child: null,
+              };
+              flightsByThread.set(owner.threadId, createdFlight);
+              flight = createdFlight;
+            }
+
+            const activeFlight = flight;
+            // 3. Perform startup and readiness check OUTSIDE any lock (Rule #3), guaranteeing
+            // cleanup & Deferred settlement even when this fiber is interrupted mid-startup.
             const startedExit = yield* Effect.exit(
               restore(
                 startContainerOpenCodeProcess({

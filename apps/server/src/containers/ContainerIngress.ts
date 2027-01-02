@@ -362,6 +362,15 @@ const make = Effect.gen(function* () {
   const modelBindings = new Map<string, ContainerModelAuthBinding>();
   let mcpHttpServer: NodeHttp.Server | undefined;
 
+  const detachModelSocket = (threadId: ThreadId, socket: NodeNet.Socket) => {
+    const sockets = liveModelSockets.get(threadId);
+    if (sockets === undefined) return;
+    sockets.delete(socket);
+    if (sockets.size === 0) {
+      liveModelSockets.delete(threadId);
+    }
+  };
+
   const safeJsonReply = (
     req: NodeHttp.IncomingMessage,
     res: NodeHttp.ServerResponse,
@@ -709,6 +718,11 @@ const make = Effect.gen(function* () {
         return;
       }
       const decision = maybeDecision.value;
+      if (decision.afterReply !== undefined) {
+        // Detach this reply socket before flushing so closeModelStreamsForThread in afterReply
+        // destroys all other live model sockets without abruptly RSTing this connection: close reply.
+        detachModelSocket(socketIdentity.threadId, req.socket);
+      }
       safeJsonReply(
         req,
         res,
@@ -734,6 +748,7 @@ const make = Effect.gen(function* () {
         decision.afterReply === undefined
           ? undefined
           : () => {
+              detachModelSocket(socketIdentity.threadId, req.socket);
               void runPromise(decision.afterReply!.pipe(Effect.ignoreCause));
             },
       );

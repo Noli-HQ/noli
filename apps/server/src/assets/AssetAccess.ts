@@ -621,14 +621,44 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
     const path = yield* Path.Path;
     const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
     const parsedRootRef = parseContainerWorkspaceRef(input.workspaceRoot);
-    const relativePath =
-      parsedRootRef !== null
-        ? isContainerWorkspaceRef(input.requestedPath)
-          ? (parseContainerWorkspaceRef(input.requestedPath)?.relativePath ?? input.requestedPath)
-          : input.requestedPath
-        : path.isAbsolute(input.requestedPath)
-          ? path.relative(input.workspaceRoot, input.requestedPath)
-          : input.requestedPath;
+    let relativePath: string;
+    if (parsedRootRef !== null) {
+      if (isContainerWorkspaceRef(input.requestedPath)) {
+        const parsedRequested = parseContainerWorkspaceRef(input.requestedPath);
+        if (parsedRequested === null || parsedRequested.threadId !== parsedRootRef.threadId) {
+          return yield* new AssetWorkspacePathValidationError({
+            resource: input.resource,
+            cause: "Requested container workspace ref does not match the thread workspace.",
+          });
+        }
+        relativePath = parsedRequested.relativePath;
+      } else if (
+        input.requestedPath === "/workspace" ||
+        input.requestedPath.startsWith("/workspace/")
+      ) {
+        relativePath = input.requestedPath.slice("/workspace".length).replace(/^\/+/, "");
+      } else if (path.isAbsolute(input.requestedPath)) {
+        // Host bind_worktree paths (e.g. from filePreviewMode.ts / openFileInPreview.ts) must
+        // resolve through ConfinedWorkspaces to the same owning container thread.
+        const requestedConfined = yield* resolveConfinedContext(input.requestedPath);
+        if (
+          requestedConfined.kind !== "container" ||
+          requestedConfined.resolved.threadId !== parsedRootRef.threadId
+        ) {
+          return yield* new AssetWorkspacePathValidationError({
+            resource: input.resource,
+            cause: "Requested absolute path is outside this container thread workspace.",
+          });
+        }
+        relativePath = requestedConfined.resolved.relativePath;
+      } else {
+        relativePath = input.requestedPath;
+      }
+    } else {
+      relativePath = path.isAbsolute(input.requestedPath)
+        ? path.relative(input.workspaceRoot, input.requestedPath)
+        : input.requestedPath;
+    }
     const resolved = yield* workspacePaths
       .resolveRelativePathWithinRoot({
         workspaceRoot: parsedRootRef !== null ? "/workspace" : input.workspaceRoot,
@@ -675,7 +705,11 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
       if (isDraftMedia) {
         return yield* finalizeAbsoluteMediaFileAsset({
           ...input,
-          requestedPath: path.join(confined.resolved.worktreeRoot, resolved.relativePath),
+          requestedPath: joinWorkspaceRootAndRelative(
+            path,
+            confined.resolved.worktreeRoot,
+            resolved.relativePath,
+          ),
         });
       }
       const imageDimensions = yield* readContainerImageDimensions(

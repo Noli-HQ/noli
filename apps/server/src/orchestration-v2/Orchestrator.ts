@@ -9404,7 +9404,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: targetRun.id,
         rootNodeId: nextRootNodeId,
         providerThreadId: restartProviderThread.id,
-        cwd: checkpointCwd ?? session.providerSession.cwd,
+        cwd: checkpointCwd,
         createdAt: now,
       })
       .pipe(

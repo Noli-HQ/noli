@@ -406,8 +406,11 @@ export const make = Effect.gen(function* () {
           .pipe(Effect.orElseSucceed(() => null));
         if (
           record !== null &&
+          record.executionTarget === "container" &&
           record.workspaceMode === "bind_worktree" &&
-          record.worktreePath !== null
+          record.worktreePath !== null &&
+          record.worktreeRemovedAt === null &&
+          record.actualState !== "deleted"
         ) {
           return record.worktreePath;
         }
