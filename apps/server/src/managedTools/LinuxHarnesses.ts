@@ -1,5 +1,5 @@
 /**
- * Fetches the Linux Claude Code and Codex that container threads run, from the same publishers and
+ * Fetches the Linux harnesses that container threads run, from the same publishers and
  * under the same checks as this machine's own. They are internal: Settings never lists them, and
  * nothing downloads until a container needs one.
  */
@@ -22,6 +22,7 @@ import {
 } from "./linuxHarness.ts";
 import type { ManagedToolFetchError } from "./managedToolFetch.ts";
 import * as ManagedToolStore from "./ManagedToolStore.ts";
+import { antigravitySource } from "./sources/antigravity.ts";
 import { claudeCodeSource } from "./sources/claudeCode.ts";
 import { codexSource } from "./sources/codex.ts";
 import { opencodeSource } from "./sources/opencode.ts";
@@ -37,6 +38,7 @@ const SOURCES: Record<LinuxHarness, ManagedToolSource> = {
   "claude-code": claudeCodeSource,
   codex: codexSource,
   opencode: opencodeSource,
+  antigravity: antigravitySource,
 };
 
 /** The publisher has no Linux release Noli may offer, and none is installed. */

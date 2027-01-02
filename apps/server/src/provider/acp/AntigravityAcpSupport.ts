@@ -59,6 +59,12 @@ export {
   legacyAntigravityFamily,
   OPEN_MODEL_ACCESS_RELEASE,
 };
+import {
+  antigravityProfileAccess,
+  type AntigravityProfileSource,
+  asAntigravityInspectionError,
+  type ConfinedAntigravityProfileAccess,
+} from "./AntigravityProfileAccess.ts";
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
 
 export interface AntigravityAcpRuntimeInput extends Omit<
@@ -438,6 +444,8 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     attachment: NonNullable<ProviderSendTurnInput["attachments"]>[number],
   ) => string | null;
   readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
+  /** This machine's copy of a path the agent sees under another name, as in a container. */
+  readonly hostPathOf?: (attachmentPath: string) => string;
 }): Effect.fn.Return<
   ReadonlyArray<EffectAcpSchema.ContentBlock>,
   EffectAcpErrors.AcpError,
@@ -479,8 +487,9 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
         `Invalid attachment '${attachment.name}'.`,
       );
     }
+    const hostPath = input.hostPathOf?.(attachmentPath) ?? attachmentPath;
     const info = yield* fileSystem
-      .stat(attachmentPath)
+      .stat(hostPath)
       .pipe(
         Effect.mapError(() =>
           EffectAcpErrors.AcpRequestError.invalidParams(
@@ -522,7 +531,12 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
         `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
       );
     }
-    const uri = yield* path.toFileUrl(attachmentPath).pipe(
+    // A staged container path holds only URL-safe characters, and is POSIX whatever this machine is.
+    const uri = yield* (
+      input.hostPathOf === undefined
+        ? path.toFileUrl(attachmentPath)
+        : Effect.succeed(new URL(`file://${attachmentPath}`))
+    ).pipe(
       Effect.map((url) => url.href),
       Effect.mapError(() =>
         EffectAcpErrors.AcpRequestError.invalidParams(`Invalid attachment '${attachment.name}'.`),
@@ -532,7 +546,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       blocks.push({ type: "resource_link", uri, name: attachment.name, mimeType, size });
       continue;
     }
-    const bytes = yield* fileSystem.stream(attachmentPath, { bytesToRead: limit + 1 }).pipe(
+    const bytes = yield* fileSystem.stream(hostPath, { bytesToRead: limit + 1 }).pipe(
       Stream.runCollect,
       Effect.map((chunks) => Buffer.concat(chunks)),
       Effect.mapError(() =>
@@ -611,19 +625,44 @@ const decodeAntigravityPluginManifest = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Struct({ disabled: Schema.optional(Schema.Boolean) })),
 );
 
+const MAX_PROFILE_CONFIG_BYTES = 1024 * 1024;
+// Read once, before the first prompt, when agy has only logged its start.
+const MAX_STARTUP_LOG_BYTES = 1024 * 1024;
+
+const profilePromise = <A>(read: () => Promise<A>) =>
+  Effect.tryPromise({ try: read, catch: asAntigravityInspectionError });
+
+/** One of the profile's configuration files. The host's may be links the user made; a container's may not. */
+const readProfileConfig = Effect.fn("readAntigravityProfileConfig")(function* (
+  source: AntigravityProfileSource,
+  ...segments: ReadonlyArray<string>
+) {
+  const profile = antigravityProfileAccess(source);
+  if (profile._tag === "confined") {
+    const contents = yield* profilePromise(async () =>
+      (await profile.entry(segments, "file")) === undefined
+        ? undefined
+        : profile.readChild(segments.slice(0, -1), segments.at(-1)!, MAX_PROFILE_CONFIG_BYTES),
+    );
+    return yield* Effect.fromNullishOr(contents);
+  }
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  return yield* fs.readFileString(path.join(profile.profileDirectory, ...segments));
+});
+
 // agy skips a plugin without a manifest, with one that does not parse, or with
 // `"disabled": true` unless config.json enables it.
 const isAntigravityPluginLoaded = Effect.fn("isAntigravityPluginLoaded")(function* (
-  pluginDirectory: string,
+  source: AntigravityProfileSource,
+  pluginSegments: ReadonlyArray<string>,
   enabled: boolean | undefined,
 ) {
   if (enabled === false) return false;
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   for (const segments of ANTIGRAVITY_PLUGIN_MANIFEST_PATHS) {
-    const raw = yield* fs
-      .readFileString(path.join(pluginDirectory, ...segments))
-      .pipe(Effect.option);
+    const raw = yield* readProfileConfig(source, ...pluginSegments, ...segments).pipe(
+      Effect.option,
+    );
     if (Option.isNone(raw)) continue;
     const manifest = yield* decodeAntigravityPluginManifest(raw.value.replace(/^\uFEFF/, "")).pipe(
       Effect.option,
@@ -633,43 +672,62 @@ const isAntigravityPluginLoaded = Effect.fn("isAntigravityPluginLoaded")(functio
   return false;
 });
 
-const readEnabledMcpNames = Effect.fn("readEnabledMcpNames")(function* (configFile: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const config = yield* fs
-    .readFileString(configFile)
-    .pipe(Effect.flatMap(decodeAntigravityMcpConfig), Effect.option);
+const readEnabledMcpNames = Effect.fn("readEnabledMcpNames")(function* (
+  source: AntigravityProfileSource,
+  ...segments: ReadonlyArray<string>
+) {
+  const config = yield* readProfileConfig(source, ...segments).pipe(
+    Effect.flatMap(decodeAntigravityMcpConfig),
+    Effect.option,
+  );
   if (Option.isNone(config)) return [];
   return Object.entries(config.value.mcpServers)
     .filter(([, server]) => server.disabled !== true)
     .map(([name]) => name);
 });
 
-export const readAntigravityProfileMcpNames = Effect.fn("readAntigravityProfileMcpNames")(
-  function* (profileDirectory: string) {
+const listProfilePlugins = Effect.fn("listAntigravityProfilePlugins")(
+  function* (source: AntigravityProfileSource, segments: ReadonlyArray<string>) {
+    const profile = antigravityProfileAccess(source);
+    if (profile._tag === "confined") {
+      return yield* profilePromise(async () =>
+        (await profile.entry(segments, "directory")) === undefined ? [] : profile.list(segments),
+      );
+    }
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const configDirectory = path.join(profileDirectory, "config");
-    const names = yield* readEnabledMcpNames(path.join(configDirectory, "mcp_config.json"));
-
-    const pluginsDirectory = path.join(configDirectory, "plugins");
-    const plugins = yield* fs.readDirectoryEntries(pluginsDirectory).pipe(
-      Effect.map(directoryCandidateNames),
-      Effect.orElseSucceed((): ReadonlyArray<string> => []),
+    return directoryCandidateNames(
+      yield* fs.readDirectoryEntries(path.join(profile.profileDirectory, ...segments)),
     );
+  },
+  Effect.orElseSucceed((): ReadonlyArray<string> => []),
+);
+
+export const readAntigravityProfileMcpNames = Effect.fn("readAntigravityProfileMcpNames")(
+  function* (source: AntigravityProfileSource) {
+    const names = yield* readEnabledMcpNames(source, "config", "mcp_config.json");
+
+    const pluginsSegments = ["config", "plugins"];
+    const plugins = yield* listProfilePlugins(source, pluginsSegments);
     if (plugins.length === 0) return names;
-    const preferences = yield* fs
-      .readFileString(path.join(configDirectory, "config.json"))
-      .pipe(Effect.flatMap(decodeAntigravityPluginPreferences), Effect.option);
+    const preferences = yield* readProfileConfig(source, "config", "config.json").pipe(
+      Effect.flatMap(decodeAntigravityPluginPreferences),
+      Effect.option,
+    );
     const pluginPreferences = Option.isSome(preferences) ? preferences.value.plugins : undefined;
     for (const plugin of plugins.toSorted()) {
-      const pluginDirectory = path.join(pluginsDirectory, plugin);
+      const pluginSegments = [...pluginsSegments, plugin];
       if (
-        !(yield* isAntigravityPluginLoaded(pluginDirectory, pluginPreferences?.[plugin]?.enabled))
+        !(yield* isAntigravityPluginLoaded(
+          source,
+          pluginSegments,
+          pluginPreferences?.[plugin]?.enabled,
+        ))
       ) {
         continue;
       }
       // agy reports a plugin's server as `<plugin>_<server>` in GetMcpServerStates.
-      const pluginNames = yield* readEnabledMcpNames(path.join(pluginDirectory, "mcp_config.json"));
+      const pluginNames = yield* readEnabledMcpNames(source, ...pluginSegments, "mcp_config.json");
       names.push(...pluginNames.map((name) => `${plugin}_${name}`));
     }
     return names;
@@ -713,15 +771,36 @@ export const antigravityProfileMcpPollSchedule = Schedule.spaced(
   ),
 );
 
+/** The start of this process's own log, where agy names its language server's port. */
+const readLanguageServerLog = Effect.fnUntraced(function* (
+  profile: ConfinedAntigravityProfileAccess,
+  logFile: string,
+) {
+  const directory = ["antigravity-acp", "log"];
+  const name = logFile.slice(logFile.lastIndexOf("/") + 1);
+  const contents = yield* profilePromise(async () =>
+    (await profile.entry([...directory, name], "file")) === undefined
+      ? undefined
+      : profile.readChild(directory, name, MAX_STARTUP_LOG_BYTES),
+  );
+  return yield* Effect.fromNullishOr(contents);
+});
+
 // agy registers profile MCP tools asynchronously. The language server in this process knows
 // which servers have settled; the shared schema cache belongs to the whole profile.
 export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
-  function* (profileDirectory: string, logFile: string) {
-    const fs = yield* FileSystem.FileSystem;
-    const names = yield* readAntigravityProfileMcpNames(profileDirectory);
+  function* (source: AntigravityProfileSource, logFile: string) {
+    const names = yield* readAntigravityProfileMcpNames(source);
     if (names.length === 0) return;
 
-    const log = yield* fs.readFileString(logFile).pipe(Effect.option);
+    const profile = antigravityProfileAccess(source);
+    const log =
+      profile._tag === "confined"
+        ? yield* readLanguageServerLog(profile, logFile).pipe(Effect.option)
+        : yield* FileSystem.FileSystem.pipe(
+            Effect.flatMap((fs) => fs.readFileString(logFile)),
+            Effect.option,
+          );
     if (Option.isNone(log)) return;
     const port = Number(
       /^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$/m.exec(
@@ -730,30 +809,36 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
     );
     if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
 
-    const settled = HttpClient.post(
-      `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`,
-      {
+    const settled = (origin: string) =>
+      HttpClient.post(`${origin}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`, {
         headers: { "Connect-Protocol-Version": "1" },
         body: HttpBody.text("{}", "application/json"),
-      },
-    ).pipe(
-      Effect.flatMap(HttpClientResponse.filterStatusOk),
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(AntigravityMcpStates)),
-      Effect.map(({ states = [] }) => {
-        const complete = new Set(
-          states
-            .filter(({ status }) => terminalProfileMcpStatuses.has(status))
-            .map(({ spec }) => spec.serverName),
-        );
-        return names.every((name) => complete.has(name));
-      }),
-      Effect.orElseSucceed(() => true),
-    );
-    yield* settled.pipe(
-      Effect.repeat({ schedule: antigravityProfileMcpPollSchedule, while: (ready) => !ready }),
-      Effect.timeoutOption("10 seconds"),
+      }).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(AntigravityMcpStates)),
+        Effect.map(({ states = [] }) => {
+          const complete = new Set(
+            states
+              .filter(({ status }) => terminalProfileMcpStatuses.has(status))
+              .map(({ spec }) => spec.serverName),
+          );
+          return names.every((name) => complete.has(name));
+        }),
+        Effect.orElseSucceed(() => true),
+      );
+    const waitUntilSettled = (origin: string) =>
+      settled(origin).pipe(
+        Effect.repeat({ schedule: antigravityProfileMcpPollSchedule, while: (ready) => !ready }),
+        Effect.timeoutOption("10 seconds"),
+        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      );
+    if (profile._tag === "confined") {
+      // That port is on the container's loopback; the same port here is some other program.
+      yield* profile.withLanguageServer(port, waitUntilSettled).pipe(Effect.ignore);
+      return;
+    }
+    yield* waitUntilSettled(`http://127.0.0.1:${port}`).pipe(
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
-      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.provide(FetchHttpClient.layer),
     );
   },

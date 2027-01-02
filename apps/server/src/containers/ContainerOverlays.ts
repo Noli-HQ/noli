@@ -14,7 +14,14 @@ import * as ServerConfig from "../config.ts";
 import { claudeManagedHome, codexManagedSharedHome } from "../provider/managedHomes.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import { filterContainerMcpServers } from "./containerMcpFilter.ts";
-import { CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
+import {
+  antigravityPlaceholderToken,
+  ANTIGRAVITY_CONTAINER_SETTINGS,
+} from "./antigravityPlaceholder.ts";
+import {
+  CONTAINER_ANTIGRAVITY_OVERLAY_TARGETS,
+  CONTAINER_OVERLAY_TARGETS,
+} from "./overlayTargets.ts";
 
 const MAX_OVERLAY_FILE_BYTES = 1 * 1024 * 1024;
 const MAX_OVERLAY_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -443,12 +450,75 @@ const readOptionalRegularFile = async (filePath: string): Promise<OptionalRegula
   }
 };
 
+const writeImmutable = async (filePath: string, contents: string) => {
+  await NodeFSP.writeFile(filePath, contents, { mode: 0o444 });
+  await NodeFSP.chmod(filePath, 0o444);
+};
+
+/**
+ * The parts of an Antigravity profile the agent may read but not change. Its instructions and
+ * skills are the ones Noli renders for every harness. MCP servers reach a session over ACP, already
+ * filtered, so the profile's own list stays empty, and no hook or plugin of the host's comes along.
+ */
+const buildAntigravityOverlay = async (input: {
+  readonly root: string;
+  readonly instructionsFile: string;
+  readonly skillsDir: string;
+  readonly omitted: Array<ContainerOmittedItem>;
+}): Promise<void> => {
+  const config = NodePath.join(input.root, "config");
+  const acp = NodePath.join(input.root, "antigravity-acp");
+  for (const directory of [
+    NodePath.join(config, "plugins"),
+    acp,
+    NodePath.join(input.root, "antigravity-cli", "skills"),
+  ]) {
+    await NodeFSP.mkdir(directory, { recursive: true, mode: 0o755 });
+  }
+  const instructions = await readOptionalRegularFile(input.instructionsFile);
+  if (instructions.status === "omitted") {
+    input.omitted.push({
+      kind: "setting",
+      name: "antigravity/GEMINI.md",
+      reason: instructions.reason,
+    });
+  }
+  await writeImmutable(
+    NodePath.join(config, "GEMINI.md"),
+    instructions.status === "ok" ? instructions.content : "",
+  );
+  await writeImmutable(NodePath.join(config, "mcp_config.json"), '{"mcpServers":{}}\n');
+  await writeImmutable(NodePath.join(config, "hooks.json"), "{}\n");
+  await writeImmutable(NodePath.join(config, "config.json"), "{}\n");
+  await writeImmutable(NodePath.join(acp, "settings.json"), ANTIGRAVITY_CONTAINER_SETTINGS);
+  await writeImmutable(
+    NodePath.join(acp, "antigravity-oauth-token"),
+    antigravityPlaceholderToken(),
+  );
+  await copyDirectorySanitized({
+    sourceDir: input.skillsDir,
+    destDir: NodePath.join(config, "skills"),
+    kind: "skill",
+    labelPrefix: "antigravity/skills",
+    omitted: input.omitted,
+    budget: { remaining: MAX_OVERLAY_TOTAL_BYTES },
+    depth: 0,
+  });
+};
+
+export interface ContainerOverlayOptions {
+  /** The container mounts `antigravity_volume`, so its immutable files are mounted over it. */
+  readonly antigravity?: boolean | undefined;
+}
+
 export const buildImmutableOverlaySnapshot = async (input: {
   readonly overlaysThreadDir: string;
   readonly claudeManagedHomeDir: string;
   readonly codexManagedHomeDir: string;
   readonly opencodeSkillsDir?: string | undefined;
+  readonly options?: ContainerOverlayOptions | undefined;
 }): Promise<BuiltContainerOverlay> => {
+  const antigravity = input.options?.antigravity === true;
   await NodeFSP.mkdir(input.overlaysThreadDir, { recursive: true, mode: 0o700 });
   const stagingDir = NodePath.join(
     input.overlaysThreadDir,
@@ -556,6 +626,16 @@ export const buildImmutableOverlaySnapshot = async (input: {
       await NodeFSP.chmod(dstPath, 0o444);
     }
 
+    if (antigravity) {
+      await buildAntigravityOverlay({
+        root: NodePath.join(stagingDir, "antigravity"),
+        // `AgentInstructions` writes the user's instructions to every harness's home alike.
+        instructionsFile: NodePath.join(input.claudeManagedHomeDir, "CLAUDE.md"),
+        skillsDir: NodePath.join(input.claudeManagedHomeDir, "skills"),
+        omitted,
+      });
+    }
+
     const digest = await hashDirectoryDeterministic(stagingDir);
     const snapshotDir = NodePath.join(input.overlaysThreadDir, digest);
     try {
@@ -572,7 +652,10 @@ export const buildImmutableOverlaySnapshot = async (input: {
       }
     }
 
-    const mounts: Array<ContainerOverlayMount> = CONTAINER_OVERLAY_TARGETS.map((target) => ({
+    const mounts: Array<ContainerOverlayMount> = [
+      ...CONTAINER_OVERLAY_TARGETS,
+      ...(antigravity ? CONTAINER_ANTIGRAVITY_OVERLAY_TARGETS : []),
+    ].map((target) => ({
       source: NodePath.join(snapshotDir, target.snapshotRelativePath),
       target: target.containerPath,
       readOnly: true,
@@ -594,6 +677,7 @@ export class ContainerOverlays extends Context.Service<
      */
     readonly buildForThread: (
       threadId: ThreadId,
+      options?: ContainerOverlayOptions,
     ) => Effect.Effect<BuiltContainerOverlay, ContainerOperationError>;
     /** Removes old unused overlay snapshots for a thread while retaining `keepDigests`. */
     readonly pruneOldSnapshots: (
@@ -614,6 +698,7 @@ const make = Effect.gen(function* () {
 
   const buildForThread = Effect.fn("ContainerOverlays.buildForThread")(function* (
     threadId: ThreadId,
+    options?: ContainerOverlayOptions,
   ) {
     const overlaysThreadDir = ContainerPaths.overlaysDirFor(paths.stateDir, threadId);
     return yield* Effect.tryPromise({
@@ -622,6 +707,7 @@ const make = Effect.gen(function* () {
           overlaysThreadDir,
           claudeManagedHomeDir: claudeHome,
           codexManagedHomeDir: codexHome,
+          options,
         }),
       catch: (cause) =>
         new ContainerOperationError({

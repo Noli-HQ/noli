@@ -13,20 +13,25 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { AccountRefreshError, type HarnessRefresh } from "../accounts/harnessRefresh.ts";
 import * as ServerConfig from "../config.ts";
+import * as ContainerSystemRuntime from "../containers/ContainerSystemRuntime.ts";
 import { ANTIGRAVITY_MANAGED_ENVIRONMENT } from "../managedTools/managedExecutable.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { resolveAntigravityCaBundle } from "./antigravityAuthSupport.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import {
   antigravityHomeTokenPath,
+  type AntigravityTokenFile,
   decodeAntigravityCredential,
   encodeAntigravityCredential,
   encodeAntigravityTokenFile,
+  parseAntigravityTokenFile,
   readAntigravityToken,
 } from "./antigravitySignIn.ts";
 import { ANTIGRAVITY_CREDENTIAL_NAMESPACE } from "./ProviderCredentialStore.ts";
@@ -44,6 +49,41 @@ export const antigravityExpiresAt = (credential: Uint8Array) => {
   return Number.isFinite(expiresAt) ? expiresAt : null;
 };
 
+/**
+ * The renewed record, or undefined. Only the file proves a rotation, whatever the client's exit
+ * said: a new access token that is not about to expire. The client keeps the refresh token unless
+ * Google rotated it.
+ */
+export const provenAntigravityRotation = (
+  before: AntigravityTokenFile,
+  after: AntigravityTokenFile | undefined,
+  now: number,
+): AntigravityTokenFile | undefined => {
+  const expiresAt = Date.parse(after?.token.expiry ?? "");
+  if (
+    after === undefined ||
+    after.token.access_token === before.token.access_token ||
+    !(expiresAt > now + 30_000)
+  ) {
+    return undefined;
+  }
+  const refreshToken = after.token.refresh_token || before.token.refresh_token;
+  return refreshToken === undefined
+    ? after
+    : { ...after, token: { ...after.token, refresh_token: refreshToken } };
+};
+
+/** The record as the client's file, marked an hour past due, as Noli's worker marks it. */
+const dueTokenFile = (record: AntigravityTokenFile, now: DateTime.Utc) =>
+  encodeAntigravityTokenFile({
+    ...record,
+    token: {
+      ...record.token,
+      expiry: DateTime.formatIso(DateTime.subtract(now, { hours: 1 })),
+      expires_in: 0,
+    },
+  });
+
 export const makeAntigravityRefresh = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -53,17 +93,80 @@ export const makeAntigravityRefresh = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
   const caBundlePath = yield* resolveAntigravityCaBundle(platform, hostEnvironment);
+  // Optional, as a machine that keeps sign-ins on the host needs neither, nor Docker.
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const systemRuntime = yield* Effect.serviceOption(ContainerSystemRuntime.ContainerSystemRuntime);
+  const isolated = Option.isNone(settings)
+    ? Effect.succeed(false)
+    : settings.value.getSettings.pipe(
+        Effect.map((current) => current.containerPolicy.isolateProviderAuth),
+      );
+
+  /**
+   * The same exchange in a container that reaches only Google's token endpoint. The client's usage
+   * request then fails, which says nothing about the sign-in: only Google refusing the grant does.
+   * Whatever else goes wrong is this machine's, and leaves the account as it was.
+   */
+  const refreshInContainer = Effect.fn("AntigravityRefresh.refreshInContainer")(function* (
+    accountId: AccountId,
+    before: AntigravityTokenFile,
+  ) {
+    if (Option.isNone(systemRuntime)) {
+      return yield* new AccountRefreshError({
+        reason: "transient",
+        detail:
+          "This machine renews sign-ins only in a container, and it cannot run one. Turn that off in Settings, or renew on another machine.",
+      });
+    }
+    return yield* systemRuntime.value.withAuthExchange(
+      {
+        accountId,
+        purpose: "refresh",
+        credentialFile: dueTokenFile(before, yield* DateTime.now),
+      },
+      Effect.fnUntraced(function* (exchange) {
+        const child = yield* exchange.start;
+        const [, stderr, exitCode] = yield* Effect.all(
+          [
+            collectUint8StreamText({ stream: child.stdout, maxBytes: 256 * 1024 }),
+            collectUint8StreamText({ stream: child.stderr, maxBytes: 16 * 1024 }),
+            child.exitCode,
+          ],
+          { concurrency: "unbounded" },
+        );
+        const file = yield* exchange.readCredentialFile;
+        const renewed = provenAntigravityRotation(
+          before,
+          file === undefined ? undefined : parseAntigravityTokenFile(file),
+          yield* Clock.currentTimeMillis,
+        );
+        if (renewed !== undefined) return encodeAntigravityCredential(renewed);
+        const refused = INVALID_GRANT.test(stderr.text);
+        yield* Effect.annotateCurrentSpan({
+          refusal: refused ? "invalid_grant" : "none",
+          exitCode,
+        });
+        return yield* new AccountRefreshError({
+          reason: refused ? "rejected" : "transient",
+          detail: refused
+            ? "Antigravity did not renew the account's sign-in."
+            : "Antigravity could not renew the account's sign-in in a container.",
+        });
+      }),
+    );
+  });
 
   const refresh = Effect.fn("AntigravityRefresh.refresh")(
     function* (input: { readonly accountId: AccountId; readonly credential: Uint8Array }) {
       const before = decodeAntigravityCredential(input.credential);
-      const refreshToken = before?.token.refresh_token;
-      if (before === undefined || !refreshToken) {
+      if (before === undefined || !before.token.refresh_token) {
         return yield* new AccountRefreshError({
           reason: "rejected",
           detail: "The account's Antigravity sign-in holds no refresh token.",
         });
       }
+      // An unreadable policy fails here rather than put an isolated sign-in on the host.
+      if (yield* isolated) return yield* refreshInContainer(input.accountId, before);
       const home = path.join(
         config.stateDir,
         "providers",
@@ -89,16 +192,9 @@ export const makeAntigravityRefresh = Effect.gen(function* () {
       ]) {
         yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
       }
-      // An hour past due, as Noli's worker marks it.
-      const due = DateTime.subtract(yield* DateTime.now, { hours: 1 });
-      yield* fs.writeFileString(
-        tokenFile,
-        encodeAntigravityTokenFile({
-          ...before,
-          token: { ...before.token, expiry: DateTime.formatIso(due), expires_in: 0 },
-        }),
-        { mode: 0o600 },
-      );
+      yield* fs.writeFileString(tokenFile, dueTokenFile(before, yield* DateTime.now), {
+        mode: 0o600,
+      });
 
       const executable = yield* installation.acquire();
       // Built from scratch: the client sees no session, keyring or ambient Google settings.
@@ -145,16 +241,11 @@ export const makeAntigravityRefresh = Effect.gen(function* () {
         { concurrency: "unbounded" },
       );
 
-      // Rotation is proven by the file itself: a new access token that is not about to expire.
       const after = (yield* readAntigravityToken(tokenFile).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
       ))?.data;
-      const expiresAt = Date.parse(after?.token.expiry ?? "");
-      if (
-        after === undefined ||
-        after.token.access_token === before.token.access_token ||
-        !(expiresAt > (yield* Clock.currentTimeMillis) + 30_000)
-      ) {
+      const renewed = provenAntigravityRotation(before, after, yield* Clock.currentTimeMillis);
+      if (renewed === undefined) {
         // Which refusal matched goes in the trace, never stderr itself.
         const refusal = INVALID_GRANT.test(stderr.text)
           ? "invalid_grant"
@@ -167,12 +258,7 @@ export const makeAntigravityRefresh = Effect.gen(function* () {
           detail: "Antigravity did not renew the account's sign-in.",
         });
       }
-      // The client keeps the refresh token unless Google rotated it.
-      return encodeAntigravityCredential(
-        after.token.refresh_token
-          ? after
-          : { ...after, token: { ...after.token, refresh_token: refreshToken } },
-      );
+      return encodeAntigravityCredential(renewed);
     },
     Effect.scoped,
     Effect.timeoutOrElse({

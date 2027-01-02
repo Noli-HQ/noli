@@ -25,6 +25,8 @@ export function evaluateProviderContainerSupport(
   account: {
     readonly chatGpt?: boolean | undefined;
     readonly openCodeEndpointSupported?: boolean | undefined;
+    /** An Antigravity account on a Google sign-in whose gateway operations are qualified. */
+    readonly antigravityQualified?: boolean | undefined;
   } = {},
 ): "supported" | "unsupported" {
   if (driver === "claudeAgent") return "supported";
@@ -36,6 +38,9 @@ export function evaluateProviderContainerSupport(
   if (driver === "opencode") {
     return account.openCodeEndpointSupported === true ? "supported" : "unsupported";
   }
+  if (driver === "antigravity") {
+    return account.antigravityQualified === true ? "supported" : "unsupported";
+  }
   return "unsupported";
 }
 
@@ -44,6 +49,10 @@ export const CONTAINER_DEFAULT_GATEWAY_HOSTS: ReadonlyArray<string> = [
   "api.anthropic.com",
   "api.openai.com",
   "chatgpt.com",
+  "cloudcode-pa.googleapis.com",
+  "daily-cloudcode-pa.googleapis.com",
+  // The gateway only ever refuses this one; here it is never a site the user is asked to allow.
+  "play.googleapis.com",
 ];
 
 export const CONTAINER_PRESET_SITES: Readonly<Record<ContainerSitesPreset, ReadonlyArray<string>>> =

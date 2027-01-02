@@ -22,6 +22,12 @@ import {
 } from "../docker/DockerVolumeFiles.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as LinuxHarnesses from "../managedTools/LinuxHarnesses.ts";
+import {
+  ELF_PROGRAM_HEADERS_BYTES,
+  isStaticLinuxExecutable,
+  type LinuxHarness,
+} from "../managedTools/linuxHarness.ts";
+import { ANTIGRAVITY_CLOUD_CODE_MANIFEST, isCloudCodeQualified } from "./cloudCodeManifest.ts";
 import type * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
@@ -36,7 +42,19 @@ export const CONTAINER_BRIDGE_MODE_OCTAL = "0000711";
 export const CONTAINER_CLAUDE_MODE_OCTAL = "0000755";
 export const CONTAINER_CODEX_MODE_OCTAL = "0000755";
 export const CONTAINER_OPENCODE_MODE_OCTAL = "0000755";
+export const CONTAINER_ANTIGRAVITY_MODE_OCTAL = "0000755";
+export const CONTAINER_SQLITE3_MODE_OCTAL = "0000755";
 export const CONTAINER_READY_MODE_OCTAL = "0000444";
+
+/**
+ * The static `sqlite3` Noli ships for reading session logs inside a container, by digest. A staged
+ * file is used only when it matches. Null until a build is published for that CPU: no other copy,
+ * the image's own included, stands in for it.
+ */
+export const CONTAINER_SQLITE3_SHA256: Readonly<Record<"arm64" | "amd64", string | null>> = {
+  arm64: null,
+  amd64: null,
+};
 
 const asarBundledContainerPath = (dirname: string, name: string): string | undefined => {
   const parts = dirname.split(NodePath.sep);
@@ -98,6 +116,8 @@ export function computeToolsVolumeDigest(input: {
   readonly codexModeOctal?: string;
   readonly opencodeSha?: string;
   readonly opencodeModeOctal?: string;
+  readonly antigravitySha?: string;
+  readonly sqlite3Sha?: string;
 }): string {
   const layoutVersion = input.layoutVersion ?? CONTAINER_TOOLS_LAYOUT_VERSION;
   const bridgeMode = input.bridgeModeOctal ?? CONTAINER_BRIDGE_MODE_OCTAL;
@@ -110,9 +130,16 @@ export function computeToolsVolumeDigest(input: {
     input.opencodeSha !== undefined || input.opencodeModeOctal !== undefined
       ? `opencode:${opencodeMode}:${opencodeSha}\n`
       : "";
+  const antigravitySegment =
+    (input.antigravitySha === undefined
+      ? ""
+      : `antigravity:${CONTAINER_ANTIGRAVITY_MODE_OCTAL}:${input.antigravitySha}\n`) +
+    (input.sqlite3Sha === undefined
+      ? ""
+      : `sqlite3:${CONTAINER_SQLITE3_MODE_OCTAL}:${input.sqlite3Sha}\n`);
   return NodeCrypto.createHash("sha256")
     .update(
-      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n${opencodeSegment}`,
+      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n${opencodeSegment}${antigravitySegment}`,
     )
     .digest("hex");
 }
@@ -178,6 +205,20 @@ export const ensureIdentityFiles = Effect.fn("ContainerToolsVolume.ensureIdentit
 
   return { passwdPath, groupPath };
 });
+
+const isStaticExecutableFile = async (filePath: string, arch: "arm64" | "amd64") => {
+  const handle = await NodeFSP.open(filePath, "r").catch(() => null);
+  if (handle === null) return false;
+  try {
+    const head = Buffer.alloc(ELF_PROGRAM_HEADERS_BYTES);
+    const { bytesRead } = await handle.read(head, 0, head.length, 0);
+    return isStaticLinuxExecutable(head.subarray(0, bytesRead), arch);
+  } catch {
+    return false;
+  } finally {
+    await handle.close();
+  }
+};
 
 export class ContainerToolsVolume extends Context.Service<
   ContainerToolsVolume,
@@ -328,21 +369,12 @@ const make = Effect.gen(function* () {
   });
 
   const resolveOptionalHarnessBinaryPath = Effect.fnUntraced(function* (
-    harness: "claude-code" | "codex" | "opencode",
+    harness: LinuxHarness,
     arch: "arm64" | "amd64",
   ) {
-    const envPrefix =
-      harness === "claude-code"
-        ? "NOLI_CONTAINER_CLAUDE_BIN"
-        : harness === "codex"
-          ? "NOLI_CONTAINER_CODEX_BIN"
-          : "NOLI_CONTAINER_OPENCODE_BIN";
-    const localName =
-      harness === "claude-code"
-        ? `claude-linux-${arch}`
-        : harness === "codex"
-          ? `codex-linux-${arch}`
-          : `opencode-linux-${arch}`;
+    const name = harness === "claude-code" ? "claude" : harness;
+    const envPrefix = `NOLI_CONTAINER_${name.toUpperCase()}_BIN`;
+    const localName = `${name}-linux-${arch}`;
     const envOverride = yield* resolveLocalHarnessBinaryPath([
       env[`${envPrefix}_${arch.toUpperCase()}`]?.trim(),
       env[envPrefix]?.trim(),
@@ -362,6 +394,42 @@ const make = Effect.gen(function* () {
       if (leased !== null) return leased;
     }
     return yield* resolveLocalHarnessBinaryPath([NodePath.join(config.stateDir, "bin", localName)]);
+  });
+
+  // Off until Antigravity may run in a container at all, so other threads' volumes stay as they are.
+  const antigravityWanted = (arch: "arm64" | "amd64") =>
+    isCloudCodeQualified(ANTIGRAVITY_CLOUD_CODE_MANIFEST) ||
+    Boolean(
+      env[`NOLI_CONTAINER_ANTIGRAVITY_BIN_${arch.toUpperCase()}`]?.trim() ||
+      env.NOLI_CONTAINER_ANTIGRAVITY_BIN?.trim(),
+    );
+
+  /** The pinned static `sqlite3`, or null. A developer's override skips the pin, not the ELF check. */
+  const resolveSqlite3BinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
+    const fileName = `noli-sqlite3-linux-${arch}`;
+    const override = yield* resolveLocalHarnessBinaryPath([
+      env[`NOLI_CONTAINER_SQLITE3_BIN_${arch.toUpperCase()}`]?.trim(),
+      env.NOLI_CONTAINER_SQLITE3_BIN?.trim(),
+    ]);
+    const pin = CONTAINER_SQLITE3_SHA256[arch];
+    const candidate =
+      override ??
+      (pin === null
+        ? null
+        : yield* resolveLocalHarnessBinaryPath([
+            ...(yield* resolveSiblingExecutableCandidates(fileName)),
+            asarBundledContainerPath(import.meta.dirname, fileName),
+            NodePath.join(config.stateDir, "bin", fileName),
+            NodePath.resolve(import.meta.dirname, "../../../containers/staged", fileName),
+            NodePath.resolve(import.meta.dirname, "../../../../containers/staged", fileName),
+          ]));
+    if (candidate === null) return null;
+    const usable =
+      (yield* Effect.promise(() => isStaticExecutableFile(candidate, arch))) &&
+      (override !== null || (yield* fileDigest(candidate)) === pin);
+    if (usable) return candidate;
+    yield* Effect.logWarning("container-tools-volume.sqlite3-refused", { arch });
+    return null;
   });
 
   const createToolsHelper = Effect.fnUntraced(function* (
@@ -471,29 +539,40 @@ const make = Effect.gen(function* () {
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const bridgePath = yield* resolveBridgeBinaryPath(arch);
-        const [claudePath, codexPath, opencodePath] = yield* Effect.all(
-          [
-            resolveOptionalHarnessBinaryPath("claude-code", arch),
-            resolveOptionalHarnessBinaryPath("codex", arch),
-            resolveOptionalHarnessBinaryPath("opencode", arch),
-          ],
-          { concurrency: "unbounded" },
-        );
+        const withAntigravity = antigravityWanted(arch);
+        const [claudePath, codexPath, opencodePath, antigravityPath, sqlite3Path] =
+          yield* Effect.all(
+            [
+              resolveOptionalHarnessBinaryPath("claude-code", arch),
+              resolveOptionalHarnessBinaryPath("codex", arch),
+              resolveOptionalHarnessBinaryPath("opencode", arch),
+              withAntigravity
+                ? resolveOptionalHarnessBinaryPath("antigravity", arch)
+                : Effect.succeed(null),
+              withAntigravity ? resolveSqlite3BinaryPath(arch) : Effect.succeed(null),
+            ],
+            { concurrency: "unbounded" },
+          );
 
-        const [bridgeSha, claudeSha, codexSha, opencodeSha] = yield* Effect.all(
-          [
-            fileDigest(bridgePath),
-            claudePath === null ? Effect.succeed("") : fileDigest(claudePath),
-            codexPath === null ? Effect.succeed("") : fileDigest(codexPath),
-            opencodePath === null ? Effect.succeed("") : fileDigest(opencodePath),
-          ],
-          { concurrency: "unbounded" },
-        );
+        const [bridgeSha, claudeSha, codexSha, opencodeSha, antigravitySha, sqlite3Sha] =
+          yield* Effect.all(
+            [
+              fileDigest(bridgePath),
+              claudePath === null ? Effect.succeed("") : fileDigest(claudePath),
+              codexPath === null ? Effect.succeed("") : fileDigest(codexPath),
+              opencodePath === null ? Effect.succeed("") : fileDigest(opencodePath),
+              antigravityPath === null ? Effect.succeed("") : fileDigest(antigravityPath),
+              sqlite3Path === null ? Effect.succeed("") : fileDigest(sqlite3Path),
+            ],
+            { concurrency: "unbounded" },
+          );
         const combinedDigest = computeToolsVolumeDigest({
           bridgeSha,
           claudeSha,
           codexSha,
           ...(opencodeSha.length > 0 ? { opencodeSha } : {}),
+          ...(antigravitySha.length > 0 ? { antigravitySha } : {}),
+          ...(sqlite3Sha.length > 0 ? { sqlite3Sha } : {}),
         });
         const volumeName = toolsVolumeName(arch, combinedDigest);
         const verifiedKey = `${conn.info.id}:${volumeName}`;
@@ -627,6 +706,26 @@ const make = Effect.gen(function* () {
                     bytes: opencodeBytes,
                     modeOctal: CONTAINER_OPENCODE_MODE_OCTAL,
                   });
+                }
+                for (const tool of [
+                  {
+                    name: "antigravity",
+                    path: antigravityPath,
+                    modeOctal: CONTAINER_ANTIGRAVITY_MODE_OCTAL,
+                  },
+                  { name: "sqlite3", path: sqlite3Path, modeOctal: CONTAINER_SQLITE3_MODE_OCTAL },
+                ]) {
+                  const toolPath = tool.path;
+                  if (toolPath === null) continue;
+                  const bytes = yield* Effect.tryPromise({
+                    try: () => NodeFSP.readFile(toolPath),
+                    catch: (cause) =>
+                      new ContainerOperationError({
+                        operation: "readToolBinary",
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
+                  });
+                  entries.push({ name: tool.name, bytes, modeOctal: tool.modeOctal });
                 }
                 // Ready marker goes LAST so partial uploads can never look complete.
                 entries.push({

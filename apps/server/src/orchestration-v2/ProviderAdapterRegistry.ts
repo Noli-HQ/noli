@@ -120,6 +120,9 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                         adapter.driver === "opencode"
                           ? (yield* instance.snapshot.getSnapshot).containerSupport === "supported"
                           : undefined,
+                      antigravityQualified:
+                        adapter.driver === "antigravity" &&
+                        (yield* instance.snapshot.getSnapshot).containerSupport === "supported",
                     }) === "supported";
                   let resolvedTarget: "host" | "container" | "unknown" = "host";
                   let unknownReason = "unknown target";

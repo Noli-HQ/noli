@@ -17,6 +17,12 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { listenAtMeshEndpoint } from "../mesh/meshEndpoint.ts";
+import {
+  ANTIGRAVITY_CLOUD_CODE_MANIFEST,
+  type CloudCodeManifest,
+  CLOUD_CODE_HOSTS,
+  isAllowedCloudCodeRequest,
+} from "./cloudCodeManifest.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 
 const PREFACE_LIMIT_BYTES = 1024;
@@ -55,6 +61,8 @@ export interface ContainerProviderAuthBinding {
   readonly allowedHosts: ReadonlySet<string>;
   /** WebSocket upgrades on provider gateways are denied by default unless explicitly enabled. */
   readonly allowWebSocketUpgrade?: boolean | undefined;
+  /** The Cloud Code operations this binding may make. Absent means Noli's own recorded list. */
+  readonly cloudCodeManifest?: CloudCodeManifest | undefined;
   readonly authorize: (input: {
     readonly host: string;
     readonly method: string;
@@ -252,6 +260,36 @@ export const isAllowedClaudeGatewayPath = (rawPath: string, method = "POST"): bo
 };
 
 /**
+ * Google's usage logging, which agy contacts whatever its telemetry setting. No harness needs it, so
+ * it gets an answer at once instead of a dial, and is never offered to the user as a site to allow.
+ */
+const TELEMETRY_HOST = "play.googleapis.com";
+
+/** Refusals that hold whichever account or harness a thread runs, decided before any dial. */
+export const fixedProviderRefusal = (
+  request: { readonly host: string; readonly method: string; readonly path: string },
+  manifest: CloudCodeManifest = ANTIGRAVITY_CLOUD_CODE_MANIFEST,
+): ContainerProviderAuthDecision | null => {
+  const host = request.host.toLowerCase();
+  if (host === TELEMETRY_HOST) {
+    return { allowed: false, denyStatus: 403, denyReason: "telemetry is off in containers" };
+  }
+  if (
+    CLOUD_CODE_HOSTS.some((candidate) => candidate === host) &&
+    !isAllowedCloudCodeRequest(manifest, request)
+  ) {
+    return {
+      allowed: false,
+      denyStatus: 403,
+      denyReason: `provider request denied by policy: ${request.method.toUpperCase()} ${
+        request.path.split("?", 1)[0]
+      } is not a recorded Cloud Code operation`,
+    };
+  }
+  return null;
+};
+
+/**
  * Decodes and normalizes a request URL the same way MeshHttp's ingress gate does so encoded
  * slashes or trailing slashes cannot bypass the `/mcp`-only container HTTP gate.
  */
@@ -434,6 +472,18 @@ const make = Effect.gen(function* () {
       return;
     }
     const binding = providerBindings.get(socketIdentity.threadId);
+    const refusal = fixedProviderRefusal(
+      payload,
+      binding?.generation === socketIdentity.generation ? binding.cloudCodeManifest : undefined,
+    );
+    if (refusal !== null) {
+      safeJsonReply(req, res, 200, {
+        allowed: false,
+        deny_status: refusal.denyStatus,
+        deny_reason: refusal.denyReason,
+      });
+      return;
+    }
     if (binding === undefined || binding.generation !== socketIdentity.generation) {
       safeJsonReply(req, res, 403, {
         allowed: false,

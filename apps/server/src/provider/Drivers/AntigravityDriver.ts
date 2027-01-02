@@ -73,6 +73,7 @@ import {
   antigravityLaunchTokenPath,
   decodeAntigravityCredential,
   startAntigravityCodeLogin,
+  startIsolatedAntigravityCodeLogin,
   writeAntigravityAccessToken,
 } from "../antigravitySignIn.ts";
 import {
@@ -108,6 +109,10 @@ import { withInstanceIdentity } from "@noli/provider-core/server/instanceIdentit
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import { discoverAntigravitySkills } from "./AntigravitySkills.ts";
 import * as ForgeAgentReach from "../ForgeAgentReach.ts";
+import * as ContainerAntigravityLaunch from "../../containers/ContainerAntigravityLaunch.ts";
+import * as ContainerSystemRuntime from "../../containers/ContainerSystemRuntime.ts";
+import * as ContainerTarget from "../../containers/ContainerTarget.ts";
+import { antigravityContainerQualified } from "../../containers/providerContainerSupport.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 // A fleet account's reader answers ordinary demand with a reading this young; its own refreshes
@@ -184,6 +189,13 @@ export const AntigravityDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    const containerLaunches = yield* Effect.serviceOption(
+      ContainerAntigravityLaunch.ContainerAntigravityLaunch,
+    );
+    const containerTargets = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+    const systemRuntime = yield* Effect.serviceOption(
+      ContainerSystemRuntime.ContainerSystemRuntime,
+    );
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const accountBound = accountIdOfInstance(instanceId) !== undefined;
     // An API-key account's key lives only in the vault, under the account.
@@ -527,6 +539,23 @@ export const AntigravityDriver: ProviderDriver<
         spawn,
         profileMcpNames,
       });
+      const policed = withRuntimePolicy(runtime);
+      return {
+        ...policed,
+        start: () =>
+          policed
+            .start()
+            .pipe(
+              Effect.tapError((cause): Effect.Effect<void> =>
+                isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void,
+              ),
+            ),
+      };
+    });
+
+    const withRuntimePolicy = (
+      runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+    ): AcpSessionRuntime.AcpSessionRuntime["Service"] => {
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         const refused = yield* runtimeIncompatibility(
           (yield* runtime.initialize()).agentInfo?.version,
@@ -544,14 +573,9 @@ export const AntigravityDriver: ProviderDriver<
               runtime.setMode(antigravitySessionMode(modeId, modeState)),
             ),
           ),
-        start: () =>
-          startCompatible().pipe(
-            Effect.tapError((cause): Effect.Effect<void> =>
-              isAntigravitySignInRequiredError(cause) ? provider.onAuthRequired : Effect.void,
-            ),
-          ),
+        start: startCompatible,
       };
-    });
+    };
 
     const makeDisposableRuntime = Effect.fn("AntigravityDriver.makeDisposableRuntime")(
       function* () {
@@ -601,6 +625,48 @@ export const AntigravityDriver: ProviderDriver<
       readonly onVerificationUrl: (url: string, expiresAtMillis: number) => Effect.Effect<void>;
     }) {
       if (auth.authMethod !== "oauth-personal") return undefined;
+      const policy = yield* host.settings.get.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderSetupError({
+              instanceId,
+              operation: "start",
+              detail: "Could not read this machine's sign-in policy.",
+              cause,
+            }),
+        ),
+      );
+      if (policy.containerPolicy.isolateProviderAuth) {
+        if (Option.isNone(systemRuntime)) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "start",
+            detail:
+              "This machine signs in to providers only in a container, and it cannot run one. Turn that off in Settings to sign in here.",
+          });
+        }
+        // The account check after the code would be refused, so do not ask for the code first.
+        if (!antigravityContainerQualified(auth.authMethod)) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "start",
+            detail:
+              "Antigravity cannot sign in from a container yet. Let this machine keep sign-ins on the host in Settings to sign in here.",
+          });
+        }
+        return yield* startIsolatedAntigravityCodeLogin({
+          instanceId,
+          accountId: accountIdOfInstance(instanceId) ?? null,
+          runtime: systemRuntime.value,
+          launchTokenPath,
+          vault: signInVault,
+          onAuthorizationUrl: input.onAuthorizationUrl,
+          onVerificationUrl: input.onVerificationUrl,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        );
+      }
       const executable = yield* installation
         .acquire()
         .pipe(Effect.catch((cause) => Effect.flatMap(installationSetupError(cause), Effect.fail)));
@@ -924,47 +990,56 @@ export const AntigravityDriver: ProviderDriver<
       planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
       loadModule: () =>
         Promise.all([
-          import("../../orchestration-v2/Adapters/AntigravityAdapter.ts"),
+          import("../../orchestration-v2/Adapters/antigravityContainerSession.ts"),
           import("@noli/provider-acp/server/nativeLogging"),
         ]),
       create: Effect.fn("AntigravityDriver.createAdapter")(function* ([
-        { makeAntigravityAdapter },
+        { makeAntigravityAdapterWithContainers },
         { makeAcpNativeLoggerFactory },
       ]) {
         const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
-        return yield* makeAntigravityAdapter({
-          instanceId,
-          selfInvocation,
-          // Managed commands start in makeRuntime. Omitting this would give the ACP relay the host environment.
-          environment: {},
-          makeRuntime,
-          withProcess: authFlow.withProcess,
-          defaultModel,
-          models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
-          supportsNativeGoals,
-          profileDirectory,
-          // Only a quota failure reads usage, so a refused prompt does not cool the account.
-          quotaSpent: (model) => quotaSpentFromUsage(quotaProbe, model),
-          ...(credentialWatch === undefined ? {} : { credentialWatch }),
-          onSessionStarted: (started, cwd, session) =>
-            provider
-              .onSessionStarted(started, cwd, session)
-              .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
-          onSessionEvent: (event, cwd) => {
-            if (event._tag === "ConfigOptionsUpdated") {
-              return provider.onConfigOptionsUpdated(event.configOptions);
-            }
-            return event._tag === "AvailableCommandsUpdated"
-              ? provider.onAvailableCommands(event.availableCommands, cwd)
-              : Effect.void;
+        return yield* makeAntigravityAdapterWithContainers({
+          launches: containerLaunches,
+          targets: containerTargets,
+          authMethod: auth.authMethod,
+          readCredential: vaultToken.pipe(Effect.orElseSucceed(() => undefined)),
+          hostEnvironment: processEnvironment,
+          childProcessSpawner: spawner,
+          withRuntimePolicy,
+          adapter: {
+            instanceId,
+            selfInvocation,
+            // Managed commands start in makeRuntime. Omitting this would give the ACP relay the host environment.
+            environment: {},
+            makeRuntime,
+            withProcess: authFlow.withProcess,
+            defaultModel,
+            models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
+            supportsNativeGoals,
+            profileDirectory,
+            // Only a quota failure reads usage, so a refused prompt does not cool the account.
+            quotaSpent: (model) => quotaSpentFromUsage(quotaProbe, model),
+            ...(credentialWatch === undefined ? {} : { credentialWatch }),
+            onSessionStarted: (started, cwd, session) =>
+              provider
+                .onSessionStarted(started, cwd, session)
+                .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
+            onSessionEvent: (event, cwd) => {
+              if (event._tag === "ConfigOptionsUpdated") {
+                return provider.onConfigOptionsUpdated(event.configOptions);
+              }
+              return event._tag === "AvailableCommandsUpdated"
+                ? provider.onAvailableCommands(event.availableCommands, cwd)
+                : Effect.void;
+            },
+            continuationRequests,
+            nativeLogging: (threadId) =>
+              makeNativeLogger({
+                nativeEventLogger: loggers.native,
+                provider: DRIVER,
+                threadId,
+              }),
           },
-          continuationRequests,
-          nativeLogging: (threadId) =>
-            makeNativeLogger({
-              nativeEventLogger: loggers.native,
-              provider: DRIVER,
-              threadId,
-            }),
         });
       }),
     });
