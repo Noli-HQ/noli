@@ -21,6 +21,7 @@ import {
   dockerLoadedImageId,
 } from "../docker/DockerVolumeFiles.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as LinuxHarnesses from "../managedTools/LinuxHarnesses.ts";
 import type * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
@@ -30,10 +31,18 @@ const TOOLS_READY_MARKER = ".noli-tools-ready";
 
 export const CONTAINER_BRIDGE_UID = 65532;
 /** Bumped whenever the tools volume file layout or POSIX modes change (F15). */
-export const CONTAINER_TOOLS_LAYOUT_VERSION = "v2";
+export const CONTAINER_TOOLS_LAYOUT_VERSION = "v3";
 export const CONTAINER_BRIDGE_MODE_OCTAL = "0000711";
 export const CONTAINER_CLAUDE_MODE_OCTAL = "0000755";
+export const CONTAINER_CODEX_MODE_OCTAL = "0000755";
 export const CONTAINER_READY_MODE_OCTAL = "0000444";
+
+const asarBundledContainerPath = (dirname: string, name: string): string | undefined => {
+  const parts = dirname.split(NodePath.sep);
+  const asarIndex = parts.findIndex((part) => part === "app.asar" || part === "server.asar");
+  if (asarIndex <= 0) return undefined;
+  return NodePath.join(parts.slice(0, asarIndex).join(NodePath.sep) || NodePath.sep, "mesh", name);
+};
 
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -84,13 +93,17 @@ export function computeToolsVolumeDigest(input: {
   readonly bridgeModeOctal?: string;
   readonly claudeSha: string;
   readonly claudeModeOctal?: string;
+  readonly codexSha?: string;
+  readonly codexModeOctal?: string;
 }): string {
   const layoutVersion = input.layoutVersion ?? CONTAINER_TOOLS_LAYOUT_VERSION;
   const bridgeMode = input.bridgeModeOctal ?? CONTAINER_BRIDGE_MODE_OCTAL;
   const claudeMode = input.claudeModeOctal ?? CONTAINER_CLAUDE_MODE_OCTAL;
+  const codexMode = input.codexModeOctal ?? CONTAINER_CODEX_MODE_OCTAL;
+  const codexSha = input.codexSha ?? "";
   return NodeCrypto.createHash("sha256")
     .update(
-      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\n`,
+      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\ncodex:${codexMode}:${codexSha}\n`,
     )
     .digest("hex");
 }
@@ -178,7 +191,10 @@ interface CachedFileDigest {
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const env = yield* HostProcess.Environment;
+  const isExecutable = yield* HostProcess.IsExecutable;
+  const executablePath = yield* HostProcess.ExecutablePath;
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const linuxHarnesses = yield* Effect.serviceOption(LinuxHarnesses.LinuxHarnesses);
   const environmentIdentity = yield* Effect.serviceOption(
     ServerEnvironment.ServerEnvironmentIdentity,
   );
@@ -248,14 +264,27 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const resolveSiblingExecutableCandidates = Effect.fnUntraced(function* (fileName: string) {
+    if (!isExecutable) return [] as ReadonlyArray<string>;
+    const dirs = new Set<string>([NodePath.dirname(executablePath)]);
+    const real = yield* Effect.promise(() =>
+      NodeFSP.realpath(executablePath).catch(() => executablePath),
+    );
+    dirs.add(NodePath.dirname(real));
+    return [...dirs].map((dir) => NodePath.join(dir, fileName));
+  });
+
   const resolveBridgeBinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
     const bridgeFile = `noli-bridge-linux-${arch}`;
+    const siblingCandidates = yield* resolveSiblingExecutableCandidates(bridgeFile);
     const candidates = [
       env[`NOLI_CONTAINER_BRIDGE_BIN_${arch.toUpperCase()}`]?.trim(),
       env.NOLI_CONTAINER_BRIDGE_BIN?.trim(),
       config.meshHelperPath
         ? NodePath.join(NodePath.dirname(config.meshHelperPath), bridgeFile)
         : undefined,
+      ...siblingCandidates,
+      asarBundledContainerPath(import.meta.dirname, bridgeFile),
       NodePath.join(config.stateDir, "bin", bridgeFile),
       NodePath.resolve(import.meta.dirname, "../../../containers/staged", bridgeFile),
       NodePath.resolve(import.meta.dirname, "../../../../containers/staged", bridgeFile),
@@ -274,21 +303,47 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const resolveOptionalClaudeBinaryPath = Effect.fnUntraced(function* (arch: "arm64" | "amd64") {
-    const candidates = [
-      env[`NOLI_CONTAINER_CLAUDE_BIN_${arch.toUpperCase()}`]?.trim(),
-      env.NOLI_CONTAINER_CLAUDE_BIN?.trim(),
-      NodePath.join(config.stateDir, "bin", `claude-linux-${arch}`),
-    ].filter((value): value is string => Boolean(value));
+  const resolveLocalHarnessBinaryPath = Effect.fnUntraced(function* (
+    candidates: ReadonlyArray<string | undefined>,
+  ) {
     for (const candidate of candidates) {
+      if (!candidate) continue;
       const exists = yield* Effect.promise(() =>
-        NodeFSP.access(candidate)
-          .then(() => true)
+        NodeFSP.stat(candidate)
+          .then((st) => st.isFile())
           .catch(() => false),
       );
       if (exists) return candidate;
     }
     return null;
+  });
+
+  const resolveOptionalHarnessBinaryPath = Effect.fnUntraced(function* (
+    harness: "claude-code" | "codex",
+    arch: "arm64" | "amd64",
+  ) {
+    const envPrefix =
+      harness === "claude-code" ? "NOLI_CONTAINER_CLAUDE_BIN" : "NOLI_CONTAINER_CODEX_BIN";
+    const localName = harness === "claude-code" ? `claude-linux-${arch}` : `codex-linux-${arch}`;
+    const envOverride = yield* resolveLocalHarnessBinaryPath([
+      env[`${envPrefix}_${arch.toUpperCase()}`]?.trim(),
+      env[envPrefix]?.trim(),
+    ]);
+    if (envOverride !== null) return envOverride;
+    if (Option.isSome(linuxHarnesses)) {
+      const leased = yield* linuxHarnesses.value.lease(harness, arch).pipe(
+        Effect.map((lease) => lease.executablePath),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("container-tools-volume.linux-harness-lease-failed", {
+            harness,
+            arch,
+            cause,
+          }).pipe(Effect.as(null)),
+        ),
+      );
+      if (leased !== null) return leased;
+    }
+    return yield* resolveLocalHarnessBinaryPath([NodePath.join(config.stateDir, "bin", localName)]);
   });
 
   const createToolsHelper = Effect.fnUntraced(function* (
@@ -394,163 +449,201 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const bridgePath = yield* resolveBridgeBinaryPath(arch);
-    const claudePath = yield* resolveOptionalClaudeBinaryPath(arch);
-
-    const bridgeSha = yield* fileDigest(bridgePath);
-    const claudeSha = claudePath === null ? "" : yield* fileDigest(claudePath);
-    const combinedDigest = computeToolsVolumeDigest({ bridgeSha, claudeSha });
-    const volumeName = toolsVolumeName(arch, combinedDigest);
-    const verifiedKey = `${conn.info.id}:${volumeName}`;
-
-    return yield* withVolumeLock(
-      verifiedKey,
+    // Scope keeps leased Linux harness binaries pinned on disk until hashing and tar upload finish.
+    return yield* Effect.scoped(
       Effect.gen(function* () {
-        const now = DateTime.formatIso(yield* DateTime.now);
-        if (Option.isSome(containerStore)) {
-          yield* containerStore.value.registerRuntimeResource({
-            engineId: conn.info.id,
-            kind: "volume",
-            name: volumeName,
-            role: "tools-volume",
-            threadId: null,
-            dockerId: volumeName,
-            createdAt: now,
-          });
-        }
-        const inspect = yield* conn
-          .send("inspectToolsVolume", "GET", `/volumes/${encodeURIComponent(volumeName)}`)
-          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        const bridgePath = yield* resolveBridgeBinaryPath(arch);
+        const [claudePath, codexPath] = yield* Effect.all(
+          [
+            resolveOptionalHarnessBinaryPath("claude-code", arch),
+            resolveOptionalHarnessBinaryPath("codex", arch),
+          ],
+          { concurrency: "unbounded" },
+        );
 
-        if (inspect.status === 200 && verifiedVolumes.has(verifiedKey)) {
-          return { volumeName, arch };
-        }
+        const [bridgeSha, claudeSha, codexSha] = yield* Effect.all(
+          [
+            fileDigest(bridgePath),
+            claudePath === null ? Effect.succeed("") : fileDigest(claudePath),
+            codexPath === null ? Effect.succeed("") : fileDigest(codexPath),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const combinedDigest = computeToolsVolumeDigest({ bridgeSha, claudeSha, codexSha });
+        const volumeName = toolsVolumeName(arch, combinedDigest);
+        const verifiedKey = `${conn.info.id}:${volumeName}`;
 
-        if (inspect.status !== 200) {
-          const createVol = yield* conn
-            .send("createToolsVolume", "POST", "/volumes/create", {
-              Name: volumeName,
-              Labels: runtimeLabels("tools-volume", { "noli.arch": arch }),
-            })
-            .pipe(
-              Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-            );
-          if (createVol.status >= 300) {
-            return yield* new ContainerOperationError({
-              operation: "createToolsVolume",
-              detail: `Docker returned HTTP ${createVol.status} creating ${volumeName}.`,
-            });
-          }
-        }
-
-        const { helperId, helperName } = yield* createToolsHelper(conn, arch, volumeName);
-        yield* Effect.ensuring(
+        return yield* withVolumeLock(
+          verifiedKey,
           Effect.gen(function* () {
-            // Verify `.noli-tools-ready` marker written last in the archive: an interrupted prior
-            // upload lacks this marker and will be re-uploaded cleanly instead of poisoning reuse.
-            if (inspect.status === 200) {
-              const markerCheck = yield* conn
-                .call(
-                  "checkToolsReadyMarker",
-                  "HEAD",
-                  `/containers/${encodeURIComponent(helperId)}/archive?path=${encodeURIComponent(`/tools/${TOOLS_READY_MARKER}`)}`,
-                )
-                .pipe(
-                  Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-                );
-              if (markerCheck.status === 200) {
-                verifiedVolumes.add(verifiedKey);
-                return;
-              }
-            }
-
-            const bridgeBytes = yield* Effect.tryPromise({
-              try: () => NodeFSP.readFile(bridgePath),
-              catch: (cause) =>
-                new ContainerOperationError({
-                  operation: "readBridgeBinary",
-                  detail: cause instanceof Error ? cause.message : String(cause),
-                }),
-            });
-            const entries: Array<{
-              readonly name: string;
-              readonly bytes: Uint8Array;
-              readonly modeOctal?: string;
-            }> = [
-              {
-                name: "noli-bridge",
-                bytes: bridgeBytes,
-                modeOctal: CONTAINER_BRIDGE_MODE_OCTAL,
-              },
-            ];
-
-            if (claudePath !== null) {
-              const claudeBytes = yield* Effect.tryPromise({
-                try: () => NodeFSP.readFile(claudePath),
-                catch: (cause) =>
-                  new ContainerOperationError({
-                    operation: "readClaudeBinary",
-                    detail: cause instanceof Error ? cause.message : String(cause),
-                  }),
-              });
-              entries.push({
-                name: "claude",
-                bytes: claudeBytes,
-                modeOctal: CONTAINER_CLAUDE_MODE_OCTAL,
+            const now = DateTime.formatIso(yield* DateTime.now);
+            if (Option.isSome(containerStore)) {
+              yield* containerStore.value.registerRuntimeResource({
+                engineId: conn.info.id,
+                kind: "volume",
+                name: volumeName,
+                role: "tools-volume",
+                threadId: null,
+                dockerId: volumeName,
+                createdAt: now,
               });
             }
-            // Ready marker goes LAST so partial uploads can never look complete.
-            entries.push({
-              name: TOOLS_READY_MARKER,
-              bytes: Buffer.from(`${combinedDigest}\n`, "utf8"),
-              modeOctal: CONTAINER_READY_MODE_OCTAL,
-            });
-
-            const tarBytes = packExecutableTar(entries);
-            const put = yield* conn
-              .call(
-                "uploadToolsArchive",
-                "PUT",
-                `/containers/${encodeURIComponent(helperId)}/archive?path=%2Ftools`,
-                {
-                  bytes: tarBytes,
-                  contentType: "application/x-tar",
-                },
-              )
+            const inspect = yield* conn
+              .send("inspectToolsVolume", "GET", `/volumes/${encodeURIComponent(volumeName)}`)
               .pipe(
                 Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
               );
-            if (put.status >= 300) {
-              return yield* new ContainerOperationError({
-                operation: "uploadToolsArchive",
-                detail: `Failed to upload tools archive (HTTP ${put.status}).`,
-              });
-            }
-            verifiedVolumes.add(verifiedKey);
-          }),
-          conn
-            .send(
-              "removeToolsHelper",
-              "DELETE",
-              `/containers/${encodeURIComponent(helperId)}?force=true`,
-            )
-            .pipe(
-              Effect.ignore,
-              Effect.andThen(
-                Option.isSome(containerStore)
-                  ? containerStore.value
-                      .removeRuntimeResource({
-                        engineId: conn.info.id,
-                        kind: "container",
-                        name: helperName,
-                      })
-                      .pipe(Effect.ignore)
-                  : Effect.void,
-              ),
-            ),
-        );
 
-        return { volumeName, arch };
+            if (inspect.status === 200 && verifiedVolumes.has(verifiedKey)) {
+              return { volumeName, arch };
+            }
+
+            if (inspect.status !== 200) {
+              const createVol = yield* conn
+                .send("createToolsVolume", "POST", "/volumes/create", {
+                  Name: volumeName,
+                  Labels: runtimeLabels("tools-volume", { "noli.arch": arch }),
+                })
+                .pipe(
+                  Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+                );
+              if (createVol.status >= 300) {
+                return yield* new ContainerOperationError({
+                  operation: "createToolsVolume",
+                  detail: `Docker returned HTTP ${createVol.status} creating ${volumeName}.`,
+                });
+              }
+            }
+
+            const { helperId, helperName } = yield* createToolsHelper(conn, arch, volumeName);
+            yield* Effect.ensuring(
+              Effect.gen(function* () {
+                // Verify `.noli-tools-ready` marker written last in the archive: an interrupted prior
+                // upload lacks this marker and will be re-uploaded cleanly instead of poisoning reuse.
+                if (inspect.status === 200) {
+                  const markerCheck = yield* conn
+                    .call(
+                      "checkToolsReadyMarker",
+                      "HEAD",
+                      `/containers/${encodeURIComponent(helperId)}/archive?path=${encodeURIComponent(`/tools/${TOOLS_READY_MARKER}`)}`,
+                    )
+                    .pipe(
+                      Effect.mapError(
+                        (err) => new ContainerEngineUnavailable({ reason: err.message }),
+                      ),
+                    );
+                  if (markerCheck.status === 200) {
+                    verifiedVolumes.add(verifiedKey);
+                    return;
+                  }
+                }
+
+                const bridgeBytes = yield* Effect.tryPromise({
+                  try: () => NodeFSP.readFile(bridgePath),
+                  catch: (cause) =>
+                    new ContainerOperationError({
+                      operation: "readBridgeBinary",
+                      detail: cause instanceof Error ? cause.message : String(cause),
+                    }),
+                });
+                const entries: Array<{
+                  readonly name: string;
+                  readonly bytes: Uint8Array;
+                  readonly modeOctal?: string;
+                }> = [
+                  {
+                    name: "noli-bridge",
+                    bytes: bridgeBytes,
+                    modeOctal: CONTAINER_BRIDGE_MODE_OCTAL,
+                  },
+                ];
+
+                if (claudePath !== null) {
+                  const claudeBytes = yield* Effect.tryPromise({
+                    try: () => NodeFSP.readFile(claudePath),
+                    catch: (cause) =>
+                      new ContainerOperationError({
+                        operation: "readClaudeBinary",
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
+                  });
+                  entries.push({
+                    name: "claude",
+                    bytes: claudeBytes,
+                    modeOctal: CONTAINER_CLAUDE_MODE_OCTAL,
+                  });
+                }
+                if (codexPath !== null) {
+                  const codexBytes = yield* Effect.tryPromise({
+                    try: () => NodeFSP.readFile(codexPath),
+                    catch: (cause) =>
+                      new ContainerOperationError({
+                        operation: "readCodexBinary",
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
+                  });
+                  entries.push({
+                    name: "codex",
+                    bytes: codexBytes,
+                    modeOctal: CONTAINER_CODEX_MODE_OCTAL,
+                  });
+                }
+                // Ready marker goes LAST so partial uploads can never look complete.
+                entries.push({
+                  name: TOOLS_READY_MARKER,
+                  bytes: Buffer.from(`${combinedDigest}\n`, "utf8"),
+                  modeOctal: CONTAINER_READY_MODE_OCTAL,
+                });
+
+                const tarBytes = packExecutableTar(entries);
+                const put = yield* conn
+                  .call(
+                    "uploadToolsArchive",
+                    "PUT",
+                    `/containers/${encodeURIComponent(helperId)}/archive?path=%2Ftools`,
+                    {
+                      bytes: tarBytes,
+                      contentType: "application/x-tar",
+                    },
+                  )
+                  .pipe(
+                    Effect.mapError(
+                      (err) => new ContainerEngineUnavailable({ reason: err.message }),
+                    ),
+                  );
+                if (put.status >= 300) {
+                  return yield* new ContainerOperationError({
+                    operation: "uploadToolsArchive",
+                    detail: `Failed to upload tools archive (HTTP ${put.status}).`,
+                  });
+                }
+                verifiedVolumes.add(verifiedKey);
+              }),
+              conn
+                .send(
+                  "removeToolsHelper",
+                  "DELETE",
+                  `/containers/${encodeURIComponent(helperId)}?force=true`,
+                )
+                .pipe(
+                  Effect.ignore,
+                  Effect.andThen(
+                    Option.isSome(containerStore)
+                      ? containerStore.value
+                          .removeRuntimeResource({
+                            engineId: conn.info.id,
+                            kind: "container",
+                            name: helperName,
+                          })
+                          .pipe(Effect.ignore)
+                      : Effect.void,
+                  ),
+                ),
+            );
+
+            return { volumeName, arch };
+          }),
+        );
       }),
     );
   });

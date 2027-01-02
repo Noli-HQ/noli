@@ -505,5 +505,35 @@
     "file": "apps/web/src/components/chat/ChildThreadApprovals.tsx",
     "symbol": "ContainerApprovalQuestion, ContainerApprovalActions",
     "purpose": "Handle server-held container approvals from child threads before the live-provider check"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
+    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch, ContainerClaudeLaunch.filterContainerMcpServers, ContainerExit.ContainerExit, ContainerExit.containerExitMessage, ContainerTarget.ContainerTarget, isInsideConfinedWorktree, tailContainerClaudeTaskOutput",
+    "purpose": "Launch confined Claude Code threads through broker exec-stdio --spec-stdin with secret-free MCP filtering, ContainerExit classification before provider classification, container task-output tailing, and disabled host auto-memory rollback"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
+    "symbol": "ContainerReconciler.ContainerReconciler, ContainerStore.ContainerStore, ContainerHostFork.ContainerHostFork",
+    "purpose": "Fail-closed container launch validation, Phase 2 bindWorktree ordering, empty-thread crash recovery, and suppressing host project commands while Continue on Host holds files"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/CheckpointRollbackService.ts",
+    "symbol": "ContainerHostFork.ContainerHostFork",
+    "purpose": "Suppress host project commands during checkpoint rollback while Continue on Host holds files"
+  },
+  {
+    "file": "apps/server/src/workspace/restoreMissingWorktree.ts",
+    "symbol": "ContainerHostFork.ContainerHostFork",
+    "purpose": "Suppress host project commands during worktree restore while Continue on Host holds files"
+  },
+  {
+    "file": "apps/server/src/preview/ServerBrowser.ts",
+    "symbol": "ContainerTarget.ContainerTarget, ContainerPreviews.ContainerPreviews",
+    "purpose": "Open confined container previews in isolated per-thread container browser contexts bound through ContainerPreviews and drop them when the container closes"
+  },
+  {
+    "file": "apps/desktop/src/ipc/methods/preview.ts",
+    "symbol": "closeContainerPreview",
+    "purpose": "Force isolated ephemeral partitions and tunnelled SOCKS routing for container previews on both same-machine and remote desktop, and tear them down on container close"
   }
 ]

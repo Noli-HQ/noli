@@ -351,6 +351,9 @@ export const codexGatewayBinding = (input: {
 }): ContainerIngress.ContainerProviderAuthBinding => ({
   generation: input.generation,
   allowedHosts: new Set([GATEWAYS[input.mode].host]),
+  // Delegate WebSocket upgrade decisions to authorizeCodexRequest so api_key mode answers 426
+  // (prompting Codex to switch cleanly to HTTPS SSE) rather than a 403 policy refusal.
+  allowWebSocketUpgrade: true,
   authorize: async (request: CodexGatewayRequest) =>
     authorizeCodexRequest(input.mode, await input.readCredential(), request),
 });

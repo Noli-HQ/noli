@@ -21,6 +21,7 @@ import {
   type ContainerReleaseHeldFilesInput,
 } from "@noli/contracts/containers";
 import { NOLI_PROJECT_FILE_NAME } from "@noli/contracts/noliProjectFile";
+import type { OrchestrationV2InternalCommand } from "@noli/contracts/orchestrationV2";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { parseNoliProjectFile } from "@noli/shared/noliProjectFile";
 import * as Cause from "effect/Cause";
@@ -30,6 +31,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -1382,5 +1384,52 @@ const make = Effect.gen(function* () {
     summary,
   });
 });
+
+export type HostForkOrchestratorCommand = Extract<
+  OrchestrationV2InternalCommand,
+  { readonly type: "thread.host-fork.create" | "thread.host-fork.release" }
+>;
+
+/**
+ * Late-bound Orchestrator bridge for Continue on Host internal commands.
+ * Bound synchronously at server startup before ServerActivation so ContainerHostFork lives
+ * below OrchestratorV2 in the layer graph without a circular dependency.
+ */
+export class ContainerHostForkDispatcher extends Context.Service<
+  ContainerHostForkDispatcher,
+  {
+    readonly bind: (
+      dispatch: (
+        command: HostForkOrchestratorCommand,
+      ) => Effect.Effect<void, ContainerOperationError>,
+    ) => Effect.Effect<void>;
+    readonly dispatch: (
+      command: HostForkOrchestratorCommand,
+    ) => Effect.Effect<void, ContainerOperationError>;
+  }
+>()("noli/containers/ContainerHostFork/ContainerHostForkDispatcher") {}
+
+export const layerDispatcher = Layer.effect(
+  ContainerHostForkDispatcher,
+  Effect.gen(function* () {
+    const target = yield* Ref.make<
+      | ((command: HostForkOrchestratorCommand) => Effect.Effect<void, ContainerOperationError>)
+      | null
+    >(null);
+    return ContainerHostForkDispatcher.of({
+      bind: Effect.fn("ContainerHostForkDispatcher.bind")((dispatch) => Ref.set(target, dispatch)),
+      dispatch: Effect.fn("ContainerHostForkDispatcher.dispatch")(function* (command) {
+        const current = yield* Ref.get(target);
+        if (current === null) {
+          return yield* new ContainerOperationError({
+            operation: command.type,
+            detail: "Orchestrator is not bound for Continue on Host commands.",
+          });
+        }
+        return yield* current(command);
+      }),
+    });
+  }),
+);
 
 export const layer = Layer.effect(ContainerHostFork, make);

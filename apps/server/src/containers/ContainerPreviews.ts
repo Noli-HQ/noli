@@ -29,6 +29,8 @@ const RESERVED_PORTS: ReadonlySet<number> = new Set([18_080, 18_081, 18_082]);
 /** Above the broker's own 6 seconds, so its answer names the reason. */
 const REPLY_TIMEOUT_MS = 8_000;
 const REPLY_LIMIT_BYTES = 64 * 1024;
+/** Server v2 §9.2: Node pauses tunnel reads once 256 KiB is queued toward the container. */
+const CONTAINER_SEND_HIGH_WATER_BYTES = 256 * 1024;
 const CLOSE_TIMEOUT = "2 seconds";
 
 const ERROR_CODES = [
@@ -211,11 +213,13 @@ export class ContainerPreviews extends Context.Service<
     /** Whether an address is one of the thread's own previews: all its pages may reach here. */
     readonly isOwnOrigin: (threadId: ThreadId, host: string, port: number) => boolean;
     /** A raw connection to a container port, for a viewer on another machine. */
-    readonly dial: (input: {
-      readonly threadId: ThreadId;
-      readonly port: number;
-    }) => Effect.Effect<
-      { readonly reader: Socket.Reader; readonly writer: Socket.Writer },
+    readonly dial: (input: { readonly threadId: ThreadId; readonly port: number }) => Effect.Effect<
+      {
+        readonly reader: Socket.Reader;
+        readonly writer: Socket.Writer;
+        /** Waits while buffered bytes toward the container exceed the 256 KiB budget. */
+        readonly drained: Effect.Effect<void>;
+      },
       ContainerPreviewError,
       Scope.Scope
     >;
@@ -403,9 +407,25 @@ const make = Effect.gen(function* () {
     const duplex = yield* NodeSocket.fromDuplex(Effect.succeed(socket), {
       disableReconnects: true,
     });
-    return yield* Effect.all({ reader: duplex.reader, writer: duplex.writer }).pipe(
+    const drained = Effect.callback<void>((resume) => {
+      if (socket.writableLength <= CONTAINER_SEND_HIGH_WATER_BYTES || socket.destroyed) {
+        return resume(Effect.void);
+      }
+      const stopWaiting = () => socket.off("drain", done).off("close", done);
+      const done = () => {
+        stopWaiting();
+        resume(Effect.void);
+      };
+      socket.on("drain", done).on("close", done);
+      return Effect.sync(stopWaiting);
+    });
+    const { reader, writer } = yield* Effect.all({
+      reader: duplex.reader,
+      writer: duplex.writer,
+    }).pipe(
       Effect.mapError((cause) => new ContainerPreviewError({ code: "dial_failed", port, cause })),
     );
+    return { reader, writer, drained };
   });
 
   const dial: ContainerPreviews["Service"]["dial"] = Effect.fn("ContainerPreviews.dial")(

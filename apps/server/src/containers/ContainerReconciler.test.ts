@@ -40,6 +40,10 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../config.ts";
+import type { DockerConnection } from "../docker/DockerEngine.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as LinuxHarnesses from "../managedTools/LinuxHarnesses.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import migration010 from "../persistence/NoliMigrations/010_ThreadContainers.ts";
@@ -54,9 +58,12 @@ import {
 } from "./confinedWorktreeRegistry.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
+import * as ContainerEngineWatch from "./ContainerEngineWatch.ts";
 import * as ContainerGit from "./ContainerGit.ts";
+import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+import * as ContainerPreviews from "./ContainerPreviews.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
@@ -3519,6 +3526,492 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           expect(state.removedVolumes).toContain(ContainerRuntime.codexVolumeName(threadId));
           expect(state.createCalls).toBe(2);
           expect(state.clearHomePendingByThread.get(threadId)).toBe(false);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "ContainerToolsVolume leases Linux Claude and Codex, packs codex before .noli-tools-ready, and finds noli-bridge beside the executable",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "noli-tools-vol-" });
+          const execDir = path.join(tmpDir, "headless-bin");
+          const leasedDir = path.join(tmpDir, "leased");
+          yield* fs.makeDirectory(execDir, { recursive: true });
+          yield* fs.makeDirectory(leasedDir, { recursive: true });
+
+          const bridgeBin = path.join(execDir, "noli-bridge-linux-arm64");
+          const claudeBin = path.join(leasedDir, "claude");
+          const codexBin = path.join(leasedDir, "codex");
+          const overrideCodexBin = path.join(leasedDir, "codex-override");
+          yield* fs.writeFileString(bridgeBin, "bridge-bytes");
+          yield* fs.chmod(bridgeBin, 0o755);
+          yield* fs.writeFileString(claudeBin, "claude-bytes");
+          yield* fs.chmod(claudeBin, 0o755);
+          yield* fs.writeFileString(codexBin, "codex-bytes");
+          yield* fs.chmod(codexBin, 0o755);
+          yield* fs.writeFileString(overrideCodexBin, "codex-override-bytes");
+          yield* fs.chmod(overrideCodexBin, 0o755);
+
+          // Digest includes codexSha and codexModeOctal.
+          const digestA = ContainerToolsVolume.computeToolsVolumeDigest({
+            bridgeSha: "1".repeat(64),
+            claudeSha: "2".repeat(64),
+            codexSha: "3".repeat(64),
+          });
+          const digestB = ContainerToolsVolume.computeToolsVolumeDigest({
+            bridgeSha: "1".repeat(64),
+            claudeSha: "2".repeat(64),
+            codexSha: "4".repeat(64),
+          });
+          const digestC = ContainerToolsVolume.computeToolsVolumeDigest({
+            bridgeSha: "1".repeat(64),
+            claudeSha: "2".repeat(64),
+            codexSha: "3".repeat(64),
+            codexModeOctal: "0000700",
+          });
+          expect(digestA).not.toBe(digestB);
+          expect(digestA).not.toBe(digestC);
+
+          const leasedHarnesses: Array<string> = [];
+          let activeLeases = 0;
+          let uploadedTar: Buffer | null = null;
+          const makeFakeConn = (): DockerConnection =>
+            ({
+              info: { id: "engine-tools-test", architecture: "aarch64" },
+              send: (op: string) => {
+                if (op === "inspectToolsVolume") {
+                  return Effect.succeed({ status: 404, headers: {}, body: null });
+                }
+                if (op === "createToolsVolume") {
+                  return Effect.succeed({ status: 201, headers: {}, body: {} });
+                }
+                if (op === "createToolsHelper") {
+                  return Effect.succeed({ status: 201, headers: {}, body: { Id: "helper-1" } });
+                }
+                return Effect.succeed({ status: 204, headers: {}, body: null });
+              },
+              call: (
+                op: string,
+                _method: string,
+                _reqPath: string,
+                body?: { bytes?: Uint8Array },
+              ) => {
+                if (op === "loadHelperImage") {
+                  return Effect.succeed({
+                    status: 200,
+                    headers: {},
+                    bytes: Buffer.from(
+                      `{"stream":"Loaded image ID: sha256:${"a".repeat(64)}\\n"}`,
+                      "utf8",
+                    ),
+                  });
+                }
+                if (op === "uploadToolsArchive" && body?.bytes !== undefined) {
+                  uploadedTar = Buffer.from(body.bytes);
+                }
+                return Effect.succeed({ status: 200, headers: {}, bytes: Buffer.alloc(0) });
+              },
+            }) as unknown as DockerConnection;
+
+          const makeToolsLayer = (env: Readonly<Record<string, string | undefined>>) =>
+            ContainerToolsVolume.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerConfig.layerTest(tmpDir, { prefix: "noli-tools-cfg-" }),
+                  Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+                    getEnvironmentId: Effect.succeed("env-tools-test" as never),
+                  }),
+                  Layer.succeed(HostProcess.Environment, env),
+                  Layer.succeed(HostProcess.IsExecutable, true),
+                  Layer.succeed(HostProcess.ExecutablePath, path.join(execDir, "noli")),
+                  Layer.succeed(
+                    LinuxHarnesses.LinuxHarnesses,
+                    LinuxHarnesses.LinuxHarnesses.of({
+                      lease: (harness, arch) =>
+                        Effect.acquireRelease(
+                          Effect.sync(() => {
+                            leasedHarnesses.push(`${harness}:${arch}`);
+                            activeLeases += 1;
+                            const executablePath = harness === "claude-code" ? claudeBin : codexBin;
+                            return {
+                              release: {
+                                tool: `${harness}-linux-${arch}`,
+                                version: "1.0.0",
+                                release: "1.0.0",
+                                source: "test",
+                                url: "https://downloads.example/harness.tar.gz",
+                                digest: `sha256:${"0".repeat(64)}`,
+                                offerId: "offer-test",
+                                executable: harness === "claude-code" ? "claude" : "codex",
+                                sha256: "0".repeat(64),
+                              },
+                              directory: leasedDir,
+                              executablePath,
+                            };
+                          }),
+                          () =>
+                            Effect.sync(() => {
+                              activeLeases -= 1;
+                            }),
+                        ),
+                      update: () => Effect.void,
+                    }),
+                  ),
+                ),
+              ),
+              Layer.provide(NodeServices.layer),
+            );
+
+          const result = yield* Effect.gen(function* () {
+            const tools = yield* ContainerToolsVolume.ContainerToolsVolume;
+            return yield* tools.ensureToolsVolume(makeFakeConn());
+          }).pipe(Effect.provide(makeToolsLayer({})));
+
+          expect(result.arch).toBe("arm64");
+          expect(leasedHarnesses.toSorted()).toEqual(["claude-code:arm64", "codex:arm64"]);
+          // Scoped leases must be released once ensureToolsVolume finishes.
+          expect(activeLeases).toBe(0);
+          expect(uploadedTar).not.toBeNull();
+
+          const tarEntries: Array<{ readonly name: string; readonly mode: string }> = [];
+          const tar = uploadedTar!;
+          for (let offset = 0; offset + 512 <= tar.length;) {
+            const header = tar.subarray(offset, offset + 512);
+            if (header.every((byte) => byte === 0)) break;
+            const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+            const mode = header.subarray(100, 108).toString("utf8").replace(/\0.*$/, "").trim();
+            const size = Number.parseInt(
+              header.subarray(124, 136).toString("utf8").replace(/\0.*$/, "").trim() || "0",
+              8,
+            );
+            tarEntries.push({ name, mode });
+            offset += 512 + Math.ceil(size / 512) * 512;
+          }
+          expect(tarEntries).toEqual([
+            { name: "noli-bridge", mode: ContainerToolsVolume.CONTAINER_BRIDGE_MODE_OCTAL },
+            { name: "claude", mode: ContainerToolsVolume.CONTAINER_CLAUDE_MODE_OCTAL },
+            { name: "codex", mode: ContainerToolsVolume.CONTAINER_CODEX_MODE_OCTAL },
+            { name: ".noli-tools-ready", mode: ContainerToolsVolume.CONTAINER_READY_MODE_OCTAL },
+          ]);
+
+          // Explicit env override takes precedence over LinuxHarnesses.lease for codex.
+          leasedHarnesses.length = 0;
+          const overridden = yield* Effect.gen(function* () {
+            const tools = yield* ContainerToolsVolume.ContainerToolsVolume;
+            return yield* tools.ensureToolsVolume(makeFakeConn());
+          }).pipe(
+            Effect.provide(makeToolsLayer({ NOLI_CONTAINER_CODEX_BIN_ARM64: overrideCodexBin })),
+          );
+          expect(leasedHarnesses).toEqual(["claude-code:arm64"]);
+          expect(overridden.volumeName).not.toBe(result.volumeName);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "ContainerBroker resolves noli-container-broker beside HostProcess.ExecutablePath for headless archives",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "noli-broker-bin-" });
+          const execDir = path.join(tmpDir, "cli-archive");
+          yield* fs.makeDirectory(execDir, { recursive: true });
+          const brokerBin = path.join(execDir, "noli-container-broker");
+          yield* fs.writeFileString(brokerBin, "#!/bin/sh\n");
+          yield* fs.chmod(brokerBin, 0o755);
+
+          const brokerConfigLayer = ServerConfig.layerTest(tmpDir, { prefix: "noli-broker-cfg-" });
+          const brokerLayer = ContainerBroker.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                brokerConfigLayer,
+                ContainerPaths.layer.pipe(Layer.provide(brokerConfigLayer)),
+                Layer.succeed(HostProcess.Environment, {}),
+                Layer.succeed(HostProcess.Platform, "linux"),
+                Layer.succeed(HostProcess.IsExecutable, true),
+                Layer.succeed(HostProcess.ExecutablePath, path.join(execDir, "noli")),
+              ),
+            ),
+            Layer.provide(NodeServices.layer),
+          );
+
+          const spec = yield* Effect.gen(function* () {
+            const broker = yield* ContainerBroker.ContainerBroker;
+            return yield* broker.execStdioSpec({
+              threadId: ThreadId.make("t-broker-sibling"),
+              user: "1000:1000",
+              workingDir: "/workspace",
+              env: [],
+              cmd: ["/bin/true"],
+            });
+          }).pipe(Effect.provide(brokerLayer));
+
+          expect(spec.command).toBe(brokerBin);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "triggers ContainerEngineWatch.probeNow on retryEngine and dockerEngine changes only, and closes previews on every teardown transition without blocking",
+    () =>
+      Effect.gen(function* () {
+        let probeNowCalls = 0;
+        const probeSignal = yield* Deferred.make<void>();
+        const closedPreviews: Array<ThreadId> = [];
+        let failNextClose = true;
+
+        const engineWatchLayer = Layer.succeed(
+          ContainerEngineWatch.ContainerEngineWatch,
+          ContainerEngineWatch.ContainerEngineWatch.of({
+            park: () => Effect.succeed(null),
+            cancel: () => Effect.void,
+            settled: () => Effect.void,
+            onReady: () => Effect.void,
+            probeNow: Effect.sync(() => {
+              probeNowCalls += 1;
+              if (probeNowCalls >= 2) {
+                Deferred.doneUnsafe(probeSignal, Exit.void);
+              }
+            }),
+            waits: Effect.succeed([]),
+            issue: Effect.succeed(null),
+          }),
+        );
+        const previewsLayer = Layer.effect(
+          ContainerPreviews.ContainerPreviews,
+          Effect.map(ContainerPreviews.ContainerPreviews, (real) =>
+            ContainerPreviews.ContainerPreviews.of({
+              ...real,
+              closeThread: (threadId) =>
+                Effect.suspend(() => {
+                  closedPreviews.push(threadId);
+                  if (failNextClose) {
+                    failNextClose = false;
+                    return Effect.die(new Error("simulated preview close defect"));
+                  }
+                  return real.closeThread(threadId);
+                }),
+            }),
+          ),
+        ).pipe(
+          Layer.provide(
+            ContainerPreviews.layer.pipe(
+              Layer.provide(
+                Layer.succeed(
+                  ContainerPreviews.ContainerPreviewBroker,
+                  ContainerPreviews.ContainerPreviewBroker.of({
+                    open: () =>
+                      Effect.succeed({
+                        reply: { ok: true },
+                        socket: { destroy: () => {} } as never,
+                      }),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        const { state, layer } = makeHarness({
+          extraLayers: Layer.merge(engineWatchLayer, previewsLayer),
+        });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const settings = yield* ServerSettings.ServerSettingsService;
+
+          // Unrelated settings change stays idle (Rule #6).
+          yield* settings.updateSettings({ enablePreviewTunnel: false });
+          expect(probeNowCalls).toBe(0);
+
+          // retryEngine() wakes ContainerEngineWatch immediately.
+          yield* reconciler.retryEngine();
+          expect(probeNowCalls).toBe(1);
+
+          // Changing dockerEngine setting wakes ContainerEngineWatch.
+          yield* settings.updateSettings({
+            dockerEngine: "unix:///var/run/custom-docker.sock",
+          });
+          yield* Deferred.await(probeSignal);
+          expect(probeNowCalls).toBe(2);
+
+          // Previews close on stop/settle, rebuild, archive, delete, and taint even when closeThread fails.
+          const tLifecycle = ThreadId.make("t-preview-lifecycle");
+          yield* reconciler.registerContainerThread({
+            threadId: tLifecycle,
+            projectId: ProjectId.make("p-preview"),
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-preview",
+          });
+          yield* reconciler.ensureRunning(tLifecycle);
+
+          yield* reconciler.stopForSettle(tLifecycle);
+          expect(closedPreviews).toContain(tLifecycle);
+          const afterStop = closedPreviews.length;
+
+          yield* reconciler.rebuildThread(tLifecycle);
+          expect(closedPreviews.length).toBeGreaterThan(afterStop);
+          const afterRebuild = closedPreviews.length;
+
+          yield* reconciler.archiveThread(tLifecycle);
+          expect(closedPreviews.length).toBeGreaterThan(afterRebuild);
+          const afterArchive = closedPreviews.length;
+
+          yield* reconciler.deleteThread(tLifecycle, { force: true });
+          expect(closedPreviews.length).toBeGreaterThan(afterArchive);
+
+          // Taint during attach also closes thread previews.
+          const tTaint = ThreadId.make("t-preview-taint");
+          state.attachTaint = "port_squat";
+          yield* reconciler.registerContainerThread({
+            threadId: tTaint,
+            projectId: ProjectId.make("p-preview"),
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-preview-taint",
+          });
+          const taintExit = yield* Effect.exit(reconciler.ensureRunning(tTaint));
+          expect(Exit.isFailure(taintExit)).toBe(true);
+          expect(closedPreviews).toContain(tTaint);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "delegates prepareHostFork, forkToHost, releaseHeldFiles, and snapshot hostFork summary to ContainerHostFork",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("t-host-fork-wiring");
+        const forkedThreadId = ThreadId.make("t-host-fork-target");
+        const dispatched: Array<ContainerHostFork.HostForkOrchestratorCommand> = [];
+        const review = {
+          operationId: "host-fork:op-1",
+          baseCommit: "0".repeat(40),
+          commitSha: "a".repeat(40),
+          commits: 2,
+          uncommittedFiles: 0,
+          held: [
+            {
+              path: ".claude/settings.json",
+              change: "added" as const,
+              reason: "Harness configuration file",
+            },
+          ],
+          heldMore: 0,
+          digest: "b".repeat(64),
+        };
+        const summary = {
+          operationId: review.operationId,
+          sourceThreadId: threadId,
+          commitSha: review.commitSha,
+          digest: review.digest,
+          heldCount: 1,
+          releasedAt: null,
+        };
+        let released = false;
+
+        const hostForkLayer = Layer.succeed(
+          ContainerHostFork.ContainerHostFork,
+          ContainerHostFork.ContainerHostFork.of({
+            prepareHostFork: () => Effect.succeed(review),
+            forkToHost: ({ commandId }) =>
+              Effect.succeed({
+                commandId,
+                threadId: forkedThreadId,
+              }),
+            awaitSettled: () => Effect.void,
+            releaseHeldFiles: ({ commandId }) =>
+              Effect.sync(() => {
+                released = true;
+                return { commandId, status: "accepted" as const };
+              }),
+            readyForHarness: () => Effect.void,
+            recreateWorktree: () => Effect.succeed(false),
+            holdsCommands: () => Effect.succeed(!released),
+            summary: (id) =>
+              Effect.succeed(
+                id === threadId || id === forkedThreadId
+                  ? {
+                      ...summary,
+                      releasedAt: released ? "2026-12-01T00:05:00.000Z" : null,
+                    }
+                  : null,
+              ),
+          }),
+        );
+        const dispatcherLayer = Layer.succeed(
+          ContainerHostFork.ContainerHostForkDispatcher,
+          ContainerHostFork.ContainerHostForkDispatcher.of({
+            bind: () => Effect.void,
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+              }),
+          }),
+        );
+
+        const { layer } = makeHarness({
+          extraLayers: Layer.merge(hostForkLayer, dispatcherLayer),
+        });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId: ProjectId.make("p-hf"),
+            projectRootPath: "/repo/main",
+            worktreePath: "/repo/wt-hf",
+          });
+
+          const prepared = yield* reconciler.prepareHostFork({
+            commandId: CommandId.make("cmd-hf-prep"),
+            threadId,
+          });
+          expect(prepared).toEqual(review);
+
+          const confirmCmd = CommandId.make("cmd-hf-confirm");
+          const accepted = yield* reconciler.forkToHost({
+            commandId: confirmCmd,
+            threadId,
+            operationId: review.operationId,
+            confirmedCommit: review.commitSha,
+            confirmedDigest: review.digest,
+          });
+          expect(accepted).toEqual({ commandId: confirmCmd, threadId: forkedThreadId });
+
+          const firstSnapshot = yield* reconciler
+            .subscribeState(threadId)
+            .pipe(Stream.take(1), Stream.runHead);
+          expect(Option.isSome(firstSnapshot)).toBe(true);
+          if (Option.isSome(firstSnapshot) && firstSnapshot.value.type === "snapshot") {
+            expect(firstSnapshot.value.snapshot.hostFork).toEqual(summary);
+          }
+
+          const releaseCmd = CommandId.make("cmd-hf-release");
+          const releaseResp = yield* reconciler.releaseHeldFiles({
+            commandId: releaseCmd,
+            threadId: forkedThreadId,
+            operationId: review.operationId,
+            confirmedCommit: review.commitSha,
+            confirmedDigest: review.digest,
+          });
+          expect(releaseResp).toEqual({ commandId: releaseCmd, status: "accepted" });
+          expect(released).toBe(true);
+          expect(dispatched).toEqual([
+            {
+              type: "thread.host-fork.release",
+              commandId: releaseCmd,
+              threadId: forkedThreadId,
+              operationId: review.operationId,
+              confirmedCommit: review.commitSha,
+              confirmedDigest: review.digest,
+            },
+          ]);
         }).pipe(Effect.provide(layer));
       }),
   );

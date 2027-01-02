@@ -216,4 +216,21 @@ it("starts without a host secret, and the gateway reads the sign-in for each req
   expect((await binding.authorize(turn)).injectHeaders?.Authorization).toBe("Bearer first-token");
   accessToken = "renewed-token";
   expect((await binding.authorize(turn)).injectHeaders?.Authorization).toBe("Bearer renewed-token");
+
+  // API-key binding delegates WebSocket upgrades to authorizeCodexRequest so Codex receives 426
+  // and falls back cleanly to HTTPS SSE rather than tripping ContainerIngress's default 403.
+  const apiKeyBinding = codexGatewayBinding({
+    generation: 7,
+    mode: "api_key",
+    readCredential: async () => apiKey,
+  });
+  expect(apiKeyBinding.allowWebSocketUpgrade).toBe(true);
+  expect(
+    await apiKeyBinding.authorize({
+      host: "api.openai.com",
+      method: "GET",
+      path: "/v1/responses",
+      upgrade: "websocket",
+    }),
+  ).toMatchObject({ allowed: false, statusCode: 426 });
 });

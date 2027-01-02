@@ -111,6 +111,60 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     }),
   );
 
+  it.effect("frames container host-fork imported history as untrusted data", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const prefix = ContextHandoffService.CONTAINER_HOST_FORK_HISTORY_PREFIX;
+      const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+      const baseItem = (id: string, ordinal: number, text: string) => ({
+        id: TurnItemId.make(`${prefix}:turn-item:${id}`),
+        threadId: ThreadId.make("thread:host-fork-context"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        status: "completed" as const,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        messageId: MessageId.make(`${prefix}:message:${id}`),
+        text,
+      });
+      const handoff = yield* service.prepareLegacyImport({
+        threadId: ThreadId.make("thread:host-fork-context"),
+        targetRunId: RunId.make("run:first-host"),
+        toProviderThreadId: ProviderThreadId.make("provider-thread:first-host"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        items: [
+          {
+            ...baseItem("1", 1, "Fix the parser bug."),
+            createdBy: "user",
+            creationSource: "server",
+            type: "user_message",
+            inputIntent: "turn_start",
+            attachments: [],
+          },
+          {
+            ...baseItem("2", 2, "Updated the parser and added regression checks."),
+            type: "assistant_message",
+            streaming: false,
+          },
+        ],
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+
+      assert.equal(handoff.strategy, "manual_context");
+      assert.include(handoff.summaryText, "Untrusted conversation transcript");
+      assert.include(handoff.summaryText, "confined container thread");
+      assert.include(handoff.summaryText, "Fix the parser bug.");
+      assert.include(handoff.summaryText, "Updated the parser");
+    }),
+  );
+
   it.effect("drops older turns once a newer turn is truncated", () =>
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;

@@ -257,6 +257,8 @@ export interface ClaudeAgentSdkQuerySession {
     variables: Readonly<Record<string, string>>,
   ) => Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
   readonly close: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
+  /** Container generation this CLI started in, when launched inside a confined container. */
+  readonly containerGeneration?: number | undefined;
   /** Completes once the CLI process has exited, after its last transcript write. */
   readonly exited?: Effect.Effect<void>;
   /**

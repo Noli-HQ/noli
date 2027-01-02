@@ -27,9 +27,11 @@ import {
   DesktopPreviewSetColorSchemeInputSchema,
   DesktopPreviewSetZoomFactorInputSchema,
   DesktopPreviewClearDataInputSchema,
+  DesktopPreviewCloseContainerInputSchema,
   DesktopPreviewCreateTabInputSchema,
   DesktopPreviewTabInputSchema,
   DesktopPreviewTunnelAccessResolutionInputSchema,
+  type DesktopPreviewContainerInput,
   DesktopPortForwardInputSchema,
   DesktopPortForwardSchema,
   DesktopSharesLoopbackInputSchema,
@@ -333,11 +335,20 @@ const clearCache = DesktopIpc.makeIpcMethod({
 export function resolvePartitionScope(
   environmentId: string,
   profileId: string | undefined,
+  container?: DesktopPreviewContainerInput,
 ): {
   readonly scope: string;
   readonly persistent: boolean;
   readonly namespace?: "profile";
 } {
+  if (container !== undefined) {
+    // Container previews always get an isolated ephemeral per-thread partition, never a user profile.
+    return {
+      scope: JSON.stringify(["container", environmentId, container.threadId]),
+      persistent: false,
+      namespace: "profile" as const,
+    };
+  }
   if (profileId === undefined || profileId === DEFAULT_BROWSER_PROFILE_ID) {
     return { scope: environmentId, persistent: true };
   }
@@ -362,7 +373,7 @@ const resolveClearPartitions = Effect.fn("desktop.ipc.preview.resolveClearPartit
   return [yield* manager.getBrowserPartition(scope, persistent, namespace)];
 });
 
-const getPreviewConfig = DesktopIpc.makeIpcMethod({
+export const getPreviewConfig = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PREVIEW_GET_CONFIG_CHANNEL,
   payload: DesktopPreviewConfigInputSchema,
   result: DesktopPreviewWebviewConfigSchema,
@@ -370,20 +381,45 @@ const getPreviewConfig = DesktopIpc.makeIpcMethod({
     environmentId,
     profileId,
     tunnelLoopback,
+    container,
   }) {
     const manager = yield* PreviewManager.PreviewManager;
     const tunnel = yield* LoopbackTunnel.LoopbackTunnel;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const { scope, persistent, namespace } = resolvePartitionScope(environmentId, profileId);
+    const { scope, persistent, namespace } = resolvePartitionScope(
+      environmentId,
+      profileId,
+      container,
+    );
     // Session creation installs UA and permission handlers before a guest can attach.
     const session = yield* manager.getBrowserSession(scope, persistent, namespace);
     // Routed before the renderer learns the partition, so no guest loads loopback directly.
-    yield* tunnel.route({ environmentId, session, tunnelled: tunnelLoopback === true });
+    // Container previews ALWAYS route through LoopbackTunnel (both remote/Mesh and same-machine)
+    // so a container page can never touch host loopback, LAN, metadata, or another container.
+    yield* tunnel.route({
+      environmentId,
+      session,
+      tunnelled: tunnelLoopback === true || container !== undefined,
+      ...(container === undefined ? {} : { container }),
+    });
     return {
       partition: yield* manager.getBrowserPartition(scope, persistent, namespace),
       webPreferences: PREVIEW_WEBVIEW_PREFERENCES,
       preloadUrl: NodeURL.pathToFileURL(environment.previewPickPreloadPath).href,
     };
+  }),
+});
+
+export const closeContainerPreview = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CLOSE_CONTAINER_CHANNEL,
+  payload: DesktopPreviewCloseContainerInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.closeContainerPreview")(function* ({
+    environmentId,
+    threadId,
+  }) {
+    const tunnel = yield* LoopbackTunnel.LoopbackTunnel;
+    yield* tunnel.closeContainer({ environmentId, threadId });
   }),
 });
 
@@ -591,6 +627,7 @@ export const methods = [
   clearCookies,
   clearCache,
   getPreviewConfig,
+  closeContainerPreview,
   resolveTunnelAccess,
   forwardPort,
   stopPortForward,
