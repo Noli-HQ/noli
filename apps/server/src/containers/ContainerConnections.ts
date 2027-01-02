@@ -3016,44 +3016,64 @@ const make = Effect.gen(function* () {
             if (openedNow) {
               brokerReadinessNeedsRetry = true;
             } else {
+              const session = activePolicySession;
+              const probeBrokerEpoch = brokerEpoch;
               const brokerCaps = yield* probeBrokerCapabilitiesForMesh();
-              const nextC2c = activePolicyCaps.c2c && brokerCaps.c2c;
-              const nextEditorSsh =
-                activePolicyCaps.containerSsh &&
-                brokerCaps.containerSsh &&
-                editorPolicyDenial() === null;
-              const shouldUnfenceEditor = editorBrokerFenced && nextEditorSsh;
-              if (
-                nextC2c !== meshC2cReady ||
-                nextEditorSsh !== meshEditorSshReady ||
-                shouldUnfenceEditor
-              ) {
-                brokerLifecycleSeq += 1;
-                yield* activePolicySession
-                  .brokerState({
-                    ready: nextC2c || nextEditorSsh,
-                    meshBrokerApi: MESH_BROKER_API_VERSION,
-                    c2c: nextC2c,
-                    containerSsh: nextEditorSsh,
-                  })
-                  .pipe(Effect.ignore);
-                yield* setMeshContainerCapabilities({ c2c: nextC2c, editorSsh: nextEditorSsh });
-                if (shouldUnfenceEditor && activePolicyInstanceId !== null) {
-                  const session = activePolicySession;
-                  const instanceId = activePolicyInstanceId;
-                  yield* Effect.sync(() => {
-                    if (activePolicySession === session && editorBrokerFenced) {
-                      editorBrokerFenced = false;
-                      PubSub.publishUnsafe(editorEventsPubSub, {
-                        _tag: "SessionReady",
-                        policyEpoch: session.policyEpoch,
-                        instanceId,
+              if (activePolicySession !== session || brokerEpoch !== probeBrokerEpoch) {
+                brokerReadinessNeedsRetry = true;
+              } else {
+                const nextC2c = activePolicyCaps.c2c && brokerCaps.c2c;
+                const nextEditorSsh =
+                  activePolicyCaps.containerSsh &&
+                  brokerCaps.containerSsh &&
+                  editorPolicyDenial() === null;
+                const shouldUnfenceEditor = editorBrokerFenced && nextEditorSsh;
+                if (
+                  nextC2c !== meshC2cReady ||
+                  nextEditorSsh !== meshEditorSshReady ||
+                  shouldUnfenceEditor
+                ) {
+                  brokerLifecycleSeq += 1;
+                  const brokerStateApplied = yield* session
+                    .brokerState({
+                      ready: nextC2c || nextEditorSsh,
+                      meshBrokerApi: MESH_BROKER_API_VERSION,
+                      c2c: nextC2c,
+                      containerSsh: nextEditorSsh,
+                    })
+                    .pipe(
+                      Effect.as(true),
+                      Effect.orElseSucceed(() => false),
+                    );
+                  if (
+                    !brokerStateApplied ||
+                    activePolicySession !== session ||
+                    brokerEpoch !== probeBrokerEpoch
+                  ) {
+                    brokerReadinessNeedsRetry = true;
+                  } else {
+                    yield* setMeshContainerCapabilities({ c2c: nextC2c, editorSsh: nextEditorSsh });
+                    if (shouldUnfenceEditor && activePolicyInstanceId !== null) {
+                      const instanceId = activePolicyInstanceId;
+                      yield* Effect.sync(() => {
+                        if (
+                          activePolicySession === session &&
+                          brokerEpoch === probeBrokerEpoch &&
+                          editorBrokerFenced
+                        ) {
+                          editorBrokerFenced = false;
+                          PubSub.publishUnsafe(editorEventsPubSub, {
+                            _tag: "SessionReady",
+                            policyEpoch: session.policyEpoch,
+                            instanceId,
+                          });
+                        }
                       });
                     }
-                  });
+                  }
+                } else {
+                  brokerReadinessNeedsRetry = true;
                 }
-              } else {
-                brokerReadinessNeedsRetry = true;
               }
             }
           }
