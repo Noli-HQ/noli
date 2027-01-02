@@ -32,6 +32,7 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -40,14 +41,19 @@ import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as ContainersHandlers from "../mcp/toolkits/containers/handlers.ts";
 import { ContainersToolkit } from "../mcp/toolkits/containers/tools.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
+import * as MeshHelper from "../mesh/MeshHelper.ts";
 import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { clearAllConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerConnections from "./ContainerConnections.ts";
+import * as ContainerEditor from "./ContainerEditor.ts";
+import * as ContainerEditorStore from "./ContainerEditorStore.ts";
+import * as ContainerLayers from "./ContainerLayers.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
@@ -112,6 +118,7 @@ interface HarnessControls {
     readonly request: ContainerConnections.ContainerC2CPeerRequest;
   }>;
   readonly policyOps: Array<string>;
+  readonly editorRegisterInputs: Array<MeshControl.ContainerPolicyEditorRegisterInput>;
   readonly capabilityPatches: Array<{
     readonly containerC2c?: boolean | undefined;
     readonly containerEditorSsh?: boolean | undefined;
@@ -199,6 +206,7 @@ const makeHarness = (options?: { readonly withMesh?: boolean | undefined }) => {
     readonly request: ContainerConnections.ContainerC2CPeerRequest;
   }> = [];
   const policyOps: Array<string> = [];
+  const editorRegisterInputs: Array<MeshControl.ContainerPolicyEditorRegisterInput> = [];
   const capabilityPatches: Array<{
     readonly containerC2c?: boolean | undefined;
     readonly containerEditorSsh?: boolean | undefined;
@@ -270,6 +278,7 @@ const makeHarness = (options?: { readonly withMesh?: boolean | undefined }) => {
     unbindCalls,
     peerRpcCalls,
     policyOps,
+    editorRegisterInputs,
     capabilityPatches,
     pendingApprovals,
     nextListenPort: 45_100,
@@ -666,6 +675,7 @@ const makeHarness = (options?: { readonly withMesh?: boolean | undefined }) => {
                 }),
               editorRegister: (input) =>
                 Effect.sync(() => {
+                  editorRegisterInputs.push(input);
                   policyOps.push(`editor_register:${epoch}:${input.grantId}`);
                   return { state: "registered" };
                 }),
@@ -758,7 +768,7 @@ const makeHarness = (options?: { readonly withMesh?: boolean | undefined }) => {
           }),
       });
     }),
-  ).pipe(Layer.provide(rawStoreLayer));
+  ).pipe(Layer.provideMerge(rawStoreLayer));
 
   const baseDeps = withMesh
     ? Layer.mergeAll(
@@ -1002,7 +1012,10 @@ describe("ContainerConnections & Migration 016", () => {
         expect(controls.bindCalls).toHaveLength(1);
         expect(controls.bindCalls[0]).toMatchObject({ mode: "mesh", sourceThreadId: src });
         expect(yield* connections.isMeshC2cReady).toBe(true);
-        expect(controls.capabilityPatches.at(-1)).toEqual({ containerC2c: true });
+        expect(controls.capabilityPatches.at(-1)).toEqual({
+          containerC2c: true,
+          containerEditorSsh: true,
+        });
 
         const conn = (yield* connections.listConnections({ threadId: src })).connections[0]!;
         expect(conn.desiredState).toBe("active");
@@ -2154,6 +2167,380 @@ describe("ContainerConnections & Migration 016", () => {
           expect(helperAbsent.controls.brokerProbeCount).toBe(probesAfterStartup);
           expect(helperAbsent.controls.pendingQueryCount).toBe(queriesAfterStartup);
         }).pipe(Effect.provide(helperAbsent.layer));
+      }),
+  );
+});
+
+describe("M4-C1: Single-owner container_policy multiplexing & ContainerEditor lifecycle wiring", () => {
+  const EDITOR_LOCAL_ID = "a".repeat(64);
+  const EDITOR_PEER_ID = "b".repeat(64);
+
+  const makeIntegratedEditorHarness = (options?: {
+    readonly withLocalHelper?: boolean;
+    readonly managedPolicyDocument?: Parameters<typeof ManagedPolicy.layerTest>[0];
+  }) => {
+    const base = makeHarness({ withMesh: true });
+    let statusOverride: MeshControl.HelperStatus = {
+      enabled: true,
+      state: "online",
+      auth_url: null,
+      error: null,
+      instance_id: EDITOR_LOCAL_ID,
+      name: "Local",
+      ipc_version: 10,
+      peers: [],
+      servers: [{ instance_id: EDITOR_PEER_ID, name: "Peer B", peer_id: "peer-b-key" }],
+      controllers: [
+        {
+          controller_id: EDITOR_PEER_ID,
+          name: "Peer B",
+          role: "control",
+          generation: "gen-1",
+          created_ms: BASE_TIME_MS,
+          request_id: "pair-req-1",
+        },
+      ],
+      pairings: [],
+    };
+    base.controls.statusHook = () => Effect.sync(() => statusOverride);
+
+    const localHelperLayer = Layer.fresh(MeshHelper.layerLocal);
+    const policyLayer =
+      options?.managedPolicyDocument !== undefined
+        ? ManagedPolicy.layerTest(options.managedPolicyDocument).pipe(
+            Layer.provide(NodeServices.layer),
+          )
+        : Layer.empty;
+    const baseWithExtras = base.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(localHelperLayer, policyLayer)),
+    );
+    const sshPortLayer = Layer.succeed(
+      ContainerEditor.ContainerEditorSshPort,
+      ContainerEditor.ContainerEditorSshPort.of({
+        aliasFor: ({ threadSlug }) => Effect.succeed(`noli-container-local-${threadSlug}`),
+        lookupAlias: ({ threadSlug }) => Effect.succeed(`noli-container-local-${threadSlug}`),
+        drop: () => Effect.void,
+        retain: () => Effect.void,
+      }),
+    );
+    const editorLayer = ContainerEditor.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ContainerLayers.layerEditorMeshPort,
+          sshPortLayer,
+          ContainerLayers.layerEditorThreadPort,
+        ),
+      ),
+      Layer.provideMerge(ContainerEditorStore.layer),
+      Layer.provideMerge(baseWithExtras),
+    );
+    const fullLayer = ContainerLayers.layerEditorLifecycle.pipe(Layer.provideMerge(editorLayer));
+    return {
+      controls: base.controls,
+      layer: fullLayer,
+      setStatus: (next: MeshControl.HelperStatus) => {
+        statusOverride = next;
+      },
+      currentStatus: () => statusOverride,
+    };
+  };
+
+  it.effect(
+    "multiplexes ContainerConnections and ContainerEditor over a single openContainerPolicy session and delivers SessionReady/GrantState/SessionLost",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeIntegratedEditorHarness();
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_TIME_MS);
+          const store = yield* ContainerStore.ContainerStore;
+          const connections = yield* ContainerConnections.ContainerConnections;
+          const editor = yield* ContainerEditor.ContainerEditor;
+          const threadId = ThreadId.make("t-editor-mux");
+          yield* store.upsert(makeContainerRecord(threadId, { generation: 2 }));
+
+          yield* connections.reconcileStartup;
+          expect(yield* connections.isMeshC2cReady).toBe(true);
+          expect(yield* connections.isMeshEditorSshReady).toBe(true);
+          expect(harness.controls.policyOps.filter((op) => op.startsWith("open:"))).toHaveLength(1);
+
+          // Local editor grant installs over the SAME policy session with matching source/target peer IDs.
+          const waitReady = yield* editor.changes.pipe(
+            Stream.filter((item) => item.grantId === "ed-local" && item.status === "ready"),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* editor.open({
+            grantId: "ed-local",
+            threadId,
+            editor: "vscode",
+            route: { direction: "local" },
+          });
+          yield* Fiber.join(waitReady);
+          expect(harness.controls.policyOps.filter((op) => op.startsWith("open:"))).toHaveLength(1);
+          expect(harness.controls.editorRegisterInputs[0]).toMatchObject({
+            grantId: "ed-local",
+            direction: "local",
+            sourcePeerId: EDITOR_LOCAL_ID,
+            targetPeerId: EDITOR_LOCAL_ID,
+            targetGeneration: 2,
+          });
+
+          // Outbound editor grant omits targetGeneration per Mesh IPC 10 contract.
+          const waitOutboundReady = yield* editor.changes.pipe(
+            Stream.filter((item) => item.grantId === "ed-outbound" && item.status === "ready"),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* editor.open({
+            grantId: "ed-outbound",
+            threadId: ThreadId.make("t-remote-out"),
+            editor: "cursor",
+            route: {
+              direction: "outbound",
+              targetInstanceId: EDITOR_PEER_ID,
+              pairingIdentity: `server:${EDITOR_PEER_ID}:peer-b-key`,
+              generation: 5,
+            },
+          });
+          yield* Fiber.join(waitOutboundReady);
+          const outboundReg = harness.controls.editorRegisterInputs.find(
+            (reg) => reg.grantId === "ed-outbound",
+          );
+          expect(outboundReg).toBeDefined();
+          expect("targetGeneration" in outboundReg!).toBe(false);
+
+          // GrantState attached -> detached flows over the shared session to ContainerEditor.
+          const waitAttached = yield* editor.changes.pipe(
+            Stream.filter((item) => item.grantId === "ed-local" && item.status === "attached"),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* harness.controls.pushGrantStateEvent({
+            event: "grant_state",
+            policy_epoch: 1,
+            grant_id: "ed-local",
+            state: "attached",
+            reason: "",
+          });
+          yield* Fiber.join(waitAttached);
+
+          // Policy session drop delivers SessionLost and transitions attached grant to disconnected.
+          const waitDisconnected = yield* editor.changes.pipe(
+            Stream.filter((item) => item.grantId === "ed-local" && item.status === "disconnected"),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* harness.controls.disconnectPolicySession();
+          yield* Fiber.join(waitDisconnected);
+          expect(yield* connections.isMeshEditorSshReady).toBe(false);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "supports local_only helper mode (enabled: false) and respects ManagedPolicy containerEditors: false",
+    () =>
+      Effect.gen(function* () {
+        // (a) local_only helper wakes on requestHelper and opens container_policy even with enabled: false.
+        const localOnly = makeIntegratedEditorHarness({ withLocalHelper: true });
+        localOnly.setStatus({
+          ...localOnly.currentStatus(),
+          enabled: false,
+          state: "off",
+        });
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_TIME_MS);
+          const store = yield* ContainerStore.ContainerStore;
+          const connections = yield* ContainerConnections.ContainerConnections;
+          const localHelper = yield* MeshHelper.MeshLocalHelper;
+          const editor = yield* ContainerEditor.ContainerEditor;
+          const threadId = ThreadId.make("t-local-only-editor");
+          yield* store.upsert(makeContainerRecord(threadId, { generation: 1 }));
+
+          // Simulate local_only helper starting on request.
+          yield* localHelper.requested.pipe(
+            Effect.andThen(
+              SubscriptionRef.set(localHelper.state, {
+                mode: "local_only",
+                epoch: 1,
+                unavailable: null,
+              }),
+            ),
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+          const waitReady = yield* editor.changes.pipe(
+            Stream.filter((item) => item.grantId === "ed-local-only" && item.status === "ready"),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* editor.open({
+            grantId: "ed-local-only",
+            threadId,
+            editor: "ssh",
+            route: { direction: "local" },
+          });
+          yield* Fiber.join(waitReady);
+          expect(yield* connections.isMeshEditorSshReady).toBe(true);
+        }).pipe(Effect.provide(localOnly.layer));
+
+        // (b) ManagedPolicy containerEditors: false blocks editor SSH advertisement and status.
+        const policyDenied = makeIntegratedEditorHarness({
+          managedPolicyDocument: {
+            schemaVersion: 1,
+            organization: "Example Corp",
+            limits: { containerEditors: false },
+          },
+        });
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_TIME_MS);
+          const connections = yield* ContainerConnections.ContainerConnections;
+          const editor = yield* ContainerEditor.ContainerEditor;
+          yield* connections.reconcileStartup;
+          expect(yield* connections.isMeshC2cReady).toBe(true);
+          expect(yield* connections.isMeshEditorSshReady).toBe(false);
+          const status = yield* editor.editorStatus(ThreadId.make("t-policy-denied"));
+          expect(status.managedPolicyAllowsEditors).toBe(false);
+          expect(status.editorSshAvailable).toBe(false);
+          expect(status.unavailableReason).toContain("Example Corp");
+        }).pipe(Effect.provide(policyDenied.layer));
+      }),
+  );
+
+  it.effect(
+    "ends editor leases via layerEditorLifecycle on thread stop/archive/rebuild/delete and Mesh pairing replacement or role loss",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeIntegratedEditorHarness();
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_TIME_MS);
+          const store = yield* ContainerStore.ContainerStore;
+          const connections = yield* ContainerConnections.ContainerConnections;
+          const editor = yield* ContainerEditor.ContainerEditor;
+          const threadA = ThreadId.make("t-ed-life-a");
+          const threadB = ThreadId.make("t-ed-life-b");
+          const threadC = ThreadId.make("t-ed-life-c");
+          yield* store.upsert(makeContainerRecord(threadA, { generation: 1 }));
+          yield* store.upsert(makeContainerRecord(threadB, { generation: 1 }));
+          yield* store.upsert(makeContainerRecord(threadC, { generation: 1 }));
+
+          yield* connections.reconcileStartup;
+
+          // Seed baseline pairing status into statusStream watcher before opening inbound grant.
+          yield* harness.controls.pushStatusUpdate(harness.currentStatus());
+          yield* connections.reconcileNow;
+
+          const openAndAwait = (grantId: string, input: ContainerEditor.OpenContainerEditorInput) =>
+            Effect.gen(function* () {
+              const ready = yield* editor.changes.pipe(
+                Stream.filter((item) => item.grantId === grantId && item.status === "ready"),
+                Stream.runHead,
+                Effect.forkChild({ startImmediately: true }),
+              );
+              yield* editor.open(input);
+              yield* Fiber.join(ready);
+            });
+
+          yield* openAndAwait("ed-rebuild", {
+            grantId: "ed-rebuild",
+            threadId: threadA,
+            editor: "ssh",
+            route: { direction: "local" },
+          });
+          yield* harness.controls.triggerLifecycle(threadA, "rebuild");
+          expect((yield* editor.get("ed-rebuild"))?.status).toBe("revoked");
+
+          yield* openAndAwait("ed-archive", {
+            grantId: "ed-archive",
+            threadId: threadB,
+            editor: "ssh",
+            route: { direction: "local" },
+          });
+          yield* store.setDesiredState(threadB, "absent", BASE_ISO);
+          yield* harness.controls.triggerLifecycle(threadB, "stop");
+          expect((yield* editor.get("ed-archive"))?.status).toBe("revoked");
+
+          yield* openAndAwait("ed-delete", {
+            grantId: "ed-delete",
+            threadId: threadC,
+            editor: "ssh",
+            route: { direction: "local" },
+          });
+          yield* harness.controls.triggerLifecycle(threadC, "delete");
+          expect((yield* editor.get("ed-delete"))?.status).toBe("revoked");
+
+          // Inbound grant revoked when controller pairing generation changes (pairing_replaced).
+          yield* openAndAwait("ed-inbound-pair", {
+            grantId: "ed-inbound-pair",
+            threadId: threadA,
+            editor: "vscode",
+            route: {
+              direction: "inbound",
+              controllerInstanceId: EDITOR_PEER_ID,
+              pairingIdentity: `${EDITOR_PEER_ID}:gen-1`,
+            },
+          });
+          const waitPairRevoked = yield* editor.changes.pipe(
+            Stream.filter(
+              (item) => item.grantId === "ed-inbound-pair" && item.status === "revoked",
+            ),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const replacedStatus: MeshControl.HelperStatus = {
+            ...harness.currentStatus(),
+            controllers: [
+              {
+                controller_id: EDITOR_PEER_ID,
+                name: "Peer B",
+                role: "control",
+                generation: "gen-2",
+                created_ms: BASE_TIME_MS,
+                request_id: "pair-req-2",
+              },
+            ],
+          };
+          harness.setStatus(replacedStatus);
+          yield* harness.controls.pushStatusUpdate(replacedStatus);
+          yield* Fiber.join(waitPairRevoked);
+          expect((yield* editor.get("ed-inbound-pair"))?.status).toBe("revoked");
+
+          // Inbound grant revoked when controller role downgrades to chat (role_lost).
+          yield* openAndAwait("ed-inbound-role", {
+            grantId: "ed-inbound-role",
+            threadId: threadA,
+            editor: "vscode",
+            route: {
+              direction: "inbound",
+              controllerInstanceId: EDITOR_PEER_ID,
+              pairingIdentity: `${EDITOR_PEER_ID}:gen-2`,
+            },
+          });
+          const waitRoleRevoked = yield* editor.changes.pipe(
+            Stream.filter(
+              (item) => item.grantId === "ed-inbound-role" && item.status === "revoked",
+            ),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const chatOnlyStatus: MeshControl.HelperStatus = {
+            ...replacedStatus,
+            controllers: [
+              {
+                controller_id: EDITOR_PEER_ID,
+                name: "Peer B",
+                role: "control_no_ssh",
+                generation: "gen-2",
+                created_ms: BASE_TIME_MS,
+                request_id: "pair-req-2",
+              },
+            ],
+          };
+          harness.setStatus(chatOnlyStatus);
+          yield* harness.controls.pushStatusUpdate(chatOnlyStatus);
+          yield* Fiber.join(waitRoleRevoked);
+          expect((yield* editor.get("ed-inbound-role"))?.status).toBe("revoked");
+        }).pipe(Effect.provide(harness.layer));
       }),
   );
 });

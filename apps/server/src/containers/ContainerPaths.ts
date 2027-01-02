@@ -22,7 +22,7 @@ export const containerThreadSlug = (threadId: string): string =>
 export const overlaysRootDir = (stateDir: string): string => NodePath.join(stateDir, "overlays");
 
 export const overlaysDirFor = (stateDir: string, threadId: string): string =>
-  NodePath.join(overlaysRootDir(stateDir), containerThreadSlug(threadId));
+  threadMetadataPaths(stateDir, threadId).overlaysDir;
 
 export const overlaySnapshotDirFor = (stateDir: string, threadId: string, digest: string): string =>
   NodePath.join(overlaysDirFor(stateDir, threadId), digest);
@@ -30,7 +30,7 @@ export const overlaySnapshotDirFor = (stateDir: string, threadId: string, digest
 export const inputsRootDir = (stateDir: string): string => NodePath.join(stateDir, "inputs");
 
 export const inputsDirFor = (stateDir: string, threadId: string): string =>
-  NodePath.join(inputsRootDir(stateDir), containerThreadSlug(threadId));
+  threadMetadataPaths(stateDir, threadId).inputsDir;
 
 export const transcriptMirrorsRootDir = (stateDir: string): string =>
   NodePath.join(stateDir, "transcripts");
@@ -115,13 +115,10 @@ export function deriveContainerPaths(input: {
     caRootDir,
     gitPointersDir,
     identitiesDir,
-    caDirFor: (threadId) => NodePath.join(caRootDir, containerThreadSlug(threadId)),
-    gitPointerPathFor: (threadId) =>
-      NodePath.join(gitPointersDir, `${containerThreadSlug(threadId)}.gitfile`),
-    passwdPathFor: (threadId) =>
-      NodePath.join(identitiesDir, `${containerThreadSlug(threadId)}.passwd`),
-    groupPathFor: (threadId) =>
-      NodePath.join(identitiesDir, `${containerThreadSlug(threadId)}.group`),
+    caDirFor: (threadId) => threadMetadataPaths(root, threadId).caDir,
+    gitPointerPathFor: (threadId) => threadMetadataPaths(root, threadId).gitPointerPath,
+    passwdPathFor: (threadId) => threadMetadataPaths(root, threadId).passwdPath,
+    groupPathFor: (threadId) => threadMetadataPaths(root, threadId).groupPath,
   });
 
   if (input.platform === "win32") {

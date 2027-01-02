@@ -24,7 +24,15 @@ Measured from a shell command each agent ran during a turn:
 
 ## Is that a security boundary?
 
-No. The boundary is your user account. A command an agent runs can read any file your user can read, including Noli's own data directory and its vault, and can reach your desktop's keyring. What Noli does limits what a careless agent leaks; it does not stop an agent that goes looking. Docker is the same: Noli gives each thread its own socket (on Windows, a local port and a key), which records what the thread makes and checks what it asks for, but that is attribution and guardrails, not a sandbox; an agent can still open the engine's own socket or pipe. To contain an agent, run Noli as a separate user, or in a container or virtual machine.
+No — for host threads, the boundary is your user account. A command a host agent runs can read any file your user can read, including Noli's own data directory and its vault, and can reach your desktop's keyring. What Noli does limits what a careless agent leaks; it does not stop an agent that goes looking. Docker is the same: Noli gives each thread its own socket (on Windows, a local port and a key), which records what the thread makes and checks what it asks for, but that is attribution and guardrails, not a sandbox; an agent can still open the engine's own socket or pipe.
+
+## Confined threads (Noli Containers)
+
+Threads run with **Noli Containers** move the agent inside a network-disabled container (`NetworkMode: "none"`) mediated by the host broker and gateway:
+
+- **Credentials stay on the host gateway.** Provider API keys, OAuth refresh/access tokens, and Git/forge tokens are injected by the host gateway on approved requests; processes inside the container only see placeholder tokens and cannot read Noli's vault, `~/.ssh`, or host credential folders.
+- **No engine socket and no silent host fallback.** Container threads never receive the Docker/Podman socket, cannot downgrade to host execution (including across paired Mesh links), and require explicit human approval for extra egress hosts, shared host folders, container-to-container ports, editor SSH leases, or continuing on the host.
+- **Rootless Podman with enforcing SELinux** restricts confined threads to inside-container `volume` workspaces so host repositories are never relabelled.
 
 ## What if an agent leaks a token?
 

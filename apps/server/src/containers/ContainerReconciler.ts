@@ -635,6 +635,9 @@ export class ContainerReconciler extends Context.Service<
     ) => () => void;
     /** Registers the handler invoked when a `"connection"` container approval is answered. */
     readonly registerConnectionApprovalHandler?: (handler: ConnectionApprovalHandler) => () => void;
+    /** Emits a lightweight push update for C2C connection or editor lease changes on a thread. */
+    readonly notifyConnectionsChanged?: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly notifyEditorChanged?: (threadId: ThreadId) => Effect.Effect<void>;
     /** Emits shell container status updates only on actualState / engineIssue / taintReason transitions. */
     readonly subscribeShellStatusUpdates?: () => Stream.Stream<{
       readonly threadId: ThreadId;
@@ -1486,6 +1489,7 @@ const make = Effect.gen(function* () {
     attached: ContainerBroker.BrokerAttachResult,
   ) {
     const reason = attached.taintReason ?? "bridge_error";
+    yield* notifyLifecycleListeners(threadId, "stop");
     yield* broker.detach(threadId);
     yield* ingress.closeThread(threadId);
     yield* closeThreadPreviews(threadId);
@@ -1540,8 +1544,11 @@ const make = Effect.gen(function* () {
       });
     }
 
-    // Server v2 §4.5: refuse to create empty volumes or start on a different Docker engine.
-    const { connection, identity } = yield* runtime.connectEngine(record.engineId);
+    // Server v2 §4.5: refuse to create empty volumes or start on a different engine,
+    // and enforce supported workspace modes (e.g., volume-only on Rootless Podman + enforcing SELinux).
+    const { connection, identity } = yield* runtime.connectEngine(record.engineId, {
+      workspaceMode: record.workspaceMode,
+    });
     const dockerEndpoint = connection.endpoint.socketPath;
     const brokerBin = yield* broker.ensureRunning(dockerEndpoint);
     const { effective, preferences } = yield* resolveEffectiveForRecord(record);
@@ -1685,8 +1692,10 @@ const make = Effect.gen(function* () {
     let generation = mustRecreate ? record.generation + 1 : record.generation;
     let createdFreshContainer = false;
 
-    if (mustRecreate && record.containerId !== null) {
+    if (mustRecreate) {
       yield* notifyLifecycleListeners(record.threadId, "rebuild");
+    }
+    if (mustRecreate && record.containerId !== null) {
       yield* stopBlockedWatcher(record.threadId);
       if (Option.isSome(gitAuthz)) {
         yield* gitAuthz.value.clearThreadTokens(record.threadId);
@@ -2493,6 +2502,12 @@ const make = Effect.gen(function* () {
         force: true,
       }).catch(() => {}),
     );
+    yield* Effect.promise(() =>
+      NodeFSP.rm(ContainerPaths.threadMetadataPaths(paths.stateDir, threadId).directory, {
+        recursive: true,
+        force: true,
+      }).catch(() => {}),
+    );
     yield* store.deletePushedRefsForThread(threadId);
     overlayOmittedByThread.delete(threadId);
     threadGitHosts.delete(threadId);
@@ -2513,7 +2528,8 @@ const make = Effect.gen(function* () {
     const force =
       options?.ignorePersistedForce === true ? forceArg : forceArg || record.forceDelete;
     const isVolumeMode = record.workspaceMode === "volume";
-    // Close live preview tunnels/contexts immediately even if Docker is currently unreachable.
+    // Close live preview tunnels/contexts and end editor leases immediately even if the engine is unreachable.
+    yield* notifyLifecycleListeners(threadId, "delete");
     yield* closeThreadPreviews(threadId);
 
     // Verify owning Docker engine BEFORE any destructive action so a 404 on a different engine
@@ -5784,6 +5800,14 @@ const make = Effect.gen(function* () {
     releaseHeldFiles,
     registerLifecycleListener,
     registerConnectionApprovalHandler,
+    notifyConnectionsChanged: Effect.fn("ContainerReconciler.notifyConnectionsChanged")(
+      (threadId: ThreadId) =>
+        publishThreadUpdate(threadId, { type: "update", connectionsChanged: true }),
+    ),
+    notifyEditorChanged: Effect.fn("ContainerReconciler.notifyEditorChanged")(
+      (threadId: ThreadId) =>
+        publishThreadUpdate(threadId, { type: "update", editorChanged: true }),
+    ),
     subscribeShellStatusUpdates: () => Stream.fromPubSub(shellStatusPubSub),
     subscribeShellStatusChanges: PubSub.subscribe(shellStatusPubSub),
     recentOperations: (threadId) => recentOps.list(threadId),

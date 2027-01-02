@@ -3,7 +3,19 @@
  * connection on this machine and enforces the lease it was given; this service decides who gets
  * one, keeps it across restarts, and takes it back when the container or the pairing changes.
  */
-import type { ThreadId } from "@noli/contracts/baseSchemas";
+import type { IsoDateTime, ThreadId } from "@noli/contracts/baseSchemas";
+import {
+  ContainerConfinementError,
+  ContainerOperationError,
+  type ContainerEditorAttachmentWire,
+  type ContainerEditorStatusResult,
+  type ContainerError,
+  type ContainerGrantEditorInput,
+  type ContainerRenewEditorInput,
+  type ContainerRevokeEditorInput,
+  type ContainerRevokeEditorResult,
+} from "@noli/contracts/containers";
+import { managedCapabilityDenial } from "@noli/contracts/managedPolicy";
 import type { MeshError } from "@noli/contracts/mesh";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -12,12 +24,18 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { containerEditorUri, interactiveSshCommand } from "../mesh/MeshEditorLaunch.ts";
+import * as MeshIngress from "../mesh/MeshIngress.ts";
+import * as MeshSsh from "../mesh/MeshSsh.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import {
   type ContainerEditorDirection,
   type ContainerEditorGrant,
@@ -216,6 +234,7 @@ export class ContainerEditorSshPort extends Context.Service<
   ContainerEditorSshPort,
   {
     readonly aliasFor: (target: SshTarget) => Effect.Effect<string, MeshError>;
+    readonly lookupAlias?: (target: SshTarget) => Effect.Effect<string | null>;
     readonly drop: (target: SshTarget) => Effect.Effect<void>;
     readonly retain: (targets: ReadonlyArray<SshTarget>) => Effect.Effect<void>;
   }
@@ -265,6 +284,10 @@ export type OpenContainerEditorError =
   | ContainerEditorRouteError
   | ContainerEditorConflictError;
 
+interface ContainerEditorRpcCaller {
+  readonly meshController?: MeshIngress.MeshPeer | undefined;
+}
+
 export class ContainerEditor extends Context.Service<
   ContainerEditor,
   {
@@ -291,6 +314,27 @@ export class ContainerEditor extends Context.Service<
     readonly sshAlias: (
       grantId: string,
     ) => Effect.Effect<string, ContainerEditorEndedError | MeshError>;
+    /** Flat WS RPC handler: enforces trust & SSH-config consent, opens grant, resolves alias/URI. */
+    readonly grantEditor: (
+      input: ContainerGrantEditorInput,
+      caller?: ContainerEditorRpcCaller,
+    ) => Effect.Effect<ContainerEditorAttachmentWire, ContainerError>;
+    /** Flat WS RPC handler: renews an active editor lease and returns its flat wire attachment. */
+    readonly renewEditor: (
+      input: ContainerRenewEditorInput,
+    ) => Effect.Effect<ContainerEditorAttachmentWire, ContainerError>;
+    /** Flat WS RPC handler: revokes an editor lease immediately. */
+    readonly revokeEditor: (
+      input: ContainerRevokeEditorInput,
+    ) => Effect.Effect<ContainerRevokeEditorResult, ContainerError>;
+    /** Flat read-only WS RPC handler: active attachments, availability, and managed policy state. */
+    readonly editorStatus: (
+      threadId: ThreadId,
+    ) => Effect.Effect<ContainerEditorStatusResult, ContainerError>;
+    /** Live event-driven stream of `ContainerEditorStatusResult` for a thread (zero polling). */
+    readonly subscribeEditor: (
+      threadId: ThreadId,
+    ) => Stream.Stream<ContainerEditorStatusResult, ContainerError>;
     /** The thread's container is gone or replaced: ends every grant to it. */
     readonly endForThread: (
       threadId: ThreadId,
@@ -361,6 +405,9 @@ const make = Effect.gen(function* () {
   const mesh = yield* ContainerEditorMeshPort;
   const ssh = yield* ContainerEditorSshPort;
   const threads = yield* ContainerEditorThreadPort;
+  const managedPolicy = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
+  const meshSsh = yield* Effect.serviceOption(MeshSsh.MeshSsh);
+  const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const maxLifetimeMs = Math.min(
     yield* ContainerEditorMaxLifetime,
     CONTAINER_EDITOR_MAX_LIFETIME_MS,
@@ -813,6 +860,307 @@ const make = Effect.gen(function* () {
   yield* Effect.forkScoped(expireWorker);
   yield* Effect.forkScoped(Stream.runForEach(mesh.events, onMeshEvent));
 
+  const resolveSshAlias: ContainerEditor["Service"]["sshAlias"] = Effect.fn(
+    "ContainerEditor.sshAlias",
+  )(function* (grantId) {
+    const grant = yield* store.get(grantId);
+    if (
+      grant === null ||
+      grant.direction === "inbound" ||
+      !isLiveEditorGrant(grant) ||
+      isPastDue(grant, yield* nowIso)
+    ) {
+      return yield* new ContainerEditorEndedError({ grantId });
+    }
+    // Both take aliases away, and could take this one right after it was written.
+    yield* Fiber.await(retaining);
+    const earlier = dismantling.get(bindingKey(grant));
+    if (earlier !== undefined) yield* Fiber.await(earlier);
+    const alias = yield* ssh.aliasFor(sshTarget(grant));
+    // Ended while the alias was being written: what ended it found none to drop.
+    const current = yield* store.get(grantId);
+    if (current === null || !isLiveEditorGrant(current)) {
+      yield* dropAlias(grant);
+      return yield* new ContainerEditorEndedError({ grantId });
+    }
+    return alias;
+  });
+
+  const toWireAttachment = (
+    grant: ContainerEditorGrant,
+    now: string,
+    alias: string | null,
+  ): ContainerEditorAttachmentWire => {
+    const base = attachmentAt(grant, now);
+    const isLive = base.status !== "expired" && base.status !== "revoked";
+    const effectiveAlias = isLive && grant.direction !== "inbound" ? alias : null;
+    return {
+      grantId: base.grantId,
+      threadId: base.threadId,
+      generation: base.generation,
+      instanceId: base.instanceId,
+      threadSlug: base.threadSlug,
+      workspace: base.workspace,
+      editor: grant.editor,
+      hardExpiresAt: base.hardExpiresAt as IsoDateTime,
+      ...(base.disconnectExpiresAt === undefined
+        ? {}
+        : { disconnectExpiresAt: base.disconnectExpiresAt as IsoDateTime }),
+      status: base.status,
+      sshAlias: effectiveAlias,
+      sshCommand: effectiveAlias === null ? null : interactiveSshCommand(effectiveAlias),
+      editorUri: effectiveAlias === null ? null : containerEditorUri(grant.editor, effectiveAlias),
+    };
+  };
+
+  const mapEditorError = (
+    operation: string,
+    error:
+      | OpenContainerEditorError
+      | ContainerEditorEndedError
+      | ContainerEditorMeshError
+      | MeshError,
+  ): ContainerError => {
+    switch (error._tag) {
+      case "ContainerEditorUnavailableError":
+        return new ContainerConfinementError({
+          code: "editor_unavailable",
+          reason: error.message,
+        });
+      case "ContainerEditorLeaseError":
+        return new ContainerConfinementError({
+          code: "lease_exceeds_maximum",
+          reason: error.message,
+        });
+      case "ContainerEditorConflictError":
+        return new ContainerConfinementError({
+          code: "connection_conflict",
+          reason: error.message,
+        });
+      case "ContainerEditorEndedError":
+        return new ContainerConfinementError({
+          code: "connection_expired",
+          reason: error.message,
+        });
+      case "ContainerEditorMeshError":
+        return new ContainerConfinementError({
+          code: error.reason === "unavailable" ? "mesh_unavailable" : "editor_unavailable",
+          reason: error.message,
+        });
+      case "MeshError":
+        return error.reason === "ssh_config_consent"
+          ? new ContainerConfinementError({
+              code: "editor_consent_required",
+              reason: error.message,
+            })
+          : new ContainerOperationError({ operation, detail: error.message });
+      case "ContainerEditorNotRunningError":
+      case "ContainerEditorRouteError":
+        return new ContainerOperationError({ operation, detail: error.message });
+    }
+  };
+
+  const lookupReadOnlyAlias = (grant: ContainerEditorGrant): Effect.Effect<string | null> =>
+    grant.direction === "inbound" || ssh.lookupAlias === undefined
+      ? Effect.succeed(null)
+      : ssh.lookupAlias(sshTarget(grant));
+
+  const grantEditor: ContainerEditor["Service"]["grantEditor"] = Effect.fn(
+    "ContainerEditor.grantEditor",
+  )(function* (input, caller) {
+    if (input.trustContainer !== true) {
+      return yield* new ContainerConfinementError({
+        code: "editor_consent_required",
+        reason: "Trust this container before opening it in an editor or over SSH.",
+      });
+    }
+    if (
+      (input.editor === "vscode" || input.editor === "cursor") &&
+      input.manageSshConfig !== true
+    ) {
+      return yield* new ContainerConfinementError({
+        code: "editor_consent_required",
+        reason:
+          "Allow Noli to manage its OpenSSH config block before opening this container in an editor.",
+      });
+    }
+
+    let route: OpenContainerEditorInput["route"];
+    if (caller?.meshController !== undefined) {
+      if (!MeshIngress.meshRoleMayLink(caller.meshController.role)) {
+        return yield* new ContainerConfinementError({
+          code: "editor_unavailable",
+          reason: "This paired device is not allowed to open container editors on this machine.",
+        });
+      }
+      const controllerGen = caller.meshController.generation?.trim();
+      let pairingIdentity: string;
+      if (controllerGen !== undefined && controllerGen.length > 0) {
+        pairingIdentity = `${caller.meshController.controllerId}:${controllerGen}`;
+      } else {
+        const pairing = yield* mesh
+          .currentPairing("inbound", caller.meshController.controllerId)
+          .pipe(Effect.mapError((err) => mapEditorError("grantEditor", err)));
+        if (pairing === null || !pairing.allowsEditors) {
+          return yield* new ContainerConfinementError({
+            code: "editor_unavailable",
+            reason: "This paired device is not allowed to open container editors on this machine.",
+          });
+        }
+        pairingIdentity = pairing.identity;
+      }
+      route = {
+        direction: "inbound",
+        controllerInstanceId: caller.meshController.controllerId,
+        pairingIdentity,
+      };
+    } else if (input.remoteTarget !== undefined) {
+      const pairing = yield* mesh
+        .currentPairing("outbound", input.remoteTarget.instanceId)
+        .pipe(Effect.mapError((err) => mapEditorError("grantEditor", err)));
+      if (pairing === null) {
+        return yield* new ContainerConfinementError({
+          code: "mesh_unavailable",
+          reason: "This machine is not paired with the target container's machine.",
+        });
+      }
+      route = {
+        direction: "outbound",
+        targetInstanceId: input.remoteTarget.instanceId,
+        pairingIdentity: pairing.identity,
+        generation: input.remoteTarget.generation,
+      };
+    } else {
+      route = { direction: "local" };
+    }
+
+    // Verify or establish `~/.ssh/config` include consent before creating a local/outbound lease.
+    const sshService = Option.getOrUndefined(meshSsh);
+    if (route.direction !== "inbound" && sshService !== undefined) {
+      const sshStatus = yield* sshService.status;
+      if (sshStatus.config === "absent" || sshStatus.config === "moved") {
+        if (input.manageSshConfig !== true) {
+          return yield* new ContainerConfinementError({
+            code: "editor_consent_required",
+            reason:
+              "Allow Noli to manage its OpenSSH config block before creating a container SSH alias.",
+          });
+        }
+        yield* sshService.refresh.pipe(
+          Effect.mapError((err) => mapEditorError("grantEditor", err)),
+        );
+      }
+    }
+
+    const opened = yield* open({
+      grantId: input.commandId,
+      threadId: input.threadId,
+      editor: input.editor,
+      ...(input.lifetimeMs === undefined ? {} : { lifetimeMs: input.lifetimeMs }),
+      route,
+    }).pipe(Effect.mapError((err) => mapEditorError("grantEditor", err)));
+
+    const grant = yield* store.get(opened.grantId);
+    if (grant === null) {
+      return yield* new ContainerOperationError({
+        operation: "grantEditor",
+        detail: "The editor session ended immediately after opening.",
+      });
+    }
+
+    let alias: string | null = null;
+    if (route.direction !== "inbound") {
+      alias = yield* resolveSshAlias(opened.grantId).pipe(
+        Effect.catchIf(
+          (err) =>
+            err._tag === "MeshError" &&
+            err.reason === "ssh_config_consent" &&
+            input.manageSshConfig === true &&
+            sshService !== undefined,
+          () => sshService!.refresh.pipe(Effect.andThen(resolveSshAlias(opened.grantId))),
+        ),
+        Effect.catchIf(
+          // Helper may still be starting lazily in local_only mode; return preparing wire state.
+          (err) =>
+            err._tag === "MeshError" &&
+            err.reason === "unavailable" &&
+            opened.status === "preparing",
+          () => Effect.succeed<string | null>(null),
+        ),
+        Effect.mapError((err) => mapEditorError("grantEditor", err)),
+      );
+    }
+
+    return toWireAttachment(grant, yield* nowIso, alias);
+  });
+
+  const renewEditor: ContainerEditor["Service"]["renewEditor"] = Effect.fn(
+    "ContainerEditor.renewEditor",
+  )(function* (input) {
+    yield* renew(input.grantId, input.lifetimeMs).pipe(
+      Effect.mapError((err) => mapEditorError("renewEditor", err)),
+    );
+    const grant = yield* store.get(input.grantId);
+    if (grant === null) {
+      return yield* new ContainerConfinementError({
+        code: "connection_expired",
+        reason: "This editor session has ended. Open the container again.",
+      });
+    }
+    const alias = yield* lookupReadOnlyAlias(grant);
+    return toWireAttachment(grant, yield* nowIso, alias);
+  });
+
+  const revokeEditor: ContainerEditor["Service"]["revokeEditor"] = Effect.fn(
+    "ContainerEditor.revokeEditor",
+  )(function* (input) {
+    yield* endGrant(input.grantId, "revoked", "revoked");
+    return { commandId: input.commandId, revoked: true as const };
+  });
+
+  const editorStatus: ContainerEditor["Service"]["editorStatus"] = Effect.fn(
+    "ContainerEditor.editorStatus",
+  )(function* (threadId) {
+    const managedPolicyAllowsEditors =
+      Option.isNone(managedPolicy) ||
+      managedCapabilityDenial(managedPolicy.value.summary, "containerEditors") === undefined;
+    const unavailableReason = yield* mesh.unavailable;
+    const editorSshAvailable = managedPolicyAllowsEditors && unavailableReason === null;
+    const now = yield* nowIso;
+    const live = yield* store.listLive({ threadId });
+    const attachments = yield* Effect.forEach(live, (grant) =>
+      lookupReadOnlyAlias(grant).pipe(Effect.map((alias) => toWireAttachment(grant, now, alias))),
+    );
+    return {
+      attachments,
+      editorSshAvailable,
+      unavailableReason,
+      managedPolicyAllowsEditors,
+    } satisfies ContainerEditorStatusResult;
+  });
+
+  const subscribeEditor: ContainerEditor["Service"]["subscribeEditor"] = (threadId) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        // Subscribe to both attachment and capability changes before reading initial state.
+        const attachmentSub = yield* PubSub.subscribe(changed);
+        const capStream =
+          Option.isSome(serverEnvironment) &&
+          serverEnvironment.value.subscribeContainerCapabilities !== undefined
+            ? Stream.as(yield* serverEnvironment.value.subscribeContainerCapabilities, undefined)
+            : Stream.empty;
+        const initial = yield* editorStatus(threadId);
+        const attachmentTriggers = Stream.fromSubscription(attachmentSub).pipe(
+          Stream.filter((item) => item.threadId === threadId),
+          Stream.as(undefined),
+        );
+        const updates = Stream.merge(attachmentTriggers, capStream).pipe(
+          Stream.mapEffect(() => editorStatus(threadId)),
+        );
+        return Stream.concat(Stream.make(initial), updates);
+      }),
+    );
+
   return ContainerEditor.of({
     open,
     renew,
@@ -827,29 +1175,12 @@ const make = Effect.gen(function* () {
       const now = yield* nowIso;
       return (yield* store.listLive({ threadId })).map((grant) => attachmentAt(grant, now));
     }),
-    sshAlias: Effect.fn("ContainerEditor.sshAlias")(function* (grantId) {
-      const grant = yield* store.get(grantId);
-      if (
-        grant === null ||
-        grant.direction === "inbound" ||
-        !isLiveEditorGrant(grant) ||
-        isPastDue(grant, yield* nowIso)
-      ) {
-        return yield* new ContainerEditorEndedError({ grantId });
-      }
-      // Both take aliases away, and could take this one right after it was written.
-      yield* Fiber.await(retaining);
-      const earlier = dismantling.get(bindingKey(grant));
-      if (earlier !== undefined) yield* Fiber.await(earlier);
-      const alias = yield* ssh.aliasFor(sshTarget(grant));
-      // Ended while the alias was being written: what ended it found none to drop.
-      const current = yield* store.get(grantId);
-      if (current === null || !isLiveEditorGrant(current)) {
-        yield* dropAlias(grant);
-        return yield* new ContainerEditorEndedError({ grantId });
-      }
-      return alias;
-    }),
+    sshAlias: resolveSshAlias,
+    grantEditor,
+    renewEditor,
+    revokeEditor,
+    editorStatus,
+    subscribeEditor,
     endForThread: Effect.fn("ContainerEditor.endForThread")((threadId, reason) =>
       endAll({ threadId }, reason),
     ),

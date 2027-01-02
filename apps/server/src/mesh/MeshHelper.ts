@@ -349,7 +349,12 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
   );
 
   const runOnce = Effect.gen(function* () {
-    const info = yield* probeHelperInfo;
+    let info = yield* probeHelperInfo;
+    // In remote mode, retry a transient `--version` probe failure once immediately before spawning
+    // so `--container-broker` and the version ref do not stick on null across a transient hiccup.
+    if (!info.answered && mode === "remote") {
+      info = yield* probeHelperInfo;
+    }
     // Publish the probed version before spawning so the first helper status frame already sees it.
     yield* SubscriptionRef.set(version, info.coreVersion);
     const unavailable =
@@ -391,6 +396,28 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
       epoch: epoch + 1,
       unavailable,
     }));
+    if (!info.answered && mode === "remote") {
+      // One deferred re-probe refreshes version/mark metadata if the host was momentarily busy.
+      yield* Effect.sleep(RESTART_DELAY).pipe(
+        Effect.andThen(probeHelperInfo),
+        Effect.flatMap((retried) =>
+          retried.answered
+            ? SubscriptionRef.set(version, retried.coreVersion).pipe(
+                Effect.andThen(Ref.set(forwardedMark, retried.honoursForwardedMark)),
+                Effect.andThen(
+                  SubscriptionRef.update(local.state, (state) => ({
+                    ...state,
+                    unavailable:
+                      withheld ?? (retried.servesContainers ? null : CONTAINER_SSH_OUTDATED),
+                  })),
+                ),
+              )
+            : Effect.void,
+        ),
+        Effect.ignoreCause,
+        Effect.forkScoped,
+      );
+    }
     yield* Effect.logInfo("Noli Mesh helper started", {
       pid: Number(child.pid),
       mode,

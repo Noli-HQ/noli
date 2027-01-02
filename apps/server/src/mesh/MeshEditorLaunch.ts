@@ -156,6 +156,14 @@ export const openRemoteEditor = Effect.fn("MeshEditorLaunch.openRemoteEditor")(f
  */
 export const interactiveSshCommand = (host: string) => `ssh -t ${host}`;
 
+/** The URI that opens a container's `/workspace` in VS Code or Cursor over its managed SSH alias. */
+export const containerEditorUri = (editor: ContainerEditor, host: string): string | null => {
+  if (!CONTAINER_HOST.test(host)) return null;
+  if (editor === "vscode") return `vscode://vscode-remote/ssh-remote+${host}${CONTAINER_WORKSPACE}`;
+  if (editor === "cursor") return `cursor://vscode-remote/ssh-remote+${host}${CONTAINER_WORKSPACE}`;
+  return null;
+};
+
 /**
  * Opens a container's workspace in an editor here, or answers the command that opens a shell in it.
  * The alias behind `host` exists only once the user let Noli manage their SSH configuration

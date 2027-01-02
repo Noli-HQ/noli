@@ -306,6 +306,8 @@ export class MeshContainerSsh extends Context.Service<
   {
     /** The container's OpenSSH alias, written first if needed, under `aliasFor`'s consent. */
     readonly aliasFor: (target: ContainerSshTarget) => Effect.Effect<string, MeshError>;
+    /** Lock-free read of an already-written container alias, or null when none is stored. */
+    readonly lookupAlias?: (target: ContainerSshTarget) => Effect.Effect<string | null>;
     /** Drops one container's alias. Never fails. */
     readonly drop: (target: ContainerSshTarget) => Effect.Effect<void>;
     /** Drops every container alias but these, as after a restart. Never fails. */
@@ -1075,11 +1077,20 @@ const make = Effect.gen(function* () {
     Effect.catch((cause) => Effect.logWarning("Could not remove a container SSH alias", { cause })),
   );
 
+  const lookupContainerAlias: NonNullable<MeshContainerSsh["Service"]["lookupAlias"]> = Effect.fn(
+    "MeshContainerSsh.lookupAlias",
+  )(function* (target) {
+    const stored = yield* readText(containersFile).pipe(Effect.orElseSucceed(() => ""));
+    const entry = parseContainers(stored).find((candidate) => isContainer(candidate, target));
+    return entry?.host ?? null;
+  });
+
   return Context.make(MeshSsh, MeshSsh.of({ status, refresh, aliasFor, prune, rewrite })).pipe(
     Context.add(
       MeshContainerSsh,
       MeshContainerSsh.of({
         aliasFor: containerAliasFor,
+        lookupAlias: lookupContainerAlias,
         drop: Effect.fn("MeshContainerSsh.drop")((target) =>
           filterContainers((entry) => !isContainer(entry, target)),
         ),

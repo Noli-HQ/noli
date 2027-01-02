@@ -11,6 +11,7 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ContainerConnections from "./containers/ContainerConnections.ts";
 import * as ContainerHostFork from "./containers/ContainerHostFork.ts";
 import * as ContainerLayers from "./containers/ContainerLayers.ts";
+import * as ContainerPaths from "./containers/ContainerPaths.ts";
 import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as ContainerSystemRuntime from "./containers/ContainerSystemRuntime.ts";
 import * as FleetAccounts from "./fleet/FleetAccounts.ts";
@@ -44,6 +45,7 @@ import * as MeshSsh from "./mesh/MeshSsh.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as AgentInstructions from "./provider/AgentInstructions.ts";
 import * as CodexTokenSharingRetirement from "./provider/CodexTokenSharingRetirement.ts";
 import * as ProviderHostLive from "./provider/ProviderHostLive.ts";
@@ -110,7 +112,11 @@ export const layerContainerGuardedFileSystem = ContainerLayers.layerGuardedFileS
 
 export const layerContainerStore = ContainerLayers.layerStore;
 
-export const layerContainers = ContainerLayers.layer;
+export const layerContainers = ContainerLayers.layer.pipe(
+  Layer.provide(MeshSsh.layer),
+  Layer.provide(MeshHelper.layerLocal),
+  Layer.provide(ManagedPolicy.layer),
+);
 
 /** Reconciles any container rows left pending across a restart and runs startup M1 backfills. */
 export const layerContainerReconcilerStartup = Layer.effectDiscard(
@@ -260,7 +266,15 @@ export const layerThreadReferences = ThreadReferences.layerWithIngress.pipe(
   ),
 );
 
+const layerMeshHelperContainerBroker = Layer.effect(
+  MeshHelper.MeshHelperContainerBroker,
+  Effect.map(ContainerPaths.ContainerPaths, (paths) =>
+    MeshPaths.restrictedBrokerSocketPath(paths.controlSocketPath),
+  ),
+).pipe(Layer.provide(ContainerPaths.layer));
+
 export const layerMeshHelper = MeshHelper.layer.pipe(
+  Layer.provide(layerMeshHelperContainerBroker),
   Layer.provide(MeshHelper.layerLocal),
   Layer.provide(MeshHelper.layerStopped),
   Layer.provide(MeshHelper.layerVersion),

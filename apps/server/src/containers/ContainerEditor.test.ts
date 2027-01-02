@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ThreadId } from "@noli/contracts/baseSchemas";
+import { CommandId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ContainerConfinementError } from "@noli/contracts/containers";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -88,12 +90,23 @@ const makeMachine = Effect.fnUntraced(function* () {
     ),
     Layer.succeed(
       ContainerEditor.ContainerEditorSshPort,
-      ContainerEditor.ContainerEditorSshPort.of({
-        aliasFor: ({ threadSlug }) =>
-          call(`alias ${threadSlug}`).pipe(Effect.as(`noli-container-box-${threadSlug}`)),
-        drop: ({ threadSlug }) => call(`drop ${threadSlug}`),
-        retain: () => Effect.void,
-      }),
+      (() => {
+        const aliases = new Map<string, string>();
+        return ContainerEditor.ContainerEditorSshPort.of({
+          aliasFor: ({ instanceId, threadSlug }) => {
+            const host = `noli-container-box-${threadSlug}`;
+            aliases.set(`${instanceId}:${threadSlug}`, host);
+            return call(`alias ${threadSlug}`).pipe(Effect.as(host));
+          },
+          lookupAlias: ({ instanceId, threadSlug }) =>
+            Effect.sync(() => aliases.get(`${instanceId}:${threadSlug}`) ?? null),
+          drop: ({ instanceId, threadSlug }) => {
+            aliases.delete(`${instanceId}:${threadSlug}`);
+            return call(`drop ${threadSlug}`);
+          },
+          retain: () => Effect.void,
+        });
+      })(),
     ),
     Layer.succeed(
       ContainerEditor.ContainerEditorThreadPort,
@@ -766,5 +779,154 @@ describe("ContainerEditorStore", () => {
       expect(yield* store.markDetached("g1", iso(HOUR_MS), iso(2 * HOUR_MS))).toBeNull();
       expect(yield* store.expireDue(iso(HOUR_MS - 1))).toEqual([]);
     }).pipe(Effect.provide(layerStore)),
+  );
+});
+
+describe("M4-C1: Flat editor RPC service methods & consent gates", () => {
+  it.effect(
+    "enforces trustContainer and manageSshConfig consent gates, builds flat wire aliases/URIs, supports renew/revoke/status/subscribe, and handles inbound Mesh callers",
+    () =>
+      Effect.gen(function* () {
+        const { run } = yield* makeMachine();
+        yield* run((editor) =>
+          Effect.gen(function* () {
+            yield* editor.onMeshEvent(sessionReady());
+
+            // 1. trustContainer MUST be true.
+            const untrusted = yield* Effect.exit(
+              editor.grantEditor({
+                commandId: CommandId.make("cmd-untrusted"),
+                threadId: THREAD,
+                editor: "ssh",
+                trustContainer: false,
+              }),
+            );
+            expect(Exit.isFailure(untrusted)).toBe(true);
+            if (Exit.isFailure(untrusted)) {
+              const err = Cause.squash(untrusted.cause);
+              expect(err).toBeInstanceOf(ContainerConfinementError);
+              expect((err as ContainerConfinementError).code).toBe("editor_consent_required");
+            }
+
+            // 2. vscode and cursor REQUIRE manageSshConfig: true.
+            for (const kind of ["vscode", "cursor"] as const) {
+              const noSshConsent = yield* Effect.exit(
+                editor.grantEditor({
+                  commandId: CommandId.make(`cmd-no-ssh-${kind}`),
+                  threadId: THREAD,
+                  editor: kind,
+                  trustContainer: true,
+                }),
+              );
+              expect(Exit.isFailure(noSshConsent)).toBe(true);
+              if (Exit.isFailure(noSshConsent)) {
+                const err = Cause.squash(noSshConsent.cause);
+                expect(err).toBeInstanceOf(ContainerConfinementError);
+                expect((err as ContainerConfinementError).code).toBe("editor_consent_required");
+              }
+            }
+
+            // 3. subscribeEditor pushes initial empty snapshot, then live updates on grant + revoke.
+            const liveUpdates = yield* editor
+              .subscribeEditor(THREAD)
+              .pipe(
+                Stream.take(3),
+                Stream.runCollect,
+                Effect.forkChild({ startImmediately: true }),
+              );
+
+            // 4. vscode grant with both consents returns flat wire fields + URI + ssh command.
+            const granted = yield* editor.grantEditor({
+              commandId: CommandId.make("cmd-vscode-ok"),
+              threadId: THREAD,
+              editor: "vscode",
+              trustContainer: true,
+              manageSshConfig: true,
+            });
+            const slug = containerThreadSlug(THREAD);
+            expect(granted).toMatchObject({
+              grantId: "cmd-vscode-ok",
+              threadId: THREAD,
+              generation: 3,
+              instanceId: SELF,
+              threadSlug: slug,
+              workspace: "/workspace",
+              editor: "vscode",
+              sshAlias: `noli-container-box-${slug}`,
+              sshCommand: `ssh -t noli-container-box-${slug}`,
+              editorUri: `vscode://vscode-remote/ssh-remote+noli-container-box-${slug}/workspace`,
+            });
+
+            // 5. editorStatus returns active attachment and availability read-only.
+            const status = yield* editor.editorStatus(THREAD);
+            expect(status.editorSshAvailable).toBe(true);
+            expect(status.unavailableReason).toBeNull();
+            expect(status.managedPolicyAllowsEditors).toBe(true);
+            expect(status.attachments).toHaveLength(1);
+            expect(status.attachments[0]?.sshAlias).toBe(`noli-container-box-${slug}`);
+
+            // 6. renewEditor extends expiry and keeps alias/URI populated.
+            yield* TestClock.adjust("1 hour");
+            const renewed = yield* editor.renewEditor({
+              commandId: CommandId.make("cmd-vscode-renew"),
+              grantId: granted.grantId,
+              lifetimeMs: 6 * HOUR_MS,
+            });
+            expect(renewed.hardExpiresAt).toBe(iso(7 * HOUR_MS));
+            expect(renewed.sshAlias).toBe(`noli-container-box-${slug}`);
+
+            // 7. revokeEditor revokes cleanly and returns { commandId, revoked: true }.
+            const revoked = yield* editor.revokeEditor({
+              commandId: CommandId.make("cmd-vscode-revoke"),
+              grantId: granted.grantId,
+            });
+            expect(revoked).toEqual({ commandId: "cmd-vscode-revoke", revoked: true });
+            expect((yield* editor.editorStatus(THREAD)).attachments).toEqual([]);
+
+            const snapshots = yield* Fiber.join(liveUpdates);
+            expect(snapshots.length).toBe(3);
+            expect(snapshots[0]?.attachments).toHaveLength(0);
+
+            // 8. Inbound Mesh controller grant returns null local alias/URI, and refuses chat-only role.
+            const inboundDenied = yield* Effect.exit(
+              editor.grantEditor(
+                {
+                  commandId: CommandId.make("cmd-inbound-chat"),
+                  threadId: THREAD,
+                  editor: "ssh",
+                  trustContainer: true,
+                },
+                {
+                  meshController: {
+                    controllerId: PEER,
+                    generation: "gen-1",
+                    role: "control_no_ssh",
+                  },
+                },
+              ),
+            );
+            expect(Exit.isFailure(inboundDenied)).toBe(true);
+
+            const inboundOk = yield* editor.grantEditor(
+              {
+                commandId: CommandId.make("cmd-inbound-ok"),
+                threadId: THREAD,
+                editor: "ssh",
+                trustContainer: true,
+              },
+              {
+                meshController: {
+                  controllerId: PEER,
+                  generation: "gen-1",
+                  role: "control",
+                },
+              },
+            );
+            expect(inboundOk.sshAlias).toBeNull();
+            expect(inboundOk.sshCommand).toBeNull();
+            expect(inboundOk.editorUri).toBeNull();
+          }),
+        );
+      }).pipe(Effect.provide(layerStore)),
   );
 });

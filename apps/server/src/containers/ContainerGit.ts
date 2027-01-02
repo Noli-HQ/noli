@@ -764,6 +764,7 @@ const make = Effect.gen(function* () {
     const expected = "gitdir: /noli/gitdir\n";
     yield* Effect.tryPromise({
       try: async () => {
+        await NodeFSP.mkdir(NodePath.dirname(pointerFile), { recursive: true, mode: 0o700 });
         try {
           const existing = await NodeFSP.readFile(pointerFile, "utf8");
           if (existing === expected) return;

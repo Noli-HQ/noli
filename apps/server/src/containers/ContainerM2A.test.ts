@@ -14,7 +14,7 @@ import {
   DEFAULT_CONTAINER_POLICY,
   type ContainerRecord,
 } from "@noli/contracts/containers";
-import { DockerEngineId } from "@noli/contracts/docker";
+import { DockerEngineId, DockerEngineUnavailable } from "@noli/contracts/docker";
 import { computeModelEndpointFingerprint } from "@noli/shared/containerPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -1226,6 +1226,14 @@ describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resou
                 },
                 rootless: false,
                 windowsContainers: false,
+                containerEngine: {
+                  kind: "profile",
+                  profile: {
+                    family: "docker",
+                    engineId: DockerEngineId.make("engine-b"),
+                    rootless: false,
+                  },
+                },
                 send: (op: string, _method: string, path: string) =>
                   Effect.gen(function* () {
                     sendCalls.push(`${op}:${path}`);
@@ -1990,6 +1998,310 @@ describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resou
           });
           yield* gateway.unbindThread(threadId);
           expect(revokes).toEqual([{ threadId, generation: 5, serverId: accountId }]);
+        }),
+      ),
+  );
+});
+
+describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolation & workspace mode enforcement", () => {
+  it.effect(
+    "caches Podman qualification per (socket, engineId), invalidates on disconnect, enforces volume-only on enforcing SELinux, and isolates thread vs helper metadata dirs",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const tmpRoot = yield* Effect.acquireRelease(
+            Effect.promise(() => NodeFSP.mkdtemp(NodePath.join("/tmp", "noli-podman-m4c1-"))),
+            (dir) =>
+              Effect.promise(() =>
+                NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {}),
+              ),
+          );
+          const volumePath = NodePath.join(tmpRoot, "podman-volumes");
+          const graphRoot = NodePath.join(tmpRoot, "podman-storage");
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(volumePath, { recursive: true });
+            await NodeFSP.mkdir(graphRoot, { recursive: true });
+          });
+
+          const testUid =
+            typeof process.getuid === "function" && process.getuid() > 0 ? process.getuid() : 1000;
+          const testGid =
+            typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 1000;
+          const podmanEngineId = DockerEngineId.make(`podman:${"a".repeat(32)}`);
+          const endpoint = {
+            socketPath: NodePath.join(tmpRoot, "podman.sock"),
+            source: "known" as const,
+          };
+          let connectFails = false;
+          let probeVolumeCreates = 0;
+          let containerCounter = 0;
+          const createdPayloads = new Map<string, Record<string, unknown>>();
+
+          const podmanDetection = {
+            kind: "profile" as const,
+            profile: {
+              family: "podman" as const,
+              engineId: podmanEngineId,
+              rootless: true as const,
+              keepId: true as const,
+              selinux: "enforcing" as const,
+            },
+            libpod: {
+              hostname: "fedora-box",
+              rootless: true,
+              selinuxEnabled: true,
+              cgroupVersion: "v2",
+              cgroupControllers: ["cpu", "memory", "pids"],
+              uidMap: [
+                { containerId: 0, hostId: testUid, size: 1 },
+                { containerId: 1, hostId: 100_000, size: 65_536 },
+              ],
+              gidMap: [
+                { containerId: 0, hostId: testGid, size: 1 },
+                { containerId: 1, hostId: 100_000, size: 65_536 },
+              ],
+              graphRoot,
+              graphDriver: "overlay",
+              volumePath,
+              transientStore: false,
+            },
+          };
+
+          const fakeEngineLayer = Layer.succeed(
+            DockerEngine.DockerEngine,
+            DockerEngine.DockerEngine.of({
+              discover: () => Effect.succeed({ candidates: [endpoint], selected: endpoint }),
+              connect: () =>
+                connectFails
+                  ? Effect.fail(new DockerEngineUnavailable({ endpoint: endpoint.socketPath }))
+                  : Effect.succeed({
+                      endpoint,
+                      info: {
+                        id: podmanEngineId,
+                        name: "podman-rootless",
+                        product: "podman",
+                        operatingSystem: "Fedora",
+                        architecture: "arm64",
+                        serverVersion: "5.2.0",
+                        apiVersion: "1.44",
+                        family: "podman",
+                        rootless: true,
+                        selinux: "enforcing",
+                        workspaceModes: ["volume"],
+                      },
+                      machine: { cpus: 4, memoryBytes: 8 * 1024 * 1024 * 1024 },
+                      rootless: true,
+                      windowsContainers: false,
+                      containerEngine: podmanDetection,
+                      get: () => Effect.succeed({}),
+                      send: (op: string, method: string, path: string, body?: unknown) =>
+                        Effect.promise(async () => {
+                          const req =
+                            typeof body === "object" && body !== null
+                              ? (body as Record<string, unknown>)
+                              : {};
+                          if (op === "createEngineProbe" && method === "POST") {
+                            probeVolumeCreates += 1;
+                            const name = String(req.Name ?? "");
+                            await NodeFSP.mkdir(NodePath.join(volumePath, name), {
+                              recursive: true,
+                            });
+                            return { status: 201, body: { Name: name } };
+                          }
+                          if (op === "removeEngineProbe" && method === "DELETE") {
+                            const name = path.split("/").at(-1) ?? "";
+                            await NodeFSP.rm(NodePath.join(volumePath, name), {
+                              recursive: true,
+                              force: true,
+                            }).catch(() => {});
+                            return { status: 204, body: null };
+                          }
+                          if (method === "GET" && path.startsWith("/images/")) {
+                            return { status: 200, body: { Id: "sha256:test" } };
+                          }
+                          if (method === "GET" && path.startsWith("/volumes/")) {
+                            return { status: 200, body: { Name: path.split("/").at(-1) } };
+                          }
+                          if (method === "POST" && path.startsWith("/containers/create")) {
+                            containerCounter += 1;
+                            const id = `cid-podman-${containerCounter}`;
+                            createdPayloads.set(op, req);
+                            return { status: 201, body: { Id: id } };
+                          }
+                          if (method === "POST" && path.endsWith("/start")) {
+                            return { status: 204, body: null };
+                          }
+                          if (method === "POST" && path.endsWith("/wait")) {
+                            return { status: 200, body: { StatusCode: 0 } };
+                          }
+                          if (method === "DELETE" && path.startsWith("/containers/")) {
+                            return { status: 204, body: null };
+                          }
+                          if (method === "GET" && path.startsWith("/containers/")) {
+                            return { status: 404, body: { message: "not found" } };
+                          }
+                          return { status: 200, body: {} };
+                        }),
+                      call: () => Effect.succeed({ status: 200, bytes: Buffer.alloc(0) }),
+                      read: () => Effect.die("unused"),
+                      events: () => Stream.empty,
+                    } as unknown as DockerEngine.DockerConnection),
+            }),
+          );
+
+          const derivedPaths = ContainerPaths.deriveContainerPaths({
+            platform: "linux",
+            stateDir: tmpRoot,
+            runtimeDir: undefined,
+          });
+          const pathsLayer = Layer.succeed(ContainerPaths.ContainerPaths, derivedPaths);
+          const toolsLayer = Layer.succeed(
+            ContainerToolsVolume.ContainerToolsVolume,
+            ContainerToolsVolume.ContainerToolsVolume.of({
+              ensureToolsVolume: () =>
+                Effect.succeed({ volumeName: "noli-tools-podman", arch: "arm64" as const }),
+            }),
+          );
+          const runtimeLayer = ContainerRuntime.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                fakeEngineLayer,
+                pathsLayer,
+                toolsLayer,
+                ServerSettings.layerTest({ dockerEngine: endpoint.socketPath }),
+                NodeFileSystem.layer,
+                Layer.succeed(HostProcess.Platform, "linux"),
+                Layer.succeed(HostProcess.HomeDirectory, tmpRoot),
+                Layer.succeed(HostProcess.Environment, {}),
+              ),
+            ),
+          );
+
+          const runtime = yield* ContainerRuntime.ContainerRuntime.pipe(
+            Effect.provide(runtimeLayer),
+          );
+
+          // 1. First probe runs live local-volume qualification and surfaces Podman + SELinux metadata.
+          const firstStatus = yield* runtime.probeEngineStatus(0);
+          expect(firstStatus).toMatchObject({
+            status: "ready",
+            product: "podman",
+            engineFamily: "podman",
+            rootless: true,
+            selinuxEnforcing: true,
+            supportedWorkspaceModes: ["volume"],
+          });
+          expect(probeVolumeCreates).toBe(1);
+
+          // 2. Repeated probe & volume-mode connect reuse cached qualification (zero extra probes).
+          const secondStatus = yield* runtime.probeEngineStatus(0);
+          expect(secondStatus.status).toBe("ready");
+          const connected = yield* runtime.connectEngine(podmanEngineId, {
+            workspaceMode: "volume",
+          });
+          expect(connected.engineIdentity).toEqual({
+            family: "podman",
+            engineId: podmanEngineId,
+          });
+          expect(connected.supportedWorkspaceModes).toEqual(["volume"]);
+          expect(probeVolumeCreates).toBe(1);
+
+          // 3. bind_worktree is refused cleanly without re-probing when only volume mode is supported.
+          const refusedBind = yield* Effect.exit(
+            runtime.connectEngine(podmanEngineId, { workspaceMode: "bind_worktree" }),
+          );
+          expect(Exit.isFailure(refusedBind)).toBe(true);
+          if (Exit.isFailure(refusedBind)) {
+            const err = Cause.squash(refusedBind.cause);
+            expect(err).toBeInstanceOf(ContainerEngineUnavailable);
+            expect((err as ContainerEngineUnavailable).reason).toContain("SELinux");
+          }
+          expect(probeVolumeCreates).toBe(1);
+
+          // 4. Engine disconnect invalidates the qualification cache so reconnection re-probes.
+          connectFails = true;
+          const downStatus = yield* runtime.probeEngineStatus(0);
+          expect(downStatus.status).toBe("docker_stopped");
+          connectFails = false;
+          const recoveredStatus = yield* runtime.probeEngineStatus(0);
+          expect(recoveredStatus.status).toBe("ready");
+          expect(probeVolumeCreates).toBe(2);
+
+          // 5. Thread container uses containerHostConfig (keep-id, :ro,Z) with threadMetadataPaths,
+          //    and ephemeral inspect helper uses isolated helperMetadataPaths cleaned up on remove.
+          const threadId = ThreadId.make("t-podman-selinux");
+          const threadMeta = ContainerPaths.threadMetadataPaths(derivedPaths.stateDir, threadId);
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(NodePath.dirname(threadMeta.gitPointerPath), { recursive: true });
+            await NodeFSP.writeFile(threadMeta.gitPointerPath, "gitdir: /noli/gitdir\n", {
+              mode: 0o444,
+            });
+          });
+
+          const createdWork = yield* runtime.createAndStartContainer({
+            threadId,
+            projectId: ProjectId.make("p-podman"),
+            generation: 1,
+            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+            workspaceMode: "volume",
+            worktreePath: null,
+            workspaceVolume: ContainerRuntime.workspaceVolumeName(threadId),
+            workspaceSeededAt: "2027-01-01T00:00:00.000Z",
+            expectedEngineId: podmanEngineId,
+            hostGitPointerFile: threadMeta.gitPointerPath,
+            hostObjectsDir: null,
+            baseCommit: "0".repeat(40),
+            caPem: "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n",
+          });
+          expect(createdWork.engineId).toBe(podmanEngineId);
+
+          const workHostConfig = createdPayloads.get("createThreadContainer")?.HostConfig as Record<
+            string,
+            unknown
+          >;
+          expect(workHostConfig.UsernsMode).toBe("keep-id");
+          const workBinds = (workHostConfig.Binds as ReadonlyArray<string>) ?? [];
+          expect(workBinds.length).toBeGreaterThanOrEqual(4);
+          for (const bind of workBinds) {
+            expect(bind.endsWith(":ro,Z")).toBe(true);
+            expect(bind.startsWith(`${threadMeta.directory}${NodePath.sep}`)).toBe(true);
+            expect(bind.includes(`${NodePath.sep}helpers${NodePath.sep}`)).toBe(false);
+          }
+          const workMounts =
+            (workHostConfig.Mounts as ReadonlyArray<Record<string, unknown>>) ?? [];
+          expect(workMounts.some((m) => m.Type === "bind")).toBe(false);
+
+          const inspectHelper = yield* runtime.createAndStartWorkspaceInspectContainer({
+            threadId,
+            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+            gitdirVolume: ContainerRuntime.gitdirVolumeName(threadId),
+            workspaceVolume: ContainerRuntime.workspaceVolumeName(threadId),
+            worktreePath: null,
+            hostObjectsDir: null,
+            hostGitPointerFile: threadMeta.gitPointerPath,
+            expectedEngineId: podmanEngineId,
+          });
+          expect(inspectHelper.helperMetadataDir).toBeDefined();
+          expect(NodeFS.existsSync(inspectHelper.helperMetadataDir!)).toBe(true);
+
+          const inspectHostConfig = createdPayloads.get("createWorkspaceInspectContainer")
+            ?.HostConfig as Record<string, unknown>;
+          expect(inspectHostConfig.UsernsMode).toBe("keep-id");
+          const inspectBinds = (inspectHostConfig.Binds as ReadonlyArray<string>) ?? [];
+          expect(inspectBinds.length).toBe(3);
+          for (const bind of inspectBinds) {
+            expect(bind.endsWith(":ro,Z")).toBe(true);
+            expect(bind.startsWith(`${inspectHelper.helperMetadataDir!}${NodePath.sep}`)).toBe(
+              true,
+            );
+            // Helper MUST NOT mount the running thread container's metadata files.
+            expect(bind.startsWith(`${threadMeta.passwdPath}:`)).toBe(false);
+            expect(bind.startsWith(`${threadMeta.gitPointerPath}:`)).toBe(false);
+          }
+
+          yield* runtime.removeContainer(inspectHelper.containerId, podmanEngineId);
+          expect(NodeFS.existsSync(inspectHelper.helperMetadataDir!)).toBe(false);
+          expect(NodeFS.existsSync(threadMeta.passwdPath)).toBe(true);
         }),
       ),
   );

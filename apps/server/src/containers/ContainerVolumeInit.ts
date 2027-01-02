@@ -1,5 +1,6 @@
-// oxlint-disable effecttsgo/node-builtin-import -- generates unique ephemeral init container names.
+// oxlint-disable effecttsgo/node-builtin-import -- generates unique ephemeral init container names and cleans up per-helper metadata folders.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 
 import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
@@ -11,8 +12,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import type * as DockerEngine from "../docker/DockerEngine.ts";
+import { containerHostConfig, type ContainerRole } from "./ContainerEnginePolicy.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import type * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import { antigravityVolumeInitLines, CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
 
 /** Volume layout version tracking separate `.claude`, `.codex`, `opencode`, `antigravity` volumes plus `.noli-tmp`. */
@@ -302,153 +305,200 @@ export const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphem
     readonly conn: DockerEngine.DockerConnection;
     readonly threadId: ThreadId;
     readonly role: string;
+    readonly containerRole?: ContainerRole | undefined;
     readonly pinnedImage: string;
     readonly user: string;
     readonly env: ReadonlyArray<string>;
     readonly script: string;
     readonly capAdd: ReadonlyArray<string>;
     readonly mounts: ReadonlyArray<Record<string, unknown>>;
+    readonly stateDir?: string | undefined;
+    readonly identity?: VolumeInitIdentity | undefined;
+    readonly mountIdentity?: boolean | undefined;
     readonly hooks: VolumeInitHooks;
   }) {
     const initName = `noli-${input.role}-${ContainerPaths.containerThreadSlug(input.threadId)}-${NodeCrypto.randomBytes(4).toString("hex")}`;
-    yield* input.hooks.recordRuntimeResource({
-      engineId: input.conn.info.id,
-      kind: "container",
-      name: initName,
-      role: input.role,
-      threadId: input.threadId,
-      dockerId: null,
-    });
-
-    const created = yield* input.conn
-      .send(
-        `create:${input.role}`,
-        "POST",
-        `/containers/create?name=${encodeURIComponent(initName)}`,
-        {
-          Image: input.pinnedImage,
-          User: input.user,
-          Env: input.env,
-          Entrypoint: ["/bin/sh", "-c", input.script],
-          Labels: input.hooks.runtimeLabels(input.role, input.threadId),
-          HostConfig: {
-            NetworkMode: "none",
-            CapDrop: ["ALL"],
-            ...(input.capAdd.length > 0 ? { CapAdd: input.capAdd } : {}),
-            SecurityOpt: ["no-new-privileges:true"],
-            ReadonlyRootfs: true,
-            PidsLimit: 128,
-            Memory: 512 * 1024 * 1024,
-            Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
-            Mounts: input.mounts,
-          },
-        },
-      )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-
-    const containerId =
-      typeof record(created.body).Id === "string" ? (record(created.body).Id as string) : null;
-    if (created.status >= 300 || containerId === null) {
-      yield* input.hooks.forgetRuntimeResource({
-        engineId: input.conn.info.id,
-        kind: "container",
-        name: initName,
-      });
-      return yield* new ContainerOperationError({
-        operation: input.role,
-        detail: `Failed to create ${input.role} container (HTTP ${created.status}).`,
-      });
-    }
-
-    yield* input.hooks.updateRuntimeResourceId({
-      engineId: input.conn.info.id,
-      kind: "container",
-      name: initName,
-      dockerId: containerId,
-    });
+    const helperMeta =
+      input.mountIdentity === true && input.stateDir !== undefined && input.identity !== undefined
+        ? ContainerPaths.helperMetadataPaths(input.stateDir, input.threadId, initName)
+        : null;
+    const cleanupHelperMeta =
+      helperMeta === null
+        ? Effect.void
+        : Effect.promise(() =>
+            NodeFSP.rm(helperMeta.directory, { recursive: true, force: true }).catch(() => {}),
+          );
 
     yield* Effect.ensuring(
       Effect.gen(function* () {
-        const started = yield* input.conn
+        const mounts = [...input.mounts];
+        if (helperMeta !== null && input.identity !== undefined) {
+          const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
+            helperMeta.passwdPath,
+            helperMeta.groupPath,
+            input.identity.uid,
+            input.identity.gid,
+          );
+          mounts.unshift(
+            { Type: "bind", Source: passwdPath, Target: "/etc/passwd", ReadOnly: true },
+            { Type: "bind", Source: groupPath, Target: "/etc/group", ReadOnly: true },
+          );
+        }
+
+        const baseHostConfig = {
+          NetworkMode: "none",
+          CapDrop: ["ALL"],
+          ...(input.capAdd.length > 0 ? { CapAdd: input.capAdd } : {}),
+          SecurityOpt: ["no-new-privileges:true"],
+          ReadonlyRootfs: true,
+          PidsLimit: 128,
+          Memory: 512 * 1024 * 1024,
+          Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+          Mounts: mounts,
+        };
+        const hostConfig =
+          input.conn.containerEngine?.kind === "profile"
+            ? yield* containerHostConfig(
+                input.conn.containerEngine.profile,
+                input.containerRole ?? "volume_init",
+                baseHostConfig,
+                helperMeta === null ? [] : [helperMeta.directory],
+              )
+            : baseHostConfig;
+
+        yield* input.hooks.recordRuntimeResource({
+          engineId: input.conn.info.id,
+          kind: "container",
+          name: initName,
+          role: input.role,
+          threadId: input.threadId,
+          dockerId: null,
+        });
+
+        const created = yield* input.conn
           .send(
-            `start:${input.role}`,
+            `create:${input.role}`,
             "POST",
-            `/containers/${encodeURIComponent(containerId)}/start`,
+            `/containers/create?name=${encodeURIComponent(initName)}`,
+            {
+              Image: input.pinnedImage,
+              User: input.user,
+              Env: input.env,
+              Entrypoint: ["/bin/sh", "-c", input.script],
+              Labels: input.hooks.runtimeLabels(input.role, input.threadId),
+              HostConfig: hostConfig,
+            },
           )
           .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
-        if (started.status >= 300 && started.status !== 304) {
+
+        const containerId =
+          typeof record(created.body).Id === "string" ? (record(created.body).Id as string) : null;
+        if (created.status >= 300 || containerId === null) {
+          yield* input.hooks.forgetRuntimeResource({
+            engineId: input.conn.info.id,
+            kind: "container",
+            name: initName,
+          });
           return yield* new ContainerOperationError({
             operation: input.role,
-            detail: `${input.role} container failed to start (HTTP ${started.status}).`,
+            detail: `Failed to create ${input.role} container (HTTP ${created.status}).`,
           });
         }
-        // Retry /wait across DockerEngine's 30s per-request timeout while container is still running
-        // (up to 6x = 3 minutes) so large recursive chown or read-tree init runs never time out prematurely.
-        let exitCode: unknown = null;
-        for (let attempt = 0; attempt < 6; attempt += 1) {
-          const waited = yield* input.conn
-            .send(
-              `wait:${input.role}`,
-              "POST",
-              `/containers/${encodeURIComponent(containerId)}/wait`,
-            )
-            .pipe(
-              Effect.map((res) => ({ _tag: "done" as const, res })),
-              Effect.catch((err) => Effect.succeed({ _tag: "error" as const, err })),
-            );
-          if (waited._tag === "done") {
-            if (waited.res.status >= 300) {
+
+        yield* input.hooks.updateRuntimeResourceId({
+          engineId: input.conn.info.id,
+          kind: "container",
+          name: initName,
+          dockerId: containerId,
+        });
+
+        yield* Effect.ensuring(
+          Effect.gen(function* () {
+            const started = yield* input.conn
+              .send(
+                `start:${input.role}`,
+                "POST",
+                `/containers/${encodeURIComponent(containerId)}/start`,
+              )
+              .pipe(
+                Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+              );
+            if (started.status >= 300 && started.status !== 304) {
               return yield* new ContainerOperationError({
                 operation: input.role,
-                detail: `${input.role} wait returned HTTP ${waited.res.status}.`,
+                detail: `${input.role} container failed to start (HTTP ${started.status}).`,
               });
             }
-            exitCode = record(waited.res.body).StatusCode;
-            break;
-          }
-          const inspected = yield* input.conn
+            // Retry /wait across DockerEngine's 30s per-request timeout while container is still running
+            // (up to 6x = 3 minutes) so large recursive chown or read-tree init runs never time out prematurely.
+            let exitCode: unknown = null;
+            for (let attempt = 0; attempt < 6; attempt += 1) {
+              const waited = yield* input.conn
+                .send(
+                  `wait:${input.role}`,
+                  "POST",
+                  `/containers/${encodeURIComponent(containerId)}/wait`,
+                )
+                .pipe(
+                  Effect.map((res) => ({ _tag: "done" as const, res })),
+                  Effect.catch((err) => Effect.succeed({ _tag: "error" as const, err })),
+                );
+              if (waited._tag === "done") {
+                if (waited.res.status >= 300) {
+                  return yield* new ContainerOperationError({
+                    operation: input.role,
+                    detail: `${input.role} wait returned HTTP ${waited.res.status}.`,
+                  });
+                }
+                exitCode = record(waited.res.body).StatusCode;
+                break;
+              }
+              const inspected = yield* input.conn
+                .send(
+                  `inspect:${input.role}`,
+                  "GET",
+                  `/containers/${encodeURIComponent(containerId)}/json`,
+                )
+                .pipe(
+                  Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+                );
+              if (inspected.status !== 200) {
+                return yield* new ContainerEngineUnavailable({ reason: waited.err.message });
+              }
+              const state = record(record(inspected.body).State);
+              if (state.Running !== true) {
+                exitCode = state.ExitCode;
+                break;
+              }
+            }
+            if (exitCode !== 0) {
+              return yield* new ContainerOperationError({
+                operation: input.role,
+                detail: `${input.role} exited with status ${String(exitCode ?? "timeout")}.`,
+              });
+            }
+          }),
+          input.conn
             .send(
-              `inspect:${input.role}`,
-              "GET",
-              `/containers/${encodeURIComponent(containerId)}/json`,
+              `remove:${input.role}`,
+              "DELETE",
+              `/containers/${encodeURIComponent(containerId)}?force=true`,
             )
             .pipe(
-              Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-            );
-          if (inspected.status !== 200) {
-            return yield* new ContainerEngineUnavailable({ reason: waited.err.message });
-          }
-          const state = record(record(inspected.body).State);
-          if (state.Running !== true) {
-            exitCode = state.ExitCode;
-            break;
-          }
-        }
-        if (exitCode !== 0) {
-          return yield* new ContainerOperationError({
-            operation: input.role,
-            detail: `${input.role} exited with status ${String(exitCode ?? "timeout")}.`,
-          });
-        }
+              Effect.ignore,
+              Effect.andThen(
+                input.hooks
+                  .forgetRuntimeResource({
+                    engineId: input.conn.info.id,
+                    kind: "container",
+                    name: initName,
+                  })
+                  .pipe(Effect.ignore),
+              ),
+            ),
+        );
       }),
-      input.conn
-        .send(
-          `remove:${input.role}`,
-          "DELETE",
-          `/containers/${encodeURIComponent(containerId)}?force=true`,
-        )
-        .pipe(
-          Effect.ignore,
-          Effect.andThen(
-            input.hooks
-              .forgetRuntimeResource({
-                engineId: input.conn.info.id,
-                kind: "container",
-                name: initName,
-              })
-              .pipe(Effect.ignore),
-          ),
-        ),
+      cleanupHelperMeta,
     );
   },
 );
@@ -474,6 +524,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     readonly antigravityVolume?: string | null | undefined;
     readonly gitdirVolume: string;
     readonly hostObjectsDir: string | null;
+    readonly stateDir?: string | undefined;
     readonly passwdPath: string;
     readonly groupPath: string;
     readonly baseCommit: string;
@@ -584,6 +635,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       conn: input.conn,
       threadId: input.threadId,
       role: "volume-init",
+      containerRole: "volume_init",
       pinnedImage: input.pinnedImage,
       user: "0:0",
       env: [`NOLI_UID=${input.identity.uid}`, `NOLI_GID=${input.identity.gid}`],
@@ -649,30 +701,31 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       hooks: input.hooks,
     });
 
+    const fallbackIdentityMounts: ReadonlyArray<Record<string, unknown>> =
+      input.stateDir !== undefined
+        ? []
+        : [
+            { Type: "bind", Source: input.passwdPath, Target: "/etc/passwd", ReadOnly: true },
+            { Type: "bind", Source: input.groupPath, Target: "/etc/group", ReadOnly: true },
+          ];
+
     // 2. M1 -> M2 one-time `.claude` copy as harness user (retried across crashes until marker exists).
     if (input.existingVolumeLayout < 2 && homeExistedBefore) {
       yield* runEphemeralInitContainer({
         conn: input.conn,
         threadId: input.threadId,
         role: "claude-migrate",
+        containerRole: "volume_init",
         pinnedImage: input.pinnedImage,
         user: input.identity.harnessUser,
         env: [],
         script: buildLegacyClaudeCopyScript(),
         capAdd: [],
+        stateDir: input.stateDir,
+        identity: input.identity,
+        mountIdentity: input.stateDir !== undefined,
         mounts: [
-          {
-            Type: "bind",
-            Source: input.passwdPath,
-            Target: "/etc/passwd",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: input.groupPath,
-            Target: "/etc/group",
-            ReadOnly: true,
-          },
+          ...fallbackIdentityMounts,
           {
             Type: "volume",
             Source: input.homeVolume,
@@ -696,24 +749,17 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
         conn: input.conn,
         threadId: input.threadId,
         role: "home-seed",
+        containerRole: "seed",
         pinnedImage: input.pinnedImage,
         user: input.identity.harnessUser,
         env: ["HOME=/noli/home"],
         script: buildHarnessHomeSeedScript(),
         capAdd: [],
+        stateDir: input.stateDir,
+        identity: input.identity,
+        mountIdentity: input.stateDir !== undefined,
         mounts: [
-          {
-            Type: "bind",
-            Source: input.passwdPath,
-            Target: "/etc/passwd",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: input.groupPath,
-            Target: "/etc/group",
-            ReadOnly: true,
-          },
+          ...fallbackIdentityMounts,
           {
             Type: "volume",
             Source: input.homeVolume,
@@ -745,6 +791,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
         conn: input.conn,
         threadId: input.threadId,
         role: "git-seed",
+        containerRole: "seed",
         pinnedImage: input.pinnedImage,
         user: input.identity.harnessUser,
         env: [`NOLI_BASE_COMMIT=${input.baseCommit}`, "HOME=/noli/home"],
@@ -753,6 +800,9 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
           threadBranch: input.threadBranch,
         }),
         capAdd: [],
+        stateDir: input.stateDir,
+        identity: input.identity,
+        mountIdentity: input.stateDir !== undefined,
         mounts: [
           {
             Type: "bind",
@@ -760,18 +810,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
             Target: "/noli/git-objects",
             ReadOnly: true,
           },
-          {
-            Type: "bind",
-            Source: input.passwdPath,
-            Target: "/etc/passwd",
-            ReadOnly: true,
-          },
-          {
-            Type: "bind",
-            Source: input.groupPath,
-            Target: "/etc/group",
-            ReadOnly: true,
-          },
+          ...fallbackIdentityMounts,
           {
             Type: "volume",
             Source: input.gitdirVolume,

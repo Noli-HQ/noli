@@ -60,12 +60,15 @@ import {
   ContainerAnswerApprovalInput,
   ContainerConnectionMutationResult,
   ContainerConnectionRequestResult,
+  ContainerEditorAttachmentWire,
+  ContainerEditorStatusResult,
   ContainerEmptyInput,
   ContainerEngineStatus,
   ContainerError,
   ContainerForkAccepted,
   ContainerForkToContainerInput,
   ContainerForkToHostInput,
+  ContainerGrantEditorInput,
   ContainerGrantSiteInput,
   ContainerHostForkReview,
   ContainerImportAndPurgeDeletedInput,
@@ -84,9 +87,12 @@ import {
   ContainerRebuildInput,
   ContainerReleaseHeldFilesInput,
   ContainerRenewConnectionInput,
+  ContainerRenewEditorInput,
   ContainerRequestConnectionInput,
   ContainerRestartInput,
   ContainerRevokeConnectionInput,
+  ContainerRevokeEditorInput,
+  ContainerRevokeEditorResult,
   ContainerRevokeGrantInput,
   ContainerStateEvent,
   ContainerStatsEvent,
@@ -799,6 +805,10 @@ export const WS_METHODS = {
   containerRenewConnection: "containers.renewConnection",
   containerRevokeConnection: "containers.revokeConnection",
   containerListConnections: "containers.listConnections",
+  containerGrantEditor: "containers.grantEditor",
+  containerRenewEditor: "containers.renewEditor",
+  containerRevokeEditor: "containers.revokeEditor",
+  containerEditorStatus: "containers.editorStatus",
 
   serverProbe: "server.probe",
   serverGetConfig: "server.getConfig",
@@ -1009,6 +1019,7 @@ export const WS_METHODS = {
   subscribeContainerState: "subscribeContainerState",
   subscribeContainerStats: "subscribeContainerStats",
   subscribeContainerLogs: "subscribeContainerLogs",
+  subscribeContainerEditor: "subscribeContainerEditor",
   subscribeServerConfig: "subscribeServerConfig",
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
@@ -3100,6 +3111,37 @@ const WsContainerListConnectionsRpc = Rpc.make(WS_METHODS.containerListConnectio
   error: containerRpcError,
 });
 
+const WsContainerGrantEditorRpc = Rpc.make(WS_METHODS.containerGrantEditor, {
+  payload: ContainerGrantEditorInput,
+  success: ContainerEditorAttachmentWire,
+  error: containerRpcError,
+});
+
+const WsContainerRenewEditorRpc = Rpc.make(WS_METHODS.containerRenewEditor, {
+  payload: ContainerRenewEditorInput,
+  success: ContainerEditorAttachmentWire,
+  error: containerRpcError,
+});
+
+const WsContainerRevokeEditorRpc = Rpc.make(WS_METHODS.containerRevokeEditor, {
+  payload: ContainerRevokeEditorInput,
+  success: ContainerRevokeEditorResult,
+  error: containerRpcError,
+});
+
+const WsContainerEditorStatusRpc = Rpc.make(WS_METHODS.containerEditorStatus, {
+  payload: ContainerThreadInput,
+  success: ContainerEditorStatusResult,
+  error: containerRpcError,
+});
+
+const WsSubscribeContainerEditorRpc = Rpc.make(WS_METHODS.subscribeContainerEditor, {
+  payload: ContainerThreadInput,
+  success: ContainerEditorStatusResult,
+  error: containerRpcError,
+  stream: true,
+});
+
 const WsOrchestrationV2DispatchCommandRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
   payload: OrchestrationV2RpcSchemas.dispatchCommand.input,
   success: OrchestrationV2RpcSchemas.dispatchCommand.output,
@@ -3833,6 +3875,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsContainerRenewConnectionRpc,
   WsContainerRevokeConnectionRpc,
   WsContainerListConnectionsRpc,
+  WsContainerGrantEditorRpc,
+  WsContainerRenewEditorRpc,
+  WsContainerRevokeEditorRpc,
+  WsContainerEditorStatusRpc,
+  WsSubscribeContainerEditorRpc,
   WsSubscribeServerConfigRpc,
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,
