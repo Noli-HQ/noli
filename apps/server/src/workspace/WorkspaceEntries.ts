@@ -28,6 +28,9 @@ import { isExplicitRelativePath, isNetworkPath, isWindowsAbsolutePath } from "@n
 import { PATH_QUERY_PREFIX_PATTERN } from "@noli/shared/searchRanking";
 
 import { expandHomePath } from "@noli/provider-core/server/pathExpansion";
+import { isProjectFaviconPath } from "@noli/shared/projectFavicon";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import {
   isInsideConfinedWorktree,
   isInsideConfinedWorktreeAsync,
@@ -121,6 +124,26 @@ export class WorkspaceEntries extends Context.Service<
   }
 >()("noli/workspace/WorkspaceEntries") {}
 
+const compileContainerSearchRegex = (input: {
+  readonly query: string;
+  readonly caseSensitive?: boolean | undefined;
+  readonly wholeWord?: boolean | undefined;
+  readonly useRegex?: boolean | undefined;
+}): RegExp | null => {
+  if (input.query.length === 0 || (!input.useRegex && !input.wholeWord)) return null;
+  try {
+    const pattern = input.useRegex
+      ? input.query
+      : input.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(
+      input.wholeWord ? `\\b(?:${pattern})\\b` : pattern,
+      input.caseSensitive ? "" : "i",
+    );
+  } catch {
+    return null;
+  }
+};
+
 /** Ignored files offered for copying; more than this is a build folder, not config. */
 const IGNORED_FILES_LIMIT = 200;
 
@@ -178,6 +201,23 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+  const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
+
+  const resolveConfinedWorkspace = Effect.fnUntraced(function* (cwd: string) {
+    const fast = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
+    if (fast === null) return { kind: "host" as const };
+    if (Option.isNone(confinedWorkspaces) || Option.isNone(containerFiles)) {
+      return { kind: "unknown" as const };
+    }
+    const resolved = yield* confinedWorkspaces.value.resolvePath(cwd);
+    if (resolved.kind !== "container") return { kind: "unknown" as const };
+    return {
+      kind: "container" as const,
+      threadId: resolved.threadId,
+      files: containerFiles.value,
+    };
+  });
   let pendingSymlinkTargetStats = 0;
   const statSymlinkTarget = (candidate: { readonly name: string; readonly fullPath: string }) => {
     if (pendingSymlinkTargetStats >= MAX_PENDING_SYMLINK_TARGET_STATS) {
@@ -366,17 +406,25 @@ export const make = Effect.gen(function* () {
         }
       }
       if (symlinkCandidates.length > 0) {
-        const resolvedSymlinks = yield* Effect.forEach(
+        const confinedSymlinkFlags = yield* Effect.forEach(
           symlinkCandidates,
-          (candidate) =>
-            Effect.promise(() => statSymlinkTarget(candidate)).pipe(
-              Effect.timeoutOption(SYMLINK_TARGET_STAT_TIMEOUT),
-              Effect.map(Option.getOrNull),
-            ),
-          { concurrency: MAX_PENDING_SYMLINK_TARGET_STATS },
+          (candidate) => Effect.promise(() => isInsideConfinedWorktreeAsync(candidate.fullPath)),
+          { concurrency: 16 },
         );
-        for (const candidate of resolvedSymlinks) {
-          if (candidate !== null) entries.push(candidate);
+        const safeSymlinks = symlinkCandidates.filter((_, index) => !confinedSymlinkFlags[index]);
+        if (safeSymlinks.length > 0) {
+          const resolvedSymlinks = yield* Effect.forEach(
+            safeSymlinks,
+            (candidate) =>
+              Effect.promise(() => statSymlinkTarget(candidate)).pipe(
+                Effect.timeoutOption(SYMLINK_TARGET_STAT_TIMEOUT),
+                Effect.map(Option.getOrNull),
+              ),
+            { concurrency: MAX_PENDING_SYMLINK_TARGET_STATS },
+          );
+          for (const candidate of resolvedSymlinks) {
+            if (candidate !== null) entries.push(candidate);
+          }
         }
       }
 
@@ -397,7 +445,46 @@ export const make = Effect.gen(function* () {
 
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
     function* (input) {
-      if (isInsideConfinedWorktree(input.cwd)) return { entries: [], truncated: false };
+      const confined = yield* resolveConfinedWorkspace(input.cwd);
+      if (confined.kind === "unknown") return { entries: [], truncated: false };
+      if (confined.kind === "container") {
+        const normalizedQuery = input.query.trim().replace(PATH_QUERY_PREFIX_PATTERN, "");
+        const needsPostFilter = input.kind === "directory" || input.imageOnly === true;
+        const paths = yield* confined.files.workspace
+          .searchPaths({
+            threadId: confined.threadId,
+            query: normalizedQuery,
+            limit: needsPostFilter ? 50_000 : input.limit + 1,
+          })
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+        let entries: Array<ProjectEntry>;
+        if (input.kind === "directory") {
+          const dirs = new Set<string>();
+          for (const filePath of paths) {
+            let slash = filePath.lastIndexOf("/");
+            while (slash > 0) {
+              dirs.add(filePath.slice(0, slash));
+              slash = filePath.lastIndexOf("/", slash - 1);
+            }
+          }
+          entries = [...dirs]
+            .toSorted()
+            .filter(
+              (dir) =>
+                normalizedQuery.length === 0 ||
+                dir.toLowerCase().includes(normalizedQuery.toLowerCase()),
+            )
+            .map((dir): ProjectEntry => ({ path: dir, kind: "directory" }));
+        } else {
+          entries = paths
+            .filter((entryPath) => !input.imageOnly || isProjectFaviconPath(entryPath))
+            .map((entryPath): ProjectEntry => ({ path: entryPath, kind: "file" }));
+        }
+        return {
+          entries: entries.slice(0, input.limit),
+          truncated: entries.length > input.limit,
+        };
+      }
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       if (isInsideConfinedWorktree(normalizedCwd)) return { entries: [], truncated: false };
       const normalizedQuery = input.query.trim().replace(PATH_QUERY_PREFIX_PATTERN, "");
@@ -518,7 +605,44 @@ export const make = Effect.gen(function* () {
   const searchContents: WorkspaceEntries["Service"]["searchContents"] = Effect.fn(
     "WorkspaceEntries.searchContents",
   )(function* (input) {
-    if (isInsideConfinedWorktree(input.cwd)) return { matches: [], truncated: false };
+    const confined = yield* resolveConfinedWorkspace(input.cwd);
+    if (confined.kind === "unknown") return { matches: [], truncated: false };
+    if (confined.kind === "container") {
+      const result = yield* confined.files.workspace
+        .searchContent({
+          threadId: confined.threadId,
+          query: input.query,
+          limit: input.limit,
+          caseSensitive: input.caseSensitive,
+          wholeWord: input.wholeWord,
+          useRegex: input.useRegex,
+        })
+        .pipe(Effect.orElseSucceed(() => ({ matches: [], truncated: false })));
+      const regex = compileContainerSearchRegex(input);
+      const needle = input.caseSensitive ? input.query : input.query.toLowerCase();
+      return {
+        matches: result.matches.map((match) => {
+          let matchRanges: Array<{ readonly start: number; readonly end: number }> = [];
+          if (regex !== null) {
+            const found = regex.exec(match.text);
+            if (found !== null && found[0].length > 0) {
+              matchRanges = [{ start: found.index, end: found.index + found[0].length }];
+            }
+          } else if (needle.length > 0) {
+            const haystack = input.caseSensitive ? match.text : match.text.toLowerCase();
+            const idx = haystack.indexOf(needle);
+            if (idx >= 0) matchRanges = [{ start: idx, end: idx + needle.length }];
+          }
+          return {
+            path: match.path,
+            lineNumber: match.line,
+            lineContent: match.text,
+            matchRanges,
+          };
+        }),
+        truncated: result.truncated,
+      };
+    }
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
     if (isInsideConfinedWorktree(normalizedCwd)) return { matches: [], truncated: false };
     const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
@@ -531,7 +655,48 @@ export const make = Effect.gen(function* () {
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
     function* (input) {
-      if (isInsideConfinedWorktree(input.cwd)) return { entries: [], truncated: false };
+      const confined = yield* resolveConfinedWorkspace(input.cwd);
+      if (confined.kind === "unknown") return { entries: [], truncated: false };
+      if (confined.kind === "container") {
+        if (input.directoryPath !== undefined) {
+          const dir = input.directoryPath === "" ? "." : input.directoryPath;
+          const page = yield* confined.files.workspace
+            .readdir({
+              threadId: confined.threadId,
+              relativePath: dir,
+              maxEntries: ContainerFiles.CONTAINER_FS_MAX_READDIR_ENTRIES,
+            })
+            .pipe(
+              Effect.orElseSucceed(() => ({ entries: [], nextCursor: null, truncated: false })),
+            );
+          const prefix = input.directoryPath === "" ? "" : `${input.directoryPath}/`;
+          const entries: Array<ProjectEntry> = [];
+          for (const entry of page.entries) {
+            if (entry.name === ".git") continue;
+            if (entry.kind !== "file" && entry.kind !== "directory") continue;
+            entries.push({ path: `${prefix}${entry.name}`, kind: entry.kind });
+          }
+          return { entries, truncated: page.truncated };
+        }
+        const paths = yield* confined.files.workspace
+          .searchPaths({ threadId: confined.threadId, limit: 25_000 })
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+        const dirs = new Set<string>();
+        const entries: Array<ProjectEntry> = [];
+        for (const filePath of paths) {
+          entries.push({ path: filePath, kind: "file" });
+          let slash = filePath.lastIndexOf("/");
+          while (slash > 0) {
+            const parent = filePath.slice(0, slash);
+            if (dirs.has(parent)) break;
+            dirs.add(parent);
+            entries.push({ path: parent, kind: "directory" });
+            slash = filePath.lastIndexOf("/", slash - 1);
+          }
+        }
+        entries.sort((left, right) => left.path.localeCompare(right.path));
+        return { entries, truncated: paths.length >= 25_000 };
+      }
       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
       if (isInsideConfinedWorktree(normalizedCwd)) return { entries: [], truncated: false };
       if (input.directoryPath !== undefined) {

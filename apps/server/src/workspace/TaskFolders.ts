@@ -54,6 +54,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -526,10 +527,17 @@ const make = Effect.gen(function* () {
       new TaskFolderError({ operation, detail: `${prefix}: ${failureDetail(cause)}`, cause });
 
   // A project that lays its own thread folder out says so in its `noli.json`.
+  // Never read noli.json from a confined container worktree; host project root only.
   const projectFile = (projectRoot: string) =>
-    fileSystem.readFileString(path.join(projectRoot, NOLI_PROJECT_FILE_NAME)).pipe(
-      Effect.map(parseNoliProjectFile),
-      Effect.orElseSucceed(() => null),
+    Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(projectRoot)).pipe(
+      Effect.flatMap((confined) =>
+        confined !== null
+          ? Effect.succeed(null)
+          : fileSystem.readFileString(path.join(projectRoot, NOLI_PROJECT_FILE_NAME)).pipe(
+              Effect.map(parseNoliProjectFile),
+              Effect.orElseSucceed(() => null),
+            ),
+      ),
     );
   const worktreeLayout = (projectRoot: string) =>
     projectFile(projectRoot).pipe(Effect.map((config) => config?.worktreeLayout ?? null));

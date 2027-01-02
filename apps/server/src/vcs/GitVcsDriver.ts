@@ -73,6 +73,13 @@ import { releaseIndexLock } from "./gitIndexLock.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import type { PreparedCheckout } from "./worktreeCheckoutCache.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
+import * as ContainerGitAuthz from "../containers/ContainerGitAuthz.ts";
+import * as ContainerInspector from "../containers/ContainerInspector.ts";
+import * as ContainerRuntime from "../containers/ContainerRuntime.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
+import * as ContainerVcsDriver from "../containers/ContainerVcsDriver.ts";
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -4143,14 +4150,50 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   };
 });
 
+const resolveOptionalContainerVcsDeps = Effect.gen(function* () {
+  const [workspaces, inspector, gitAuthz, runtime, store, files, spawner] = yield* Effect.all([
+    Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces),
+    Effect.serviceOption(ContainerInspector.ContainerInspector),
+    Effect.serviceOption(ContainerGitAuthz.ContainerGitAuthz),
+    Effect.serviceOption(ContainerRuntime.ContainerRuntime),
+    Effect.serviceOption(ContainerStore.ContainerStore),
+    Effect.serviceOption(ContainerFiles.ContainerFiles),
+    Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner),
+  ]);
+  if (
+    Option.isSome(workspaces) &&
+    Option.isSome(inspector) &&
+    Option.isSome(gitAuthz) &&
+    Option.isSome(runtime) &&
+    Option.isSome(store)
+  ) {
+    return {
+      workspaces: workspaces.value,
+      inspector: inspector.value,
+      gitAuthz: gitAuthz.value,
+      runtime: runtime.value,
+      store: store.value,
+      files: Option.getOrUndefined(files),
+      spawner: Option.getOrUndefined(spawner),
+    } satisfies ContainerVcsDriver.ContainerVcsDeps;
+  }
+  return null;
+});
+
 export const makeVcsDriver = Effect.gen(function* () {
   const driver = yield* makeVcsDriverShape();
-  return VcsDriver.VcsDriver.of(driver);
+  const containerDeps = yield* resolveOptionalContainerVcsDeps;
+  return VcsDriver.VcsDriver.of(
+    containerDeps === null ? driver : ContainerVcsDriver.wrapVcsDriver(driver, containerDeps),
+  );
 });
 
 export const make = Effect.gen(function* () {
   const git = yield* makeGitVcsDriverCore();
-  return GitVcsDriver.of(git);
+  const containerDeps = yield* resolveOptionalContainerVcsDeps;
+  return GitVcsDriver.of(
+    containerDeps === null ? git : ContainerVcsDriver.wrapGitVcsDriver(git, containerDeps),
+  );
 });
 
 export const layerVcs = Layer.effect(VcsDriver.VcsDriver, makeVcsDriver);

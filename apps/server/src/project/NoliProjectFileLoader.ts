@@ -9,6 +9,8 @@ import * as Schema from "effect/Schema";
 import { NOLI_PROJECT_FILE_NAME, type NoliProjectFile } from "@noli/contracts/noliProjectFile";
 import { NoliProjectFileFromJson } from "@noli/shared/noliProjectFile";
 
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+
 const decodeNoliProjectFileJson = Schema.decodeEffect(NoliProjectFileFromJson);
 
 export class NoliProjectFileLoadError extends Schema.TaggedError<NoliProjectFileLoadError>()(
@@ -47,10 +49,21 @@ const logNoliProjectFileLoadError = (error: NoliProjectFileLoadError) =>
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
 
   const load: NoliProjectFileLoader["Service"]["load"] = Effect.fn("NoliProjectFileLoader.load")(
     function* (workspaceRoot) {
-      const filePath = path.join(workspaceRoot, NOLI_PROJECT_FILE_NAME);
+      let effectiveRoot = workspaceRoot;
+      const confined = yield* Effect.promise(() =>
+        ConfinedWorkspaces.matchConfinedPathAsync(workspaceRoot),
+      );
+      if (confined !== null) {
+        if (Option.isNone(confinedWorkspaces)) return Option.none<NoliProjectFile>();
+        const hostRoot = yield* confinedWorkspaces.value.hostProjectRootFor(workspaceRoot);
+        if (hostRoot === null) return Option.none<NoliProjectFile>();
+        effectiveRoot = hostRoot;
+      }
+      const filePath = path.join(effectiveRoot, NOLI_PROJECT_FILE_NAME);
       const raw = yield* fileSystem.readFileString(filePath).pipe(
         Effect.asSome,
         Effect.catchTags({

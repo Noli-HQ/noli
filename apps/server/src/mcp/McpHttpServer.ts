@@ -109,6 +109,8 @@ import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { IssuesToolkit } from "./toolkits/issues/tools.ts";
+import * as ContainersHandlers from "./toolkits/containers/handlers.ts";
+import { ContainersToolkit } from "./toolkits/containers/tools.ts";
 import * as DeviceHandlers from "./toolkits/device/handlers.ts";
 import * as DockerHandlers from "./toolkits/docker/handlers.ts";
 import { DockerToolkit } from "./toolkits/docker/tools.ts";
@@ -1523,6 +1525,10 @@ export const layerDeviceToolkit = Layer.mergeAll(
 );
 
 export const layerDockerToolkit = toolkitRegistration(DockerToolkit, DockerHandlers.layer);
+export const layerContainersToolkit = toolkitRegistration(
+  ContainersToolkit,
+  ContainersHandlers.layer,
+);
 
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`
@@ -1569,6 +1575,7 @@ export const layerTools = Layer.mergeAll(
   layerIssuesToolkit,
   layerDeviceToolkit,
   layerDockerToolkit,
+  layerContainersToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
 );

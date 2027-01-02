@@ -336,7 +336,9 @@ const layerResourceDiagnostics = Layer.mergeAll(
 // NodeServices and NodeHttpServer each output Node's own spawner and file system, so each is
 // followed by these.
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
-const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
+const layerFileSystem = NoliServerLayers.layerContainerGuardedFileSystem.pipe(
+  Layer.provide(AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer))),
+);
 
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
@@ -408,22 +410,6 @@ const layerContainerStore = NoliServerLayers.layerContainerStore.pipe(
 // Below the terminals and provider hydration: their agents and terminals reach a thread's Docker
 // socket through it. What it reads from above them comes from the same, memoized, layers.
 const layerDocker = DockerService.layer.pipe(
-  Layer.provide(layerContainerStore),
-  Layer.provide(
-    Layer.mergeAll(
-      RuntimeLayer.layerEventSink,
-      IdAllocator.layer,
-      ProjectionStoreV2.layer,
-      ProjectStore.layer,
-    ),
-  ),
-  Layer.provide(Layer.merge(layerServerSettings, layerPersistence)),
-);
-
-// Container services receive DockerEngine from layerDocker plus the same memoized ContainerStore,
-// EventSinkV2, IdAllocator, ProjectionStoreV2, ProjectStore, and ServerSettingsService layers.
-const layerContainers = NoliServerLayers.layerContainers.pipe(
-  Layer.provide(layerDocker),
   Layer.provide(layerContainerStore),
   Layer.provide(
     Layer.mergeAll(
@@ -609,6 +595,23 @@ const layerServerEnvironment = ServerEnvironment.layer.pipe(
   Layer.provide(layerServerSettings),
 );
 
+// Container services receive DockerEngine, ServerEnvironmentIdentity (for codes.noli.environment
+// labels), and the memoized store/orchestration/settings layers.
+const layerContainers = NoliServerLayers.layerContainers.pipe(
+  Layer.provide(layerDocker),
+  Layer.provide(layerContainerStore),
+  Layer.provide(layerServerEnvironment),
+  Layer.provide(
+    Layer.mergeAll(
+      RuntimeLayer.layerEventSink,
+      IdAllocator.layer,
+      ProjectionStoreV2.layer,
+      ProjectStore.layer,
+    ),
+  ),
+  Layer.provide(Layer.merge(layerServerSettings, layerPersistence)),
+);
+
 const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(layerPersistence),
   Layer.provide(layerServerEnvironment),
@@ -773,50 +776,54 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       );
     }),
   ),
-).pipe(
-  Layer.provideMerge(layerOrchestrationApplication),
-  // One hub, which the feeders above and the workflow store inside the runtime publish to.
-  Layer.provideMerge(MilestoneHub.layer),
-  Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
-  Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
-  // Settlement registers queued settle scripts in PendingSettleScripts; storage cleanup reads them.
-  Layer.provideMerge(
-    Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer),
-  ),
-  Layer.provideMerge(SecretCheck.layer),
-  Layer.provideMerge(SecretResolver.layer),
-  // Above the settings it writes when a theme is applied.
-  Layer.provideMerge(EnvironmentTheme.layer),
-  Layer.provideMerge(layerServerSettings),
-  Layer.provideMerge(layerSourceControlProviderRegistry),
-  Layer.provideMerge(layerGit),
-  Layer.provideMerge(layerVcs),
-  Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
-  Layer.provideMerge(HistoryReads.layer.pipe(Layer.provideMerge(layerPersistence))),
-  Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
-  Layer.provideMerge(ProviderRegistry.layer),
-  Layer.provideMerge(
-    ProviderInstanceRegistryHydration.layer.pipe(
-      Layer.provide(SqlitePersistence.layerConfig),
-      Layer.provide(layerNativeTelemetry),
-      Layer.provideMerge(layerContainers),
-      Layer.provideMerge(layerDocker),
+)
+  .pipe(
+    Layer.provideMerge(layerOrchestrationApplication),
+    // One hub, which the feeders above and the workflow store inside the runtime publish to.
+    Layer.provideMerge(MilestoneHub.layer),
+    Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
+    Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
+    // Settlement registers queued settle scripts in PendingSettleScripts; storage cleanup reads them.
+    Layer.provideMerge(
+      Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer),
     ),
-  ),
-  // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
-  // reference, so the runtime layer shares it. Forge reach sits below hydration and the
-  // terminals too: both lay a session's forge account over its environment.
-  Layer.provideMerge(Layer.merge(ProviderInstallationGate.layer, ForgeAgentReach.layer)),
-  // Provider hydration builds the Claude runner, which reports agents to the same scanner the
-  // terminal and preview layers share.
-  Layer.provideMerge(layerPortScanner),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      AntigravityInstallation.AntigravityInstallation.layer,
-      CodexInstallation.CodexInstallation.layer,
+    Layer.provideMerge(SecretCheck.layer),
+    Layer.provideMerge(SecretResolver.layer),
+    // Above the settings it writes when a theme is applied.
+    Layer.provideMerge(EnvironmentTheme.layer),
+    Layer.provideMerge(layerServerSettings),
+    Layer.provideMerge(layerSourceControlProviderRegistry),
+    Layer.provideMerge(layerGit),
+    Layer.provideMerge(layerVcs),
+    Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
+    Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
+    Layer.provideMerge(HistoryReads.layer.pipe(Layer.provideMerge(layerPersistence))),
+    Layer.provideMerge(Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer)),
+    Layer.provideMerge(ProviderRegistry.layer),
+    Layer.provideMerge(
+      ProviderInstanceRegistryHydration.layer.pipe(
+        Layer.provide(SqlitePersistence.layerConfig),
+        Layer.provide(layerNativeTelemetry),
+        Layer.provideMerge(layerContainers),
+        Layer.provideMerge(layerDocker),
+      ),
     ),
-  ),
-);
+    // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
+    // reference, so the runtime layer shares it. Forge reach sits below hydration and the
+    // terminals too: both lay a session's forge account over its environment.
+    Layer.provideMerge(Layer.merge(ProviderInstallationGate.layer, ForgeAgentReach.layer)),
+    // Provider hydration builds the Claude runner, which reports agents to the same scanner the
+    // terminal and preview layers share.
+    Layer.provideMerge(layerPortScanner),
+  )
+  .pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        AntigravityInstallation.AntigravityInstallation.layer,
+        CodexInstallation.CodexInstallation.layer,
+      ),
+    ),
+  );
 
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(layerPtyAdapter),
@@ -850,6 +857,9 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   NoliServerLayers.provideFleetAndMesh,
   Layer.provideMerge(layerAuth),
   Layer.provideMerge(Layer.merge(AssetSigner.layer, WorkspacePreviewRevisions.layer)),
+  // Provide the single memoized container layer below VCS, Terminal, Workspace, Assets, and
+  // Hydration (and above ForgeGitCredentials so ContainerGitCredentials inherits host helpers).
+  Layer.provideMerge(layerContainers),
   NoliServerLayers.provideAccountsAndForge(Layer.merge(layerServerSettings, layerPersistence)),
   Layer.provideMerge(ServerSecretStore.layer),
   NoliServerLayers.provideManagedToolStore,
@@ -864,7 +874,6 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(ThreadThroughput.layer),
   Layer.provideMerge(layerResourceDiagnostics),
   Layer.provideMerge(TraceDiagnostics.layer),
-  Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
   Layer.provideMerge(layerExternalLauncher),
   Layer.provideMerge(ServerLifecycleEvents.layer),
   Layer.provideMerge(

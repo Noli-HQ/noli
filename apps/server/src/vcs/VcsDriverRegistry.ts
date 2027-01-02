@@ -17,6 +17,7 @@ import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { isInsideConfinedWorktreeAsync } from "../containers/ContainerSpawnGuard.ts";
 
 const DETECTION_CACHE_CAPACITY = 2_048;
 // Cached hits still stat disk, so the TTL bounds only undetectable changes.
@@ -160,6 +161,11 @@ const make = Effect.gen(function* () {
 
   const detect: VcsDriverRegistry["Service"]["detect"] = Effect.fn("VcsDriverRegistry.detect")(
     function* (input) {
+      // Server v2 §6.2: skip host disk probes for confined container folders (would miss cache & touch worktree).
+      if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(input.cwd))) {
+        const driver = yield* get("git");
+        return yield* detectWithDriver("git", driver, input.cwd);
+      }
       const requestedKind = yield* projectConfig.resolveKind(input);
       const kind = normalizeDetectionKind(requestedKind);
       // Submit must never join a speculative probe, which can be cancelled at any time.

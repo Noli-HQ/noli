@@ -3,6 +3,8 @@ import { ProjectId, RuntimeRequestId, ThreadId } from "@noli/contracts/baseSchem
 import type { OrchestrationV2ThreadShell } from "@noli/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import type * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
@@ -481,4 +483,61 @@ describe("worktreeUsedByOtherThread", () => {
     const archivedParent = sibling("archived-parent", { archivedAt: at(-1) });
     expect(used([childOf(archivedParent.id)], [archivedParent])).toBe(false);
   });
+});
+
+describe("runConfinedSettlementCleanup", () => {
+  it.effect(
+    "closes only a settling subagent's terminals without running the parent settle script or stopping the parent container",
+    () =>
+      Effect.gen(function* () {
+        const parentId = ThreadId.make("parent-container-thread");
+        const subagentId = ThreadId.make("subagent-thread");
+        const projectId = ProjectId.make("project-1");
+        const closedTerminals: Array<string> = [];
+        const settleScriptsRun: Array<string> = [];
+        const stoppedContainers: Array<string> = [];
+
+        const deps = {
+          projectId,
+          worktreePath: "/tmp/wt/parent",
+          terminals: {
+            closeOnSettle: ({ threadId }: { readonly threadId: string }) =>
+              Effect.sync(() => {
+                closedTerminals.push(threadId);
+              }),
+          },
+          containerStore: Option.some({
+            get: () => Effect.succeed({ actualState: "running" } as never),
+          }),
+          containerReconciler: Option.some({
+            stopForSettle: (tid: ThreadId) =>
+              Effect.sync(() => {
+                stoppedContainers.push(tid);
+              }),
+          }),
+          runSettleScript: ({ threadId }: { readonly threadId: ThreadId }) =>
+            Effect.sync(() => {
+              settleScriptsRun.push(threadId);
+            }),
+        };
+
+        yield* ThreadSettlementService.runConfinedSettlementCleanup({
+          ...deps,
+          threadId: subagentId,
+          resolvedTarget: { target: "container", ownerThreadId: parentId },
+        });
+        expect(closedTerminals).toEqual([subagentId]);
+        expect(settleScriptsRun).toEqual([]);
+        expect(stoppedContainers).toEqual([]);
+
+        yield* ThreadSettlementService.runConfinedSettlementCleanup({
+          ...deps,
+          threadId: parentId,
+          resolvedTarget: { target: "container", ownerThreadId: parentId },
+        });
+        expect(closedTerminals).toEqual([subagentId, parentId]);
+        expect(settleScriptsRun).toEqual([parentId]);
+        expect(stoppedContainers).toEqual([parentId]);
+      }),
+  );
 });

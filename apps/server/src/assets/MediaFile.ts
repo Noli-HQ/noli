@@ -12,6 +12,9 @@ import {
   type ImageDimensions,
 } from "@noli/shared/imageDimensions";
 
+import { assertHostPathAllowed } from "../containers/confinedFileSystem.ts";
+import { matchConfinedPathAsync } from "../containers/ConfinedWorkspaces.ts";
+
 class MediaFileOpenError extends Schema.TaggedError<MediaFileOpenError>()("MediaFileOpenError", {
   path: Schema.String,
   cause: Schema.Defect(),
@@ -51,12 +54,18 @@ const realpathLikeFileSystem = (filePath: string) =>
 
 /** Null when the path cannot be resolved. */
 export const realPathWithoutNativeResolver = (filePath: string) =>
-  Effect.promise(() => realpathLikeFileSystem(filePath).catch(() => null));
+  Effect.promise(async () => {
+    if ((await matchConfinedPathAsync(filePath)) !== null) return null;
+    return realpathLikeFileSystem(filePath).catch(() => null);
+  });
 
 export const openMediaFile = Effect.fn("openMediaFile")(function* (
   filePath: string,
   identity?: { readonly device: string; readonly inode: string },
 ) {
+  yield* assertHostPathAllowed("openMediaFile", filePath).pipe(
+    Effect.mapError((cause) => new MediaFileOpenError({ path: filePath, cause })),
+  );
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async () => {
@@ -108,9 +117,10 @@ export const mediaFileRevision = (info: NodeFS.BigIntStats) =>
 
 /** Follows links, as serving the path does. Null when nothing can be read there. */
 export const readFileRevision = (filePath: string) =>
-  Effect.promise(() =>
-    NodeFSP.stat(filePath, { bigint: true }).then(mediaFileRevision, () => null),
-  );
+  Effect.promise(async () => {
+    if ((await matchConfinedPathAsync(filePath)) !== null) return null;
+    return NodeFSP.stat(filePath, { bigint: true }).then(mediaFileRevision, () => null);
+  });
 
 const readMediaFileHeader = (filePath: string, file: OpenMediaFile, byteCount: number) =>
   Effect.tryPromise({

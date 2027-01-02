@@ -9,8 +9,14 @@ import * as Effect from "effect/Effect";
 /** Propagated over Mesh peer links so a confined agent can never escape confinement on a peer. */
 export const CONTAINER_CONFINEMENT_HEADER = "noli-confinement";
 
+/** Tools that exist ONLY for confined container threads; hidden from Host threads and outside clients (§11.2). */
+export const CONTAINER_ONLY_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "container_request_site",
+  "container_request_folder",
+]);
+
 /**
- * Default-deny M1 MCP tool allowlist for confined container threads.
+ * Default-deny MCP tool allowlist for confined container threads.
  * Cross-thread/project listing and search, Docker, project mutations, MCP config, host scripts,
  * scheduled tasks, workflows, previews, devices, attachments, secret requests, forge, and thread
  * launch are all refused even when the thread runs in `full-access` mode.
@@ -28,6 +34,8 @@ export const CONTAINER_M1_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
   "noli_model_roles",
   "orchestrator_capabilities",
   "noli_theme_read",
+  "container_request_site",
+  "container_request_folder",
 ]);
 
 /**
@@ -45,7 +53,10 @@ export const CONTAINER_SELF_THREAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
 export const isMcpToolAllowedForConfinement = (
   confinement: ContainerConfinement | undefined,
   toolName: string,
-): boolean => confinement !== "container" || CONTAINER_M1_ALLOWED_MCP_TOOLS.has(toolName);
+): boolean =>
+  confinement === "container"
+    ? CONTAINER_M1_ALLOWED_MCP_TOOLS.has(toolName)
+    : !CONTAINER_ONLY_MCP_TOOLS.has(toolName);
 
 export const assertMcpToolAllowedForConfinement = (
   confinement: ContainerConfinement | undefined,
@@ -56,7 +67,10 @@ export const assertMcpToolAllowedForConfinement = (
     : Effect.fail(
         new OrchestratorMcpFailure({
           code: "capability_denied",
-          message: `Tool ${toolName} is not permitted for confined container threads.`,
+          message:
+            confinement === "container"
+              ? `Tool ${toolName} is not permitted for confined container threads.`
+              : `Tool ${toolName} is only available inside confined container threads.`,
         }),
       );
 

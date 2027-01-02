@@ -18,6 +18,25 @@ const MAX_SOCKET_PATH_BYTES = 100;
 export const containerThreadSlug = (threadId: string): string =>
   NodeCrypto.createHash("sha256").update(threadId, "utf8").digest("hex").slice(0, 24);
 
+export const overlaysRootDir = (stateDir: string): string => NodePath.join(stateDir, "overlays");
+
+export const overlaysDirFor = (stateDir: string, threadId: string): string =>
+  NodePath.join(overlaysRootDir(stateDir), containerThreadSlug(threadId));
+
+export const overlaySnapshotDirFor = (stateDir: string, threadId: string, digest: string): string =>
+  NodePath.join(overlaysDirFor(stateDir, threadId), digest);
+
+export const inputsRootDir = (stateDir: string): string => NodePath.join(stateDir, "inputs");
+
+export const inputsDirFor = (stateDir: string, threadId: string): string =>
+  NodePath.join(inputsRootDir(stateDir), containerThreadSlug(threadId));
+
+export const transcriptMirrorsRootDir = (stateDir: string): string =>
+  NodePath.join(stateDir, "transcripts");
+
+export const transcriptMirrorsDirFor = (stateDir: string, threadId: string): string =>
+  NodePath.join(transcriptMirrorsRootDir(stateDir), containerThreadSlug(threadId));
+
 export class ContainerPaths extends Context.Service<
   ContainerPaths,
   {
@@ -91,6 +110,9 @@ const make = Effect.gen(function* () {
     paths.caRootDir,
     paths.gitPointersDir,
     paths.identitiesDir,
+    overlaysRootDir(paths.stateDir),
+    inputsRootDir(paths.stateDir),
+    transcriptMirrorsRootDir(paths.stateDir),
     NodePath.dirname(paths.controlSocketPath),
   ]) {
     yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });

@@ -29,6 +29,61 @@ import { setConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
 
 export type ContainerRuntimeResourceKind = "container" | "volume" | "image";
 
+export const CONTAINER_BLOCKED_HITS_CAP = 200;
+
+export interface ContainerRuntimeMeta {
+  readonly threadId: ThreadId;
+  readonly claudeVolume: string | null;
+  readonly codexVolume: string | null;
+  readonly volumeLayout: number;
+  readonly gitdirSeededAt: string | null;
+  readonly threadBranch: string | null;
+  readonly overlayDesired: string | null;
+  readonly overlayMounted: string | null;
+  readonly clearHomePending: boolean;
+  readonly blockedOverflow: number;
+}
+
+export interface ContainerBlockedHitRow {
+  readonly threadId: ThreadId;
+  readonly host: string;
+  readonly port: number;
+  readonly reason: string;
+  readonly count: number;
+  readonly lastSeenAt: string;
+}
+
+export interface ContainerBlockedHitInput {
+  readonly host: string;
+  readonly port: number;
+  readonly reason: string;
+  readonly countDelta: number;
+  readonly lastSeenAt: string;
+}
+
+export interface ContainerBlockedHitsPage {
+  readonly rows: ReadonlyArray<ContainerBlockedHitRow>;
+  readonly total: number;
+  readonly overflow: number;
+  readonly nextCursor: string | null;
+}
+
+export type ContainerApprovalStatus = "pending" | "approved" | "declined" | "cancelled" | "expired";
+
+export interface ContainerApprovalRow {
+  readonly requestId: string;
+  readonly threadId: ThreadId;
+  readonly kind: "site" | "folder";
+  readonly target: string;
+  readonly requestedMode: ContainerGrantMode | null;
+  readonly detailJson: string;
+  readonly status: ContainerApprovalStatus;
+  readonly answer: string | null;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly settledAt: string | null;
+}
+
 export interface ContainerRuntimeResourceRow {
   readonly engineId: string;
   readonly kind: ContainerRuntimeResourceKind;
@@ -65,6 +120,15 @@ interface ThreadContainerRow {
   readonly wait_stage?: string | null;
   readonly wait_run_id?: string | null;
   readonly wait_generation?: number | null;
+  readonly claude_volume?: string | null;
+  readonly codex_volume?: string | null;
+  readonly volume_layout?: number | null;
+  readonly gitdir_seeded_at?: string | null;
+  readonly thread_branch?: string | null;
+  readonly overlay_desired?: string | null;
+  readonly overlay_mounted?: string | null;
+  readonly clear_home_pending?: number | null;
+  readonly blocked_overflow?: number | null;
   readonly desired_state: string;
   readonly actual_state: string;
   readonly taint_reason: string | null;
@@ -104,6 +168,92 @@ interface ContainerOperationSqlRow {
   readonly error: string | null;
   readonly updated_at: string;
 }
+
+interface ContainerBlockedHitSqlRow {
+  readonly thread_id: string;
+  readonly host: string;
+  readonly port: number;
+  readonly reason: string;
+  readonly hit_count: number;
+  readonly last_seen_at: string;
+}
+
+interface ContainerApprovalSqlRow {
+  readonly request_id: string;
+  readonly thread_id: string;
+  readonly kind: string;
+  readonly target: string;
+  readonly requested_mode: string | null;
+  readonly detail_json: string;
+  readonly status: string;
+  readonly answer: string | null;
+  readonly created_at: string;
+  readonly expires_at: string;
+  readonly settled_at: string | null;
+}
+
+const decodeRuntimeMeta = (row: ThreadContainerRow): ContainerRuntimeMeta => ({
+  threadId: row.thread_id as ThreadId,
+  claudeVolume: row.claude_volume ?? null,
+  codexVolume: row.codex_volume ?? null,
+  volumeLayout: row.volume_layout ?? 0,
+  gitdirSeededAt: row.gitdir_seeded_at ?? null,
+  threadBranch: row.thread_branch ?? null,
+  overlayDesired: row.overlay_desired ?? null,
+  overlayMounted: row.overlay_mounted ?? null,
+  clearHomePending: (row.clear_home_pending ?? 0) === 1,
+  blockedOverflow: row.blocked_overflow ?? 0,
+});
+
+const decodeBlockedHit = (row: ContainerBlockedHitSqlRow): ContainerBlockedHitRow => ({
+  threadId: row.thread_id as ThreadId,
+  host: row.host,
+  port: row.port,
+  reason: row.reason,
+  count: row.hit_count,
+  lastSeenAt: row.last_seen_at,
+});
+
+const decodeApproval = (row: ContainerApprovalSqlRow): ContainerApprovalRow => ({
+  requestId: row.request_id,
+  threadId: row.thread_id as ThreadId,
+  kind: row.kind as "site" | "folder",
+  target: row.target,
+  requestedMode: row.requested_mode as ContainerGrantMode | null,
+  detailJson: row.detail_json,
+  status: row.status as ContainerApprovalStatus,
+  answer: row.answer,
+  createdAt: row.created_at,
+  expiresAt: row.expires_at,
+  settledAt: row.settled_at,
+});
+
+const encodeBlockedCursor = (row: ContainerBlockedHitRow): string =>
+  Buffer.from(JSON.stringify({ t: row.lastSeenAt, h: row.host, p: row.port }), "utf8").toString(
+    "base64url",
+  );
+
+const decodeBlockedCursor = (
+  raw: string,
+): { readonly t: string; readonly h: string; readonly p: number } | null => {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    if (
+      typeof parsed.t === "string" &&
+      typeof parsed.h === "string" &&
+      typeof parsed.p === "number" &&
+      Number.isInteger(parsed.p)
+    ) {
+      return { t: parsed.t, h: parsed.h, p: parsed.p };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
 
 const decodeOperation = (row: ContainerOperationSqlRow): ContainerOperationRecord => ({
   commandId: row.command_id as CommandId,
@@ -204,6 +354,15 @@ export interface ContainerStatePatch {
   readonly waitStage?: "container" | "setup" | "turn" | "resume" | null | undefined;
   readonly waitRunId?: string | null | undefined;
   readonly waitGeneration?: number | null | undefined;
+  readonly claudeVolume?: string | null | undefined;
+  readonly codexVolume?: string | null | undefined;
+  readonly volumeLayout?: number | undefined;
+  readonly gitdirSeededAt?: string | null | undefined;
+  readonly threadBranch?: string | null | undefined;
+  readonly overlayDesired?: string | null | undefined;
+  readonly overlayMounted?: string | null | undefined;
+  readonly clearHomePending?: boolean | undefined;
+  readonly blockedOverflow?: number | undefined;
   readonly actualState?: ContainerActualState | undefined;
   readonly taintReason?: ContainerTaintReason | null | undefined;
   readonly lastError?: string | null | undefined;
@@ -314,6 +473,71 @@ export class ContainerStore extends Context.Service<
       cutoffIso: string,
       maxSettled: number,
     ) => Effect.Effect<ReadonlyArray<ContainerOperationRecord>>;
+    /** Server-internal M2-A runtime metadata (per-harness volumes, overlay digests, git seeding). */
+    readonly getRuntimeMeta: (threadId: ThreadId) => Effect.Effect<ContainerRuntimeMeta | null>;
+    /** Persists blocked egress hit deltas capped at 200 rows per thread plus overflow counter. */
+    readonly upsertBlockedHits: (input: {
+      readonly threadId: ThreadId;
+      readonly hits: ReadonlyArray<ContainerBlockedHitInput>;
+      readonly extraOverflow?: number | undefined;
+      readonly maxRows?: number | undefined;
+    }) => Effect.Effect<{ readonly total: number; readonly overflow: number }>;
+    readonly listBlockedHits: (input: {
+      readonly threadId: ThreadId;
+      readonly cursor: string | null;
+      readonly limit: number;
+    }) => Effect.Effect<ContainerBlockedHitsPage>;
+    /** Confirmed upstream Git push ownership (Addendum #6 / A1). */
+    readonly recordConfirmedPushRefs: (input: {
+      readonly threadId: ThreadId;
+      readonly repository: string;
+      readonly refs: ReadonlyArray<{ readonly refName: string; readonly oid: string }>;
+      readonly confirmedAt: string;
+    }) => Effect.Effect<void>;
+    readonly hasConfirmedPushRef: (input: {
+      readonly threadId: ThreadId;
+      readonly repository: string;
+      readonly refName: string;
+    }) => Effect.Effect<boolean>;
+    readonly deletePushedRefsForThread: (threadId: ThreadId) => Effect.Effect<void>;
+    /** Durable container site/folder approval store (Server v2 §11.2). */
+    readonly insertApproval: (row: ContainerApprovalRow) => Effect.Effect<void>;
+    readonly insertApprovalIfUnderCap: (input: {
+      readonly row: ContainerApprovalRow;
+      readonly maxPending: number;
+    }) => Effect.Effect<
+      | { readonly status: "inserted" }
+      | { readonly status: "duplicate"; readonly existingRequestId: string }
+      | { readonly status: "cap_reached" }
+    >;
+    readonly getApproval: (requestId: string) => Effect.Effect<ContainerApprovalRow | null>;
+    readonly listPendingApprovals: (
+      threadId: ThreadId,
+    ) => Effect.Effect<ReadonlyArray<ContainerApprovalRow>>;
+    readonly findPendingApprovalByTarget: (
+      threadId: ThreadId,
+      kind: "site" | "folder",
+      target: string,
+    ) => Effect.Effect<ContainerApprovalRow | null>;
+    readonly findRecentDeclinedApproval: (
+      threadId: ThreadId,
+      kind: "site" | "folder",
+      target: string,
+      sinceIso: string,
+    ) => Effect.Effect<ContainerApprovalRow | null>;
+    readonly settleApproval: (input: {
+      readonly requestId: string;
+      readonly status: Exclude<ContainerApprovalStatus, "pending">;
+      readonly answer?: string | null | undefined;
+      readonly settledAt: string;
+    }) => Effect.Effect<boolean>;
+    readonly cancelPendingApprovalsForThread: (
+      threadId: ThreadId,
+      cancelledAt: string,
+    ) => Effect.Effect<ReadonlyArray<ContainerApprovalRow>>;
+    readonly expirePendingApprovals: (
+      nowIso: string,
+    ) => Effect.Effect<ReadonlyArray<ContainerApprovalRow>>;
   }
 >()("noli/containers/ContainerStore") {}
 
@@ -492,6 +716,7 @@ const make = Effect.gen(function* () {
     const rows = yield* sql<ThreadContainerRow>`
       SELECT * FROM thread_containers
       WHERE desired_state != actual_state
+        OR (clear_home_pending = 1 AND actual_state != 'deleted')
       ORDER BY updated_at ASC
     `.pipe(Effect.orDie);
     return rows.map(decodeRecord);
@@ -867,6 +1092,36 @@ const make = Effect.gen(function* () {
             patch.waitGeneration !== undefined
               ? patch.waitGeneration
               : (row.wait_generation ?? null);
+          const claudeVolume =
+            patch.claudeVolume !== undefined ? patch.claudeVolume : (row.claude_volume ?? null);
+          const codexVolume =
+            patch.codexVolume !== undefined ? patch.codexVolume : (row.codex_volume ?? null);
+          const volumeLayout =
+            patch.volumeLayout !== undefined ? patch.volumeLayout : (row.volume_layout ?? 0);
+          const gitdirSeededAt =
+            patch.gitdirSeededAt !== undefined
+              ? patch.gitdirSeededAt
+              : (row.gitdir_seeded_at ?? null);
+          const threadBranch =
+            patch.threadBranch !== undefined ? patch.threadBranch : (row.thread_branch ?? null);
+          const overlayDesired =
+            patch.overlayDesired !== undefined
+              ? patch.overlayDesired
+              : (row.overlay_desired ?? null);
+          const overlayMounted =
+            patch.overlayMounted !== undefined
+              ? patch.overlayMounted
+              : (row.overlay_mounted ?? null);
+          const clearHomePendingInt =
+            patch.clearHomePending !== undefined
+              ? patch.clearHomePending
+                ? 1
+                : 0
+              : (row.clear_home_pending ?? 0);
+          const blockedOverflow =
+            patch.blockedOverflow !== undefined
+              ? patch.blockedOverflow
+              : (row.blocked_overflow ?? 0);
           const taintReason =
             patch.taintReason !== undefined ? patch.taintReason : row.taint_reason;
           const lastError = patch.lastError !== undefined ? patch.lastError : row.last_error;
@@ -893,6 +1148,15 @@ const make = Effect.gen(function* () {
                 wait_stage = ${waitStage},
                 wait_run_id = ${waitRunId},
                 wait_generation = ${waitGeneration},
+                claude_volume = ${claudeVolume},
+                codex_volume = ${codexVolume},
+                volume_layout = ${volumeLayout},
+                gitdir_seeded_at = ${gitdirSeededAt},
+                thread_branch = ${threadBranch},
+                overlay_desired = ${overlayDesired},
+                overlay_mounted = ${overlayMounted},
+                clear_home_pending = ${clearHomePendingInt},
+                blocked_overflow = ${blockedOverflow},
                 actual_state = ${actualState},
                 taint_reason = ${taintReason},
                 last_error = ${lastError},
@@ -1052,6 +1316,18 @@ const make = Effect.gen(function* () {
     yield* sql`
       DELETE FROM container_grants
       WHERE revoked_at IS NOT NULL AND revoked_at < ${cutoffIso}
+    `;
+    yield* sql`
+      DELETE FROM container_blocked_hits
+      WHERE last_seen_at < ${cutoffIso}
+    `;
+    yield* sql`
+      DELETE FROM container_approvals
+      WHERE settled_at IS NOT NULL AND settled_at < ${cutoffIso}
+    `;
+    yield* sql`
+      DELETE FROM container_pushed_refs
+      WHERE thread_id NOT IN (SELECT thread_id FROM thread_containers)
     `;
   }, Effect.orDie);
 
@@ -1304,6 +1580,336 @@ const make = Effect.gen(function* () {
     return rows.map(decodeOperation);
   });
 
+  const getRuntimeMeta = Effect.fn("ContainerStore.getRuntimeMeta")(function* (threadId: ThreadId) {
+    const rows = yield* sql<ThreadContainerRow>`
+      SELECT * FROM thread_containers WHERE thread_id = ${threadId} LIMIT 1
+    `.pipe(Effect.orDie);
+    return rows[0] === undefined ? null : decodeRuntimeMeta(rows[0]);
+  });
+
+  const upsertBlockedHits = Effect.fn("ContainerStore.upsertBlockedHits")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly hits: ReadonlyArray<ContainerBlockedHitInput>;
+    readonly extraOverflow?: number | undefined;
+    readonly maxRows?: number | undefined;
+  }) {
+    const maxRows = Math.max(1, input.maxRows ?? CONTAINER_BLOCKED_HITS_CAP);
+    const extraOverflow = Math.max(0, input.extraOverflow ?? 0);
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          for (const hit of input.hits) {
+            const delta = Math.max(0, hit.countDelta);
+            if (delta === 0) continue;
+            yield* sql`
+              INSERT INTO container_blocked_hits (
+                thread_id, host, port, reason, hit_count, last_seen_at
+              ) VALUES (
+                ${input.threadId}, ${hit.host}, ${hit.port}, ${hit.reason}, ${delta}, ${hit.lastSeenAt}
+              )
+              ON CONFLICT(thread_id, host, port) DO UPDATE SET
+                reason = excluded.reason,
+                hit_count = container_blocked_hits.hit_count + excluded.hit_count,
+                last_seen_at = CASE
+                  WHEN excluded.last_seen_at > container_blocked_hits.last_seen_at THEN excluded.last_seen_at
+                  ELSE container_blocked_hits.last_seen_at
+                END
+            `;
+          }
+
+          const countRows = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM container_blocked_hits
+            WHERE thread_id = ${input.threadId}
+          `;
+          let total = Number(countRows[0]?.count ?? 0);
+          let evicted = 0;
+          if (total > maxRows) {
+            evicted = total - maxRows;
+            yield* sql`
+              DELETE FROM container_blocked_hits
+              WHERE thread_id = ${input.threadId}
+                AND (host, port) IN (
+                  SELECT host, port
+                  FROM container_blocked_hits
+                  WHERE thread_id = ${input.threadId}
+                  ORDER BY last_seen_at ASC, host ASC, port ASC
+                  LIMIT ${evicted}
+                )
+            `;
+            total = maxRows;
+          }
+          const addOverflow = evicted + extraOverflow;
+          if (addOverflow > 0) {
+            yield* sql`
+              UPDATE thread_containers
+              SET blocked_overflow = blocked_overflow + ${addOverflow}
+              WHERE thread_id = ${input.threadId}
+            `;
+          }
+          const overflowRows = yield* sql<{ readonly blocked_overflow: number }>`
+            SELECT blocked_overflow FROM thread_containers WHERE thread_id = ${input.threadId} LIMIT 1
+          `;
+          return {
+            total,
+            overflow: Number(overflowRows[0]?.blocked_overflow ?? 0),
+          };
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
+
+  const listBlockedHits = Effect.fn("ContainerStore.listBlockedHits")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly cursor: string | null;
+    readonly limit: number;
+  }) {
+    const limit = Math.max(1, Math.min(CONTAINER_BLOCKED_HITS_CAP, input.limit));
+    const decodedCursor = input.cursor === null ? null : decodeBlockedCursor(input.cursor);
+    const rows =
+      decodedCursor === null
+        ? yield* sql<ContainerBlockedHitSqlRow>`
+            SELECT thread_id, host, port, reason, hit_count, last_seen_at
+            FROM container_blocked_hits
+            WHERE thread_id = ${input.threadId}
+            ORDER BY last_seen_at DESC, host ASC, port ASC
+            LIMIT ${limit + 1}
+          `.pipe(Effect.orDie)
+        : yield* sql<ContainerBlockedHitSqlRow>`
+            SELECT thread_id, host, port, reason, hit_count, last_seen_at
+            FROM container_blocked_hits
+            WHERE thread_id = ${input.threadId}
+              AND (
+                last_seen_at < ${decodedCursor.t}
+                OR (last_seen_at = ${decodedCursor.t} AND host > ${decodedCursor.h})
+                OR (last_seen_at = ${decodedCursor.t} AND host = ${decodedCursor.h} AND port > ${decodedCursor.p})
+              )
+            ORDER BY last_seen_at DESC, host ASC, port ASC
+            LIMIT ${limit + 1}
+          `.pipe(Effect.orDie);
+    const hasMore = rows.length > limit;
+    const pageRows = (hasMore ? rows.slice(0, limit) : rows).map(decodeBlockedHit);
+    const [countRows, overflowRows] = yield* Effect.all([
+      sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM container_blocked_hits WHERE thread_id = ${input.threadId}
+      `.pipe(Effect.orDie),
+      sql<{ readonly blocked_overflow: number }>`
+        SELECT blocked_overflow FROM thread_containers WHERE thread_id = ${input.threadId} LIMIT 1
+      `.pipe(Effect.orDie),
+    ]);
+    const last = pageRows.at(-1);
+    return {
+      rows: pageRows,
+      total: Number(countRows[0]?.count ?? 0),
+      overflow: Number(overflowRows[0]?.blocked_overflow ?? 0),
+      nextCursor: hasMore && last !== undefined ? encodeBlockedCursor(last) : null,
+    } satisfies ContainerBlockedHitsPage;
+  });
+
+  const recordConfirmedPushRefs = Effect.fn("ContainerStore.recordConfirmedPushRefs")(
+    function* (input: {
+      readonly threadId: ThreadId;
+      readonly repository: string;
+      readonly refs: ReadonlyArray<{ readonly refName: string; readonly oid: string }>;
+      readonly confirmedAt: string;
+    }) {
+      if (input.refs.length === 0) return;
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            for (const ref of input.refs) {
+              yield* sql`
+                INSERT INTO container_pushed_refs (
+                  thread_id, repository, ref_name, last_oid, confirmed_at
+                ) VALUES (
+                  ${input.threadId}, ${input.repository}, ${ref.refName}, ${ref.oid}, ${input.confirmedAt}
+                )
+                ON CONFLICT(thread_id, repository, ref_name) DO UPDATE SET
+                  last_oid = excluded.last_oid,
+                  confirmed_at = excluded.confirmed_at
+              `;
+            }
+          }),
+        )
+        .pipe(Effect.orDie);
+    },
+  );
+
+  const hasConfirmedPushRef = Effect.fn("ContainerStore.hasConfirmedPushRef")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly repository: string;
+    readonly refName: string;
+  }) {
+    const rows = yield* sql<{ readonly present: number }>`
+      SELECT 1 AS present
+      FROM container_pushed_refs
+      WHERE thread_id = ${input.threadId}
+        AND repository = ${input.repository}
+        AND ref_name = ${input.refName}
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    return rows.length > 0;
+  });
+
+  const deletePushedRefsForThread = Effect.fn("ContainerStore.deletePushedRefsForThread")(
+    function* (threadId: ThreadId) {
+      yield* sql`
+        DELETE FROM container_pushed_refs
+        WHERE thread_id = ${threadId}
+      `.pipe(Effect.orDie);
+    },
+  );
+
+  const insertApproval = Effect.fn("ContainerStore.insertApproval")(function* (
+    row: ContainerApprovalRow,
+  ) {
+    yield* sql`
+      INSERT INTO container_approvals (
+        request_id, thread_id, kind, target, requested_mode, detail_json,
+        status, answer, created_at, expires_at, settled_at
+      ) VALUES (
+        ${row.requestId}, ${row.threadId}, ${row.kind}, ${row.target}, ${row.requestedMode},
+        ${row.detailJson}, ${row.status}, ${row.answer}, ${row.createdAt}, ${row.expiresAt}, ${row.settledAt}
+      )
+    `.pipe(Effect.orDie);
+  });
+
+  const insertApprovalIfUnderCap = Effect.fn("ContainerStore.insertApprovalIfUnderCap")(
+    function* (input: { readonly row: ContainerApprovalRow; readonly maxPending: number }) {
+      const { row, maxPending } = input;
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const existing = yield* sql<{ readonly request_id: string }>`
+              SELECT request_id FROM container_approvals
+              WHERE thread_id = ${row.threadId}
+                AND kind = ${row.kind}
+                AND target = ${row.target}
+                AND status = 'pending'
+              LIMIT 1
+            `;
+            if (existing[0] !== undefined) {
+              return {
+                status: "duplicate" as const,
+                existingRequestId: existing[0].request_id,
+              };
+            }
+            const countRows = yield* sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count FROM container_approvals
+              WHERE thread_id = ${row.threadId} AND status = 'pending'
+            `;
+            if (Number(countRows[0]?.count ?? 0) >= maxPending) {
+              return { status: "cap_reached" as const };
+            }
+            yield* sql`
+              INSERT INTO container_approvals (
+                request_id, thread_id, kind, target, requested_mode, detail_json,
+                status, answer, created_at, expires_at, settled_at
+              ) VALUES (
+                ${row.requestId}, ${row.threadId}, ${row.kind}, ${row.target}, ${row.requestedMode},
+                ${row.detailJson}, ${row.status}, ${row.answer}, ${row.createdAt}, ${row.expiresAt}, ${row.settledAt}
+              )
+            `;
+            return { status: "inserted" as const };
+          }),
+        )
+        .pipe(Effect.orDie);
+    },
+  );
+
+  const getApproval = Effect.fn("ContainerStore.getApproval")(function* (requestId: string) {
+    const rows = yield* sql<ContainerApprovalSqlRow>`
+      SELECT * FROM container_approvals WHERE request_id = ${requestId} LIMIT 1
+    `.pipe(Effect.orDie);
+    return rows[0] === undefined ? null : decodeApproval(rows[0]);
+  });
+
+  const listPendingApprovals = Effect.fn("ContainerStore.listPendingApprovals")(function* (
+    threadId: ThreadId,
+  ) {
+    const rows = yield* sql<ContainerApprovalSqlRow>`
+      SELECT * FROM container_approvals
+      WHERE thread_id = ${threadId} AND status = 'pending'
+      ORDER BY created_at DESC
+    `.pipe(Effect.orDie);
+    return rows.map(decodeApproval);
+  });
+
+  const findPendingApprovalByTarget = Effect.fn("ContainerStore.findPendingApprovalByTarget")(
+    function* (threadId: ThreadId, kind: "site" | "folder", target: string) {
+      const rows = yield* sql<ContainerApprovalSqlRow>`
+        SELECT * FROM container_approvals
+        WHERE thread_id = ${threadId}
+          AND kind = ${kind}
+          AND target = ${target}
+          AND status = 'pending'
+        LIMIT 1
+      `.pipe(Effect.orDie);
+      return rows[0] === undefined ? null : decodeApproval(rows[0]);
+    },
+  );
+
+  const findRecentDeclinedApproval = Effect.fn("ContainerStore.findRecentDeclinedApproval")(
+    function* (threadId: ThreadId, kind: "site" | "folder", target: string, sinceIso: string) {
+      const rows = yield* sql<ContainerApprovalSqlRow>`
+        SELECT * FROM container_approvals
+        WHERE thread_id = ${threadId}
+          AND kind = ${kind}
+          AND target = ${target}
+          AND status = 'declined'
+          AND settled_at IS NOT NULL
+          AND settled_at >= ${sinceIso}
+        ORDER BY settled_at DESC
+        LIMIT 1
+      `.pipe(Effect.orDie);
+      return rows[0] === undefined ? null : decodeApproval(rows[0]);
+    },
+  );
+
+  const settleApproval = Effect.fn("ContainerStore.settleApproval")(function* (input: {
+    readonly requestId: string;
+    readonly status: Exclude<ContainerApprovalStatus, "pending">;
+    readonly answer?: string | null | undefined;
+    readonly settledAt: string;
+  }) {
+    const updated = yield* sql<{ readonly request_id: string }>`
+      UPDATE container_approvals
+      SET status = ${input.status},
+          answer = ${input.answer ?? null},
+          settled_at = ${input.settledAt}
+      WHERE request_id = ${input.requestId}
+        AND status = 'pending'
+      RETURNING request_id
+    `.pipe(Effect.orDie);
+    return updated.length > 0;
+  });
+
+  const cancelPendingApprovalsForThread = Effect.fn(
+    "ContainerStore.cancelPendingApprovalsForThread",
+  )(function* (threadId: ThreadId, cancelledAt: string) {
+    const rows = yield* sql<ContainerApprovalSqlRow>`
+      UPDATE container_approvals
+      SET status = 'cancelled',
+          settled_at = ${cancelledAt}
+      WHERE thread_id = ${threadId} AND status = 'pending'
+      RETURNING *
+    `.pipe(Effect.orDie);
+    return rows.map(decodeApproval);
+  });
+
+  const expirePendingApprovals = Effect.fn("ContainerStore.expirePendingApprovals")(function* (
+    nowIso: string,
+  ) {
+    const rows = yield* sql<ContainerApprovalSqlRow>`
+      UPDATE container_approvals
+      SET status = 'expired',
+          settled_at = ${nowIso}
+      WHERE status = 'pending' AND expires_at <= ${nowIso}
+      RETURNING *
+    `.pipe(Effect.orDie);
+    return rows.map(decodeApproval);
+  });
+
   return ContainerStore.of({
     get,
     isConfinedThread,
@@ -1338,6 +1944,21 @@ const make = Effect.gen(function* () {
     settleOperation,
     getOperation,
     listRecentOperations,
+    getRuntimeMeta,
+    upsertBlockedHits,
+    listBlockedHits,
+    recordConfirmedPushRefs,
+    hasConfirmedPushRef,
+    deletePushedRefsForThread,
+    insertApproval,
+    insertApprovalIfUnderCap,
+    getApproval,
+    listPendingApprovals,
+    findPendingApprovalByTarget,
+    findRecentDeclinedApproval,
+    settleApproval,
+    cancelPendingApprovalsForThread,
+    expirePendingApprovals,
   });
 });
 
@@ -1406,6 +2027,41 @@ export const layerEmpty = Layer.succeed(
     settleOperation: Effect.fn("ContainerStore.settleOperation")(() => Effect.void),
     getOperation: Effect.fn("ContainerStore.getOperation")(() => Effect.succeed(null)),
     listRecentOperations: Effect.fn("ContainerStore.listRecentOperations")(() =>
+      Effect.succeed([]),
+    ),
+    getRuntimeMeta: Effect.fn("ContainerStore.getRuntimeMeta")(() => Effect.succeed(null)),
+    upsertBlockedHits: Effect.fn("ContainerStore.upsertBlockedHits")(() =>
+      Effect.succeed({ total: 0, overflow: 0 }),
+    ),
+    listBlockedHits: Effect.fn("ContainerStore.listBlockedHits")(() =>
+      Effect.succeed({ rows: [], total: 0, overflow: 0, nextCursor: null }),
+    ),
+    recordConfirmedPushRefs: Effect.fn("ContainerStore.recordConfirmedPushRefs")(() => Effect.void),
+    hasConfirmedPushRef: Effect.fn("ContainerStore.hasConfirmedPushRef")(() =>
+      Effect.succeed(false),
+    ),
+    deletePushedRefsForThread: Effect.fn("ContainerStore.deletePushedRefsForThread")(
+      () => Effect.void,
+    ),
+    insertApproval: Effect.fn("ContainerStore.insertApproval")(() => Effect.void),
+    insertApprovalIfUnderCap: Effect.fn("ContainerStore.insertApprovalIfUnderCap")(() =>
+      Effect.succeed({ status: "inserted" as const }),
+    ),
+    getApproval: Effect.fn("ContainerStore.getApproval")(() => Effect.succeed(null)),
+    listPendingApprovals: Effect.fn("ContainerStore.listPendingApprovals")(() =>
+      Effect.succeed([]),
+    ),
+    findPendingApprovalByTarget: Effect.fn("ContainerStore.findPendingApprovalByTarget")(() =>
+      Effect.succeed(null),
+    ),
+    findRecentDeclinedApproval: Effect.fn("ContainerStore.findRecentDeclinedApproval")(() =>
+      Effect.succeed(null),
+    ),
+    settleApproval: Effect.fn("ContainerStore.settleApproval")(() => Effect.succeed(false)),
+    cancelPendingApprovalsForThread: Effect.fn("ContainerStore.cancelPendingApprovalsForThread")(
+      () => Effect.succeed([]),
+    ),
+    expirePendingApprovals: Effect.fn("ContainerStore.expirePendingApprovals")(() =>
       Effect.succeed([]),
     ),
   }),

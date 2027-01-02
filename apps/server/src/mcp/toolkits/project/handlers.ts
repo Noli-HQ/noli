@@ -15,6 +15,7 @@ import {
 import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@noli/contracts/project";
 import type { ServerProvider } from "@noli/contracts/server";
+import * as ConfinedWorkspaces from "../../../containers/ConfinedWorkspaces.ts";
 import { NOLI_PROJECT_FILE_NAME } from "@noli/contracts/noliProjectFile";
 import type { TaskFolderError } from "@noli/contracts/workspaceFolders";
 import type * as Tool from "effect/ai/Tool";
@@ -148,10 +149,22 @@ const projectWorktreePath = Effect.fn("mcp.assertProjectWorktree")(function* (
 const projectFileThreadEnvMode = Effect.fn("mcp.projectFileThreadEnvMode")(function* (
   workspaceRoot: string,
 ) {
+  let effectiveRoot: string | null = workspaceRoot;
+  if (
+    (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(workspaceRoot))) !== null
+  ) {
+    const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+    effectiveRoot = Option.isSome(confinedWorkspaces)
+      ? yield* confinedWorkspaces.value.hostProjectRootFor(workspaceRoot)
+      : null;
+  }
   const fileSystem = yield* FileSystem.FileSystem;
-  const contents = yield* fileSystem
-    .readFileString(`${workspaceRoot}/${NOLI_PROJECT_FILE_NAME}`)
-    .pipe(Effect.orElseSucceed(() => null));
+  const contents =
+    effectiveRoot === null
+      ? null
+      : yield* fileSystem
+          .readFileString(`${effectiveRoot}/${NOLI_PROJECT_FILE_NAME}`)
+          .pipe(Effect.orElseSucceed(() => null));
   return resolveProjectFileBackedSetting(
     "defaultThreadEnvMode",
     null,

@@ -294,6 +294,16 @@ export const hiddenWithoutForge = (): boolean => {
   return scope?.forge !== false;
 };
 
+/**
+ * `McpSchema.EnabledWhen` for container-only boundary request tools (`container_request_site`,
+ * `container_request_folder`). Hidden from Host threads and outside clients; handlers refuse them too.
+ */
+export const confinedThreadsOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.confinement === "container" && scope.thread !== undefined;
+};
+
 export type McpCapabilityError<C extends McpCapability> = C extends "preview"
   ? PreviewAutomationUnavailableError
   : McpCapabilityUnavailableError;

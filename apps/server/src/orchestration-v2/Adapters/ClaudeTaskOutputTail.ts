@@ -1,9 +1,13 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import * as Deferred from "effect/Deferred";
 import { directoryCandidateNames } from "@noli/shared/directoryEntries";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+
+import * as ContainerFiles from "../../containers/ContainerFiles.ts";
+import { containerTaskOutputRelPath } from "../../containers/ContainerTranscripts.ts";
 
 /** The SDK withholds stdout until tool results; tail task_started files for live output.
  * The private Claude layout can change; failures omit live output and retain the final result. */
@@ -128,3 +132,84 @@ export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(funct
     last = yield* pause;
   }
 });
+
+/**
+ * Container-aware variant of `tailClaudeTaskOutput` (Server v2 §8.2 & §8.3):
+ * tails Claude's foreground bash output from `/noli/home/.noli-tmp/claude-<containerUid>/...`
+ * over `ContainerFiles.taskOutput` using the container's numeric UID instead of the server's UID.
+ */
+export const tailContainerClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tailContainer")(
+  function* (input: {
+    readonly threadId: ThreadId;
+    readonly containerUid: number;
+    readonly sessionId: string;
+    readonly taskId: string;
+    readonly stop: Deferred.Deferred<void>;
+    readonly onChunk: (chunk: string) => Effect.Effect<void>;
+    readonly files: ContainerFiles.ContainerFiles["Service"];
+  }) {
+    const relativePathUnderTmp = containerTaskOutputRelPath({
+      containerUid: input.containerUid,
+      relativeSuffix: `-workspace/${input.sessionId}/tasks/${input.taskId}.output`,
+    });
+    const pause = Deferred.await(input.stop).pipe(
+      Effect.as(true),
+      Effect.timeoutOrElse({
+        duration: CLAUDE_TASK_OUTPUT_POLL_MS,
+        orElse: () => Effect.succeed(false),
+      }),
+    );
+
+    let decoder = new TextDecoder("utf-8", { fatal: false });
+    let offset = 0;
+    let expectedIno: number | undefined;
+    let located = false;
+    let locateAttempts = 0;
+    let last = yield* Deferred.isDone(input.stop);
+
+    while (true) {
+      const ev = yield* input.files.taskOutput
+        .tailOneShot({
+          threadId: input.threadId,
+          relativePathUnderTmp,
+          offset,
+          expectedIno,
+          maxBytes: MAX_READ_BYTES,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+
+      if (ev === null) {
+        if (!located) {
+          locateAttempts += 1;
+          if (locateAttempts >= MAX_LOCATE_ATTEMPTS || last) return;
+          last = yield* pause;
+          continue;
+        }
+      } else {
+        located = true;
+        if (ev.event === "reset") {
+          offset = 0;
+          expectedIno = ev.ino;
+          decoder = new TextDecoder("utf-8", { fatal: false });
+        } else if (ev.ino !== undefined) {
+          expectedIno = ev.ino;
+        }
+        if (ev.data_base64 && ev.data_base64.length > 0) {
+          const bytes = Buffer.from(ev.data_base64, "base64");
+          const text = decoder.decode(bytes, { stream: true });
+          if (text.length > 0) yield* input.onChunk(text);
+        }
+        if (ev.next_offset !== undefined) {
+          offset = ev.next_offset;
+        }
+      }
+
+      if (last) {
+        const rest = decoder.decode();
+        if (rest.length > 0) yield* input.onChunk(rest);
+        return;
+      }
+      last = yield* pause;
+    }
+  },
+);

@@ -2,9 +2,12 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import { readFileRevision } from "./MediaFile.ts";
 
 const MAX_TRACKED_DOCUMENTS = 64;
@@ -43,12 +46,36 @@ export class WorkspacePreviewRevisions extends Context.Service<
 
 const make = Effect.gen(function* () {
   const path = yield* Path.Path;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+  const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
   // Tracked files are forgotten on restart, so revisions from an earlier process must not match.
   const processId = yield* (yield* SecureRandom.SecureRandom).uuidV4();
   // Insertion order is recency: the least recently minted document is dropped first.
   const documents = new Map<string, DocumentState>();
   // One counter for all documents, so a document tracked again never repeats a revision.
   let versions = 0;
+
+  const readDocumentFileRevision = Effect.fnUntraced(function* (
+    workspaceRoot: string,
+    relativePath: string,
+  ) {
+    const confined = yield* Effect.promise(() =>
+      ConfinedWorkspaces.matchConfinedPathAsync(workspaceRoot),
+    );
+    if (confined === null) {
+      return yield* readFileRevision(path.join(workspaceRoot, relativePath));
+    }
+    if (Option.isNone(confinedWorkspaces) || Option.isNone(containerFiles)) {
+      return null;
+    }
+    const resolved = yield* confinedWorkspaces.value.resolvePath(workspaceRoot);
+    if (resolved.kind !== "container") return null;
+    const stat = yield* containerFiles.value.workspace
+      .stat(resolved.threadId, relativePath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (stat === null || !stat.exists) return null;
+    return `${stat.dev ?? 0}:${stat.ino ?? 0}:${stat.size ?? 0}:${stat.mtimeMs ?? 0}`;
+  });
 
   const documentKey = (document: PreviewDocument) =>
     JSON.stringify([document.workspaceRoot, document.entryRelativePath]);
@@ -94,7 +121,7 @@ const make = Effect.gen(function* () {
         const relativePaths = [...new Set([document.entryRelativePath, ...state.files.keys()])];
         const revisions = yield* Effect.forEach(
           relativePaths,
-          (relativePath) => readFileRevision(path.join(document.workspaceRoot, relativePath)),
+          (relativePath) => readDocumentFileRevision(document.workspaceRoot, relativePath),
           { concurrency: REVISION_READ_CONCURRENCY },
         );
         for (const [index, relativePath] of relativePaths.entries()) {
@@ -115,9 +142,7 @@ const make = Effect.gen(function* () {
     yield* state.comparing.withPermits(1)(
       Effect.gen(function* () {
         if (state.overflowed) return;
-        const fileRevision = yield* readFileRevision(
-          path.join(document.workspaceRoot, relativePath),
-        );
+        const fileRevision = yield* readDocumentFileRevision(document.workspaceRoot, relativePath);
         record(state, relativePath, fileRevision);
       }),
     );

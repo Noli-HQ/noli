@@ -76,7 +76,9 @@ import {
   scheduledResponseContext,
   withInlineContext,
 } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
+import { isMcpToolAllowedForConfinement } from "../../apps/server/src/containers/ContainerConfinementPolicy.ts";
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
+import { ContainersToolkit } from "../../apps/server/src/mcp/toolkits/containers/tools.ts";
 import { DeviceToolkit } from "../../apps/server/src/mcp/toolkits/device/tools.ts";
 import { DockerToolkit } from "../../apps/server/src/mcp/toolkits/docker/tools.ts";
 import { EnvironmentToolkit } from "../../apps/server/src/mcp/toolkits/environment/tools.ts";
@@ -383,6 +385,8 @@ export const McpToolUseCase = Schema.Struct({
     harness: Schema.optional(Schema.Literals(["claude", "codex"])),
     /** false: the project is on no forge Noli reads, so Noli hides its forge tools. */
     forge: Schema.optional(Schema.Boolean),
+    /** True when the thread runs inside a confined container, exposing container_request_* tools. */
+    confined: Schema.optional(Schema.Boolean),
     /** delegate_task `role` for a delegated child. Noli builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
     context: Schema.optional(Schema.String),
@@ -551,6 +555,7 @@ const noliSourceTools: ReadonlyArray<Tool.Any> = [
   IssuesToolkit,
   DeviceToolkit,
   DockerToolkit,
+  ContainersToolkit,
   HtmlToolkit,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
@@ -609,6 +614,8 @@ const pastedSecret = (name: string, input: Readonly<Record<string, unknown>>) =>
 const hiddenFromSubagents = enabledWhen(McpInvocationContext.hiddenFromSubagents);
 // Noli lists PR and CI tools only to a thread whose project is on a forge it reads.
 const hiddenWithoutForge = enabledWhen(McpInvocationContext.hiddenWithoutForge);
+// Noli lists container_request_* tools only inside confined container threads.
+const confinedThreadsOnly = enabledWhen(McpInvocationContext.confinedThreadsOnly);
 /**
  * `tools` is Noli as shipped. `raw` takes away Noli's PR, CI and issue tools and their instructions,
  * so the agent works the forge with CLIs alone, to measure what the tools save.
@@ -626,14 +633,22 @@ const forArm = (value: string, arm: Arm | undefined) =>
 const visibleNoliTools = (options: {
   readonly subagent?: boolean;
   readonly forge?: boolean;
+  readonly confined?: boolean;
   readonly arm?: Arm;
 }) =>
-  noliTools.filter(
-    (tool) =>
+  noliTools.filter((tool) => {
+    const bareName = tool.name.startsWith(NOLI_PREFIX)
+      ? tool.name.slice(NOLI_PREFIX.length)
+      : tool.name;
+    return (
       !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
-      !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
-  );
+      (options.confined === true
+        ? isMcpToolAllowedForConfinement("container", bareName)
+        : !confinedThreadsOnly.has(tool.name)) &&
+      !(options.subagent === true && hiddenFromSubagents.has(tool.name))
+    );
+  });
 
 /**
  * Noli's Claude Code options for an eval thread: its system prompt append and its hooks. `device` and
@@ -743,6 +758,7 @@ export const buildBase = (
     readonly keepUserInstructions: boolean;
     readonly subagent?: boolean;
     readonly forge?: boolean;
+    readonly confined?: boolean;
     /** A native subagent starts from its task: Noli appends nothing to its system prompt. */
     readonly nativeSubagent?: boolean;
     /** false: the thread has no agent device access, so Noli's text leaves devices out. */
@@ -840,6 +856,7 @@ const buildCodexBase = (
     readonly effort?: string | undefined;
     readonly subagent?: boolean;
     readonly forge?: boolean;
+    readonly confined?: boolean;
     /** false: the thread has no agent device access, so Noli's text leaves devices out. */
     readonly deviceAccess?: boolean;
     /** false: the thread has no agent browser access, so Noli's text leaves the browser out. */
@@ -3544,6 +3561,7 @@ const main = Effect.gen(function* () {
     deviceAccess: boolean,
     browserAccess: boolean,
     forge: boolean,
+    confined: boolean,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -3554,6 +3572,7 @@ const main = Effect.gen(function* () {
               effort: flags.effort,
               subagent: role === "delegated-child",
               forge,
+              confined,
               deviceAccess,
               browserAccess,
               arm: flags.arm,
@@ -3568,6 +3587,7 @@ const main = Effect.gen(function* () {
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
               forge,
+              confined,
               deviceAccess,
               browserAccess,
               arm: flags.arm,
@@ -3581,19 +3601,29 @@ const main = Effect.gen(function* () {
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.forge !== false}`;
-  const base = yield* buildFor("top", true, true, true);
-  const bases = new Map<string, Base>([["top:true:true:true", base]]);
+    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.forge !== false}:${setup.confined === true}`;
+  const base = yield* buildFor("top", true, true, true, false);
+  const bases = new Map<string, Base>([["top:true:true:true:false", base]]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role, device, browser, forge] = key.split(":") as [
+    const [role, device, browser, forge, confined] = key.split(":") as [
       McpToolUseCase["setup"]["role"],
       string,
       string,
       string,
+      string,
     ];
-    bases.set(key, yield* buildFor(role, device === "true", browser === "true", forge === "true"));
+    bases.set(
+      key,
+      yield* buildFor(
+        role,
+        device === "true",
+        browser === "true",
+        forge === "true",
+        confined === "true",
+      ),
+    );
   }
   const baseFor = (testCase: McpToolUseCase) =>
     inWorldCwd(bases.get(baseKey(testCase)) ?? base, testCase.setup.world?.cwd);

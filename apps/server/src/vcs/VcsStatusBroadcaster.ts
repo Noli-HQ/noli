@@ -42,6 +42,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
+import { isInsideConfinedWorktreeAsync } from "../containers/ContainerSpawnGuard.ts";
 
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
 const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
@@ -1161,6 +1162,10 @@ export const make = Effect.gen(function* () {
     demandCwd: string,
     refreshImmediately: boolean,
   ) {
+    // Server v2 §6.2: never run background periodic fetches for confined container worktrees.
+    if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(cwd))) {
+      return;
+    }
     yield* SynchronizedRef.modifyEffect(pollersRef, (activePollers) => {
       const existing = activePollers.get(cwd);
       if (existing) {
@@ -1438,6 +1443,11 @@ export const make = Effect.gen(function* () {
     ready: Deferred.Deferred<void>,
     watching: Deferred.Deferred<void>,
   ) {
+    // Server v2 §6.2: never install host filesystem watchers on confined container worktrees.
+    if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(cwd))) {
+      Deferred.doneUnsafe(ready, Exit.void);
+      return;
+    }
     const existingHead = yield* workflow.headPath(cwd);
     const headPath = existingHead ?? (yield* awaitInitializedHead(cwd, ready));
     if (headPath === null) return;

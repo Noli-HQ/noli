@@ -30,6 +30,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -165,6 +166,9 @@ export const parseGitmodulesPaths = (text: string): ReadonlyArray<string> => {
 
 // Only a regular file is read: a FIFO with no writer would block the read forever.
 const readRegularFile = Effect.fnUntraced(function* (filePath: string) {
+  if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(filePath))) !== null) {
+    return yield* Effect.fail("confined" as const);
+  }
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* probe(
     fileSystem.stat(filePath).pipe(
@@ -330,6 +334,14 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   const root = path.resolve(
     expandHomePath(input.workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
   );
+  if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(root))) !== null) {
+    return {
+      workspaceRoot: root,
+      isGitRepository: false,
+      codeWorkspaceFile: null,
+      folders: [],
+    };
+  }
   const entries = yield* readEntries(root).pipe(
     Effect.mapError(
       // oxlint-disable-next-line noli/require-error-cause -- RPC wire error with no cause field; clients show only this detail
@@ -492,6 +504,9 @@ export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* 
   const declaredSubmodules: DeclaredSubmodules = (filePath) => Cache.get(declarations, filePath);
   const { realPath, ownsHistory } = yield* folderProbes(declaredSubmodules);
   const root = path.resolve(expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory));
+  if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(root))) !== null) {
+    return [];
+  }
   const ignored = (
     parseNoliProjectFile(
       yield* readRegularFile(path.join(root, NOLI_PROJECT_FILE_NAME)).pipe(
@@ -772,21 +787,34 @@ const make = Effect.gen(function* () {
     "WorkspaceFolders.submodules",
   )(function* (input) {
     // A worktree can outlive its project record; its submodules are then named by where they are.
+    const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
+    if (
+      own !== null &&
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(own))) !== null
+    ) {
+      return [];
+    }
     const projectRoot = yield* readProject(input.projectId).pipe(
       Effect.map((project) => path.resolve(project.workspaceRoot)),
       Effect.option,
     );
-    const own = input.worktreePath === null ? null : path.resolve(input.worktreePath);
     const root = own ?? Option.getOrNull(projectRoot);
     if (root === null) return [];
+    if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(root))) !== null) {
+      return [];
+    }
     const identity = Option.getOrElse(projectRoot, () => root);
+    const candidateFolders = input.folders.filter((folder) => folder.isGitRepository);
+    const confinedFlags = yield* Effect.forEach(
+      candidateFolders,
+      (folder) => Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(folder.path)),
+      { concurrency: DETECTION_CONCURRENCY },
+    );
     return yield* submodulesOf([
       { path: root, identity },
-      ...input.folders.flatMap((folder) =>
-        folder.isGitRepository
-          ? [{ path: folder.path, identity: folder.repositoryPath ?? folder.path }]
-          : [],
-      ),
+      ...candidateFolders
+        .filter((_, index) => confinedFlags[index] === null)
+        .map((folder) => ({ path: folder.path, identity: folder.repositoryPath ?? folder.path })),
     ]);
   });
 

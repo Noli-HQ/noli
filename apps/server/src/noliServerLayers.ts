@@ -102,6 +102,8 @@ export const layerContainerTransport = ContainerLayers.layerTransport;
 
 export const layerContainerGuardedSpawner = ContainerLayers.layerGuardedSpawner;
 
+export const layerContainerGuardedFileSystem = ContainerLayers.layerGuardedFileSystem;
+
 export const layerContainerStore = ContainerLayers.layerStore;
 
 export const layerContainers = ContainerLayers.layer;

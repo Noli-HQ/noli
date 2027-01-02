@@ -39,39 +39,154 @@ const isWithinRoot = (candidate: string, root: string, caseInsensitive: boolean)
   return normCandidate.startsWith(prefix);
 };
 
+const MAX_SYMLINK_HOPS = 40;
+
+const PATH_SPLIT_RE = NodePath.sep === "\\" ? /[\\/]+/ : /\/+/;
+
+const hasDotDotSegment = (value: string): boolean =>
+  value.split(PATH_SPLIT_RE).some((segment) => segment === "..");
+
+const splitPathForWalk = (
+  rawPath: string,
+): { readonly root: string; readonly segments: Array<string> } => {
+  const absRaw = NodePath.isAbsolute(rawPath)
+    ? rawPath
+    : `${process.cwd()}${NodePath.sep}${rawPath}`;
+  const { root } = NodePath.parse(absRaw);
+  const rest = absRaw.slice(root.length);
+  const segments = rest.split(PATH_SPLIT_RE).filter((seg) => seg.length > 0 && seg !== ".");
+  return { root, segments };
+};
+
 /**
- * Resolves the nearest existing ancestor via `realpath` so symlinks targeting a confined worktree
- * (even when the leaf file does not exist yet) are caught before host execution.
+ * Resolves symlinks component-by-component left-to-right BEFORE collapsing `..`, and follows
+ * dangling symlinks via `lstat`/`readlink` up to 40 hops so `/tmp/link/../evil.txt` and dangling
+ * symlinks into confined container worktrees cannot bypass host guards.
  */
-async function resolveNearestRealpath(targetPath: string): Promise<string> {
-  const resolved = NodePath.resolve(targetPath);
-  const tail: Array<string> = [];
-  let cursor = resolved;
-  while (true) {
+export async function resolveNearestRealpathAsync(targetPath: string): Promise<string> {
+  if (!hasDotDotSegment(targetPath)) {
     try {
-      const real = await NodeFSP.realpath(cursor);
-      return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
+      return await NodeFSP.realpath(NodePath.resolve(targetPath));
     } catch {
-      const parent = NodePath.dirname(cursor);
-      if (parent === cursor) return resolved;
-      tail.push(NodePath.basename(cursor));
-      cursor = parent;
+      // Fall through to component walk for dangling symlinks or missing tails.
     }
   }
+  const initial = splitPathForWalk(targetPath);
+  let resolved = initial.root;
+  const pending = initial.segments.reverse();
+  let hops = 0;
+
+  while (pending.length > 0) {
+    const seg = pending.pop()!;
+    if (seg === "..") {
+      const parent = NodePath.dirname(resolved);
+      resolved = parent;
+      continue;
+    }
+    const candidate = NodePath.join(resolved, seg);
+    if (hops < MAX_SYMLINK_HOPS) {
+      try {
+        const lst = await NodeFSP.lstat(candidate);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = await NodeFSP.readlink(candidate);
+          hops += 1;
+          if (NodePath.isAbsolute(linkTarget)) {
+            const parsed = splitPathForWalk(linkTarget);
+            resolved = parsed.root;
+            for (let i = parsed.segments.length - 1; i >= 0; i -= 1) {
+              pending.push(parsed.segments[i]!);
+            }
+          } else {
+            const linkSegs = linkTarget
+              .split(PATH_SPLIT_RE)
+              .filter((s) => s.length > 0 && s !== ".");
+            for (let i = linkSegs.length - 1; i >= 0; i -= 1) {
+              pending.push(linkSegs[i]!);
+            }
+          }
+          continue;
+        }
+      } catch {
+        // Missing segment or unreadable parent: keep literal component so remaining `..` or tail resolves.
+      }
+    }
+    resolved = candidate;
+  }
+  return resolved;
 }
+
+export function resolveNearestRealpathSync(targetPath: string): string {
+  if (!hasDotDotSegment(targetPath)) {
+    try {
+      return NodeFS.realpathSync(NodePath.resolve(targetPath));
+    } catch {
+      // Fall through to component walk for dangling symlinks or missing tails.
+    }
+  }
+  const initial = splitPathForWalk(targetPath);
+  let resolved = initial.root;
+  const pending = initial.segments.reverse();
+  let hops = 0;
+
+  while (pending.length > 0) {
+    const seg = pending.pop()!;
+    if (seg === "..") {
+      const parent = NodePath.dirname(resolved);
+      resolved = parent;
+      continue;
+    }
+    const candidate = NodePath.join(resolved, seg);
+    if (hops < MAX_SYMLINK_HOPS) {
+      try {
+        const lst = NodeFS.lstatSync(candidate);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = NodeFS.readlinkSync(candidate);
+          hops += 1;
+          if (NodePath.isAbsolute(linkTarget)) {
+            const parsed = splitPathForWalk(linkTarget);
+            resolved = parsed.root;
+            for (let i = parsed.segments.length - 1; i >= 0; i -= 1) {
+              pending.push(parsed.segments[i]!);
+            }
+          } else {
+            const linkSegs = linkTarget
+              .split(PATH_SPLIT_RE)
+              .filter((s) => s.length > 0 && s !== ".");
+            for (let i = linkSegs.length - 1; i >= 0; i -= 1) {
+              pending.push(linkSegs[i]!);
+            }
+          }
+          continue;
+        }
+      } catch {
+        // Missing segment or unreadable parent: keep literal component.
+      }
+    }
+    resolved = candidate;
+  }
+  return resolved;
+}
+
+const resolveNearestRealpath = resolveNearestRealpathAsync;
 
 const looksPathShaped = (value: string): boolean =>
   value.includes("/") || value.includes("\\") || value === ".." || value.startsWith(".");
 
 const extractCandidatePaths = (spec: HostSpawnInspection): ReadonlyArray<string> => {
   const candidates: Array<string> = [];
-  const baseDir = spec.cwd !== undefined ? NodePath.resolve(spec.cwd) : process.cwd();
+  // Do NOT lexically collapse `..` via NodePath.resolve here so `symlink/..` is expanded left-to-right.
+  const baseDir =
+    spec.cwd !== undefined
+      ? NodePath.isAbsolute(spec.cwd)
+        ? spec.cwd
+        : `${process.cwd()}${NodePath.sep}${spec.cwd}`
+      : process.cwd();
   const pushPath = (raw: string | undefined) => {
     if (raw === undefined || raw.length === 0) return;
     if (NodePath.isAbsolute(raw)) {
       candidates.push(raw);
     } else {
-      candidates.push(NodePath.resolve(baseDir, raw));
+      candidates.push(`${baseDir}${NodePath.sep}${raw}`);
     }
   };
 
@@ -148,23 +263,6 @@ export class ContainerSpawnGuard extends Context.Service<
     readonly isInsideConfinedWorktree: (targetPath: string) => Effect.Effect<boolean>;
   }
 >()("noli/containers/ContainerSpawnGuard") {}
-
-function resolveNearestRealpathSync(targetPath: string): string {
-  const resolved = NodePath.resolve(targetPath);
-  const tail: Array<string> = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const real = NodeFS.realpathSync(cursor);
-      return tail.length === 0 ? real : NodePath.join(real, ...tail.reverse());
-    } catch {
-      const parent = NodePath.dirname(cursor);
-      if (parent === cursor) return resolved;
-      tail.push(NodePath.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
 
 /**
  * Asynchronous O(1)-when-empty check for host directory/browse loops so checking confined

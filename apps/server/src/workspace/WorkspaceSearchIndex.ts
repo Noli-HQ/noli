@@ -39,6 +39,8 @@ import { splitsSurrogatePair } from "@noli/shared/assistantCitations";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@noli/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@noli/shared/searchRanking";
 
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
@@ -1710,6 +1712,70 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   cwd: string,
   variant: WorkspaceSearchIndexVariant = "paths",
 ) {
+  // Never start native host directory walks or fs watchers on confined container worktrees.
+  const confinedFast = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
+  if (confinedFast !== null) {
+    const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+    const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
+    const resolveContainer = () =>
+      Option.isNone(confinedWorkspaces) || Option.isNone(containerFiles)
+        ? Effect.succeed(null)
+        : confinedWorkspaces.value
+            .resolvePath(cwd)
+            .pipe(
+              Effect.map((res) =>
+                res.kind === "container"
+                  ? { threadId: res.threadId, files: containerFiles.value }
+                  : null,
+              ),
+            );
+    return WorkspaceSearchIndex.of({
+      list: Effect.fn("WorkspaceSearchIndex.confined.list")(function* () {
+        const ctx = yield* resolveContainer();
+        if (ctx === null) return { entries: [], truncated: false };
+        const paths = yield* ctx.files.workspace
+          .searchPaths({ threadId: ctx.threadId, limit: WORKSPACE_INDEX_MAX_ENTRIES })
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+        return {
+          entries: paths.map((entryPath): ProjectEntry => ({ path: entryPath, kind: "file" })),
+          truncated: paths.length >= WORKSPACE_INDEX_MAX_ENTRIES,
+        };
+      }),
+      search: Effect.fn("WorkspaceSearchIndex.confined.search")(
+        function* (query, limit, kind, imageOnly) {
+          const ctx = yield* resolveContainer();
+          if (ctx === null) return { entries: [], truncated: false };
+          const paths = yield* ctx.files.workspace
+            .searchPaths({ threadId: ctx.threadId, query, limit: limit + 1 })
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+          const entries: Array<ProjectEntry> =
+            kind === "directory"
+              ? []
+              : paths
+                  .filter((p) => !imageOnly || isProjectFaviconPath(p))
+                  .map((p): ProjectEntry => ({ path: p, kind: "file" }));
+          return { entries: entries.slice(0, limit), truncated: entries.length > limit };
+        },
+      ),
+      searchContents: Effect.fn("WorkspaceSearchIndex.confined.searchContents")(function* (input) {
+        const ctx = yield* resolveContainer();
+        if (ctx === null) return { matches: [], truncated: false };
+        const res = yield* ctx.files.workspace
+          .searchContent({ threadId: ctx.threadId, query: input.query, limit: input.limit })
+          .pipe(Effect.orElseSucceed(() => ({ matches: [], truncated: false })));
+        return {
+          matches: res.matches.map((match) => ({
+            path: match.path,
+            lineNumber: match.line,
+            lineContent: match.text,
+            matchRanges: [],
+          })),
+          truncated: res.truncated,
+        };
+      }),
+      refresh: Effect.fn("WorkspaceSearchIndex.refresh")(() => Effect.void),
+    });
+  }
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;

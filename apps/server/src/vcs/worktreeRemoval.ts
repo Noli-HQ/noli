@@ -11,6 +11,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
+import { isInsideConfinedWorktreeAsync } from "../containers/ContainerSpawnGuard.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 
 const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
@@ -189,6 +190,11 @@ export const removeWorktreeRebuildableFolders = Effect.fn(
   "WorktreeRemoval.removeRebuildableFolders",
 )(function* (worktreePath: string, folders: ReadonlyArray<string>) {
   const failed = (cause: unknown) => new RebuildableFoldersRemovalError({ worktreePath, cause });
+  if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(worktreePath))) {
+    return yield* failed(
+      new Error("Refusing host rebuildable-folder removal inside a confined container worktree."),
+    );
+  }
   const failure = yield* runRemovalWorker(
     ["__remove-rebuildable-folders"],
     yield* encodeFolders(folders).pipe(Effect.orDie),
@@ -221,6 +227,15 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  // Server v2 §4.4: never run host worktree removal or Git probes inside a confined container worktree.
+  if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(input.worktreePath))) {
+    return yield* new GitCommandError({
+      operation: input.operation,
+      command: "git worktree remove",
+      cwd: input.cwd,
+      detail: `fatal: refusing host worktree removal on confined container worktree '${input.worktreePath}'`,
+    });
+  }
   // Deleting through a symlink would only unlink the alias and leave the checkout.
   const worktreePath = yield* fileSystem
     .realPath(input.worktreePath)

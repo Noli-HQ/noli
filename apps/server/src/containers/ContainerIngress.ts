@@ -6,6 +6,7 @@ import type { ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerConfinement } from "@noli/contracts/containers";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -21,11 +22,21 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 const PREFACE_LIMIT_BYTES = 1024;
 const PREFACE_TIMEOUT_MS = 3_000;
 const AUTH_BODY_LIMIT_BYTES = 64 * 1024;
+const GIT_AUTH_TIMEOUT_MS = 8_000;
+
+export const INGRESS_PROTOCOL_VERSION = 1;
+
+export type ContainerIngressChannel =
+  | "mcp"
+  | "authorize-provider"
+  | "authorize-git"
+  | "git-push-result";
 
 export interface ContainerIngressIdentity {
   readonly threadId: ThreadId;
   readonly generation: number;
   readonly confinement: ContainerConfinement;
+  readonly channel: ContainerIngressChannel;
 }
 
 export interface ContainerProviderAuthDecision {
@@ -40,38 +51,135 @@ export interface ContainerProviderAuthDecision {
 export interface ContainerProviderAuthBinding {
   readonly generation: number;
   readonly allowedHosts: ReadonlySet<string>;
+  /** WebSocket upgrades on provider gateways are denied by default unless explicitly enabled. */
+  readonly allowWebSocketUpgrade?: boolean | undefined;
   readonly authorize: (input: {
     readonly host: string;
     readonly method: string;
     readonly path: string;
+    readonly upgrade?: "websocket" | undefined;
   }) => Promise<ContainerProviderAuthDecision>;
+}
+
+export interface ContainerGitRefUpdate {
+  readonly ref: string;
+  readonly kind: "create" | "update" | "delete";
+  readonly old_oid: string;
+  readonly new_oid: string;
+}
+
+export interface ContainerGitAuthInput {
+  readonly threadId: ThreadId;
+  readonly generation: number;
+  readonly host: string;
+  readonly repoPath: string;
+  readonly service: "git-upload-pack" | "git-receive-pack";
+  readonly isPush: boolean;
+  readonly isProbe: boolean;
+  readonly method?: string | undefined;
+  readonly path?: string | undefined;
+  readonly isInfoRefs?: boolean | undefined;
+  readonly refUpdates: ReadonlyArray<ContainerGitRefUpdate>;
+  readonly pushOptions: ReadonlyArray<string>;
+}
+
+export interface ContainerGitAuthDecision {
+  readonly allowed: boolean;
+  readonly denyStatus?: number | undefined;
+  readonly denyReason?: string | undefined;
+  readonly pushId?: string | undefined;
+  readonly injectHeaders?: Readonly<Record<string, string>> | undefined;
+  readonly stripHeaders?: ReadonlyArray<string> | undefined;
+  readonly upstreamBaseUrl?: string | undefined;
+  readonly allowPrivateUpstream?: boolean | undefined;
+  readonly maxRequestBytes?: number | undefined;
+  readonly maxResponseBytes?: number | undefined;
+}
+
+export interface ContainerGitPushResultInput {
+  readonly threadId: ThreadId;
+  readonly generation: number;
+  readonly pushId: string;
+  readonly confirmedRefs: ReadonlyArray<ContainerGitRefUpdate>;
+}
+
+export interface ContainerGitPushResultOutcome {
+  readonly ok: boolean;
+  readonly error?: string | undefined;
+}
+
+export interface ContainerGitAuthBinding {
+  readonly generation: number;
+  readonly authorizeGit: (input: ContainerGitAuthInput) => Effect.Effect<ContainerGitAuthDecision>;
+  readonly recordPushResult: (
+    input: ContainerGitPushResultInput,
+  ) => Effect.Effect<ContainerGitPushResultOutcome>;
 }
 
 const IngressPrefaceSchema = Schema.fromJsonString(
   Schema.Struct({
-    version: Schema.Literal(1),
+    version: Schema.Literal(INGRESS_PROTOCOL_VERSION),
     thread_id: Schema.NonEmptyString,
     generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
     confinement: Schema.Literal("container"),
-    channel: Schema.Literals(["mcp", "authorize-provider"]),
+    channel: Schema.Literals(["mcp", "authorize-provider", "authorize-git", "git-push-result"]),
   }),
 );
 const decodeIngressPreface = Schema.decodeUnknownOption(IngressPrefaceSchema);
 
 const ProviderAuthRequestSchema = Schema.fromJsonString(
   Schema.Struct({
-    version: Schema.Literal(1),
+    version: Schema.Literal(INGRESS_PROTOCOL_VERSION),
     thread_id: Schema.NonEmptyString,
     generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
     confinement: Schema.Literal("container"),
     host: Schema.NonEmptyString,
     method: Schema.NonEmptyString,
     path: Schema.NonEmptyString,
+    upgrade: Schema.optionalKey(Schema.Literal("websocket")),
   }),
 );
 const decodeProviderAuthRequest = Schema.decodeUnknownOption(ProviderAuthRequestSchema);
 
-/** Exact HTTP method + path pairs allowed through the M1 Claude scoped-TLS provider gateway. */
+const GitRefUpdateSchema = Schema.Struct({
+  ref: Schema.NonEmptyString,
+  kind: Schema.Literals(["create", "update", "delete"]),
+  old_oid: Schema.NonEmptyString,
+  new_oid: Schema.NonEmptyString,
+});
+
+const GitAuthRequestSchema = Schema.fromJsonString(
+  Schema.Struct({
+    version: Schema.Literal(INGRESS_PROTOCOL_VERSION),
+    thread_id: Schema.NonEmptyString,
+    generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    confinement: Schema.Literal("container"),
+    host: Schema.NonEmptyString,
+    repo_path: Schema.NonEmptyString,
+    service: Schema.Literals(["git-upload-pack", "git-receive-pack"]),
+    is_push: Schema.Boolean,
+    is_probe: Schema.optionalKey(Schema.Boolean),
+    method: Schema.optionalKey(Schema.String),
+    path: Schema.optionalKey(Schema.String),
+    is_info_refs: Schema.optionalKey(Schema.Boolean),
+    ref_updates: Schema.optionalKey(Schema.NullOr(Schema.Array(GitRefUpdateSchema))),
+    push_options: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+  }),
+);
+const decodeGitAuthRequest = Schema.decodeUnknownOption(GitAuthRequestSchema);
+
+const GitPushResultRequestSchema = Schema.fromJsonString(
+  Schema.Struct({
+    version: Schema.Literal(INGRESS_PROTOCOL_VERSION),
+    thread_id: Schema.NonEmptyString,
+    generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    push_id: Schema.NonEmptyString,
+    confirmed_refs: Schema.NullOr(Schema.Array(GitRefUpdateSchema)),
+  }),
+);
+const decodeGitPushResultRequest = Schema.decodeUnknownOption(GitPushResultRequestSchema);
+
+/** Exact HTTP method + path pairs allowed through the M1/M2 Claude scoped-TLS provider gateway. */
 export const CLAUDE_GATEWAY_ALLOWED_ENDPOINTS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["/v1/messages", new Set(["POST"])],
   ["/v1/messages/count_tokens", new Set(["POST"])],
@@ -127,6 +235,12 @@ export class ContainerIngress extends Context.Service<
       binding: ContainerProviderAuthBinding,
     ) => Effect.Effect<void>;
     readonly unregisterProviderBinding: (threadId: ThreadId) => Effect.Effect<void>;
+    /** Binds a thread's host-side Git gateway authorizer for `/authorize-git` and `/git-push-result`. */
+    readonly registerGitBinding: (
+      threadId: ThreadId,
+      binding: ContainerGitAuthBinding,
+    ) => Effect.Effect<void>;
+    readonly unregisterGitBinding: (threadId: ThreadId) => Effect.Effect<void>;
     /** Immediately tears down every live ingress socket for a stopped, detached, or tainted thread. */
     readonly closeThread: (threadId: ThreadId) => Effect.Effect<void>;
   }
@@ -176,9 +290,12 @@ const readBoundedBody = (req: NodeHttp.IncomingMessage, limit: number): Promise<
 
 const make = Effect.gen(function* () {
   const paths = yield* ContainerPaths.ContainerPaths;
+  const services = yield* Effect.context<never>();
+  const runPromise = Effect.runPromiseWith(services);
   const identities = new WeakMap<NodeNet.Socket, ContainerIngressIdentity>();
   const liveSockets = new Map<string, Set<NodeNet.Socket>>();
   const providerBindings = new Map<string, ContainerProviderAuthBinding>();
+  const gitBindings = new Map<string, ContainerGitAuthBinding>();
   let mcpHttpServer: NodeHttp.Server | undefined;
 
   const safeJsonReply = (
@@ -188,17 +305,253 @@ const make = Effect.gen(function* () {
     payload: unknown,
   ) => {
     if (req.socket.destroyed || res.writableEnded) return;
-    res.writeHead(status, { "content-type": "application/json", connection: "close" });
-    res.end(JSON.stringify(payload));
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(body, "utf8")),
+      connection: "close",
+    });
+    res.end(body);
+  };
+
+  const handleAuthorizeProvider = async (
+    req: NodeHttp.IncomingMessage,
+    res: NodeHttp.ServerResponse,
+    socketIdentity: ContainerIngressIdentity,
+  ) => {
+    const raw = await readBoundedBody(req, AUTH_BODY_LIMIT_BYTES);
+    if (raw === null) {
+      safeJsonReply(req, res, 400, {
+        allowed: false,
+        deny_reason: "request body invalid or too large",
+      });
+      return;
+    }
+    const parsed = decodeProviderAuthRequest(raw);
+    if (Option.isNone(parsed)) {
+      safeJsonReply(req, res, 400, {
+        allowed: false,
+        deny_reason: "malformed provider auth payload",
+      });
+      return;
+    }
+    const payload = parsed.value;
+    if (
+      payload.thread_id !== socketIdentity.threadId ||
+      payload.generation !== socketIdentity.generation
+    ) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_reason: "container identity mismatch",
+      });
+      return;
+    }
+    const binding = providerBindings.get(socketIdentity.threadId);
+    if (binding === undefined || binding.generation !== socketIdentity.generation) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_reason: "no active provider binding for thread",
+      });
+      return;
+    }
+    const host = payload.host.toLowerCase();
+    if (!binding.allowedHosts.has(host)) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_reason: `provider host ${host} not allowed`,
+      });
+      return;
+    }
+    if (payload.upgrade === "websocket" && binding.allowWebSocketUpgrade !== true) {
+      safeJsonReply(req, res, 200, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "websocket upgrade denied by provider gateway policy",
+      });
+      return;
+    }
+    try {
+      const decision = await binding.authorize({
+        host,
+        method: payload.method,
+        path: payload.path,
+        ...(payload.upgrade === undefined ? {} : { upgrade: payload.upgrade }),
+      });
+      safeJsonReply(req, res, 200, {
+        allowed: decision.allowed,
+        ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
+        ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
+        ...(decision.injectHeaders === undefined ? {} : { inject_headers: decision.injectHeaders }),
+        ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
+        ...(decision.upstreamBaseUrl === undefined
+          ? {}
+          : { upstream_base_url: decision.upstreamBaseUrl }),
+      });
+    } catch (cause) {
+      safeJsonReply(req, res, 502, {
+        allowed: false,
+        deny_status: 502,
+        deny_reason: cause instanceof Error ? cause.message : "credential lookup failed",
+      });
+    }
+  };
+
+  const handleAuthorizeGit = async (
+    req: NodeHttp.IncomingMessage,
+    res: NodeHttp.ServerResponse,
+    socketIdentity: ContainerIngressIdentity,
+  ) => {
+    const raw = await readBoundedBody(req, AUTH_BODY_LIMIT_BYTES);
+    if (raw === null) {
+      safeJsonReply(req, res, 400, {
+        allowed: false,
+        deny_status: 400,
+        deny_reason: "git authorization body invalid or too large",
+      });
+      return;
+    }
+    const parsed = decodeGitAuthRequest(raw);
+    if (Option.isNone(parsed)) {
+      safeJsonReply(req, res, 400, {
+        allowed: false,
+        deny_status: 400,
+        deny_reason: "malformed git authorization payload",
+      });
+      return;
+    }
+    const payload = parsed.value;
+    if (
+      payload.thread_id !== socketIdentity.threadId ||
+      payload.generation !== socketIdentity.generation
+    ) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "container identity mismatch",
+      });
+      return;
+    }
+    const binding = gitBindings.get(socketIdentity.threadId);
+    if (binding === undefined || binding.generation !== socketIdentity.generation) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "no active git authorization binding for thread",
+      });
+      return;
+    }
+    try {
+      const maybeDecision = await runPromise(
+        binding
+          .authorizeGit({
+            threadId: socketIdentity.threadId,
+            generation: socketIdentity.generation,
+            host: payload.host.toLowerCase(),
+            repoPath: payload.repo_path,
+            service: payload.service,
+            isPush: payload.is_push,
+            isProbe: payload.is_probe === true,
+            ...(payload.method === undefined ? {} : { method: payload.method }),
+            ...(payload.path === undefined ? {} : { path: payload.path }),
+            ...(payload.is_info_refs === undefined ? {} : { isInfoRefs: payload.is_info_refs }),
+            refUpdates: payload.ref_updates ?? [],
+            pushOptions: payload.push_options ?? [],
+          })
+          .pipe(Effect.timeoutOption(Duration.millis(GIT_AUTH_TIMEOUT_MS))),
+      );
+      if (Option.isNone(maybeDecision)) {
+        safeJsonReply(req, res, 502, {
+          allowed: false,
+          deny_status: 502,
+          deny_reason: "git authorization timed out",
+        });
+        return;
+      }
+      const decision = maybeDecision.value;
+      safeJsonReply(req, res, 200, {
+        allowed: decision.allowed,
+        ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
+        ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
+        ...(decision.pushId === undefined ? {} : { push_id: decision.pushId }),
+        ...(decision.injectHeaders === undefined ? {} : { inject_headers: decision.injectHeaders }),
+        ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
+        ...(decision.upstreamBaseUrl === undefined
+          ? {}
+          : { upstream_base_url: decision.upstreamBaseUrl }),
+        ...(decision.allowPrivateUpstream === undefined
+          ? {}
+          : { allow_private_upstream: decision.allowPrivateUpstream }),
+        ...(decision.maxRequestBytes === undefined
+          ? {}
+          : { max_request_bytes: decision.maxRequestBytes }),
+        ...(decision.maxResponseBytes === undefined
+          ? {}
+          : { max_response_bytes: decision.maxResponseBytes }),
+      });
+    } catch (cause) {
+      safeJsonReply(req, res, 502, {
+        allowed: false,
+        deny_status: 502,
+        deny_reason: cause instanceof Error ? cause.message : "git authorization failed",
+      });
+    }
+  };
+
+  const handleGitPushResult = async (
+    req: NodeHttp.IncomingMessage,
+    res: NodeHttp.ServerResponse,
+    socketIdentity: ContainerIngressIdentity,
+  ) => {
+    const raw = await readBoundedBody(req, AUTH_BODY_LIMIT_BYTES);
+    if (raw === null) {
+      safeJsonReply(req, res, 400, { ok: false, error: "push result body invalid or too large" });
+      return;
+    }
+    const parsed = decodeGitPushResultRequest(raw);
+    if (Option.isNone(parsed)) {
+      safeJsonReply(req, res, 400, { ok: false, error: "malformed git push result payload" });
+      return;
+    }
+    const payload = parsed.value;
+    if (
+      payload.thread_id !== socketIdentity.threadId ||
+      payload.generation !== socketIdentity.generation
+    ) {
+      safeJsonReply(req, res, 403, { ok: false, error: "container identity mismatch" });
+      return;
+    }
+    const binding = gitBindings.get(socketIdentity.threadId);
+    if (binding === undefined || binding.generation !== socketIdentity.generation) {
+      safeJsonReply(req, res, 403, {
+        ok: false,
+        error: "no active git authorization binding for thread",
+      });
+      return;
+    }
+    try {
+      const outcome = await runPromise(
+        binding.recordPushResult({
+          threadId: socketIdentity.threadId,
+          generation: socketIdentity.generation,
+          pushId: payload.push_id,
+          confirmedRefs: payload.confirmed_refs ?? [],
+        }),
+      );
+      safeJsonReply(req, res, outcome.ok ? 200 : 403, {
+        ok: outcome.ok,
+        ...(outcome.error === undefined ? {} : { error: outcome.error }),
+      });
+    } catch (cause) {
+      safeJsonReply(req, res, 500, {
+        ok: false,
+        error: cause instanceof Error ? cause.message : "failed to record git push result",
+      });
+    }
   };
 
   const authHttpServer = NodeHttp.createServer((req, res) => {
     const socketIdentity = identities.get(req.socket);
-    if (
-      socketIdentity === undefined ||
-      req.method !== "POST" ||
-      req.url !== "/authorize-provider"
-    ) {
+    if (socketIdentity === undefined || req.method !== "POST") {
       safeJsonReply(req, res, 403, {
         allowed: false,
         deny_reason: "invalid ingress authorization request",
@@ -206,82 +559,32 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    void (async () => {
-      const raw = await readBoundedBody(req, AUTH_BODY_LIMIT_BYTES);
-      if (raw === null) {
-        safeJsonReply(req, res, 400, {
-          allowed: false,
-          deny_reason: "request body invalid or too large",
-        });
-        return;
-      }
-      const parsed = decodeProviderAuthRequest(raw);
-      if (Option.isNone(parsed)) {
-        safeJsonReply(req, res, 400, {
-          allowed: false,
-          deny_reason: "malformed provider auth payload",
-        });
-        return;
-      }
-      const payload = parsed.value;
-      if (
-        payload.thread_id !== socketIdentity.threadId ||
-        payload.generation !== socketIdentity.generation
-      ) {
-        safeJsonReply(req, res, 403, {
-          allowed: false,
-          deny_reason: "container identity mismatch",
-        });
-        return;
-      }
-      const binding = providerBindings.get(socketIdentity.threadId);
-      if (binding === undefined || binding.generation !== socketIdentity.generation) {
-        safeJsonReply(req, res, 403, {
-          allowed: false,
-          deny_reason: "no active provider binding for thread",
-        });
-        return;
-      }
-      const host = payload.host.toLowerCase();
-      if (!binding.allowedHosts.has(host)) {
-        safeJsonReply(req, res, 403, {
-          allowed: false,
-          deny_reason: `provider host ${host} not allowed`,
-        });
-        return;
-      }
-      try {
-        const decision = await binding.authorize({
-          host,
-          method: payload.method,
-          path: payload.path,
-        });
-        safeJsonReply(req, res, 200, {
-          allowed: decision.allowed,
-          ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
-          ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
-          ...(decision.injectHeaders === undefined
-            ? {}
-            : { inject_headers: decision.injectHeaders }),
-          ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
-          ...(decision.upstreamBaseUrl === undefined
-            ? {}
-            : { upstream_base_url: decision.upstreamBaseUrl }),
-        });
-      } catch (cause) {
-        safeJsonReply(req, res, 502, {
-          allowed: false,
-          deny_status: 502,
-          deny_reason: cause instanceof Error ? cause.message : "credential lookup failed",
-        });
-      }
-    })();
+    // Bind each ingress channel strictly to its dedicated endpoint (Server v2 §2.2, Addendum #6).
+    if (socketIdentity.channel === "authorize-provider" && req.url === "/authorize-provider") {
+      void handleAuthorizeProvider(req, res, socketIdentity);
+      return;
+    }
+    if (socketIdentity.channel === "authorize-git" && req.url === "/authorize-git") {
+      void handleAuthorizeGit(req, res, socketIdentity);
+      return;
+    }
+    if (socketIdentity.channel === "git-push-result" && req.url === "/git-push-result") {
+      void handleGitPushResult(req, res, socketIdentity);
+      return;
+    }
+
+    safeJsonReply(req, res, 403, {
+      ok: false,
+      allowed: false,
+      error: "ingress channel does not permit requested endpoint",
+      deny_reason: "ingress channel does not permit requested endpoint",
+    });
   });
 
   yield* Effect.addFinalizer(() => Effect.sync(() => authHttpServer.close()));
 
   const accept = (socket: NodeNet.Socket) => {
-    let received = Buffer.alloc(0);
+    let received: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     socket.setTimeout(PREFACE_TIMEOUT_MS, () => socket.destroy());
     const onData = (chunk: Buffer) => {
       received = Buffer.concat([received, chunk]);
@@ -290,6 +593,7 @@ const make = Effect.gen(function* () {
         if (received.length > PREFACE_LIMIT_BYTES) socket.destroy();
         return;
       }
+      socket.pause();
       socket.setTimeout(0);
       socket.off("data", onData);
       const parsed = decodeIngressPreface(received.subarray(0, newline).toString("utf8"));
@@ -304,7 +608,7 @@ const make = Effect.gen(function* () {
         socket.destroy();
         return;
       }
-      identities.set(socket, { threadId, generation, confinement });
+      identities.set(socket, { threadId, generation, confinement, channel });
       const sockets = liveSockets.get(threadId) ?? new Set();
       liveSockets.set(threadId, sockets.add(socket));
       socket.once("close", () => {
@@ -316,6 +620,7 @@ const make = Effect.gen(function* () {
       const rest = received.subarray(newline + 1);
       if (rest.length > 0) socket.unshift(rest);
       targetServer.emit("connection", socket);
+      socket.resume();
     };
     socket.on("data", onData);
     socket.once("error", () => socket.destroy());
@@ -358,9 +663,21 @@ const make = Effect.gen(function* () {
           providerBindings.delete(threadId);
         }),
     ),
+    registerGitBinding: Effect.fn("ContainerIngress.registerGitBinding")(
+      (threadId: ThreadId, binding: ContainerGitAuthBinding) =>
+        Effect.sync(() => {
+          gitBindings.set(threadId, binding);
+        }),
+    ),
+    unregisterGitBinding: Effect.fn("ContainerIngress.unregisterGitBinding")((threadId: ThreadId) =>
+      Effect.sync(() => {
+        gitBindings.delete(threadId);
+      }),
+    ),
     closeThread: Effect.fn("ContainerIngress.closeThread")((threadId: ThreadId) =>
       Effect.sync(() => {
         providerBindings.delete(threadId);
+        gitBindings.delete(threadId);
         for (const socket of liveSockets.get(threadId) ?? []) socket.destroy();
       }),
     ),
@@ -378,6 +695,8 @@ export const layerNone = Layer.succeed(
     unregisterProviderBinding: Effect.fn("ContainerIngress.unregisterProviderBinding")(
       function* () {},
     ),
+    registerGitBinding: Effect.fn("ContainerIngress.registerGitBinding")(function* () {}),
+    unregisterGitBinding: Effect.fn("ContainerIngress.unregisterGitBinding")(function* () {}),
     closeThread: Effect.fn("ContainerIngress.closeThread")(function* () {}),
   }),
 );
