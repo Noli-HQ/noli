@@ -889,8 +889,11 @@ const make = Effect.gen(function* () {
       latest.homeVolume ?? ContainerRuntime.homeVolumeName(threadId),
       meta?.claudeVolume ?? ContainerRuntime.claudeVolumeName(threadId),
       meta?.codexVolume ?? ContainerRuntime.codexVolumeName(threadId),
+      meta?.opencodeVolume ?? ContainerRuntime.opencodeVolumeName(threadId),
     ];
-    yield* runtime.removeVolumes(volumes, latest.engineId);
+    if (latest.engineId !== null) {
+      yield* runtime.removeVolumes(volumes, latest.engineId);
+    }
     yield* store.updateState(threadId, {
       clearHomePending: false,
       updatedAt: yield* nowIso,
@@ -1360,6 +1363,7 @@ const make = Effect.gen(function* () {
         homeVolume: created.homeVolume,
         claudeVolume: created.claudeVolume,
         codexVolume: created.codexVolume,
+        opencodeVolume: created.opencodeVolume,
         gitdirVolume: created.gitdirVolume,
         volumeLayout: created.volumeLayout,
         gitdirSeededAt: created.gitdirSeededAt,
@@ -1927,9 +1931,9 @@ const make = Effect.gen(function* () {
     const deleteMeta = yield* store.getRuntimeMeta(threadId);
     yield* notifyLifecycleListeners(threadId, "delete");
     const cleanupErr = yield* Effect.gen(function* () {
-      yield* runtime.removeGitInspectOrphan(threadId, record.engineId);
-      yield* runtime.removeWorkspaceInspectOrphan(threadId, record.engineId);
       if (record.engineId !== null) {
+        yield* runtime.removeGitInspectOrphan(threadId, record.engineId);
+        yield* runtime.removeWorkspaceInspectOrphan(threadId, record.engineId);
         const resources = yield* store.listRuntimeResources(record.engineId);
         for (const resource of resources) {
           if (
@@ -1957,9 +1961,12 @@ const make = Effect.gen(function* () {
         record.homeVolume,
         deleteMeta?.claudeVolume ?? null,
         deleteMeta?.codexVolume ?? null,
+        deleteMeta?.opencodeVolume ?? null,
+        deleteMeta?.antigravityVolume ?? null,
+        deleteMeta?.workspaceVolume ?? null,
         record.gitdirVolume,
       ].filter((v): v is string => v !== null);
-      if (volumesToRemove.length > 0) {
+      if (volumesToRemove.length > 0 && (record.engineId !== null || record.containerId !== null)) {
         yield* runtime.removeVolumes(volumesToRemove, record.engineId);
       }
     }).pipe(

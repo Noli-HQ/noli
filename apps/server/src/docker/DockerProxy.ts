@@ -522,7 +522,9 @@ const CONTAINER_DEP_MAX = 16;
 const LINEAGE_WARN_INTERVAL_MS = 60_000;
 /** Exec IDs a bound socket remembers, for the calls that follow their create. */
 const EXECS_REMEMBERED = 256;
-const NOLI_LABEL = /^codes\.noli\./;
+// Gate E1: strip both `codes.noli.*` and `noli.*` (including `noli.managed`) from agent-controlled
+// create requests; protection itself is classified solely via ContainerRuntimeResources.
+const NOLI_LABEL = /^(?:codes\.noli\.|noli\.)/;
 /** A volume Noli made for a request: which request, so its cleanup finds only those. */
 const NONCE_LABEL = "codes.noli.nonce";
 const toJsonText = (value: unknown): string => JSON.stringify(value) ?? "null";
@@ -2927,6 +2929,9 @@ const make = Effect.gen(function* () {
         }
       }
       for (const volume of facts.volumes) {
+        if (isRuntimeResource(ctx.engineId, "volume", volume, volume)) {
+          return { refusal: notOwned(`volume ${volume}`, null) } as const;
+        }
         const found = yield* lookup(ctx, "volume", volume);
         if (found === null) {
           missing.push(volume);
@@ -3210,6 +3215,9 @@ const make = Effect.gen(function* () {
     const read = yield* readJson(conn, request, DockerPolicy.DOCKER_BODY_KEYS.volumeCreate);
     if ("refused" in read) return read.refused;
     const name = text(read.body.Name);
+    if (name !== "" && isRuntimeResource(session.engineId, "volume", name, name)) {
+      return yield* refuse(conn, request, notOwned(`volume ${name}`, null));
+    }
     const settled = yield* settle(
       session,
       conn,

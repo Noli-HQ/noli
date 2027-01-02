@@ -62,6 +62,8 @@ import * as ServerConfig from "../config.ts";
 import * as ContainerEngineWatch from "../containers/ContainerEngineWatch.ts";
 import { engineIssueOf } from "../containers/ContainerExit.ts";
 import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
+import { CONTAINER_WORKSPACE } from "../containers/containerHarnessEnv.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -580,6 +582,7 @@ export const layer: Layer.Layer<
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const engineWatch = yield* Effect.serviceOption(ContainerEngineWatch.ContainerEngineWatch);
     const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
     const serviceScope = yield* Effect.scope;
 
     const moveRun = Effect.fnUntraced(function* (input: {
@@ -1612,10 +1615,39 @@ export const layer: Layer.Layer<
           return;
         }
       }
+      // Gate W1: resolve authoritative execution workspace BEFORE any host worktree
+      // check, restore, setup script, or host project fallback.
+      const resolvedThreadWorkspace = Option.isSome(containerTarget)
+        ? yield* containerTarget.value
+            .resolveThreadWorkspace({ threadId: projection.thread.id, allowPending: true })
+            .pipe(Effect.result)
+        : projection.thread.executionTarget === "container"
+          ? ({
+              _tag: "Success" as const,
+              success: {
+                kind: "container" as const,
+                threadId: projection.thread.id,
+                generation: 0,
+              },
+            } as const)
+          : null;
+      if (resolvedThreadWorkspace !== null && resolvedThreadWorkspace._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "workspace-resolution-failure",
+          title: "Couldn't resolve thread workspace",
+          error: resolvedThreadWorkspace.failure,
+          message: resolvedThreadWorkspace.failure.message,
+          reason: "other",
+        });
+        return;
+      }
+      const isContainerWorkspace =
+        resolvedThreadWorkspace !== null && resolvedThreadWorkspace.success.kind === "container";
       // Compacting only rewrites the conversation. A worktree removed after its work landed stays
       // removed; the next message recreates it. Automatic compactions restore it as before, so
       // a finished thread never gets this error without anyone asking to compact.
       if (
+        !isContainerWorkspace &&
         isCompactionCommandMessage(providerMessage) &&
         idleCompactionOf(providerMessage) === undefined &&
         Option.isSome(yield* findRemovedWorktree(projection.thread))
@@ -1670,11 +1702,16 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      if (projection.thread.executionTarget === "container" && Option.isSome(engineWatch)) {
+      if (
+        (isContainerWorkspace || projection.thread.executionTarget === "container") &&
+        Option.isSome(engineWatch)
+      ) {
         const issue = yield* engineWatch.value.issue;
         if (issue !== null && (yield* waitForEngine(run, issue))) return;
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const recreateResult = isContainerWorkspace
+        ? ({ _tag: "Success" as const, success: undefined } as const)
+        : yield* Effect.result(restoreMissingWorktree(projection.thread));
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         const { worktreePath } = projection.thread;
@@ -1695,9 +1732,10 @@ export const layer: Layer.Layer<
       }
       if (recreateResult.success !== undefined)
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated = setupDeferredForHeldFiles
-        ? undefined
-        : (recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread)));
+      const recreated =
+        isContainerWorkspace || setupDeferredForHeldFiles
+          ? undefined
+          : (recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread)));
       const skipSetupForHeldFiles =
         recreated !== undefined &&
         Option.isSome(hostForks) &&
@@ -4184,13 +4222,62 @@ export const layer: Layer.Layer<
           let policyPaths: ReadonlyArray<string> = [];
           let setupDeferredForHeldFiles = false;
           const withLease = Effect.gen(function* () {
+            const resolvedLeaseWorkspace = Option.isSome(containerTarget)
+              ? yield* containerTarget.value
+                  .resolveThreadWorkspace({ threadId: thread.id, allowPending: true })
+                  .pipe(Effect.result)
+              : thread.executionTarget === "container"
+                ? ({
+                    _tag: "Success" as const,
+                    success: { kind: "container" as const, threadId: thread.id, generation: 0 },
+                  } as const)
+                : null;
+            if (resolvedLeaseWorkspace !== null && resolvedLeaseWorkspace._tag === "Failure") {
+              // Fail closed inside start() via settleStartFailure without touching host project root.
+              return yield* start(
+                input,
+                captureStartingRun,
+                undefined,
+                admissionValid,
+                undefined,
+                setupDeferredForHeldFiles,
+              ).pipe(Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)));
+            }
+            if (
+              resolvedLeaseWorkspace !== null &&
+              resolvedLeaseWorkspace.success.kind === "container"
+            ) {
+              const startAttempt = start(
+                input,
+                captureStartingRun,
+                CONTAINER_WORKSPACE,
+                admissionValid,
+                undefined,
+                setupDeferredForHeldFiles,
+              );
+              return yield* startAttempt.pipe(
+                Effect.filterOrElse(
+                  (started) => started !== CUT_TURN_SETTLED,
+                  () => startAttempt,
+                ),
+                Effect.filterOrElse(
+                  (started) => started !== CUT_TURN_SETTLED,
+                  () => startAttempt,
+                ),
+                Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
+              );
+            }
+            const hostCwd =
+              resolvedLeaseWorkspace?.success.kind === "host"
+                ? resolvedLeaseWorkspace.success.path
+                : undefined;
             const project =
               thread.worktreePath === null
                 ? yield* projects
                     .get(thread.projectId, { includeDeleted: true })
                     .pipe(Effect.map(Option.getOrUndefined))
                 : undefined;
-            const cwd = thread.worktreePath ?? project?.workspaceRoot;
+            const cwd = hostCwd ?? thread.worktreePath ?? project?.workspaceRoot;
             const shared = project ? yield* sharedCheckoutRoots(project, policyPaths) : undefined;
             // Settling a turn a restart cut off, or moving to a compacted session, changes what a
             // start reads, so it starts again; each can happen once.

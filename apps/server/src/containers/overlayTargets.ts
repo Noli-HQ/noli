@@ -1,10 +1,10 @@
-export type OverlayHarness = "claude" | "codex";
+export type OverlayHarness = "claude" | "codex" | "opencode";
 export type OverlayTargetKind = "file" | "directory";
 
 export interface ContainerOverlayTarget {
   readonly harness: OverlayHarness;
   readonly relativePath: string;
-  /** Path inside the thread container (under `/noli/home/.claude` or `/noli/home/.codex`). */
+  /** Path inside the thread container (under `.claude`, `.codex`, or `.config/opencode`). */
   readonly containerPath: string;
   /** Relative path inside a published immutable overlay snapshot directory. */
   readonly snapshotRelativePath: string;
@@ -15,6 +15,7 @@ export interface ContainerOverlayTarget {
 
 export const CONTAINER_CLAUDE_MOUNT_ROOT = "/noli/home/.claude";
 export const CONTAINER_CODEX_MOUNT_ROOT = "/noli/home/.codex";
+export const CONTAINER_OPENCODE_MOUNT_ROOT = "/noli/home/.config/opencode";
 export const CONTAINER_TMP_DIR = "/noli/home/.noli-tmp";
 export const CONTAINER_INPUTS_DIR = "/noli/inputs";
 
@@ -24,7 +25,12 @@ const target = (
   kind: OverlayTargetKind,
   placeholder?: boolean,
 ): ContainerOverlayTarget => {
-  const root = harness === "claude" ? CONTAINER_CLAUDE_MOUNT_ROOT : CONTAINER_CODEX_MOUNT_ROOT;
+  const root =
+    harness === "claude"
+      ? CONTAINER_CLAUDE_MOUNT_ROOT
+      : harness === "codex"
+        ? CONTAINER_CODEX_MOUNT_ROOT
+        : CONTAINER_OPENCODE_MOUNT_ROOT;
   return {
     harness,
     relativePath,
@@ -37,8 +43,9 @@ const target = (
 
 /**
  * Authoritative list of immutable `:ro` overlay targets mounted over per-harness volume roots
- * (`/noli/home/.claude` and `/noli/home/.codex`, Server v2 §5.1). Every target is ALWAYS mounted
- * (as an empty stub when absent on the host) so an agent cannot plant files or symlinks there.
+ * (`/noli/home/.claude`, `/noli/home/.codex`, and `/noli/home/.config/opencode`). Every target
+ * is ALWAYS mounted (as an empty stub when absent on the host) so an agent cannot plant files
+ * or symlinks there.
  */
 export const CONTAINER_OVERLAY_TARGETS: ReadonlyArray<ContainerOverlayTarget> = [
   // Claude files
@@ -65,6 +72,10 @@ export const CONTAINER_OVERLAY_TARGETS: ReadonlyArray<ContainerOverlayTarget> = 
   target("codex", "rules", "directory"),
   target("codex", "prompts", "directory"),
   target("codex", "plugins", "directory"),
+  // OpenCode files & folders (dedicated opencode_volume mounted at /noli/home/.config/opencode)
+  target("opencode", "opencode.json", "file"),
+  target("opencode", "skills", "directory"),
+  target("opencode", "commands", "directory"),
 ];
 
 export const CLAUDE_OVERLAY_TARGET_NAMES: ReadonlySet<string> = new Set(
@@ -75,6 +86,12 @@ export const CLAUDE_OVERLAY_TARGET_NAMES: ReadonlySet<string> = new Set(
 
 export const CODEX_OVERLAY_TARGET_NAMES: ReadonlySet<string> = new Set(
   CONTAINER_OVERLAY_TARGETS.filter((entry) => entry.harness === "codex").map(
+    (entry) => entry.relativePath,
+  ),
+);
+
+export const OPENCODE_OVERLAY_TARGET_NAMES: ReadonlySet<string> = new Set(
+  CONTAINER_OVERLAY_TARGETS.filter((entry) => entry.harness === "opencode").map(
     (entry) => entry.relativePath,
   ),
 );

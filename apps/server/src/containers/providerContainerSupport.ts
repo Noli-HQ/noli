@@ -13,7 +13,10 @@ export type TurnTarget = ContainerTarget.ResolvedContainerTarget["target"];
 export const driverServesTarget = (
   driver: ProviderDriverKind | undefined,
   target: TurnTarget | undefined,
-  account: { readonly chatGpt?: boolean | undefined } = {},
+  account: {
+    readonly chatGpt?: boolean | undefined;
+    readonly openCodeEndpointSupported?: boolean | undefined;
+  } = {},
 ): boolean =>
   target === undefined ||
   target === "host" ||
@@ -22,7 +25,7 @@ export const driverServesTarget = (
     evaluateProviderContainerSupport(driver, account) === "supported");
 
 export const CHATGPT_UNSUPPORTED_REASON =
-  "Codex cannot run in a container on a ChatGPT sign-in yet. Pick Claude Code, or a Codex account with an API key.";
+  "Codex cannot run in a container on a ChatGPT sign-in yet. Pick Claude Code, a Codex account with an API key, or a qualifying OpenCode account.";
 
 export const unsupportedDriverReason = (driverName: string) =>
-  `${driverName} cannot run in a container thread yet. Pick Claude Code or Codex.`;
+  `${driverName} cannot run in a container thread yet. Pick Claude Code, Codex, or a qualifying OpenCode endpoint account.`;

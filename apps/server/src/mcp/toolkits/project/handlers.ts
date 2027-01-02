@@ -868,6 +868,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ? undefined
             : yield* projectWorktreePath(project.workspaceRoot, input.worktreePath);
         const cwd = worktreePath ?? project.workspaceRoot;
+        if (
+          (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) !== null
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "Cannot import a thread into a confined container worktree path.",
+          });
+        }
         const registry = yield* ProviderRegistry.ProviderRegistry;
         const { instanceId, options } = input.modelSelection;
         let providers = yield* registry.getProviders;

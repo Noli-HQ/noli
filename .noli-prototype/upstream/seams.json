@@ -660,5 +660,60 @@
     "file": "apps/web/src/routes/__root.tsx",
     "symbol": "ContainerDialogHost",
     "purpose": "Host the container rebuild, Host fork and held-files dialogs"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/RuntimePolicy.ts",
+    "symbol": "ContainerTarget.ContainerTarget, CONTAINER_WORKSPACE",
+    "purpose": "Gate W1: resolve confined threads through ContainerTarget.resolveThreadWorkspace to /workspace without reading host project roots, WorkspaceFolders, or AgentThreadEnvironment"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: skip host cwd stat for confined threads and release sessions when container generation changes"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ProviderSwitchService.ts",
+    "symbol": "ContainerTarget.ContainerTarget, CONTAINER_WORKSPACE",
+    "purpose": "Gate W1: resolve confined provider switch cwd through ContainerTarget.resolveThreadWorkspace without falling back to host project roots"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ThreadPullRequestService.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: resolve PR lookup cwd via ContainerTarget.resolveThreadWorkspace, using the documented forge-lookup exception without touching confined worktrees"
+  },
+  {
+    "file": "apps/server/src/project/ThreadWorkspaceService.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: fail closed on promote and moveWorkspace for confined or unknown threads"
+  },
+  {
+    "file": "apps/server/src/peer/handoff/ThreadHandoff.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: fail closed on handoff options and start for confined or unknown threads before touching host project roots"
+  },
+  {
+    "file": "apps/server/src/project/AgentSessionImporter.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: refuse native history import for confined or unknown threads"
+  },
+  {
+    "file": "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: route confined parent workspace and worktree isolation queries through ContainerTarget.resolveThreadWorkspace"
+  },
+  {
+    "file": "apps/server/src/mcp/toolkits/pullRequests/handlers.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: resolve PR toolkit thread cwd through ContainerTarget.resolveThreadWorkspace"
+  },
+  {
+    "file": "apps/server/src/provider/Drivers/OpenCodeDriver.ts",
+    "symbol": "ContainerOpenCodeLaunch.ContainerOpenCodeLaunch, ContainerTarget.ContainerTarget, ContainerExit.ContainerExit",
+    "purpose": "Launch per-thread confined OpenCode 2 container servers over dial_local with ContainerExit classification and skip host workspace scans on confined paths"
+  },
+  {
+    "file": "packages/provider-opencode/src/server/v2/adapter.ts",
+    "symbol": "OpenCode2AdapterOptions",
+    "purpose": "Allow per-thread confined OpenCode 2 instances with isolated sessions, container workspace defaultCwd, MCP endpoint/filter injection, and container attachment staging"
   }
 ]

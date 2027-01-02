@@ -8,9 +8,11 @@ import * as Layer from "effect/Layer";
 import { resolveNearestRealpathAsync, resolveNearestRealpathSync } from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import {
+  containerWorkspaceRef,
   currentConfinedWorktreeRoots,
   matchConfinedWorktreeOverlap,
   matchConfinedWorktreeRoot,
+  parseContainerWorkspaceRef,
   type ConfinedRootMatch,
 } from "./confinedWorktreeRegistry.ts";
 
@@ -94,6 +96,28 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
 
   const resolvePath = Effect.fn("ConfinedWorkspaces.resolvePath")(function* (targetPath: string) {
+    const parsedRef = parseContainerWorkspaceRef(targetPath);
+    if (parsedRef !== null) {
+      const threadId = parsedRef.threadId as ThreadId;
+      const worktreeRoot = containerWorkspaceRef(threadId);
+      const record = yield* store.get(threadId).pipe(Effect.orElseSucceed(() => null));
+      if (record === null || record.executionTarget !== "container") {
+        return {
+          kind: "unknown",
+          threadId,
+          worktreeRoot,
+          relativePath: parsedRef.relativePath,
+          reason: record === null ? "record_missing" : "inconsistent_target",
+        } satisfies ResolvedConfinedPath;
+      }
+      return {
+        kind: "container",
+        threadId,
+        worktreeRoot,
+        relativePath: parsedRef.relativePath,
+        record,
+      } satisfies ResolvedConfinedPath;
+    }
     if (currentConfinedWorktreeRoots().size === 0) {
       return { kind: "host" } satisfies ResolvedConfinedPath;
     }

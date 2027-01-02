@@ -16,7 +16,12 @@ import {
   accountDriverKind,
   accountIdOfInstance,
   type AccountKind,
+  type AccountRecord,
 } from "@noli/contracts/accounts";
+import {
+  classifyOpenCodeContainerEndpoint,
+  isModelAccountApprovedForProject,
+} from "@noli/shared/containerPolicy";
 import type { ProjectId } from "@noli/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES } from "@noli/contracts/model";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
@@ -197,9 +202,34 @@ export const make = Effect.gen(function* () {
     const schedule = accountScheduleFor(current.accountRouting, driver);
     const providerList = yield* providers.getProviders;
     const all = yield* accounts.list;
+    const openCodeEndpointSupportedFor = (
+      account: AccountRecord | undefined,
+      containerPolicy: (typeof current)["containerPolicy"],
+      projectId: AccountResolveInput["projectId"],
+    ): boolean | undefined => {
+      if (account === undefined || account.kind !== "opencode-api-key") return undefined;
+      const baseUrl = account.endpoint?.baseUrl;
+      if (baseUrl === undefined || baseUrl.trim().length === 0) return false;
+      if (projectId !== null) {
+        return isModelAccountApprovedForProject({
+          policy: containerPolicy,
+          projectId,
+          accountId: account.id,
+          baseUrl,
+        }).allowed;
+      }
+      return classifyOpenCodeContainerEndpoint(baseUrl).kind === "hosted_https";
+    };
     const cannotRunThere = (account: (typeof all)[number]) =>
       accountDriverKind(account.kind) === driver &&
-      !driverServesTarget(driver, input.target, { chatGpt: isChatGpt(account, providerList) });
+      !driverServesTarget(driver, input.target, {
+        chatGpt: isChatGpt(account, providerList),
+        openCodeEndpointSupported: openCodeEndpointSupportedFor(
+          account,
+          current.containerPolicy,
+          input.projectId,
+        ),
+      });
     // A subscription that cannot run there still keeps the user's API keys from being billed in its
     // place, unless they allowed that: then a key must be picked by name.
     const keysWithheld =
@@ -303,7 +333,21 @@ export const make = Effect.gen(function* () {
       (yield* instances.getInstance(instanceId))?.driverKind ??
       anyAccountDriverOf(instanceId);
     const chatGpt = account !== undefined && isChatGpt(account, yield* providers.getProviders);
-    if (driverServesTarget(driver, input.target, { chatGpt })) return;
+    const currentSettings = yield* settings.getSettings.pipe(Effect.orDie);
+    const openCodeEndpointSupported =
+      account !== undefined && account.kind === "opencode-api-key"
+        ? account.endpoint?.baseUrl !== undefined && account.endpoint.baseUrl.trim().length > 0
+          ? input.projectId !== null
+            ? isModelAccountApprovedForProject({
+                policy: currentSettings.containerPolicy,
+                projectId: input.projectId,
+                accountId: account.id,
+                baseUrl: account.endpoint.baseUrl,
+              }).allowed
+            : classifyOpenCodeContainerEndpoint(account.endpoint.baseUrl).kind === "hosted_https"
+          : false
+        : undefined;
+    if (driverServesTarget(driver, input.target, { chatGpt, openCodeEndpointSupported })) return;
     return yield* new AccountTargetUnsupportedError({
       ...(driver === undefined ? {} : { driver }),
       ...(driverServesTarget(driver, input.target) ? { chatGpt } : {}),

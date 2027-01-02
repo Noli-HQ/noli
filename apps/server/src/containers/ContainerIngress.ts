@@ -23,6 +23,7 @@ const PREFACE_LIMIT_BYTES = 1024;
 const PREFACE_TIMEOUT_MS = 3_000;
 const AUTH_BODY_LIMIT_BYTES = 64 * 1024;
 const GIT_AUTH_TIMEOUT_MS = 8_000;
+const MODEL_AUTH_TIMEOUT_MS = 8_000;
 
 export const INGRESS_PROTOCOL_VERSION = 1;
 
@@ -30,7 +31,8 @@ export type ContainerIngressChannel =
   | "mcp"
   | "authorize-provider"
   | "authorize-git"
-  | "git-push-result";
+  | "git-push-result"
+  | "authorize-model";
 
 export interface ContainerIngressIdentity {
   readonly threadId: ThreadId;
@@ -116,13 +118,49 @@ export interface ContainerGitAuthBinding {
   ) => Effect.Effect<ContainerGitPushResultOutcome>;
 }
 
+export interface ContainerModelAuthInput {
+  readonly threadId: ThreadId;
+  readonly generation: number;
+  readonly serverId: string;
+  readonly method: string;
+  readonly rawTarget: string;
+  readonly upgrade?: "websocket" | undefined;
+}
+
+export interface ContainerModelAuthDecision {
+  readonly allowed: boolean;
+  readonly denyStatus?: number | undefined;
+  readonly denyReason?: string | undefined;
+  readonly upstreamUrl?: string | undefined;
+  readonly injectHeaders?: Readonly<Record<string, string>> | undefined;
+  readonly stripHeaders?: ReadonlyArray<string> | undefined;
+  readonly allowLoopbackDial?: boolean | undefined;
+  readonly dialIp?: string | undefined;
+  readonly dialPort?: number | undefined;
+  readonly maxFirstByteTimeoutMs?: number | undefined;
+}
+
+export interface ContainerModelAuthBinding {
+  readonly generation: number;
+  readonly serverId: string;
+  readonly authorizeModel: (
+    input: ContainerModelAuthInput,
+  ) => Effect.Effect<ContainerModelAuthDecision>;
+}
+
 const IngressPrefaceSchema = Schema.fromJsonString(
   Schema.Struct({
     version: Schema.Literal(INGRESS_PROTOCOL_VERSION),
     thread_id: Schema.NonEmptyString,
     generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
     confinement: Schema.Literal("container"),
-    channel: Schema.Literals(["mcp", "authorize-provider", "authorize-git", "git-push-result"]),
+    channel: Schema.Literals([
+      "mcp",
+      "authorize-provider",
+      "authorize-git",
+      "git-push-result",
+      "authorize-model",
+    ]),
   }),
 );
 const decodeIngressPreface = Schema.decodeUnknownOption(IngressPrefaceSchema);
@@ -178,6 +216,20 @@ const GitPushResultRequestSchema = Schema.fromJsonString(
   }),
 );
 const decodeGitPushResultRequest = Schema.decodeUnknownOption(GitPushResultRequestSchema);
+
+const ModelAuthRequestSchema = Schema.fromJsonString(
+  Schema.Struct({
+    version: Schema.Literal(INGRESS_PROTOCOL_VERSION),
+    thread_id: Schema.NonEmptyString,
+    generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    confinement: Schema.Literal("container"),
+    server_id: Schema.NonEmptyString,
+    method: Schema.NonEmptyString,
+    raw_target: Schema.NonEmptyString,
+    upgrade: Schema.optionalKey(Schema.Literal("websocket")),
+  }),
+);
+const decodeModelAuthRequest = Schema.decodeUnknownOption(ModelAuthRequestSchema);
 
 /** Exact HTTP method + path pairs allowed through the M1/M2 Claude scoped-TLS provider gateway. */
 export const CLAUDE_GATEWAY_ALLOWED_ENDPOINTS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
@@ -241,6 +293,14 @@ export class ContainerIngress extends Context.Service<
       binding: ContainerGitAuthBinding,
     ) => Effect.Effect<void>;
     readonly unregisterGitBinding: (threadId: ThreadId) => Effect.Effect<void>;
+    /** Binds a thread's host-side named model-server authorizer for `/authorize-model`. */
+    readonly registerModelBinding?: (
+      threadId: ThreadId,
+      binding: ContainerModelAuthBinding,
+    ) => Effect.Effect<void>;
+    readonly unregisterModelBinding?: (threadId: ThreadId) => Effect.Effect<void>;
+    /** Tears down live `/authorize-model` sockets for a thread upon account/approval revocation. */
+    readonly closeModelStreamsForThread?: (threadId: ThreadId) => Effect.Effect<void>;
     /** Immediately tears down every live ingress socket for a stopped, detached, or tainted thread. */
     readonly closeThread: (threadId: ThreadId) => Effect.Effect<void>;
   }
@@ -294,8 +354,10 @@ const make = Effect.gen(function* () {
   const runPromise = Effect.runPromiseWith(services);
   const identities = new WeakMap<NodeNet.Socket, ContainerIngressIdentity>();
   const liveSockets = new Map<string, Set<NodeNet.Socket>>();
+  const liveModelSockets = new Map<string, Set<NodeNet.Socket>>();
   const providerBindings = new Map<string, ContainerProviderAuthBinding>();
   const gitBindings = new Map<string, ContainerGitAuthBinding>();
+  const modelBindings = new Map<string, ContainerModelAuthBinding>();
   let mcpHttpServer: NodeHttp.Server | undefined;
 
   const safeJsonReply = (
@@ -549,6 +611,113 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const handleAuthorizeModel = async (
+    req: NodeHttp.IncomingMessage,
+    res: NodeHttp.ServerResponse,
+    socketIdentity: ContainerIngressIdentity,
+  ) => {
+    const raw = await readBoundedBody(req, AUTH_BODY_LIMIT_BYTES);
+    if (raw === null) {
+      safeJsonReply(req, res, 400, {
+        allowed: false,
+        deny_status: 400,
+        deny_reason: "model authorization body invalid or too large",
+      });
+      return;
+    }
+    const parsed = decodeModelAuthRequest(raw);
+    if (Option.isNone(parsed)) {
+      safeJsonReply(req, res, 400, {
+        allowed: false,
+        deny_status: 400,
+        deny_reason: "malformed model authorization payload",
+      });
+      return;
+    }
+    const payload = parsed.value;
+    if (
+      payload.thread_id !== socketIdentity.threadId ||
+      payload.generation !== socketIdentity.generation
+    ) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "container identity mismatch",
+      });
+      return;
+    }
+    if (payload.upgrade === "websocket") {
+      safeJsonReply(req, res, 200, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "websocket upgrade denied by model gateway policy",
+      });
+      return;
+    }
+    const binding = modelBindings.get(socketIdentity.threadId);
+    if (binding === undefined || binding.generation !== socketIdentity.generation) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "no active model binding for thread",
+      });
+      return;
+    }
+    if (binding.serverId !== payload.server_id) {
+      safeJsonReply(req, res, 403, {
+        allowed: false,
+        deny_status: 403,
+        deny_reason: "model server id does not match active thread binding",
+      });
+      return;
+    }
+    try {
+      const maybeDecision = await runPromise(
+        binding
+          .authorizeModel({
+            threadId: socketIdentity.threadId,
+            generation: socketIdentity.generation,
+            serverId: payload.server_id,
+            method: payload.method,
+            rawTarget: payload.raw_target,
+            ...(payload.upgrade === undefined ? {} : { upgrade: payload.upgrade }),
+          })
+          .pipe(Effect.timeoutOption(Duration.millis(MODEL_AUTH_TIMEOUT_MS))),
+      );
+      if (Option.isNone(maybeDecision)) {
+        safeJsonReply(req, res, 502, {
+          allowed: false,
+          deny_status: 502,
+          deny_reason: "model authorization timed out",
+        });
+        return;
+      }
+      const decision = maybeDecision.value;
+      safeJsonReply(req, res, 200, {
+        allowed: decision.allowed,
+        ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
+        ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
+        ...(decision.upstreamUrl === undefined ? {} : { upstream_url: decision.upstreamUrl }),
+        ...(decision.injectHeaders === undefined ? {} : { inject_headers: decision.injectHeaders }),
+        ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
+        ...(decision.allowLoopbackDial === undefined
+          ? {}
+          : { allow_loopback_dial: decision.allowLoopbackDial }),
+        ...(decision.dialIp === undefined ? {} : { dial_ip: decision.dialIp }),
+        ...(decision.dialPort === undefined ? {} : { dial_port: decision.dialPort }),
+        ...(decision.maxFirstByteTimeoutMs === undefined
+          ? {}
+          : { max_first_byte_timeout_ms: decision.maxFirstByteTimeoutMs }),
+      });
+    } catch (cause) {
+      safeJsonReply(req, res, 502, {
+        allowed: false,
+        deny_status: 502,
+        deny_reason: cause instanceof Error ? cause.message : "model authorization failed",
+      });
+    }
+  };
+
   const authHttpServer = NodeHttp.createServer((req, res) => {
     const socketIdentity = identities.get(req.socket);
     if (socketIdentity === undefined || req.method !== "POST") {
@@ -570,6 +739,10 @@ const make = Effect.gen(function* () {
     }
     if (socketIdentity.channel === "git-push-result" && req.url === "/git-push-result") {
       void handleGitPushResult(req, res, socketIdentity);
+      return;
+    }
+    if (socketIdentity.channel === "authorize-model" && req.url === "/authorize-model") {
+      void handleAuthorizeModel(req, res, socketIdentity);
       return;
     }
 
@@ -611,10 +784,21 @@ const make = Effect.gen(function* () {
       identities.set(socket, { threadId, generation, confinement, channel });
       const sockets = liveSockets.get(threadId) ?? new Set();
       liveSockets.set(threadId, sockets.add(socket));
+      const modelSockets =
+        channel === "authorize-model" ? (liveModelSockets.get(threadId) ?? new Set()) : null;
+      if (modelSockets !== null) {
+        liveModelSockets.set(threadId, modelSockets.add(socket));
+      }
       socket.once("close", () => {
         sockets.delete(socket);
         if (sockets.size === 0 && liveSockets.get(threadId) === sockets) {
           liveSockets.delete(threadId);
+        }
+        if (modelSockets !== null) {
+          modelSockets.delete(socket);
+          if (modelSockets.size === 0 && liveModelSockets.get(threadId) === modelSockets) {
+            liveModelSockets.delete(threadId);
+          }
         }
       });
       const rest = received.subarray(newline + 1);
@@ -674,10 +858,29 @@ const make = Effect.gen(function* () {
         gitBindings.delete(threadId);
       }),
     ),
+    registerModelBinding: Effect.fn("ContainerIngress.registerModelBinding")(
+      (threadId: ThreadId, binding: ContainerModelAuthBinding) =>
+        Effect.sync(() => {
+          modelBindings.set(threadId, binding);
+        }),
+    ),
+    unregisterModelBinding: Effect.fn("ContainerIngress.unregisterModelBinding")(
+      (threadId: ThreadId) =>
+        Effect.sync(() => {
+          modelBindings.delete(threadId);
+        }),
+    ),
+    closeModelStreamsForThread: Effect.fn("ContainerIngress.closeModelStreamsForThread")(
+      (threadId: ThreadId) =>
+        Effect.sync(() => {
+          for (const socket of liveModelSockets.get(threadId) ?? []) socket.destroy();
+        }),
+    ),
     closeThread: Effect.fn("ContainerIngress.closeThread")((threadId: ThreadId) =>
       Effect.sync(() => {
         providerBindings.delete(threadId);
         gitBindings.delete(threadId);
+        modelBindings.delete(threadId);
         for (const socket of liveSockets.get(threadId) ?? []) socket.destroy();
       }),
     ),
@@ -697,6 +900,11 @@ export const layerNone = Layer.succeed(
     ),
     registerGitBinding: Effect.fn("ContainerIngress.registerGitBinding")(function* () {}),
     unregisterGitBinding: Effect.fn("ContainerIngress.unregisterGitBinding")(function* () {}),
+    registerModelBinding: Effect.fn("ContainerIngress.registerModelBinding")(function* () {}),
+    unregisterModelBinding: Effect.fn("ContainerIngress.unregisterModelBinding")(function* () {}),
+    closeModelStreamsForThread: Effect.fn("ContainerIngress.closeModelStreamsForThread")(
+      function* () {},
+    ),
     closeThread: Effect.fn("ContainerIngress.closeThread")(function* () {}),
   }),
 );

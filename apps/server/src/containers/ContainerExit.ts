@@ -47,11 +47,17 @@ const POLICY_REFUSAL_TEXTS = [
   "provider request denied by policy",
   "websocket upgrade denied by policy",
   "websocket upgrade denied by provider gateway policy",
+  "websocket upgrade denied by model gateway policy",
   "provider authorization unavailable",
   "provider authorization failed",
   "gateway host revoked",
   "container identity mismatch",
   "no active provider binding for thread",
+  "no active model binding for thread",
+  "model server request denied by policy",
+  "model_account_not_approved",
+  "endpoint_fingerprint_mismatch",
+  "unsupported_model_endpoint",
 ];
 
 // ContainerIngress names the host in this one.

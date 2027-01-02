@@ -447,6 +447,7 @@ export const buildImmutableOverlaySnapshot = async (input: {
   readonly overlaysThreadDir: string;
   readonly claudeManagedHomeDir: string;
   readonly codexManagedHomeDir: string;
+  readonly opencodeSkillsDir?: string | undefined;
 }): Promise<BuiltContainerOverlay> => {
   await NodeFSP.mkdir(input.overlaysThreadDir, { recursive: true, mode: 0o700 });
   const stagingDir = NodePath.join(
@@ -459,12 +460,39 @@ export const buildImmutableOverlaySnapshot = async (input: {
   try {
     await NodeFSP.mkdir(NodePath.join(stagingDir, "claude"), { recursive: true, mode: 0o755 });
     await NodeFSP.mkdir(NodePath.join(stagingDir, "codex"), { recursive: true, mode: 0o755 });
+    await NodeFSP.mkdir(NodePath.join(stagingDir, "opencode"), { recursive: true, mode: 0o755 });
 
     for (const target of CONTAINER_OVERLAY_TARGETS) {
+      const dstPath = NodePath.join(stagingDir, target.snapshotRelativePath);
+
+      if (target.harness === "opencode") {
+        if (target.kind === "directory") {
+          await NodeFSP.mkdir(dstPath, { recursive: true, mode: 0o755 });
+          if (target.relativePath === "skills") {
+            const opencodeSkillsSource =
+              input.opencodeSkillsDir ?? NodePath.join(input.claudeManagedHomeDir, "skills");
+            await copyDirectorySanitized({
+              sourceDir: opencodeSkillsSource,
+              destDir: dstPath,
+              kind: "skill",
+              labelPrefix: "opencode/skills",
+              omitted,
+              budget,
+              depth: 0,
+            });
+          }
+          continue;
+        }
+        // Immutable empty opencode.json stub preserves OPENCODE_CONFIG_CONTENT precedence and
+        // prevents an agent from planting a config file on disk inside /noli/home/.config/opencode.
+        await NodeFSP.writeFile(dstPath, "{}\n", { mode: 0o444 });
+        await NodeFSP.chmod(dstPath, 0o444);
+        continue;
+      }
+
       const sourceRoot =
         target.harness === "claude" ? input.claudeManagedHomeDir : input.codexManagedHomeDir;
       const srcPath = NodePath.join(sourceRoot, target.relativePath);
-      const dstPath = NodePath.join(stagingDir, target.snapshotRelativePath);
 
       if (target.kind === "directory") {
         await NodeFSP.mkdir(dstPath, { recursive: true, mode: 0o755 });

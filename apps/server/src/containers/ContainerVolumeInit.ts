@@ -11,8 +11,8 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 import type * as ContainerStore from "./ContainerStore.ts";
 import { CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
 
-/** Volume layout version tracking separate `.claude` & `.codex` volumes plus `.noli-tmp`. */
-export const CURRENT_VOLUME_LAYOUT = 2;
+/** Volume layout version tracking separate `.claude`, `.codex`, `.config/opencode` volumes plus `.noli-tmp`. */
+export const CURRENT_VOLUME_LAYOUT = 3;
 
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -62,7 +62,7 @@ export function buildRootVolumeInitScript(input: {
   const lines: Array<string> = [
     "set -eu",
     // Ensure mountpoint directories inside /noli/home are real directories (never symlinks/files).
-    "for dir in /noli/home/.claude /noli/home/.codex /noli/home/.noli-tmp; do",
+    "for dir in /noli/home/.claude /noli/home/.codex /noli/home/.config /noli/home/.config/opencode /noli/home/.noli-tmp; do",
     '  if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then',
     '    rm -rf -- "$dir"',
     "  fi",
@@ -71,9 +71,14 @@ export function buildRootVolumeInitScript(input: {
     "mkdir -p -- /noli/gitdir/objects/info /noli/gitdir/refs/heads /noli/gitdir/refs/tags",
   ];
 
-  // Unconditionally normalize every overlay target stub inside the dedicated .claude / .codex volumes.
+  // Unconditionally normalize every overlay target stub inside dedicated harness volumes.
   for (const target of CONTAINER_OVERLAY_TARGETS) {
-    const volRoot = target.harness === "claude" ? "/noli/claude-vol" : "/noli/codex-vol";
+    const volRoot =
+      target.harness === "claude"
+        ? "/noli/claude-vol"
+        : target.harness === "codex"
+          ? "/noli/codex-vol"
+          : "/noli/opencode-vol";
     const fullPath = `${volRoot}/${target.relativePath}`;
     const q = shellQuote(fullPath);
     if (target.kind === "directory") {
@@ -93,15 +98,15 @@ export function buildRootVolumeInitScript(input: {
 
   if (input.needsRecursiveChown) {
     lines.push(
-      'chown -hR "$NOLI_UID:$NOLI_GID" /noli/home /noli/claude-vol /noli/codex-vol /noli/gitdir',
+      'chown -hR "$NOLI_UID:$NOLI_GID" /noli/home /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir',
     );
   } else {
     lines.push(
-      'chown -h "$NOLI_UID:$NOLI_GID" /noli/home /noli/home/.claude /noli/home/.codex /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/gitdir /noli/gitdir/objects /noli/gitdir/objects/info /noli/gitdir/refs /noli/gitdir/refs/heads /noli/gitdir/refs/tags',
+      'chown -h "$NOLI_UID:$NOLI_GID" /noli/home /noli/home/.claude /noli/home/.codex /noli/home/.config /noli/home/.config/opencode /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir /noli/gitdir/objects /noli/gitdir/objects/info /noli/gitdir/refs /noli/gitdir/refs/heads /noli/gitdir/refs/tags',
     );
   }
   lines.push(
-    "chmod 0700 /noli/home /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/gitdir",
+    "chmod 0700 /noli/home /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir",
   );
   return lines.join("\n");
 }
@@ -422,9 +427,9 @@ const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphemeralIni
 );
 
 /**
- * Ensures all 4 thread volumes (`home`, `claude`, `codex`, `gitdir`) exist, runs unconditional
- * pinned-image root stub normalization, optionally runs M1 `.claude` migration as harness user,
- * and seeds the private gitdir once as the harness user (never root!).
+ * Ensures all 5 thread volumes (`home`, `claude`, `codex`, `opencode`, `gitdir`) exist, runs
+ * unconditional pinned-image root stub normalization, optionally runs M1 `.claude` migration as
+ * harness user, and seeds the private gitdir once as the harness user (never root!).
  */
 export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThreadVolumes")(
   function* (input: {
@@ -436,6 +441,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     readonly homeVolume: string;
     readonly claudeVolume: string;
     readonly codexVolume: string;
+    readonly opencodeVolume: string;
     readonly gitdirVolume: string;
     readonly hostObjectsDir: string;
     readonly passwdPath: string;
@@ -452,11 +458,13 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       [input.homeVolume, "home"],
       [input.claudeVolume, "claude"],
       [input.codexVolume, "codex"],
+      [input.opencodeVolume, "opencode"],
       [input.gitdirVolume, "gitdir"],
     ] as const;
 
     let createdHomeFresh = false;
     let createdClaudeFresh = false;
+    let createdOpencodeFresh = false;
     let createdGitdirFresh = false;
     let homeExistedBefore = false;
 
@@ -499,6 +507,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       }
       if (role === "home") createdHomeFresh = true;
       if (role === "claude") createdClaudeFresh = true;
+      if (role === "opencode") createdOpencodeFresh = true;
       if (role === "gitdir") createdGitdirFresh = true;
     }
 
@@ -506,6 +515,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       input.existingVolumeLayout < CURRENT_VOLUME_LAYOUT ||
       createdHomeFresh ||
       createdClaudeFresh ||
+      createdOpencodeFresh ||
       createdGitdirFresh;
 
     // 1. Unconditional root stub normalization in pinned image (NO skip condition, NO /workspace, NO git).
@@ -539,6 +549,12 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
         },
         {
           Type: "volume",
+          Source: input.opencodeVolume,
+          Target: "/noli/opencode-vol",
+          VolumeOptions: { NoCopy: true },
+        },
+        {
+          Type: "volume",
           Source: input.gitdirVolume,
           Target: "/noli/gitdir",
           VolumeOptions: { NoCopy: true },
@@ -548,7 +564,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     });
 
     // 2. M1 -> M2 one-time `.claude` copy as harness user (retried across crashes until marker exists).
-    if (input.existingVolumeLayout < CURRENT_VOLUME_LAYOUT && homeExistedBefore) {
+    if (input.existingVolumeLayout < 2 && homeExistedBefore) {
       yield* runEphemeralInitContainer({
         conn: input.conn,
         threadId: input.threadId,

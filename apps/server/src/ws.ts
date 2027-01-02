@@ -120,6 +120,7 @@ import {
 } from "@noli/contracts/server";
 import {
   SERVER_SETTINGS_DEFAULTS_DIGEST,
+  ServerSettingsError,
   diffServerSettingsWire,
   encodeSparseServerSettings,
   type ServerSettings as ContractServerSettings,
@@ -172,6 +173,8 @@ import * as RpcServer from "effect/rpc/RpcServer";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
+import * as ContainerRuntime from "./containers/ContainerRuntime.ts";
+import * as ContainerTarget from "./containers/ContainerTarget.ts";
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -2064,22 +2067,32 @@ export const resolveSearchThreadInput = Effect.fn("ws.orchestrationV2.resolveSea
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const projectService = yield* ProjectService.ProjectService;
     const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
     const records = yield* threadManagement
       .getThreadRecords(input.threadId, [])
       .pipe(Effect.option);
     if (Option.isNone(records)) return input;
     const thread = records.value.thread;
-    const cwd =
-      thread.worktreePath ??
-      Option.match(
-        yield* projectService
-          .getById(thread.projectId)
-          .pipe(Effect.orElseSucceed(() => Option.none())),
-        {
-          onNone: () => null,
-          onSome: (project) => project.workspaceRoot,
-        },
-      );
+    let cwd: string | null = null;
+    if (Option.isSome(containerTarget)) {
+      const workspace = yield* containerTarget.value
+        .resolveThreadWorkspace({ threadId: input.threadId, allowPending: true })
+        .pipe(Effect.option);
+      cwd =
+        Option.isSome(workspace) && workspace.value.kind === "host" ? workspace.value.path : null;
+    } else if (thread.executionTarget !== "container") {
+      cwd =
+        thread.worktreePath ??
+        Option.match(
+          yield* projectService
+            .getById(thread.projectId)
+            .pipe(Effect.orElseSucceed(() => Option.none())),
+          {
+            onNone: () => null,
+            onSome: (project) => project.workspaceRoot,
+          },
+        );
+    }
     const providers = yield* providerRegistry.getProviders;
     const targetInstanceId = input.providerInstanceId ?? thread.providerInstanceId;
     const provider = providers.find((candidate) => candidate.instanceId === targetInstanceId);
@@ -2385,6 +2398,28 @@ export const layerServerConfigWsRpc = (options: {
             settingsDefaultsDigest,
           }) {
             const nextPatch = patch;
+            if (nextPatch.dockerEngine !== undefined) {
+              const containerRuntime = yield* Effect.serviceOption(
+                ContainerRuntime.ContainerRuntime,
+              );
+              if (
+                Option.isSome(containerRuntime) &&
+                containerRuntime.value.assertEngineSwitchAllowed !== undefined
+              ) {
+                yield* containerRuntime.value
+                  .assertEngineSwitchAllowed(nextPatch.dockerEngine)
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ServerSettingsError({
+                          settingsPath: "dockerEngine",
+                          operation: "engine-switch-blocked",
+                          cause,
+                        }),
+                    ),
+                  );
+              }
+            }
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(
                   nextPatch,
@@ -4437,6 +4472,7 @@ const layerWsRpc = (
               Effect.andThen(peerLinkRequests.answer(input, currentSession.meshController)),
             ),
           [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
+            const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
             const thread =
               input.threadId === undefined
                 ? undefined
@@ -4450,19 +4486,42 @@ const layerWsRpc = (
                     ),
                   )).thread;
             const projectId = thread?.projectId ?? input.projectId ?? null;
-            // Some providers (Claude) scan skills per folder: the thread's worktree or project root.
-            const cwd =
-              thread?.worktreePath ??
-              (projectId === null
-                ? undefined
-                : Option.getOrUndefined(
-                    Option.map(
-                      yield* projectService
-                        .getById(projectId)
-                        .pipe(Effect.orElseSucceed(() => Option.none())),
-                      (project) => project.workspaceRoot,
-                    ),
-                  ));
+            // Some providers (Claude) scan skills per folder: resolve authoritative workspace
+            // so confined or unresolved container threads never scan the host project root.
+            let cwd: string | undefined;
+            if (thread !== undefined) {
+              if (Option.isSome(containerTarget)) {
+                const workspace = yield* containerTarget.value
+                  .resolveThreadWorkspace({ threadId: thread.id, allowPending: true })
+                  .pipe(Effect.option);
+                cwd =
+                  Option.isSome(workspace) && workspace.value.kind === "host"
+                    ? workspace.value.path
+                    : undefined;
+              } else if (thread.executionTarget !== "container") {
+                cwd =
+                  thread.worktreePath ??
+                  (projectId === null
+                    ? undefined
+                    : Option.getOrUndefined(
+                        Option.map(
+                          yield* projectService
+                            .getById(projectId)
+                            .pipe(Effect.orElseSucceed(() => Option.none())),
+                          (project) => project.workspaceRoot,
+                        ),
+                      ));
+              }
+            } else if (projectId !== null) {
+              cwd = Option.getOrUndefined(
+                Option.map(
+                  yield* projectService
+                    .getById(projectId)
+                    .pipe(Effect.orElseSucceed(() => Option.none())),
+                  (project) => project.workspaceRoot,
+                ),
+              );
+            }
             if (cwd !== undefined) {
               const scanCwd = yield* projectService.workspaceScanDirectory(cwd);
               yield* Effect.forEach(
@@ -4508,6 +4567,26 @@ const layerWsRpc = (
             sparseResult,
             settingsDefaultsDigest,
           }) {
+            if (patch.dockerEngine !== undefined) {
+              const containerRuntime = yield* Effect.serviceOption(
+                ContainerRuntime.ContainerRuntime,
+              );
+              if (
+                Option.isSome(containerRuntime) &&
+                containerRuntime.value.assertEngineSwitchAllowed !== undefined
+              ) {
+                yield* containerRuntime.value.assertEngineSwitchAllowed(patch.dockerEngine).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ServerSettingsError({
+                        settingsPath: "dockerEngine",
+                        operation: "engine-switch-blocked",
+                        cause,
+                      }),
+                  ),
+                );
+              }
+            }
             const settings = yield* serverSettings.updateSettings(patch, {
               scope,
               ...(patch.allowUsageFor?.length ? { usageAccounts: accountStore.list } : {}),
@@ -4955,6 +5034,46 @@ const layerWsRpc = (
               if (Option.isNone(project)) {
                 return yield* new AssetWorkspaceContextNotFoundError({
                   resource: input.resource,
+                });
+              }
+              const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+              if (Option.isSome(containerTarget)) {
+                const workspace = yield* containerTarget.value
+                  .resolveThreadWorkspace({ threadId: input.resource.threadId, allowPending: true })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new AssetWorkspaceContextResolutionError({
+                          resource: input.resource,
+                          cause,
+                        }),
+                    ),
+                  );
+                if (workspace.kind === "container") {
+                  if (thread.thread.worktreePath === null) {
+                    return yield* new AssetWorkspaceContextNotFoundError({
+                      resource: input.resource,
+                    });
+                  }
+                  return yield* issueAssetUrl({
+                    resource: input.resource,
+                    workspaceRoot: thread.thread.worktreePath,
+                  });
+                }
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  workspaceRoot: workspace.path,
+                });
+              }
+              if (thread.thread.executionTarget === "container") {
+                if (thread.thread.worktreePath === null) {
+                  return yield* new AssetWorkspaceContextNotFoundError({
+                    resource: input.resource,
+                  });
+                }
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  workspaceRoot: thread.thread.worktreePath,
                 });
               }
               return yield* issueAssetUrl({

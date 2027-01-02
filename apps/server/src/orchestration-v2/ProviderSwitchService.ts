@@ -10,6 +10,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { CONTAINER_WORKSPACE } from "../containers/containerHarnessEnv.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import {
   decideProviderSessionTransition,
@@ -58,6 +60,7 @@ export const layer: Layer.Layer<
   ProviderSwitchServiceV2,
   Effect.gen(function* () {
     const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
     return ProviderSwitchServiceV2.of({
       plan: Effect.fn("ProviderSwitchService.plan")(
         function* ({ projection, targetModelSelection }) {
@@ -118,8 +121,18 @@ export const layer: Layer.Layer<
               : undefined;
           // A selection change keeps the thread where it is. A shared session's cwd is the
           // workspace of whichever thread opened it, not a move of this thread.
-          const workspace =
-            projection.thread.worktreePath ?? currentSession?.cwd ?? "<unresolved-workspace>";
+          const resolvedWorkspace = Option.isSome(containerTarget)
+            ? yield* containerTarget.value
+                .resolveThreadWorkspace({ threadId: projection.thread.id, allowPending: true })
+                .pipe(Effect.option)
+            : Option.none();
+          const workspace = Option.isSome(resolvedWorkspace)
+            ? resolvedWorkspace.value.kind === "container"
+              ? CONTAINER_WORKSPACE
+              : resolvedWorkspace.value.path
+            : projection.thread.executionTarget === "container"
+              ? CONTAINER_WORKSPACE
+              : (projection.thread.worktreePath ?? currentSession?.cwd ?? "<unresolved-workspace>");
           const transition =
             Option.isNone(targetInstance) || Option.isNone(targetAdapter)
               ? ({

@@ -26,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { setConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
+import { containerThreadSlug } from "./ContainerPaths.ts";
 
 export type ContainerRuntimeResourceKind = "container" | "volume" | "image";
 
@@ -35,6 +36,13 @@ export interface ContainerRuntimeMeta {
   readonly threadId: ThreadId;
   readonly claudeVolume: string | null;
   readonly codexVolume: string | null;
+  readonly opencodeVolume: string | null;
+  readonly antigravityVolume: string | null;
+  readonly workspaceVolume: string | null;
+  readonly workspaceSeededAt: string | null;
+  readonly uncommittedFiles: number | null;
+  readonly purgeAfter: string | null;
+  readonly retentionBlockedReason: string | null;
   readonly volumeLayout: number;
   readonly gitdirSeededAt: string | null;
   readonly threadBranch: string | null;
@@ -122,6 +130,13 @@ interface ThreadContainerRow {
   readonly wait_generation?: number | null;
   readonly claude_volume?: string | null;
   readonly codex_volume?: string | null;
+  readonly opencode_volume?: string | null;
+  readonly antigravity_volume?: string | null;
+  readonly workspace_volume?: string | null;
+  readonly workspace_seeded_at?: string | null;
+  readonly uncommitted_files?: number | null;
+  readonly purge_after?: string | null;
+  readonly retention_blocked_reason?: string | null;
   readonly volume_layout?: number | null;
   readonly gitdir_seeded_at?: string | null;
   readonly thread_branch?: string | null;
@@ -196,6 +211,13 @@ const decodeRuntimeMeta = (row: ThreadContainerRow): ContainerRuntimeMeta => ({
   threadId: row.thread_id as ThreadId,
   claudeVolume: row.claude_volume ?? null,
   codexVolume: row.codex_volume ?? null,
+  opencodeVolume: row.opencode_volume ?? null,
+  antigravityVolume: row.antigravity_volume ?? null,
+  workspaceVolume: row.workspace_volume ?? null,
+  workspaceSeededAt: row.workspace_seeded_at ?? null,
+  uncommittedFiles: row.uncommitted_files ?? null,
+  purgeAfter: row.purge_after ?? null,
+  retentionBlockedReason: row.retention_blocked_reason ?? null,
   volumeLayout: row.volume_layout ?? 0,
   gitdirSeededAt: row.gitdir_seeded_at ?? null,
   threadBranch: row.thread_branch ?? null,
@@ -356,6 +378,13 @@ export interface ContainerStatePatch {
   readonly waitGeneration?: number | null | undefined;
   readonly claudeVolume?: string | null | undefined;
   readonly codexVolume?: string | null | undefined;
+  readonly opencodeVolume?: string | null | undefined;
+  readonly antigravityVolume?: string | null | undefined;
+  readonly workspaceVolume?: string | null | undefined;
+  readonly workspaceSeededAt?: string | null | undefined;
+  readonly uncommittedFiles?: number | null | undefined;
+  readonly purgeAfter?: string | null | undefined;
+  readonly retentionBlockedReason?: string | null | undefined;
   readonly volumeLayout?: number | undefined;
   readonly gitdirSeededAt?: string | null | undefined;
   readonly threadBranch?: string | null | undefined;
@@ -449,6 +478,8 @@ export class ContainerStore extends Context.Service<
       kind: ContainerRuntimeResourceKind,
       idOrName: string,
     ) => boolean;
+    /** Gate E1: idempotently backfills M1/legacy thread_containers resources into container_runtime_resources. */
+    readonly backfillRuntimeResourcesFromThreads?: () => Effect.Effect<number>;
     /** Durable command receipts for container RPC idempotency (Rule #1). */
     readonly recordOperationIfAbsent: (input: {
       readonly commandId: CommandId;
@@ -682,6 +713,148 @@ const make = Effect.gen(function* () {
   for (const mirror of runtimeResourcesByEngine.values()) {
     rebuildMirrorSets(mirror);
   }
+
+  // Gate E1: idempotent startup M1 resource backfill so legacy thread containers and volumes
+  // created before migration 011 are immediately protected in ContainerRuntimeResources.
+  const backfillRuntimeResourcesFromThreads = Effect.fn(
+    "ContainerStore.backfillRuntimeResourcesFromThreads",
+  )(function* () {
+    const rows = yield* sql<ThreadContainerRow>`
+      SELECT *
+      FROM thread_containers
+      WHERE execution_target = 'container'
+        AND engine_id IS NOT NULL
+        AND actual_state != 'deleted'
+    `.pipe(Effect.orDie);
+    const missing: Array<ContainerRuntimeResourceRow> = [];
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const enqueue = (
+      engineId: string,
+      kind: ContainerRuntimeResourceKind,
+      name: string | null | undefined,
+      role: string,
+      threadId: ThreadId | null,
+      dockerId: string | null,
+    ) => {
+      if (name === undefined || name === null || name.length === 0) return;
+      const mirror = mirrorForEngine(engineId);
+      const key = resourceKey(kind, name);
+      const existing = mirror.byKey.get(key);
+      if (existing !== undefined && (dockerId === null || existing.dockerId === dockerId)) return;
+      missing.push({
+        engineId,
+        kind,
+        name,
+        role,
+        threadId,
+        dockerId,
+        createdAt: nowIso,
+      });
+    };
+
+    for (const row of rows) {
+      const engineId = row.engine_id;
+      if (engineId === null || engineId.length === 0) continue;
+      const threadId = row.thread_id as ThreadId;
+      if (row.container_id !== null) {
+        const containerName = `noli-thread-${containerThreadSlug(threadId)}-g${row.generation}`;
+        enqueue(
+          engineId,
+          "container",
+          containerName,
+          "thread-container",
+          threadId,
+          row.container_id,
+        );
+      }
+      enqueue(engineId, "volume", row.home_volume, "thread-home-volume", threadId, row.home_volume);
+      enqueue(
+        engineId,
+        "volume",
+        row.gitdir_volume,
+        "thread-gitdir-volume",
+        threadId,
+        row.gitdir_volume,
+      );
+      enqueue(
+        engineId,
+        "volume",
+        row.claude_volume ?? null,
+        "thread-claude-volume",
+        threadId,
+        row.claude_volume ?? null,
+      );
+      enqueue(
+        engineId,
+        "volume",
+        row.codex_volume ?? null,
+        "thread-codex-volume",
+        threadId,
+        row.codex_volume ?? null,
+      );
+      enqueue(
+        engineId,
+        "volume",
+        row.opencode_volume ?? null,
+        "thread-opencode-volume",
+        threadId,
+        row.opencode_volume ?? null,
+      );
+      enqueue(
+        engineId,
+        "volume",
+        row.antigravity_volume ?? null,
+        "thread-antigravity-volume",
+        threadId,
+        row.antigravity_volume ?? null,
+      );
+      enqueue(
+        engineId,
+        "volume",
+        row.workspace_volume ?? null,
+        "thread-workspace-volume",
+        threadId,
+        row.workspace_volume ?? null,
+      );
+      enqueue(engineId, "volume", row.tools_volume, "tools-volume", null, row.tools_volume);
+    }
+
+    if (missing.length === 0) return 0;
+    const touchedEngines = new Set<string>();
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          for (const item of missing) {
+            yield* sql`
+              INSERT INTO container_runtime_resources (
+                engine_id, kind, name, role, thread_id, docker_id, created_at
+              ) VALUES (
+                ${item.engineId}, ${item.kind}, ${item.name}, ${item.role},
+                ${item.threadId}, ${item.dockerId}, ${item.createdAt}
+              )
+              ON CONFLICT(engine_id, kind, name) DO UPDATE SET
+                docker_id = COALESCE(container_runtime_resources.docker_id, excluded.docker_id)
+            `;
+            const mirror = mirrorForEngine(item.engineId);
+            const key = resourceKey(item.kind, item.name);
+            const prev = mirror.byKey.get(key);
+            mirror.byKey.set(key, {
+              ...item,
+              dockerId: prev?.dockerId ?? item.dockerId,
+            });
+            touchedEngines.add(item.engineId);
+          }
+        }),
+      )
+      .pipe(Effect.orDie);
+    for (const engineId of touchedEngines) {
+      const mirror = runtimeResourcesByEngine.get(engineId);
+      if (mirror !== undefined) rebuildMirrorSets(mirror);
+    }
+    return missing.length;
+  });
+
+  yield* backfillRuntimeResourcesFromThreads();
 
   const get = Effect.fn("ContainerStore.get")(function* (threadId: ThreadId) {
     const rows = yield* sql<ThreadContainerRow>`
@@ -1096,6 +1269,32 @@ const make = Effect.gen(function* () {
             patch.claudeVolume !== undefined ? patch.claudeVolume : (row.claude_volume ?? null);
           const codexVolume =
             patch.codexVolume !== undefined ? patch.codexVolume : (row.codex_volume ?? null);
+          const opencodeVolume =
+            patch.opencodeVolume !== undefined
+              ? patch.opencodeVolume
+              : (row.opencode_volume ?? null);
+          const antigravityVolume =
+            patch.antigravityVolume !== undefined
+              ? patch.antigravityVolume
+              : (row.antigravity_volume ?? null);
+          const workspaceVolume =
+            patch.workspaceVolume !== undefined
+              ? patch.workspaceVolume
+              : (row.workspace_volume ?? null);
+          const workspaceSeededAt =
+            patch.workspaceSeededAt !== undefined
+              ? patch.workspaceSeededAt
+              : (row.workspace_seeded_at ?? null);
+          const uncommittedFiles =
+            patch.uncommittedFiles !== undefined
+              ? patch.uncommittedFiles
+              : (row.uncommitted_files ?? null);
+          const purgeAfter =
+            patch.purgeAfter !== undefined ? patch.purgeAfter : (row.purge_after ?? null);
+          const retentionBlockedReason =
+            patch.retentionBlockedReason !== undefined
+              ? patch.retentionBlockedReason
+              : (row.retention_blocked_reason ?? null);
           const volumeLayout =
             patch.volumeLayout !== undefined ? patch.volumeLayout : (row.volume_layout ?? 0);
           const gitdirSeededAt =
@@ -1150,6 +1349,13 @@ const make = Effect.gen(function* () {
                 wait_generation = ${waitGeneration},
                 claude_volume = ${claudeVolume},
                 codex_volume = ${codexVolume},
+                opencode_volume = ${opencodeVolume},
+                antigravity_volume = ${antigravityVolume},
+                workspace_volume = ${workspaceVolume},
+                workspace_seeded_at = ${workspaceSeededAt},
+                uncommitted_files = ${uncommittedFiles},
+                purge_after = ${purgeAfter},
+                retention_blocked_reason = ${retentionBlockedReason},
                 volume_layout = ${volumeLayout},
                 gitdir_seeded_at = ${gitdirSeededAt},
                 thread_branch = ${threadBranch},
@@ -1284,6 +1490,7 @@ const make = Effect.gen(function* () {
             ON CONFLICT(id) DO UPDATE SET
               mode = excluded.mode,
               revoked_at = excluded.revoked_at
+            WHERE container_grants.revoked_at IS NULL
           `;
           return grant.id;
         }),
@@ -1940,6 +2147,7 @@ const make = Effect.gen(function* () {
     removeRuntimeResourceByDockerId,
     listRuntimeResources,
     isRuntimeResource,
+    backfillRuntimeResourcesFromThreads,
     recordOperationIfAbsent,
     settleOperation,
     getOperation,
@@ -2012,6 +2220,9 @@ export const layerEmpty = Layer.succeed(
       Effect.succeed([]),
     ),
     isRuntimeResource: () => false,
+    backfillRuntimeResourcesFromThreads: Effect.fn(
+      "ContainerStore.backfillRuntimeResourcesFromThreads",
+    )(() => Effect.succeed(0)),
     recordOperationIfAbsent: Effect.fn("ContainerStore.recordOperationIfAbsent")((input) =>
       Effect.succeed({
         inserted: true,

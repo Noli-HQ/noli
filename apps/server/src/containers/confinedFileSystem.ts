@@ -10,7 +10,10 @@ import {
   matchConfinedPathAsync,
   matchConfinedPathSync,
 } from "./ConfinedWorkspaces.ts";
-import { currentConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
+import {
+  currentConfinedWorktreeRoots,
+  isContainerWorkspaceRef,
+} from "./confinedWorktreeRegistry.ts";
 
 const makeDeniedError = (method: string, targetPath: string): PlatformError.PlatformError =>
   PlatformError.systemError({
@@ -31,6 +34,9 @@ export const assertHostPathAllowed = (
   method: string,
   targetPath: string,
 ): Effect.Effect<void, PlatformError.PlatformError> => {
+  if (isContainerWorkspaceRef(targetPath)) {
+    return Effect.fail(makeDeniedError(method, targetPath));
+  }
   if (currentConfinedWorktreeRoots().size === 0) return Effect.void;
   return Effect.promise(() => matchConfinedPathAsync(targetPath)).pipe(
     Effect.flatMap((matched) =>
@@ -44,6 +50,9 @@ export const assertHostPathNoOverlap = (
   method: string,
   targetPath: string,
 ): Effect.Effect<void, PlatformError.PlatformError> => {
+  if (isContainerWorkspaceRef(targetPath)) {
+    return Effect.fail(makeDeniedError(method, targetPath));
+  }
   if (currentConfinedWorktreeRoots().size === 0) return Effect.void;
   return Effect.promise(() => matchConfinedOverlapAsync(targetPath)).pipe(
     Effect.flatMap((matched) =>
@@ -54,6 +63,11 @@ export const assertHostPathNoOverlap = (
 
 /** Synchronous host file backstop check for sync `node:fs` entry points (zero I/O when empty). */
 export const assertHostPathAllowedSync = (method: string, targetPath: string): void => {
+  if (isContainerWorkspaceRef(targetPath)) {
+    throw new Error(
+      `Host filesystem ${method} refused: "${targetPath}" is a confined container workspace reference.`,
+    );
+  }
   if (currentConfinedWorktreeRoots().size === 0) return;
   const matched = matchConfinedPathSync(targetPath);
   if (matched !== null) {

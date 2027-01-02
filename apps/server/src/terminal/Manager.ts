@@ -2364,21 +2364,24 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }
     const threadId = ThreadId.make(rawThreadId);
     const confinedCwd = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
+    const parsedWorkspaceRef = ContainerTarget.parseContainerWorkspaceRef(cwd);
     let ownerThreadId: ThreadId | null = null;
     if (Option.isSome(containerTarget)) {
-      const resolved = yield* containerTarget.value.resolveThread(threadId);
-      if (resolved.target === "unknown") {
+      const resolvedWorkspace = yield* containerTarget.value
+        .resolveThreadWorkspace({ threadId, allowPending: true })
+        .pipe(Effect.result);
+      if (resolvedWorkspace._tag === "Failure") {
         return yield* new TerminalCwdNotFoundError({ cwd });
       }
-      if (resolved.target === "container") {
-        ownerThreadId = resolved.ownerThreadId;
+      if (resolvedWorkspace.success.kind === "container") {
+        ownerThreadId = resolvedWorkspace.success.threadId;
       }
-    } else if (confinedCwd !== null) {
+    } else if (confinedCwd !== null || parsedWorkspaceRef !== null) {
       // Fail closed when ContainerTarget is unavailable and cwd points into a confined worktree.
       return yield* new TerminalCwdNotDirectoryError({ cwd });
     }
     if (ownerThreadId === null) {
-      if (confinedCwd !== null) {
+      if (confinedCwd !== null || parsedWorkspaceRef !== null) {
         // Host threads must never open terminals inside another thread's confined worktree.
         return yield* new TerminalCwdNotDirectoryError({ cwd });
       }
@@ -2395,6 +2398,22 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       return yield* new TerminalCwdNotFoundError({ cwd });
     }
     // A confined thread's terminal outside its confined worktree is refused (Server v2 §7.1).
+    if (parsedWorkspaceRef !== null) {
+      if (parsedWorkspaceRef.threadId !== effectiveOwner) {
+        return yield* new TerminalCwdNotDirectoryError({ cwd });
+      }
+      const relSegments = parsedWorkspaceRef.relativePath
+        .split("/")
+        .filter((seg) => seg.length > 0 && seg !== ".");
+      if (relSegments.some((seg) => seg === "..")) {
+        return yield* new TerminalCwdNotDirectoryError({ cwd });
+      }
+      return {
+        kind: "container" as const,
+        ownerThreadId: effectiveOwner,
+        workingDir: relSegments.length === 0 ? "/workspace" : `/workspace/${relSegments.join("/")}`,
+      };
+    }
     if (cwd === "/workspace" || cwd.startsWith("/workspace/")) {
       const normalizedSegments: Array<string> = [];
       for (const segment of cwd.split("/")) {
@@ -4454,14 +4473,21 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return liveSession;
   });
 
-  const openLocked = (input: TerminalOpenInput, supportsSnapshotSequenceState?: boolean) =>
-    withTerminalLease(
-      path.resolve(input.worktreePath ?? input.cwd),
-      openWithWorkspaceLease(input).pipe(
-        Effect.scoped,
-        Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
-      ),
+  const openLocked = Effect.fn("TerminalManager.openLocked")(function* (
+    input: TerminalOpenInput,
+    supportsSnapshotSequenceState?: boolean,
+  ) {
+    const target = yield* resolveContainerTerminalTarget(input.threadId, input.cwd);
+    const runOpen = openWithWorkspaceLease(input).pipe(
+      Effect.scoped,
+      Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
     );
+    if (target.kind === "container") {
+      // Gate W1: container terminals never acquire host filesystem leases on input.cwd/projectRoot.
+      return yield* runOpen;
+    }
+    return yield* withTerminalLease(path.resolve(input.worktreePath ?? input.cwd), runOpen);
+  });
 
   const detachedLogins = new Map<string, symbol>();
   const expireDetachedLogin = Effect.fn("terminal.expireDetachedLogin")(function* (

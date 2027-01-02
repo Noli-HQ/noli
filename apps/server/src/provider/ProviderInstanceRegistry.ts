@@ -8,7 +8,10 @@ import {
 import type { SecretReference } from "@noli/contracts/secretReference";
 import type { ServerProvider } from "@noli/contracts/server";
 import { providerInstanceConfigEnabledFlag } from "@noli/contracts/settings";
-import { evaluateProviderContainerSupport } from "@noli/shared/containerPolicy";
+import {
+  classifyOpenCodeContainerEndpoint,
+  evaluateProviderContainerSupport,
+} from "@noli/shared/containerPolicy";
 import {
   secretReferencesInSettings,
   withSettingsSecrets,
@@ -110,8 +113,23 @@ const withLivePresentation = (
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
+    const endpointBaseUrl =
+      created.driver === "opencode" &&
+      typeof created.config === "object" &&
+      created.config !== null &&
+      "endpoint" in created.config &&
+      typeof (created.config as { readonly endpoint?: { readonly baseUrl?: unknown } }).endpoint
+        ?.baseUrl === "string"
+        ? (created.config as { readonly endpoint: { readonly baseUrl: string } }).endpoint.baseUrl
+        : undefined;
+    const openCodeEndpointSupported =
+      created.driver === "opencode"
+        ? endpointBaseUrl !== undefined &&
+          classifyOpenCodeContainerEndpoint(endpointBaseUrl).kind !== "unsupported"
+        : undefined;
     const containerSupport = evaluateProviderContainerSupport(created.driver, {
       chatGpt: snapshot.auth.type === "chatgpt",
+      openCodeEndpointSupported,
     });
     const next: { -readonly [K in keyof S]: S[K] } = {
       ...snapshot,

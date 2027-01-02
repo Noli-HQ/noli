@@ -11,7 +11,16 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { DockerEngineProduct } from "./docker.ts";
+import { DockerEngineId, DockerEngineProduct } from "./docker.ts";
+
+export const ContainerEngineFamily = Schema.Literals(["docker", "podman"]);
+export type ContainerEngineFamily = typeof ContainerEngineFamily.Type;
+
+export const ContainerEngineIdentity = Schema.Struct({
+  family: ContainerEngineFamily,
+  engineId: DockerEngineId,
+});
+export type ContainerEngineIdentity = typeof ContainerEngineIdentity.Type;
 
 /** Where a thread executes. Fixed at thread creation; never silently downgraded to `host`. */
 export const ExecutionTarget = Schema.Literals(["host", "container"]);
@@ -101,8 +110,16 @@ export const ContainerSharedFolderRule = Schema.Struct({
 });
 export type ContainerSharedFolderRule = typeof ContainerSharedFolderRule.Type;
 
+export const ContainerProjectModelAccountApproval = Schema.Struct({
+  accountId: TrimmedNonEmptyString,
+  endpointFingerprint: TrimmedNonEmptyString,
+  approvedAt: IsoDateTime,
+});
+export type ContainerProjectModelAccountApproval = typeof ContainerProjectModelAccountApproval.Type;
+
 export const ContainerProjectPolicy = Schema.Struct({
   defaultExecutionTarget: Schema.optionalKey(ExecutionTarget),
+  workspaceMode: Schema.optionalKey(ContainerWorkspaceMode),
   sitesPreset: Schema.optionalKey(ContainerSitesPreset),
   allowedSites: Schema.Array(TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -110,6 +127,7 @@ export const ContainerProjectPolicy = Schema.Struct({
   sharedFolders: Schema.Array(ContainerSharedFolderRule).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  modelAccounts: Schema.optionalKey(Schema.Array(ContainerProjectModelAccountApproval)),
   image: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
 });
 export type ContainerProjectPolicy = typeof ContainerProjectPolicy.Type;
@@ -121,6 +139,10 @@ export type ContainerProjectPolicy = typeof ContainerProjectPolicy.Type;
 export const ContainerPolicy = Schema.Struct({
   defaultExecutionTarget: ExecutionTarget.pipe(
     Schema.withDecodingDefault(Effect.succeed("host" as const)),
+  ),
+  isolateProviderAuth: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  defaultWorkspaceMode: ContainerWorkspaceMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("bind_worktree" as const)),
   ),
   sitesPreset: ContainerSitesPreset.pipe(
     Schema.withDecodingDefault(Effect.succeed("provider_and_git" as const)),
@@ -664,6 +686,14 @@ export const ContainerConfinementErrorCode = Schema.Literals([
   "container_source_unsupported",
   "host_fork_stale",
   "delete_confirmation_stale",
+  "workspace_pending",
+  "workspace_unavailable",
+  "stale_generation",
+  "workspace_closed",
+  "engine_switch_blocked",
+  "model_account_not_approved",
+  "endpoint_fingerprint_mismatch",
+  "unsupported_model_endpoint",
 ]);
 export type ContainerConfinementErrorCode = typeof ContainerConfinementErrorCode.Type;
 

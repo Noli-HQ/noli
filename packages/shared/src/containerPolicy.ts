@@ -4,8 +4,10 @@ import type {
   ContainerGrant,
   ContainerGrantMode,
   ContainerPolicy,
+  ContainerProjectModelAccountApproval,
   ContainerSharedFolderRule,
   ContainerSitesPreset,
+  ContainerWorkspaceMode,
   ExecutionTarget,
 } from "@noli/contracts/containers";
 import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
@@ -19,12 +21,22 @@ export const CONTAINER_CODEX_CHATGPT_ENABLED: boolean = false;
 /** Single authoritative provider container-support decision shared by launch, registry, and UI. */
 export function evaluateProviderContainerSupport(
   driver: ProviderDriverKind,
-  /** Whether the account is signed in with ChatGPT, where that is known. */
-  account: { readonly chatGpt?: boolean | undefined } = {},
+  /** Account capabilities relevant to container confinement, where known. */
+  account: {
+    readonly chatGpt?: boolean | undefined;
+    readonly openCodeEndpointSupported?: boolean | undefined;
+  } = {},
 ): "supported" | "unsupported" {
   if (driver === "claudeAgent") return "supported";
-  if (driver !== "codex") return "unsupported";
-  return account.chatGpt === true && !CONTAINER_CODEX_CHATGPT_ENABLED ? "unsupported" : "supported";
+  if (driver === "codex") {
+    return account.chatGpt === true && !CONTAINER_CODEX_CHATGPT_ENABLED
+      ? "unsupported"
+      : "supported";
+  }
+  if (driver === "opencode") {
+    return account.openCodeEndpointSupported === true ? "supported" : "unsupported";
+  }
+  return "unsupported";
 }
 
 /** Provider API hosts that must always route through the host gateway, never generic CONNECT. */
@@ -55,6 +67,208 @@ export const CONTAINER_PRESET_SITES: Readonly<Record<ContainerSitesPreset, Reado
 const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const VALID_HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DISALLOWED_TLDS = new Set(["local", "localhost", "internal"]);
+const UNSAFE_ENDPOINT_PATH_TOKEN = /(?:\\|%2f|%5c|%2e|;|[\x00-\x1f\x7f])/i;
+
+const isValidIpv4Octets = (host: string): ReadonlyArray<number> | null => {
+  if (!IPV4_PATTERN.test(host)) return null;
+  const parts = host.split(".").map((part) => Number.parseInt(part, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return parts;
+};
+
+const parseLiteralLoopbackIp = (hostname: string): string | null => {
+  const lowered = hostname.toLowerCase();
+  if (lowered === "[::1]" || lowered === "::1") return "::1";
+  const octets = isValidIpv4Octets(lowered);
+  if (octets !== null && octets[0] === 127) return lowered;
+  return null;
+};
+
+const normalizeModelEndpointPathPrefix = (rawPathname: string): string | null => {
+  if (UNSAFE_ENDPOINT_PATH_TOKEN.test(rawPathname)) return null;
+  if (rawPathname.includes("//")) return null;
+  const segments = rawPathname.split("/").filter((seg) => seg.length > 0);
+  if (segments.some((seg) => seg === "." || seg === "..")) return null;
+  return segments.length === 0 ? "" : `/${segments.join("/")}`;
+};
+
+export type ClassifiedOpenCodeContainerEndpoint =
+  | {
+      readonly kind: "hosted_https";
+      readonly fingerprint: string;
+      readonly host: string;
+      readonly port: number;
+      readonly pathPrefix: string;
+      readonly upstreamBaseUrl: string;
+    }
+  | {
+      readonly kind: "local_loopback";
+      readonly fingerprint: string;
+      readonly dialIp: string;
+      readonly host: string;
+      readonly port: number;
+      readonly pathPrefix: string;
+      readonly upstreamBaseUrl: string;
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly reason: string;
+    };
+
+/**
+ * Classifies an OpenCode `AccountEndpoint.baseUrl` for container confinement and computes its
+ * canonical endpoint fingerprint covering scheme, host, effective port, and normalized path prefix.
+ */
+export function classifyOpenCodeContainerEndpoint(
+  baseUrl: string,
+): ClassifiedOpenCodeContainerEndpoint {
+  const trimmed = baseUrl.trim();
+  if (trimmed.length === 0 || UNSAFE_ENDPOINT_PATH_TOKEN.test(trimmed)) {
+    return { kind: "unsupported", reason: "Model endpoint URL contains disallowed characters." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { kind: "unsupported", reason: "Model endpoint URL is invalid." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { kind: "unsupported", reason: "Model endpoint must use http or https." };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return { kind: "unsupported", reason: "Model endpoint URL must not embed credentials." };
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return {
+      kind: "unsupported",
+      reason: "Model endpoint URL must not include query or fragment.",
+    };
+  }
+  const pathPrefix = normalizeModelEndpointPathPrefix(parsed.pathname);
+  if (pathPrefix === null) {
+    return { kind: "unsupported", reason: "Model endpoint path contains disallowed segments." };
+  }
+  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+  const port = parsed.port === "" ? defaultPort : Number.parseInt(parsed.port, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { kind: "unsupported", reason: "Model endpoint port is invalid." };
+  }
+
+  const loopbackIp = parseLiteralLoopbackIp(parsed.hostname);
+  if (loopbackIp !== null) {
+    const formattedHost = loopbackIp === "::1" ? "[::1]" : loopbackIp;
+    const fingerprint = `${parsed.protocol}//${formattedHost}:${port}${pathPrefix}`;
+    const authority = port === defaultPort ? formattedHost : `${formattedHost}:${port}`;
+    return {
+      kind: "local_loopback",
+      fingerprint,
+      dialIp: loopbackIp,
+      host: formattedHost,
+      port,
+      pathPrefix,
+      upstreamBaseUrl: `${parsed.protocol}//${authority}${pathPrefix}`,
+    };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return {
+      kind: "unsupported",
+      reason:
+        "Non-loopback container model endpoints must use HTTPS; local model servers must use a literal loopback IP (127.0.0.1 or [::1]).",
+    };
+  }
+  const normalizedHost = normalizeContainerSiteHost(parsed.hostname);
+  if (normalizedHost === null) {
+    return {
+      kind: "unsupported",
+      reason: "Hosted container model endpoints must use a public HTTPS hostname.",
+    };
+  }
+  const fingerprint = `https://${normalizedHost}:${port}${pathPrefix}`;
+  const authority = port === 443 ? normalizedHost : `${normalizedHost}:${port}`;
+  return {
+    kind: "hosted_https",
+    fingerprint,
+    host: normalizedHost,
+    port,
+    pathPrefix,
+    upstreamBaseUrl: `https://${authority}${pathPrefix}`,
+  };
+}
+
+/** Canonical fingerprint of a qualifying OpenCode container model endpoint, or `null` if unsupported. */
+export function computeModelEndpointFingerprint(baseUrl: string): string | null {
+  const classified = classifyOpenCodeContainerEndpoint(baseUrl);
+  return classified.kind === "unsupported" ? null : classified.fingerprint;
+}
+
+export type ProjectModelAccountAuthResult =
+  | {
+      readonly allowed: true;
+      readonly endpoint: Exclude<
+        ClassifiedOpenCodeContainerEndpoint,
+        { readonly kind: "unsupported" }
+      >;
+    }
+  | {
+      readonly allowed: false;
+      readonly code:
+        | "unsupported_model_endpoint"
+        | "model_account_not_approved"
+        | "endpoint_fingerprint_mismatch";
+      readonly reason: string;
+    };
+
+/**
+ * Authorizes an OpenCode account endpoint against `containerPolicy.projects[projectId].modelAccounts`.
+ * Local loopback servers require explicit project approval with a matching canonical fingerprint;
+ * hosted HTTPS endpoints fail closed if an existing project approval pin drifted.
+ */
+export function isModelAccountApprovedForProject(input: {
+  readonly policy: ContainerPolicy;
+  readonly projectId: ProjectId | null;
+  readonly accountId: string;
+  readonly baseUrl: string;
+}): ProjectModelAccountAuthResult {
+  const classified = classifyOpenCodeContainerEndpoint(input.baseUrl);
+  if (classified.kind === "unsupported") {
+    return {
+      allowed: false,
+      code: "unsupported_model_endpoint",
+      reason: classified.reason,
+    };
+  }
+  const approvals =
+    input.projectId === null ? [] : (input.policy.projects[input.projectId]?.modelAccounts ?? []);
+  const matching = approvals.find((entry) => entry.accountId === input.accountId);
+  if (classified.kind === "local_loopback") {
+    if (matching === undefined) {
+      return {
+        allowed: false,
+        code: "model_account_not_approved",
+        reason: `Local model server account ${input.accountId} is not approved for this project.`,
+      };
+    }
+    if (matching.endpointFingerprint !== classified.fingerprint) {
+      return {
+        allowed: false,
+        code: "endpoint_fingerprint_mismatch",
+        reason: `Approved endpoint fingerprint for account ${input.accountId} no longer matches its current baseUrl.`,
+      };
+    }
+    return { allowed: true, endpoint: classified };
+  }
+  if (matching !== undefined && matching.endpointFingerprint !== classified.fingerprint) {
+    return {
+      allowed: false,
+      code: "endpoint_fingerprint_mismatch",
+      reason: `Pinned endpoint fingerprint for account ${input.accountId} no longer matches its current baseUrl.`,
+    };
+  }
+  return { allowed: true, endpoint: classified };
+}
 
 /**
  * Normalizes a container egress site hostname. Returns `null` for IP addresses, single-label
@@ -93,10 +307,13 @@ export interface ProjectContainerFolderEntry {
 
 export interface ResolvedProjectContainerPolicy {
   readonly defaultExecutionTarget: ExecutionTarget;
+  readonly isolateProviderAuth: boolean;
+  readonly workspaceMode: ContainerWorkspaceMode;
   readonly sitesPreset: ContainerSitesPreset;
   readonly image: string | null;
   readonly allowedSites: ReadonlyArray<ProjectContainerSiteEntry>;
   readonly sharedFolders: ReadonlyArray<ProjectContainerFolderEntry>;
+  readonly modelAccounts: ReadonlyArray<ContainerProjectModelAccountApproval>;
 }
 
 /** Resolves effective machine + project security-boundary policy with provenance. */
@@ -106,8 +323,11 @@ export function resolveProjectContainerPolicy(
 ): ResolvedProjectContainerPolicy {
   const project = projectId === null ? undefined : policy.projects[projectId];
   const defaultExecutionTarget = project?.defaultExecutionTarget ?? policy.defaultExecutionTarget;
+  const isolateProviderAuth = policy.isolateProviderAuth;
+  const workspaceMode = project?.workspaceMode ?? policy.defaultWorkspaceMode;
   const sitesPreset = project?.sitesPreset ?? policy.sitesPreset;
   const image = project?.image !== undefined ? project.image : (policy.image ?? null);
+  const modelAccounts = project?.modelAccounts ?? [];
 
   const sitesByHost = new Map<string, ProjectContainerSiteEntry>();
   for (const raw of policy.allowedSites) {
@@ -139,10 +359,13 @@ export function resolveProjectContainerPolicy(
 
   return {
     defaultExecutionTarget,
+    isolateProviderAuth,
+    workspaceMode,
     sitesPreset,
     image,
     allowedSites: [...sitesByHost.values()],
     sharedFolders: [...foldersByPath.values()],
+    modelAccounts,
   };
 }
 
@@ -157,11 +380,14 @@ export interface EffectiveContainerSharedFolder {
 
 export interface ResolvedEffectiveContainerPolicy {
   readonly defaultExecutionTarget: ExecutionTarget;
+  readonly isolateProviderAuth: boolean;
+  readonly workspaceMode: ContainerWorkspaceMode;
   readonly sitesPreset: ContainerSitesPreset;
   readonly image: string | null;
   readonly effectiveSites: ReadonlyArray<ContainerEffectiveGrant>;
   readonly effectiveSharedFolders: ReadonlyArray<EffectiveContainerSharedFolder>;
   readonly effectiveGrants: ReadonlyArray<ContainerEffectiveGrant>;
+  readonly modelAccounts: ReadonlyArray<ContainerProjectModelAccountApproval>;
   /** Canonical deduplicated host list for broker egress, excluding gateway-only and Git hosts. */
   readonly allowedHosts: ReadonlyArray<string>;
 }
@@ -276,11 +502,14 @@ export function resolveEffectiveContainerPolicy(input: {
 
   return {
     defaultExecutionTarget: projectPolicy.defaultExecutionTarget,
+    isolateProviderAuth: projectPolicy.isolateProviderAuth,
+    workspaceMode: projectPolicy.workspaceMode,
     sitesPreset: projectPolicy.sitesPreset,
     image: projectPolicy.image,
     effectiveSites,
     effectiveSharedFolders,
     effectiveGrants: [...effectiveSites, ...effectiveFolderGrants],
+    modelAccounts: projectPolicy.modelAccounts,
     allowedHosts: effectiveSites.map((entry) => entry.target),
   };
 }

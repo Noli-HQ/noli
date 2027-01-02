@@ -22,6 +22,7 @@ import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -323,11 +324,13 @@ const buildProxy = (
       OrchestrationV2StoredEvent,
       EventSink.EventSinkV2Error
     >;
+    readonly containerStoreLayer?: Layer.Layer<ContainerStore.ContainerStore>;
   } = {},
 ) =>
   Layer.build(
     layerAgentThreadEnvironment.pipe(
       Layer.provideMerge(layerDockerProxy),
+      Layer.provideMerge(options.containerStoreLayer ?? ContainerStore.layerEmpty),
       Layer.provide(
         Layer.succeed(EventSink.EventSinkV2, {
           latestSequence: () => Effect.succeed(0),
@@ -3778,6 +3781,160 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         // Second prompt proves post-wait re-inspection saw the newly attached user-net before forwarding.
         expect(asks).toHaveLength(2);
         expect(forwardedExec).toBe(0);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "Gate E1: strips spoofed noli.managed and codes.noli.* labels on create, hides unlabelled runtime resources, and refuses runtime volume create/mount",
+    () =>
+      Effect.gen(function* () {
+        const runtimeDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "noli-e1-proxy-",
+        });
+        const enginePath = `${runtimeDir}/engine.sock`;
+        const threadA = ThreadId.make("thread-e1-agent");
+        const unlabelledRuntimeCtrId = "a".repeat(64);
+        const runtimeVolName = "noli-opencode-secret-vol";
+        const forwardedCreates: Array<Record<string, unknown>> = [];
+
+        const engine = fakeEngine(
+          (op, method, path, body) =>
+            Effect.sync(() => {
+              if (method === "POST" && path.includes("/containers/create")) {
+                forwardedCreates.push((body ?? {}) as Record<string, unknown>);
+                return { status: 201, body: { Id: "b".repeat(64) } };
+              }
+              if (method === "POST" && path.includes("/volumes/create")) {
+                return { status: 201, body: { Name: "agent-vol" } };
+              }
+              return { status: 404, body: { message: `unexpected ${op} ${method} ${path}` } };
+            }),
+          enginePath,
+          [
+            // Registered in container_runtime_resources with ZERO Docker labels!
+            {
+              Id: unlabelledRuntimeCtrId,
+              Names: ["/unlabelled-runtime-ctr"],
+              Image: "buildpack-deps:noble-scm",
+              State: "running",
+              Labels: {},
+            },
+          ],
+          {
+            volumes: [
+              {
+                Name: runtimeVolName,
+                Driver: "local",
+                Mountpoint: "/var/lib/docker/volumes/noli-opencode-secret-vol/_data",
+                Labels: {},
+              },
+            ],
+          },
+        );
+
+        const containerStoreLayer = ContainerStore.layer.pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.orDie,
+        );
+        const context = yield* buildProxy(runtimeDir, {
+          engine,
+          runtimeMode: "full-access",
+          containerStoreLayer,
+        });
+        const containerStore = Context.get(context, ContainerStore.ContainerStore);
+        const proxy = Context.get(context, DockerProxy);
+        const inventory = Context.get(context, DockerInventory.DockerInventory);
+
+        // Register BOTH the unlabelled container AND volume solely in container_runtime_resources.
+        yield* containerStore.registerRuntimeResource({
+          engineId: "engine-1",
+          kind: "container",
+          name: "unlabelled-runtime-ctr",
+          role: "thread-container",
+          threadId: ThreadId.make("thread-owner-1"),
+          dockerId: unlabelledRuntimeCtrId,
+          createdAt: "2027-01-01T00:00:00.000Z",
+        });
+        yield* containerStore.registerRuntimeResource({
+          engineId: "engine-1",
+          kind: "volume",
+          name: runtimeVolName,
+          role: "thread-opencode-volume",
+          threadId: ThreadId.make("thread-owner-1"),
+          dockerId: runtimeVolName,
+          createdAt: "2027-01-01T00:00:00.000Z",
+        });
+
+        yield* inventory.acquire;
+        yield* inventory.ready;
+
+        const binding = yield* proxy.hold(threadA, "session:e1");
+
+        // 1. Unlabelled registered runtime container & volume are hidden from agent inventory.
+        const listCtrs = yield* sendUnixHttp(
+          binding!.socketPath,
+          "GET",
+          "/v1.47/containers/json?all=1",
+        );
+        expect(listCtrs.status).toBe(200);
+        expect(JSON.parse(listCtrs.body)).toEqual([]);
+
+        const listVols = yield* sendUnixHttp(binding!.socketPath, "GET", "/v1.47/volumes");
+        expect(listVols.status).toBe(200);
+        expect((JSON.parse(listVols.body) as { Volumes?: ReadonlyArray<unknown> }).Volumes).toEqual(
+          [],
+        );
+
+        // 2. Direct inspect of unlabelled runtime container is refused (403).
+        const inspectRuntime = yield* sendUnixHttp(
+          binding!.socketPath,
+          "GET",
+          `/v1.47/containers/${unlabelledRuntimeCtrId}/json`,
+        );
+        expect(inspectRuntime.status).toBe(403);
+
+        // 3. Agent POST /volumes/create with registered runtime volume name is refused (403).
+        const claimVol = yield* sendUnixHttp(binding!.socketPath, "POST", "/v1.47/volumes/create", {
+          Name: runtimeVolName,
+        });
+        expect(claimVol.status).toBe(403);
+
+        // 4. Agent container create mounting a registered runtime volume is refused (403).
+        const mountVol = yield* sendUnixHttp(
+          binding!.socketPath,
+          "POST",
+          "/v1.47/containers/create",
+          {
+            Image: "alpine:3.20",
+            HostConfig: {
+              Mounts: [{ Type: "volume", Source: runtimeVolName, Target: "/stolen" }],
+            },
+          },
+        );
+        expect(mountVol.status).toBe(403);
+
+        // 5. Spoofed noli.managed and codes.noli.* labels are stripped before forwarding create.
+        const spoofCreate = yield* sendUnixHttp(
+          binding!.socketPath,
+          "POST",
+          "/v1.47/containers/create",
+          {
+            Image: "alpine:3.20",
+            Labels: {
+              "noli.managed": "thread-container",
+              "noli.role": "home",
+              "codes.noli.owner": "runtime",
+              "app.custom": "kept",
+            },
+          },
+        );
+        expect(spoofCreate.status).toBe(201);
+        expect(forwardedCreates).toHaveLength(1);
+        const forwardedLabels = (forwardedCreates[0]!.Labels ?? {}) as Record<string, string>;
+        expect(forwardedLabels["noli.managed"]).toBeUndefined();
+        expect(forwardedLabels["noli.role"]).toBeUndefined();
+        expect(forwardedLabels["codes.noli.owner"]).toBeUndefined();
+        expect(forwardedLabels["app.custom"]).toBe("kept");
       }).pipe(Effect.scoped),
   );
 });

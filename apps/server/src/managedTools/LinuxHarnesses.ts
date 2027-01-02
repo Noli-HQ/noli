@@ -24,6 +24,7 @@ import type { ManagedToolFetchError } from "./managedToolFetch.ts";
 import * as ManagedToolStore from "./ManagedToolStore.ts";
 import { claudeCodeSource } from "./sources/claudeCode.ts";
 import { codexSource } from "./sources/codex.ts";
+import { opencodeSource } from "./sources/opencode.ts";
 import {
   DEFAULT_ENDPOINTS,
   type ManagedToolEndpoints,
@@ -35,6 +36,7 @@ import { BUNDLED_TOOL_COMPATIBILITY, type ManagedToolCompatibility } from "./too
 const SOURCES: Record<LinuxHarness, ManagedToolSource> = {
   "claude-code": claudeCodeSource,
   codex: codexSource,
+  opencode: opencodeSource,
 };
 
 /** The publisher has no Linux release Noli may offer, and none is installed. */

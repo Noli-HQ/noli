@@ -14,7 +14,10 @@ import type * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ContainerStore from "./ContainerStore.ts";
-import { currentConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
+import {
+  currentConfinedWorktreeRoots,
+  isContainerWorkspaceRef,
+} from "./confinedWorktreeRegistry.ts";
 
 export interface HostSpawnInspection {
   readonly command: string;
@@ -269,6 +272,7 @@ export class ContainerSpawnGuard extends Context.Service<
  * container worktrees never performs blocking `realpathSync` I/O on the event loop (Noli Rule #4).
  */
 export async function isInsideConfinedWorktreeAsync(targetPath: string): Promise<boolean> {
+  if (isContainerWorkspaceRef(targetPath)) return true;
   const roots = currentConfinedWorktreeRoots();
   if (roots.size === 0) return false;
   const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
@@ -287,6 +291,7 @@ export async function isInsideConfinedWorktreeAsync(targetPath: string): Promise
  * confined container worktree in M1. Resolves nearest existing realpath so symlinks are caught.
  */
 export function isInsideConfinedWorktree(targetPath: string): boolean {
+  if (isContainerWorkspaceRef(targetPath)) return true;
   const roots = currentConfinedWorktreeRoots();
   if (roots.size === 0) return false;
   const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
@@ -305,10 +310,17 @@ export function isInsideConfinedWorktree(targetPath: string): boolean {
  * (e.g. `SpawnWorker.spawnPiped`). Zero I/O when no confined container worktrees are active.
  */
 export function assertHostSpawnAllowedSync(spec: HostSpawnInspection): void {
+  const candidates = extractCandidatePaths(spec);
+  for (const candidate of candidates) {
+    if (isContainerWorkspaceRef(candidate)) {
+      throw new Error(
+        `Host subprocess "${spec.command}" refused: "${candidate}" is a confined container workspace reference.`,
+      );
+    }
+  }
   const roots = currentConfinedWorktreeRoots();
   if (roots.size === 0) return;
   const caseInsensitive = isCaseInsensitivePlatform(HostProcess.Platform.defaultValue());
-  const candidates = extractCandidatePaths(spec);
   for (const candidate of candidates) {
     for (const root of roots) {
       if (isWithinRoot(candidate, root, caseInsensitive)) {
@@ -330,6 +342,7 @@ export function assertHostSpawnAllowedSync(spec: HostSpawnInspection): void {
 
 const makeWithRoots = (getRoots: () => ReadonlySet<string>, caseInsensitive: boolean) => {
   const findMatchedWorktree = Effect.fnUntraced(function* (candidate: string) {
+    if (isContainerWorkspaceRef(candidate)) return candidate;
     const roots = getRoots();
     if (roots.size === 0) return null;
     for (const root of roots) {

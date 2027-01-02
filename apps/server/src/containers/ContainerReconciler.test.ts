@@ -71,6 +71,8 @@ import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerLayers from "./ContainerLayers.ts";
+import * as ContainerModelGateway from "./ContainerModelGateway.ts";
+import * as ContainerOpenCodeLaunch from "./ContainerOpenCodeLaunch.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerPreviews from "./ContainerPreviews.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
@@ -514,13 +516,20 @@ const makeHarness = <TExtra = never>(options?: {
           threadId,
           claudeVolume: ContainerRuntime.claudeVolumeName(threadId),
           codexVolume: ContainerRuntime.codexVolumeName(threadId),
-          volumeLayout: 2,
+          opencodeVolume: ContainerRuntime.opencodeVolumeName(threadId),
+          antigravityVolume: null,
+          workspaceVolume: null,
+          workspaceSeededAt: null,
+          volumeLayout: 3,
           gitdirSeededAt: "2026-12-01T00:00:00.000Z",
           threadBranch: null,
           overlayDesired: null,
           overlayMounted: null,
           clearHomePending: state.clearHomePendingByThread.get(threadId) === true,
           blockedOverflow: state.blockedOverflowByThread.get(threadId) ?? 0,
+          uncommittedFiles: null,
+          purgeAfter: null,
+          retentionBlockedReason: null,
         }),
       ),
       upsertBlockedHits: Effect.fn("TestStore.upsertBlockedHits")((input) =>
@@ -741,19 +750,19 @@ const makeHarness = <TExtra = never>(options?: {
     bridgeUser: "65532:1000",
   };
 
-  const requireEngine = (expectedEngineId?: string | null) => {
+  const requireEngine = (expectedEngineId?: ContainerRuntime.ExpectedContainerEngine) => {
     if (state.engineUnavailable) {
       return Effect.fail(new ContainerEngineUnavailable({ reason: "Docker daemon is stopped." }));
     }
+    const normalized = ContainerRuntime.normalizeExpectedEngineIdentity(expectedEngineId);
     if (
-      expectedEngineId !== undefined &&
-      expectedEngineId !== null &&
-      expectedEngineId !== state.connectedEngineId
+      normalized !== null &&
+      (normalized.family !== "docker" || normalized.engineId !== state.connectedEngineId)
     ) {
       return Effect.fail(
         new ContainerEngineUnavailable({
           engineKind: "docker_stopped",
-          reason: `Container belongs to Docker engine ${expectedEngineId}, not connected engine ${state.connectedEngineId}.`,
+          reason: `Container belongs to ${normalized.family} engine ${normalized.engineId}, not connected engine ${state.connectedEngineId}.`,
         }),
       );
     }
@@ -809,8 +818,9 @@ const makeHarness = <TExtra = never>(options?: {
           homeVolume: ContainerRuntime.homeVolumeName(input.threadId),
           claudeVolume: ContainerRuntime.claudeVolumeName(input.threadId),
           codexVolume: ContainerRuntime.codexVolumeName(input.threadId),
+          opencodeVolume: ContainerRuntime.opencodeVolumeName(input.threadId),
           gitdirVolume: ContainerRuntime.gitdirVolumeName(input.threadId),
-          volumeLayout: 2,
+          volumeLayout: 3,
           gitdirSeededAt: "2026-12-01T00:00:00.000Z",
           identity,
         };
@@ -1053,6 +1063,9 @@ const makeHarness = <TExtra = never>(options?: {
       unregisterProviderBinding: Effect.fn("TestIngress.unregister")(() => Effect.void),
       registerGitBinding: Effect.fn("TestIngress.registerGit")(() => Effect.void),
       unregisterGitBinding: Effect.fn("TestIngress.unregisterGit")(() => Effect.void),
+      registerModelBinding: Effect.fn("TestIngress.registerModel")(() => Effect.void),
+      unregisterModelBinding: Effect.fn("TestIngress.unregisterModel")(() => Effect.void),
+      closeModelStreamsForThread: Effect.fn("TestIngress.closeModel")(() => Effect.void),
       closeThread: Effect.fn("TestIngress.closeThread")((threadId) =>
         Effect.sync(() => {
           state.closedIngress.push(threadId);
@@ -4217,15 +4230,67 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const previews = yield* ContainerPreviews.ContainerPreviews;
           const exit = yield* ContainerExit.ContainerExit;
           const codexLaunch = yield* ContainerCodexLaunch.ContainerCodexLaunch;
+          const modelGateway = yield* ContainerModelGateway.ContainerModelGateway;
+          const openCodeLaunch = yield* ContainerOpenCodeLaunch.ContainerOpenCodeLaunch;
           const linuxHarnesses = yield* LinuxHarnesses.LinuxHarnesses;
           expect(typeof engineWatch.park).toBe("function");
           expect(typeof hostFork.prepareHostFork).toBe("function");
           expect(typeof previews.bind).toBe("function");
           expect(typeof exit.classify).toBe("function");
           expect(typeof codexLaunch.prepare).toBe("function");
+          expect(typeof modelGateway.bindThreadAccount).toBe("function");
+          expect(typeof openCodeLaunch.prepare).toBe("function");
           expect(typeof linuxHarnesses.lease).toBe("function");
         }).pipe(Effect.provide(fullLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
+  );
+
+  it.effect(
+    "clears opencode_volume on clearHome while retaining gitdir_volume, and purges opencode_volume on deleteThread",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-opencode-vol-lifecycle");
+      const cmdRebuild = CommandId.make("cmd-opencode-clear-home");
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-oc-vol-" }),
+        );
+        const repoDir = pathSvc.join(tmpRoot, "repo");
+        const wtDir = pathSvc.join(tmpRoot, "wt");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(wtDir, { recursive: true });
+
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-oc-vol"),
+          projectRootPath: repoDir,
+          worktreePath: wtDir,
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        const opencodeVol = ContainerRuntime.opencodeVolumeName(threadId);
+        const gitdirVol = ContainerRuntime.gitdirVolumeName(threadId);
+
+        // clearHome MUST remove home/claude/codex/opencode volumes and RETAIN gitdir_volume.
+        yield* reconciler.requestRebuild({
+          commandId: cmdRebuild,
+          threadId,
+          clearHome: true,
+        });
+        yield* reconciler.reconcilePending();
+        expect(state.removedVolumes).toContain(opencodeVol);
+        expect(state.removedVolumes).not.toContain(gitdirVol);
+
+        // Delete MUST purge opencode_volume alongside home/claude/codex/gitdir volumes.
+        state.removedVolumes.length = 0;
+        yield* reconciler.deleteThread(threadId, { force: true });
+        expect(state.removedVolumes).toContain(opencodeVol);
+        expect(state.removedVolumes).toContain(gitdirVol);
+      }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
+    },
   );
 });

@@ -1,14 +1,14 @@
 /**
- * The Linux builds of Claude Code and Codex that container threads run. This machine usually cannot
- * execute them, so the store reads each file's ELF header where it would otherwise run `--version`;
- * the publisher's digest and package manifest still fix the version.
+ * The Linux builds of Claude Code, Codex, and OpenCode that container threads run. This machine
+ * usually cannot execute them, so the store reads each file's ELF header where it would otherwise
+ * run `--version`; the publisher's digest and package manifest still fix the version.
  */
-export type LinuxHarness = "claude-code" | "codex";
+export type LinuxHarness = "claude-code" | "codex" | "opencode";
 /** Docker's words for the CPU, as the tools volume uses them. */
 export type LinuxHarnessArch = "arm64" | "amd64";
 export type LinuxHarnessKey = `${LinuxHarness}-linux-${LinuxHarnessArch}`;
 
-const KEY = /^(?:claude-code|codex)-linux-(arm64|amd64)$/;
+const KEY = /^(?:claude-code|codex|opencode)-linux-(arm64|amd64)$/;
 const MACHINES: Record<LinuxHarnessArch, number> = { amd64: 0x3e, arm64: 0xb7 };
 export const ELF_HEADER_BYTES = 20;
 
