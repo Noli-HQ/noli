@@ -122,7 +122,11 @@ export class ProjectNotEmptyError extends Schema.TaggedError<ProjectNotEmptyErro
 /** A change the project's rules refuse, such as an invalid script ID: the caller's input is wrong, nothing failed. */
 export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>()(
   "ProjectInvalidError",
-  { projectId: ProjectId, detail: Schema.String },
+  {
+    projectId: ProjectId,
+    detail: Schema.String,
+    code: Schema.optional(Schema.String),
+  },
 ) {
   override get message(): string {
     return this.detail;
@@ -946,7 +950,12 @@ export const make = Effect.gen(function* () {
         })
         .pipe(
           Effect.mapError(
-            (err) => new ProjectInvalidError({ projectId: input.projectId, detail: err.message }),
+            (err) =>
+              new ProjectInvalidError({
+                projectId: input.projectId,
+                detail: err.message,
+                code: "delete_confirmation_stale",
+              }),
           ),
         );
     }
@@ -1077,6 +1086,7 @@ export const make = Effect.gen(function* () {
                   projectId,
                   detail:
                     "Project threads changed while preparing forced container deletion. Review and try again.",
+                  code: "delete_confirmation_stale",
                 });
               }
             }
@@ -1115,7 +1125,12 @@ export const make = Effect.gen(function* () {
                 })
                 .pipe(
                   Effect.mapError(
-                    (err) => new ProjectInvalidError({ projectId, detail: err.message }),
+                    (err) =>
+                      new ProjectInvalidError({
+                        projectId,
+                        detail: err.message,
+                        code: "delete_confirmation_stale",
+                      }),
                   ),
                 );
               for (const threadId of lockedContainerIds) {
@@ -1128,7 +1143,12 @@ export const make = Effect.gen(function* () {
                   })
                   .pipe(
                     Effect.mapError(
-                      (err) => new ProjectInvalidError({ projectId, detail: err.message }),
+                      (err) =>
+                        new ProjectInvalidError({
+                          projectId,
+                          detail: err.message,
+                          code: "delete_confirmation_stale",
+                        }),
                     ),
                   );
               }

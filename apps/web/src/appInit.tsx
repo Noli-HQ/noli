@@ -1,5 +1,8 @@
 import { GLASS_OPACITY_FLOOR } from "./glassOpacity";
-import { advertiseDockerApprovals } from "@noli/client-runtime/connection";
+import {
+  advertiseContainerApprovals,
+  advertiseDockerApprovals,
+} from "@noli/client-runtime/connection";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import type { ClientSettings } from "@noli/contracts/settings";
@@ -20,6 +23,7 @@ import {
 } from "./components/chat/threadOverlayRetention";
 import { resolveWindowTitleThreadStatus } from "./components/Sidebar.logic";
 import { startKeybindingsUpdateToasts } from "./components/KeybindingsUpdateToast";
+import { startContainerOperationToasts } from "./components/containers/containerNotifications";
 import { startThreadNotifications } from "./components/ThreadNotificationCoordinator";
 import { startAgentOpenedPreviews } from "./components/preview/agentOpenedPreviews";
 import { startMainAppLocationTracking } from "./components/sidebar/mainAppLocation";
@@ -270,6 +274,7 @@ function startThreadOverlayRetention(router: AppRouter): void {
  */
 export function startAppServices(): AppRouter {
   advertiseDockerApprovals();
+  advertiseContainerApprovals();
   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
   const router = getRouter(isElectron ? createHashHistory() : createBrowserHistory());
 
@@ -297,6 +302,7 @@ export function startAppServices(): AppRouter {
   }
   void whenLocaleReady().then(() => startDocumentTitle(router));
   startKeybindingsUpdateToasts();
+  startContainerOperationToasts();
   startThreadNotifications(appAtomRegistry, router);
   startHostEnvironmentLookup();
   startEnvironmentThemeRepaint();

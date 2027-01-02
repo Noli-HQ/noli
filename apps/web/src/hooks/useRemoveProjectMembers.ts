@@ -1,18 +1,39 @@
+import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import { scopeProjectRef, scopeThreadRef } from "@noli/client-runtime/environment";
 import { planProjectRemoval } from "@noli/client-runtime/state/projects";
-import { mapAtomCommandResult, settlePromise } from "@noli/client-runtime/state/runtime";
+import {
+  mapAtomCommandResult,
+  settlePromise,
+  squashAtomCommandFailure,
+} from "@noli/client-runtime/state/runtime";
 import { shellSnapshotSequence } from "@noli/client-runtime/state/shell";
+import type { ContainerDeleteConfirmation } from "@noli/contracts/containers";
+import { useRouter } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 
+import { requestContainerDelete } from "../components/containers/containerDeleteDialogStore";
+import {
+  aggregateContainerDeletePreviews,
+  extractContainerDeleteStaleNotice,
+  isContainerDeleteStaleError,
+  mapWithConcurrency,
+  needsContainerDeleteDialog,
+  previewKeyForProject,
+  type ContainerDeletePreviewState,
+} from "../components/containers/containerDeleteHelpers";
+import { beginContainerDeletePendingImportWatch } from "../components/containers/containerNotifications";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
 import { readLocalApi } from "../localApi";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import type { SidebarProjectGroupMember, SidebarProjectSnapshot } from "../sidebarProjectGrouping";
+import { containerEnvironment } from "../state/containers";
 import { readThreadShells, waitForProjectRemoval } from "../state/entities";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { projectEnvironment } from "../state/projects";
+import { environmentServerConfigsAtom } from "../state/server";
 import { environmentShell } from "../state/shell";
+import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import {
   checkProjectAccess,
@@ -27,9 +48,49 @@ import {
 export function useRemoveProjectMembers() {
   const gt = useGT();
   const resolveMessage = useMessages();
+  const router = useRouter();
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
+  const previewContainerProjectDeletion = useAtomCommand(
+    containerEnvironment.previewProjectDeletion,
+    { reportFailure: false },
+  );
+
+  const previewMembers = async (
+    targetMembers: ReadonlyArray<SidebarProjectGroupMember>,
+  ): Promise<ContainerDeletePreviewState> => {
+    const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+    const outcomes = await mapWithConcurrency(targetMembers, 4, async (member) => {
+      const key = previewKeyForProject(member.environmentId, member.id);
+      const machineLabel = configs.get(member.environmentId)?.environment.label ?? gt`this machine`;
+      const result = await previewContainerProjectDeletion({
+        environmentId: member.environmentId,
+        input: { projectId: member.id },
+      });
+      if (result._tag === "Success") {
+        return {
+          key,
+          environmentId: member.environmentId,
+          machineLabel,
+          outcome: { ok: true as const, result: result.value },
+        };
+      }
+      const failure = squashAtomCommandFailure(result);
+      return {
+        key,
+        environmentId: member.environmentId,
+        machineLabel,
+        outcome: {
+          ok: false as const,
+          error:
+            thrownErrorMessage(failure, resolveMessage) ??
+            gt`Could not check container threads for unimported commits.`,
+        },
+      };
+    });
+    return aggregateContainerDeletePreviews(outcomes);
+  };
 
   return async (
     members: ReadonlyArray<SidebarProjectGroupMember>,
@@ -58,10 +119,41 @@ export function useRemoveProjectMembers() {
         },
         resolveMessage,
       );
-    const confirmed = await settlePromise(() =>
-      api.dialogs.confirm(confirmationMessage, { variant: "destructive" }),
+
+    const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+    const containerMembers = members.filter(
+      (member) => configs.get(member.environmentId)?.environment.capabilities.containers === true,
     );
-    if (confirmed._tag === "Failure" || !confirmed.value) return false;
+    let forceContainerDelete = false;
+    let confirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null = null;
+    let confirmedByContainerDialog = false;
+
+    if (containerMembers.length > 0) {
+      if (checkProjectConnection(containerMembers, gt`Failed to remove project`, resolveMessage)) {
+        return false;
+      }
+      const initialPreview = await previewMembers(containerMembers);
+      if (needsContainerDeleteDialog(initialPreview)) {
+        const choice = await requestContainerDelete({
+          kind: "project",
+          title: gt`Remove "${{ title: group.displayName }}"?`,
+          contextDescription: confirmationMessage,
+          initialState: initialPreview,
+          refreshPreview: () => previewMembers(containerMembers),
+        });
+        if (choice.action === "cancel") return false;
+        confirmedByContainerDialog = true;
+        forceContainerDelete = choice.forceContainerDelete;
+        confirmations = choice.forceContainerDelete ? choice.confirmations : null;
+      }
+    }
+
+    if (!confirmedByContainerDialog) {
+      const confirmed = await settlePromise(() =>
+        api.dialogs.confirm(confirmationMessage, { variant: "destructive" }),
+      );
+      if (confirmed._tag === "Failure" || !confirmed.value) return false;
+    }
     if (checkProjectAccess(members, gt`Failed to remove project`, resolveMessage)) return false;
     if (checkProjectConnection(members, gt`Failed to remove project`, resolveMessage)) return false;
 
@@ -78,18 +170,68 @@ export function useRemoveProjectMembers() {
       const memberThreads = projectThreads.filter(
         (thread) => thread.environmentId === member.environmentId && thread.projectId === member.id,
       );
-      const result = mapAtomCommandResult(
-        await deleteProject({
+      const memberSupportsContainers =
+        appAtomRegistry.get(environmentServerConfigsAtom).get(member.environmentId)?.environment
+          .capabilities.containers === true;
+      const memberKey = previewKeyForProject(member.environmentId, member.id);
+      let memberForce = forceContainerDelete;
+      let memberConfirmation = memberForce ? confirmations?.get(memberKey) : undefined;
+      const runMemberDelete = () =>
+        deleteProject({
           environmentId: member.environmentId,
           input: {
             projectId: member.id,
             force: true,
             ...confirmedThreads(member),
+            ...(memberSupportsContainers
+              ? {
+                  forceContainerDelete: memberForce,
+                  ...(memberConfirmation === undefined
+                    ? {}
+                    : { containerDeleteConfirmation: memberConfirmation }),
+                }
+              : {}),
           },
-        }),
-        () => undefined,
-      );
+        });
+      let pendingImportWatch =
+        memberSupportsContainers && !memberForce
+          ? beginContainerDeletePendingImportWatch(member.environmentId, router)
+          : null;
+      let rawResult = await runMemberDelete();
+      while (
+        rawResult._tag === "Failure" &&
+        memberSupportsContainers &&
+        isContainerDeleteStaleError(squashAtomCommandFailure(rawResult))
+      ) {
+        const staleNotice = extractContainerDeleteStaleNotice(squashAtomCommandFailure(rawResult));
+        const refreshed = await previewMembers([member]);
+        const choice = await requestContainerDelete({
+          kind: "project",
+          title: gt`Remove "${{ title: member.title }}"?`,
+          contextDescription: confirmationMessage,
+          initialState: refreshed,
+          staleNotice,
+          refreshPreview: () => previewMembers([member]),
+        });
+        if (choice.action === "cancel") {
+          pendingImportWatch?.cancel();
+          return false;
+        }
+        memberForce = choice.forceContainerDelete;
+        memberConfirmation = choice.forceContainerDelete
+          ? choice.confirmations.get(memberKey)
+          : undefined;
+        if (memberForce) {
+          pendingImportWatch?.cancel();
+          pendingImportWatch = null;
+        } else if (pendingImportWatch === null) {
+          pendingImportWatch = beginContainerDeletePendingImportWatch(member.environmentId, router);
+        }
+        rawResult = await runMemberDelete();
+      }
+      const result = mapAtomCommandResult(rawResult, () => undefined);
       if (result._tag === "Failure") {
+        pendingImportWatch?.cancel();
         reportProjectFailure(
           gt`Failed to remove "${{ title: member.title }}"`,
           result,
@@ -97,6 +239,7 @@ export function useRemoveProjectMembers() {
         );
         return false;
       }
+      pendingImportWatch?.arm();
       const projectRef = scopeProjectRef(member.environmentId, member.id);
       await waitForProjectRemoval(projectRef);
       releaseProjectDraftUploads(

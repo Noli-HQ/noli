@@ -168,6 +168,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
+  readEnvironmentThreadRefs,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
@@ -178,7 +179,21 @@ import {
 } from "../state/entities";
 import { usePagePanelRef } from "../state/pagePanel";
 import { environmentPresentations } from "../state/presentation";
-import { primaryServerKeybindingsAtom } from "../state/server";
+import { primaryServerKeybindingsAtom, environmentServerConfigsAtom } from "../state/server";
+import { containerEnvironment } from "../state/containers";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useAtomCommand } from "../state/use-atom-command";
+import { requestContainerDelete } from "./containers/containerDeleteDialogStore";
+import {
+  aggregateContainerDeletePreviews,
+  hasContainerThreadInCascade,
+  mapThreadDeleteResultForBulk,
+  mapWithConcurrency,
+  needsContainerDeleteDialog,
+  previewKeyForThread,
+  type ContainerDeletePreviewState,
+} from "./containers/containerDeleteHelpers";
+import type { ContainerDeleteConfirmation } from "@noli/contracts/containers";
 import { environmentProjects, projectIconFallbacksByKeyAtom } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
@@ -1063,7 +1078,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     markThreadUnread,
     archiveThread,
     deleteThread,
+    confirmAndDeleteThread,
   } = useThreadActions();
+  const previewContainerThreadDeletion = useAtomCommand(
+    containerEnvironment.previewThreadDeletion,
+    { reportFailure: false },
+  );
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -3385,7 +3405,96 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return;
       }
       if (clicked.value !== "delete") return;
-      if (confirmThreadDelete) {
+      const targetThreads = threadKeys.flatMap((threadKey) => {
+        const thread = threadByKeyRef.current.get(threadKey);
+        return thread ? [thread] : [];
+      });
+      const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+      const envCandidatesCache = new Map<
+        EnvironmentId,
+        ReadonlyArray<NonNullable<ReturnType<typeof readThreadShell>>>
+      >();
+      const readEnvCandidates = (environmentId: EnvironmentId) => {
+        let cached = envCandidatesCache.get(environmentId);
+        if (cached === undefined) {
+          cached = readEnvironmentThreadRefs(environmentId).flatMap((ref) => {
+            const shell = readThreadShell(ref);
+            return shell === null ? [] : [shell];
+          });
+          envCandidatesCache.set(environmentId, cached);
+        }
+        return cached;
+      };
+      const isBulkContainerAffected = (thread: (typeof targetThreads)[number]) =>
+        configs.get(thread.environmentId)?.environment.capabilities.containers === true &&
+        hasContainerThreadInCascade(
+          thread.id,
+          thread.executionTarget,
+          readEnvCandidates(thread.environmentId),
+        );
+      const containerThreads = targetThreads.filter(isBulkContainerAffected);
+      let bulkForceContainerDelete = false;
+      let bulkContainerConfirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null =
+        null;
+      let confirmedByContainerDialog = false;
+
+      if (containerThreads.length > 0) {
+        const previewBulkThreads = async (): Promise<ContainerDeletePreviewState> => {
+          const currentConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+          const outcomes = await mapWithConcurrency(containerThreads, 4, async (thread) => {
+            const key = previewKeyForThread(thread.environmentId, thread.id);
+            const machineLabel =
+              currentConfigs.get(thread.environmentId)?.environment.label ?? gt`this machine`;
+            const result = await previewContainerThreadDeletion({
+              environmentId: thread.environmentId,
+              input: { threadId: thread.id },
+            });
+            if (result._tag === "Success") {
+              return {
+                key,
+                environmentId: thread.environmentId,
+                machineLabel,
+                outcome: { ok: true as const, result: result.value },
+              };
+            }
+            const failure = squashAtomCommandFailure(result);
+            return {
+              key,
+              environmentId: thread.environmentId,
+              machineLabel,
+              outcome: {
+                ok: false as const,
+                error:
+                  thrownErrorMessage(failure, messages) ??
+                  gt`Could not check container for unimported commits.`,
+              },
+            };
+          });
+          return aggregateContainerDeletePreviews(outcomes);
+        };
+
+        const initialPreview = await previewBulkThreads();
+        if (needsContainerDeleteDialog(initialPreview)) {
+          const choice = await requestContainerDelete({
+            kind: "bulk",
+            title: gt`${plural(
+              { count },
+              {
+                one: part`Delete ${{ count }} thread?`,
+                other: part`Delete ${{ count }} threads?`,
+              },
+            )}`,
+            initialState: initialPreview,
+            refreshPreview: previewBulkThreads,
+          });
+          if (choice.action === "cancel") return;
+          confirmedByContainerDialog = true;
+          bulkForceContainerDelete = choice.forceContainerDelete;
+          bulkContainerConfirmations = choice.forceContainerDelete ? choice.confirmations : null;
+        }
+      }
+
+      if (!confirmedByContainerDialog && confirmThreadDelete) {
         const confirmed = await settlePromise(() =>
           api.dialogs.confirm(
             [
@@ -3419,9 +3528,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         delete: async ({ threadKey }, deletedThreadKeys) => {
           const thread = threadByKeyRef.current.get(threadKey);
           if (!thread) return null;
-          return deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
+          const isContainerThread = isBulkContainerAffected(thread);
+          const confirmation = bulkForceContainerDelete
+            ? bulkContainerConfirmations?.get(previewKeyForThread(thread.environmentId, thread.id))
+            : undefined;
+          const result = await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
             deletedThreadKeys,
+            ...(isContainerThread
+              ? {
+                  skipContainerPreview: true,
+                  forceContainerDelete: bulkForceContainerDelete,
+                  ...(confirmation === undefined
+                    ? {}
+                    : { containerDeleteConfirmation: confirmation }),
+                }
+              : {}),
           });
+          return mapThreadDeleteResultForBulk(result);
         },
       });
       if (firstFailure !== null) {
@@ -3738,19 +3861,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           }
           case "delete": {
-            if (confirmThreadDelete) {
-              const confirmed = await settlePromise(() =>
-                api.dialogs.confirm(
-                  [
-                    gt`Delete thread "${{ title: thread.title }}"?`,
-                    gt`This permanently clears conversation history for this thread.`,
-                  ].join("\n"),
-                  { variant: "destructive" },
-                ),
-              );
-              if (confirmed._tag === "Failure" || !confirmed.value) return;
-            }
-            const result = await deleteThread(threadRef);
+            const result = await confirmAndDeleteThread(threadRef, thread.title);
             if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
               const error = squashAtomCommandFailure(result);
               toastManager.add(

@@ -23,11 +23,36 @@ const backgroundWorkRefusals: ReadonlySet<string> = new Set(
   Object.values(BACKGROUND_WORK_REFUSALS),
 );
 
+function hasDeleteConfirmationStaleCause(value: unknown, seen = new Set<unknown>()): boolean {
+  if (value === undefined || value === null || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasDeleteConfirmationStaleCause(item, seen));
+  }
+  if (!Predicate.isObject(value)) return false;
+  if (value._tag === "ContainerDeleteConfirmationStaleError") return true;
+  if (
+    value._tag === "ContainerConfinementError" &&
+    (value.code === "delete_confirmation_stale" || value.code === "unimported_commits")
+  ) {
+    return true;
+  }
+  return (
+    hasDeleteConfirmationStaleCause(value.cause, seen) ||
+    hasDeleteConfirmationStaleCause(value.error, seen) ||
+    hasDeleteConfirmationStaleCause(value.errors, seen)
+  );
+}
+
 /** Read from the text because command receipts replay a rejection as text alone. */
-export function dispatchErrorCode(detail: string | undefined): string | undefined {
-  return detail !== undefined && backgroundWorkRefusals.has(detail)
-    ? ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE
-    : undefined;
+export function dispatchErrorCode(detail: string | undefined, cause?: unknown): string | undefined {
+  if (detail !== undefined && backgroundWorkRefusals.has(detail)) {
+    return ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE;
+  }
+  if (cause !== undefined && hasDeleteConfirmationStaleCause(cause)) {
+    return "delete_confirmation_stale";
+  }
+  return undefined;
 }
 
 const SQLITE_RECOVERY_MESSAGES: Readonly<Record<number, string>> = {

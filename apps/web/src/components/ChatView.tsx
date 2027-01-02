@@ -64,6 +64,7 @@ import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnviron
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 
+import { containerEnvironment } from "../state/containers";
 import { dockerEnvironment } from "../state/docker";
 import {
   ThreadDetailsPanelHost,
@@ -2438,6 +2439,19 @@ export default function ChatView(props: ChatViewProps) {
   );
   const dockerSurfaceAvailable =
     isServerThread && canReadDocker && serverConfig?.environment.capabilities.docker === true;
+  const canReadContainer = useAtomValue(
+    containerEnvironment.listBlocked.permissionAtom(isServerThread ? environmentId : null),
+  );
+  const activeThreadExecutionTarget = activeThreadShell?.executionTarget ?? "host";
+  const containerSurfaceOffered =
+    isServerThread && serverConfig?.environment.capabilities.containers === true;
+  const containerSurfaceAvailable =
+    containerSurfaceOffered && canReadContainer && activeThreadExecutionTarget === "container";
+  const containerSurfaceDisabledReason = !canReadContainer
+    ? messages(msg("This connection may not inspect containers."))
+    : activeThreadExecutionTarget !== "container"
+      ? messages(msg("This thread runs on the host."))
+      : null;
   const subagentsSurfaceAvailable =
     isServerThread &&
     activeThreadId !== null &&
@@ -2928,6 +2942,7 @@ export default function ChatView(props: ChatViewProps) {
     addPullRequestsSurfaceStable,
     addSubagentsSurfaceStable,
     addDockerSurfaceStable,
+    addContainerSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
@@ -2963,6 +2978,7 @@ export default function ChatView(props: ChatViewProps) {
     pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
     subagentsSurfaceAvailable,
     dockerSurfaceAvailable,
+    containerSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
@@ -5076,6 +5092,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
           onAddDocker={isServerThread ? addDockerSurfaceStable : undefined}
+          onAddContainer={containerSurfaceOffered ? addContainerSurfaceStable : undefined}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
           diffAvailable={diffAvailable}
@@ -5088,6 +5105,8 @@ export default function ChatView(props: ChatViewProps) {
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
           dockerAvailable={dockerSurfaceAvailable}
+          containerAvailable={containerSurfaceAvailable}
+          containerDisabledReason={containerSurfaceDisabledReason}
         >
           {rightPanelContent}
         </ChatRightPanel>

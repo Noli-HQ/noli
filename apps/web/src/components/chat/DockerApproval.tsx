@@ -47,7 +47,7 @@ const FACT_LIMIT: ApprovalTextLimit = {
 };
 
 /** Text the agent chose, as it will run: characters a screen would not draw are shown by name. */
-function Exact({
+export function Exact({
   text,
   className,
 }: {
@@ -76,7 +76,7 @@ function Exact({
 }
 
 /** The project a thread's approval allows things in, for its lasting answer and its reason. */
-function useApprovalProjectTitle(thread: ScopedThreadRef | null): string | null {
+export function useApprovalProjectTitle(thread: ScopedThreadRef | null): string | null {
   const shell = useQuietThreadShell(thread);
   const project = useProject(
     shell === null ? null : { environmentId: shell.environmentId, projectId: shell.projectId },
@@ -174,7 +174,7 @@ function lastingLabel(asks: ReadonlyArray<PolicyAsk>, project: string, gt: Gt): 
   }
 }
 
-function Headline({ children }: { readonly children: ReactNode }) {
+export function Headline({ children }: { readonly children: ReactNode }) {
   return (
     <p className="min-w-0 font-sans text-base leading-snug font-semibold text-foreground select-text! wrap-anywhere">
       {children}
@@ -182,7 +182,7 @@ function Headline({ children }: { readonly children: ReactNode }) {
   );
 }
 
-function Facts({ children }: { readonly children: ReactNode }) {
+export function Facts({ children }: { readonly children: ReactNode }) {
   return (
     <dl className="grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 font-sans text-sm">
       {children}
@@ -190,7 +190,13 @@ function Facts({ children }: { readonly children: ReactNode }) {
   );
 }
 
-function Fact({ label, children }: { readonly label: string; readonly children: ReactNode }) {
+export function Fact({
+  label,
+  children,
+}: {
+  readonly label: string;
+  readonly children: ReactNode;
+}) {
   return (
     <>
       <dt className="font-chrome text-xs leading-5 text-muted-foreground">{label}</dt>

@@ -70,6 +70,7 @@ interface RightPanelActionsInput {
   readonly pullRequestsSurfaceAvailable: boolean;
   readonly subagentsSurfaceAvailable: boolean;
   readonly dockerSurfaceAvailable: boolean;
+  readonly containerSurfaceAvailable: boolean;
   readonly gitCwd: string | null;
   readonly activeProjectCwd: string | null;
   readonly onDiffPanelOpen: (() => void) | undefined;
@@ -111,6 +112,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     pullRequestsSurfaceAvailable,
     subagentsSurfaceAvailable,
     dockerSurfaceAvailable,
+    containerSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
@@ -193,6 +195,11 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().openDocker(activeThreadRef);
   };
   const addDockerSurfaceStable = useStableCallback(addDockerSurface);
+  const addContainerSurface = () => {
+    if (!activeThreadRef || !containerSurfaceAvailable) return;
+    useRightPanelStore.getState().openContainer(activeThreadRef);
+  };
+  const addContainerSurfaceStable = useStableCallback(addContainerSurface);
   const addDeviceSurface = () => {
     if (!activeThreadRef) return;
     if (needsDeviceSetup(readLoadedDeviceState(activeThreadRef.environmentId), serverSettings)) {
@@ -383,6 +390,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addPullRequestsSurfaceStable,
     addSubagentsSurfaceStable,
     addDockerSurfaceStable,
+    addContainerSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,

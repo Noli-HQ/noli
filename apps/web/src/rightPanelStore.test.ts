@@ -433,6 +433,36 @@ describe("rightPanelStore", () => {
     expect(dockerTab()).toEqual([{ id: "docker", kind: "docker" }]);
   });
 
+  it("opens, persists, reloads, and closes the Container tab", async () => {
+    const store = useRightPanelStore.getState();
+    const containerTabs = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.filter(
+        (surface) => surface.kind === "container",
+      );
+    store.openFile(refA, "src/app.ts");
+    store.openContainer(refA);
+    expect(containerTabs()).toEqual([{ id: "container", kind: "container" }]);
+    expect(selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA)?.id).toBe(
+      "container",
+    );
+    // Calling openContainer again activates without duplicating the singleton tab.
+    store.openFile(refA, "src/other.ts");
+    store.openContainer(refA);
+    expect(containerTabs()).toEqual([{ id: "container", kind: "container" }]);
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+      "container",
+    );
+
+    await reloadRightPanelStore();
+    expect(containerTabs()).toEqual([{ id: "container", kind: "container" }]);
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+      "container",
+    );
+
+    useRightPanelStore.getState().closeSurface(refA, "container");
+    expect(containerTabs()).toEqual([]);
+  });
+
   it("opens subagents proactively once per key, preserves dismissal across reload, and allows proactive diff after settle", async () => {
     const store = useRightPanelStore.getState();
     const activePanel = () =>

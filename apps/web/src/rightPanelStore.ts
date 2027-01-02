@@ -31,6 +31,7 @@ const RIGHT_PANEL_KINDS = [
   "pull-requests",
   "subagents",
   "docker",
+  "container",
   "issue",
   "thread",
   "linked-thread",
@@ -97,6 +98,8 @@ export type RightPanelSurface =
   | { id: "subagents"; kind: "subagents" }
   /** The thread machine's Docker resources: the thread's own unless it was widened. */
   | { id: "docker"; kind: "docker"; scope?: DockerSurfaceScope }
+  /** This thread's Noli Container inspection panel (The Wall, grants, blocked hosts, lifecycle). */
+  | { id: "container"; kind: "container" }
   /**
    * An issue opened in the issues list's shared panel, or beside a thread. Like `pull-request`,
    * the reference lives in the id so several issues can stay open as peer tabs.
@@ -153,7 +156,7 @@ export function decodeThreadSurface(surface: object): ThreadSurface | null {
 }
 
 const RIGHT_PANEL_STORAGE_KEY = "noli:right-panel-state:v2";
-const RIGHT_PANEL_STORAGE_VERSION = 17;
+const RIGHT_PANEL_STORAGE_VERSION = 18;
 
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
   EnvironmentId.make("pull-requests-panel"),
@@ -230,6 +233,8 @@ interface RightPanelStoreState {
   openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
   /** Opens the Docker tab; a scope also widens or narrows one already open. */
   openDocker: (ref: ScopedThreadRef, scope?: DockerSurfaceScope) => void;
+  /** Opens this thread's Container tab. */
+  openContainer: (ref: ScopedThreadRef) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
   setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
@@ -375,6 +380,8 @@ const singletonSurface = (
       return { id: "subagents", kind };
     case "docker":
       return dockerSurface();
+    case "container":
+      return { id: "container", kind };
     case "device":
       return { id: "device", kind };
   }
@@ -946,6 +953,9 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                         dockerSurface(scope === "project" || scope === "all" ? scope : "thread"),
                       ];
                     }
+                    if (surface.kind === "container") {
+                      return [singletonSurface("container")];
+                    }
                     if (surface.kind !== "terminal") return [surface];
                     if (
                       !("resourceId" in surface) ||
@@ -1218,6 +1228,12 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               surfaces: current.surfaces.map((surface) => (surface === existing ? next : surface)),
             };
           }),
+        ),
+      openContainer: (ref) =>
+        set((state) =>
+          userAction(state, scopedThreadKey(ref), (current) =>
+            upsertSurface(current, singletonSurface("container")),
+          ),
         ),
       openDevice: (ref, target, automatic = false) =>
         set((state) =>

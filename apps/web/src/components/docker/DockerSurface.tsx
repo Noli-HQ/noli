@@ -67,9 +67,10 @@ import {
 import { useAtomCommand } from "../../state/use-atom-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { BrailleColumns, BrailleMeter } from "../motion/BrailleMeter";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { openContainerSurface } from "../containers/containerNavigation";
 import { DockerLogsDialog, DockerResourceMenu } from "./DockerActions";
 import { openDockerCleanup } from "./dockerCleanupDialogStore";
 import { useOpenDockerSettings } from "./dockerNavigation";
@@ -963,6 +964,11 @@ function DiskReadout({ diskUse }: { readonly diskUse: DockerDiskUse }) {
   const gt = useGT();
   const segments = [
     { label: gt`Threads`, bytes: diskUse.threadBytes, ink: "var(--instrument-lit)" },
+    {
+      label: gt`Thread containers`,
+      bytes: diskUse.threadContainerBytes ?? 0,
+      ink: "var(--instrument-lit-ink)",
+    },
     { label: gt`Projects`, bytes: diskUse.projectBytes, ink: "var(--info)" },
     { label: gt`Yours`, bytes: diskUse.userBytes, ink: "var(--instrument-dim)" },
     { label: gt`Build cache`, bytes: diskUse.buildCacheBytes, ink: "var(--muted-foreground)" },
@@ -1203,22 +1209,33 @@ function EngineReadout({
 function EmptyLedger({
   scope,
   connected,
+  isContainerThread,
+  onOpenContainer,
 }: {
   readonly scope: DockerSurfaceScope;
   readonly connected: boolean;
+  readonly isContainerThread: boolean;
+  readonly onOpenContainer: () => void;
 }) {
   return (
-    <p className="px-3 py-4 text-sm text-muted-foreground">
-      {!connected ? (
-        <T>Resources show here once the engine answers.</T>
-      ) : scope === "thread" ? (
-        <T>This thread has not made anything in Docker yet.</T>
-      ) : scope === "project" ? (
-        <T>No agent resources in this project.</T>
-      ) : (
-        <T>No agent resources on this machine.</T>
-      )}
-    </p>
+    <div className="flex flex-col items-start gap-1.5 px-3 py-4 text-sm text-muted-foreground">
+      <p>
+        {!connected ? (
+          <T>Resources show here once the engine answers.</T>
+        ) : scope === "thread" ? (
+          <T>This thread has not made anything in Docker yet.</T>
+        ) : scope === "project" ? (
+          <T>No agent resources in this project.</T>
+        ) : (
+          <T>No agent resources on this machine.</T>
+        )}
+      </p>
+      {scope === "thread" && isContainerThread ? (
+        <InlineButton onClick={onOpenContainer}>
+          <T>Show container</T>
+        </InlineButton>
+      ) : null}
+    </div>
   );
 }
 
@@ -1227,12 +1244,14 @@ function DockerMachine({
   scope,
   surfaceScope,
   threadId,
+  isContainerThread,
   visible,
 }: {
   readonly environmentId: EnvironmentId;
   readonly scope: DockerResourceScope;
   readonly surfaceScope: DockerSurfaceScope;
   readonly threadId: ThreadId;
+  readonly isContainerThread: boolean;
   readonly visible: boolean;
 }) {
   const gt = useGT();
@@ -1380,7 +1399,12 @@ function DockerMachine({
             <T>Loading…</T>
           </p>
         ) : owned.length === 0 ? (
-          <EmptyLedger scope={surfaceScope} connected={connected} />
+          <EmptyLedger
+            scope={surfaceScope}
+            connected={connected}
+            isContainerThread={isContainerThread}
+            onOpenContainer={() => openContainerSurface({ environmentId, threadId })}
+          />
         ) : (
           <div className="mx-3 overflow-hidden rounded-sm border border-border bg-card">
             {owned.map((lane) =>
@@ -1434,7 +1458,10 @@ export function DockerSurface({
   const { environmentId, threadId } = threadRef;
   const environment = useServerConfigs().get(environmentId)?.environment;
   const serves = environment?.capabilities.docker === true;
-  const projectId: ProjectId | null = useQuietThreadShell(threadRef)?.projectId ?? null;
+  const threadShell = useQuietThreadShell(threadRef);
+  const projectId: ProjectId | null = threadShell?.projectId ?? null;
+  const isContainerThread =
+    environment?.capabilities.containers === true && threadShell?.executionTarget === "container";
   const resourceScope: DockerResourceScope | null =
     scope === "all"
       ? { kind: "all" }
@@ -1480,6 +1507,7 @@ export function DockerSurface({
             scope={resourceScope}
             surfaceScope={scope}
             threadId={threadId}
+            isContainerThread={isContainerThread}
             visible={visible}
           />
         )}
