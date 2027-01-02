@@ -2371,21 +2371,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+  /** Where the thread's turns run, for a router that must pick an account that can run there. */
+  const routingTarget = (
+    thread: Partial<Pick<OrchestrationV2AppThread, "id" | "executionTarget">>,
+  ) =>
+    (thread.id === undefined
+      ? Effect.succeed(thread.executionTarget === "container")
+      : isContainerThread({ id: thread.id, executionTarget: thread.executionTarget })
+    ).pipe(Effect.map((contained) => (contained ? { target: "container" as const } : {})));
+
   /** Maps "any account" to the account the router picks; the thread's own account keeps the turn while it can. */
   const routeSelection = (
     command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
     selection: ModelSelection,
-    thread: Pick<OrchestrationV2AppThread, "projectId" | "providerInstanceId">,
+    thread: Pick<OrchestrationV2AppThread, "projectId" | "providerInstanceId"> &
+      Partial<Pick<OrchestrationV2AppThread, "id" | "executionTarget">>,
     options?: { readonly allowPinRollover?: boolean },
   ) =>
-    accountResolver
-      .resolve({
-        selection,
-        projectId: thread.projectId,
-        lastInstanceId: thread.providerInstanceId,
-        ...(options?.allowPinRollover === true ? { allowPinRollover: true } : {}),
-      })
-      .pipe(mapDispatchError(command));
+    routingTarget(thread).pipe(
+      Effect.flatMap((target) =>
+        accountResolver.resolve({
+          selection,
+          projectId: thread.projectId,
+          lastInstanceId: thread.providerInstanceId,
+          ...target,
+          ...(options?.allowPinRollover === true ? { allowPinRollover: true } : {}),
+        }),
+      ),
+      mapDispatchError(command),
+    );
 
   /**
    * Whether a turn on a named account that is out may start on another account instead: always
@@ -2456,7 +2470,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return undefined;
     const selection = { ...routed, instanceId: conversation.providerInstanceId };
     const serves = yield* accountResolver
-      .resolve({ selection, projectId: projection.thread.projectId, refuseOutPin: true })
+      .resolve({
+        selection,
+        projectId: projection.thread.projectId,
+        refuseOutPin: true,
+        ...(yield* routingTarget(projection.thread)),
+      })
       .pipe(
         Effect.as(true),
         Effect.orElseSucceed(() => false),
@@ -3623,11 +3642,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (!conversationOf(projection).certain) projection = yield* readCommandProjection(threadId);
       // An account turned off while its run waited holds the queue, as a disabled instance does.
+      const queuedSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const resolved = yield* accountResolver
         .resolve({
-          selection: queuedRunModelSelection(projection, storedQueuedRun),
+          selection: queuedSelection,
           projectId: projection.thread.projectId,
           lastInstanceId: projection.thread.providerInstanceId,
+          ...(yield* routingTarget(projection.thread)),
           // A run that just failed moves first; the queue waits for it rather than overtaking it.
           allowPinRollover:
             latestExecutedRun(projection.runs)?.status !== "failed" &&
@@ -3638,7 +3659,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )),
         })
         .pipe(
-          Effect.catchTags({ AccountPinUnavailableError: () => Effect.undefined }),
+          Effect.catchTags({
+            AccountPinUnavailableError: () => Effect.undefined,
+            // Nothing will change by waiting, so the run starts and says in the thread why it cannot.
+            AccountTargetUnsupportedError: () =>
+              Effect.succeed<AccountResolver.AccountResolution>({ selection: queuedSelection }),
+          }),
           mapDispatchError({
             commandId: CommandId.make(`command:system:start-queued:${storedQueuedRun.id}`),
             type: "message.dispatch",
@@ -21027,6 +21053,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   selection: nextSelection,
                   projectId: projection.thread.projectId,
                   lastInstanceId: projection.thread.providerInstanceId,
+                  ...(yield* routingTarget(projection.thread)),
                   // As the automatic start: a run that just failed moves before the queue does.
                   allowPinRollover:
                     latestExecutedRun(runs)?.status !== "failed" &&

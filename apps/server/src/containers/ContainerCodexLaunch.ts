@@ -11,6 +11,7 @@ import {
   type ContainerOperationError,
 } from "@noli/contracts/containers";
 import { tokenizeCliArgs } from "@noli/shared/cliArgs";
+import { CONTAINER_CODEX_CHATGPT_ENABLED } from "@noli/shared/containerPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -30,6 +31,7 @@ import {
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerTarget from "./ContainerTarget.ts";
+import { CHATGPT_UNSUPPORTED_REASON } from "./providerContainerSupport.ts";
 
 const CONTAINER_CODEX_BIN = "/noli/bin/codex";
 const CONTAINER_CODEX_HOME = `${CONTAINER_HOME}/.codex`;
@@ -233,12 +235,12 @@ export const authorizeCodexRequest = (
 /**
  * The only Codex settings a container takes from the host's. Everything else can name a host path
  * or command (`notify`, `mcp_servers`, `marketplaces`) or move the model traffic off the gateway
- * (`model_providers`, `openai_base_url`).
+ * (`model_providers`, `openai_base_url`), and a keyring holds no sign-in here
+ * (`cli_auth_credentials_store`).
  */
 const CARRIED_SETTINGS: ReadonlySet<string> = new Set([
   "analytics",
   "check_for_update_on_startup",
-  "cli_auth_credentials_store",
   "features",
   "feedback",
   "hide_agent_reasoning",
@@ -271,6 +273,7 @@ export const containerCodexConfig = (hostConfig: string | null): string => {
   );
   return stringifyToml({
     ...Object.fromEntries(carried),
+    cli_auth_credentials_store: "file",
     projects: { [CONTAINER_WORKSPACE]: { trust_level: "trusted" } },
   });
 };
@@ -291,6 +294,8 @@ export const containerCodexArgs = (launchArgs: string): ReadonlyArray<string> =>
   return [
     ...codexAppServerArgs(),
     ...kept,
+    "-c",
+    "cli_auth_credentials_store=file",
     ...DISABLED_FEATURES.flatMap((feature) => ["-c", `features.${feature}=false`]),
   ];
 };
@@ -422,6 +427,12 @@ const make = Effect.gen(function* () {
     }
     const credential = yield* input.readCredential;
     if (credential === null) return yield* new CodexContainerSignedOutError();
+    if (credential.mode === "chatgpt" && !CONTAINER_CODEX_CHATGPT_ENABLED) {
+      return yield* new ContainerConfinementError({
+        code: "unsupported_driver",
+        reason: CHATGPT_UNSUPPORTED_REASON,
+      });
+    }
     const handle = yield* reconciler
       .ensureRunning(target.ownerThreadId)
       .pipe(Effect.catchTags({ ContainerEngineUnavailable: (error) => markedUnavailable(error) }));

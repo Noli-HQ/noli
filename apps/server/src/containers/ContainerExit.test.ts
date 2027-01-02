@@ -42,6 +42,13 @@ it.effect.each<
   ["a settle", { record: { desiredState: "stopped" } }, {}, "container_stopped"],
   ["a delete", { record: { desiredState: "deleted" } }, {}, "container_gone"],
   ["a gateway refusal", {}, { text: "403: provider request denied by policy" }, "policy_refused"],
+  [
+    "a provider host the gateway does not serve",
+    {},
+    { text: "unexpected status 403 Forbidden: provider host auth.openai.com not allowed" },
+    "policy_refused",
+  ],
+  ["a provider's own refusal", {}, { text: "403: this model is not allowed for you" }, null],
   ["a real usage limit", {}, { text: "You've hit your usage limit." }, null],
 ])("classifies %s", ([, { thread = "found", record }, { text, engine }, expected]) =>
   Effect.gen(function* () {

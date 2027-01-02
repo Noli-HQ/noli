@@ -1,5 +1,11 @@
 import { expect, it } from "@effect/vitest";
 
+import { ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContainerRecord } from "@noli/contracts/containers";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import * as ContainerBroker from "./ContainerBroker.ts";
 import {
   authorizeCodexRequest,
   type CodexGatewayRequest,
@@ -9,9 +15,14 @@ import {
   containerCodexArgs,
   containerCodexCommand,
   containerCodexConfig,
+  ContainerCodexLaunch,
+  layer as layerContainerCodexLaunch,
   parseCodexHostCredential,
 } from "./ContainerCodexLaunch.ts";
 import { containerFailureInText } from "./ContainerExit.ts";
+import * as ContainerIngress from "./ContainerIngress.ts";
+import * as ContainerReconciler from "./ContainerReconciler.ts";
+import * as ContainerTarget from "./ContainerTarget.ts";
 
 const jwt = (claims: unknown) =>
   ["e30", Buffer.from(JSON.stringify(claims)).toString("base64url"), "signature"].join(".");
@@ -102,6 +113,7 @@ it("a signed-out account is refused as the account's problem, not the container'
 it("carries no setting that names a host path, a command or another endpoint", () => {
   const config = containerCodexConfig(
     [
+      'cli_auth_credentials_store = "keyring"',
       'model_reasoning_summary = "concise"',
       'notify = ["sh", "-c", "id"]',
       'openai_base_url = "https://elsewhere.example"',
@@ -112,15 +124,74 @@ it("carries no setting that names a host path, a command or another endpoint", (
   );
   expect(config).toContain('model_reasoning_summary = "concise"');
   expect(config).toContain('[projects."/workspace"]');
+  // The container has no keyring: Codex reads the placeholder file, whatever the host uses.
+  expect(config).toContain('cli_auth_credentials_store = "file"');
   expect(config).not.toMatch(/notify|elsewhere|mcp_servers|model_providers|Users/);
   expect(containerCodexConfig("= broken")).toContain('trust_level = "trusted"');
 
   const args = containerCodexArgs(
-    '-c "check_for_update_on_startup=false" -c "marketplaces.x.source=\\"/Users/me\\"" -c=mcp_servers.x.command=sh --profile work',
+    '-c cli_auth_credentials_store=keyring -c "check_for_update_on_startup=false" -c "marketplaces.x.source=\\"/Users/me\\"" -c=mcp_servers.x.command=sh --profile work',
   ).join(" ");
   expect(args).toContain("-c check_for_update_on_startup=false");
   expect(args).toContain("-c features.apps=false");
-  expect(args).not.toMatch(/marketplaces|mcp_servers|profile/);
+  expect(args).toContain("-c cli_auth_credentials_store=file");
+  expect(args).not.toMatch(/marketplaces|mcp_servers|profile|keyring/);
+});
+
+it.effect.each([
+  { account: "an API key", credential: apiKey, starts: true },
+  // Until its gateway has run against the live service.
+  { account: "a ChatGPT sign-in", credential: chatGpt, starts: false },
+])("a container starts for $account: $starts", ({ credential, starts }) => {
+  const threadId = ThreadId.make("thread:contained");
+  const started: Array<string> = [];
+  const services = Layer.mergeAll(
+    Layer.succeed(
+      ContainerTarget.ContainerTarget,
+      ContainerTarget.makeFromLookup(
+        (id) =>
+          Effect.succeed({
+            kind: "found",
+            thread: {
+              id,
+              executionTarget: "container",
+              lineage: { parentThreadId: null, relationshipToParent: null },
+            },
+          }),
+        { get: () => Effect.succeed({ threadId } as ContainerRecord) },
+      ),
+    ),
+    Layer.succeed(ContainerReconciler.ContainerReconciler, {
+      ensureRunning: (id: ThreadId) =>
+        Effect.sync(() => {
+          started.push(id);
+          return { record: { generation: 7 }, harnessUser: "501:20" };
+        }),
+    } as unknown as ContainerReconciler.ContainerReconciler["Service"]),
+    Layer.succeed(ContainerIngress.ContainerIngress, {
+      registerProviderBinding: () => Effect.void,
+    } as unknown as ContainerIngress.ContainerIngress["Service"]),
+    Layer.succeed(ContainerBroker.ContainerBroker, {
+      execStdioSpec: () => Effect.succeed({ command: "noli-container-broker", args: [] }),
+    } as unknown as ContainerBroker.ContainerBroker["Service"]),
+  );
+  return Effect.gen(function* () {
+    const launched = yield* (yield* ContainerCodexLaunch)
+      .prepare({
+        threadId,
+        hostEnvironment: {},
+        readCredential: Effect.succeed(credential),
+        readConfig: Effect.succeed(null),
+        launchArgs: "",
+      })
+      .pipe(Effect.result);
+    expect(launched).toMatchObject(
+      starts
+        ? { _tag: "Success", success: { threadId, generation: 7 } }
+        : { _tag: "Failure", failure: { code: "unsupported_driver" } },
+    );
+    expect(started).toEqual(starts ? [threadId] : []);
+  }).pipe(Effect.provide(layerContainerCodexLaunch.pipe(Layer.provide(services))));
 });
 
 it("starts without a host secret, and the gateway reads the sign-in for each request", async () => {

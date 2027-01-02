@@ -1896,7 +1896,8 @@ const make = Effect.gen(function* () {
         );
         if (
           selectedProvider === undefined ||
-          evaluateProviderContainerSupport(selectedProvider.driver) !== "supported"
+          (selectedProvider.containerSupport ??
+            evaluateProviderContainerSupport(selectedProvider.driver)) !== "supported"
         ) {
           return yield* mapError(
             input,

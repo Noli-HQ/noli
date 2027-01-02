@@ -827,6 +827,16 @@ describe("CodexAdapter in a container", () => {
         harness.session.providerSession.capabilities.sessions
           .supportsMultipleProviderThreadsPerSession,
       );
+      const signIn = yield* harness.session
+        .mcpSignIn!.complete({
+          providerThread: thread.currentProviderThread(),
+          server: "linear",
+          callbackUrl: "http://127.0.0.1:1/callback",
+        })
+        .pipe(Effect.flip);
+      assert.include(signIn.message, "container thread");
+      // Worktree cleanup finds a live session by the folder it uses on this machine.
+      assert.equal(harness.session.providerSession.cwd, "/Users/me/worktree");
       const { terminal } = yield* thread.turn("work");
       assert.equal(terminal.status, "completed");
       const start = controller.requests().find((request) => request.method === "turn/start");

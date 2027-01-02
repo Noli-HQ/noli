@@ -46,12 +46,16 @@ const POLICY_REFUSAL_TEXTS = [
   CONTAINER_POLICY_REFUSAL,
   "provider request denied by policy",
   "websocket upgrade denied by policy",
+  "websocket upgrade denied by provider gateway policy",
   "provider authorization unavailable",
   "provider authorization failed",
   "gateway host revoked",
   "container identity mismatch",
   "no active provider binding for thread",
 ];
+
+// ContainerIngress names the host in this one.
+const PROVIDER_HOST_REFUSAL = /\bprovider host \S+ not allowed\b/u;
 
 /** What a harness's failure text says about the container around it, if anything. */
 export const containerFailureInText = (
@@ -60,7 +64,8 @@ export const containerFailureInText = (
   if (text == null) return undefined;
   if (text.includes(CONTAINER_ENGINE_UNAVAILABLE_PREFIX)) return "engine_unavailable";
   const lowered = text.toLowerCase();
-  return POLICY_REFUSAL_TEXTS.some((refusal) => lowered.includes(refusal))
+  return POLICY_REFUSAL_TEXTS.some((refusal) => lowered.includes(refusal)) ||
+    PROVIDER_HOST_REFUSAL.test(lowered)
     ? "policy_refused"
     : undefined;
 };

@@ -157,6 +157,10 @@ describe("containerPolicy helpers", () => {
       "unsupported",
       "unsupported",
     ]);
+    // Until the gateway has run against the live service.
+    const codex = ProviderDriverKind.make("codex");
+    expect(evaluateProviderContainerSupport(codex, { chatGpt: true })).toBe("unsupported");
+    expect(evaluateProviderContainerSupport(codex, { chatGpt: false })).toBe("supported");
   });
 
   it("merges nested containerPreferences.limits per field in both server and project settings", () => {

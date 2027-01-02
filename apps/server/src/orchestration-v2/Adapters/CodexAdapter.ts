@@ -1162,6 +1162,13 @@ function providerSession(input: {
   };
 }
 
+/** None of the user's servers are in a container, and a sign-in page from there is not to be trusted. */
+const containedMcpSignInError = (server: string) =>
+  new ProviderMcpSignInError({
+    server,
+    detail: "MCP servers can't be signed in from a container thread.",
+  });
+
 /** Codex names an expired sign-in, but a missing one only in text that says to run `codex mcp login`. */
 const codexMcpStartupNeedsSignIn = (payload: {
   readonly failureReason?: string | null;
@@ -3148,6 +3155,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const session = providerSession({
           providerSessionId: input.providerSessionId,
           providerInstanceId: adapterOptions.instanceId,
+          // The host's path for a container too: cleanup and rewinds look here for the folder a
+          // live session still uses, and `/workspace` would name none.
           cwd: input.runtimePolicy.cwd,
           model: input.modelSelection.model,
           now,
@@ -11677,6 +11686,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }),
             start: Effect.fn("CodexAdapter.mcpSignIn.start")(
               function* ({ providerThread, server }) {
+                if (container !== null) return yield* containedMcpSignInError(server);
                 const threadId = yield* getNativeThreadId(providerThread);
                 // A notice can outlive its problem, as when another client signed the server in.
                 const status = yield* ensureInitialized.pipe(
@@ -11739,6 +11749,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               server,
               callbackUrl,
             }) {
+              if (container !== null) return yield* containedMcpSignInError(server);
               const fail = (detail: string) => new ProviderMcpSignInError({ server, detail });
               const signIn = mcpSignIns.get(server);
               if (signIn === undefined) return yield* fail(`Start the sign-in to ${server} again.`);
