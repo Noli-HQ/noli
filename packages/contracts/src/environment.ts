@@ -30,6 +30,11 @@ export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
 export const DOCKER_APPROVALS_CAPABILITY = "dockerApprovals";
 /** A Docker approval's `asks`, which a client without it never receives. */
 export const DOCKER_APPROVAL_ASKS_CAPABILITY = "dockerApprovalAsks";
+/**
+ * Container approvals (`requestKind: "container"`, `responseCapability: { type: "server" }`):
+ * a client without it never receives them and sees a system notice in their place.
+ */
+export const CONTAINER_APPROVALS_CAPABILITY = "containerApprovals";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",
@@ -164,6 +169,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   dockerAccessDigest: Schema.optionalKey(Schema.Boolean),
   /** Serves browsing a thread's or project's Docker volume, read-only. */
   dockerVolumeFiles: Schema.optionalKey(Schema.Boolean),
+  /** Serves Noli Containers confined execution and inspection RPCs. */
+  containers: Schema.optionalKey(Schema.Boolean),
+  /** Serves `subscribeContainerStats`: live CPU and memory for confined thread containers. */
+  containerStats: Schema.optionalKey(Schema.Boolean),
   threadProjectFromScratch: Schema.optionalKey(Schema.Boolean),
   threadTitleRegeneration: Schema.optionalKey(Schema.Boolean),
   threadVisitedTracking: Schema.optionalKey(Schema.Boolean),

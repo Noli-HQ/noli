@@ -3,6 +3,7 @@ import type { OrchestrationV2ProviderCapabilities } from "@noli/contracts/orches
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { ProviderSetupError } from "@noli/contracts/providerSetup";
 import type { ServerProvider } from "@noli/contracts/server";
+import { evaluateProviderContainerSupport } from "@noli/shared/containerPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -11,6 +12,8 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as ContainerStore from "../containers/ContainerStore.ts";
+import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import { brokenRuntimeError } from "../provider/providerCompatibility.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -18,6 +21,8 @@ import { ProviderAdapterDriverCreateError } from "@noli/provider-core/server/ada
 import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 
 const isProviderSetupError = Schema.is(ProviderSetupError);
+
+export { evaluateProviderContainerSupport };
 
 export class ProviderAdapterRegistryLookupError extends Schema.TaggedError<ProviderAdapterRegistryLookupError>()(
   "ProviderAdapterRegistryLookupError",
@@ -76,6 +81,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const manifest = yield* ModelManifest.ModelManifest;
     const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+    const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
     return ProviderAdapterRegistryV2.of({
       get: Effect.fn("ProviderAdapterRegistryV2.get")(function (instanceId) {
         return instances.getInstance(instanceId).pipe(
@@ -102,21 +108,66 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
               ...adapter,
               openSession: (input) => {
                 const open = Effect.gen(function* () {
-                  // Driver-neutral confinement gate: M1 supports Claude Code inside containers
-                  // only; any other driver fails closed rather than launching on the host.
-                  if (
+                  // Driver-neutral confinement gate: fail closed on both confined and unknown
+                  // targets when a driver is not supported inside Noli Containers, and refuse
+                  // Host provider sessions targeting paths inside a confined container worktree.
+                  const isSupportedForContainers =
+                    evaluateProviderContainerSupport(adapter.driver) === "supported";
+                  let resolvedTarget: "host" | "container" | "unknown" = "host";
+                  let unknownReason = "unknown target";
+                  if (Option.isSome(containerTarget)) {
+                    const resolved = yield* containerTarget.value.resolveThread(input.threadId);
+                    resolvedTarget = resolved.target;
+                    if (resolved.target === "unknown") unknownReason = resolved.reason;
+                  } else if (
                     Option.isSome(containerStore) &&
-                    adapter.driver !== "claudeAgent" &&
                     (yield* containerStore.value.isConfinedThread(input.threadId))
                   ) {
+                    resolvedTarget = "container";
+                  }
+                  if (!isSupportedForContainers && resolvedTarget !== "host") {
                     return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
                       driver: adapter.driver,
                       providerSessionId: input.providerSessionId,
                       cause: new ContainerConfinementError({
                         code: "unsupported_driver",
-                        reason: `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
+                        reason:
+                          resolvedTarget === "unknown"
+                            ? `Cannot open session on thread ${input.threadId}: container target state is unknown (${unknownReason}).`
+                            : `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
                       }),
                     });
+                  }
+                  if (resolvedTarget === "unknown") {
+                    return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                      driver: adapter.driver,
+                      providerSessionId: input.providerSessionId,
+                      cause: new ContainerConfinementError({
+                        code: "confinement_escalation",
+                        reason: `Cannot open session on thread ${input.threadId}: container target state is unknown (${unknownReason}).`,
+                      }),
+                    });
+                  }
+                  if (resolvedTarget === "host") {
+                    const candidatePaths = [
+                      input.runtimePolicy.cwd,
+                      ...(input.runtimePolicy.workspace?.folders.map((folder) => folder.path) ??
+                        []),
+                      ...(input.runtimePolicy.workspace?.extraRoots ?? []),
+                    ].filter((candidate): candidate is string => candidate !== null);
+                    const confinedPath = candidatePaths.find((candidate) =>
+                      isInsideConfinedWorktree(candidate),
+                    );
+                    if (confinedPath !== undefined) {
+                      return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                        driver: adapter.driver,
+                        providerSessionId: input.providerSessionId,
+                        cause: new ContainerConfinementError({
+                          code: "confined_path",
+                          reason: `Host provider session cannot open inside confined container worktree path: ${confinedPath}`,
+                        }),
+                      });
+                    }
                   }
                   if (!adapter.checksVersionAtHandshake) {
                     let refused = yield* refuseBroken(yield* instance.snapshot.getSnapshot);

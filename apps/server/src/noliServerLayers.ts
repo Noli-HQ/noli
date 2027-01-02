@@ -1,5 +1,7 @@
+import { CommandId } from "@noli/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as AccountRefresher from "./accounts/AccountRefresher.ts";
 import * as AccountSignIn from "./accounts/AccountSignIn.ts";
@@ -35,6 +37,7 @@ import * as MeshPaths from "./mesh/MeshPaths.ts";
 import * as MeshPresence from "./mesh/MeshPresence.ts";
 import * as MeshSessions from "./mesh/MeshSessions.ts";
 import * as MeshSsh from "./mesh/MeshSsh.ts";
+import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as AgentInstructions from "./provider/AgentInstructions.ts";
@@ -99,14 +102,31 @@ export const layerContainerTransport = ContainerLayers.layerTransport;
 
 export const layerContainerGuardedSpawner = ContainerLayers.layerGuardedSpawner;
 
+export const layerContainerStore = ContainerLayers.layerStore;
+
 export const layerContainers = ContainerLayers.layer;
 
-/** Reconciles any container rows left pending across a restart once at startup (idle at rest). */
+/** Reconciles any container rows left pending across a restart and runs startup M1 backfills. */
 export const layerContainerReconcilerStartup = Layer.effectDiscard(
-  ContainerReconciler.ContainerReconciler.pipe(
-    Effect.flatMap((reconciler) => reconciler.reconcilePending()),
-    Effect.forkScoped,
-  ),
+  Effect.gen(function* () {
+    const reconciler = yield* ContainerReconciler.ContainerReconciler;
+    const orchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+    yield* reconciler.reconcilePending(
+      Option.isNone(orchestrator)
+        ? undefined
+        : {
+            recordLegacyExecutionTarget: (threadId) =>
+              orchestrator.value
+                .dispatch({
+                  type: "thread.execution-target.record",
+                  commandId: CommandId.make(`container-m1-backfill:${threadId}`),
+                  threadId,
+                  executionTarget: "container",
+                })
+                .pipe(Effect.asVoid, Effect.ignore),
+          },
+    );
+  }).pipe(Effect.forkScoped),
 );
 
 // Above the auth layer in every pipe: a controller's session is issued by the same session store.

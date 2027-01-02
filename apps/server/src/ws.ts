@@ -54,6 +54,7 @@ import {
   type ExecutionEnvironmentCapabilities,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
+  CONTAINER_APPROVALS_CAPABILITY,
   DOCKER_APPROVAL_ASKS_CAPABILITY,
   DOCKER_APPROVALS_CAPABILITY,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
@@ -241,6 +242,7 @@ import {
   threadStreamEventItem,
 } from "./orchestration-v2/WireProjection.ts";
 import { dedupeSnapshotBodies } from "@noli/shared/orchestrationV2DedupedBodies";
+import * as ContainerApprovalsWire from "./orchestration-v2/containerApprovalsWire.ts";
 import * as DockerApprovalsWire from "./orchestration-v2/dockerApprovalsWire.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
@@ -1285,14 +1287,22 @@ type SplitWsRpc = Extract<
   RemainingWsRpc,
   { readonly _tag: `${(typeof SPLIT_WS_RPC_PREFIXES)[number]}.${string}` }
 >;
+type ContainerWsRpc = Extract<
+  RemainingWsRpc,
+  { readonly _tag: `containers.${string}` | `subscribeContainer${string}` }
+>;
+type OtherWsRpc = Exclude<RemainingWsRpc, SplitWsRpc | ContainerWsRpc>;
 const isRemainingWsRpc = (rpc: ServerWsRpc): rpc is RemainingWsRpc =>
   !EXTRACTED_WS_RPC_TAGS.has(rpc._tag);
 const isSplitWsRpc = (rpc: RemainingWsRpc): rpc is SplitWsRpc =>
   SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
-const isOtherWsRpc = (rpc: RemainingWsRpc): rpc is Exclude<RemainingWsRpc, SplitWsRpc> =>
-  !isSplitWsRpc(rpc);
+const isContainerWsRpc = (rpc: RemainingWsRpc): rpc is ContainerWsRpc =>
+  rpc._tag.startsWith("containers.") || rpc._tag.startsWith("subscribeContainer");
+const isOtherWsRpc = (rpc: RemainingWsRpc): rpc is OtherWsRpc =>
+  !isSplitWsRpc(rpc) && !isContainerWsRpc(rpc);
 const remainingWsRpcs = serverWsRpcs.filter(isRemainingWsRpc);
 const SplitWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isSplitWsRpc));
+const ContainerWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isContainerWsRpc));
 const OtherWsRpcGroup = RpcGroup.make(...remainingWsRpcs.filter(isOtherWsRpc));
 const RemainingWsRpcGroup = RpcGroup.make(...remainingWsRpcs);
 function toAuthAccessStreamEvent(
@@ -1338,6 +1348,7 @@ function readSettingsClient(url: URL) {
     httpUsageLimitSources: capabilities.includes(HTTP_USAGE_LIMIT_SOURCES_CAPABILITY),
     dockerApprovals: capabilities.includes(DOCKER_APPROVALS_CAPABILITY),
     dockerApprovalAsks: capabilities.includes(DOCKER_APPROVAL_ASKS_CAPABILITY),
+    containerApprovals: capabilities.includes(CONTAINER_APPROVALS_CAPABILITY),
   };
 }
 
@@ -1393,6 +1404,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly acceptPrunedOffWindowMessages?: boolean;
       /** What the subscriber reads of Docker approvals (notices when unset); see `dockerApprovalsWire`. */
       readonly dockerApprovals?: DockerApprovalsWire.DockerApprovalsSupport;
+      /** What the subscriber reads of Container approvals (notices when unset); see `containerApprovalsWire`. */
+      readonly containerApprovals?: ContainerApprovalsWire.ContainerApprovalsSupport;
       readonly acceptHistoryGap?: boolean;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
@@ -1406,9 +1419,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
     // Compact after delta encoding: a settling item's final chunk must match its full streamed text.
     const withLiveDedupe = <E, R>(source: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
-      const stream = DockerApprovalsWire.hideDockerApprovalsInThreadStream(
+      const dockerFiltered = DockerApprovalsWire.hideDockerApprovalsInThreadStream(
         source,
         input.dockerApprovals,
+      );
+      const stream = ContainerApprovalsWire.hideContainerApprovalsInThreadStream(
+        dockerFiltered,
+        input.containerApprovals,
       );
       const withDeltas = textDeltas ? withLiveTextDeltas(stream) : stream;
       const compacted = compactItemBodies
@@ -1658,6 +1675,8 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     readonly acceptShellDeltas?: boolean;
     /** Unless it reads them, a pending Docker approval is left off the subscriber's shells. */
     readonly dockerApprovals?: DockerApprovalsWire.DockerApprovalsSupport;
+    /** Unless it reads them, a pending Container approval is left off the subscriber's shells. */
+    readonly containerApprovals?: ContainerApprovalsWire.ContainerApprovalsSupport;
   }) {
     const sql = yield* SqlClient.SqlClient;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -2002,12 +2021,18 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       input.acceptShellDeltas === true ? guarded : skipUnchangedThreadShells(guarded)
     ).pipe(dedupeShellEnrichment);
     // Before the wire options, so shell deltas are taken between the shells this client sees.
-    const visible =
+    const dockerVisible =
       input.dockerApprovals === undefined || input.dockerApprovals === "notices"
         ? Stream.map(deduped, (item) =>
             DockerApprovalsWire.hideDockerApprovalsInShellStreamItem(item),
           )
         : deduped;
+    const visible =
+      input.containerApprovals === undefined || input.containerApprovals === "notices"
+        ? Stream.map(dockerVisible, (item) =>
+            ContainerApprovalsWire.hideContainerApprovalsInShellStreamItem(item),
+          )
+        : dockerVisible;
     return applyShellStreamWireOptions(visible, {
       compactShell: input.compactShell === true,
       compactIds: input.compactIds === true,
@@ -2128,6 +2153,17 @@ const dockerApprovalsForClient = (settingsClient: ServerSettings.SettingsClient)
     hide: (value: A, support: DockerApprovalsWire.DockerApprovalsSupport) => A,
   ): A => hide(value, dockerApprovals);
   return { dockerApprovals, shownToClient };
+};
+
+/** What this socket's client reads of Container approvals, and the filter for every value sent to it. */
+const containerApprovalsForClient = (settingsClient: ServerSettings.SettingsClient) => {
+  const containerApprovals: ContainerApprovalsWire.ContainerApprovalsSupport =
+    settingsClient.containerApprovals === true ? "rows" : "notices";
+  const shownContainersToClient = <A>(
+    value: A,
+    hide: (value: A, support: ContainerApprovalsWire.ContainerApprovalsSupport) => A,
+  ): A => hide(value, containerApprovals);
+  return { containerApprovals, shownContainersToClient };
 };
 
 export const layerServerConfigWsRpc = (options: {
@@ -2837,6 +2873,9 @@ export const layerOrchestrationReadWsRpc = (options: {
   OrchestrationReadWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const { dockerApprovals, shownToClient } = dockerApprovalsForClient(options.settingsClient);
+      const { containerApprovals, shownContainersToClient } = containerApprovalsForClient(
+        options.settingsClient,
+      );
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -2859,9 +2898,12 @@ export const layerOrchestrationReadWsRpc = (options: {
               (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
             ),
           );
-          return shownToClient(
-            { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] },
-            DockerApprovalsWire.hideDockerApprovalsInShells,
+          return shownContainersToClient(
+            shownToClient(
+              { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] },
+              DockerApprovalsWire.hideDockerApprovalsInShells,
+            ),
+            ContainerApprovalsWire.hideContainerApprovalsInShells,
           );
         },
       );
@@ -2976,7 +3018,10 @@ export const layerOrchestrationReadWsRpc = (options: {
                     )
               ).pipe(
                 Effect.map((projection) =>
-                  shownToClient(projection, DockerApprovalsWire.hideDockerApprovalsInProjection),
+                  shownContainersToClient(
+                    shownToClient(projection, DockerApprovalsWire.hideDockerApprovalsInProjection),
+                    ContainerApprovalsWire.hideContainerApprovalsInProjection,
+                  ),
                 ),
                 Effect.mapError(
                   (cause) =>
@@ -2991,14 +3036,16 @@ export const layerOrchestrationReadWsRpc = (options: {
           );
         },
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
-          Stream.unwrap(subscribeOrchestrationV2Shell({ ...input, dockerApprovals })),
+          Stream.unwrap(
+            subscribeOrchestrationV2Shell({ ...input, dockerApprovals, containerApprovals }),
+          ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
               Effect.andThen(
                 subscribeOrchestrationV2Thread(
-                  { ...input, dockerApprovals },
+                  { ...input, dockerApprovals, containerApprovals },
                   providers.preloadAdapter,
                 ),
               ),
@@ -3231,6 +3278,7 @@ const layerWsRpc = (
       Effect.gen(function* () {
         const currentSessionId = currentSession.sessionId;
         const { shownToClient } = dockerApprovalsForClient(settingsClient);
+        const { shownContainersToClient } = containerApprovalsForClient(settingsClient);
         const sql = yield* SqlClient.SqlClient;
         const threadManagement = yield* ThreadManagementService.ThreadManagementService;
         const intakeContext = yield* Effect.context<
@@ -3661,16 +3709,19 @@ const layerWsRpc = (
               latestSequence: applicationEvents.latestApplicationSequence,
             });
             const enriched = yield* enrichProjectShells(projects);
-            return shownToClient(
-              {
-                schemaVersion: threads.schemaVersion,
-                snapshotSequence,
-                projects: enriched.projects,
-                threads: threads.archivedThreads,
-                ...(input.compactShell === true ? { compactShell: true as const } : {}),
-                ...(input.compactIds === true ? { idTable: true as const } : {}),
-              } as const,
-              DockerApprovalsWire.hideDockerApprovalsInShells,
+            return shownContainersToClient(
+              shownToClient(
+                {
+                  schemaVersion: threads.schemaVersion,
+                  snapshotSequence,
+                  projects: enriched.projects,
+                  threads: threads.archivedThreads,
+                  ...(input.compactShell === true ? { compactShell: true as const } : {}),
+                  ...(input.compactIds === true ? { idTable: true as const } : {}),
+                } as const,
+                DockerApprovalsWire.hideDockerApprovalsInShells,
+              ),
+              ContainerApprovalsWire.hideContainerApprovalsInShells,
             );
           },
           Effect.mapError(
@@ -3718,9 +3769,9 @@ const layerWsRpc = (
                 result.item === null
                   ? result
                   : {
-                      item: shownToClient(
-                        result.item,
-                        DockerApprovalsWire.hideDockerApprovalTurnItem,
+                      item: shownContainersToClient(
+                        shownToClient(result.item, DockerApprovalsWire.hideDockerApprovalTurnItem),
+                        ContainerApprovalsWire.hideContainerApprovalTurnItem,
                       ),
                     },
               ),
@@ -3813,7 +3864,10 @@ const layerWsRpc = (
               latestSequence: applicationEvents.latestApplicationSequence,
             }).pipe(
               Effect.map((page) => ({
-                ...shownToClient(page, DockerApprovalsWire.hideDockerApprovalsInShells),
+                ...shownContainersToClient(
+                  shownToClient(page, DockerApprovalsWire.hideDockerApprovalsInShells),
+                  ContainerApprovalsWire.hideContainerApprovalsInShells,
+                ),
                 ...(input.compactShell === true ? { compactShell: true as const } : {}),
                 ...(input.compactIds === true ? { idTable: true as const } : {}),
               })),
@@ -3873,6 +3927,9 @@ const layerWsRpc = (
                         runtimeMode: input.runtimeMode,
                         interactionMode: input.interactionMode,
                         workspaceStrategy,
+                        ...(input.executionTarget === undefined
+                          ? {}
+                          : { executionTarget: input.executionTarget }),
                         ...(input.group === undefined ? {} : { group: input.group }),
                         ...(input.initialMessage === undefined
                           ? {}
@@ -3899,9 +3956,12 @@ const layerWsRpc = (
                   .pipe(
                     Effect.map((result) => ({
                       ...result,
-                      projection: shownToClient(
-                        projectThreadProjectionForWire(result.projection),
-                        DockerApprovalsWire.hideDockerApprovalsInProjection,
+                      projection: shownContainersToClient(
+                        shownToClient(
+                          projectThreadProjectionForWire(result.projection),
+                          DockerApprovalsWire.hideDockerApprovalsInProjection,
+                        ),
+                        ContainerApprovalsWire.hideContainerApprovalsInProjection,
                       ),
                     })),
                     Effect.catchTags({
@@ -4339,17 +4399,23 @@ const layerWsRpc = (
             peerLinks.names.pipe(Effect.map((links) => ({ links }))),
           [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
           [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
-          // The relay asks the peer for Docker approvals and decodes them; this client may not.
+          // The relay asks the peer for Docker and Container approvals; this client may not.
           [WS_METHODS.peerLinksSubscribeThread]: (input) =>
-            shownToClient(
-              peerThreadRelay.subscribe(input),
-              DockerApprovalsWire.hideDockerApprovalsInThreadStream,
+            shownContainersToClient(
+              shownToClient(
+                peerThreadRelay.subscribe(input),
+                DockerApprovalsWire.hideDockerApprovalsInThreadStream,
+              ),
+              ContainerApprovalsWire.hideContainerApprovalsInThreadStream,
             ),
           [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerThreadRelay.historyPage(input)),
               Effect.map((page) =>
-                shownToClient(page, DockerApprovalsWire.hideDockerApprovalsInItems),
+                shownContainersToClient(
+                  shownToClient(page, DockerApprovalsWire.hideDockerApprovalsInItems),
+                  ContainerApprovalsWire.hideContainerApprovalsInItems,
+                ),
               ),
             ),
           [WS_METHODS.peerLinksThreadItem]: (input) =>
@@ -4359,9 +4425,9 @@ const layerWsRpc = (
                 result.item === null
                   ? result
                   : {
-                      item: shownToClient(
-                        result.item,
-                        DockerApprovalsWire.hideDockerApprovalTurnItem,
+                      item: shownContainersToClient(
+                        shownToClient(result.item, DockerApprovalsWire.hideDockerApprovalTurnItem),
+                        ContainerApprovalsWire.hideContainerApprovalTurnItem,
                       ),
                     },
               ),
@@ -5125,10 +5191,13 @@ const layerWsRpc = (
             ),
         });
         const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
-        const otherHandlers: Pick<typeof handlers, Exclude<RemainingWsRpc, SplitWsRpc>["_tag"]> =
-          handlers;
+        const containerHandlers: Pick<typeof handlers, ContainerWsRpc["_tag"]> = handlers;
+        const otherHandlers: Pick<typeof handlers, OtherWsRpc["_tag"]> = handlers;
         return Context.merge(
-          yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+          Context.merge(
+            yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+            yield* ContainerWsRpcGroup.toHandlers(containerHandlers),
+          ),
           yield* OtherWsRpcGroup.toHandlers(otherHandlers),
         );
       }),

@@ -33,6 +33,7 @@ import * as Stream from "effect/Stream";
 import * as GitManager from "../git/GitManager.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -442,6 +443,7 @@ export const make = Effect.gen(function* () {
   const terminals = yield* TerminalManager.TerminalManager;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const containerReconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
   // Repeated thread.settled retains settledAt; run the action only once per settlement.
   // After a slot timeout several shells can cover the same settlement. Zero means completed.
@@ -1095,13 +1097,15 @@ export const make = Effect.gen(function* () {
     function* (threadId: ThreadId) {
       const settled = yield* projections.getThread(threadId);
       if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
-      // Confined threads stop their container on settle and never run host settle scripts in M1.
-      const confined = Option.isSome(containerStore)
-        ? yield* containerStore.value.isConfinedThread(threadId)
-        : false;
-      if (confined) {
+      // Confined (or unknown-target) threads stop their container on settle and never run host settle scripts.
+      const resolvedTarget = Option.isSome(containerTarget)
+        ? yield* containerTarget.value.resolveThread(threadId)
+        : Option.isSome(containerStore) && (yield* containerStore.value.isConfinedThread(threadId))
+          ? ({ target: "container" } as const)
+          : ({ target: "host" } as const);
+      if (resolvedTarget.target !== "host") {
         yield* terminals.closeOnSettle({ threadId });
-        if (Option.isSome(containerReconciler)) {
+        if (resolvedTarget.target === "container" && Option.isSome(containerReconciler)) {
           yield* containerReconciler.value.stopForSettle(threadId);
         }
         return;

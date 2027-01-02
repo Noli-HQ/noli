@@ -10988,9 +10988,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
     const checkoutWorkers = configuredCheckoutWorkers ?? defaultCheckoutWorkers(hostPlatform);
-    // The cache clones a full checkout, so a sparse worktree uses Git's own checkout.
+    const confined = options?.confined === true;
+    const confinedGitArgs: ReadonlyArray<string> = confined
+      ? [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "submodule.recurse=false",
+        ]
+      : [];
+    // The cache clones a full checkout, so a sparse or confined worktree uses Git's own checkout.
     const fastCheckout =
-      checkoutCache !== undefined && options?.fastCheckout === true && sparsePatterns === null;
+      !confined &&
+      checkoutCache !== undefined &&
+      options?.fastCheckout === true &&
+      sparsePatterns === null;
     const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
     // Each is set inside the uninterruptible step it records: a pending cancel surfaces as it ends,
     // so the cleanup below never deletes a branch this call did not create.
@@ -11030,7 +11044,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             worktreePath = `${basePath}-${suffix}`;
           }
         }
-        const early = input.path == null ? earlyWorktrees.get(input.cwd) : undefined;
+        const early = !confined && input.path == null ? earlyWorktrees.get(input.cwd) : undefined;
         if (early && newRefName) {
           const ref = `refs/heads/${newRefName}`;
           const git = (cwd: string, ...args: string[]) =>
@@ -11054,6 +11068,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "GitVcsDriver.createWorktree",
           input.cwd,
           [
+            ...confinedGitArgs,
             "-c",
             `checkout.workers=${checkoutWorkers}`,
             "worktree",
@@ -11084,13 +11099,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 yield* runGit(
                   "GitVcsDriver.createWorktree.sparseCheckout",
                   worktreePath,
-                  ["sparse-checkout", "set", "--no-cone", "--stdin"],
+                  [...confinedGitArgs, "sparse-checkout", "set", "--no-cone", "--stdin"],
                   { stdin: sparsePatterns, writesSharedConfig: true },
                 );
                 yield* executeGitWithStableDiagnostics(
                   "GitVcsDriver.createWorktree.checkout",
                   worktreePath,
-                  ["-c", `checkout.workers=${checkoutWorkers}`, "checkout"],
+                  [...confinedGitArgs, "-c", `checkout.workers=${checkoutWorkers}`, "checkout"],
                   {
                     fallbackErrorDetail: "git checkout failed",
                     timeoutMs: null,
@@ -11182,12 +11197,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
-    yield* updateWorktreeSubmodules(worktreePath, options);
+    if (!confined) {
+      yield* updateWorktreeSubmodules(worktreePath, options);
+    }
 
     // Git re-reads only the files a cloned checkout had to write, so its refresh can come later.
-    // A full checkout refreshes before the worktree is returned: a refresh holds index.lock, so
-    // it would race the setup script's and the agent's own git commands.
-    if (cloned?.wroteFiles !== false) {
+    // Confined container worktrees skip host index refresh so host Git never runs inside them.
+    if (!confined && cloned?.wroteFiles !== false) {
       yield* refreshNewWorktreeIndex(
         worktreePath,
         options?.refreshIndexBeforeReturning === true ? "now" : cloned ? "later" : "started",

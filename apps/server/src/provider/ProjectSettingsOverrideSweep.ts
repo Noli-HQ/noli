@@ -40,19 +40,43 @@ export const sweep = Effect.gen(function* () {
       return [[projectId, patch] as const];
     },
   );
-  // A deleted project's Docker allowances go with it; nothing reads them for deleted threads.
+  // A deleted project's Docker and container allowances go with it; nothing reads them for deleted threads.
   const dockerProjects = Object.entries(settings.dockerPolicy.projects).filter(
     ([projectId]) => projectsById.get(projectId)?.deletedAt === null,
   );
   const dockerSwept = dockerProjects.length !== Object.keys(settings.dockerPolicy.projects).length;
-  if (overrides.length === 0 && !dockerSwept) return;
+  const containerProjects = Object.entries(settings.containerPolicy.projects).filter(
+    ([projectId]) => projectsById.get(projectId)?.deletedAt === null,
+  );
+  const containerSwept =
+    containerProjects.length !== Object.keys(settings.containerPolicy.projects).length;
+  if (overrides.length === 0 && !dockerSwept && !containerSwept) return;
 
-  yield* serverSettings.updateSettings({
-    ...(overrides.length === 0 ? {} : { projectSettingsOverrides: Object.fromEntries(overrides) }),
-    ...(dockerSwept
-      ? { dockerPolicy: { ...settings.dockerPolicy, projects: Object.fromEntries(dockerProjects) } }
-      : {}),
-  });
+  if (overrides.length > 0 || dockerSwept) {
+    yield* serverSettings.updateSettings({
+      ...(overrides.length === 0
+        ? {}
+        : { projectSettingsOverrides: Object.fromEntries(overrides) }),
+      ...(dockerSwept
+        ? {
+            dockerPolicy: {
+              ...settings.dockerPolicy,
+              projects: Object.fromEntries(dockerProjects),
+            },
+          }
+        : {}),
+    });
+  }
+  if (containerSwept) {
+    yield* serverSettings.updateContainerPolicy((current) => ({
+      ...current,
+      projects: Object.fromEntries(
+        Object.entries(current.projects).filter(
+          ([projectId]) => projectsById.get(projectId)?.deletedAt === null,
+        ),
+      ),
+    }));
+  }
 }).pipe(
   Effect.asVoid,
   Effect.catchCause((cause) =>

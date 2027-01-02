@@ -22,13 +22,20 @@ import {
   MessageId,
   RunId,
 } from "@noli/contracts/baseSchemas";
-import { clientRpcRequiredScopes } from "@noli/contracts/clientRpcPermissions";
+import {
+  CLIENT_GUARDED_RPC_SCOPES,
+  clientRpcRequiredScopes,
+} from "@noli/contracts/clientRpcPermissions";
+import { DEFAULT_CONTAINER_POLICY } from "@noli/contracts/containers";
 import { IssueTrackerKind } from "@noli/contracts/issue";
 import { ORCHESTRATION_V2_WS_METHODS } from "@noli/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { WS_METHODS, WsRpcGroup } from "@noli/contracts/rpc";
 import { SecretProviderId } from "@noli/contracts/secretReference";
-import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  requiredScopesForServerSettingsPatch,
+} from "@noli/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -1003,4 +1010,164 @@ describe("scoped settings authorization", () => {
       ]);
     }
   });
+});
+
+describe("container RPC and policy authorization", () => {
+  it("keeps query-backed container reads out of CLIENT_GUARDED_RPC_SCOPES and in RPC_REQUIRED_SCOPES", () => {
+    for (const method of [
+      WS_METHODS.containerGetEngineStatus,
+      WS_METHODS.containerListPendingCleanups,
+    ]) {
+      expect(Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)).toBe(false);
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationReadScope);
+    }
+  });
+
+  it("gates containerPolicy with access:write and containerPreferences with settings:write", () => {
+    expect(
+      requiredScopesForServerSettingsPatch({ containerPolicy: DEFAULT_CONTAINER_POLICY }),
+    ).toEqual([AuthAccessWriteScope]);
+    expect(
+      requiredScopesForServerSettingsPatch({
+        containerPreferences: { limits: { memoryGb: 16 } },
+      }),
+    ).toEqual([AuthSettingsWriteScope]);
+  });
+
+  it("enforces compound scopes on container mutations", () => {
+    expect(clientRpcRequiredScopes(WS_METHODS.containerGrantSite, { scope: "thread" })).toEqual([
+      AuthTerminalOperateScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.containerGrantSite, { scope: "project" })).toEqual([
+      AuthTerminalOperateScope,
+      AuthAccessWriteScope,
+    ]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.containerAnswerApproval, { answer: "allowThread" }),
+    ).toEqual([AuthTerminalOperateScope]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.containerAnswerApproval, { answer: "allowProject" }),
+    ).toEqual([AuthTerminalOperateScope, AuthAccessWriteScope]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.containerImportAndPurgeDeleted, { mode: "discard" }),
+    ).toEqual([AuthTerminalOperateScope]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.containerImportAndPurgeDeleted, { mode: "import" }),
+    ).toEqual([AuthSourceControlWriteScope, AuthTerminalOperateScope]);
+    expect(clientRpcRequiredScopes(WS_METHODS.containerPrepareHostFork, {})).toEqual([
+      AuthOrchestrationOperateScope,
+      AuthSourceControlWriteScope,
+      AuthTerminalOperateScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.containerForkToHost, {})).toEqual([
+      AuthOrchestrationOperateScope,
+      AuthSourceControlWriteScope,
+      AuthTerminalOperateScope,
+    ]);
+  });
+
+  it.effect(
+    "rejects forced container thread.delete and project.delete without terminal:operate scope",
+    () =>
+      Effect.gen(function* () {
+        const tested = [
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+          WS_METHODS.projectsMutate,
+        ] as const;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+              !(tested as ReadonlyArray<string>).includes(tag),
+          ),
+        );
+        const handled: Array<string> = [];
+        const stubProject = {
+          id: ProjectId.make("project:del-container"),
+          title: "Stub",
+          workspaceRoot: "/tmp/stub",
+          repositoryIdentity: null,
+          faviconPath: null,
+          defaultModelSelection: null,
+          defaultThreadEnvMode: null,
+          scripts: [],
+          trackedFolders: [],
+          pinnedAt: null,
+          archivedAt: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        };
+        const handlers = group.toLayer({
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (cmd) =>
+            Effect.sync(() => {
+              handled.push(cmd.type);
+              return { sequence: 1 };
+            }),
+          [WS_METHODS.projectsMutate]: (mutation) =>
+            Effect.sync(() => {
+              handled.push(mutation.type);
+              return stubProject;
+            }),
+        });
+
+        const operatorOnly = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+          ),
+        );
+
+        const threadDeleteBase = {
+          type: "thread.delete" as const,
+          commandId: CommandId.make("cmd:del-thread"),
+          threadId: ThreadId.make("thread:del-container"),
+        };
+        yield* operatorOnly[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](threadDeleteBase);
+        expect(handled).toEqual(["thread.delete"]);
+
+        expect(
+          yield* operatorOnly[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            ...threadDeleteBase,
+            commandId: CommandId.make("cmd:del-thread-force"),
+            forceContainerDelete: true,
+          }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthTerminalOperateScope,
+        });
+
+        expect(
+          yield* operatorOnly[WS_METHODS.projectsMutate]({
+            type: "project.delete",
+            commandId: CommandId.make("cmd:del-project-force"),
+            projectId: ProjectId.make("project:del-container"),
+            forceContainerDelete: true,
+          }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthTerminalOperateScope,
+        });
+        expect(handled).toEqual(["thread.delete"]);
+
+        const withTerminal = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              handlers,
+              RpcAuthorization.layer([AuthOrchestrationOperateScope, AuthTerminalOperateScope]),
+            ),
+          ),
+        );
+        yield* withTerminal[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+          ...threadDeleteBase,
+          commandId: CommandId.make("cmd:del-thread-force-ok"),
+          forceContainerDelete: true,
+        });
+        yield* withTerminal[WS_METHODS.projectsMutate]({
+          type: "project.delete",
+          commandId: CommandId.make("cmd:del-project-force-ok"),
+          projectId: ProjectId.make("project:del-container"),
+          forceContainerDelete: true,
+        });
+        expect(handled).toEqual(["thread.delete", "thread.delete", "project.delete"]);
+      }).pipe(Effect.scoped),
+  );
 });

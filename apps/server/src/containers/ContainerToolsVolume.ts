@@ -7,9 +7,11 @@ import * as NodePath from "node:path";
 import { ContainerEngineUnavailable, ContainerOperationError } from "@noli/contracts/containers";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Semaphore from "effect/Semaphore";
+import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import type { DockerConnection } from "../docker/DockerEngine.ts";
@@ -18,13 +20,20 @@ import {
   dockerHelperImageTar,
   dockerLoadedImageId,
 } from "../docker/DockerVolumeFiles.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import type * as ContainerPaths from "./ContainerPaths.ts";
+import * as ContainerStore from "./ContainerStore.ts";
 
 const TAR_BLOCK = 512;
 const NEVER_STARTED_CMD = "/noli-tools-helper-never-started";
 const TOOLS_READY_MARKER = ".noli-tools-ready";
 
 export const CONTAINER_BRIDGE_UID = 65532;
+/** Bumped whenever the tools volume file layout or POSIX modes change (F15). */
+export const CONTAINER_TOOLS_LAYOUT_VERSION = "v2";
+export const CONTAINER_BRIDGE_MODE_OCTAL = "0000711";
+export const CONTAINER_CLAUDE_MODE_OCTAL = "0000755";
+export const CONTAINER_READY_MODE_OCTAL = "0000444";
 
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -63,6 +72,27 @@ export function packExecutableTar(
   }
   parts.push(Buffer.alloc(TAR_BLOCK * 2));
   return Buffer.concat(parts);
+}
+
+/**
+ * Computes the tools volume digest over layout version, content digests, and entry POSIX modes
+ * so a permission change alone (e.g. `noli-bridge` 0755 -> 0711) never reuses an old volume (F15).
+ */
+export function computeToolsVolumeDigest(input: {
+  readonly layoutVersion?: string;
+  readonly bridgeSha: string;
+  readonly bridgeModeOctal?: string;
+  readonly claudeSha: string;
+  readonly claudeModeOctal?: string;
+}): string {
+  const layoutVersion = input.layoutVersion ?? CONTAINER_TOOLS_LAYOUT_VERSION;
+  const bridgeMode = input.bridgeModeOctal ?? CONTAINER_BRIDGE_MODE_OCTAL;
+  const claudeMode = input.claudeModeOctal ?? CONTAINER_CLAUDE_MODE_OCTAL;
+  return NodeCrypto.createHash("sha256")
+    .update(
+      `layout:${layoutVersion}\nnoli-bridge:${bridgeMode}:${input.bridgeSha}\nclaude:${claudeMode}:${input.claudeSha}\n`,
+    )
+    .digest("hex");
 }
 
 export const toolsVolumeName = (arch: "arm64" | "amd64", digestHex: string): string =>
@@ -148,22 +178,55 @@ interface CachedFileDigest {
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const env = yield* HostProcess.Environment;
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const environmentIdentity = yield* Effect.serviceOption(
+    ServerEnvironment.ServerEnvironmentIdentity,
+  );
+  const environmentId = Option.isSome(environmentIdentity)
+    ? yield* environmentIdentity.value.getEnvironmentId.pipe(Effect.orElseSucceed(() => null))
+    : null;
+
+  const runtimeLabels = (managed: string, extra?: Record<string, string>) => ({
+    "noli.managed": managed,
+    "codes.noli.owner": "runtime",
+    ...(environmentId === null ? {} : { "codes.noli.environment": environmentId }),
+    ...extra,
+  });
 
   // Cache per-file streaming SHA-256 by (path, mtimeMs, size) so repeated launches skip re-hashing.
   const digestCache = new Map<string, CachedFileDigest>();
-  // Coordinate concurrent initialization per volumeName so two launches never race on upload.
-  const volumeLocks = new Map<string, Semaphore.Semaphore>();
+  // Coordinate concurrent initialization per volumeName with single-flight Deferreds so no
+  // lock/semaphore is ever held across slow Docker calls (Rule #3).
+  const volumeFlights = new Map<string, Deferred.Deferred<void>>();
   // Track volumes verified complete in this server lifetime to avoid helper container round-trips.
   const verifiedVolumes = new Set<string>();
 
-  const withVolumeLock = <A, E, R>(volumeName: string, effect: Effect.Effect<A, E, R>) => {
-    let lock = volumeLocks.get(volumeName);
-    if (lock === undefined) {
-      lock = Semaphore.makeUnsafe(1);
-      volumeLocks.set(volumeName, lock);
-    }
-    return lock.withPermits(1)(effect);
-  };
+  const withVolumeLock = Effect.fnUntraced(function* <A, E, R>(
+    volumeName: string,
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        while (true) {
+          const active = volumeFlights.get(volumeName);
+          if (active === undefined) break;
+          yield* restore(Deferred.await(active));
+        }
+        const done = yield* Deferred.make<void>();
+        volumeFlights.set(volumeName, done);
+        return yield* restore(effect).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (volumeFlights.get(volumeName) === done) {
+                volumeFlights.delete(volumeName);
+              }
+              yield* Deferred.succeed(done, undefined);
+            }),
+          ),
+        );
+      }),
+    );
+  });
 
   const fileDigest = Effect.fnUntraced(function* (filePath: string) {
     return yield* Effect.tryPromise({
@@ -233,6 +296,7 @@ const make = Effect.gen(function* () {
     arch: "arm64" | "amd64",
     volumeName: string,
   ) {
+    const now = DateTime.formatIso(yield* DateTime.now);
     const loaded = yield* conn
       .call("loadHelperImage", "POST", "/images/load?quiet=1", {
         bytes: dockerHelperImageTar(arch),
@@ -247,35 +311,77 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const helperName = `noli-tools-helper-${NodeCrypto.randomBytes(6).toString("hex")}`;
+    if (Option.isSome(containerStore)) {
+      yield* containerStore.value.registerRuntimeResource({
+        engineId: conn.info.id,
+        kind: "image",
+        name: helperImage,
+        role: "tools-helper-image",
+        threadId: null,
+        dockerId: helperImage,
+        createdAt: now,
+      });
+      yield* containerStore.value.registerRuntimeResource({
+        engineId: conn.info.id,
+        kind: "container",
+        name: helperName,
+        role: "tools-helper",
+        threadId: null,
+        dockerId: null,
+        createdAt: now,
+      });
+    }
+
     const createdHelper = yield* conn
-      .send("createToolsHelper", "POST", "/containers/create", {
-        Image: helperImage,
-        Cmd: [NEVER_STARTED_CMD],
-        Labels: { "noli.managed": "tools-helper" },
-        HostConfig: {
-          NetworkMode: "none",
-          Mounts: [
-            {
-              Type: "volume",
-              Source: volumeName,
-              Target: "/tools",
-              ReadOnly: false,
-            },
-          ],
+      .send(
+        "createToolsHelper",
+        "POST",
+        `/containers/create?name=${encodeURIComponent(helperName)}`,
+        {
+          Image: helperImage,
+          Cmd: [NEVER_STARTED_CMD],
+          Labels: runtimeLabels("tools-helper"),
+          HostConfig: {
+            NetworkMode: "none",
+            Mounts: [
+              {
+                Type: "volume",
+                Source: volumeName,
+                Target: "/tools",
+                ReadOnly: false,
+              },
+            ],
+          },
         },
-      })
+      )
       .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
     const helperId =
       typeof record(createdHelper.body).Id === "string"
         ? (record(createdHelper.body).Id as string)
         : null;
     if (createdHelper.status >= 300 || helperId === null) {
+      if (Option.isSome(containerStore)) {
+        yield* containerStore.value.removeRuntimeResource({
+          engineId: conn.info.id,
+          kind: "container",
+          name: helperName,
+        });
+      }
       return yield* new ContainerOperationError({
         operation: "createToolsHelper",
         detail: `Failed to create never-started helper container (HTTP ${createdHelper.status}).`,
       });
     }
-    return helperId;
+    if (Option.isSome(containerStore)) {
+      yield* containerStore.value.setRuntimeResourceDockerId({
+        engineId: conn.info.id,
+        kind: "container",
+        name: helperName,
+        dockerId: helperId,
+      });
+    }
+    return { helperId, helperName };
   });
 
   const ensureToolsVolume = Effect.fn("ContainerToolsVolume.ensureToolsVolume")(function* (
@@ -293,15 +399,25 @@ const make = Effect.gen(function* () {
 
     const bridgeSha = yield* fileDigest(bridgePath);
     const claudeSha = claudePath === null ? "" : yield* fileDigest(claudePath);
-    const combinedDigest = NodeCrypto.createHash("sha256")
-      .update(`noli-bridge:${bridgeSha}\nclaude:${claudeSha}\n`)
-      .digest("hex");
+    const combinedDigest = computeToolsVolumeDigest({ bridgeSha, claudeSha });
     const volumeName = toolsVolumeName(arch, combinedDigest);
     const verifiedKey = `${conn.info.id}:${volumeName}`;
 
     return yield* withVolumeLock(
       verifiedKey,
       Effect.gen(function* () {
+        const now = DateTime.formatIso(yield* DateTime.now);
+        if (Option.isSome(containerStore)) {
+          yield* containerStore.value.registerRuntimeResource({
+            engineId: conn.info.id,
+            kind: "volume",
+            name: volumeName,
+            role: "tools-volume",
+            threadId: null,
+            dockerId: volumeName,
+            createdAt: now,
+          });
+        }
         const inspect = yield* conn
           .send("inspectToolsVolume", "GET", `/volumes/${encodeURIComponent(volumeName)}`)
           .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
@@ -314,10 +430,7 @@ const make = Effect.gen(function* () {
           const createVol = yield* conn
             .send("createToolsVolume", "POST", "/volumes/create", {
               Name: volumeName,
-              Labels: {
-                "noli.managed": "tools-volume",
-                "noli.arch": arch,
-              },
+              Labels: runtimeLabels("tools-volume", { "noli.arch": arch }),
             })
             .pipe(
               Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
@@ -330,7 +443,7 @@ const make = Effect.gen(function* () {
           }
         }
 
-        const helperId = yield* createToolsHelper(conn, arch, volumeName);
+        const { helperId, helperName } = yield* createToolsHelper(conn, arch, volumeName);
         yield* Effect.ensuring(
           Effect.gen(function* () {
             // Verify `.noli-tools-ready` marker written last in the archive: an interrupted prior
@@ -363,7 +476,13 @@ const make = Effect.gen(function* () {
               readonly name: string;
               readonly bytes: Uint8Array;
               readonly modeOctal?: string;
-            }> = [{ name: "noli-bridge", bytes: bridgeBytes, modeOctal: "0000755" }];
+            }> = [
+              {
+                name: "noli-bridge",
+                bytes: bridgeBytes,
+                modeOctal: CONTAINER_BRIDGE_MODE_OCTAL,
+              },
+            ];
 
             if (claudePath !== null) {
               const claudeBytes = yield* Effect.tryPromise({
@@ -374,13 +493,17 @@ const make = Effect.gen(function* () {
                     detail: cause instanceof Error ? cause.message : String(cause),
                   }),
               });
-              entries.push({ name: "claude", bytes: claudeBytes, modeOctal: "0000755" });
+              entries.push({
+                name: "claude",
+                bytes: claudeBytes,
+                modeOctal: CONTAINER_CLAUDE_MODE_OCTAL,
+              });
             }
             // Ready marker goes LAST so partial uploads can never look complete.
             entries.push({
               name: TOOLS_READY_MARKER,
               bytes: Buffer.from(`${combinedDigest}\n`, "utf8"),
-              modeOctal: "0000444",
+              modeOctal: CONTAINER_READY_MODE_OCTAL,
             });
 
             const tarBytes = packExecutableTar(entries);
@@ -411,7 +534,20 @@ const make = Effect.gen(function* () {
               "DELETE",
               `/containers/${encodeURIComponent(helperId)}?force=true`,
             )
-            .pipe(Effect.ignore),
+            .pipe(
+              Effect.ignore,
+              Effect.andThen(
+                Option.isSome(containerStore)
+                  ? containerStore.value
+                      .removeRuntimeResource({
+                        engineId: conn.info.id,
+                        kind: "container",
+                        name: helperName,
+                      })
+                      .pipe(Effect.ignore)
+                  : Effect.void,
+              ),
+            ),
         );
 
         return { volumeName, arch };

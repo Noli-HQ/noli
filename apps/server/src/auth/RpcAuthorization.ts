@@ -271,6 +271,8 @@ export const RPC_REQUIRED_SCOPES = {
   // Queried on page open; the client's query helper takes only unguarded reads.
   [WS_METHODS.dockerSummary]: AuthOrchestrationReadScope,
   [WS_METHODS.dockerListAccess]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerGetEngineStatus]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerListPendingCleanups]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerConfig]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerLifecycle]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeAuthAccess]: AuthAccessReadScope,

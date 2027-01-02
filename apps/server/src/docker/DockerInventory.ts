@@ -27,6 +27,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -385,6 +386,7 @@ const make = Effect.gen(function* () {
   );
   // Optional only so tests can build the inventory without threads; the server provides it.
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const starts = yield* PubSub.unbounded<{ readonly engineId: string; readonly id: string }>();
   const reconciles = yield* PubSub.unbounded<string>();
 
@@ -392,11 +394,38 @@ const make = Effect.gen(function* () {
   let engineId: string | null = null;
   let rows: ReadonlyMap<string, DockerResources.DockerResourceRow> = new Map();
   let access: DockerResources.DockerAccessRows = new Map();
-  // Volume helpers and their image are Noli's own: no view lists them.
+  // Volume helpers and Noli Container runtime resources are Noli's own: no view lists them (F7).
   let helpers: DockerResources.DockerHelpers = { rows: new Map(), ids: new Set(), imageId: null };
-  const shownContainer = (item: unknown) => !DockerResources.isDockerHelperContainer(helpers, item);
-  const shownImage = (item: unknown) =>
-    helpers.imageId === null || record(item).Id !== helpers.imageId;
+  const isContainerRuntimeResource = (
+    kind: ContainerStore.ContainerRuntimeResourceKind,
+    id: string,
+    name = "",
+  ) =>
+    engineId !== null &&
+    Option.isSome(containerStore) &&
+    (containerStore.value.isRuntimeResource(engineId, kind, id) ||
+      (name !== "" && containerStore.value.isRuntimeResource(engineId, kind, name)));
+  const shownContainer = (item: unknown) => {
+    if (DockerResources.isDockerHelperContainer(helpers, item)) return false;
+    const json = record(item);
+    const id = text(json.Id);
+    const name = (Array.isArray(json.Names) ? text(json.Names[0]) : text(json.Name)).replace(
+      /^\//,
+      "",
+    );
+    return !isContainerRuntimeResource("container", id, name);
+  };
+  const shownImage = (item: unknown) => {
+    const id = text(record(item).Id);
+    return (
+      (helpers.imageId === null || id !== helpers.imageId) &&
+      !isContainerRuntimeResource("image", id)
+    );
+  };
+  const shownVolume = (item: unknown) => {
+    const name = text(record(item).Name);
+    return !isContainerRuntimeResource("volume", name, name);
+  };
   const rowOf = (kind: DockerResourceKind, id: string) =>
     rows.get(DockerResources.dockerRowKey(kind, id));
   // Inference: each thread's worktree, read on reconcile and when a container made around Noli
@@ -663,9 +692,9 @@ const make = Effect.gen(function* () {
       ...(Array.isArray(images) ? images : [])
         .filter(shownImage)
         .map((item) => imageEntry(item, classify)),
-      ...(Array.isArray(record(volumes).Volumes) ? (record(volumes).Volumes as unknown[]) : []).map(
-        (item) => volumeEntry(item, classify),
-      ),
+      ...(Array.isArray(record(volumes).Volumes) ? (record(volumes).Volumes as unknown[]) : [])
+        .filter(shownVolume)
+        .map((item) => volumeEntry(item, classify)),
       ...(Array.isArray(networks) ? networks : []).map((item) => networkEntry(item, classify)),
     ].filter((entry) => entry !== null);
     const present = new Set(listed.map((entry) => dockerEntryKey(entry.kind, entry.id)));
@@ -797,7 +826,11 @@ const make = Effect.gen(function* () {
     );
     inferStacks();
     for (const { kind, id, json } of inspected) {
-      if (json === null || (kind === "image" && !shownImage(json))) {
+      if (
+        json === null ||
+        (kind === "image" && !shownImage(json)) ||
+        (kind === "volume" && !shownVolume(json))
+      ) {
         // A pull's event names a reference, not an image ID, so only an ID is dropped.
         if (kind !== "image" || id.startsWith("sha256:") || json !== null) remove(kind, id);
         continue;
@@ -989,6 +1022,7 @@ const make = Effect.gen(function* () {
     const owners = { thread: 0, project: 0, user: 0 };
     const imageBytes = { thread: 0, project: 0, user: 0 };
     let imageTotal = 0;
+    let threadContainerBytes = 0;
     const next = new Map<string, number>();
     const add = (kind: DockerResourceKind, id: string, bytes: unknown, into = owners) => {
       if (typeof bytes !== "number" || bytes < 0 || id === "") return;
@@ -996,15 +1030,49 @@ const make = Effect.gen(function* () {
       next.set(key, Math.round(bytes));
       into[entries.get(key)?.owner.kind ?? "user"] += Math.round(bytes);
     };
+    const isHiddenOnEngine = (
+      kind: ContainerStore.ContainerRuntimeResourceKind,
+      id: string,
+      names: ReadonlyArray<string> = [],
+    ) =>
+      Option.isSome(containerStore) &&
+      (containerStore.value.isRuntimeResource(docker.info.id, kind, id) ||
+        names.some((name) => containerStore.value.isRuntimeResource(docker.info.id, kind, name)));
     for (const image of Array.isArray(df.Images) ? df.Images.map(record) : []) {
-      add("image", text(image.Id), image.Size, imageBytes);
+      const id = text(image.Id);
+      const tags = Array.isArray(image.RepoTags) ? image.RepoTags.map(text) : [];
+      if (isHiddenOnEngine("image", id, tags)) {
+        if (typeof image.Size === "number" && image.Size > 0) {
+          threadContainerBytes += Math.round(image.Size);
+        }
+        continue;
+      }
+      add("image", id, image.Size, imageBytes);
       if (typeof image.Size === "number" && image.Size > 0) imageTotal += image.Size;
     }
     for (const container of Array.isArray(df.Containers) ? df.Containers.map(record) : []) {
-      add("container", text(container.Id), container.SizeRw);
+      const id = text(container.Id);
+      const names = Array.isArray(container.Names)
+        ? container.Names.map((name) => text(name).replace(/^\//, ""))
+        : [];
+      if (isHiddenOnEngine("container", id, names)) {
+        if (typeof container.SizeRw === "number" && container.SizeRw > 0) {
+          threadContainerBytes += Math.round(container.SizeRw);
+        }
+        continue;
+      }
+      add("container", id, container.SizeRw);
     }
     for (const volume of Array.isArray(df.Volumes) ? df.Volumes.map(record) : []) {
-      add("volume", text(volume.Name), record(volume.UsageData).Size);
+      const name = text(volume.Name);
+      const size = record(volume.UsageData).Size;
+      if (isHiddenOnEngine("volume", name, [name])) {
+        if (typeof size === "number" && size > 0) {
+          threadContainerBytes += Math.round(size);
+        }
+        continue;
+      }
+      add("volume", name, size);
     }
     // Layers shared between images count once: each owner gets its share of the layer total.
     const layers = typeof df.LayersSize === "number" ? df.LayersSize : imageTotal;
@@ -1023,6 +1091,7 @@ const make = Effect.gen(function* () {
       projectBytes: owners.project,
       userBytes: owners.user,
       buildCacheBytes: Math.round(buildCacheBytes),
+      ...(threadContainerBytes > 0 ? { threadContainerBytes } : {}),
     };
     // Watching another engine (or none) since the count started: it must not land there.
     if (engineId !== docker.info.id) {

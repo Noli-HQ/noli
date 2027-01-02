@@ -376,5 +376,20 @@ it.effect("marks only requested forks as side chats and inherits parent permissi
       { sideChat: true },
     ).pipe(Effect.flip);
     assert.equal(fromDelegated.cause, "A subagent cannot start a side chat.");
+
+    const containerSource = makeSourceProjection(sourceRun);
+    const containerProjection = {
+      ...containerSource,
+      thread: {
+        ...containerSource.thread,
+        executionTarget: "container" as const,
+      },
+    };
+    const forkContainer = yield* planFork(sourceRun, containerProjection).pipe(Effect.flip);
+    assert.include(String(forkContainer.cause), "Continue on Host");
+    const sideChatContainer = yield* planFork(sourceRun, containerProjection, {
+      sideChat: true,
+    }).pipe(Effect.flip);
+    assert.include(String(sideChatContainer.cause), "side chat");
   }),
 );

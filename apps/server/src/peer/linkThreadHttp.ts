@@ -23,6 +23,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ContainerApprovalsWire from "../orchestration-v2/containerApprovalsWire.ts";
 import * as DockerApprovalsWire from "../orchestration-v2/dockerApprovalsWire.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -110,6 +111,7 @@ const streamRoute = HttpRouter.add(
       ...(admitted.params.get("dedupeBodies") === "1" ? { acceptDedupedBodies: true } : {}),
       ...(admitted.params.get("compactIds") === "1" ? { acceptCompactIds: true } : {}),
       dockerApprovals: DockerApprovalsWire.dockerApprovalsSupport(admitted.params),
+      containerApprovals: ContainerApprovalsWire.containerApprovalsSupport(admitted.params),
       ...(admitted.params.get("textDeltas") === "1" ? { acceptTextDeltas: true } : {}),
       ...(admitted.params.get("compactItemBodies") === "1"
         ? { acceptCompactItemBodies: true }
@@ -150,8 +152,14 @@ const historyRoute = HttpRouter.add(
     const threads = yield* ThreadManagement.ThreadManagementService;
     const compactIds = admitted.params.get("compactIds") === "1";
     const support = DockerApprovalsWire.dockerApprovalsSupport(admitted.params);
+    const containerSupport = ContainerApprovalsWire.containerApprovalsSupport(admitted.params);
     const body = yield* threads.getThreadHistoryPage(admitted.threadId, cursor).pipe(
-      Effect.map((page) => DockerApprovalsWire.hideDockerApprovalsInItems(page, support)),
+      Effect.map((page) =>
+        ContainerApprovalsWire.hideContainerApprovalsInItems(
+          DockerApprovalsWire.hideDockerApprovalsInItems(page, support),
+          containerSupport,
+        ),
+      ),
       Effect.map((page) => (compactIds ? { ...page, idTable: true as const } : page)),
       Effect.flatMap(encodeHistoryPage),
       Effect.option,
@@ -174,13 +182,19 @@ const itemRoute = HttpRouter.add(
     if (!itemId) return refusal(400, "invalid_request");
     const threads = yield* ThreadManagement.ThreadManagementService;
     const support = DockerApprovalsWire.dockerApprovalsSupport(admitted.params);
+    const containerSupport = ContainerApprovalsWire.containerApprovalsSupport(admitted.params);
     const body = yield* threads
       .getTurnItem({ threadId: admitted.threadId, itemId: TurnItemId.make(itemId) })
       .pipe(
         Effect.map((result) =>
           result.item === null
             ? result
-            : { item: DockerApprovalsWire.hideDockerApprovalTurnItem(result.item, support) },
+            : {
+                item: ContainerApprovalsWire.hideContainerApprovalTurnItem(
+                  DockerApprovalsWire.hideDockerApprovalTurnItem(result.item, support),
+                  containerSupport,
+                ),
+              },
         ),
         Effect.flatMap(encodeItem),
         Effect.option,

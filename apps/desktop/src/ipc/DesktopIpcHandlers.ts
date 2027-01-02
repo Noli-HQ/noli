@@ -25,6 +25,7 @@ import {
   getPrimaryPasteEnabled,
   getWindowFullscreenState,
   openExternal,
+  openDockerApp,
   readMedia,
   takeWslImagePaste,
   writeClipboardPng,
@@ -126,6 +127,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(setTheme);
   yield* ipc.handle(showContextMenu);
   yield* ipc.handle(openExternal);
+  yield* ipc.handle(openDockerApp);
   yield* ipc.handle(readMedia);
   yield* ipc.handle(takeWslImagePaste);
   yield* ipc.handle(writeClipboardPng);

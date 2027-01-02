@@ -477,6 +477,9 @@ export function applyServerSettingsPatch(
   const {
     // A precondition the server checks before applying the patch, never a setting.
     accountRoutingExpected: _accountRoutingExpected,
+    containerPolicyExpectedRevision: _containerPolicyExpectedRevision,
+    containerPolicy: containerPolicyPatch,
+    containerPreferences: containerPreferencesPatch,
     setProjectForgeAccount,
     allowUsageFor,
     migrateModelPreferences,
@@ -797,6 +800,34 @@ export function applyServerSettingsPatch(
     ...(patch.accountRouting !== undefined ? { accountRouting: patch.accountRouting } : {}),
     // Whole replacement too: a removed project entry or bind root must stay removed.
     ...(patch.dockerPolicy !== undefined ? { dockerPolicy: patch.dockerPolicy } : {}),
+    ...(containerPolicyPatch !== undefined
+      ? {
+          containerPolicy: {
+            ...containerPolicyPatch,
+            revision: current.containerPolicy.revision + 1,
+          },
+        }
+      : {}),
+    ...(containerPreferencesPatch !== undefined
+      ? {
+          containerPreferences: {
+            limits: {
+              cpuCores:
+                containerPreferencesPatch.limits?.cpuCores ??
+                current.containerPreferences.limits.cpuCores,
+              memoryGb:
+                containerPreferencesPatch.limits?.memoryGb ??
+                current.containerPreferences.limits.memoryGb,
+              pidsLimit:
+                containerPreferencesPatch.limits?.pidsLimit ??
+                current.containerPreferences.limits.pidsLimit,
+            },
+            archivedRetention:
+              containerPreferencesPatch.archivedRetention ??
+              current.containerPreferences.archivedRetention,
+          },
+        }
+      : {}),
     ...(patch.speechPostProcessingModelSelection !== undefined
       ? { speechPostProcessingModelSelection: patch.speechPostProcessingModelSelection }
       : {}),

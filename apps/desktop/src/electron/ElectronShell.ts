@@ -78,6 +78,7 @@ export class ElectronShell extends Context.Service<
   ElectronShell,
   {
     readonly openExternal: (rawUrl: unknown) => Effect.Effect<boolean>;
+    readonly openPath: (path: string) => Effect.Effect<boolean>;
     readonly openSystemSettings: (pane: SystemSettingsPane) => Effect.Effect<boolean>;
     readonly copyText: (text: string) => Effect.Effect<void>;
     readonly showItemInFolder: (path: string) => Effect.Effect<void>;
@@ -97,6 +98,14 @@ export const make = ElectronShell.of({
           ),
         ),
     });
+  }),
+  openPath: Effect.fn("ElectronShell.openPath")(function (targetPath) {
+    return Effect.promise(() =>
+      Electron.shell.openPath(targetPath).then(
+        (error) => error === "",
+        () => false,
+      ),
+    );
   }),
   openSystemSettings: Effect.fn("ElectronShell.openSystemSettings")(function (pane) {
     return Effect.promise(() =>

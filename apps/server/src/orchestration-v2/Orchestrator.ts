@@ -316,6 +316,9 @@ import {
 import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
+import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
@@ -911,8 +914,12 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "notification.delivery.accept":
     case "prepared-run.release":
     case "prepared-run.progress":
+    case "prepared-run.wait":
     case "prepared-run.fail":
     case "prepared-run.retry":
+    case "thread.execution-target.record":
+    case "thread.host-fork.create":
+    case "thread.host-fork.release":
     case "subagent.stop":
     case "run.interrupt":
     case "run.output.submit":
@@ -2269,6 +2276,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const autoEffort = yield* AutoEffort.AutoEffort;
   const retiredAutoModel = yield* RetiredAutoModel.RetiredAutoModel;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const containerReconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const isContainerThread = Effect.fnUntraced(function* (
+    thread: Pick<OrchestrationV2AppThread, "id" | "executionTarget">,
+  ) {
+    if (thread.executionTarget === "container") return true;
+    if (thread.executionTarget === undefined && Option.isSome(containerStore)) {
+      return yield* containerStore.value.isConfinedThread(thread.id);
+    }
+    return false;
+  });
   const runtimePolicy = yield* RuntimePolicyV2;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
@@ -5591,6 +5609,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.driver": command.modelSelection.instanceId,
     });
 
+    if (command.executionTarget === "container" && command.containerLaunchAuthorized !== true) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "launch_required: Container threads must be created through launchThread.",
+      });
+    }
+    if (
+      command.executionTarget !== "container" &&
+      command.worktreePath !== null &&
+      isInsideConfinedWorktree(command.worktreePath)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          "confined_path: Host threads cannot bind a path inside a confined container worktree.",
+      });
+    }
+
     // Tombstones reserve their ids too; recreating one would overwrite its history.
     const existing = yield* findThread(command.threadId);
     if (existing !== null) {
@@ -5621,6 +5659,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       interactionMode: command.interactionMode,
       branch: command.branch,
       worktreePath: command.worktreePath,
+      ...(command.executionTarget === undefined
+        ? {}
+        : { executionTarget: command.executionTarget }),
       ...(command.toolOverrides === undefined ? {} : { toolOverrides: command.toolOverrides }),
       ...(group === undefined ? {} : { group }),
       activeProviderThreadId: null,
@@ -6469,6 +6510,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* reject("The destination project is unavailable.");
       }
       const cwd = command.worktreePath ?? target.value.workspaceRoot;
+      if (yield* isContainerThread(thread)) {
+        return yield* reject("Container threads cannot move workspaces directly.");
+      }
+      if (isInsideConfinedWorktree(cwd)) {
+        return yield* reject(
+          "confined_path: Host threads cannot move into a confined container worktree path.",
+        );
+      }
       if (
         !(yield* fileSystem.stat(cwd).pipe(
           Effect.map((stat) => stat.type === "Directory"),
@@ -6480,6 +6529,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       workspaceChanged =
         command.projectId !== thread.projectId || command.worktreePath !== thread.worktreePath;
     } else if (command.type === "thread.metadata.update") {
+      if (
+        command.worktreePath != null &&
+        !(yield* isContainerThread(thread)) &&
+        isInsideConfinedWorktree(command.worktreePath)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause:
+            "confined_path: Host threads cannot bind a path inside a confined container worktree.",
+        });
+      }
       workspaceChanged =
         command.worktreePath !== undefined && command.worktreePath !== thread.worktreePath;
     }
@@ -7795,6 +7856,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
+    const containerThread =
+      command.type === "thread.archive" ||
+      command.type === "thread.unarchive" ||
+      command.type === "thread.settle"
+        ? yield* isContainerThread(thread)
+        : false;
     if (command.type === "thread.archive") {
       // Resolved now, like a deletion's rules, so the effect does what the settings said.
       const stopContainers = resolveDockerCleanup(
@@ -7819,6 +7886,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               } satisfies PendingOrchestrationEffectV2,
             ]
           : []),
+        // Container archive runs on its own lane regardless of stopOnArchive (F6);
+        // EventSink.commitCommand atomically updates thread_containers & stamps desiredRevision.
+        ...(containerThread
+          ? [
+              {
+                id: `effect:${command.commandId}:container.reconcile:absent`,
+                commandId: command.commandId,
+                threadId: command.threadId,
+                request: { type: "container.reconcile", desired: "absent" as const },
+              } satisfies PendingOrchestrationEffectV2,
+            ]
+          : []),
       ]);
     }
     if (command.type === "thread.unarchive") {
@@ -7829,6 +7908,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           threadId: command.threadId,
           request: { type: "docker.resume" },
+        } satisfies PendingOrchestrationEffectV2,
+        ...(containerThread
+          ? [
+              {
+                id: `effect:${command.commandId}:container.reconcile:running`,
+                commandId: command.commandId,
+                threadId: command.threadId,
+                request: { type: "container.reconcile", desired: "running" as const },
+              } satisfies PendingOrchestrationEffectV2,
+            ]
+          : []),
+      ]);
+    }
+    if (command.type === "thread.settle" && containerThread) {
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        {
+          id: `effect:${command.commandId}:container.reconcile:stopped`,
+          commandId: command.commandId,
+          threadId: command.threadId,
+          request: { type: "container.reconcile", desired: "stopped" as const },
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
@@ -8227,6 +8327,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const madeGroup =
       groupsFork && sourceGroup === undefined ? newGroupFor(sourceProjection.thread) : undefined;
     const group = groupsFork ? (sourceGroup ?? madeGroup) : undefined;
+    if (yield* isContainerThread(sourceProjection.thread)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: command.sideChat
+          ? "Container threads cannot start a side chat in M2."
+          : "Container threads cannot be forked directly in M2; use Continue on Host instead.",
+      });
+    }
     const { targetThread, transfer } = yield* threadForkService
       .plan({
         sourceProjection,
@@ -14812,12 +14921,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: runtimeRequest.responseCapability.reason,
         });
       }
-      // The server holds these itself; their answers need the terminal scope `docker.answerApproval` checks.
+      // The server holds these itself; each approval kind names its own RPC.
       if (runtimeRequest.responseCapability.type === "server") {
+        const rpcName =
+          runtimeRequest.kind === "container"
+            ? "containers.answerApproval"
+            : "docker.answerApproval";
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Runtime request ${command.requestId} is answered through docker.answerApproval.`,
+          cause: `Runtime request ${command.requestId} is answered through ${rpcName}.`,
         });
       }
       if (
@@ -20447,11 +20560,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: deletion.threadId, cause }),
               ),
             );
+          const containerThread = yield* isContainerThread(projection.thread);
           return yield* mapDispatchError(command)(
             planThreadDeletion({
               command: deletion,
               projection,
               dockerCleanup: resolveDockerCleanup(settings, projection.thread.projectId),
+              isContainerThread: containerThread,
               attachmentIds: yield* projectionStore
                 .getThreadAttachmentIds(deletion.threadId)
                 .pipe(mapDispatchError(command)),
@@ -20472,6 +20587,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           if (runs > 0 || messages > 0) {
             return { events: [], effects: [] };
+          }
+        }
+        // Forced container delete validates the server-issued confirmation token and refuses
+        // active runs across all affected threads under the deletion locks (Rule #1: zero Docker I/O).
+        if (command.forceContainerDelete === true) {
+          if (Option.isNone(containerReconciler)) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Container reconciler is unavailable; cannot force-delete container threads.",
+            });
+          }
+          const allDeleteIds = [command.threadId, ...cascadeIds];
+          const affectedContainerIds: Array<ThreadId> = [];
+          const activeRunIds = new Set<ThreadId>();
+          for (const targetId of allDeleteIds) {
+            const targetProjection = yield* projectionStore
+              .getThreadRecords(targetId, ["runs"], {
+                runStatuses: ["preparing", "queued", "starting", "running", "waiting"],
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) => new OrchestratorProjectionError({ threadId: targetId, cause }),
+                ),
+              );
+            if (yield* isContainerThread(targetProjection.thread)) {
+              affectedContainerIds.push(targetId);
+              if (targetProjection.runs.length > 0) activeRunIds.add(targetId);
+            }
+          }
+          if (affectedContainerIds.length > 0) {
+            yield* containerReconciler.value
+              .validateDeleteConfirmation({
+                scope: "thread",
+                targetId: command.threadId,
+                affectedThreadIds: affectedContainerIds,
+                confirmation: command.containerDeleteConfirmation,
+                activeRunThreadIds: activeRunIds,
+              })
+              .pipe(mapDispatchError(command));
           }
         }
         // The dispatch wrapper holds each cascaded thread's lock, so none can commit after this plan.
@@ -20674,6 +20829,71 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "prepared-run.progress":
         yield* dispatchPreparedRunProgress(command, events);
         break;
+      case "prepared-run.wait": {
+        const now = yield* DateTime.now;
+        const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+          runIds: [command.runId],
+        });
+        const run = runs[0];
+        if (run !== undefined && (run.status === "preparing" || run.status === "starting")) {
+          yield* emit(
+            events,
+            command,
+          )({
+            type: "run.updated",
+            threadId: command.threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "preparing" },
+          });
+        }
+        break;
+      }
+      case "thread.execution-target.record": {
+        const thread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+            ),
+          );
+        if (
+          thread.executionTarget !== undefined &&
+          thread.executionTarget !== command.executionTarget
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `execution_target_immutable: Thread ${command.threadId} target is already ${thread.executionTarget}.`,
+          });
+        }
+        if (thread.executionTarget === undefined) {
+          const now = yield* DateTime.now;
+          yield* emit(
+            events,
+            command,
+          )({
+            type: "thread.metadata-updated",
+            threadId: command.threadId,
+            providerInstanceId: thread.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              executionTarget: command.executionTarget,
+              updatedAt: now,
+            },
+          });
+        }
+        break;
+      }
+      case "thread.host-fork.create":
+      case "thread.host-fork.release":
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `${command.type} is implemented in M2 step 7.`,
+        });
       case "prepared-run.fail":
         yield* dispatchPreparedRunFail(command, events);
         break;
@@ -21193,6 +21413,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.guest-message.submit" ||
           command.type === "thread.guest-share.open" ||
           command.type === "thread.group.set" ||
+          command.type === "thread.execution-target.record" ||
+          command.type === "prepared-run.wait" ||
           (command.type === "thread.delete" && command.onlyIfUnused === true),
         (_planned) =>
           new OrchestratorDispatchError({

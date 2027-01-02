@@ -13,6 +13,7 @@ import {
   RuntimeRequestId,
   ThreadId,
 } from "@noli/contracts/baseSchemas";
+import { ContainerDesiredState } from "@noli/contracts/containers";
 import { DockerCleanupRules } from "@noli/contracts/docker";
 import { ModelSelection } from "@noli/contracts/modelSelection";
 import {
@@ -154,6 +155,17 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("docker.cleanup"),
     rules: DockerCleanupRules,
   }),
+  /** Container lifecycle transitions run on their own lane, independent of Docker cleanup settings. */
+  Schema.Struct({
+    type: Schema.Literal("container.reconcile"),
+    desired: ContainerDesiredState,
+    desiredRevision: Schema.optional(NonNegativeInt),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("container.cleanup"),
+    force: Schema.Boolean,
+    desiredRevision: Schema.optional(NonNegativeInt),
+  }),
   Schema.Struct({
     type: Schema.Literal("attachment.cleanup"),
     attachmentIds: Schema.Array(Schema.String),
@@ -195,6 +207,8 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "docker.suspend",
   "docker.resume",
   "docker.cleanup",
+  "container.reconcile",
+  "container.cleanup",
   "attachment.cleanup",
   "thread-content.purge",
   "thread-title.generate",
@@ -213,7 +227,7 @@ export const PROCESS_BOUND_EFFECT_TYPES = [
   "runtime-request.respond",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
-export const EFFECT_LANES = ["control", "turns", "titles", "housekeeping"] as const;
+export const EFFECT_LANES = ["control", "turns", "titles", "housekeeping", "containers"] as const;
 export type EffectLane = (typeof EFFECT_LANES)[number];
 
 // Each lane has its own worker pool, so a wedged provider turn cannot starve a Stop or a cleanup.
@@ -238,6 +252,8 @@ const EFFECT_LANE_BY_TYPE: Record<OrchestrationEffectRequestV2["type"], EffectLa
   "docker.suspend": "housekeeping",
   "docker.resume": "housekeeping",
   "docker.cleanup": "housekeeping",
+  "container.reconcile": "containers",
+  "container.cleanup": "containers",
   "attachment.cleanup": "housekeeping",
   "thread-content.purge": "housekeeping",
 };
@@ -251,6 +267,7 @@ const EFFECT_TYPES_BY_LANE: Record<
     turns: [],
     titles: [],
     housekeeping: [],
+    containers: [],
   };
   for (const [effectType, lane] of Object.entries(EFFECT_LANE_BY_TYPE) as Array<
     [OrchestrationEffectRequestV2["type"], EffectLane]
@@ -464,6 +481,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       turns: yield* Queue.dropping<void>(64),
       titles: yield* Queue.dropping<void>(64),
       housekeeping: yield* Queue.dropping<void>(64),
+      containers: yield* Queue.dropping<void>(64),
     } satisfies Record<EffectLane, Queue.Queue<void>>;
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
@@ -584,6 +602,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             AND NOT (
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
+            )
+            -- Stop preempts container reconciliation on the same thread while container effects
+            -- stay serialized among themselves.
+            AND NOT (
+              candidate.effect_type IN ('provider-turn.interrupt', 'provider-session.detach')
+              AND active.effect_type = 'container.reconcile'
             )
         )
       `;

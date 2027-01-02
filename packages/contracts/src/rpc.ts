@@ -56,6 +56,37 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import {
+  ContainerAnswerApprovalInput,
+  ContainerEmptyInput,
+  ContainerEngineStatus,
+  ContainerError,
+  ContainerForkAccepted,
+  ContainerForkToContainerInput,
+  ContainerForkToHostInput,
+  ContainerGrantSiteInput,
+  ContainerHostForkReview,
+  ContainerImportAndPurgeDeletedInput,
+  ContainerImportCommitsInput,
+  ContainerListBlockedInput,
+  ContainerListBlockedResult,
+  ContainerLogEvent,
+  ContainerOperationAccepted,
+  ContainerPendingCleanupsResult,
+  ContainerPrepareHostForkInput,
+  ContainerPreviewProjectDeletionInput,
+  ContainerPreviewThreadDeletionInput,
+  ContainerProjectDeletionPreviewResult,
+  ContainerRebuildInput,
+  ContainerReleaseHeldFilesInput,
+  ContainerRestartInput,
+  ContainerRevokeGrantInput,
+  ContainerStateEvent,
+  ContainerStatsEvent,
+  ContainerSubscribeLogsInput,
+  ContainerThreadDeletionPreviewResult,
+  ContainerThreadInput,
+} from "./containers.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -740,6 +771,24 @@ export const WS_METHODS = {
   dockerReadVolumeFile: "docker.readVolumeFile",
   dockerCloseVolumeFiles: "docker.closeVolumeFiles",
 
+  containerGetEngineStatus: "containers.getEngineStatus",
+  containerRetryEngine: "containers.retryEngine",
+  containerListBlocked: "containers.listBlocked",
+  containerRestart: "containers.restart",
+  containerRebuild: "containers.rebuild",
+  containerImportCommits: "containers.importCommits",
+  containerGrantSite: "containers.grantSite",
+  containerRevokeGrant: "containers.revokeGrant",
+  containerAnswerApproval: "containers.answerApproval",
+  containerPreviewThreadDeletion: "containers.previewThreadDeletion",
+  containerPreviewProjectDeletion: "containers.previewProjectDeletion",
+  containerListPendingCleanups: "containers.listPendingCleanups",
+  containerImportAndPurgeDeleted: "containers.importAndPurgeDeleted",
+  containerForkToContainer: "containers.forkToContainer",
+  containerPrepareHostFork: "containers.prepareHostFork",
+  containerForkToHost: "containers.forkToHost",
+  containerReleaseHeldFiles: "containers.releaseHeldFiles",
+
   serverProbe: "server.probe",
   serverGetConfig: "server.getConfig",
   serverRefreshProviders: "server.refreshProviders",
@@ -945,6 +994,10 @@ export const WS_METHODS = {
   subscribeDockerResources: "subscribeDockerResources",
   subscribeDockerLogs: "subscribeDockerLogs",
   subscribeDockerStats: "subscribeDockerStats",
+  subscribeContainerEngineStatus: "subscribeContainerEngineStatus",
+  subscribeContainerState: "subscribeContainerState",
+  subscribeContainerStats: "subscribeContainerStats",
+  subscribeContainerLogs: "subscribeContainerLogs",
   subscribeServerConfig: "subscribeServerConfig",
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
@@ -2881,6 +2934,137 @@ const WsSubscribeDockerStatsRpc = Rpc.make(WS_METHODS.subscribeDockerStats, {
   stream: true,
 });
 
+const containerRpcError = Schema.Union([ContainerError, EnvironmentAuthorizationError]);
+
+const WsContainerGetEngineStatusRpc = Rpc.make(WS_METHODS.containerGetEngineStatus, {
+  payload: ContainerEmptyInput,
+  success: ContainerEngineStatus,
+  error: containerRpcError,
+});
+
+const WsContainerRetryEngineRpc = Rpc.make(WS_METHODS.containerRetryEngine, {
+  payload: ContainerEmptyInput,
+  success: ContainerEngineStatus,
+  error: containerRpcError,
+});
+
+const WsSubscribeContainerEngineStatusRpc = Rpc.make(WS_METHODS.subscribeContainerEngineStatus, {
+  payload: ContainerEmptyInput,
+  success: ContainerEngineStatus,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const WsSubscribeContainerStateRpc = Rpc.make(WS_METHODS.subscribeContainerState, {
+  payload: ContainerThreadInput,
+  success: ContainerStateEvent,
+  error: containerRpcError,
+  stream: true,
+});
+
+const WsSubscribeContainerStatsRpc = Rpc.make(WS_METHODS.subscribeContainerStats, {
+  payload: ContainerThreadInput,
+  success: ContainerStatsEvent,
+  error: containerRpcError,
+  stream: true,
+});
+
+const WsSubscribeContainerLogsRpc = Rpc.make(WS_METHODS.subscribeContainerLogs, {
+  payload: ContainerSubscribeLogsInput,
+  success: ContainerLogEvent,
+  error: containerRpcError,
+  stream: true,
+});
+
+const WsContainerListBlockedRpc = Rpc.make(WS_METHODS.containerListBlocked, {
+  payload: ContainerListBlockedInput,
+  success: ContainerListBlockedResult,
+  error: containerRpcError,
+});
+
+const WsContainerRestartRpc = Rpc.make(WS_METHODS.containerRestart, {
+  payload: ContainerRestartInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerRebuildRpc = Rpc.make(WS_METHODS.containerRebuild, {
+  payload: ContainerRebuildInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerImportCommitsRpc = Rpc.make(WS_METHODS.containerImportCommits, {
+  payload: ContainerImportCommitsInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerGrantSiteRpc = Rpc.make(WS_METHODS.containerGrantSite, {
+  payload: ContainerGrantSiteInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerRevokeGrantRpc = Rpc.make(WS_METHODS.containerRevokeGrant, {
+  payload: ContainerRevokeGrantInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerAnswerApprovalRpc = Rpc.make(WS_METHODS.containerAnswerApproval, {
+  payload: ContainerAnswerApprovalInput,
+  error: containerRpcError,
+});
+
+const WsContainerPreviewThreadDeletionRpc = Rpc.make(WS_METHODS.containerPreviewThreadDeletion, {
+  payload: ContainerPreviewThreadDeletionInput,
+  success: ContainerThreadDeletionPreviewResult,
+  error: containerRpcError,
+});
+
+const WsContainerPreviewProjectDeletionRpc = Rpc.make(WS_METHODS.containerPreviewProjectDeletion, {
+  payload: ContainerPreviewProjectDeletionInput,
+  success: ContainerProjectDeletionPreviewResult,
+  error: containerRpcError,
+});
+
+const WsContainerListPendingCleanupsRpc = Rpc.make(WS_METHODS.containerListPendingCleanups, {
+  payload: ContainerEmptyInput,
+  success: ContainerPendingCleanupsResult,
+  error: containerRpcError,
+});
+
+const WsContainerImportAndPurgeDeletedRpc = Rpc.make(WS_METHODS.containerImportAndPurgeDeleted, {
+  payload: ContainerImportAndPurgeDeletedInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerForkToContainerRpc = Rpc.make(WS_METHODS.containerForkToContainer, {
+  payload: ContainerForkToContainerInput,
+  success: ContainerForkAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerPrepareHostForkRpc = Rpc.make(WS_METHODS.containerPrepareHostFork, {
+  payload: ContainerPrepareHostForkInput,
+  success: ContainerHostForkReview,
+  error: containerRpcError,
+});
+
+const WsContainerForkToHostRpc = Rpc.make(WS_METHODS.containerForkToHost, {
+  payload: ContainerForkToHostInput,
+  success: ContainerForkAccepted,
+  error: containerRpcError,
+});
+
+const WsContainerReleaseHeldFilesRpc = Rpc.make(WS_METHODS.containerReleaseHeldFiles, {
+  payload: ContainerReleaseHeldFilesInput,
+  success: ContainerOperationAccepted,
+  error: containerRpcError,
+});
+
 const WsOrchestrationV2DispatchCommandRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
   payload: OrchestrationV2RpcSchemas.dispatchCommand.input,
   success: OrchestrationV2RpcSchemas.dispatchCommand.output,
@@ -3589,6 +3773,27 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeDockerResourcesRpc,
   WsSubscribeDockerLogsRpc,
   WsSubscribeDockerStatsRpc,
+  WsContainerGetEngineStatusRpc,
+  WsContainerRetryEngineRpc,
+  WsSubscribeContainerEngineStatusRpc,
+  WsSubscribeContainerStateRpc,
+  WsSubscribeContainerStatsRpc,
+  WsSubscribeContainerLogsRpc,
+  WsContainerListBlockedRpc,
+  WsContainerRestartRpc,
+  WsContainerRebuildRpc,
+  WsContainerImportCommitsRpc,
+  WsContainerGrantSiteRpc,
+  WsContainerRevokeGrantRpc,
+  WsContainerAnswerApprovalRpc,
+  WsContainerPreviewThreadDeletionRpc,
+  WsContainerPreviewProjectDeletionRpc,
+  WsContainerListPendingCleanupsRpc,
+  WsContainerImportAndPurgeDeletedRpc,
+  WsContainerForkToContainerRpc,
+  WsContainerPrepareHostForkRpc,
+  WsContainerForkToHostRpc,
+  WsContainerReleaseHeldFilesRpc,
   WsSubscribeServerConfigRpc,
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,

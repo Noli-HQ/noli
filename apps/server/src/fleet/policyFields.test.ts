@@ -110,6 +110,7 @@ describe("policy field registry", () => {
       "dismissedMcpSignIns",
       "compactIdleThreads",
       "defaultProjectScripts",
+      "containerPolicy",
     ]) {
       expect(policyFieldClass(`/${name}`)).toBe("local_only");
       expect(validPolicyOperation(policyOp(`/${name}`, { mode: "default" }))).toBe(false);

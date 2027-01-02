@@ -7,7 +7,8 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AccountId } from "@noli/contracts/accounts";
-import { CommandId, ProjectId } from "@noli/contracts/baseSchemas";
+import { CommandId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ContainerDeleteConfirmationStaleError } from "@noli/contracts/containers";
 import type { Project, ProjectTrackedFolder } from "@noli/contracts/project";
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { ServerSettingsError } from "@noli/contracts/settings";
@@ -25,6 +26,8 @@ import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
@@ -1122,5 +1125,219 @@ it.effect(
         projectId,
       });
       assert.equal(yield* service.topologyRevision, 3);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect(
+  "atomically aborts forced container project deletion on stale child confirmation and updates thread_containers only on commit",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const baseThreadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const projectId = ProjectId.make("project:ctr-force-del");
+      const threadA = ThreadId.make("thread:ctr-child-a");
+      const threadB = ThreadId.make("thread:ctr-child-b");
+      const threadRace = ThreadId.make("thread:ctr-child-race");
+      let staleThreadId: ThreadId | null = threadB;
+      let injectRaceThreadOnLock = false;
+
+      const stubReconciler = {
+        validateDeleteConfirmation: () => Effect.void,
+        revalidateChildForceDelete: (input: { readonly threadId: ThreadId }) =>
+          input.threadId === staleThreadId
+            ? Effect.fail(
+                new ContainerDeleteConfirmationStaleError({
+                  reason: `Container state for ${input.threadId} changed under deletion lock.`,
+                }),
+              )
+            : Effect.void,
+      } as unknown as ContainerReconciler.ContainerReconciler["Service"];
+
+      const insertContainerThread = (tid: ThreadId, createdAt: string) =>
+        Effect.gen(function* () {
+          const payload = JSON.stringify({
+            id: tid,
+            projectId,
+            title: tid,
+            providerInstanceId: "claudeAgent",
+            modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-4-5" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "main",
+            worktreePath: `/work/wt-${tid}`,
+            executionTarget: "container",
+            activeProviderThreadId: null,
+            pullRequests: [],
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: tid },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt,
+            updatedAt: createdAt,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            unsettledAt: null,
+            snoozedUntil: null,
+            snoozedAt: null,
+            lastSnoozeWakeAt: null,
+            limitRecovery: null,
+            rollbackFailure: null,
+            rollbackUnrestored: null,
+            pinnedAt: null,
+            pinOrderKey: null,
+            activeOrderKey: null,
+            activeOrderAt: null,
+            autoSettleDisabledAt: null,
+            guestShare: null,
+            lastVisitedAt: null,
+            opens: null,
+            deletedAt: null,
+            titleRegeneration: null,
+            lastTitleRegeneration: null,
+            titleRenamed: false,
+          });
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, provider_instance_id,
+              runtime_mode, interaction_mode, active_provider_thread_id,
+              created_at, updated_at, archived_at, deleted_at, payload_json
+            ) VALUES (
+              ${tid}, ${projectId}, ${tid}, 'claudeAgent', 'claudeAgent',
+              'full-access', 'default', NULL,
+              ${createdAt}, ${createdAt}, NULL, NULL, ${payload}
+            )
+          `;
+          yield* sql`
+            INSERT INTO thread_containers (
+              thread_id, project_id, execution_target, workspace_mode,
+              worktree_path, project_root_path, container_id, engine_id, image,
+              tools_volume, gitdir_volume, home_volume, base_ref, base_commit,
+              generation, desired_state, actual_state, taint_reason, last_error,
+              created_at, updated_at
+            ) VALUES (
+              ${tid}, ${projectId}, 'container', 'bind_worktree',
+              ${`/work/wt-${tid}`}, '/work/ctr-proj', ${`cid-${tid}`}, 'eng-1', 'buildpack-deps:noble-scm',
+              NULL, NULL, NULL, NULL, NULL,
+              1, 'running', 'running', NULL, NULL,
+              ${createdAt}, ${createdAt}
+            )
+          `;
+        });
+
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ContainerReconciler.ContainerReconciler, stubReconciler),
+        Effect.provideService(
+          ContainerStore.ContainerStore,
+          yield* ContainerStore.ContainerStore.pipe(
+            Effect.provide(
+              ContainerStore.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql))),
+            ),
+          ),
+        ),
+        Effect.provideService(ThreadCommandExecutor.ThreadCommandExecutor, {
+          ...baseThreadCommands,
+          withDeletionLock: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            baseThreadCommands.withDeletionLock(
+              Effect.gen(function* () {
+                if (injectRaceThreadOnLock) {
+                  injectRaceThreadOnLock = false;
+                  yield* insertContainerThread(threadRace, "2026-12-01T00:01:30.000Z").pipe(
+                    Effect.orDie,
+                  );
+                }
+                return yield* effect;
+              }),
+            ),
+        }),
+      );
+
+      yield* service.create({
+        commandId: CommandId.make("cmd:ctr-proj:create"),
+        projectId,
+        title: "Container Project",
+        workspaceRoot: "/work/ctr-proj",
+      });
+
+      yield* insertContainerThread(threadA, "2026-12-01T00:00:00.000Z");
+      yield* insertContainerThread(threadB, "2026-12-01T00:01:00.000Z");
+
+      const confirmation = {
+        token: "tok-proj",
+        previewedAt: "2026-12-01T00:02:00.000Z",
+        entries: [
+          { threadId: threadA, generation: 1, revision: 1 },
+          { threadId: threadB, generation: 1, revision: 1 },
+        ],
+      };
+
+      // 1. Stale child B must abort atomically with ProjectInvalidError (HTTP 400):
+      // NEITHER child A NOR child B is deleted, and thread_containers stays 'running' (no pre-commit mutation).
+      const staleErr = yield* service
+        .delete({
+          commandId: CommandId.make("cmd:ctr-proj:del-stale"),
+          projectId,
+          force: true,
+          forceContainerDelete: true,
+          containerDeleteConfirmation: confirmation,
+        })
+        .pipe(Effect.flip);
+      assert.equal(staleErr._tag, "ProjectInvalidError");
+      assert.isNull((yield* projections.findThread(threadA))?.deletedAt);
+      assert.isNull((yield* projections.findThread(threadB))?.deletedAt);
+      const beforeRows = yield* sql<{
+        readonly thread_id: string;
+        readonly desired_state: string;
+        readonly force_delete: number;
+      }>`SELECT thread_id, desired_state, force_delete FROM thread_containers ORDER BY thread_id`;
+      assert.deepEqual(beforeRows, [
+        { thread_id: threadA, desired_state: "running", force_delete: 0 },
+        { thread_id: threadB, desired_state: "running", force_delete: 0 },
+      ]);
+
+      // 2. A container thread created in the race window before withDeletionLock is acquired
+      // must fail closed with ProjectInvalidError and delete zero threads.
+      staleThreadId = null;
+      injectRaceThreadOnLock = true;
+      const raceErr = yield* service
+        .delete({
+          commandId: CommandId.make("cmd:ctr-proj:del-race"),
+          projectId,
+          force: true,
+          forceContainerDelete: true,
+          containerDeleteConfirmation: confirmation,
+        })
+        .pipe(Effect.flip);
+      assert.equal(raceErr._tag, "ProjectInvalidError");
+      assert.isNull((yield* projections.findThread(threadA))?.deletedAt);
+      assert.isNull((yield* projections.findThread(threadB))?.deletedAt);
+      assert.isNull((yield* projections.findThread(threadRace))?.deletedAt);
+
+      // 3. Once all live children are locked and pass validation, deletion commits all threads
+      // and EventSink atomically marks thread_containers desired_state='deleted', force_delete=1.
+      yield* service.delete({
+        commandId: CommandId.make("cmd:ctr-proj:del-ok"),
+        projectId,
+        force: true,
+        forceContainerDelete: true,
+        containerDeleteConfirmation: {
+          ...confirmation,
+          entries: [...confirmation.entries, { threadId: threadRace, generation: 1, revision: 1 }],
+        },
+      });
+      assert.isNotNull((yield* projections.findThread(threadA))?.deletedAt);
+      assert.isNotNull((yield* projections.findThread(threadB))?.deletedAt);
+      assert.isNotNull((yield* projections.findThread(threadRace))?.deletedAt);
+      const afterRows = yield* sql<{
+        readonly thread_id: string;
+        readonly desired_state: string;
+        readonly force_delete: number;
+      }>`SELECT thread_id, desired_state, force_delete FROM thread_containers ORDER BY thread_id`;
+      assert.deepEqual(afterRows, [
+        { thread_id: threadA, desired_state: "deleted", force_delete: 1 },
+        { thread_id: threadB, desired_state: "deleted", force_delete: 1 },
+        { thread_id: threadRace, desired_state: "deleted", force_delete: 1 },
+      ]);
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );

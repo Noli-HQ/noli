@@ -75,6 +75,7 @@
     "./String": "./src/String.ts",
     "./projectScripts": "./src/projectScripts.ts",
     "./projectSettings": "./src/projectSettings.ts",
+    "./containerPolicy": "./src/containerPolicy.ts",
     "./noliProjectFile": "./src/noliProjectFile.ts",
     "./orchestrationTiming": "./src/orchestrationTiming.ts",
     "./remote": "./src/remote.ts",

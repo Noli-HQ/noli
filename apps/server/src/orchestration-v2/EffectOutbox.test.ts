@@ -1302,4 +1302,79 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         yield* outbox.succeed({ effectId: reclaimed.id, workerId: "recovery-worker" });
       }),
   );
+
+  it.effect(
+    "allows provider-turn.interrupt and provider-session.detach to preempt container.reconcile while serializing container effects",
+    () =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make("thread:outbox-container-preempt");
+        const commandId = CommandId.make("command:outbox-container-preempt");
+        yield* outbox.enqueue([
+          {
+            id: "effect:ctr-preempt-1-reconcile",
+            commandId,
+            threadId,
+            request: { type: "container.reconcile", desired: "running", desiredRevision: 1 },
+          },
+          {
+            id: "effect:ctr-preempt-2-reconcile",
+            commandId,
+            threadId,
+            request: { type: "container.reconcile", desired: "stopped", desiredRevision: 2 },
+          },
+          {
+            id: "effect:ctr-preempt-3-interrupt",
+            commandId,
+            threadId,
+            request: {
+              type: "provider-turn.interrupt",
+              providerSessionId: ProviderSessionId.make("session:ctr-preempt"),
+              providerThreadId: ProviderThreadId.make("pthread:ctr-preempt"),
+              providerTurnId: ProviderTurnId.make("pturn:ctr-preempt"),
+            },
+          },
+          {
+            id: "effect:ctr-preempt-4-detach",
+            commandId,
+            threadId,
+            request: {
+              type: "provider-session.detach",
+              providerSessionId: ProviderSessionId.make("session:ctr-preempt"),
+              detail: "stop",
+            },
+          },
+        ]);
+
+        const first = Option.getOrThrow(
+          yield* outbox.claimNext({ workerId: "containers-w1", lane: "containers" }),
+        );
+        assert.equal(first.id, "effect:ctr-preempt-1-reconcile");
+
+        // Second container.reconcile stays serialized behind the active reconcile.
+        assert.isTrue(
+          Option.isNone(yield* outbox.claimNext({ workerId: "containers-w2", lane: "containers" })),
+        );
+
+        // Stop (interrupt) and detach preempt the running container.reconcile on the same thread.
+        const interrupt = Option.getOrThrow(
+          yield* outbox.claimNext({ workerId: "control-w1", lane: "control" }),
+        );
+        assert.equal(interrupt.request.type, "provider-turn.interrupt");
+        yield* outbox.succeed({ effectId: interrupt.id, workerId: "control-w1" });
+
+        const detach = Option.getOrThrow(
+          yield* outbox.claimNext({ workerId: "control-w1", lane: "control" }),
+        );
+        assert.equal(detach.request.type, "provider-session.detach");
+        yield* outbox.succeed({ effectId: detach.id, workerId: "control-w1" });
+
+        yield* outbox.succeed({ effectId: first.id, workerId: "containers-w1" });
+        const second = Option.getOrThrow(
+          yield* outbox.claimNext({ workerId: "containers-w1", lane: "containers" }),
+        );
+        assert.equal(second.id, "effect:ctr-preempt-2-reconcile");
+        yield* outbox.succeed({ effectId: second.id, workerId: "containers-w1" });
+      }),
+  );
 });

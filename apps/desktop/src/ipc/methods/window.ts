@@ -5,6 +5,8 @@ import {
   DesktopAppBrandingSchema,
   DesktopEnvironmentBootstrapSchema,
   DesktopMediaReadSchema,
+  DesktopOpenDockerAppInput,
+  DesktopOpenDockerAppResult,
   DesktopThemeSchema,
   PickedThemeFileSchema,
   PickFolderOptionsSchema,
@@ -527,6 +529,47 @@ export const openSystemSettings = DesktopIpc.makeIpcMethod({
       yield* permissions.showHelper(pane, owner, isGranted);
     }
     return opened;
+  }),
+});
+
+export const openDockerApp = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.OPEN_DOCKER_APP_CHANNEL,
+  payload: Schema.UndefinedOr(DesktopOpenDockerAppInput),
+  result: DesktopOpenDockerAppResult,
+  handler: Effect.fn("desktop.ipc.window.openDockerApp")(function* (input) {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const env = yield* HostProcess.Environment;
+    const shell = yield* ElectronShell.ElectronShell;
+    const product = input?.product;
+
+    const candidates: Array<string> = [];
+    if (environment.platform === "darwin") {
+      if (product === "colima") {
+        return { supported: false, opened: false };
+      }
+      if (product === "orbstack") {
+        candidates.push("/Applications/OrbStack.app");
+      } else if (product === "desktop") {
+        candidates.push("/Applications/Docker.app");
+      } else {
+        candidates.push("/Applications/OrbStack.app", "/Applications/Docker.app");
+      }
+    } else if (environment.platform === "win32") {
+      const programFiles = env.ProgramFiles || "C:\\Program Files";
+      candidates.push(path.join(programFiles, "Docker", "Docker", "Docker Desktop.exe"));
+    } else {
+      return { supported: false, opened: false };
+    }
+
+    for (const candidate of candidates) {
+      const exists = yield* fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false));
+      if (!exists) continue;
+      const opened = yield* shell.openPath(candidate);
+      return { supported: true, opened };
+    }
+    return { supported: false, opened: false };
   }),
 });
 

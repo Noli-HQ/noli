@@ -1,19 +1,52 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CommandId,
+  EventId,
+  NodeId,
+  ProjectId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+} from "@noli/contracts/baseSchemas";
+import {
+  ContainerDeleteConfirmationStaleError,
   ContainerEngineUnavailable,
   ContainerOperationError,
+  type ContainerGrant,
+  type ContainerOperationRecord,
   type ContainerRecord,
 } from "@noli/contracts/containers";
+import { ServerSettingsError } from "@noli/contracts/settings";
+import type {
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
+import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
+import * as HostProcess from "@noli/shared/HostProcess";
+import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import migration010 from "../persistence/NoliMigrations/010_ThreadContainers.ts";
+import migration011 from "../persistence/NoliMigrations/011_ContainerThreadsM2.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
@@ -21,9 +54,12 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 
 interface HarnessState {
   readonly records: Map<string, ContainerRecord>;
+  readonly grants: Map<string, ContainerGrant>;
+  readonly operations: Map<string, ContainerOperationRecord & { readonly threadId: ThreadId }>;
   readonly stopped: Array<string>;
   readonly removedContainers: Array<string>;
   readonly removedVolumes: Array<string>;
@@ -36,8 +72,23 @@ interface HarnessState {
   readonly stopGateByContainer: Map<string, Deferred.Deferred<void>>;
   prepareCACalls: number;
   attachCalls: number;
+  createCalls: number;
+  updatePolicyCalls: number;
+  connectedEngineId: string;
   engineUnavailable: boolean;
   stopFails: boolean;
+  removeContainerFails: boolean;
+  updatePolicyFails: boolean;
+  verifyAbsent: boolean;
+  validateFolderOverride:
+    | ((folder: {
+        readonly path: string;
+        readonly mode: "ro" | "rw";
+      }) => Effect.Effect<
+        { readonly source: string; readonly target: string; readonly mode: "ro" | "rw" },
+        ContainerOperationError
+      >)
+    | null;
   attachTaint: "port_squat" | null;
   unimportedCommits: number;
   postImportRemainingCommits: number;
@@ -47,9 +98,17 @@ interface HarnessState {
   createGate: Deferred.Deferred<void> | null;
 }
 
-const makeHarness = () => {
+const makeHarness = (options?: {
+  readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly settingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
+  readonly extraLayers?: Layer.Layer<
+    ProjectionStore.ProjectionStoreV2 | EventSink.EventSinkV2 | IdAllocator.IdAllocatorV2
+  >;
+}) => {
   const state: HarnessState = {
     records: new Map(),
+    grants: new Map(),
+    operations: new Map(),
     stopped: [],
     removedContainers: [],
     removedVolumes: [],
@@ -62,8 +121,15 @@ const makeHarness = () => {
     stopGateByContainer: new Map(),
     prepareCACalls: 0,
     attachCalls: 0,
+    createCalls: 0,
+    updatePolicyCalls: 0,
+    connectedEngineId: "engine-1",
     engineUnavailable: false,
     stopFails: false,
+    removeContainerFails: false,
+    updatePolicyFails: false,
+    verifyAbsent: true,
+    validateFolderOverride: null,
     attachTaint: null,
     unimportedCommits: 0,
     postImportRemainingCommits: 0,
@@ -88,31 +154,173 @@ const makeHarness = () => {
       listPendingReconcile: Effect.fn("TestStore.listPendingReconcile")(() =>
         Effect.succeed([...state.records.values()].filter((r) => r.desiredState !== r.actualState)),
       ),
+      listAllActiveContainers: Effect.fn("TestStore.listAllActiveContainers")(() =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.executionTarget === "container" &&
+              r.desiredState !== "deleted" &&
+              r.actualState !== "deleted",
+          ),
+        ),
+      ),
+      listByProject: Effect.fn("TestStore.listByProject")((projectId, opts) =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.projectId === projectId &&
+              r.actualState !== "deleted" &&
+              (opts?.includeDeletedIntent === true || r.desiredState !== "deleted"),
+          ),
+        ),
+      ),
+      listRunning: Effect.fn("TestStore.listRunning")((projectId) =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.actualState === "running" && (projectId === undefined || r.projectId === projectId),
+          ),
+        ),
+      ),
+      listPendingCleanups: Effect.fn("TestStore.listPendingCleanups")(() =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) => r.desiredState === "deleted" && r.actualState !== "deleted",
+          ),
+        ),
+      ),
+      listDeletedAwaitingWorktreeRemoval: Effect.fn("TestStore.listDeletedAwaitingWorktreeRemoval")(
+        () =>
+          Effect.succeed(
+            [...state.records.values()].filter(
+              (r) =>
+                r.executionTarget === "container" &&
+                r.actualState === "deleted" &&
+                r.worktreePath !== null &&
+                r.worktreeRemovedAt === null,
+            ),
+          ),
+      ),
+      countRetainedDeletes: Effect.fn("TestStore.countRetainedDeletes")(() =>
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.desiredState === "deleted" &&
+              r.actualState !== "deleted" &&
+              r.deleteBlockedReason !== null,
+          ).length,
+        ),
+      ),
       upsert: Effect.fn("TestStore.upsert")((record) =>
         Effect.sync(() => {
-          state.records.set(record.threadId, record);
-        }),
-      ),
-      setDesiredState: Effect.fn("TestStore.setDesiredState")((threadId, desiredState, updatedAt) =>
-        Effect.sync(() => {
-          const cur = state.records.get(threadId);
-          if (cur === undefined || cur.desiredState === desiredState) return false;
+          const cur = state.records.get(record.threadId);
           if (
-            desiredState !== "deleted" &&
+            cur !== undefined &&
             (cur.desiredState === "deleted" || cur.actualState === "deleted")
           ) {
             return false;
           }
-          state.records.set(threadId, { ...cur, desiredState, updatedAt });
+          state.records.set(record.threadId, record);
           return true;
+        }),
+      ),
+      setDesiredState: Effect.fn("TestStore.setDesiredState")(
+        (threadId, desiredState, updatedAt, opts) =>
+          Effect.sync(() => {
+            const cur = state.records.get(threadId);
+            if (cur === undefined) return false;
+            if (
+              opts?.expectedDesiredRevision !== undefined &&
+              cur.desiredRevision > opts.expectedDesiredRevision
+            ) {
+              return false;
+            }
+            if (
+              desiredState !== "deleted" &&
+              (cur.desiredState === "deleted" || cur.actualState === "deleted")
+            ) {
+              return false;
+            }
+            const nextForce = opts?.forceDelete === true ? true : cur.forceDelete;
+            if (cur.desiredState === desiredState && cur.forceDelete === nextForce) return false;
+            state.records.set(threadId, {
+              ...cur,
+              desiredState,
+              forceDelete: nextForce,
+              revision: cur.revision + 1,
+              desiredRevision: cur.desiredRevision + 1,
+              updatedAt,
+            });
+            return true;
+          }),
+      ),
+      markForceDelete: Effect.fn("TestStore.markForceDelete")((threadId, updatedAt) =>
+        Effect.sync(() => {
+          const cur = state.records.get(threadId);
+          if (cur === undefined) return false;
+          state.records.set(threadId, {
+            ...cur,
+            desiredState: "deleted",
+            forceDelete: true,
+            revision: cur.revision + 1,
+            desiredRevision: cur.desiredRevision + 1,
+            updatedAt,
+          });
+          return true;
+        }),
+      ),
+      markWorktreeRemoved: Effect.fn("TestStore.markWorktreeRemoved")((threadId, removedAt) =>
+        Effect.sync(() => {
+          const cur = state.records.get(threadId);
+          if (cur === undefined) return;
+          state.records.set(threadId, {
+            ...cur,
+            containerId: null,
+            worktreeRemovedAt: removedAt,
+          });
+        }),
+      ),
+      resetWorktreeBinding: Effect.fn("TestStore.resetWorktreeBinding")((threadId, updatedAt) =>
+        Effect.sync(() => {
+          const cur = state.records.get(threadId);
+          if (
+            cur === undefined ||
+            cur.desiredState === "deleted" ||
+            cur.actualState === "deleted"
+          ) {
+            return;
+          }
+          state.records.set(threadId, {
+            ...cur,
+            worktreePath: null,
+            worktreeRemovedAt: null,
+            containerId: null,
+            configDigest: null,
+            actualState: "absent",
+            revision: cur.revision + 1,
+            updatedAt,
+          });
         }),
       ),
       updateState: Effect.fn("TestStore.updateState")((threadId, patch) =>
         Effect.sync(() => {
           const cur = state.records.get(threadId);
           if (cur === undefined) return;
+          const nextBlocked =
+            patch.deleteBlockedReason !== undefined
+              ? patch.deleteBlockedReason
+              : cur.deleteBlockedReason;
+          const rawActual = patch.actualState !== undefined ? patch.actualState : cur.actualState;
+          const projectedActual =
+            cur.desiredState === "deleted" && rawActual !== "deleted" && nextBlocked !== null
+              ? "delete_pending_import"
+              : rawActual;
           state.records.set(threadId, {
             ...cur,
+            worktreePath: patch.worktreePath !== undefined ? patch.worktreePath : cur.worktreePath,
+            projectRootPath:
+              patch.projectRootPath !== undefined ? patch.projectRootPath : cur.projectRootPath,
+            image: patch.image !== undefined ? patch.image : cur.image,
             containerId: patch.containerId !== undefined ? patch.containerId : cur.containerId,
             engineId: patch.engineId !== undefined ? patch.engineId : cur.engineId,
             toolsVolume: patch.toolsVolume !== undefined ? patch.toolsVolume : cur.toolsVolume,
@@ -121,22 +329,116 @@ const makeHarness = () => {
             baseRef: patch.baseRef !== undefined ? patch.baseRef : cur.baseRef,
             baseCommit: patch.baseCommit !== undefined ? patch.baseCommit : cur.baseCommit,
             generation: patch.generation !== undefined ? patch.generation : cur.generation,
-            actualState: patch.actualState !== undefined ? patch.actualState : cur.actualState,
+            configDigest: patch.configDigest !== undefined ? patch.configDigest : cur.configDigest,
+            forceDelete: patch.forceDelete !== undefined ? patch.forceDelete : cur.forceDelete,
+            deleteBlockedReason: nextBlocked,
+            worktreeRemovedAt:
+              patch.worktreeRemovedAt !== undefined
+                ? patch.worktreeRemovedAt
+                : cur.worktreeRemovedAt,
+            actualState: projectedActual,
             taintReason: patch.taintReason !== undefined ? patch.taintReason : cur.taintReason,
             lastError: patch.lastError !== undefined ? patch.lastError : cur.lastError,
+            revision: cur.revision + 1,
             updatedAt: patch.updatedAt,
           });
         }),
       ),
-      listActiveGrants: Effect.fn("TestStore.listActiveGrants")(() => Effect.succeed([])),
-      insertGrant: Effect.fn("TestStore.insertGrant")(() => Effect.void),
-      revokeGrant: Effect.fn("TestStore.revokeGrant")(() => Effect.void),
+      getGrant: Effect.fn("TestStore.getGrant")((grantId) =>
+        Effect.succeed(state.grants.get(grantId) ?? null),
+      ),
+      listActiveGrants: Effect.fn("TestStore.listActiveGrants")((threadId, projectId, kind) =>
+        Effect.succeed(
+          [...state.grants.values()].filter(
+            (g) =>
+              g.revokedAt === null &&
+              (kind === undefined || g.kind === kind) &&
+              ((g.scope === "thread" && g.threadId === threadId) ||
+                (g.scope === "project" && g.projectId === projectId)),
+          ),
+        ),
+      ),
+      listActiveThreadGrants: Effect.fn("TestStore.listActiveThreadGrants")((threadId, kind) =>
+        Effect.succeed(
+          [...state.grants.values()].filter(
+            (g) =>
+              g.revokedAt === null &&
+              g.scope === "thread" &&
+              g.threadId === threadId &&
+              (kind === undefined || g.kind === kind),
+          ),
+        ),
+      ),
+      listActiveLegacyProjectGrants: Effect.fn("TestStore.listActiveLegacyProjectGrants")(() =>
+        Effect.succeed(
+          [...state.grants.values()].filter((g) => g.revokedAt === null && g.scope === "project"),
+        ),
+      ),
+      insertGrant: Effect.fn("TestStore.insertGrant")((grant) =>
+        Effect.sync(() => {
+          state.grants.set(grant.id, grant);
+          return grant.id;
+        }),
+      ),
+      revokeGrant: Effect.fn("TestStore.revokeGrant")((grantId, revokedAt) =>
+        Effect.sync(() => {
+          const cur = state.grants.get(grantId);
+          if (cur !== undefined) state.grants.set(grantId, { ...cur, revokedAt });
+        }),
+      ),
       pruneOldDeleted: Effect.fn("TestStore.pruneOldDeleted")((cutoff) =>
         Effect.sync(() => {
           state.prunedCutoffs.push(cutoff);
         }),
       ),
       confinedWorktreeRoots: () => new Set(),
+      registerRuntimeResource: Effect.fn("TestStore.registerRuntimeResource")(() => Effect.void),
+      setRuntimeResourceDockerId: Effect.fn("TestStore.setRuntimeResourceDockerId")(
+        () => Effect.void,
+      ),
+      removeRuntimeResource: Effect.fn("TestStore.removeRuntimeResource")(() => Effect.void),
+      removeRuntimeResourceByDockerId: Effect.fn("TestStore.removeRuntimeResourceByDockerId")(
+        () => Effect.void,
+      ),
+      listRuntimeResources: Effect.fn("TestStore.listRuntimeResources")(() => Effect.succeed([])),
+      isRuntimeResource: () => false,
+      recordOperationIfAbsent: Effect.fn("TestStore.recordOperationIfAbsent")((input) =>
+        Effect.sync(() => {
+          const existing = state.operations.get(input.commandId);
+          if (existing !== undefined) {
+            return { inserted: false, record: existing };
+          }
+          const created: ContainerOperationRecord & { readonly threadId: ThreadId } = {
+            commandId: input.commandId,
+            threadId: input.threadId,
+            kind: input.kind,
+            status: "pending",
+            updatedAt: input.updatedAt,
+            ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+          };
+          state.operations.set(input.commandId, created);
+          return { inserted: true, record: created };
+        }),
+      ),
+      settleOperation: Effect.fn("TestStore.settleOperation")((input) =>
+        Effect.sync(() => {
+          const existing = state.operations.get(input.commandId);
+          if (existing === undefined) return;
+          state.operations.set(input.commandId, {
+            ...existing,
+            status: input.status,
+            updatedAt: input.updatedAt,
+            ...(input.error === undefined ? {} : { error: input.error }),
+            ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+          });
+        }),
+      ),
+      getOperation: Effect.fn("TestStore.getOperation")((commandId) =>
+        Effect.succeed(state.operations.get(commandId) ?? null),
+      ),
+      listRecentOperations: Effect.fn("TestStore.listRecentOperations")((threadId) =>
+        Effect.succeed([...state.operations.values()].filter((op) => op.threadId === threadId)),
+      ),
     }),
   );
 
@@ -205,28 +507,54 @@ const makeHarness = () => {
     bridgeUser: "65532:1000",
   };
 
-  const requireEngine = () =>
-    state.engineUnavailable
-      ? Effect.fail(new ContainerEngineUnavailable({ reason: "Docker daemon is stopped." }))
-      : Effect.void;
+  const requireEngine = (expectedEngineId?: string | null) => {
+    if (state.engineUnavailable) {
+      return Effect.fail(new ContainerEngineUnavailable({ reason: "Docker daemon is stopped." }));
+    }
+    if (
+      expectedEngineId !== undefined &&
+      expectedEngineId !== null &&
+      expectedEngineId !== state.connectedEngineId
+    ) {
+      return Effect.fail(
+        new ContainerEngineUnavailable({
+          engineKind: "docker_stopped",
+          reason: `Container belongs to Docker engine ${expectedEngineId}, not connected engine ${state.connectedEngineId}.`,
+        }),
+      );
+    }
+    return Effect.void;
+  };
 
   const runtimeLayer = Layer.succeed(
     ContainerRuntime.ContainerRuntime,
     ContainerRuntime.ContainerRuntime.of({
-      connectEngine: Effect.fn("TestRuntime.connectEngine")(function* () {
-        yield* requireEngine();
+      connectEngine: Effect.fn("TestRuntime.connectEngine")(function* (expectedEngineId) {
+        yield* requireEngine(expectedEngineId);
         return {
           connection: {
             endpoint: { socketPath: "/var/run/docker.sock", source: "known" },
+            info: { id: state.connectedEngineId },
           } as never,
           identity,
         };
       }),
+      probeEngineStatus: (retainedDeletes = 0) =>
+        Effect.succeed({
+          status: state.engineUnavailable ? ("docker_stopped" as const) : ("ready" as const),
+          product: "desktop" as const,
+          endpoint: "/var/run/docker.sock",
+          canLaunchEngine: true,
+          detail: state.engineUnavailable ? "Docker daemon is stopped." : null,
+          retainedDeletes,
+          checkedAt: "2026-12-01T00:00:00.000Z",
+        }),
       writeCABundle: Effect.fn("TestRuntime.writeCABundle")((id) =>
         Effect.succeed(`/tmp/noli-test-ctr/ca/${id}`),
       ),
       createAndStartContainer: Effect.fn("TestRuntime.createAndStartContainer")(function* (input) {
-        yield* requireEngine();
+        yield* requireEngine(input.expectedEngineId);
+        state.createCalls += 1;
         if (state.createStarted !== null) {
           yield* Deferred.succeed(state.createStarted, undefined);
         }
@@ -235,7 +563,7 @@ const makeHarness = () => {
         }
         return {
           containerId: `cid-${input.threadId}-g${input.generation}`,
-          engineId: "engine-1",
+          engineId: state.connectedEngineId,
           dockerEndpoint: "/var/run/docker.sock",
           toolsVolume: "noli-tools-linux-arm64-deadbeefcafe",
           homeVolume: ContainerRuntime.homeVolumeName(input.threadId),
@@ -245,7 +573,7 @@ const makeHarness = () => {
       }),
       createAndStartGitInspectContainer: Effect.fn("TestRuntime.createAndStartGitInspectContainer")(
         function* (input) {
-          yield* requireEngine();
+          yield* requireEngine(input.expectedEngineId);
           const cid = `cid-inspect-${input.threadId}-${state.inspectContainersCreated.length + 1}`;
           state.inspectContainersCreated.push(cid);
           return {
@@ -255,14 +583,18 @@ const makeHarness = () => {
           };
         },
       ),
-      removeGitInspectOrphan: Effect.fn("TestRuntime.removeGitInspectOrphan")(function* () {
-        yield* requireEngine();
-      }),
-      startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(function* () {
-        yield* requireEngine();
-        return { status: "started", dockerEndpoint: "/var/run/docker.sock", identity } as const;
-      }),
-      stopContainer: Effect.fn("TestRuntime.stopContainer")(function* (cid) {
+      removeGitInspectOrphan: Effect.fn("TestRuntime.removeGitInspectOrphan")(
+        function* (_threadId, expectedEngineId) {
+          yield* requireEngine(expectedEngineId);
+        },
+      ),
+      startExistingContainer: Effect.fn("TestRuntime.startExistingContainer")(
+        function* (_cid, expectedEngineId) {
+          yield* requireEngine(expectedEngineId);
+          return { status: "started", dockerEndpoint: "/var/run/docker.sock", identity } as const;
+        },
+      ),
+      stopContainer: Effect.fn("TestRuntime.stopContainer")(function* (cid, expectedEngineId) {
         const started = state.stopStartedByContainer.get(cid);
         if (started !== undefined) yield* Deferred.succeed(started, undefined);
         const gate = state.stopGateByContainer.get(cid);
@@ -270,16 +602,62 @@ const makeHarness = () => {
         if (state.stopFails) {
           return yield* new ContainerEngineUnavailable({ reason: "Docker stop failed." });
         }
-        yield* requireEngine();
+        yield* requireEngine(expectedEngineId);
         state.stopped.push(cid);
       }),
-      removeContainer: Effect.fn("TestRuntime.removeContainer")(function* (cid) {
-        yield* requireEngine();
+      removeContainer: Effect.fn("TestRuntime.removeContainer")(function* (cid, expectedEngineId) {
+        if (state.removeContainerFails) {
+          return yield* new ContainerOperationError({
+            operation: "removeContainer",
+            detail: "Docker rm failed.",
+          });
+        }
+        yield* requireEngine(expectedEngineId);
         state.removedContainers.push(cid);
       }),
-      removeVolumes: Effect.fn("TestRuntime.removeVolumes")(function* (vols) {
-        yield* requireEngine();
+      removeVolumes: Effect.fn("TestRuntime.removeVolumes")(function* (vols, expectedEngineId) {
+        yield* requireEngine(expectedEngineId);
         state.removedVolumes.push(...vols);
+      }),
+      verifyContainerAbsent: Effect.fn("TestRuntime.verifyContainerAbsent")(
+        function* (_cid, expectedEngineId) {
+          yield* requireEngine(expectedEngineId);
+          return state.verifyAbsent;
+        },
+      ),
+      inspectContainerMetadata: (_cid, expectedEngineId) =>
+        requireEngine(expectedEngineId).pipe(
+          Effect.as({ startedAt: "2026-12-01T00:00:00.000Z", imageDigest: "sha256:test" }),
+          Effect.orElseSucceed(() => ({ startedAt: null, imageDigest: null })),
+        ),
+      validateSharedFolders: Effect.fn("TestRuntime.validateSharedFolders")(function* (input) {
+        const out: Array<{
+          readonly source: string;
+          readonly target: string;
+          readonly mode: "ro" | "rw";
+        }> = [];
+        const overlaps = (a: string, b: string) =>
+          a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+        for (const folder of input.folders) {
+          const validated =
+            state.validateFolderOverride !== null
+              ? yield* state.validateFolderOverride(folder)
+              : {
+                  source: folder.path,
+                  target: `/noli/mounts/test`,
+                  mode: folder.mode,
+                };
+          for (const existing of out) {
+            if (overlaps(validated.source, existing.source)) {
+              return yield* new ContainerOperationError({
+                operation: "validateSharedFolder",
+                detail: `Shared folder ${folder.path} overlaps existing shared folder ${existing.source}.`,
+              });
+            }
+          }
+          out.push(validated);
+        }
+        return out;
       }),
     }),
   );
@@ -321,7 +699,15 @@ const makeHarness = () => {
           state.detached.push(threadId);
         }),
       ),
-      updatePolicy: Effect.fn("TestBroker.updatePolicy")(() => Effect.void),
+      updatePolicy: Effect.fn("TestBroker.updatePolicy")(function* () {
+        state.updatePolicyCalls += 1;
+        if (state.updatePolicyFails) {
+          return yield* new ContainerOperationError({
+            operation: "updatePolicy",
+            detail: "broker policy socket disconnected",
+          });
+        }
+      }),
       execStdioSpec: Effect.fn("TestBroker.execStdioSpec")(() =>
         Effect.succeed({ command: "/usr/local/bin/noli-container-broker", args: ["exec-stdio"] }),
       ),
@@ -343,12 +729,22 @@ const makeHarness = () => {
     }),
   );
 
-  const layer = ContainerReconciler.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(pathsLayer, storeLayer, gitLayer, runtimeLayer, brokerLayer, ingressLayer),
-    ),
-    Layer.merge(storeLayer),
+  const settingsLayer =
+    options?.settingsLayer ?? ServerSettings.layerTest(options?.settingsOverrides);
+  const baseDeps = Layer.mergeAll(
+    pathsLayer,
+    storeLayer,
+    gitLayer,
+    runtimeLayer,
+    brokerLayer,
+    ingressLayer,
+    settingsLayer,
+    Layer.succeed(HostProcess.Environment, {}),
   );
+  const reconcilerLayer = options?.extraLayers
+    ? ContainerReconciler.layer.pipe(Layer.provide(Layer.merge(baseDeps, options.extraLayers)))
+    : ContainerReconciler.layer.pipe(Layer.provide(baseDeps));
+  const layer = Layer.mergeAll(reconcilerLayer, storeLayer, settingsLayer);
 
   return { state, layer };
 };
@@ -474,14 +870,24 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       const threadId = ThreadId.make("t-tainted-del");
       state.attachTaint = "port_squat";
       return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-tainted-del-" }),
+        );
+        const repoDir = pathSvc.join(tmpRoot, "repo");
+        const wtDir = pathSvc.join(tmpRoot, "wt-tainted-del");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(wtDir, { recursive: true });
+
         const reconciler = yield* ContainerReconciler.ContainerReconciler;
         const store = yield* ContainerStore.ContainerStore;
 
         yield* reconciler.registerContainerThread({
           threadId,
           projectId: ProjectId.make("p-1"),
-          projectRootPath: "/repo/main",
-          worktreePath: "/repo/wt-tainted-del",
+          projectRootPath: repoDir,
+          worktreePath: wtDir,
         });
 
         const firstExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
@@ -498,13 +904,15 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(state.detached).toContain(`${threadId}:git-inspect`);
         expect(state.removedContainers).toContain(state.inspectContainersCreated[0]);
 
-        // When import succeeds, non-forced delete of the tainted thread imports and purges cleanly.
+        // When import succeeds, non-forced delete of the tainted thread imports and purges volumes
+        // while preserving the bind-mounted worktree on disk (no silent rm -rf on unforced delete).
         state.importFails = false;
         yield* reconciler.deleteThread(threadId);
         expect(state.imported).toEqual([threadId]);
         expect(state.removedVolumes.length).toBe(2);
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
-      }).pipe(Effect.provide(layer));
+        expect(yield* fs.exists(wtDir)).toBe(true);
+      }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
     },
   );
 
@@ -727,6 +1135,12 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         baseRef: "refs/noli/bases/t",
         baseCommit: "a".repeat(40),
         generation: 1,
+        revision: 1,
+        desiredRevision: 1,
+        configDigest: null,
+        forceDelete: false,
+        deleteBlockedReason: null,
+        worktreeRemovedAt: null,
         desiredState: "running",
         actualState: "running",
         taintReason: null,
@@ -748,16 +1162,22 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(yield* store.setDesiredState(threadId, "stopped", "2026-01-01T00:00:02.000Z")).toBe(
           false,
         );
-        // Mark actual_state = deleted (untracking worktree), then attempt a stale upsert:
-        // SQL must reject the update AND in-memory confinement roots must stay empty.
+        // Mark actual_state = deleted: F5 guard stays armed until worktree_removed_at is confirmed,
+        // and SQL rejects stale upsert attempts on a deleted row.
         yield* store.updateState(threadId, {
           actualState: "deleted",
           updatedAt: "2026-01-01T00:00:03.000Z",
         });
-        expect(store.confinedWorktreeRoots().size).toBe(0);
-        yield* store.upsert({ ...baseRecord, desiredState: "running", actualState: "running" });
+        expect(store.confinedWorktreeRoots().size).toBe(1);
+        const upsertResult = yield* store.upsert({
+          ...baseRecord,
+          desiredState: "running",
+          actualState: "running",
+        });
+        expect(upsertResult).toBe(false);
         expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
+        yield* store.markWorktreeRemoved(threadId, "2026-01-01T00:00:04.000Z");
         expect(store.confinedWorktreeRoots().size).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(sqliteStoreLayer));
     },
@@ -868,5 +1288,1489 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(Exit.isFailure(exit)).toBe(true);
       }).pipe(Effect.provide(layer));
     },
+  );
+
+  it.effect(
+    "issues opaque force-delete confirmations bound to cascade/revision and refuses unavailable previews or active runs",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-confirm");
+      state.unimportedCommits = 2;
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-confirm"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-confirm",
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        const preview = yield* reconciler.previewThreadDeletion({
+          threadId,
+          cascadeIds: [],
+          titlesById: new Map([[threadId, "Confirm Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(preview.totalUnimportedCommits).toBe(2);
+        expect(preview.unavailableCount).toBe(0);
+        expect(preview.confirmation).not.toBeNull();
+
+        // Active run must fail validation.
+        const activeRunExit = yield* Effect.exit(
+          reconciler.validateDeleteConfirmation({
+            scope: "thread",
+            targetId: threadId,
+            affectedThreadIds: [threadId],
+            confirmation: preview.confirmation ?? undefined,
+            activeRunThreadIds: new Set([threadId]),
+          }),
+        );
+        expect(Exit.isFailure(activeRunExit)).toBe(true);
+
+        // Matching cascade + revision succeeds.
+        yield* reconciler.validateDeleteConfirmation({
+          scope: "thread",
+          targetId: threadId,
+          affectedThreadIds: [threadId],
+          confirmation: preview.confirmation ?? undefined,
+          activeRunThreadIds: new Set(),
+        });
+
+        // Stale revision fails validation.
+        const cur = state.records.get(threadId)!;
+        state.records.set(threadId, { ...cur, revision: cur.revision + 1 });
+        const staleExit = yield* Effect.exit(
+          reconciler.validateDeleteConfirmation({
+            scope: "thread",
+            targetId: threadId,
+            affectedThreadIds: [threadId],
+            confirmation: preview.confirmation ?? undefined,
+            activeRunThreadIds: new Set(),
+          }),
+        );
+        expect(Exit.isFailure(staleExit)).toBe(true);
+
+        // Unavailable engine omits confirmation entirely.
+        state.engineUnavailable = true;
+        const unavailablePreview = yield* reconciler.previewThreadDeletion({
+          threadId,
+          cascadeIds: [],
+          titlesById: new Map([[threadId, "Confirm Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(unavailablePreview.unavailableCount).toBe(1);
+        expect(unavailablePreview.confirmation).toBeNull();
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "projects delete_pending_import when auto-import fails and discards cleanly via importAndPurgeDeleted",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-pending-import");
+      state.unimportedCommits = 1;
+      state.importFails = true;
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-del"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-del",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        const delExit = yield* Effect.exit(reconciler.deleteThread(threadId));
+        expect(Exit.isFailure(delExit)).toBe(true);
+        expect(state.records.get(threadId)?.actualState).toBe("delete_pending_import");
+
+        const pending = yield* reconciler.listPendingCleanups();
+        expect(pending.entries.map((entry) => entry.threadId)).toEqual([threadId]);
+
+        // Omitting confirmation must fail with ContainerDeleteConfirmationStaleError.
+        const missingConfirmExit = yield* Effect.exit(
+          reconciler.importAndPurgeDeleted({
+            commandId: CommandId.make("cmd:discard-del-missing"),
+            threadId,
+            mode: "discard",
+          }),
+        );
+        expect(Exit.isFailure(missingConfirmExit)).toBe(true);
+        if (Exit.isFailure(missingConfirmExit)) {
+          expect(Cause.squash(missingConfirmExit.cause)).toBeInstanceOf(
+            ContainerDeleteConfirmationStaleError,
+          );
+        }
+
+        // Preview first, then pass opaque server-issued confirmation token.
+        const preview = yield* reconciler.previewThreadDeletion({
+          threadId,
+          cascadeIds: [],
+          titlesById: new Map([[threadId, "Pending Import Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(preview.confirmation).not.toBeNull();
+
+        yield* reconciler.importAndPurgeDeleted({
+          commandId: CommandId.make("cmd:discard-del"),
+          threadId,
+          mode: "discard",
+          confirmation: preview.confirmation!,
+        });
+        // Rule #1: forceDelete is durably persisted BEFORE acceptance returns.
+        expect(state.records.get(threadId)?.forceDelete).toBe(true);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "rebuilds container immediately when a thread-scoped folder grant is revoked (Addendum #5)",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-revoke-folder");
+      const grantId = "grant-folder-1";
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-folder"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-folder",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        const beforeGen = state.records.get(threadId)!.generation;
+        state.grants.set(grantId, {
+          id: grantId,
+          scope: "thread",
+          threadId,
+          projectId: ProjectId.make("p-folder"),
+          kind: "folder",
+          target: "/srv/fixtures",
+          mode: "ro",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          revokedAt: null,
+        });
+
+        const rebuilt = yield* Deferred.make<void>();
+        state.createStarted = rebuilt;
+        const accepted = yield* reconciler.requestRevokeGrant({
+          commandId: CommandId.make("cmd:revoke-folder"),
+          threadId,
+          grantId,
+        });
+        expect(accepted.commandId).toBe("cmd:revoke-folder");
+        yield* Deferred.await(rebuilt);
+        expect(state.grants.get(grantId)?.revokedAt).not.toBeNull();
+        expect(state.records.get(threadId)?.generation).toBeGreaterThanOrEqual(beforeGen);
+        expect(reconciler.recentOperations(threadId).length).toBeLessThanOrEqual(
+          ContainerReconciler.RECENT_OPERATIONS_MAX,
+        );
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "preserves F5 worktree guard across deletion until worktree_removed_at, F7 runtime resource mirror, and F14 grant upsert",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ContainerStore.ContainerStore;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("t-sql-m2");
+        const projectId = ProjectId.make("p-sql-m2");
+        const wtPath = "/tmp/noli-f5-guarded-worktree";
+
+        yield* store.upsert({
+          threadId,
+          projectId,
+          executionTarget: "container",
+          workspaceMode: "bind_worktree",
+          worktreePath: wtPath,
+          projectRootPath: "/tmp/noli-f5-repo",
+          containerId: "cid-f5",
+          engineId: "eng-1",
+          image: "buildpack-deps:noble-scm",
+          toolsVolume: null,
+          gitdirVolume: null,
+          homeVolume: null,
+          baseRef: null,
+          baseCommit: null,
+          generation: 1,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "deleted",
+          actualState: "deleted",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2025-01-01T00:00:00.000Z",
+          updatedAt: "2025-01-01T00:00:00.000Z",
+        });
+
+        // F5: deleted row without worktree_removed_at remains guarded and unpruned.
+        expect(isInsideConfinedWorktree(`${wtPath}/src`)).toBe(true);
+        yield* store.pruneOldDeleted("2026-01-01T00:00:00.000Z");
+        expect(yield* store.get(threadId)).not.toBeNull();
+
+        yield* store.markWorktreeRemoved(threadId, "2026-01-01T00:00:00.000Z");
+        expect(isInsideConfinedWorktree(`${wtPath}/src`)).toBe(false);
+        yield* store.pruneOldDeleted("2026-01-02T00:00:00.000Z");
+        expect(yield* store.get(threadId)).toBeNull();
+
+        // F7: runtime resources register and query in O(1) by both name and dockerId.
+        yield* store.registerRuntimeResource({
+          engineId: "eng-1",
+          kind: "container",
+          name: "noli-ctr-test-g1",
+          role: "thread-container",
+          threadId,
+          dockerId: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        });
+        expect(store.isRuntimeResource("eng-1", "container", "noli-ctr-test-g1")).toBe(true);
+        yield* store.setRuntimeResourceDockerId({
+          engineId: "eng-1",
+          kind: "container",
+          name: "noli-ctr-test-g1",
+          dockerId: "sha256-container-id",
+        });
+        expect(store.isRuntimeResource("eng-1", "container", "sha256-container-id")).toBe(true);
+
+        // F14: upserting active grant preserves original row ID instead of INSERT OR REPLACE.
+        yield* store.insertGrant({
+          id: "grant-original",
+          scope: "thread",
+          threadId,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          revokedAt: null,
+        });
+        yield* store.insertGrant({
+          id: "grant-duplicate-attempt",
+          scope: "thread",
+          threadId,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: "2026-12-01T00:01:00.000Z",
+          revokedAt: null,
+        });
+        const active = yield* store.listActiveThreadGrants(threadId, "site");
+        expect(active).toHaveLength(1);
+        expect(active[0]?.id).toBe("grant-original");
+        const countRows = yield* sql<{ readonly c: number }>`
+          SELECT COUNT(*) AS c FROM container_grants WHERE thread_id = ${threadId}
+        `;
+        expect(countRows[0]?.c).toBe(1);
+      }).pipe(
+        Effect.provide(
+          ContainerStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
+  );
+
+  it("changes tools volume digest when layout version or executable modes change (F15)", () => {
+    const a = ContainerToolsVolume.computeToolsVolumeDigest({
+      claudeSha: "a".repeat(64),
+      bridgeSha: "b".repeat(64),
+      bridgeModeOctal: "0000755",
+      claudeModeOctal: "0000755",
+    });
+    const b = ContainerToolsVolume.computeToolsVolumeDigest({
+      claudeSha: "a".repeat(64),
+      bridgeSha: "b".repeat(64),
+      bridgeModeOctal: ContainerToolsVolume.CONTAINER_BRIDGE_MODE_OCTAL,
+      claudeModeOctal: ContainerToolsVolume.CONTAINER_CLAUDE_MODE_OCTAL,
+    });
+    expect(a).not.toBe(b);
+    expect(ContainerToolsVolume.CONTAINER_BRIDGE_MODE_OCTAL).toBe("0000711");
+  });
+
+  it.effect(
+    "recreates a stopped container on next start after a machine or project shared folder is revoked",
+    () => {
+      const { state, layer } = makeHarness({
+        settingsOverrides: {
+          containerPolicy: {
+            sharedFolders: [{ path: "/srv/shared-data", mode: "ro" }],
+          },
+        },
+      });
+      const threadId = ThreadId.make("t-config-digest");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-digest"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-digest",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        expect(state.createCalls).toBe(1);
+        const firstDigest = state.records.get(threadId)?.configDigest;
+        expect(firstDigest).not.toBeNull();
+
+        yield* reconciler.stopForSettle(threadId);
+        expect(state.records.get(threadId)?.actualState).toBe("stopped");
+
+        // Revoke machine shared folder while container is stopped.
+        yield* settings.updateContainerPolicy((current) => ({
+          ...current,
+          sharedFolders: [],
+        }));
+
+        // Next start detects persisted configDigest drift and recreates container cleanly.
+        yield* reconciler.ensureRunning(threadId);
+        expect(state.createCalls).toBe(2);
+        expect(state.records.get(threadId)?.generation).toBe(2);
+        expect(state.records.get(threadId)?.configDigest).not.toBe(firstDigest);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "deduplicates repeated commandId operations and surfaces failed egress revocation honestly",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-idempotent-egress");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId: ProjectId.make("p-idemp"),
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-idemp",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        expect(state.createCalls).toBe(1);
+
+        // Gate mutations on the initial snapshot arriving so PubSub subscription is active first.
+        const cmdRebuild = CommandId.make("cmd:reb-1");
+        const rebuildSubscribed = yield* Deferred.make<void>();
+        const settledFib = yield* reconciler.subscribeState(threadId).pipe(
+          Stream.tap((ev) =>
+            ev.type === "snapshot" ? Deferred.succeed(rebuildSubscribed, undefined) : Effect.void,
+          ),
+          Stream.filter(
+            (ev): ev is Extract<typeof ev, { readonly type: "update" }> =>
+              ev.type === "update" &&
+              (ev.settledOperations?.some((op) => op.commandId === cmdRebuild) ?? false),
+          ),
+          Stream.map((ev) => ev.settledOperations!.find((op) => op.commandId === cmdRebuild)!),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Deferred.await(rebuildSubscribed);
+        yield* reconciler.requestRebuild({ commandId: cmdRebuild, threadId, clearHome: true });
+        // Repeated commandId must be deduplicated without running rebuild a second time.
+        yield* reconciler.requestRebuild({ commandId: cmdRebuild, threadId, clearHome: true });
+        const settledRebuild = Option.getOrThrow(yield* Fiber.join(settledFib));
+        expect(settledRebuild.status).toBe("succeeded");
+        expect(state.createCalls).toBe(2);
+
+        // Grant site and test failed broker revocation surfaces status: "failed".
+        const grantId = "grant-site-revoke-fail";
+        state.grants.set(grantId, {
+          id: grantId,
+          scope: "thread",
+          threadId,
+          projectId: ProjectId.make("p-idemp"),
+          kind: "site",
+          target: "example.com",
+          mode: null,
+          createdAt: "2026-12-01T00:00:00.000Z",
+          revokedAt: null,
+        });
+        state.updatePolicyFails = true;
+        const cmdRevoke = CommandId.make("cmd:revoke-fail-1");
+        const revokeSubscribed = yield* Deferred.make<void>();
+        const failFib = yield* reconciler.subscribeState(threadId).pipe(
+          Stream.tap((ev) =>
+            ev.type === "snapshot" ? Deferred.succeed(revokeSubscribed, undefined) : Effect.void,
+          ),
+          Stream.filter(
+            (ev): ev is Extract<typeof ev, { readonly type: "update" }> =>
+              ev.type === "update" &&
+              (ev.settledOperations?.some((op) => op.commandId === cmdRevoke) ?? false),
+          ),
+          Stream.map((ev) => ev.settledOperations!.find((op) => op.commandId === cmdRevoke)!),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* Deferred.await(revokeSubscribed);
+        yield* reconciler.requestRevokeGrant({ commandId: cmdRevoke, threadId, grantId });
+        const settledRevoke = Option.getOrThrow(yield* Fiber.join(failFib));
+        expect(settledRevoke.status).toBe("failed");
+        expect(settledRevoke.error).toContain("broker policy socket disconnected");
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "refuses inspect and destructive delete when connected Docker engine_id does not match, and rejects wrong project scope on child revalidation",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-engine-mismatch");
+      const projectId = ProjectId.make("p-engine");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId,
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-engine",
+        });
+        yield* reconciler.ensureRunning(threadId);
+        expect(state.records.get(threadId)?.engineId).toBe("engine-1");
+
+        const projectPreview = yield* reconciler.previewProjectDeletion({
+          projectId,
+          titlesById: new Map([[threadId, "Engine Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(projectPreview.confirmation).not.toBeNull();
+        // Wrong projectId on revalidateChildForceDelete must fail with ContainerDeleteConfirmationStaleError.
+        const wrongProjectExit = yield* Effect.exit(
+          reconciler.revalidateChildForceDelete({
+            projectId: ProjectId.make("p-other"),
+            threadId,
+            confirmation: projectPreview.confirmation!,
+            hasActiveRun: false,
+          }),
+        );
+        expect(Exit.isFailure(wrongProjectExit)).toBe(true);
+        if (Exit.isFailure(wrongProjectExit)) {
+          expect(Cause.squash(wrongProjectExit.cause)).toBeInstanceOf(
+            ContainerDeleteConfirmationStaleError,
+          );
+        }
+
+        // Switch connected Docker engine to a different engine_id.
+        state.connectedEngineId = "engine-2";
+        const previewMismatch = yield* reconciler.previewThreadDeletion({
+          threadId,
+          cascadeIds: [],
+          titlesById: new Map([[threadId, "Engine Thread"]]),
+          machineLabel: "test-box",
+        });
+        expect(previewMismatch.unavailableCount).toBe(1);
+        expect(previewMismatch.confirmation).toBeNull();
+
+        const delExit = yield* Effect.exit(reconciler.deleteThread(threadId, { force: true }));
+        expect(Exit.isFailure(delExit)).toBe(true);
+        expect(state.records.get(threadId)?.actualState).not.toBe("deleted");
+        expect(state.removedVolumes).toEqual([]);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "keeps guard armed when launch-abort container removal fails and retries cleanly once abort succeeds",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadId = ThreadId.make("t-abort-launch");
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-abort-test-" }),
+        );
+        const repoDir = pathSvc.join(tmpRoot, "repo");
+        const wtDir1 = pathSvc.join(tmpRoot, "wt-1");
+        const wtDir2 = pathSvc.join(tmpRoot, "wt-2");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(wtDir1, { recursive: true });
+        yield* fs.makeDirectory(wtDir2, { recursive: true });
+
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.bindWorktree({
+          threadId,
+          projectId: ProjectId.make("p-abort"),
+          projectRootPath: repoDir,
+          worktreePath: wtDir1,
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        // If container removal fails, worktree must NOT be deleted and binding stays guarded.
+        state.removeContainerFails = true;
+        const failedAbort = yield* Effect.exit(
+          reconciler.abortLaunchWorktree({
+            threadId,
+            worktreePath: wtDir1,
+            projectRootPath: repoDir,
+          }),
+        );
+        expect(Exit.isFailure(failedAbort)).toBe(true);
+        expect(yield* fs.exists(wtDir1)).toBe(true);
+        expect(state.records.get(threadId)?.worktreeRemovedAt).toBeNull();
+        expect(state.records.get(threadId)?.desiredState).not.toBe("deleted");
+
+        // Once container removal succeeds, abort removes worktree and resets placeholder without tombstoning.
+        state.removeContainerFails = false;
+        yield* reconciler.abortLaunchWorktree({
+          threadId,
+          worktreePath: wtDir1,
+          projectRootPath: repoDir,
+        });
+        expect(yield* fs.exists(wtDir1)).toBe(false);
+        expect(state.records.get(threadId)?.worktreePath).toBeNull();
+        expect(state.records.get(threadId)?.desiredState).not.toBe("deleted");
+
+        // Retry binds fresh worktree cleanly.
+        const rebound = yield* reconciler.bindWorktree({
+          threadId,
+          projectId: ProjectId.make("p-abort"),
+          projectRootPath: repoDir,
+          worktreePath: wtDir2,
+        });
+        expect(rebound.worktreePath).toBe(wtDir2);
+      }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
+    },
+  );
+
+  it.effect(
+    "folds legacy M1 scope='project' grants into containerPolicy on reconcilePending and prefers 'ro' over 'rw' in migration 011",
+    () => {
+      const { state, layer } = makeHarness();
+      const projectId = ProjectId.make("p-m1-fold");
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        state.grants.set("legacy-proj-site", {
+          id: "legacy-proj-site",
+          scope: "project",
+          threadId: null,
+          projectId,
+          kind: "site",
+          target: "docs.rs",
+          mode: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+          revokedAt: null,
+        });
+        yield* reconciler.reconcilePending();
+        const updated = yield* settings.getSettings;
+        expect(updated.containerPolicy.projects[projectId]?.allowedSites).toContain("docs.rs");
+        expect(state.grants.get("legacy-proj-site")?.revokedAt).not.toBeNull();
+
+        // Verify SQLite migration 011 prefers least-privilege mode='ro' over 'rw' when deduplicating.
+        const sqlLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* migration010;
+          yield* sql`
+            INSERT INTO container_grants (id, scope, thread_id, project_id, kind, target, mode, created_at)
+            VALUES
+              ('g-rw', 'thread', 't-mig', 'p-mig', 'folder', '/srv/docs', 'rw', '2026-01-01T00:00:00.000Z'),
+              ('g-ro', 'thread', 't-mig', 'p-mig', 'folder', '/srv/docs', 'ro', '2026-01-01T00:01:00.000Z')
+          `;
+          yield* migration011;
+          const active = yield* sql<{ readonly id: string; readonly mode: string }>`
+            SELECT id, mode FROM container_grants WHERE thread_id = 't-mig' AND revoked_at IS NULL
+          `;
+          expect(active).toEqual([{ id: "g-ro", mode: "ro" }]);
+        }).pipe(Effect.provide(sqlLayer));
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "retries transient forced worktree removal on reconcilePending and releases ENOENT M1 deleted guards",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadForced = ThreadId.make("t-forced-retry");
+      const threadMissing = ThreadId.make("t-m1-enoent");
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-f5-retry-" }),
+        );
+        const repoDir = pathSvc.join(tmpRoot, "repo");
+        const wtForced = pathSvc.join(tmpRoot, "wt-forced");
+        const wtGone = pathSvc.join(tmpRoot, "wt-already-gone");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(wtForced, { recursive: true });
+
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId: threadForced,
+          projectId: ProjectId.make("p-f5"),
+          projectRootPath: repoDir,
+          worktreePath: wtForced,
+        });
+        yield* reconciler.ensureRunning(threadForced);
+
+        // Simulate container still seen on first verification so worktree removal is deferred
+        // while containerId stays populated so retries still verify container absence.
+        state.verifyAbsent = false;
+        yield* reconciler.deleteThread(threadForced, { force: true });
+        expect(state.records.get(threadForced)?.actualState).toBe("deleted");
+        expect(state.records.get(threadForced)?.worktreeRemovedAt).toBeNull();
+        expect(state.records.get(threadForced)?.containerId).not.toBeNull();
+        expect(yield* fs.exists(wtForced)).toBe(true);
+
+        // Seed a legacy M1 deleted row whose directory is already ENOENT on disk.
+        state.records.set(threadMissing, {
+          ...state.records.get(threadForced)!,
+          threadId: threadMissing,
+          worktreePath: wtGone,
+          forceDelete: false,
+          worktreeRemovedAt: null,
+          desiredState: "deleted",
+          actualState: "deleted",
+        });
+
+        // While verifyAbsent is still false, retry MUST keep wtForced intact and retain containerId,
+        // while still releasing the already-absent wtGone guard.
+        yield* reconciler.reconcilePending();
+        expect(yield* fs.exists(wtForced)).toBe(true);
+        expect(state.records.get(threadForced)?.worktreeRemovedAt).toBeNull();
+        expect(state.records.get(threadForced)?.containerId).not.toBeNull();
+        expect(state.records.get(threadMissing)?.worktreeRemovedAt).not.toBeNull();
+        expect(state.records.get(threadMissing)?.containerId).toBeNull();
+
+        // Once engine confirms container absent, reconcilePending removes wtForced and clears containerId.
+        state.verifyAbsent = true;
+        yield* reconciler.reconcilePending();
+        expect(yield* fs.exists(wtForced)).toBe(false);
+        expect(state.records.get(threadForced)?.worktreeRemovedAt).not.toBeNull();
+        expect(state.records.get(threadForced)?.containerId).toBeNull();
+      }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
+    },
+  );
+
+  it.effect(
+    "marks leftover pending container_operations rows as failed on ContainerStore startup",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* migration010;
+        yield* migration011;
+        const threadId = ThreadId.make("t-op-restart");
+        const pendingCmd = CommandId.make("cmd-pending-before-restart");
+        const settledCmd = CommandId.make("cmd-settled-before-restart");
+        const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
+
+        yield* Effect.gen(function* () {
+          const store = yield* ContainerStore.ContainerStore;
+          const pendingReceipt = yield* store.recordOperationIfAbsent({
+            commandId: pendingCmd,
+            threadId,
+            kind: "rebuild",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          });
+          expect(pendingReceipt.inserted).toBe(true);
+          expect(pendingReceipt.record.status).toBe("pending");
+          yield* store.recordOperationIfAbsent({
+            commandId: settledCmd,
+            threadId,
+            kind: "restart",
+            updatedAt: "2026-12-01T00:00:01.000Z",
+          });
+          yield* store.settleOperation({
+            commandId: settledCmd,
+            threadId,
+            status: "succeeded",
+            updatedAt: "2026-12-01T00:00:02.000Z",
+            retentionCutoffIso: "2026-11-30T00:00:00.000Z",
+            maxSettledPerThread: 256,
+          });
+        }).pipe(Effect.provide(Layer.fresh(ContainerStore.layer).pipe(Layer.provide(sqlLayer))));
+
+        // Simulate server restart by constructing a fresh ContainerStore over the same database.
+        yield* Effect.gen(function* () {
+          const store = yield* ContainerStore.ContainerStore;
+          const orphaned = yield* store.getOperation(pendingCmd);
+          expect(orphaned?.status).toBe("failed");
+          expect(orphaned?.error).toBe("Interrupted by server restart.");
+          const preserved = yield* store.getOperation(settledCmd);
+          expect(preserved?.status).toBe("succeeded");
+        }).pipe(Effect.provide(Layer.fresh(ContainerStore.layer).pipe(Layer.provide(sqlLayer))));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "validates folder paths BEFORE mutating containerPolicy or settling approval, and runs Docker rebuild asynchronously",
+    () => {
+      const threadId = ThreadId.make("t-approval-flow");
+      const projectId = ProjectId.make("p-approval");
+      const forbiddenReqId = RuntimeRequestId.make("req:forbidden-folder");
+      const validReqId = RuntimeRequestId.make("req:valid-folder");
+      const overlapReqId = RuntimeRequestId.make("req:overlap-folder");
+      const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+      const pendingRequests = new Map<
+        RuntimeRequestId,
+        {
+          readonly request: OrchestrationV2RuntimeRequest;
+          readonly node: OrchestrationV2ExecutionNode;
+          readonly item: OrchestrationV2TurnItem;
+        }
+      >();
+      const addPendingFolder = (requestId: RuntimeRequestId, folderPath: string) => {
+        const nodeId = NodeId.make(`node:${requestId}`);
+        pendingRequests.set(requestId, {
+          request: {
+            id: requestId,
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "container",
+            status: "pending",
+            responseCapability: { type: "server" },
+            createdAt: now,
+            resolvedAt: null,
+          },
+          node: {
+            id: nodeId,
+            threadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: nodeId,
+            kind: "approval_request",
+            status: "waiting",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: requestId,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+          item: {
+            id: TurnItemId.make(`item:${requestId}`),
+            threadId,
+            runId: null,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 0,
+            status: "waiting",
+            title: "Container folder",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "approval_request",
+            requestId,
+            requestKind: "container",
+            container: {
+              _tag: "folder",
+              path: folderPath,
+              requestedMode: "ro",
+              answers: ["allowRo", "allowProject", "decline"],
+            },
+          },
+        });
+      };
+      addPendingFolder(forbiddenReqId, "/tmp/noli-test-profile/.ssh");
+      addPendingFolder(validReqId, "/srv/allowed-fixtures");
+      addPendingFolder(overlapReqId, "/srv/allowed-fixtures/sub");
+
+      const settledRequestIds: Array<RuntimeRequestId> = [];
+      const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+        getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+          Effect.succeed(pendingRequests.get(rid) ?? {}),
+        getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+          Effect.succeed(pendingRequests.get(rid)?.request),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+      const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+        write: (input: { readonly events: ReadonlyArray<unknown> }) =>
+          Effect.sync(() => {
+            for (const ev of input.events) {
+              const typed = ev as {
+                readonly type?: string;
+                readonly payload?: { readonly id?: RuntimeRequestId };
+              };
+              if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                settledRequestIds.push(typed.payload.id);
+                const cur = pendingRequests.get(typed.payload.id);
+                if (cur !== undefined) {
+                  pendingRequests.set(typed.payload.id, {
+                    ...cur,
+                    request: { ...cur.request, status: "resolved", resolvedAt: now },
+                  });
+                }
+              }
+            }
+            return input.events;
+          }),
+      } as unknown as EventSink.EventSinkV2["Service"]);
+      let nextEventSeq = 1;
+      const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+        allocate: {
+          event: () => Effect.sync(() => EventId.make(`evt:approval:${nextEventSeq++}`)),
+        },
+      } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+
+      const { state, layer } = makeHarness({
+        extraLayers: Layer.mergeAll(mockProjectionLayer, mockEventSinkLayer, mockIdLayer),
+      });
+      state.validateFolderOverride = (folder) =>
+        folder.path.includes(".ssh")
+          ? Effect.fail(
+              new ContainerOperationError({
+                operation: "validateSharedFolder",
+                detail: `Shared folder ${folder.path} overlaps credential path (.ssh) and is refused.`,
+              }),
+            )
+          : Effect.succeed({
+              source: folder.path,
+              target: "/noli/mounts/allowed-fixtures",
+              mode: folder.mode,
+            });
+
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId,
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-approval",
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        // 1. Forbidden folder path fails BEFORE writing containerPolicy or settling the approval.
+        const forbiddenExit = yield* Effect.exit(
+          reconciler.answerApproval({
+            threadId,
+            requestId: forbiddenReqId,
+            answer: "allowProject",
+          }),
+        );
+        expect(Exit.isFailure(forbiddenExit)).toBe(true);
+        expect(settledRequestIds).not.toContain(forbiddenReqId);
+        expect((yield* settings.getSettings).containerPolicy.projects[projectId]).toBeUndefined();
+
+        // 2. Valid folder approval settles durably & returns BEFORE Docker recreate completes (Rule #1).
+        const createStarted = yield* Deferred.make<void>();
+        const createGate = yield* Deferred.make<void>();
+        state.createStarted = createStarted;
+        state.createGate = createGate;
+        yield* reconciler.answerApproval({
+          threadId,
+          requestId: validReqId,
+          answer: "allowProject",
+        });
+        expect(settledRequestIds).toContain(validReqId);
+        expect(
+          (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+        ).toEqual([{ path: "/srv/allowed-fixtures", mode: "ro" }]);
+        // Docker recreate was dispatched asynchronously and is waiting on createGate.
+        yield* Deferred.await(createStarted);
+        yield* Deferred.succeed(createGate, undefined);
+
+        // 3. Overlapping subdirectory of an already-shared folder fails BEFORE settling or writing policy.
+        const overlapExit = yield* Effect.exit(
+          reconciler.answerApproval({
+            threadId,
+            requestId: overlapReqId,
+            answer: "allowProject",
+          }),
+        );
+        expect(Exit.isFailure(overlapExit)).toBe(true);
+        expect(settledRequestIds).not.toContain(overlapReqId);
+        expect(
+          (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+        ).toEqual([{ path: "/srv/allowed-fixtures", mode: "ro" }]);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "rejects bidirectional shared-folder overlap with confined container worktrees (both child and parent)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-bidir-overlap-" }),
+        );
+        const parentDir = pathSvc.join(tmpRoot, "worktrees");
+        const confinedWt = pathSvc.join(parentDir, "thread-a");
+        const childDir = pathSvc.join(confinedWt, "nested");
+        const safeDir = pathSvc.join(tmpRoot, "safe-data");
+        yield* fs.makeDirectory(childDir, { recursive: true });
+        yield* fs.makeDirectory(safeDir, { recursive: true });
+
+        const common = {
+          platform: "linux" as const,
+          homeDir: pathSvc.join(tmpRoot, "fake-home"),
+          stateDir: pathSvc.join(tmpRoot, "fake-state"),
+          baseDir: pathSvc.join(tmpRoot, "fake-base"),
+          engineSockets: new Set<string>(),
+          confinedWorktreeRoots: [confinedWt],
+        };
+
+        // Child inside confined worktree is rejected.
+        const childExit = yield* Effect.exit(
+          ContainerRuntime.validateSharedFoldersForContainer({
+            ...common,
+            folders: [{ path: childDir, mode: "ro" }],
+          }),
+        );
+        expect(Exit.isFailure(childExit)).toBe(true);
+
+        // Parent directory containing confined worktree is ALSO rejected (bidirectional!).
+        const parentExit = yield* Effect.exit(
+          ContainerRuntime.validateSharedFoldersForContainer({
+            ...common,
+            folders: [{ path: parentDir, mode: "ro" }],
+          }),
+        );
+        expect(Exit.isFailure(parentExit)).toBe(true);
+
+        // Unrelated sibling directory succeeds.
+        const ok = yield* ContainerRuntime.validateSharedFoldersForContainer({
+          ...common,
+          folders: [{ path: safeDir, mode: "ro" }],
+        });
+        expect(ok).toHaveLength(1);
+        expect(ok[0]?.source).toBe(safeDir);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects symlink-alias shared folder approval before settling and isolates concurrent approvals across projects",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-alias-approval-" }),
+        );
+        const realDir = pathSvc.join(tmpRoot, "real-data");
+        const aliasLink = pathSvc.join(tmpRoot, "alias-data");
+        const projectAExtra = pathSvc.join(tmpRoot, "project-a-extra");
+        const otherDir = pathSvc.join(tmpRoot, "project-b-data");
+        yield* fs.makeDirectory(realDir, { recursive: true });
+        yield* fs.makeDirectory(projectAExtra, { recursive: true });
+        yield* fs.makeDirectory(otherDir, { recursive: true });
+        yield* fs.symlink(realDir, aliasLink);
+
+        const threadA = ThreadId.make("thread-alias-a");
+        const projectA = ProjectId.make("project-alias-a");
+        const threadB = ThreadId.make("thread-alias-b");
+        const projectB = ProjectId.make("project-alias-b");
+        const aliasReqId = RuntimeRequestId.make("req:alias-real");
+        const projectAReqId = RuntimeRequestId.make("req:project-a-slow");
+        const projectBReqId = RuntimeRequestId.make("req:project-b-fast");
+        const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+        const pendingRequests = new Map<
+          RuntimeRequestId,
+          {
+            readonly request: OrchestrationV2RuntimeRequest;
+            readonly node: OrchestrationV2ExecutionNode;
+            readonly item: OrchestrationV2TurnItem;
+          }
+        >();
+        const addPendingFolder = (
+          requestId: RuntimeRequestId,
+          tid: ThreadId,
+          folderPath: string,
+        ) => {
+          const nodeId = NodeId.make(`node:${requestId}`);
+          pendingRequests.set(requestId, {
+            request: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "container",
+              status: "pending",
+              responseCapability: { type: "server" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+            node: {
+              id: nodeId,
+              threadId: tid,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "approval_request",
+              status: "waiting",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: requestId,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+            item: {
+              id: TurnItemId.make(`item:${requestId}`),
+              threadId: tid,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              status: "waiting",
+              title: "Container folder",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "approval_request",
+              requestId,
+              requestKind: "container",
+              container: {
+                _tag: "folder",
+                path: folderPath,
+                requestedMode: "rw",
+                answers: ["allowRw", "allowProject", "decline"],
+              },
+            },
+          });
+        };
+        addPendingFolder(aliasReqId, threadA, realDir);
+        addPendingFolder(projectAReqId, threadA, projectAExtra);
+        addPendingFolder(projectBReqId, threadB, otherDir);
+
+        const settledRequestIds: Array<RuntimeRequestId> = [];
+        const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid) ?? {}),
+          getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid)?.request),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+        const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+          write: (input: {
+            readonly events: ReadonlyArray<unknown>;
+            readonly onlyIf?: Effect.Effect<boolean>;
+          }) =>
+            Effect.gen(function* () {
+              if (input.onlyIf !== undefined) {
+                const allowed = yield* input.onlyIf;
+                if (!allowed) return [];
+              }
+              for (const ev of input.events) {
+                const typed = ev as {
+                  readonly type?: string;
+                  readonly payload?: { readonly id?: RuntimeRequestId };
+                };
+                if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                  settledRequestIds.push(typed.payload.id);
+                  const cur = pendingRequests.get(typed.payload.id);
+                  if (cur !== undefined) {
+                    pendingRequests.set(typed.payload.id, {
+                      ...cur,
+                      request: { ...cur.request, status: "resolved", resolvedAt: now },
+                    });
+                  }
+                }
+              }
+              return input.events;
+            }),
+        } as unknown as EventSink.EventSinkV2["Service"]);
+        let nextEventSeq = 1;
+        const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+          allocate: {
+            event: () => Effect.sync(() => EventId.make(`evt:alias:${nextEventSeq++}`)),
+          },
+        } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+
+        const projectAValidationStarted = yield* Deferred.make<void>();
+        const projectAValidationRelease = yield* Deferred.make<void>();
+        const { state, layer } = makeHarness({
+          extraLayers: Layer.mergeAll(mockProjectionLayer, mockEventSinkLayer, mockIdLayer),
+        });
+        state.validateFolderOverride = (folder) =>
+          Effect.gen(function* () {
+            if (folder.path.endsWith("project-a-extra")) {
+              yield* Deferred.succeed(projectAValidationStarted, undefined);
+              yield* Deferred.await(projectAValidationRelease);
+            }
+            return {
+              source: folder.path,
+              target: "/noli/mounts/test-alias",
+              mode: folder.mode,
+            };
+          });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* reconciler.registerContainerThread({
+            threadId: threadA,
+            projectId: projectA,
+            projectRootPath: "/repo/a",
+            worktreePath: "/repo/wt-a",
+          });
+          yield* reconciler.registerContainerThread({
+            threadId: threadB,
+            projectId: projectB,
+            projectRootPath: "/repo/b",
+            worktreePath: "/repo/wt-b",
+          });
+          yield* reconciler.ensureRunning(threadA);
+          yield* reconciler.ensureRunning(threadB);
+
+          // 1. Existing symlink-alias policy entry rejects approval for its canonical realpath
+          // before settling so rebuild never hits a duplicate-realpath failure.
+          yield* settings.updateContainerPolicy((policy) => ({
+            ...policy,
+            projects: {
+              ...policy.projects,
+              [projectA]: {
+                allowedSites: [],
+                sharedFolders: [{ path: aliasLink, mode: "ro" }],
+              },
+            },
+          }));
+          const aliasExit = yield* Effect.exit(
+            reconciler.answerApproval({
+              threadId: threadA,
+              requestId: aliasReqId,
+              answer: "allowProject",
+            }),
+          );
+          expect(Exit.isFailure(aliasExit)).toBe(true);
+          expect(settledRequestIds).not.toContain(aliasReqId);
+          expect(
+            (yield* settings.getSettings).containerPolicy.projects[projectA]?.sharedFolders,
+          ).toEqual([{ path: aliasLink, mode: "ro" }]);
+
+          // 2. Slow validation on project A does not block concurrent approval on project B.
+          const slowFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId: threadA,
+              requestId: projectAReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(projectAValidationStarted);
+          yield* reconciler.answerApproval({
+            threadId: threadB,
+            requestId: projectBReqId,
+            answer: "allowProject",
+          });
+          expect(settledRequestIds).toContain(projectBReqId);
+          yield* Deferred.succeed(projectAValidationRelease, undefined);
+          yield* Fiber.join(slowFiber);
+          expect(settledRequestIds).toContain(projectAReqId);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "releases per-project approval lock before settings persistence while rejecting overlapping in-flight folders",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-fsync-lock-" }),
+        );
+        const parentDir = pathSvc.join(tmpRoot, "shared-parent");
+        const childDir = pathSvc.join(parentDir, "nested");
+        const siblingDir = pathSvc.join(tmpRoot, "sibling-decline");
+        const closedDir = pathSvc.join(tmpRoot, "closed-during-fsync");
+        const rollbackFailDir = pathSvc.join(tmpRoot, "rollback-fail-during-fsync");
+        yield* fs.makeDirectory(childDir, { recursive: true });
+        yield* fs.makeDirectory(siblingDir, { recursive: true });
+        yield* fs.makeDirectory(closedDir, { recursive: true });
+        yield* fs.makeDirectory(rollbackFailDir, { recursive: true });
+
+        const threadId = ThreadId.make("thread-fsync-1");
+        const projectId = ProjectId.make("project-fsync-1");
+        const parentReqId = RuntimeRequestId.make("req:fsync-parent");
+        const identicalReqId = RuntimeRequestId.make("req:fsync-identical");
+        const overlapReqId = RuntimeRequestId.make("req:fsync-overlap");
+        const declineReqId = RuntimeRequestId.make("req:fsync-decline");
+        const closedReqId = RuntimeRequestId.make("req:fsync-closed");
+        const rollbackFailReqId = RuntimeRequestId.make("req:fsync-rollback-fail");
+        const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+        const pendingRequests = new Map<
+          RuntimeRequestId,
+          {
+            readonly request: OrchestrationV2RuntimeRequest;
+            readonly node: OrchestrationV2ExecutionNode;
+            readonly item: OrchestrationV2TurnItem;
+          }
+        >();
+        const addPendingFolder = (requestId: RuntimeRequestId, folderPath: string) => {
+          const nodeId = NodeId.make(`node:${requestId}`);
+          pendingRequests.set(requestId, {
+            request: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "container",
+              status: "pending",
+              responseCapability: { type: "server" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+            node: {
+              id: nodeId,
+              threadId,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "approval_request",
+              status: "waiting",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: requestId,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+            item: {
+              id: TurnItemId.make(`item:${requestId}`),
+              threadId,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              status: "waiting",
+              title: "Container folder",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "approval_request",
+              requestId,
+              requestKind: "container",
+              container: {
+                _tag: "folder",
+                path: folderPath,
+                requestedMode: "ro",
+                answers: ["allowRo", "allowProject", "decline"],
+              },
+            },
+          });
+        };
+        addPendingFolder(parentReqId, parentDir);
+        addPendingFolder(identicalReqId, parentDir);
+        addPendingFolder(overlapReqId, childDir);
+        addPendingFolder(declineReqId, siblingDir);
+        addPendingFolder(closedReqId, closedDir);
+        addPendingFolder(rollbackFailReqId, rollbackFailDir);
+
+        const settledRequestIds: Array<RuntimeRequestId> = [];
+        const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid) ?? {}),
+          getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid)?.request),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+        const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+          write: (input: {
+            readonly events: ReadonlyArray<unknown>;
+            readonly onlyIf?: Effect.Effect<boolean>;
+          }) =>
+            Effect.gen(function* () {
+              if (input.onlyIf !== undefined) {
+                const allowed = yield* input.onlyIf;
+                if (!allowed) return [];
+              }
+              for (const ev of input.events) {
+                const typed = ev as {
+                  readonly type?: string;
+                  readonly payload?: { readonly id?: RuntimeRequestId };
+                };
+                if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                  settledRequestIds.push(typed.payload.id);
+                  const cur = pendingRequests.get(typed.payload.id);
+                  if (cur !== undefined) {
+                    pendingRequests.set(typed.payload.id, {
+                      ...cur,
+                      request: { ...cur.request, status: "resolved", resolvedAt: now },
+                    });
+                  }
+                }
+              }
+              return input.events;
+            }),
+        } as unknown as EventSink.EventSinkV2["Service"]);
+        let nextEventSeq = 1;
+        const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+          allocate: {
+            event: () => Effect.sync(() => EventId.make(`evt:fsync:${nextEventSeq++}`)),
+          },
+        } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+
+        const persistStarted = yield* Deferred.make<void>();
+        const persistRelease = yield* Deferred.make<void>();
+        const closedPersistStarted = yield* Deferred.make<void>();
+        const closedPersistRelease = yield* Deferred.make<void>();
+        const rollbackPersistStarted = yield* Deferred.make<void>();
+        const rollbackPersistRelease = yield* Deferred.make<void>();
+        let persistCallCount = 0;
+        const gatedSettingsLayer = Layer.effect(
+          ServerSettings.ServerSettingsService,
+          Effect.gen(function* () {
+            const base = yield* ServerSettings.ServerSettingsService;
+            return ServerSettings.ServerSettingsService.of({
+              ...base,
+              updateContainerPolicy: (update, options) =>
+                Effect.gen(function* () {
+                  persistCallCount += 1;
+                  if (persistCallCount === 1) {
+                    yield* Deferred.succeed(persistStarted, undefined);
+                    yield* Deferred.await(persistRelease);
+                  } else if (persistCallCount === 2) {
+                    yield* Deferred.succeed(closedPersistStarted, undefined);
+                    yield* Deferred.await(closedPersistRelease);
+                  } else if (persistCallCount === 4) {
+                    yield* Deferred.succeed(rollbackPersistStarted, undefined);
+                    yield* Deferred.await(rollbackPersistRelease);
+                  } else if (persistCallCount === 5) {
+                    return yield* new ServerSettingsError({
+                      settingsPath: "containerPolicy",
+                      operation: "write-file",
+                    });
+                  }
+                  return yield* base.updateContainerPolicy(update, options);
+                }),
+            });
+          }),
+        ).pipe(Layer.provide(ServerSettings.layerTest()));
+
+        const { layer } = makeHarness({
+          settingsLayer: gatedSettingsLayer,
+          extraLayers: Layer.mergeAll(mockProjectionLayer, mockEventSinkLayer, mockIdLayer),
+        });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId,
+            projectRootPath: "/repo/fsync",
+            worktreePath: "/repo/wt-fsync",
+          });
+          yield* reconciler.ensureRunning(threadId);
+
+          // 1. Start allowProject on parentDir and pause inside updateContainerPolicy (fsync).
+          const persistFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId,
+              requestId: parentReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(persistStarted);
+
+          // 2. Same-project unrelated decline completes immediately without waiting on fsync.
+          yield* reconciler.answerApproval({
+            threadId,
+            requestId: declineReqId,
+            answer: "decline",
+          });
+          expect(settledRequestIds).toContain(declineReqId);
+
+          // 3. Same-project identical AND overlapping folders are rejected immediately against
+          // the in-flight reservation even though the lock was released before fsync.
+          const identicalExit = yield* Effect.exit(
+            reconciler.answerApproval({
+              threadId,
+              requestId: identicalReqId,
+              answer: "allowProject",
+            }),
+          );
+          expect(Exit.isFailure(identicalExit)).toBe(true);
+          if (Exit.isFailure(identicalExit)) {
+            expect(String(Cause.squash(identicalExit.cause))).toContain(
+              "overlaps pending shared folder",
+            );
+          }
+          expect(settledRequestIds).not.toContain(identicalReqId);
+
+          const overlapExit = yield* Effect.exit(
+            reconciler.answerApproval({
+              threadId,
+              requestId: overlapReqId,
+              answer: "allowRo",
+            }),
+          );
+          expect(Exit.isFailure(overlapExit)).toBe(true);
+          if (Exit.isFailure(overlapExit)) {
+            expect(String(Cause.squash(overlapExit.cause))).toContain(
+              "overlaps pending shared folder",
+            );
+          }
+          expect(settledRequestIds).not.toContain(overlapReqId);
+
+          // 4. Release fsync -> allowProject finishes and settles cleanly.
+          yield* Deferred.succeed(persistRelease, undefined);
+          yield* Fiber.join(persistFiber);
+          expect(settledRequestIds).toContain(parentReqId);
+          expect(
+            (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+          ).toEqual([{ path: parentDir, mode: "ro" }]);
+
+          // 5. If the approval request is closed externally while updateContainerPolicy is in
+          // flight, settlement fails and containerPolicy is compensated cleanly (no leaked grant).
+          const closedFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId,
+              requestId: closedReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(closedPersistStarted);
+          const closedEntry = pendingRequests.get(closedReqId)!;
+          pendingRequests.set(closedReqId, {
+            ...closedEntry,
+            request: { ...closedEntry.request, status: "resolved", resolvedAt: now },
+          });
+          yield* Deferred.succeed(closedPersistRelease, undefined);
+          const closedExit = yield* Effect.exit(Fiber.join(closedFiber));
+          expect(Exit.isFailure(closedExit)).toBe(true);
+          expect(settledRequestIds).not.toContain(closedReqId);
+          expect(
+            (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+          ).toEqual([{ path: parentDir, mode: "ro" }]);
+
+          // 6. If compensating rollback ALSO fails after settlement failure, surface the failure
+          // and recovery instruction explicitly instead of discarding it silently.
+          const rollbackFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId,
+              requestId: rollbackFailReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(rollbackPersistStarted);
+          const rollbackEntry = pendingRequests.get(rollbackFailReqId)!;
+          pendingRequests.set(rollbackFailReqId, {
+            ...rollbackEntry,
+            request: { ...rollbackEntry.request, status: "resolved", resolvedAt: now },
+          });
+          yield* Deferred.succeed(rollbackPersistRelease, undefined);
+          const rollbackExit = yield* Effect.exit(Fiber.join(rollbackFiber));
+          expect(Exit.isFailure(rollbackExit)).toBe(true);
+          if (Exit.isFailure(rollbackExit)) {
+            const msg = String(Cause.squash(rollbackExit.cause));
+            expect(msg).toContain("rollback also failed");
+            expect(msg).toContain("Settings");
+          }
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

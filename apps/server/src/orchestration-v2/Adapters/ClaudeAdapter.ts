@@ -16,6 +16,7 @@ import { ContainerConfinementError } from "@noli/contracts/containers";
 import * as ContainerClaudeLaunch from "../../containers/ContainerClaudeLaunch.ts";
 import { isInsideConfinedWorktree } from "../../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../../containers/ContainerStore.ts";
+import * as ContainerTarget from "../../containers/ContainerTarget.ts";
 import {
   CLAUDE_INGRESS_BUFFER,
   type ClaudeGeneration,
@@ -1938,6 +1939,15 @@ export const makeClaudeQueryRunner = (
     const containerStore = Option.getOrUndefined(
       yield* Effect.serviceOption(ContainerStore.ContainerStore),
     );
+    const containerTarget = Option.getOrUndefined(
+      yield* Effect.serviceOption(ContainerTarget.ContainerTarget),
+    );
+    const isNonHostThread = (threadId: ThreadId) =>
+      containerTarget !== undefined
+        ? containerTarget.resolveThread(threadId).pipe(Effect.map((r) => r.target !== "host"))
+        : containerStore !== undefined
+          ? containerStore.isConfinedThread(threadId)
+          : Effect.succeed(false);
     const state = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig.ServerConfig));
     const settings = Option.getOrUndefined(
       yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
@@ -2252,8 +2262,7 @@ export const makeClaudeQueryRunner = (
       };
       if (containerClaudeLaunch === undefined) {
         const confined =
-          (containerStore !== undefined &&
-            (yield* containerStore.isConfinedThread(input.threadId))) ||
+          (yield* isNonHostThread(input.threadId)) ||
           (sdkOptions.cwd !== undefined && isInsideConfinedWorktree(sdkOptions.cwd));
         if (confined) {
           return yield* queryRunnerError(
@@ -3140,8 +3149,7 @@ export const makeClaudeQueryRunner = (
       limit?: number,
     ) {
       if (
-        (containerStore !== undefined &&
-          (yield* containerStore.isConfinedThread(input.threadId))) ||
+        (yield* isNonHostThread(input.threadId)) ||
         (input.dir !== null && isInsideConfinedWorktree(input.dir))
       ) {
         return yield* queryRunnerError(
@@ -3228,8 +3236,7 @@ export const makeClaudeQueryRunner = (
         input: ClaudeAgentSdkSessionForkInput,
       ) {
         if (
-          (containerStore !== undefined &&
-            (yield* containerStore.isConfinedThread(input.threadId))) ||
+          (yield* isNonHostThread(input.threadId)) ||
           (input.options?.dir !== undefined && isInsideConfinedWorktree(input.options.dir))
         ) {
           return yield* queryRunnerError(

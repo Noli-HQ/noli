@@ -182,9 +182,21 @@
     "uses": 16
   },
   {
+    "file": "apps/server/src/ws.ts",
+    "symbol": "ContainerApprovalsWire",
+    "purpose": "Hide pending Container approvals and map container_boundary overrides for clients without the capability, on every shell, projection, item and stream",
+    "uses": 15
+  },
+  {
     "file": "apps/server/src/orchestration-v2/http.ts",
     "symbol": "DockerApprovalsWire",
     "purpose": "The same hiding on the HTTP thread snapshots",
+    "uses": 6
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/http.ts",
+    "symbol": "ContainerApprovalsWire",
+    "purpose": "Hide pending Container approvals on the HTTP thread snapshots for clients without the capability",
     "uses": 6
   },
   {
@@ -192,6 +204,17 @@
     "symbol": "DockerApprovalsWire",
     "purpose": "Hide pending Docker approvals from an older paired machine that relays a thread",
     "uses": 5
+  },
+  {
+    "file": "apps/server/src/peer/linkThreadHttp.ts",
+    "symbol": "ContainerApprovalsWire",
+    "purpose": "Hide pending Container approvals from an older paired machine that relays a thread",
+    "uses": 5
+  },
+  {
+    "file": "apps/server/src/peer/PeerThreadRelay.ts",
+    "symbol": "CONTAINER_APPROVALS_CAPABILITY",
+    "purpose": "Advertise Container approvals capability when relaying a thread from a paired peer"
   },
   {
     "file": "apps/server/src/ws.ts",
@@ -295,8 +318,8 @@
   },
   {
     "file": "apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts",
-    "symbol": "ContainerStore.ContainerStore, ContainerConfinementError",
-    "purpose": "Fail closed when a non-Claude driver attempts to open a session on a confined container thread in M1"
+    "symbol": "ContainerTarget.ContainerTarget, ContainerStore.ContainerStore, ContainerConfinementError",
+    "purpose": "Fail closed when a non-Claude driver attempts to open a session on a container or unknown-target thread"
   },
   {
     "file": "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
@@ -310,8 +333,8 @@
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
-    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch, ContainerStore.ContainerStore, isInsideConfinedWorktree",
-    "purpose": "Launch confined Claude Code threads through noli-container-broker exec-stdio with host-only credentials, fail closed if container launch is absent, keep refreshed tokens off container stdin, and disable host history workers on confined worktrees"
+    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch, ContainerTarget.ContainerTarget, isInsideConfinedWorktree",
+    "purpose": "Launch confined Claude Code threads through noli-container-broker exec-stdio with host-only credentials, fail closed if target is unknown or container launch is absent, keep refreshed tokens off container stdin, and disable host history workers on confined worktrees"
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/claudeFailureReason.ts",
@@ -319,13 +342,38 @@
     "purpose": "Classify ContainerEngineUnavailable as non-fallback so confined threads never silently fall back to host or burn retries"
   },
   {
-    "file": "apps/server/src/orchestration-v2/ResourceCleanupService.ts",
+    "file": "apps/server/src/orchestration-v2/EffectWorker.ts",
     "symbol": "ContainerReconciler.ContainerReconciler",
-    "purpose": "Archive, unarchive, and delete thread containers alongside thread lifecycle transitions"
+    "purpose": "Dispatch dedicated containers outbox lane effects (container.reconcile and container.cleanup) decoupled from Docker cleanup"
   },
   {
     "file": "apps/server/src/orchestration-v2/ThreadSettlementService.ts",
-    "symbol": "ContainerStore.ContainerStore, ContainerReconciler.ContainerReconciler",
-    "purpose": "Stop confined thread containers on settle and skip host settle scripts in M1"
+    "symbol": "ContainerTarget.ContainerTarget, ContainerReconciler.ContainerReconciler",
+    "purpose": "Stop confined thread containers on settle and skip host settle scripts"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "symbol": "ContainerReconciler.ContainerReconciler",
+    "purpose": "Enforce immutable executionTarget, launch_required gate, container lifecycle effects, and forced container deletion confirmation"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
+    "symbol": "ContainerReconciler.ContainerReconciler, ContainerStore.ContainerStore",
+    "purpose": "Fail-closed container launch validation, Phase 2 bindWorktree ordering, and empty-thread crash recovery"
+  },
+  {
+    "file": "apps/server/src/project/ProjectService.ts",
+    "symbol": "ContainerReconciler.ContainerReconciler",
+    "purpose": "Validate project forced-delete confirmations, revalidate children under lock, and prune containerPolicy.projects on delete"
+  },
+  {
+    "file": "apps/server/src/docker/DockerInventory.ts",
+    "symbol": "ContainerStore.ContainerStore",
+    "purpose": "Hide container runtime resources from agent-facing Docker inventory (F7)"
+  },
+  {
+    "file": "apps/server/src/docker/DockerProxy.ts",
+    "symbol": "ContainerStore.ContainerStore",
+    "purpose": "Refuse agent-facing Docker API access and events for container runtime resources (F7)"
   }
 ]
