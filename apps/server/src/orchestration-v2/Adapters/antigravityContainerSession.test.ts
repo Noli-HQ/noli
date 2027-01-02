@@ -167,12 +167,15 @@ describe("a container's Antigravity session", () => {
         message: { text: "Go.", attachments: [] },
         runtimePolicy: HOST_POLICY,
       };
+      const { runtimePolicy: _policy, ...withoutPolicy } = input;
       for (const name of names) {
         calls.length = 0;
-        yield* session[name]!(input as never);
+        const carriesPolicy = !["rollbackThread", "readThreadSnapshot", "steerTurn"].includes(name);
+        yield* session[name]!((carriesPolicy ? input : withoutPolicy) as never);
         const carriesMessage = ["startTurn", "compactThread", "steerTurn"].includes(name);
         expect(calls).toEqual(["bind", ...(carriesMessage ? ["stage"] : []), name]);
       }
+      expect(policies).toHaveLength(5);
       expect(JSON.stringify(policies)).not.toContain("/host/");
 
       stagingFails = true;
@@ -180,7 +183,7 @@ describe("a container's Antigravity session", () => {
       const failures = yield* Effect.all([
         Effect.flip(session.startTurn(input as never)),
         Effect.flip(session.compactThread!(input as never)),
-        Effect.flip(session.steerTurn(input as never)),
+        Effect.flip(session.steerTurn(withoutPolicy as never)),
       ]);
       expect(failures.map((failure) => failure._tag)).toEqual([
         "ProviderAdapterTurnStartError",
