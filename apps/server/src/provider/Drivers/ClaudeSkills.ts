@@ -14,6 +14,7 @@ import { parseCliArgs, tokenizeCliArgs } from "@noli/shared/cliArgs";
 import { fromLenientJson } from "@noli/shared/schemaJson";
 import { SKILL_MENTION_PATTERN } from "@noli/shared/composerInlineTokens";
 
+import * as ConfinedWorkspaces from "../../containers/ConfinedWorkspaces.ts";
 import { claudeAccountConfigPath, readClaudeOauthAccount } from "../claudeResetCredits.ts";
 import { parseGitfileTarget } from "../../project/worktreeContainer.ts";
 import { quoteColonPlainScalars, quoteSpecialValues } from "./skillFrontmatter.ts";
@@ -281,12 +282,23 @@ function parseSkillOverride(value: typeof SkillOverrideValue.Type): SkillOverrid
   }
 }
 
+/** Redirects a confined container worktree cwd to its safe host project root (never the worktree). */
+const resolveSafeClaudeHostCwd = Effect.fnUntraced(function* (cwd: string | undefined) {
+  if (cwd === undefined) return undefined;
+  const confined = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
+  if (confined === null) return cwd;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+  if (Option.isNone(confinedWorkspaces)) return undefined;
+  return (yield* confinedWorkspaces.value.hostProjectRootFor(cwd)) ?? undefined;
+});
+
 const readSkillSettings = Effect.fn("readSkillSettings")(function* (
   configDirPath: string,
-  cwd: string | undefined,
+  rawCwd: string | undefined,
   environment: NodeJS.ProcessEnv,
   launchArgs: string,
 ) {
+  const cwd = yield* resolveSafeClaudeHostCwd(rawCwd);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
@@ -1005,10 +1017,16 @@ export const readClaudeLaunchArgSettings = Effect.fn("ClaudeAdapter.readLaunchAr
         Effect.mapError((cause) => new ClaudeSettingsLaunchArgError({ cause })),
       )) as ClaudeSdkSettings;
     }
+    const safeCwd = yield* resolveSafeClaudeHostCwd(input.cwd ?? undefined);
     const filePath = input.path.resolve(
-      input.cwd ?? ".",
+      safeCwd ?? ".",
       expandHomePath(trimmed, yield* HostProcess.HomeDirectory),
     );
+    if (
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(filePath))) !== null
+    ) {
+      return undefined;
+    }
     return (yield* input.fileSystem.readFileString(filePath).pipe(
       Effect.flatMap(decodeClaudeLaunchArgSettings),
       Effect.mapError((cause) => new ClaudeSettingsLaunchArgError({ path: filePath, cause })),
@@ -1040,9 +1058,10 @@ export function claudeLaunchArgPluginDirectories(launchArgs?: string): ReadonlyA
 /** First name wins: managed skills, then user skills, then project skills. */
 export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* (
   config: Pick<ClaudeRuntimeSettings, "homePath"> & Partial<Pick<ClaudeSettings, "launchArgs">>,
-  cwd?: string,
+  rawCwd?: string,
   environment?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
+  const cwd = yield* resolveSafeClaudeHostCwd(rawCwd);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const env = environment ?? process.env;

@@ -17,6 +17,7 @@ import { startFailureReason } from "../orchestration-v2/ProviderTurnStartService
 import {
   applyContainerClaudeEnvUpdate,
   buildContainerClaudeEnv,
+  filterContainerMcpServers,
   mergeSafeContainerClaudeEnv,
 } from "./ContainerClaudeLaunch.ts";
 import {
@@ -24,6 +25,7 @@ import {
   assertMcpToolAllowedForConfinement,
   assertPeerSupportsConfinement,
   CONTAINER_M1_ALLOWED_MCP_TOOLS,
+  CONTAINER_ONLY_MCP_TOOLS,
   isMcpToolAllowedForConfinement,
   resolveMonotonicExecutionTarget,
 } from "./ContainerConfinementPolicy.ts";
@@ -74,10 +76,52 @@ describe("ContainerConfinementPolicy", () => {
     }),
   );
 
-  it("permits only the explicit M1 read and self-thread allowlist", () => {
+  it("permits only the explicit read, self-thread, and container-request allowlist and hides container-only tools from Host", () => {
     for (const allowed of CONTAINER_M1_ALLOWED_MCP_TOOLS) {
       expect(isMcpToolAllowedForConfinement("container", allowed)).toBe(true);
     }
+    for (const containerOnly of CONTAINER_ONLY_MCP_TOOLS) {
+      expect(isMcpToolAllowedForConfinement("container", containerOnly)).toBe(true);
+      expect(isMcpToolAllowedForConfinement(undefined, containerOnly)).toBe(false);
+    }
+  });
+
+  it("omits secret-bearing stdio and auth/loopback HTTP MCP servers into omitted while rewriting noli-code", () => {
+    const filtered = filterContainerMcpServers(
+      {
+        "noli-code": { type: "http", url: "http://127.0.0.1:4123/mcp" },
+        "safe-stdio": { command: "npx", args: ["-y", "docs-mcp"], env: { LOG_LEVEL: "info" } },
+        "secret-env-stdio": {
+          command: "node",
+          args: ["srv.js"],
+          env: { GITHUB_TOKEN: "test-placeholder-token" },
+        },
+        "host-var-stdio": { command: "node", args: ["srv.js"], env: { REGION: "${AWS_REGION}" } },
+        "auth-http": {
+          type: "http",
+          url: "https://mcp.example.com",
+          headers: { Authorization: "Bearer secret" },
+        },
+        "loopback-http": { type: "http", url: "http://127.0.0.1:9999/mcp" },
+        "safe-http": { type: "http", url: "https://public.example.com/mcp" },
+      },
+      { noliServerName: "noli-code", mcpServerUrl: "http://127.0.0.1:18081/mcp" },
+    );
+    expect(Object.keys(filtered.servers).toSorted()).toEqual([
+      "noli-code",
+      "safe-http",
+      "safe-stdio",
+    ]);
+    expect(filtered.servers["noli-code"]).toEqual({
+      type: "http",
+      url: "http://127.0.0.1:18081/mcp",
+    });
+    expect(filtered.omitted.map((item) => item.name).toSorted()).toEqual([
+      "auth-http",
+      "host-var-stdio",
+      "loopback-http",
+      "secret-env-stdio",
+    ]);
   });
 
   it.effect(

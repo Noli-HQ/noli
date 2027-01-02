@@ -65,6 +65,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerInspector from "../containers/ContainerInspector.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -1446,6 +1449,45 @@ export const layer = Layer.effect(
             : null;
       const cwd = worktreePath ?? root;
       if (cwd === undefined) return "Could not find the project folder for the gate script.";
+      // Server v2 §7.3: a gate script whose thread is confined runs inside the container (Class R);
+      // one for a new thread runs on the host from the project root.
+      const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+      const containerInspector = yield* Effect.serviceOption(ContainerInspector.ContainerInspector);
+      if (task.threadId !== null) {
+        const threadId = ThreadId.make(task.threadId);
+        const target = Option.isSome(containerTarget)
+          ? yield* containerTarget.value.resolveThread(threadId)
+          : (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) !== null
+            ? ({ target: "unknown", reason: "container_target_unavailable" } as const)
+            : ({ target: "host" } as const);
+        if (target.target === "unknown") {
+          return `Gate script refused: container target state is unknown (${target.reason}).`;
+        }
+        if (target.target === "container") {
+          if (Option.isNone(containerInspector)) {
+            return "Gate script could not run: container executor is unavailable.";
+          }
+          const execResult = yield* containerInspector.value
+            .execCommand({
+              threadId: target.ownerThreadId,
+              executionClass: "R",
+              workingDir: "/workspace",
+              cmd: ["/bin/sh", "-c", script],
+              timeoutMs: 60_000,
+              maxOutputBytes: 4096,
+            })
+            .pipe(Effect.result);
+          if (Result.isFailure(execResult)) {
+            return `Gate script could not run in container: ${execResult.failure.message}`;
+          }
+          return execResult.success.exitCode === 0 ? "passed" : "skipped";
+        }
+      }
+      const hostCwd =
+        (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) !== null
+          ? root
+          : cwd;
+      if (hostCwd === undefined) return "Could not find the project folder for the gate script.";
       const shell = (yield* HostProcess.isWindows) ? "cmd.exe" : "/bin/sh";
       const runIn = (folder: string) =>
         processRunner.value.run({
@@ -1458,11 +1500,11 @@ export const layer = Layer.effect(
           maxOutputBytes: 4096,
           outputMode: "truncate",
         });
-      const result = yield* runIn(cwd).pipe(
+      const result = yield* runIn(hostCwd).pipe(
         // Storage cleanup removes a thread's worktree but keeps its path; only the run recreates it.
         Effect.catchTags({
           ProcessSpawnError: (error) =>
-            thread !== null && root !== undefined && root !== cwd
+            thread !== null && root !== undefined && root !== hostCwd
               ? runIn(root)
               : Effect.fail(error),
         }),

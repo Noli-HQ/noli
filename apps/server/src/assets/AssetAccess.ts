@@ -46,6 +46,8 @@ import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@noli/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
@@ -226,6 +228,10 @@ export type ResolvedAsset =
       readonly kind: "bytes";
       readonly bytes: Uint8Array;
       readonly mimeType: string;
+      readonly path?: string;
+      readonly download?: boolean;
+      readonly fileName?: string;
+      readonly renderIntent?: "mcp-app" | "file-preview";
     }
   | {
       readonly kind: "source-control-media";
@@ -406,6 +412,36 @@ const resolveCanonicalWorkspaceFileForRequest = (input: {
     Effect.orElseSucceed(() => null),
   );
 
+const resolveConfinedContext = Effect.fnUntraced(function* (targetPath: string) {
+  const fast = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(targetPath));
+  if (fast === null) return { kind: "host" as const };
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+  const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
+  if (Option.isNone(confinedWorkspaces) || Option.isNone(containerFiles)) {
+    return { kind: "unknown" as const };
+  }
+  const resolved = yield* confinedWorkspaces.value.resolvePath(targetPath);
+  if (resolved.kind !== "container") return { kind: "unknown" as const };
+  return {
+    kind: "container" as const,
+    resolved,
+    files: containerFiles.value,
+  };
+});
+
+const readContainerImageDimensions = Effect.fnUntraced(function* (
+  files: ContainerFiles.ContainerFiles["Service"],
+  threadId: ThreadId,
+  relativePath: string,
+  extname: string,
+) {
+  if (!HEADER_IMAGE_EXTENSIONS.has(extname.toLowerCase())) return null;
+  const chunk = yield* files.workspace
+    .readChunk({ threadId, relativePath, offset: 0, maxBytes: 64 * 1024 })
+    .pipe(Effect.orElseSucceed(() => null));
+  return chunk ? readImageDimensions(chunk.data) : null;
+});
+
 const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMediaFileAsset")(
   function* (input: {
     readonly requestedPath: string;
@@ -415,11 +451,67 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
     readonly expiresAt: number;
   }) {
     const path = yield* Path.Path;
+    const requestedPath = path.resolve(input.requestedPath);
+    const confined = yield* resolveConfinedContext(requestedPath);
+    if (confined.kind === "unknown") {
+      return yield* new AssetWorkspaceAssetNotFoundError({
+        resource: input.resource,
+        checkedPath: input.requestedPath,
+      });
+    }
+    if (confined.kind === "container") {
+      const relativePath = confined.resolved.relativePath;
+      if (relativePath === "" || relativePath === ".") {
+        return yield* new AssetWorkspaceAssetNotFoundError({
+          resource: input.resource,
+          checkedPath: input.requestedPath,
+        });
+      }
+      const download =
+        (input.resource._tag === "media-file" || input.resource._tag === "draft-workspace-file") &&
+        input.resource.disposition === "attachment";
+      if (!download && hostPreviewMimeTypeFromExtension(path.extname(relativePath)) === null) {
+        return yield* new AssetPreviewTypeValidationError({ resource: input.resource });
+      }
+      const stat = yield* confined.files.workspace
+        .stat(confined.resolved.threadId, relativePath)
+        .pipe(
+          Effect.mapError(
+            (cause) => new AssetWorkspaceAssetInspectionError({ resource: input.resource, cause }),
+          ),
+        );
+      if (!stat.exists || stat.kind !== "file") {
+        return yield* new AssetWorkspaceAssetNotFoundError({
+          resource: input.resource,
+          checkedPath: input.requestedPath,
+        });
+      }
+      const imageDimensions = yield* readContainerImageDimensions(
+        confined.files,
+        confined.resolved.threadId,
+        relativePath,
+        path.extname(relativePath),
+      );
+      const canonicalFile = path.join(confined.resolved.worktreeRoot, relativePath);
+      return {
+        claims: {
+          version: 1 as const,
+          kind: "media-file-exact" as const,
+          filePath: canonicalFile,
+          ...(download ? { download: true } : {}),
+          device: String(stat.dev ?? 0),
+          inode: String(stat.ino ?? 0),
+          expiresAt: input.expiresAt,
+        },
+        fileName: path.basename(relativePath),
+        fileRevision: `${stat.dev ?? 0}:${stat.ino ?? 0}:${stat.size ?? 0}:${stat.mtimeMs ?? 0}`,
+        imageDimensions,
+      };
+    }
     // Resolving a network path makes Windows sign in to its host with the
     // user's NTLM credentials, so only the thread's own project may be on a share.
     // Windows reads a `\\?\` path as written, `..` included, so the lookup gets
     // the resolved path this check approved.
-    const requestedPath = path.resolve(input.requestedPath);
     if (
       isNetworkPath(input.requestedPath) &&
       (input.workspaceRoot === undefined ||
@@ -527,6 +619,74 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
       return yield* new AssetPreviewTypeValidationError({
         resource: input.resource,
       });
+    }
+    const confined = yield* resolveConfinedContext(input.workspaceRoot);
+    if (confined.kind === "unknown") {
+      return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+    }
+    if (confined.kind === "container") {
+      const stat = yield* confined.files.workspace
+        .stat(confined.resolved.threadId, resolved.relativePath)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new AssetWorkspaceAssetInspectionError({
+                resource: input.resource,
+                cause,
+              }),
+          ),
+        );
+      if (!stat.exists || stat.kind !== "file") {
+        return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+      }
+      if (isDraftMedia) {
+        return yield* finalizeAbsoluteMediaFileAsset({
+          ...input,
+          requestedPath: path.join(confined.resolved.worktreeRoot, resolved.relativePath),
+        });
+      }
+      const imageDimensions = yield* readContainerImageDimensions(
+        confined.files,
+        confined.resolved.threadId,
+        resolved.relativePath,
+        path.extname(resolved.relativePath),
+      );
+      if (!/\.html?$/i.test(resolved.relativePath)) {
+        return {
+          claims: {
+            version: 1 as const,
+            kind: "workspace-file-exact" as const,
+            workspaceRoot: confined.resolved.worktreeRoot,
+            relativePath: resolved.relativePath,
+            expiresAt: input.expiresAt,
+          },
+          fileName: path.basename(resolved.relativePath),
+          imageDimensions,
+          fileRevision: undefined,
+        };
+      }
+      const revisions = yield* WorkspacePreviewRevisions.WorkspacePreviewRevisions;
+      const lastSlash = resolved.relativePath.lastIndexOf("/");
+      const baseRelativePath =
+        lastSlash < 0 ? "." : lastSlash === 0 ? "/" : resolved.relativePath.slice(0, lastSlash);
+      const entryFileName =
+        lastSlash < 0 ? resolved.relativePath : resolved.relativePath.slice(lastSlash + 1);
+      return {
+        claims: {
+          version: 1 as const,
+          kind: "workspace-file" as const,
+          workspaceRoot: confined.resolved.worktreeRoot,
+          baseRelativePath,
+          entryFileName,
+          expiresAt: input.expiresAt,
+        },
+        fileName: entryFileName,
+        imageDimensions,
+        fileRevision: yield* revisions.revision({
+          workspaceRoot: confined.resolved.worktreeRoot,
+          entryRelativePath: resolved.relativePath,
+        }),
+      };
     }
     const canonicalFile = yield* resolveCanonicalWorkspaceFile({
       workspaceRoot: input.workspaceRoot,
@@ -786,7 +946,24 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       break;
     }
     case "project-favicon": {
-      const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(input.resource.cwd).pipe(
+      const confinedFavicon = yield* resolveConfinedContext(input.resource.cwd);
+      if (confinedFavicon.kind === "unknown") {
+        return yield* new AssetWorkspaceResolutionError({
+          resource: input.resource,
+          cause: new Error("Confined container workspace could not be resolved to a project root."),
+        });
+      }
+      const faviconCwd =
+        confinedFavicon.kind === "container"
+          ? confinedFavicon.resolved.record.projectRootPath
+          : input.resource.cwd;
+      if (faviconCwd === null) {
+        return yield* new AssetWorkspaceResolutionError({
+          resource: input.resource,
+          cause: new Error("Confined container workspace has no host project root."),
+        });
+      }
+      const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(faviconCwd).pipe(
         Effect.mapError(
           (cause) =>
             new AssetWorkspaceRootNormalizationError({
@@ -1060,6 +1237,13 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   if (claims.kind === "project-favicon") {
     if (claims.relativePath === null) return null;
+    if (
+      (yield* Effect.promise(() =>
+        ConfinedWorkspaces.matchConfinedPathAsync(claims.workspaceRoot),
+      )) !== null
+    ) {
+      return null;
+    }
     const faviconPath = yield* resolveCanonicalWorkspaceFileForRequest({
       workspaceRoot: claims.workspaceRoot,
       relativePath: claims.relativePath,
@@ -1068,6 +1252,12 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   }
 
   if (claims.kind === "project-favicon-external") {
+    if (
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(claims.filePath))) !==
+      null
+    ) {
+      return null;
+    }
     const faviconPath = yield* resolveCanonicalFile(claims.filePath).pipe(
       Effect.tapError((cause) =>
         Effect.logError("Failed to resolve canonical asset path.", {
@@ -1128,6 +1318,36 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   const path = yield* Path.Path;
   if (claims.kind === "media-file-exact") {
     if (decodedPath !== path.basename(claims.filePath)) return null;
+    const confinedMedia = yield* resolveConfinedContext(claims.filePath);
+    if (confinedMedia.kind === "unknown") return null;
+    if (confinedMedia.kind === "container") {
+      const mimeType = claims.download
+        ? "application/octet-stream"
+        : hostPreviewMimeTypeFromExtension(path.extname(confinedMedia.resolved.relativePath));
+      if (!mimeType) return null;
+      const read = yield* confinedMedia.files.workspace
+        .readAllBounded({
+          threadId: confinedMedia.resolved.threadId,
+          relativePath: confinedMedia.resolved.relativePath,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      if (read === null) return null;
+      if (
+        String(read.stat.dev ?? 0) !== claims.device ||
+        String(read.stat.ino ?? 0) !== claims.inode
+      ) {
+        return null;
+      }
+      return {
+        kind: "bytes",
+        bytes: read.data,
+        mimeType,
+        path: confinedMedia.resolved.relativePath,
+        ...(claims.download
+          ? { download: true, fileName: path.basename(confinedMedia.resolved.relativePath) }
+          : {}),
+      } satisfies ResolvedAsset;
+    }
     const canonicalFile = yield* resolveCanonicalFile(claims.filePath).pipe(
       Effect.tapError((cause) =>
         Effect.logError("Failed to resolve canonical media path.", {
@@ -1160,6 +1380,27 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   }
   if (claims.kind === "workspace-file-exact") {
     if (decodedPath !== path.basename(claims.relativePath)) return null;
+    const confinedExact = yield* resolveConfinedContext(claims.workspaceRoot);
+    if (confinedExact.kind === "unknown") return null;
+    if (confinedExact.kind === "container") {
+      if (!isWorkspacePreviewEntryPath(claims.relativePath)) return null;
+      const read = yield* confinedExact.files.workspace
+        .readAllBounded({
+          threadId: confinedExact.resolved.threadId,
+          relativePath: claims.relativePath,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      if (read === null) return null;
+      const mimeType =
+        hostPreviewMimeTypeFromExtension(path.extname(claims.relativePath)) ??
+        "application/octet-stream";
+      return {
+        kind: "bytes",
+        bytes: read.data,
+        mimeType,
+        path: claims.relativePath,
+      } satisfies ResolvedAsset;
+    }
     const exactWorkspaceFile = yield* resolveCanonicalWorkspaceFileForRequest({
       workspaceRoot: claims.workspaceRoot,
       relativePath: claims.relativePath,
@@ -1185,6 +1426,27 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       },
       joinedRelativePath,
     );
+  }
+  const confinedPreview = yield* resolveConfinedContext(claims.workspaceRoot);
+  if (confinedPreview.kind === "unknown") return null;
+  if (confinedPreview.kind === "container") {
+    const read = yield* confinedPreview.files.workspace
+      .readAllBounded({
+        threadId: confinedPreview.resolved.threadId,
+        relativePath: joinedRelativePath,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (read === null) return null;
+    const mimeType =
+      hostPreviewMimeTypeFromExtension(path.extname(joinedRelativePath)) ??
+      "application/octet-stream";
+    return {
+      kind: "bytes",
+      bytes: read.data,
+      mimeType,
+      path: joinedRelativePath,
+      renderIntent: "file-preview",
+    } satisfies ResolvedAsset;
   }
   const workspaceFile = yield* resolveCanonicalWorkspaceFileForRequest({
     workspaceRoot: claims.workspaceRoot,

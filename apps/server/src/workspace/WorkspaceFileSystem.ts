@@ -30,6 +30,8 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerFiles from "../containers/ContainerFiles.ts";
 import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
@@ -278,6 +280,23 @@ export const make = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+  const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
+
+  const resolveConfinedPath = Effect.fnUntraced(function* (targetPath: string) {
+    const fast = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(targetPath));
+    if (fast === null) return { kind: "host" as const };
+    if (Option.isNone(confinedWorkspaces) || Option.isNone(containerFiles)) {
+      return { kind: "unknown" as const };
+    }
+    const resolved = yield* confinedWorkspaces.value.resolvePath(targetPath);
+    if (resolved.kind !== "container") return { kind: "unknown" as const };
+    return {
+      kind: "container" as const,
+      resolved,
+      files: containerFiles.value,
+    };
+  });
 
   const toHostPath = (requestedPath: string) =>
     toHostDrivePath(requestedPath).pipe(
@@ -302,13 +321,23 @@ export const make = Effect.gen(function* () {
     );
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
-    // Confined container worktrees are also skipped on the host in M1 (M2 routes via noli-bridge).
-    if (
-      !path.isAbsolute(expandedPath) ||
-      isNetworkPath(expandedPath) ||
-      isInsideConfinedWorktree(expandedPath)
-    ) {
+    if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) {
       return null;
+    }
+    const confined = yield* resolveConfinedPath(expandedPath);
+    if (confined.kind === "unknown") return null;
+    if (confined.kind === "container") {
+      const rel = confined.resolved.relativePath || ".";
+      const stat = yield* confined.files.workspace
+        .stat(confined.resolved.threadId, rel)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (stat === null || !stat.exists) return null;
+      if (stat.kind === "directory") return { kind: "directory" } as const;
+      if (stat.kind !== "file") return { kind: "other" } as const;
+      return {
+        kind: "file",
+        byteLength: stat.size ?? 0,
+      } satisfies FilesystemEntryMetadata;
     }
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
@@ -666,15 +695,144 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
-    "WorkspaceFileSystem.readFile",
-  )(function* (input) {
-    // Host workspace file reads are disabled for confined container worktrees in M1.
-    if (isInsideConfinedWorktree(input.cwd)) {
+  const readConfinedFile = Effect.fn("WorkspaceFileSystem.readConfinedFile")(function* (
+    input: ProjectReadFileInput,
+    threadId: ConfinedWorkspaces.ResolvedConfinedPath extends infer _
+      ? Parameters<ContainerFiles.ContainerWorkspaceFilesCapability["readChunk"]>[0]["threadId"]
+      : never,
+    files: ContainerFiles.ContainerFiles["Service"],
+    relativePath: string,
+  ): Effect.fn.Return<
+    ProjectReadFileResult,
+    WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
+  > {
+    const cleanRel = ContainerFiles.normalizeContainerRelPath(relativePath);
+    if (cleanRel === null || cleanRel === ".") {
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
       });
+    }
+    const chunk = yield* files.workspace
+      .readChunk({
+        threadId,
+        relativePath: cleanRel,
+        offset: 0,
+        maxBytes: PROJECT_READ_FILE_MAX_BYTES,
+      })
+      .pipe(
+        Effect.catchTags({
+          ContainerFileError: (
+            error,
+          ): Effect.Effect<
+            ContainerFiles.ContainerFileChunk | null,
+            WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
+          > => {
+            if (error.code === "not_found" && input.allowMissing === true) {
+              return Effect.succeed(null);
+            }
+            if (error.code === "not_regular_file") {
+              return Effect.fail(
+                new WorkspacePathNotFileError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                  resolvedPath: path.join(input.cwd, cleanRel),
+                }),
+              );
+            }
+            if (error.code === "invalid_path" || error.code === "symlink_rejected") {
+              return Effect.fail(
+                new WorkspacePaths.WorkspacePathOutsideRootError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                }),
+              );
+            }
+            return Effect.fail(
+              new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: path.join(input.cwd, cleanRel),
+                operationPath: path.join(input.cwd, cleanRel),
+                operation: "read",
+                cause: error,
+              }),
+            );
+          },
+        }),
+      );
+    if (chunk === null) {
+      return {
+        relativePath: cleanRel,
+        contents: "",
+        byteLength: 0,
+        truncated: false,
+        exists: false,
+        readOnly: true,
+      };
+    }
+    const truncated = chunk.totalSize > PROJECT_READ_FILE_MAX_BYTES || !chunk.eof;
+    const base64 = input.encoding === "base64";
+    const binaryFileError = () =>
+      new WorkspaceBinaryFileError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: path.join(input.cwd, cleanRel),
+      });
+    if (!base64 && chunk.data.includes(0)) return yield* binaryFileError();
+    const contents = yield* Effect.try({
+      try: () =>
+        base64
+          ? chunk.data.toString("base64")
+          : new TextDecoder("utf-8", { fatal: true }).decode(chunk.data, { stream: truncated }),
+      catch: binaryFileError,
+    });
+    return {
+      relativePath: cleanRel,
+      contents,
+      byteLength: truncated ? chunk.totalSize : chunk.data.byteLength,
+      truncated,
+      readOnly: true,
+    };
+  });
+
+  const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
+    "WorkspaceFileSystem.readFile",
+  )(function* (input) {
+    const confinedCwd = yield* resolveConfinedPath(input.cwd);
+    if (confinedCwd.kind === "unknown") {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
+    if (confinedCwd.kind === "container") {
+      const requested = path.isAbsolute(input.relativePath)
+        ? path.relative(confinedCwd.resolved.worktreeRoot, input.relativePath)
+        : input.relativePath;
+      return yield* readConfinedFile(
+        input,
+        confinedCwd.resolved.threadId,
+        confinedCwd.files,
+        requested.replaceAll(path.sep, "/"),
+      );
+    }
+    if (path.isAbsolute(input.relativePath)) {
+      const confinedTarget = yield* resolveConfinedPath(input.relativePath);
+      if (confinedTarget.kind === "unknown") {
+        return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+        });
+      }
+      if (confinedTarget.kind === "container") {
+        return yield* readConfinedFile(
+          input,
+          confinedTarget.resolved.threadId,
+          confinedTarget.files,
+          confinedTarget.resolved.relativePath,
+        );
+      }
     }
     const target = yield* resolveReadTarget(input);
     if (target.realTargetPath !== null && isInsideConfinedWorktree(target.realTargetPath)) {
@@ -864,19 +1022,34 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
-    // Host workspace file writes are disabled for confined container worktrees in M1.
-    if (isInsideConfinedWorktree(input.cwd)) {
-      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+    // Saving from the Files panel is read-only for confined container worktrees in M2.
+    const confinedWrite = yield* resolveConfinedPath(input.cwd);
+    if (confinedWrite.kind !== "host") {
+      return yield* new WorkspaceFileSystemOperationError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
+        resolvedPath: path.resolve(input.cwd, input.relativePath),
+        operationPath: path.resolve(input.cwd, input.relativePath),
+        operation: "write-file",
+        cause: new ContainerFiles.ContainerFileError({
+          code: "container_read_only",
+          detail: `Saving container workspace file "${input.relativePath}" is read-only in M2.`,
+        }),
       });
     }
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     if (isInsideConfinedWorktree(target.realTargetPath)) {
-      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+      return yield* new WorkspaceFileSystemOperationError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
+        resolvedPath: target.realTargetPath,
+        operationPath: target.realTargetPath,
+        operation: "write-file",
+        cause: new ContainerFiles.ContainerFileError({
+          code: "container_read_only",
+          detail: `Saving container workspace file "${input.relativePath}" is read-only in M2.`,
+        }),
       });
     }
     const save = writeLocks.withLock(target.realTargetPath, saveTarget(input, target));

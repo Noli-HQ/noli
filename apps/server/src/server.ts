@@ -336,7 +336,9 @@ const layerResourceDiagnostics = Layer.mergeAll(
 // NodeServices and NodeHttpServer each output Node's own spawner and file system, so each is
 // followed by these.
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
-const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
+const layerFileSystem = NoliServerLayers.layerContainerGuardedFileSystem.pipe(
+  Layer.provide(AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer))),
+);
 
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
@@ -850,6 +852,9 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   NoliServerLayers.provideFleetAndMesh,
   Layer.provideMerge(layerAuth),
   Layer.provideMerge(Layer.merge(AssetSigner.layer, WorkspacePreviewRevisions.layer)),
+  // Provide the single memoized container layer below VCS, Terminal, Workspace, Assets, and
+  // Hydration (and above ForgeGitCredentials so ContainerGitCredentials inherits host helpers).
+  Layer.provideMerge(layerContainers),
   NoliServerLayers.provideAccountsAndForge(Layer.merge(layerServerSettings, layerPersistence)),
   Layer.provideMerge(ServerSecretStore.layer),
   NoliServerLayers.provideManagedToolStore,

@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import * as ConfinedWorkspaces from "../../containers/ConfinedWorkspaces.ts";
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
@@ -1385,9 +1386,23 @@ const make = Effect.gen(function* () {
   });
 
   const canPack: HandoffGit["Service"]["canPack"] = (cwd) =>
-    ok(cwd, ["rev-parse", "--verify", "HEAD"]).pipe(Effect.orElseSucceed(() => false));
+    Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd)).pipe(
+      Effect.flatMap((confined) =>
+        confined !== null
+          ? Effect.succeed(false)
+          : ok(cwd, ["rev-parse", "--verify", "HEAD"]).pipe(Effect.orElseSucceed(() => false)),
+      ),
+    );
 
   const pack: HandoffGit["Service"]["pack"] = Effect.fn("HandoffGit.pack")(function* (input) {
+    if (
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(input.cwd))) !== null
+    ) {
+      return yield* new HandoffGitStepError({
+        step: "pack",
+        detail: "Handoff from a confined container worktree is not supported.",
+      });
+    }
     if (!(yield* canPack(input.cwd))) {
       return yield* new HandoffNotARepositoryError({ cwd: input.cwd });
     }
@@ -1602,8 +1617,10 @@ const make = Effect.gen(function* () {
 
   const resolveDestinationSubmoduleMode = Effect.fn("HandoffGit.resolveDestinationSubmoduleMode")(
     function* (repoRoot: string, savedSetting: WorktreeSubmodules | null | undefined) {
+      const confined =
+        (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(repoRoot))) !== null;
       const projectFile =
-        savedSetting != null
+        savedSetting != null || confined
           ? null
           : // Read repoRoot's own HEAD so incoming bundle content cannot override destination policy.
             yield* git(repoRoot, ["show", `HEAD:${NOLI_PROJECT_FILE_NAME}`], {

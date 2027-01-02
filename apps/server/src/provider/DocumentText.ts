@@ -15,6 +15,7 @@ import * as HostProcess from "@noli/shared/HostProcess";
 import { extractedTextPath, hasVersionedText } from "../attachmentPaths.ts";
 import { attachmentFileExtension, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import { matchConfinedPathAsync } from "../containers/ConfinedWorkspaces.ts";
 
 class DocumentTextError extends Schema.TaggedError<DocumentTextError>()("DocumentTextError", {
   operation: Schema.Literal("extract"),
@@ -143,6 +144,7 @@ const make = Effect.gen(function* () {
   const ensure = Effect.fn("DocumentText.ensure")(
     function* (path: string) {
       if (!hasVersionedText(attachmentFileExtension(path))) return;
+      if ((yield* Effect.promise(() => matchConfinedPathAsync(path))) !== null) return;
       const sidecar = extractedTextPath(path);
       if (yield* fs.exists(sidecar)) return sidecar;
       return yield* Cache.get(extracting, path);

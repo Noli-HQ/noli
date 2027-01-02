@@ -68,6 +68,7 @@ import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirectory.ts";
+import { isInsideConfinedWorktreeAsync } from "./containers/ContainerSpawnGuard.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
@@ -458,6 +459,10 @@ const make = Effect.gen(function* () {
       /** Measure only these folders inside the worktree. They must not hold any repository. */
       folders?: ReadonlyArray<string>,
     ) {
+      // Server v2 §4.4: skip confined container worktrees before any host filesystem or Git probe.
+      if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(worktreePath))) {
+        return { bytes: null, reason: "confined container worktree" };
+      }
       const root = yield* fs.realPath(worktreePath);
       const skipped = yield* sharedPnpmVirtualStore(root);
       // Cleanup re-walks a worktree it kept on every sweep, so traces need to say which check kept it.
@@ -1737,6 +1742,10 @@ const make = Effect.gen(function* () {
     const worktreePathReason = Effect.fn("StorageCleanup.worktreePathReason")(function* (
       worktreePath: string,
     ) {
+      // Server v2 §4.4: never probe or remove confined container worktrees through host cleanup.
+      if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(worktreePath))) {
+        return "confined container worktree";
+      }
       // Allow symlinked parents, never a symlinked worktree directory.
       const realPath = yield* fs.realPath(worktreePath);
       const realParent = yield* fs.realPath(path.dirname(worktreePath));

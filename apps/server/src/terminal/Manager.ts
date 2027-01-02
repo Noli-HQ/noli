@@ -100,6 +100,10 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import * as ContainerPtyAdapter from "../containers/ContainerPtyAdapter.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ForgeAgentReach from "../provider/ForgeAgentReach.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
 import * as PtyAdapter from "@noli/shared/PtyAdapter";
@@ -2343,13 +2347,79 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const shellResolver = options.shellResolver ?? (() => defaultShellResolver(platform, baseEnv));
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const forgeReach = yield* ForgeAgentReach.ForgeAgentReach;
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const containerPtyAdapter = yield* Effect.serviceOption(ContainerPtyAdapter.ContainerPtyAdapter);
+
+  const resolveContainerTerminalTarget = Effect.fnUntraced(function* (
+    rawThreadId: string,
+    cwd: string,
+  ): Effect.fn.Return<
+    | { readonly kind: "host" }
+    | { readonly kind: "container"; readonly ownerThreadId: ThreadId; readonly workingDir: string },
+    TerminalCwdError
+  > {
+    const threadId = ThreadId.make(rawThreadId);
+    const confinedCwd = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
+    let ownerThreadId: ThreadId | null = null;
+    if (Option.isSome(containerTarget)) {
+      const resolved = yield* containerTarget.value.resolveThread(threadId);
+      if (resolved.target === "unknown") {
+        return yield* new TerminalCwdNotFoundError({ cwd });
+      }
+      if (resolved.target === "container") {
+        ownerThreadId = resolved.ownerThreadId;
+      }
+    } else if (Option.isSome(containerStore)) {
+      if (yield* containerStore.value.isConfinedThread(threadId)) {
+        ownerThreadId = threadId;
+      }
+    }
+    if (ownerThreadId === null && confinedCwd === null) {
+      return { kind: "host" as const };
+    }
+    const effectiveOwner = ownerThreadId ?? (confinedCwd!.threadId as ThreadId);
+    if (Option.isNone(containerStore)) {
+      return yield* new TerminalCwdNotFoundError({ cwd });
+    }
+    const record = yield* containerStore.value
+      .get(effectiveOwner)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (record === null || record.executionTarget !== "container") {
+      return yield* new TerminalCwdNotFoundError({ cwd });
+    }
+    // A confined thread's terminal outside its confined worktree is refused (Server v2 §7.1).
+    if (cwd === "/workspace" || cwd.startsWith("/workspace/")) {
+      return { kind: "container" as const, ownerThreadId: effectiveOwner, workingDir: cwd };
+    }
+    if (record.worktreePath !== null) {
+      const normalizedRoot = path.resolve(record.worktreePath);
+      const normalizedCwd = path.resolve(cwd);
+      const rel = path.relative(normalizedRoot, normalizedCwd);
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+        const posixRel = rel.split(path.sep).filter(Boolean).join("/");
+        return {
+          kind: "container" as const,
+          ownerThreadId: effectiveOwner,
+          workingDir: posixRel.length === 0 ? "/workspace" : `/workspace/${posixRel}`,
+        };
+      }
+    }
+    return yield* new TerminalCwdNotDirectoryError({ cwd });
+  });
+
   const resolveLaunchInputEnvironment = Effect.fn("terminal.resolveLaunchInputEnvironment")(
     function* <Input extends TerminalOpenInput | TerminalAttachInput>(
       input: Input,
     ): Effect.fn.Return<
       Input,
-      TerminalProviderInstanceNotFoundError | TerminalProviderEnvironmentError
+      TerminalProviderInstanceNotFoundError | TerminalProviderEnvironmentError | TerminalCwdError
     > {
+      // Container terminals skip managedTerminalEnvironment, ForgeAgentReach, and host profiles (§7.1).
+      if (input.cwd !== undefined) {
+        const target = yield* resolveContainerTerminalTarget(input.threadId, input.cwd);
+        if (target.kind === "container") return input;
+      }
       if (input.sourceControlProfileId) {
         if (!options.resolveSourceControlEnvironment)
           return yield* new TerminalProviderEnvironmentError({
@@ -3698,70 +3768,96 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       increment(terminalSessionsTotal, { lifecycle: eventType }).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            const shellCandidates = yield* resolveShellCandidates(
-              shellResolver,
-              platform,
-              baseEnv,
-              session.runtimeEnv?.NOLI_TERMINAL_SHELL ?? baseEnv.NOLI_TERMINAL_SHELL,
-            ).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              withShellPreparationTimeout,
-            );
-            const terminalEnv = yield* forgeReach.environment(
+            const containerTerminal = yield* resolveContainerTerminalTarget(
+              session.threadId,
               input.cwd,
-              createTerminalSpawnEnv(
-                baseEnv,
-                session.runtimeEnv,
-                platform,
-                yield* HostProcess.HomeDirectory,
-                yield* threadEnvironment(session),
-                options.browserCommand,
-              ),
             );
-            const delimiter = platform === "win32" ? ";" : ":";
-            const pathKey =
-              platform === "win32"
-                ? (Object.keys(terminalEnv).find(
-                    (candidate) => candidate.toLowerCase() === "path",
-                  ) ?? "PATH")
-                : "PATH";
-            // Append managed install directories so agent commands resolve without shadowing user/system tools.
-            if (
-              options.managedBinaryCacheDir !== undefined &&
-              options.managedBinaryToolsDir !== undefined
-            ) {
-              const managedDirectories = yield* acpRegistryManagedBinaryDirectories({
-                cacheDir: options.managedBinaryCacheDir,
-                toolsDir: options.managedBinaryToolsDir,
+            let spawnResult: {
+              readonly process: PtyAdapter.PtyProcess;
+              readonly shell: string;
+              readonly shellLabel: string;
+            };
+            if (containerTerminal.kind === "container") {
+              if (Option.isNone(containerPtyAdapter)) {
+                return yield* new PtyAdapter.PtySpawnError({
+                  adapter: "container-pty",
+                  shell: "/bin/bash",
+                  cause: new Error("Container PTY adapter is unavailable."),
+                });
+              }
+              spawnResult = yield* containerPtyAdapter.value.spawnForThread({
+                threadId: containerTerminal.ownerThreadId,
+                workingDir: containerTerminal.workingDir,
+                cols: session.cols,
+                rows: session.rows,
+                runtimeEnv: session.runtimeEnv,
+              });
+            } else {
+              const shellCandidates = yield* resolveShellCandidates(
+                shellResolver,
                 platform,
-                architecture,
-              }).pipe(
+                baseEnv,
+                session.runtimeEnv?.NOLI_TERMINAL_SHELL ?? baseEnv.NOLI_TERMINAL_SHELL,
+              ).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
                 withShellPreparationTimeout,
-                Effect.catchTags({ TimeoutError: () => Effect.succeed([]) }),
               );
-              if (managedDirectories.length > 0) {
-                const merged = mergePathEntries(
-                  terminalEnv[pathKey],
-                  managedDirectories.join(delimiter),
+              const terminalEnv = yield* forgeReach.environment(
+                input.cwd,
+                createTerminalSpawnEnv(
+                  baseEnv,
+                  session.runtimeEnv,
                   platform,
+                  yield* HostProcess.HomeDirectory,
+                  yield* threadEnvironment(session),
+                  options.browserCommand,
+                ),
+              );
+              const delimiter = platform === "win32" ? ";" : ":";
+              const pathKey =
+                platform === "win32"
+                  ? (Object.keys(terminalEnv).find(
+                      (candidate) => candidate.toLowerCase() === "path",
+                    ) ?? "PATH")
+                  : "PATH";
+              // Append managed install directories so agent commands resolve without shadowing user/system tools.
+              if (
+                options.managedBinaryCacheDir !== undefined &&
+                options.managedBinaryToolsDir !== undefined
+              ) {
+                const managedDirectories = yield* acpRegistryManagedBinaryDirectories({
+                  cacheDir: options.managedBinaryCacheDir,
+                  toolsDir: options.managedBinaryToolsDir,
+                  platform,
+                  architecture,
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                  withShellPreparationTimeout,
+                  Effect.catchTags({ TimeoutError: () => Effect.succeed([]) }),
                 );
-                if (merged !== undefined) {
-                  terminalEnv[pathKey] = merged;
+                if (managedDirectories.length > 0) {
+                  const merged = mergePathEntries(
+                    terminalEnv[pathKey],
+                    managedDirectories.join(delimiter),
+                    platform,
+                  );
+                  if (merged !== undefined) {
+                    terminalEnv[pathKey] = merged;
+                  }
                 }
               }
+              if (
+                (session.machineLogin || session.sourceControlLogin) &&
+                options.profileCliDirectories
+              ) {
+                terminalEnv[pathKey] = [
+                  ...options.profileCliDirectories,
+                  terminalEnv[pathKey] ?? (platform === "win32" ? "" : "/usr/bin:/bin"),
+                ].join(delimiter);
+              }
+              spawnResult = yield* trySpawn(shellCandidates, terminalEnv, session);
             }
-            if (
-              (session.machineLogin || session.sourceControlLogin) &&
-              options.profileCliDirectories
-            ) {
-              terminalEnv[pathKey] = [
-                ...options.profileCliDirectories,
-                terminalEnv[pathKey] ?? (platform === "win32" ? "" : "/usr/bin:/bin"),
-              ].join(delimiter);
-            }
-            const spawnResult = yield* trySpawn(shellCandidates, terminalEnv, session);
             ptyProcess = spawnResult.process;
             startedShell = spawnResult.shellLabel;
 
@@ -3937,7 +4033,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const runningSessions = [...state.sessions.values()]
       .filter(
         (session): session is TerminalSessionState & { pid: number } =>
-          session.status === "running" && Number.isInteger(session.pid),
+          session.status === "running" &&
+          Number.isInteger(session.pid) &&
+          (session.process === null || !ContainerPtyAdapter.isContainerPtyProcess(session.process)),
       )
       .map((session) => ({
         session,
@@ -4146,7 +4244,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     requestedInput: TerminalOpenInput,
   ) {
     const terminalId = requestedInput.terminalId;
-    yield* assertValidCwd(requestedInput.cwd);
+    const terminalTarget = yield* resolveContainerTerminalTarget(
+      requestedInput.threadId,
+      requestedInput.cwd,
+    );
+    if (terminalTarget.kind === "host") {
+      yield* assertValidCwd(requestedInput.cwd);
+    }
 
     const sessionKey = toSessionKey(requestedInput.threadId, terminalId);
     const input = withSharedGrid(sessionKey, requestedInput);
@@ -5241,6 +5345,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           (session): session is TerminalSessionState & { pid: number } =>
             session.status === "running" &&
             Number.isInteger(session.pid) &&
+            (session.process === null ||
+              !ContainerPtyAdapter.isContainerPtyProcess(session.process)) &&
             (input.terminalId === undefined || session.terminalId === input.terminalId) &&
             (input.expectedPid === undefined || session.pid === input.expectedPid),
         );
@@ -5297,9 +5403,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     readonly threadId: string;
   }) {
     // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
+    // Container PTYs have no host OS PID to inspect (Server v2 §7.1).
     const running = (yield* sessionsForThread(input.threadId)).filter(
       (session): session is TerminalSessionState & { pid: number } =>
-        session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
+        session.status === "running" &&
+        Number.isInteger(session.pid) &&
+        !session.stopOnSettle &&
+        (session.process === null || !ContainerPtyAdapter.isContainerPtyProcess(session.process)),
     );
     if (running.length === 0) return false;
     const { inspector } = yield* acquireSubprocessInspector(

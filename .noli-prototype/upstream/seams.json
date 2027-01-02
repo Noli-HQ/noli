@@ -253,8 +253,8 @@
   },
   {
     "file": "apps/server/src/server.ts",
-    "symbol": "ContainerIngress.ContainerIngress, ContainerIngress.layerIngressGate, NoliServerLayers.layerContainerTransport, NoliServerLayers.layerContainerGuardedSpawner, NoliServerLayers.layerContainers, NoliServerLayers.layerContainerReconcilerStartup",
-    "purpose": "Attach ContainerIngress to HTTP with a /mcp-only global gate, wrap host ChildProcessSpawner with ContainerSpawnGuard, and provide M1 container services and startup reconciliation"
+    "symbol": "ContainerIngress.ContainerIngress, ContainerIngress.layerIngressGate, NoliServerLayers.layerContainerTransport, NoliServerLayers.layerContainerGuardedSpawner, NoliServerLayers.layerContainerGuardedFileSystem, NoliServerLayers.layerContainers, NoliServerLayers.layerContainerReconcilerStartup",
+    "purpose": "Attach ContainerIngress to HTTP with a /mcp-only global gate, wrap host ChildProcessSpawner and FileSystem with confined guards, and provide container services and startup reconciliation"
   },
   {
     "file": "apps/server/src/process/SpawnWorker.ts",
@@ -273,18 +273,18 @@
   },
   {
     "file": "apps/server/src/workspace/WorkspaceFileSystem.ts",
-    "symbol": "isInsideConfinedWorktree",
-    "purpose": "Disable host workspace file reads, writes, and metadata probes on confined container worktrees in M1"
+    "symbol": "isInsideConfinedWorktree, ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
+    "purpose": "Route confined container workspace file reads and metadata through ContainerFiles.workspace and refuse writes as container_read_only"
   },
   {
     "file": "apps/server/src/workspace/WorkspaceEntries.ts",
-    "symbol": "isInsideConfinedWorktree",
-    "purpose": "Disable host directory listing, browsing, indexing, and content search on confined container worktrees in M1"
+    "symbol": "isInsideConfinedWorktree, ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
+    "purpose": "Route confined container directory listing, path search, and content search through ContainerFiles.workspace"
   },
   {
     "file": "apps/server/src/mcp/McpInvocationContext.ts",
-    "symbol": "CONFINEMENT_HEADER, confinement",
-    "purpose": "Carry unspoofable container confinement on McpInvocationScope and across Mesh peer links"
+    "symbol": "CONFINEMENT_HEADER, confinement, confinedThreadsOnly",
+    "purpose": "Carry unspoofable container confinement on McpInvocationScope and gate container-only request tools"
   },
   {
     "file": "apps/server/src/mcp/McpToolAccess.ts",
@@ -298,8 +298,8 @@
   },
   {
     "file": "apps/server/src/mcp/McpHttpServer.ts",
-    "symbol": "ContainerIngress.ContainerIngress, isMcpToolAllowedForConfinement",
-    "purpose": "Stamp container confinement from ContainerIngress/Mesh header, verify thread token binding, and hide disallowed tools"
+    "symbol": "ContainerIngress.ContainerIngress, isMcpToolAllowedForConfinement, layerContainersToolkit",
+    "purpose": "Stamp container confinement from ContainerIngress/Mesh header, verify thread token binding, register container_request_* tools, and hide disallowed tools"
   },
   {
     "file": "apps/server/src/mcp/toolkits/toolSearch/handlers.ts",
@@ -333,8 +333,8 @@
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts",
-    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch, ContainerTarget.ContainerTarget, isInsideConfinedWorktree",
-    "purpose": "Launch confined Claude Code threads through noli-container-broker exec-stdio with host-only credentials, fail closed if target is unknown or container launch is absent, keep refreshed tokens off container stdin, and disable host history workers on confined worktrees"
+    "symbol": "ContainerClaudeLaunch.ContainerClaudeLaunch, ContainerClaudeLaunch.filterContainerMcpServers, ContainerTarget.ContainerTarget, isInsideConfinedWorktree, tailContainerClaudeTaskOutput",
+    "purpose": "Launch confined Claude Code threads through broker exec-stdio --spec-stdin with secret-free MCP filtering, container task-output tailing, and disabled host auto-memory rollback"
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/claudeFailureReason.ts",
@@ -375,5 +375,115 @@
     "file": "apps/server/src/docker/DockerProxy.ts",
     "symbol": "ContainerStore.ContainerStore",
     "purpose": "Refuse agent-facing Docker API access and events for container runtime resources (F7)"
+  },
+  {
+    "file": "apps/server/src/vcs/GitVcsDriver.ts",
+    "symbol": "ContainerVcsDriver.wrapGitVcsDriver, ContainerVcsDriver.wrapVcsDriver",
+    "purpose": "Route confined container worktree Git/VCS and checkpoint operations through ContainerVcsDriver execution classes (H/C/W/R/X)"
+  },
+  {
+    "file": "apps/server/src/vcs/VcsDriverRegistry.ts",
+    "symbol": "isInsideConfinedWorktreeAsync",
+    "purpose": "Skip host .git disk probes for confined container worktrees so cache hits and host disk stays untouched"
+  },
+  {
+    "file": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
+    "symbol": "isInsideConfinedWorktreeAsync",
+    "purpose": "Disable host file watchers and background remote fetch polling for confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/vcs/worktreeRemoval.ts",
+    "symbol": "isInsideConfinedWorktreeAsync",
+    "purpose": "Refuse host worktree and rebuildable folder removal on confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/storageCleanup.ts",
+    "symbol": "isInsideConfinedWorktreeAsync",
+    "purpose": "Skip host worktree measurement and probing on confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/git/GitManager.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces",
+    "purpose": "Run forge CLI operations from the host project root instead of a confined container worktree"
+  },
+  {
+    "file": "apps/server/src/assets/MediaFile.ts",
+    "symbol": "assertHostPathAllowed, matchConfinedPathAsync",
+    "purpose": "Refuse direct node:fs media opens, realpath fallbacks, and file revision stats inside confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/assets/WorkspacePreviewRevisions.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
+    "purpose": "Stat confined container HTML preview files via ContainerFiles.workspace instead of host disk"
+  },
+  {
+    "file": "apps/server/src/assets/AssetAccess.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
+    "purpose": "Serve confined container workspace files and media as bytes via ContainerFiles.workspace and resolve favicons from the host project root"
+  },
+  {
+    "file": "apps/server/src/http.ts",
+    "symbol": "assertHostPathAllowed",
+    "purpose": "Prevent readBoundedFile from opening confined container worktree paths on the host"
+  },
+  {
+    "file": "apps/server/src/workspace/WorkspaceSearchIndex.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces, ContainerFiles.ContainerFiles",
+    "purpose": "Skip native fff directory walks and host fs watchers on confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/workspace/WorkspaceFolders.ts",
+    "symbol": "ConfinedWorkspaces.matchConfinedPathAsync",
+    "purpose": "Never read noli.json or scan repositories inside confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/workspace/TaskFolders.ts",
+    "symbol": "ConfinedWorkspaces.matchConfinedPathAsync",
+    "purpose": "Read noli.json only from the host project root, never from a confined container worktree"
+  },
+  {
+    "file": "apps/server/src/project/NoliProjectFileLoader.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces",
+    "purpose": "Redirect confined container worktree noli.json loads to the host project root"
+  },
+  {
+    "file": "apps/server/src/project/ProjectFaviconResolver.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces",
+    "purpose": "Resolve project favicons from the host project root instead of a confined container worktree"
+  },
+  {
+    "file": "apps/server/src/peer/handoff/HandoffGit.ts",
+    "symbol": "ConfinedWorkspaces.matchConfinedPathAsync",
+    "purpose": "Refuse handoff packing and noli.json reads on confined container worktrees"
+  },
+  {
+    "file": "apps/server/src/provider/Drivers/ClaudeSkills.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces",
+    "purpose": "Read Claude project skills and settings only from the host project root and managed home, never confined worktrees"
+  },
+  {
+    "file": "apps/server/src/provider/DocumentText.ts",
+    "symbol": "matchConfinedPathAsync",
+    "purpose": "Restrict document text extraction subprocesses to host attachments only"
+  },
+  {
+    "file": "apps/server/src/mcp/toolkits/project/handlers.ts",
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces",
+    "purpose": "Read project noli.json only from the host project root for confined container paths"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Adapters/ClaudeTaskOutputTail.ts",
+    "symbol": "tailContainerClaudeTaskOutput",
+    "purpose": "Tail container Claude bash task output over ContainerFiles.taskOutput using the container UID"
+  },
+  {
+    "file": "apps/server/src/terminal/Manager.ts",
+    "symbol": "ContainerPtyAdapter.ContainerPtyAdapter, ContainerPtyAdapter.isContainerPtyProcess, ContainerTarget.ContainerTarget",
+    "purpose": "Spawn container terminals over ContainerPtyAdapter skipping host shell/env/ForgeAgentReach and host subprocess inspection"
+  },
+  {
+    "file": "apps/server/src/scheduledTasks/ScheduledTaskService.ts",
+    "symbol": "ContainerTarget.ContainerTarget, ContainerInspector.ContainerInspector",
+    "purpose": "Run gate scripts for confined container threads inside the container (Class R) instead of the host"
   }
 ]

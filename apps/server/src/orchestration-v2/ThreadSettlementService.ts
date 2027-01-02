@@ -31,6 +31,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as GitManager from "../git/GitManager.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ContainerTarget from "../containers/ContainerTarget.ts";
@@ -599,9 +600,15 @@ export const make = Effect.gen(function* () {
           if (project === undefined || thread.branch === null) return;
           // A worktree folder can outlive its .git, and git there fails with not_a_repository.
           // An unreadable .git keeps the worktree, so git fails there and the thread is skipped.
+          const isConfinedWorktree =
+            thread.worktreePath !== null &&
+            (yield* Effect.promise(() =>
+              ConfinedWorkspaces.matchConfinedPathAsync(thread.worktreePath!),
+            )) !== null;
           lookupCwdByThreadId.set(
             thread.id,
-            thread.worktreePath !== null &&
+            !isConfinedWorktree &&
+              thread.worktreePath !== null &&
               (yield* fileSystem
                 .exists(path.join(thread.worktreePath, ".git"))
                 .pipe(Effect.orElseSucceed(() => true)))
@@ -1104,9 +1111,35 @@ export const make = Effect.gen(function* () {
           ? ({ target: "container" } as const)
           : ({ target: "host" } as const);
       if (resolvedTarget.target !== "host") {
-        yield* terminals.closeOnSettle({ threadId });
+        // Server v2 §7.3: if the container is already stopped, skip the settle script;
+        // otherwise run the settle script inside a container terminal within a bounded wait, then stop the container.
         if (resolvedTarget.target === "container" && Option.isSome(containerReconciler)) {
-          yield* containerReconciler.value.stopForSettle(threadId);
+          const ownerThreadId =
+            "ownerThreadId" in resolvedTarget ? resolvedTarget.ownerThreadId : threadId;
+          const record = Option.isSome(containerStore)
+            ? yield* containerStore.value.get(ownerThreadId).pipe(Effect.orElseSucceed(() => null))
+            : null;
+          if (record?.actualState === "running" && settled.worktreePath !== null) {
+            const settleRun = yield* projectScripts
+              .runForThread({
+                threadId,
+                projectId: settled.projectId,
+                worktreePath: settled.worktreePath,
+                trigger: "settle",
+                observeCompletion: {},
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (settleRun?.status === "started" && settleRun.completion !== undefined) {
+              yield* settleRun.completion.pipe(
+                Effect.timeoutOption(SETTLE_SCRIPT_SLOT_TIMEOUT),
+                Effect.ignore,
+              );
+            }
+          }
+          yield* terminals.closeOnSettle({ threadId });
+          yield* containerReconciler.value.stopForSettle(ownerThreadId);
+        } else {
+          yield* terminals.closeOnSettle({ threadId });
         }
         return;
       }

@@ -10,10 +10,16 @@ import {
   canSuggestPrompt,
   offerablePromptSuggestion,
 } from "@noli/provider-core/server/promptSuggestion";
-import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
+import {
+  claudeTaskOutputRoot,
+  tailClaudeTaskOutput,
+  tailContainerClaudeTaskOutput,
+} from "./ClaudeTaskOutputTail.ts";
 import { claudeFailureReason } from "./claudeFailureReason.ts";
 import { ContainerConfinementError } from "@noli/contracts/containers";
+import * as ConfinedWorkspaces from "../../containers/ConfinedWorkspaces.ts";
 import * as ContainerClaudeLaunch from "../../containers/ContainerClaudeLaunch.ts";
+import * as ContainerFiles from "../../containers/ContainerFiles.ts";
 import { isInsideConfinedWorktree } from "../../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../../containers/ContainerStore.ts";
 import * as ContainerTarget from "../../containers/ContainerTarget.ts";
@@ -2334,14 +2340,14 @@ export const makeClaudeQueryRunner = (
       };
       let containerMcpServers = originalServers;
       if (preparedContainer !== null && originalServers !== undefined) {
-        const filtered: Record<string, (typeof originalServers)[string]> = {};
-        const noliServer = originalServers[CLAUDE_NOLI_MCP_SERVER];
-        if (noliServer !== undefined) {
-          filtered[CLAUDE_NOLI_MCP_SERVER] =
-            typeof noliServer === "object" && noliServer !== null && "url" in noliServer
-              ? { ...noliServer, url: preparedContainer.mcpServerUrl }
-              : noliServer;
-        }
+        const { servers: filtered, omitted } = ContainerClaudeLaunch.filterContainerMcpServers(
+          originalServers,
+          {
+            noliServerName: CLAUDE_NOLI_MCP_SERVER,
+            mcpServerUrl: preparedContainer.mcpServerUrl,
+          },
+        );
+        preparedContainer.reportOmittedMcpServers(omitted);
         containerMcpServers = filtered;
       }
       const queryOptions = {
@@ -2415,6 +2421,9 @@ export const makeClaudeQueryRunner = (
                 signal: spawnOptions.signal,
                 windowsHide: true,
               });
+              if (spec.stdinSpecLine !== undefined && child.stdin !== null) {
+                child.stdin.write(spec.stdinSpecLine);
+              }
               if (child.stderr !== null) {
                 child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
                   appendStderr(chunk);
@@ -7075,6 +7084,9 @@ interface ClaudeLiveQueryContext {
   // Per process, not per session: a relative temp dir follows the cwd this CLI
   // was launched in, and a later turn's cwd can differ.
   readonly taskOutputRoot: string | undefined;
+  readonly containerTaskOutput:
+    | { readonly threadId: ThreadId; readonly containerUid: number }
+    | undefined;
   // Root messages this process streamed; what it holds beyond the history it resumed.
   readonly emittedMessageUuids: Set<string>;
   transcriptPath: string | undefined;
@@ -7631,6 +7643,26 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
+  const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
+  const adapterContainerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+  const adapterContainerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const isAdapterConfinedThread = (threadId: ThreadId) =>
+    Option.isSome(adapterContainerTarget)
+      ? adapterContainerTarget.value
+          .resolveThread(threadId)
+          .pipe(Effect.map((r) => r.target !== "host"))
+      : Option.isSome(adapterContainerStore)
+        ? adapterContainerStore.value.isConfinedThread(threadId)
+        : Effect.succeed(false);
+  const safeHostSettingsCwd = Effect.fnUntraced(function* (cwd: string | null) {
+    if (cwd === null) return null;
+    if ((yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd))) === null) {
+      return cwd;
+    }
+    if (Option.isNone(confinedWorkspaces)) return null;
+    return yield* confinedWorkspaces.value.hostProjectRootFor(cwd);
+  });
   const agentThreadEnvironment = yield* makeAgentThreadEnvironment;
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
@@ -7679,24 +7711,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const missingNativeThreads = new Set<string>();
   const resolveSettings = adapterOptions.resolveSettings ?? resolveClaudeSettings;
   const resolveBypassAvailability = (cwd: string | null) =>
-    resolveClaudeModeAvailability({
-      settings: adapterOptions.settings,
-      homePath,
-      cwd,
-      fileSystem,
-      path,
-      resolveSettings,
-    });
+    safeHostSettingsCwd(cwd).pipe(
+      Effect.flatMap((hostCwd) =>
+        resolveClaudeModeAvailability({
+          settings: adapterOptions.settings,
+          homePath,
+          cwd: hostCwd,
+          fileSystem,
+          path,
+          resolveSettings,
+        }),
+      ),
+    );
   const routeModelCatalog = adapterOptions.routeModelCatalog ?? Effect.succeed;
 
   // Claude Code's own subagent TTL setting, in its precedence order. Unset or unreadable means
   // Anthropic's default applies.
   const resolveSubagentPromptCacheTtl = Effect.fn("ClaudeAdapter.resolveSubagentPromptCacheTtl")(
-    function* (cwd: string | null) {
+    function* (rawCwd: string | null) {
       const fromEnvironment = decodeClaudePromptCacheTtl(
         adapterOptions.environment.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL,
       );
       if (Option.isSome(fromEnvironment)) return fromEnvironment.value;
+      const cwd = yield* safeHostSettingsCwd(rawCwd);
       const resolved = yield* Effect.tryPromise({
         try: () =>
           resolveSettings({
@@ -7714,8 +7751,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   );
 
   const settingsFilesByPrecedence = Effect.fn("ClaudeAdapter.settingsFilesByPrecedence")(function* (
-    cwd: string | null,
+    rawCwd: string | null,
   ) {
+    const cwd = yield* safeHostSettingsCwd(rawCwd);
     const localDirectory =
       cwd === null
         ? null
@@ -15435,7 +15473,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 tailedCall.backgrounded = true;
               }
               if (
-                liveQuery.taskOutputRoot !== undefined &&
+                (liveQuery.taskOutputRoot !== undefined ||
+                  (liveQuery.containerTaskOutput !== undefined && Option.isSome(containerFiles))) &&
                 message.task_type === "local_bash" &&
                 // Older Claude Code builds omit the flag on foreground calls.
                 message.is_backgrounded !== true &&
@@ -15447,24 +15486,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   nativeItemId: tailedCall.nativeItemId,
                 });
                 const stop = yield* Deferred.make<void>();
-                const fiber = yield* tailClaudeTaskOutput({
-                  root: liveQuery.taskOutputRoot,
-                  sessionId: message.session_id,
-                  taskId: message.task_id,
-                  stop,
-                  onChunk: (chunk) =>
-                    emitProviderEvent({
-                      type: "command_output.delta",
-                      driver: CLAUDE_PROVIDER,
-                      threadId: tailedCall.threadId,
-                      itemId,
-                      chunk,
-                    }),
-                }).pipe(
-                  Effect.provideService(FileSystem.FileSystem, fileSystem),
-                  Effect.provideService(Path.Path, path),
-                  Effect.forkIn(sessionScope),
-                );
+                const onChunk = (chunk: string) =>
+                  emitProviderEvent({
+                    type: "command_output.delta",
+                    driver: CLAUDE_PROVIDER,
+                    threadId: tailedCall.threadId,
+                    itemId,
+                    chunk,
+                  });
+                const fiber = yield* (
+                  liveQuery.containerTaskOutput !== undefined && Option.isSome(containerFiles)
+                    ? tailContainerClaudeTaskOutput({
+                        threadId: liveQuery.containerTaskOutput.threadId,
+                        containerUid: liveQuery.containerTaskOutput.containerUid,
+                        sessionId: message.session_id,
+                        taskId: message.task_id,
+                        stop,
+                        onChunk,
+                        files: containerFiles.value,
+                      })
+                    : tailClaudeTaskOutput({
+                        root: liveQuery.taskOutputRoot!,
+                        sessionId: message.session_id,
+                        taskId: message.task_id,
+                        stop,
+                        onChunk,
+                      }).pipe(
+                        Effect.provideService(FileSystem.FileSystem, fileSystem),
+                        Effect.provideService(Path.Path, path),
+                      )
+                ).pipe(Effect.forkIn(sessionScope));
                 taskOutputTails.set(tailedCall.nativeItemId, { fiber, stop });
               }
               context.ignoredTaskIds.add(message.task_id);
@@ -17259,6 +17310,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             readonly providerThread: OrchestrationV2ProviderThread;
             readonly cursorUuid: string | null;
           }) {
+            // Disabled for confined container threads (Server v2 §8.3 / F17): never delete or
+            // write host paths taken from a container agent's transcript.
+            if (
+              input.providerThread.appThreadId !== null &&
+              (yield* isAdapterConfinedThread(input.providerThread.appThreadId))
+            ) {
+              return;
+            }
             const transcriptPath = yield* locateClaudeTranscript(input.nativeThreadId);
             if (transcriptPath === undefined) return;
             const projectsDir = yield* claudeProjectsDir;
@@ -17875,6 +17934,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const closed = yield* Deferred.make<void, never>();
           // A new process reads its own compaction point; the old one's is not carried over.
           autoCompactThresholds.delete(nativeThreadId);
+          const turnIsConfined = yield* isAdapterConfinedThread(turnInput.threadId);
+          const containerTaskOutput = turnIsConfined
+            ? {
+                threadId: turnInput.threadId,
+                containerUid: ContainerClaudeLaunch.getHarnessUidForThread(turnInput.threadId),
+              }
+            : undefined;
           const context: ClaudeLiveQueryContext = {
             processId: nextProcessId++,
             options: queryOptions,
@@ -17923,12 +17989,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ),
             ),
             modelLedger: shouldResume ? modelLedgers.get(nativeThreadId) : new Map(),
-            taskOutputRoot: claudeTaskOutputRoot(
-              adapterOptions.environment,
-              path,
-              resolvedTurnCwd,
-              hostPlatform,
-            ),
+            taskOutputRoot: turnIsConfined
+              ? undefined
+              : claudeTaskOutputRoot(
+                  adapterOptions.environment,
+                  path,
+                  resolvedTurnCwd,
+                  hostPlatform,
+                ),
+            containerTaskOutput,
             emittedMessageUuids: new Set(),
             transcriptPath: undefined,
           };

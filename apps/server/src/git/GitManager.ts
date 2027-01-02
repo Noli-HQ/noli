@@ -91,6 +91,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import type { ProviderChangeRequestActivity } from "@noli/source-control-core/server/PullRequestProvider";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import { createdPullRequestKey } from "./linkCreatedPullRequest.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
@@ -920,21 +921,72 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
 
-  const sourceControlProvider = (cwd: string) => sourceControlProviders.resolve({ cwd });
+  // Server v2 §6.2: forge CLI calls for confined container worktrees run from the host project root
+  // with explicit repository/head arguments so host `gh`/`glab` never spawns inside a confined folder.
+  const hostForgeCwd = Effect.fnUntraced(function* (cwd: string) {
+    if (Option.isNone(confinedWorkspaces)) return cwd;
+    const resolved = yield* confinedWorkspaces.value.resolvePath(cwd);
+    if (resolved.kind === "host") return cwd;
+    if (resolved.kind === "container" && resolved.record.projectRootPath !== null) {
+      return resolved.record.projectRootPath;
+    }
+    return yield* new GitManagerError({
+      operation: "hostForgeCwd",
+      cwd,
+      detail: "Confined container thread has no host project root for forge operations.",
+    });
+  });
+
+  const wrapForgeProviderForHostCwd = <T extends object>(provider: T, targetCwd: string): T =>
+    new Proxy(provider, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== "function") return value;
+        return (...args: Array<unknown>) => {
+          const first = args[0];
+          if (typeof first === "object" && first !== null && "cwd" in first) {
+            return (value as (...a: Array<unknown>) => unknown).apply(target, [
+              { ...(first as Record<string, unknown>), cwd: targetCwd },
+              ...args.slice(1),
+            ]);
+          }
+          return (value as (...a: Array<unknown>) => unknown).apply(target, args);
+        };
+      },
+    });
+
+  const sourceControlProvider = (cwd: string) =>
+    hostForgeCwd(cwd).pipe(
+      Effect.flatMap((forgeCwd) =>
+        sourceControlProviders
+          .resolve({ cwd: forgeCwd })
+          .pipe(
+            Effect.map((provider) =>
+              forgeCwd === cwd ? provider : wrapForgeProviderForHostCwd(provider, forgeCwd),
+            ),
+          ),
+      ),
+    );
   // A pull request URL on a forge's own public host (a TanStack Source PR in a checkout whose
   // origin is GitHub) is read by that forge, not the one the checkout's remotes name.
   const changeRequestProvider = Effect.fn("GitManager.changeRequestProvider")(function* (
     cwd: string,
     reference: string,
   ) {
+    const forgeCwd = yield* hostForgeCwd(cwd);
     const parsed = sourceControlDefinitions.parseChangeRequestUrl(reference);
     const provider = yield* sourceControlProvider(cwd);
-    return parsed !== null &&
+    if (
+      parsed !== null &&
       parsed.definition.kind !== provider.kind &&
       parsed.definition.publicHost === parsed.link.host
-      ? yield* sourceControlProviders.get(parsed.definition.kind)
-      : provider;
+    ) {
+      const alt = yield* sourceControlProviders.get(parsed.definition.kind);
+      return forgeCwd === cwd ? alt : wrapForgeProviderForHostCwd(alt, forgeCwd);
+    }
+    return provider;
   });
   let emptyRemoteUrlResets: boolean | undefined;
   const fetchUrlFrom = Effect.fn("GitManager.fetchUrlFrom")(function* (

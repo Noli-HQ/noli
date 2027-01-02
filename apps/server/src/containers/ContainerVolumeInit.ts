@@ -1,0 +1,544 @@
+// oxlint-disable effecttsgo/node-builtin-import -- generates unique ephemeral init container names.
+import * as NodeCrypto from "node:crypto";
+
+import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ContainerEngineUnavailable, ContainerOperationError } from "@noli/contracts/containers";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+
+import type * as DockerEngine from "../docker/DockerEngine.ts";
+import * as ContainerPaths from "./ContainerPaths.ts";
+import type * as ContainerStore from "./ContainerStore.ts";
+import { CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
+
+/** Volume layout version tracking separate `.claude` & `.codex` volumes plus `.noli-tmp`. */
+export const CURRENT_VOLUME_LAYOUT = 2;
+
+const record = (value: unknown): Record<string, unknown> =>
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+
+export interface SanitizedContainerRemote {
+  readonly name: string;
+  readonly fetchUrl: string;
+}
+
+export interface VolumeInitIdentity {
+  readonly uid: number;
+  readonly gid: number;
+  readonly harnessUser: string;
+}
+
+export interface VolumeInitHooks {
+  readonly runtimeLabels: (
+    managed: string,
+    threadId: ThreadId,
+    extra?: Readonly<Record<string, string>>,
+  ) => Record<string, string>;
+  readonly recordRuntimeResource: (
+    row: Omit<ContainerStore.ContainerRuntimeResourceRow, "createdAt">,
+  ) => Effect.Effect<void>;
+  readonly updateRuntimeResourceId: (input: {
+    readonly engineId: string;
+    readonly kind: ContainerStore.ContainerRuntimeResourceKind;
+    readonly name: string;
+    readonly dockerId: string;
+  }) => Effect.Effect<void>;
+  readonly forgetRuntimeResource: (input: {
+    readonly engineId: string;
+    readonly kind: ContainerStore.ContainerRuntimeResourceKind;
+    readonly name: string;
+  }) => Effect.Effect<void>;
+}
+
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+/**
+ * Unconditional root stub normalization script (Server v2 §5.2): runs in the pinned base image
+ * with no `/workspace`, granted folders, network, or `git`, replacing symlink/wrong-type stubs.
+ */
+export function buildRootVolumeInitScript(input: {
+  readonly needsRecursiveChown: boolean;
+}): string {
+  const lines: Array<string> = [
+    "set -eu",
+    // Ensure mountpoint directories inside /noli/home are real directories (never symlinks/files).
+    "for dir in /noli/home/.claude /noli/home/.codex /noli/home/.noli-tmp; do",
+    '  if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then',
+    '    rm -rf -- "$dir"',
+    "  fi",
+    '  mkdir -p -- "$dir"',
+    "done",
+    "mkdir -p -- /noli/gitdir/objects/info /noli/gitdir/refs/heads /noli/gitdir/refs/tags",
+  ];
+
+  // Unconditionally normalize every overlay target stub inside the dedicated .claude / .codex volumes.
+  for (const target of CONTAINER_OVERLAY_TARGETS) {
+    const volRoot = target.harness === "claude" ? "/noli/claude-vol" : "/noli/codex-vol";
+    const fullPath = `${volRoot}/${target.relativePath}`;
+    const q = shellQuote(fullPath);
+    if (target.kind === "directory") {
+      lines.push(
+        `if [ -L ${q} ] || { [ -e ${q} ] && [ ! -d ${q} ]; }; then rm -rf -- ${q}; fi`,
+        `mkdir -p -- ${q}`,
+        `chown -h "$NOLI_UID:$NOLI_GID" ${q}`,
+      );
+    } else {
+      lines.push(
+        `if [ -L ${q} ] || [ -d ${q} ] || { [ -e ${q} ] && [ ! -f ${q} ]; }; then rm -rf -- ${q}; fi`,
+        `if [ ! -e ${q} ]; then : > ${q}; fi`,
+        `chown -h "$NOLI_UID:$NOLI_GID" ${q}`,
+      );
+    }
+  }
+
+  if (input.needsRecursiveChown) {
+    lines.push(
+      'chown -hR "$NOLI_UID:$NOLI_GID" /noli/home /noli/claude-vol /noli/codex-vol /noli/gitdir',
+    );
+  } else {
+    lines.push(
+      'chown -h "$NOLI_UID:$NOLI_GID" /noli/home /noli/home/.claude /noli/home/.codex /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/gitdir /noli/gitdir/objects /noli/gitdir/objects/info /noli/gitdir/refs /noli/gitdir/refs/heads /noli/gitdir/refs/tags',
+    );
+  }
+  lines.push(
+    "chmod 0700 /noli/home /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/gitdir",
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Generates the one-time M1 -> M2 `.claude` volume copy script run as the **harness user**
+ * (never root!) when upgrading an existing M1 home volume to per-harness `.claude` volume.
+ */
+export function buildLegacyClaudeCopyScript(): string {
+  const skipChecks = CONTAINER_OVERLAY_TARGETS.filter((t) => t.harness === "claude")
+    .map((t) => `    ${shellQuote(t.relativePath)}) continue ;;`)
+    .join("\n");
+
+  return [
+    "set -eu",
+    "if [ ! -d /noli/home/.claude ] || [ -L /noli/home/.claude ]; then exit 0; fi",
+    "for item in /noli/home/.claude/* /noli/home/.claude/.[!.]* /noli/home/.claude/..?*; do",
+    '  [ -e "$item" ] || continue',
+    '  name=$(basename -- "$item")',
+    '  case "$name" in',
+    skipChecks,
+    "  esac",
+    '  if [ ! -e "/noli/claude-vol/$name" ] && [ ! -L "/noli/claude-vol/$name" ]; then',
+    '    cp -a -- "$item" "/noli/claude-vol/$name" || true',
+    "  fi",
+    "done",
+  ].join("\n");
+}
+
+/**
+ * Builds the harness-user Git seeding script (Server v2 §5.2, §5.5).
+ * Runs ONCE as the non-root `harnessUser` when host-recorded `gitdir_seeded_at IS NULL`,
+ * mounting ONLY `/noli/gitdir`, `/noli/git-objects:ro`, `/noli/home`, and `/noli/home/.claude`
+ * (NEVER `/workspace` and NEVER root!).
+ */
+export function buildHarnessGitSeedScript(input: {
+  readonly remotes: ReadonlyArray<SanitizedContainerRemote>;
+  readonly threadBranch: string | null;
+}): string {
+  const remoteConfigLines: Array<string> = [];
+  for (const remote of input.remotes) {
+    // Only allow safe remote names and credential-free URLs.
+    if (!/^[A-Za-z0-9._-]+$/.test(remote.name)) continue;
+    remoteConfigLines.push(
+      `[remote "${remote.name}"]`,
+      `\turl = ${remote.fetchUrl}`,
+      `\tfetch = +refs/heads/*:refs/remotes/${remote.name}/*`,
+    );
+  }
+  const gitConfigBody = [
+    "[core]",
+    "\trepositoryformatversion = 0",
+    "\tfilemode = true",
+    "\tbare = false",
+    "\tworktree = /workspace",
+    "\tcheckStat = minimal",
+    "\ttrustctime = false",
+    "\tfsmonitor = false",
+    "[safe]",
+    "\tdirectory = /workspace",
+    ...remoteConfigLines,
+    "",
+  ].join("\n");
+
+  const lines: Array<string> = [
+    "set -eu",
+    "mkdir -p -- /noli/gitdir/objects/info /noli/gitdir/refs/heads /noli/gitdir/refs/tags",
+    'printf "/noli/git-objects\\n" > /noli/gitdir/objects/info/alternates',
+    `cat <<'NOLI_GIT_CFG_EOF' > /noli/gitdir/config\n${gitConfigBody}NOLI_GIT_CFG_EOF`,
+    "if [ ! -e /noli/home/.gitconfig ] && [ ! -L /noli/home/.gitconfig ]; then",
+    '  printf "[safe]\\n\\tdirectory = /workspace\\n" > /noli/home/.gitconfig',
+    "fi",
+    // Seed `.claude.json` once without MCP servers (Server v2 §5.5).
+    "if [ ! -e /noli/home/.claude/.claude.json ] && [ ! -L /noli/home/.claude/.claude.json ]; then",
+    '  printf "{}\\n" > /noli/home/.claude/.claude.json',
+    "fi",
+  ];
+
+  if (input.threadBranch !== null && input.threadBranch.trim().length > 0) {
+    const branchRef = `refs/heads/${input.threadBranch.trim()}`;
+    lines.push(
+      `branch_dir=$(dirname -- ${shellQuote(`/noli/gitdir/${branchRef}`)})`,
+      'mkdir -p -- "$branch_dir"',
+      `printf "%s\\n" "$NOLI_BASE_COMMIT" > ${shellQuote(`/noli/gitdir/${branchRef}`)}`,
+      `printf "ref: %s\\n" ${shellQuote(branchRef)} > /noli/gitdir/HEAD`,
+    );
+  } else {
+    lines.push('printf "%s\\n" "$NOLI_BASE_COMMIT" > /noli/gitdir/HEAD');
+  }
+
+  lines.push(
+    "rm -f /noli/gitdir/index.lock",
+    "if [ ! -e /noli/gitdir/index ] && [ ! -L /noli/gitdir/index ]; then",
+    '  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c safe.directory=/noli/gitdir -c core.fsmonitor=false --git-dir=/noli/gitdir read-tree "$NOLI_BASE_COMMIT"',
+    "fi",
+  );
+  return lines.join("\n");
+}
+
+const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphemeralInitContainer")(
+  function* (input: {
+    readonly conn: DockerEngine.DockerConnection;
+    readonly threadId: ThreadId;
+    readonly role: string;
+    readonly pinnedImage: string;
+    readonly user: string;
+    readonly env: ReadonlyArray<string>;
+    readonly script: string;
+    readonly capAdd: ReadonlyArray<string>;
+    readonly mounts: ReadonlyArray<Record<string, unknown>>;
+    readonly hooks: VolumeInitHooks;
+  }) {
+    const initName = `noli-${input.role}-${ContainerPaths.containerThreadSlug(input.threadId)}-${NodeCrypto.randomBytes(4).toString("hex")}`;
+    yield* input.hooks.recordRuntimeResource({
+      engineId: input.conn.info.id,
+      kind: "container",
+      name: initName,
+      role: input.role,
+      threadId: input.threadId,
+      dockerId: null,
+    });
+
+    const created = yield* input.conn
+      .send(
+        `create:${input.role}`,
+        "POST",
+        `/containers/create?name=${encodeURIComponent(initName)}`,
+        {
+          Image: input.pinnedImage,
+          User: input.user,
+          Env: input.env,
+          Entrypoint: ["/bin/sh", "-c", input.script],
+          Labels: input.hooks.runtimeLabels(input.role, input.threadId),
+          HostConfig: {
+            NetworkMode: "none",
+            CapDrop: ["ALL"],
+            ...(input.capAdd.length > 0 ? { CapAdd: input.capAdd } : {}),
+            SecurityOpt: ["no-new-privileges:true"],
+            ReadonlyRootfs: true,
+            PidsLimit: 128,
+            Memory: 512 * 1024 * 1024,
+            Tmpfs: { "/tmp": "rw,nosuid,nodev,size=64m" },
+            Mounts: input.mounts,
+          },
+        },
+      )
+      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+
+    const containerId =
+      typeof record(created.body).Id === "string" ? (record(created.body).Id as string) : null;
+    if (created.status >= 300 || containerId === null) {
+      yield* input.hooks.forgetRuntimeResource({
+        engineId: input.conn.info.id,
+        kind: "container",
+        name: initName,
+      });
+      return yield* new ContainerOperationError({
+        operation: input.role,
+        detail: `Failed to create ${input.role} container (HTTP ${created.status}).`,
+      });
+    }
+
+    yield* input.hooks.updateRuntimeResourceId({
+      engineId: input.conn.info.id,
+      kind: "container",
+      name: initName,
+      dockerId: containerId,
+    });
+
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        const started = yield* input.conn
+          .send(
+            `start:${input.role}`,
+            "POST",
+            `/containers/${encodeURIComponent(containerId)}/start`,
+          )
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        if (started.status >= 300 && started.status !== 304) {
+          return yield* new ContainerOperationError({
+            operation: input.role,
+            detail: `${input.role} container failed to start (HTTP ${started.status}).`,
+          });
+        }
+        const waited = yield* input.conn
+          .send(`wait:${input.role}`, "POST", `/containers/${encodeURIComponent(containerId)}/wait`)
+          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        const exitCode = record(waited.body).StatusCode;
+        if (waited.status >= 300 || exitCode !== 0) {
+          return yield* new ContainerOperationError({
+            operation: input.role,
+            detail: `${input.role} exited with status ${String(exitCode ?? waited.status)}.`,
+          });
+        }
+      }),
+      input.conn
+        .send(
+          `remove:${input.role}`,
+          "DELETE",
+          `/containers/${encodeURIComponent(containerId)}?force=true`,
+        )
+        .pipe(
+          Effect.ignore,
+          Effect.andThen(
+            input.hooks
+              .forgetRuntimeResource({
+                engineId: input.conn.info.id,
+                kind: "container",
+                name: initName,
+              })
+              .pipe(Effect.ignore),
+          ),
+        ),
+    );
+  },
+);
+
+/**
+ * Ensures all 4 thread volumes (`home`, `claude`, `codex`, `gitdir`) exist, runs unconditional
+ * pinned-image root stub normalization, optionally runs M1 `.claude` migration as harness user,
+ * and seeds the private gitdir once as the harness user (never root!).
+ */
+export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThreadVolumes")(
+  function* (input: {
+    readonly conn: DockerEngine.DockerConnection;
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+    /** Always Noli's pinned image (never the user's `image` override). */
+    readonly pinnedImage: string;
+    readonly homeVolume: string;
+    readonly claudeVolume: string;
+    readonly codexVolume: string;
+    readonly gitdirVolume: string;
+    readonly hostObjectsDir: string;
+    readonly passwdPath: string;
+    readonly groupPath: string;
+    readonly baseCommit: string;
+    readonly threadBranch: string | null;
+    readonly sanitizedRemotes: ReadonlyArray<SanitizedContainerRemote>;
+    readonly identity: VolumeInitIdentity;
+    readonly existingVolumeLayout: number;
+    readonly gitdirSeededAt: string | null;
+    readonly hooks: VolumeInitHooks;
+  }) {
+    const volumeSpecs = [
+      [input.homeVolume, "home"],
+      [input.claudeVolume, "claude"],
+      [input.codexVolume, "codex"],
+      [input.gitdirVolume, "gitdir"],
+    ] as const;
+
+    let createdClaudeFresh = false;
+    let homeExistedBefore = false;
+
+    for (const [name, role] of volumeSpecs) {
+      yield* input.hooks.recordRuntimeResource({
+        engineId: input.conn.info.id,
+        kind: "volume",
+        name,
+        role: `thread-${role}-volume`,
+        threadId: input.threadId,
+        dockerId: name,
+      });
+      const existing = yield* input.conn
+        .send("inspectThreadVolume", "GET", `/volumes/${encodeURIComponent(name)}`)
+        .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+      if (existing.status === 200) {
+        if (role === "home") homeExistedBefore = true;
+        continue;
+      }
+      if (existing.status !== 404) {
+        return yield* new ContainerOperationError({
+          operation: "inspectThreadVolume",
+          detail: `Docker returned HTTP ${existing.status} inspecting volume ${name}.`,
+        });
+      }
+      const created = yield* input.conn
+        .send("createThreadVolume", "POST", "/volumes/create", {
+          Name: name,
+          Labels: input.hooks.runtimeLabels("thread-volume", input.threadId, {
+            "noli.role": role,
+            "noli.project_id": input.projectId,
+          }),
+        })
+        .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+      if (created.status >= 300) {
+        return yield* new ContainerOperationError({
+          operation: "createThreadVolume",
+          detail: `Docker returned HTTP ${created.status} creating volume ${name}.`,
+        });
+      }
+      if (role === "claude") createdClaudeFresh = true;
+    }
+
+    const needsRecursiveChown = input.existingVolumeLayout < CURRENT_VOLUME_LAYOUT;
+
+    // 1. Unconditional root stub normalization in pinned image (NO skip condition, NO /workspace, NO git).
+    yield* runEphemeralInitContainer({
+      conn: input.conn,
+      threadId: input.threadId,
+      role: "volume-init",
+      pinnedImage: input.pinnedImage,
+      user: "0:0",
+      env: [`NOLI_UID=${input.identity.uid}`, `NOLI_GID=${input.identity.gid}`],
+      script: buildRootVolumeInitScript({ needsRecursiveChown }),
+      capAdd: ["CHOWN", "FOWNER", "DAC_OVERRIDE"],
+      mounts: [
+        {
+          Type: "volume",
+          Source: input.homeVolume,
+          Target: "/noli/home",
+          VolumeOptions: { NoCopy: true },
+        },
+        {
+          Type: "volume",
+          Source: input.claudeVolume,
+          Target: "/noli/claude-vol",
+          VolumeOptions: { NoCopy: true },
+        },
+        {
+          Type: "volume",
+          Source: input.codexVolume,
+          Target: "/noli/codex-vol",
+          VolumeOptions: { NoCopy: true },
+        },
+        {
+          Type: "volume",
+          Source: input.gitdirVolume,
+          Target: "/noli/gitdir",
+          VolumeOptions: { NoCopy: true },
+        },
+      ],
+      hooks: input.hooks,
+    });
+
+    // 2. M1 -> M2 one-time `.claude` copy as harness user (preserves M1 transcripts when upgrading).
+    if (needsRecursiveChown && homeExistedBefore && createdClaudeFresh) {
+      yield* runEphemeralInitContainer({
+        conn: input.conn,
+        threadId: input.threadId,
+        role: "claude-migrate",
+        pinnedImage: input.pinnedImage,
+        user: input.identity.harnessUser,
+        env: [],
+        script: buildLegacyClaudeCopyScript(),
+        capAdd: [],
+        mounts: [
+          {
+            Type: "bind",
+            Source: input.passwdPath,
+            Target: "/etc/passwd",
+            ReadOnly: true,
+          },
+          {
+            Type: "bind",
+            Source: input.groupPath,
+            Target: "/etc/group",
+            ReadOnly: true,
+          },
+          {
+            Type: "volume",
+            Source: input.homeVolume,
+            Target: "/noli/home",
+            VolumeOptions: { NoCopy: true },
+          },
+          {
+            Type: "volume",
+            Source: input.claudeVolume,
+            Target: "/noli/claude-vol",
+            VolumeOptions: { NoCopy: true },
+          },
+        ],
+        hooks: input.hooks,
+      });
+    }
+
+    // 3. One-time Git seeding as harness user (NEVER root, NEVER mounting /workspace).
+    let nextGitdirSeededAt = input.gitdirSeededAt;
+    if (nextGitdirSeededAt === null) {
+      yield* runEphemeralInitContainer({
+        conn: input.conn,
+        threadId: input.threadId,
+        role: "git-seed",
+        pinnedImage: input.pinnedImage,
+        user: input.identity.harnessUser,
+        env: [`NOLI_BASE_COMMIT=${input.baseCommit}`, "HOME=/noli/home"],
+        script: buildHarnessGitSeedScript({
+          remotes: input.sanitizedRemotes,
+          threadBranch: input.threadBranch,
+        }),
+        capAdd: [],
+        mounts: [
+          {
+            Type: "bind",
+            Source: input.hostObjectsDir,
+            Target: "/noli/git-objects",
+            ReadOnly: true,
+          },
+          {
+            Type: "bind",
+            Source: input.passwdPath,
+            Target: "/etc/passwd",
+            ReadOnly: true,
+          },
+          {
+            Type: "bind",
+            Source: input.groupPath,
+            Target: "/etc/group",
+            ReadOnly: true,
+          },
+          {
+            Type: "volume",
+            Source: input.homeVolume,
+            Target: "/noli/home",
+            VolumeOptions: { NoCopy: true },
+          },
+          {
+            Type: "volume",
+            Source: input.claudeVolume,
+            Target: "/noli/home/.claude",
+            VolumeOptions: { NoCopy: true },
+          },
+          {
+            Type: "volume",
+            Source: input.gitdirVolume,
+            Target: "/noli/gitdir",
+            VolumeOptions: { NoCopy: true },
+          },
+        ],
+        hooks: input.hooks,
+      });
+      nextGitdirSeededAt = DateTime.formatIso(yield* DateTime.now);
+    }
+
+    return {
+      volumeLayout: CURRENT_VOLUME_LAYOUT,
+      gitdirSeededAt: nextGitdirSeededAt,
+    };
+  },
+);

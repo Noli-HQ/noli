@@ -38,8 +38,9 @@ const makeTestPathsLayer = Layer.effect(
 
 const layerIngressTest = ContainerIngress.layer.pipe(Layer.provideMerge(makeTestPathsLayer));
 
-const sendIngressAuth = (
+const sendIngressPost = (
   ingressSocketPath: string,
+  path: string,
   preface: Record<string, unknown>,
   body: Record<string, unknown>,
 ): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> =>
@@ -48,7 +49,7 @@ const sendIngressAuth = (
     const socket = NodeNet.createConnection(ingressSocketPath, () => {
       socket.write(
         `${JSON.stringify(preface)}\n` +
-          `POST /authorize-provider HTTP/1.1\r\n` +
+          `POST ${path} HTTP/1.1\r\n` +
           `Host: noli-ingress\r\n` +
           `Content-Type: application/json\r\n` +
           `Content-Length: ${Buffer.byteLength(rawBody)}\r\n` +
@@ -66,6 +67,12 @@ const sendIngressAuth = (
       resolve({ status, json: JSON.parse(rest) as Record<string, unknown> });
     });
   });
+
+const sendIngressAuth = (
+  ingressSocketPath: string,
+  preface: Record<string, unknown>,
+  body: Record<string, unknown>,
+) => sendIngressPost(ingressSocketPath, "/authorize-provider", preface, body);
 
 it("restricts ContainerIngress HTTP requests to POST/GET/DELETE /mcp and method-pins Claude paths", () => {
   expect(ContainerIngress.isAllowedContainerIngressRequest("POST", "/mcp")).toBe(true);
@@ -244,5 +251,143 @@ it.live(
       yield* ingress.closeThread(threadA);
       yield* closedA;
       expect(sockB.destroyed).toBe(false);
+
+      // 6. Channel isolation for authorize-git and git-push-result + default-deny WebSocket upgrade.
+      const recordedPushes: Array<string> = [];
+      yield* ingress.registerGitBinding(threadB, {
+        generation: 2,
+        authorizeGit: (req) =>
+          Effect.succeed({
+            allowed: req.host === "github.com",
+            pushId: "push-once-1",
+            injectHeaders: { Authorization: "Basic Z2l0OnRva2Vu" },
+          }),
+        recordPushResult: (req) =>
+          Effect.sync(() => {
+            if (recordedPushes.includes(req.pushId)) {
+              return { ok: false, error: "push_id already used" };
+            }
+            recordedPushes.push(req.pushId);
+            return { ok: true };
+          }),
+      });
+
+      const gitAuthOk = yield* Effect.promise(() =>
+        sendIngressPost(
+          paths.ingressSocketPath,
+          "/authorize-git",
+          {
+            version: 1,
+            thread_id: threadB,
+            generation: 2,
+            confinement: "container",
+            channel: "authorize-git",
+          },
+          {
+            version: 1,
+            thread_id: threadB,
+            generation: 2,
+            confinement: "container",
+            host: "github.com",
+            repo_path: "/acme/app.git",
+            operation: "push",
+            method: "POST",
+            path: "/acme/app.git/git-receive-pack",
+          },
+        ),
+      );
+      expect(gitAuthOk.status).toBe(200);
+      expect(gitAuthOk.json.allowed).toBe(true);
+      expect(gitAuthOk.json.push_id).toBe("push-once-1");
+
+      // Cross-channel call: /authorize-git over "git-push-result" channel MUST be rejected.
+      const wrongChannel = yield* Effect.promise(() =>
+        sendIngressPost(
+          paths.ingressSocketPath,
+          "/authorize-git",
+          {
+            version: 1,
+            thread_id: threadB,
+            generation: 2,
+            confinement: "container",
+            channel: "git-push-result",
+          },
+          { version: 1, thread_id: threadB, generation: 2 },
+        ),
+      );
+      expect(wrongChannel.status).toBe(404);
+
+      // Dedicated git-push-result channel records once and rejects replay.
+      const pushBody = {
+        version: 1,
+        thread_id: threadB,
+        generation: 2,
+        push_id: "push-once-1",
+        confirmed_refs: [
+          {
+            ref: "refs/heads/feat-1",
+            kind: "create",
+            old_oid: "0".repeat(40),
+            new_oid: "a".repeat(40),
+          },
+        ],
+      };
+      const pushFirst = yield* Effect.promise(() =>
+        sendIngressPost(
+          paths.ingressSocketPath,
+          "/git-push-result",
+          {
+            version: 1,
+            thread_id: threadB,
+            generation: 2,
+            confinement: "container",
+            channel: "git-push-result",
+          },
+          pushBody,
+        ),
+      );
+      expect(pushFirst.status).toBe(200);
+      expect(pushFirst.json.ok).toBe(true);
+
+      const pushReplay = yield* Effect.promise(() =>
+        sendIngressPost(
+          paths.ingressSocketPath,
+          "/git-push-result",
+          {
+            version: 1,
+            thread_id: threadB,
+            generation: 2,
+            confinement: "container",
+            channel: "git-push-result",
+          },
+          pushBody,
+        ),
+      );
+      expect(pushReplay.json.ok).toBe(false);
+
+      // WebSocket upgrade on authorize-provider is denied by default unless allowWebSocketUpgrade is set.
+      const wsDenied = yield* Effect.promise(() =>
+        sendIngressAuth(
+          paths.ingressSocketPath,
+          {
+            version: 1,
+            thread_id: threadA,
+            generation: 2,
+            confinement: "container",
+            channel: "authorize-provider",
+          },
+          {
+            version: 1,
+            thread_id: threadA,
+            generation: 2,
+            confinement: "container",
+            host: "api.anthropic.com",
+            method: "POST",
+            path: "/v1/messages",
+            upgrade: "websocket",
+          },
+        ),
+      );
+      expect(wsDenied.json.allowed).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(layerIngressTest)),
 );

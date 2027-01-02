@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
+import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as NoliProjectFileLoader from "./NoliProjectFileLoader.ts";
 
@@ -433,6 +434,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const projectFileLoader = yield* NoliProjectFileLoader.NoliProjectFileLoader;
+  const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
 
   const resolveIconHref = (href: string, sourceFile: string): ReadonlyArray<string> => {
     // `data:`, `https:` and `//host` icons name no project file, and a long data URL fails `stat`.
@@ -582,18 +584,31 @@ const make = Effect.gen(function* () {
     cwd: string,
     faviconPath?: string,
   ): Effect.fn.Return<string | null, ProjectFaviconResolutionError> {
-    const projectCwd = yield* workspacePaths.normalizeWorkspaceRoot(cwd).pipe(
+    let effectiveCwd = cwd;
+    const confinedCwd = yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(cwd));
+    if (confinedCwd !== null) {
+      if (Option.isNone(confinedWorkspaces)) return null;
+      const hostRoot = yield* confinedWorkspaces.value.hostProjectRootFor(cwd);
+      if (hostRoot === null) return null;
+      effectiveCwd = hostRoot;
+    }
+    const safeFaviconPath =
+      faviconPath !== undefined &&
+      (yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(faviconPath))) !== null
+        ? undefined
+        : faviconPath;
+    const projectCwd = yield* workspacePaths.normalizeWorkspaceRoot(effectiveCwd).pipe(
       Effect.mapError(
         (cause) =>
           new ProjectFaviconResolutionError({
             operation: "normalize-workspace",
-            workspaceRoot: cwd,
+            workspaceRoot: effectiveCwd,
             cause,
           }),
       ),
     );
-    if (faviconPath !== undefined) {
-      const existing = yield* findExistingFile(projectCwd, [faviconPath], "filesystem");
+    if (safeFaviconPath !== undefined) {
+      const existing = yield* findExistingFile(projectCwd, [safeFaviconPath], "filesystem");
       if (existing) {
         return existing;
       }

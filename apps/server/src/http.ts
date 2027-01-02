@@ -64,7 +64,12 @@ import * as OtlpTracer from "effect/observability/OtlpTracer";
 import * as OtlpSerialization from "effect/observability/OtlpSerialization";
 
 import * as ServerConfig from "./config.ts";
-import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
+import {
+  ASSET_ROUTE_PREFIX,
+  readMcpAppHtml,
+  resolveAsset,
+  type ResolvedAsset,
+} from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
@@ -81,6 +86,7 @@ import {
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
 } from "./auth/http.ts";
+import { assertHostPathAllowed } from "./containers/confinedFileSystem.ts";
 import * as MeshIngress from "./mesh/MeshIngress.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import {
@@ -201,6 +207,7 @@ function assetByteRange(header: string, size: bigint) {
 const FILE_PREVIEW_ETAG_MAX_BYTES = MCP_APP_MAX_HTML_BYTES;
 
 const readBoundedFile = Effect.fn("readBoundedFile")(function* (filePath: string, limit: number) {
+  yield* assertHostPathAllowed("readBoundedFile", filePath);
   const fs = yield* FileSystem.FileSystem;
   const info = yield* fs.stat(filePath);
   if (info.size > BigInt(limit)) return null;
@@ -879,6 +886,50 @@ export const layerAssetRoute = HttpRouter.add(
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
     if (asset.kind === "bytes") {
+      const bytesAsset: Extract<ResolvedAsset, { readonly kind: "bytes" }> = asset;
+      if (
+        bytesAsset.path !== undefined ||
+        bytesAsset.renderIntent !== undefined ||
+        bytesAsset.download === true
+      ) {
+        const headers = assetResponseHeaders(bytesAsset.path ?? "file", bytesAsset);
+        const isFilePreview = bytesAsset.renderIntent === "file-preview";
+        if (isFilePreview) {
+          headers["Cache-Control"] = "private, no-cache";
+        }
+        const htmlRenderScript =
+          (url.value.searchParams.has(HTML_RENDER_FULLSCREEN_PARAM)
+            ? HTML_RENDER_ESCAPE_SCRIPT
+            : "") +
+          (url.value.searchParams.has(HTML_RENDER_SELECTION_PARAM)
+            ? HTML_RENDER_SELECTION_SCRIPT
+            : "");
+        let body = bytesAsset.bytes;
+        if (!bytesAsset.download && headers["Content-Type"] === "text/html; charset=utf-8") {
+          const extraScript = (isFilePreview ? FILE_PREVIEW_SCROLL_SCRIPT : "") + htmlRenderScript;
+          if (extraScript.length > 0) {
+            const scriptBytes = new TextEncoder().encode(extraScript);
+            const combined = new Uint8Array(body.byteLength + scriptBytes.byteLength);
+            combined.set(body);
+            combined.set(scriptBytes, body.byteLength);
+            body = combined;
+          }
+        }
+        return yield* filePreviewHashedResponse(
+          body,
+          headers,
+          request.method === "HEAD" ? "HEAD" : "GET",
+          request.headers["if-none-match"],
+          {
+            acceptRanges: true,
+            ...(request.method === "GET" &&
+            request.headers.range !== undefined &&
+            request.headers["if-range"] === undefined
+              ? { rangeHeader: request.headers.range }
+              : {}),
+          },
+        );
+      }
       const digest = yield* Digest.Digest;
       const hash = yield* digest.digestHex(Digest.sha256, asset.bytes);
       const etag = `W/"b-${hash.slice(0, 32)}"`;

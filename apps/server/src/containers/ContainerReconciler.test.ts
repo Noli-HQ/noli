@@ -44,6 +44,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import migration010 from "../persistence/NoliMigrations/010_ThreadContainers.ts";
 import migration011 from "../persistence/NoliMigrations/011_ContainerThreadsM2.ts";
+import migration012 from "../persistence/NoliMigrations/012_ContainerThreadsM2A.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
@@ -439,6 +440,31 @@ const makeHarness = (options?: {
       listRecentOperations: Effect.fn("TestStore.listRecentOperations")((threadId) =>
         Effect.succeed([...state.operations.values()].filter((op) => op.threadId === threadId)),
       ),
+      getRuntimeMeta: Effect.fn("TestStore.getRuntimeMeta")(() => Effect.succeed(null)),
+      upsertBlockedHits: Effect.fn("TestStore.upsertBlockedHits")(() =>
+        Effect.succeed({ total: 0, overflow: 0 }),
+      ),
+      listBlockedHits: Effect.fn("TestStore.listBlockedHits")(() =>
+        Effect.succeed({ rows: [], total: 0, overflow: 0, nextCursor: null }),
+      ),
+      recordConfirmedPushRefs: Effect.fn("TestStore.recordConfirmedPushRefs")(() => Effect.void),
+      hasConfirmedPushRef: Effect.fn("TestStore.hasConfirmedPushRef")(() => Effect.succeed(false)),
+      insertApproval: Effect.fn("TestStore.insertApproval")(() => Effect.void),
+      getApproval: Effect.fn("TestStore.getApproval")(() => Effect.succeed(null)),
+      listPendingApprovals: Effect.fn("TestStore.listPendingApprovals")(() => Effect.succeed([])),
+      findPendingApprovalByTarget: Effect.fn("TestStore.findPendingApprovalByTarget")(() =>
+        Effect.succeed(null),
+      ),
+      findRecentDeclinedApproval: Effect.fn("TestStore.findRecentDeclinedApproval")(() =>
+        Effect.succeed(null),
+      ),
+      settleApproval: Effect.fn("TestStore.settleApproval")(() => Effect.succeed(false)),
+      cancelPendingApprovalsForThread: Effect.fn("TestStore.cancelPendingApprovalsForThread")(() =>
+        Effect.succeed([]),
+      ),
+      expirePendingApprovals: Effect.fn("TestStore.expirePendingApprovals")(() =>
+        Effect.succeed([]),
+      ),
     }),
   );
 
@@ -464,12 +490,14 @@ const makeHarness = (options?: {
       resolveHostObjectsDir: Effect.fn("TestGit.resolveHostObjectsDir")((projectRootPath) =>
         Effect.succeed(`${projectRootPath}/.git/objects`),
       ),
+      readHostRemotes: Effect.fn("TestGit.readHostRemotes")(() => Effect.succeed([])),
       prepareIsolation: Effect.fn("TestGit.prepareIsolation")((input) =>
         Effect.succeed({
           hostObjectsDir: `${input.projectRootPath}/.git/objects`,
           hostGitPointerFile: `/tmp/noli-test-ctr/gp/${input.threadId}.gitfile`,
           baseRef: ContainerGit.hostBaseKeepRef(input.threadId),
-          baseCommit: "a".repeat(40),
+          baseCommit: input.existingBaseCommit ?? "a".repeat(40),
+          threadBranch: input.existingThreadBranch ?? null,
         }),
       ),
       importCommits: Effect.fn("TestGit.importCommits")(function* (input) {
@@ -485,6 +513,7 @@ const makeHarness = (options?: {
           importedRef: ContainerGit.hostImportedThreadRef(input.threadId),
           importedCommit: "b".repeat(40),
           importedBranches: [],
+          fastForwardedBranch: null,
         };
       }),
       countUnimportedCommits: Effect.fn("TestGit.countUnimportedCommits")(function* () {
@@ -567,7 +596,11 @@ const makeHarness = (options?: {
           dockerEndpoint: "/var/run/docker.sock",
           toolsVolume: "noli-tools-linux-arm64-deadbeefcafe",
           homeVolume: ContainerRuntime.homeVolumeName(input.threadId),
+          claudeVolume: ContainerRuntime.claudeVolumeName(input.threadId),
+          codexVolume: ContainerRuntime.codexVolumeName(input.threadId),
           gitdirVolume: ContainerRuntime.gitdirVolumeName(input.threadId),
+          volumeLayout: 2,
+          gitdirSeededAt: "2026-12-01T00:00:00.000Z",
           identity,
         };
       }),
@@ -583,7 +616,24 @@ const makeHarness = (options?: {
           };
         },
       ),
+      createAndStartWorkspaceInspectContainer: Effect.fn(
+        "TestRuntime.createAndStartWorkspaceInspectContainer",
+      )(function* (input) {
+        yield* requireEngine(input.expectedEngineId);
+        const cid = `cid-wsinspect-${input.threadId}-${state.inspectContainersCreated.length + 1}`;
+        state.inspectContainersCreated.push(cid);
+        return {
+          containerId: cid,
+          dockerEndpoint: "/var/run/docker.sock",
+          identity,
+        };
+      }),
       removeGitInspectOrphan: Effect.fn("TestRuntime.removeGitInspectOrphan")(
+        function* (_threadId, expectedEngineId) {
+          yield* requireEngine(expectedEngineId);
+        },
+      ),
+      removeWorkspaceInspectOrphan: Effect.fn("TestRuntime.removeWorkspaceInspectOrphan")(
         function* (_threadId, expectedEngineId) {
           yield* requireEngine(expectedEngineId);
         },
@@ -631,15 +681,11 @@ const makeHarness = (options?: {
           Effect.orElseSucceed(() => ({ startedAt: null, imageDigest: null })),
         ),
       validateSharedFolders: Effect.fn("TestRuntime.validateSharedFolders")(function* (input) {
-        const out: Array<{
-          readonly source: string;
-          readonly target: string;
-          readonly mode: "ro" | "rw";
-        }> = [];
+        const out: Array<ContainerRuntime.ValidatedSharedFolderMount> = [];
         const overlaps = (a: string, b: string) =>
           a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
         for (const folder of input.folders) {
-          const validated =
+          const validatedBase =
             state.validateFolderOverride !== null
               ? yield* state.validateFolderOverride(folder)
               : {
@@ -647,6 +693,11 @@ const makeHarness = (options?: {
                   target: `/noli/mounts/test`,
                   mode: folder.mode,
                 };
+          const validated: ContainerRuntime.ValidatedSharedFolderMount = {
+            ...validatedBase,
+            dev: 1,
+            ino: out.length + 1,
+          };
           for (const existing of out) {
             if (overlaps(validated.source, existing.source)) {
               return yield* new ContainerOperationError({
@@ -711,6 +762,49 @@ const makeHarness = (options?: {
       execStdioSpec: Effect.fn("TestBroker.execStdioSpec")(() =>
         Effect.succeed({ command: "/usr/local/bin/noli-container-broker", args: ["exec-stdio"] }),
       ),
+      ping: Effect.fn("TestBroker.ping")(() =>
+        Effect.succeed({ ok: true, controlApiVersion: 2, protocolVersion: 2 }),
+      ),
+      status: Effect.fn("TestBroker.status")(() => Effect.succeed({ ok: true, containers: [] })),
+      openExecStream: Effect.fn("TestBroker.openExecStream")(() =>
+        Effect.fail(new ContainerOperationError({ operation: "openExecStream", detail: "stub" })),
+      ),
+      openPty: Effect.fn("TestBroker.openPty")(() =>
+        Effect.fail(new ContainerOperationError({ operation: "openPty", detail: "stub" })),
+      ),
+      fsStat: Effect.fn("TestBroker.fsStat")(() => Effect.succeed({ ok: true, exists: false })),
+      fsExists: Effect.fn("TestBroker.fsExists")(() => Effect.succeed(false)),
+      fsReaddir: Effect.fn("TestBroker.fsReaddir")(() =>
+        Effect.succeed({ ok: true, entries: [], truncated: false }),
+      ),
+      fsRead: Effect.fn("TestBroker.fsRead")(() =>
+        Effect.succeed({
+          header: { ok: true, bytes_read: 0, total_size: 0, next_offset: 0, eof: true },
+          data: Buffer.alloc(0),
+        }),
+      ),
+      fsTailOneShot: Effect.fn("TestBroker.fsTailOneShot")(() =>
+        Effect.succeed({ ok: true, event: "chunk", eof: true }),
+      ),
+      fsTailStream: () => Stream.empty,
+      dialLocal: Effect.fn("TestBroker.dialLocal")(() =>
+        Effect.fail(new ContainerOperationError({ operation: "dialLocal", detail: "stub" })),
+      ),
+      previewBind: Effect.fn("TestBroker.previewBind")((input) =>
+        Effect.succeed({
+          thread_id: input.threadId,
+          container_port: input.port,
+          host: "127.0.0.1",
+          host_port: 0,
+          url: "http://127.0.0.1:0",
+        }),
+      ),
+      previewUnbind: Effect.fn("TestBroker.previewUnbind")(() => Effect.succeed({ ok: true })),
+      previewList: Effect.fn("TestBroker.previewList")(() => Effect.succeed([])),
+      blockedSnapshot: Effect.fn("TestBroker.blockedSnapshot")(() =>
+        Effect.succeed({ ok: true, entries: [], overflow: 0 }),
+      ),
+      watchBlocked: () => Stream.empty,
     }),
   );
 
@@ -721,6 +815,8 @@ const makeHarness = (options?: {
       attach: () => {},
       registerProviderBinding: Effect.fn("TestIngress.register")(() => Effect.void),
       unregisterProviderBinding: Effect.fn("TestIngress.unregister")(() => Effect.void),
+      registerGitBinding: Effect.fn("TestIngress.registerGit")(() => Effect.void),
+      unregisterGitBinding: Effect.fn("TestIngress.unregisterGit")(() => Effect.void),
       closeThread: Effect.fn("TestIngress.closeThread")((threadId) =>
         Effect.sync(() => {
           state.closedIngress.push(threadId);
@@ -1954,6 +2050,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         const sql = yield* SqlClient.SqlClient;
         yield* migration010;
         yield* migration011;
+        yield* migration012;
         const threadId = ThreadId.make("t-op-restart");
         const pendingCmd = CommandId.make("cmd-pending-before-restart");
         const settledCmd = CommandId.make("cmd-settled-before-restart");
