@@ -1752,12 +1752,12 @@ const make = Effect.gen(function* () {
   });
 
   const areContainersEnabled = Effect.fnUntraced(function* () {
-    if (Option.isNone(serverEnvironment)) return true;
+    if (Option.isSome(hostEnv) && hostEnv.value.NOLI_CONTAINERS_DEV === "1") return true;
+    if (Option.isNone(serverEnvironment)) return false;
     const descriptor = yield* serverEnvironment.value.getDescriptor.pipe(
       Effect.orElseSucceed(() => null),
     );
-    if (descriptor?.capabilities?.containers === true) return true;
-    return Option.isSome(hostEnv) && hostEnv.value.NOLI_CONTAINERS_DEV === "1";
+    return descriptor?.capabilities?.containers === true;
   });
 
   const resolveLaunchExecutionTarget = Effect.fn(

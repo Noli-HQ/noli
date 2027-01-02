@@ -1416,7 +1416,56 @@ const layerBase: Layer.Layer<
             input.threadId,
             input.cancelUnsettledEffects,
           );
-          yield* effectOutbox.enqueue(input.effects);
+          // Apply container desired_state / desired_revision / force_delete atomically inside
+          // the commitCommand SQLite transaction (never pre-commit) and stamp the committed
+          // desired_revision onto each enqueued container effect.
+          const resolvedEffects: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+          const acceptedAtIso = DateTime.formatIso(input.acceptedAt);
+          for (const effect of input.effects) {
+            if (effect.request.type === "container.reconcile") {
+              const desired = effect.request.desired;
+              const rows = yield* sql<{ readonly desired_revision: number }>`
+                UPDATE thread_containers
+                SET desired_state = ${desired},
+                    revision = CASE WHEN desired_state != ${desired} THEN revision + 1 ELSE revision END,
+                    desired_revision = CASE WHEN desired_state != ${desired} THEN desired_revision + 1 ELSE desired_revision END,
+                    updated_at = ${acceptedAtIso}
+                WHERE thread_id = ${effect.threadId}
+                  AND desired_state != 'deleted'
+                  AND actual_state != 'deleted'
+                RETURNING desired_revision
+              `;
+              const desiredRevision = rows[0]?.desired_revision;
+              resolvedEffects.push(
+                desiredRevision === undefined
+                  ? effect
+                  : { ...effect, request: { ...effect.request, desiredRevision } },
+              );
+            } else if (effect.request.type === "container.cleanup") {
+              const forceInt = effect.request.force ? 1 : 0;
+              const rows = yield* sql<{ readonly desired_revision: number }>`
+                UPDATE thread_containers
+                SET desired_state = 'deleted',
+                    force_delete = CASE WHEN force_delete = 1 OR ${forceInt} = 1 THEN 1 ELSE 0 END,
+                    delete_blocked_reason = CASE WHEN ${forceInt} = 1 THEN NULL ELSE delete_blocked_reason END,
+                    revision = revision + 1,
+                    desired_revision = desired_revision + 1,
+                    updated_at = ${acceptedAtIso}
+                WHERE thread_id = ${effect.threadId}
+                  AND actual_state != 'deleted'
+                RETURNING desired_revision
+              `;
+              const desiredRevision = rows[0]?.desired_revision;
+              resolvedEffects.push(
+                desiredRevision === undefined
+                  ? effect
+                  : { ...effect, request: { ...effect.request, desiredRevision } },
+              );
+            } else {
+              resolvedEffects.push(effect);
+            }
+          }
+          yield* effectOutbox.enqueue(resolvedEffects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
             threadId: input.threadId,

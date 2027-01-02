@@ -10990,7 +10990,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const checkoutWorkers = configuredCheckoutWorkers ?? defaultCheckoutWorkers(hostPlatform);
     const confined = options?.confined === true;
     const confinedGitArgs: ReadonlyArray<string> = confined
-      ? ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+      ? [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "submodule.recurse=false",
+        ]
       : [];
     // The cache clones a full checkout, so a sparse or confined worktree uses Git's own checkout.
     const fastCheckout =

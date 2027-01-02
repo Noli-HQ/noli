@@ -1,16 +1,32 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CommandId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  NodeId,
+  ProjectId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+} from "@noli/contracts/baseSchemas";
 import {
   ContainerDeleteConfirmationStaleError,
   ContainerEngineUnavailable,
   ContainerOperationError,
   type ContainerGrant,
+  type ContainerOperationRecord,
   type ContainerRecord,
 } from "@noli/contracts/containers";
+import type {
+  OrchestrationV2ExecutionNode,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+} from "@noli/contracts/orchestrationV2";
+import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -23,6 +39,8 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import migration010 from "../persistence/NoliMigrations/010_ThreadContainers.ts";
 import migration011 from "../persistence/NoliMigrations/011_ContainerThreadsM2.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -40,6 +58,7 @@ import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 interface HarnessState {
   readonly records: Map<string, ContainerRecord>;
   readonly grants: Map<string, ContainerGrant>;
+  readonly operations: Map<string, ContainerOperationRecord & { readonly threadId: ThreadId }>;
   readonly stopped: Array<string>;
   readonly removedContainers: Array<string>;
   readonly removedVolumes: Array<string>;
@@ -60,6 +79,15 @@ interface HarnessState {
   removeContainerFails: boolean;
   updatePolicyFails: boolean;
   verifyAbsent: boolean;
+  validateFolderOverride:
+    | ((folder: {
+        readonly path: string;
+        readonly mode: "ro" | "rw";
+      }) => Effect.Effect<
+        { readonly source: string; readonly target: string; readonly mode: "ro" | "rw" },
+        ContainerOperationError
+      >)
+    | null;
   attachTaint: "port_squat" | null;
   unimportedCommits: number;
   postImportRemainingCommits: number;
@@ -71,10 +99,14 @@ interface HarnessState {
 
 const makeHarness = (options?: {
   readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly extraLayers?: Layer.Layer<
+    ProjectionStore.ProjectionStoreV2 | EventSink.EventSinkV2 | IdAllocator.IdAllocatorV2
+  >;
 }) => {
   const state: HarnessState = {
     records: new Map(),
     grants: new Map(),
+    operations: new Map(),
     stopped: [],
     removedContainers: [],
     removedVolumes: [],
@@ -95,6 +127,7 @@ const makeHarness = (options?: {
     removeContainerFails: false,
     updatePolicyFails: false,
     verifyAbsent: true,
+    validateFolderOverride: null,
     attachTaint: null,
     unimportedCommits: 0,
     postImportRemainingCommits: 0,
@@ -153,6 +186,18 @@ const makeHarness = (options?: {
             (r) => r.desiredState === "deleted" && r.actualState !== "deleted",
           ),
         ),
+      ),
+      listDeletedAwaitingWorktreeRemoval: Effect.fn("TestStore.listDeletedAwaitingWorktreeRemoval")(
+        () =>
+          Effect.succeed(
+            [...state.records.values()].filter(
+              (r) =>
+                r.executionTarget === "container" &&
+                r.actualState === "deleted" &&
+                r.worktreePath !== null &&
+                r.worktreeRemovedAt === null,
+            ),
+          ),
       ),
       countRetainedDeletes: Effect.fn("TestStore.countRetainedDeletes")(() =>
         Effect.succeed(
@@ -351,6 +396,43 @@ const makeHarness = (options?: {
       ),
       listRuntimeResources: Effect.fn("TestStore.listRuntimeResources")(() => Effect.succeed([])),
       isRuntimeResource: () => false,
+      recordOperationIfAbsent: Effect.fn("TestStore.recordOperationIfAbsent")((input) =>
+        Effect.sync(() => {
+          const existing = state.operations.get(input.commandId);
+          if (existing !== undefined) {
+            return { inserted: false, record: existing };
+          }
+          const created: ContainerOperationRecord & { readonly threadId: ThreadId } = {
+            commandId: input.commandId,
+            threadId: input.threadId,
+            kind: input.kind,
+            status: "pending",
+            updatedAt: input.updatedAt,
+            ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+          };
+          state.operations.set(input.commandId, created);
+          return { inserted: true, record: created };
+        }),
+      ),
+      settleOperation: Effect.fn("TestStore.settleOperation")((input) =>
+        Effect.sync(() => {
+          const existing = state.operations.get(input.commandId);
+          if (existing === undefined) return;
+          state.operations.set(input.commandId, {
+            ...existing,
+            status: input.status,
+            updatedAt: input.updatedAt,
+            ...(input.error === undefined ? {} : { error: input.error }),
+            ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+          });
+        }),
+      ),
+      getOperation: Effect.fn("TestStore.getOperation")((commandId) =>
+        Effect.succeed(state.operations.get(commandId) ?? null),
+      ),
+      listRecentOperations: Effect.fn("TestStore.listRecentOperations")((threadId) =>
+        Effect.succeed([...state.operations.values()].filter((op) => op.threadId === threadId)),
+      ),
     }),
   );
 
@@ -542,6 +624,25 @@ const makeHarness = (options?: {
           Effect.as({ startedAt: "2026-12-01T00:00:00.000Z", imageDigest: "sha256:test" }),
           Effect.orElseSucceed(() => ({ startedAt: null, imageDigest: null })),
         ),
+      validateSharedFolders: Effect.fn("TestRuntime.validateSharedFolders")(function* (input) {
+        const out: Array<{
+          readonly source: string;
+          readonly target: string;
+          readonly mode: "ro" | "rw";
+        }> = [];
+        for (const folder of input.folders) {
+          if (state.validateFolderOverride !== null) {
+            out.push(yield* state.validateFolderOverride(folder));
+          } else {
+            out.push({
+              source: folder.path,
+              target: `/noli/mounts/test`,
+              mode: folder.mode,
+            });
+          }
+        }
+        return out;
+      }),
     }),
   );
 
@@ -623,7 +724,9 @@ const makeHarness = (options?: {
     settingsLayer,
     Layer.succeed(HostProcess.Environment, {}),
   );
-  const reconcilerLayer = ContainerReconciler.layer.pipe(Layer.provide(baseDeps));
+  const reconcilerLayer = options?.extraLayers
+    ? ContainerReconciler.layer.pipe(Layer.provide(Layer.merge(baseDeps, options.extraLayers)))
+    : ContainerReconciler.layer.pipe(Layer.provide(baseDeps));
   const layer = Layer.mergeAll(reconcilerLayer, storeLayer, settingsLayer);
 
   return { state, layer };
@@ -750,14 +853,24 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       const threadId = ThreadId.make("t-tainted-del");
       state.attachTaint = "port_squat";
       return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-tainted-del-" }),
+        );
+        const repoDir = pathSvc.join(tmpRoot, "repo");
+        const wtDir = pathSvc.join(tmpRoot, "wt-tainted-del");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(wtDir, { recursive: true });
+
         const reconciler = yield* ContainerReconciler.ContainerReconciler;
         const store = yield* ContainerStore.ContainerStore;
 
         yield* reconciler.registerContainerThread({
           threadId,
           projectId: ProjectId.make("p-1"),
-          projectRootPath: "/repo/main",
-          worktreePath: "/repo/wt-tainted-del",
+          projectRootPath: repoDir,
+          worktreePath: wtDir,
         });
 
         const firstExit = yield* Effect.exit(reconciler.ensureRunning(threadId));
@@ -774,13 +887,15 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(state.detached).toContain(`${threadId}:git-inspect`);
         expect(state.removedContainers).toContain(state.inspectContainersCreated[0]);
 
-        // When import succeeds, non-forced delete of the tainted thread imports and purges cleanly.
+        // When import succeeds, non-forced delete of the tainted thread imports and purges volumes
+        // while preserving the bind-mounted worktree on disk (no silent rm -rf on unforced delete).
         state.importFails = false;
         yield* reconciler.deleteThread(threadId);
         expect(state.imported).toEqual([threadId]);
         expect(state.removedVolumes.length).toBe(2);
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
-      }).pipe(Effect.provide(layer));
+        expect(yield* fs.exists(wtDir)).toBe(true);
+      }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
     },
   );
 
@@ -1030,16 +1145,22 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(yield* store.setDesiredState(threadId, "stopped", "2026-01-01T00:00:02.000Z")).toBe(
           false,
         );
-        // Mark actual_state = deleted (untracking worktree), then attempt a stale upsert:
-        // SQL must reject the update AND in-memory confinement roots must stay empty.
+        // Mark actual_state = deleted: F5 guard stays armed until worktree_removed_at is confirmed,
+        // and SQL rejects stale upsert attempts on a deleted row.
         yield* store.updateState(threadId, {
           actualState: "deleted",
           updatedAt: "2026-01-01T00:00:03.000Z",
         });
-        expect(store.confinedWorktreeRoots().size).toBe(0);
-        yield* store.upsert({ ...baseRecord, desiredState: "running", actualState: "running" });
+        expect(store.confinedWorktreeRoots().size).toBe(1);
+        const upsertResult = yield* store.upsert({
+          ...baseRecord,
+          desiredState: "running",
+          actualState: "running",
+        });
+        expect(upsertResult).toBe(false);
         expect((yield* store.get(threadId))?.desiredState).toBe("deleted");
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
+        yield* store.markWorktreeRemoved(threadId, "2026-01-01T00:00:04.000Z");
         expect(store.confinedWorktreeRoots().size).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(sqliteStoreLayer));
     },
@@ -1514,9 +1635,13 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         yield* reconciler.ensureRunning(threadId);
         expect(state.createCalls).toBe(1);
 
-        // Subscribe before triggering ops so settledOperations deltas are deterministic.
+        // Gate mutations on the initial snapshot arriving so PubSub subscription is active first.
         const cmdRebuild = CommandId.make("cmd:reb-1");
+        const rebuildSubscribed = yield* Deferred.make<void>();
         const settledFib = yield* reconciler.subscribeState(threadId).pipe(
+          Stream.tap((ev) =>
+            ev.type === "snapshot" ? Deferred.succeed(rebuildSubscribed, undefined) : Effect.void,
+          ),
           Stream.filter(
             (ev): ev is Extract<typeof ev, { readonly type: "update" }> =>
               ev.type === "update" &&
@@ -1524,8 +1649,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           ),
           Stream.map((ev) => ev.settledOperations!.find((op) => op.commandId === cmdRebuild)!),
           Stream.runHead,
-          Effect.forkScoped,
+          Effect.forkScoped({ startImmediately: true }),
         );
+        yield* Deferred.await(rebuildSubscribed);
         yield* reconciler.requestRebuild({ commandId: cmdRebuild, threadId, clearHome: true });
         // Repeated commandId must be deduplicated without running rebuild a second time.
         yield* reconciler.requestRebuild({ commandId: cmdRebuild, threadId, clearHome: true });
@@ -1548,7 +1674,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         });
         state.updatePolicyFails = true;
         const cmdRevoke = CommandId.make("cmd:revoke-fail-1");
+        const revokeSubscribed = yield* Deferred.make<void>();
         const failFib = yield* reconciler.subscribeState(threadId).pipe(
+          Stream.tap((ev) =>
+            ev.type === "snapshot" ? Deferred.succeed(revokeSubscribed, undefined) : Effect.void,
+          ),
           Stream.filter(
             (ev): ev is Extract<typeof ev, { readonly type: "update" }> =>
               ev.type === "update" &&
@@ -1556,8 +1686,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           ),
           Stream.map((ev) => ev.settledOperations!.find((op) => op.commandId === cmdRevoke)!),
           Stream.runHead,
-          Effect.forkScoped,
+          Effect.forkScoped({ startImmediately: true }),
         );
+        yield* Deferred.await(revokeSubscribed);
         yield* reconciler.requestRevokeGrant({ commandId: cmdRevoke, threadId, grantId });
         const settledRevoke = Option.getOrThrow(yield* Fiber.join(failFib));
         expect(settledRevoke.status).toBe("failed");
@@ -1632,7 +1763,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       return Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const pathSvc = yield* Path.Path;
-        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "noli-abort-test-" });
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-abort-test-" }),
+        );
         const repoDir = pathSvc.join(tmpRoot, "repo");
         const wtDir1 = pathSvc.join(tmpRoot, "wt-1");
         const wtDir2 = pathSvc.join(tmpRoot, "wt-2");
@@ -1729,5 +1862,288 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         }).pipe(Effect.provide(sqlLayer));
       }).pipe(Effect.provide(layer));
     },
+  );
+
+  it.effect(
+    "retries transient forced worktree removal on reconcilePending and releases ENOENT M1 deleted guards",
+    () => {
+      const { state, layer } = makeHarness();
+      const threadForced = ThreadId.make("t-forced-retry");
+      const threadMissing = ThreadId.make("t-m1-enoent");
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-f5-retry-" }),
+        );
+        const repoDir = pathSvc.join(tmpRoot, "repo");
+        const wtForced = pathSvc.join(tmpRoot, "wt-forced");
+        const wtGone = pathSvc.join(tmpRoot, "wt-already-gone");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(wtForced, { recursive: true });
+
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.registerContainerThread({
+          threadId: threadForced,
+          projectId: ProjectId.make("p-f5"),
+          projectRootPath: repoDir,
+          worktreePath: wtForced,
+        });
+        yield* reconciler.ensureRunning(threadForced);
+
+        // Simulate container still seen on first verification so worktree removal is deferred.
+        state.verifyAbsent = false;
+        yield* reconciler.deleteThread(threadForced, { force: true });
+        expect(state.records.get(threadForced)?.actualState).toBe("deleted");
+        expect(state.records.get(threadForced)?.worktreeRemovedAt).toBeNull();
+        expect(yield* fs.exists(wtForced)).toBe(true);
+
+        // Seed a legacy M1 deleted row whose directory is already ENOENT on disk.
+        state.records.set(threadMissing, {
+          ...state.records.get(threadForced)!,
+          threadId: threadMissing,
+          worktreePath: wtGone,
+          forceDelete: false,
+          worktreeRemovedAt: null,
+          desiredState: "deleted",
+          actualState: "deleted",
+        });
+
+        // Once engine confirms container absent, reconcilePending removes wtForced AND releases wtGone.
+        state.verifyAbsent = true;
+        yield* reconciler.reconcilePending();
+        expect(yield* fs.exists(wtForced)).toBe(false);
+        expect(state.records.get(threadForced)?.worktreeRemovedAt).not.toBeNull();
+        expect(state.records.get(threadMissing)?.worktreeRemovedAt).not.toBeNull();
+      }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
+    },
+  );
+
+  it.effect(
+    "validates folder paths BEFORE mutating containerPolicy or settling approval, and runs Docker rebuild asynchronously",
+    () => {
+      const threadId = ThreadId.make("t-approval-flow");
+      const projectId = ProjectId.make("p-approval");
+      const forbiddenReqId = RuntimeRequestId.make("req:forbidden-folder");
+      const validReqId = RuntimeRequestId.make("req:valid-folder");
+      const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+      const pendingRequests = new Map<
+        RuntimeRequestId,
+        {
+          readonly request: OrchestrationV2RuntimeRequest;
+          readonly node: OrchestrationV2ExecutionNode;
+          readonly item: OrchestrationV2TurnItem;
+        }
+      >();
+      const addPendingFolder = (requestId: RuntimeRequestId, folderPath: string) => {
+        const nodeId = NodeId.make(`node:${requestId}`);
+        pendingRequests.set(requestId, {
+          request: {
+            id: requestId,
+            nodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "container",
+            status: "pending",
+            responseCapability: { type: "server" },
+            createdAt: now,
+            resolvedAt: null,
+          },
+          node: {
+            id: nodeId,
+            threadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: nodeId,
+            kind: "approval_request",
+            status: "waiting",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: requestId,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: null,
+          },
+          item: {
+            id: TurnItemId.make(`item:${requestId}`),
+            threadId,
+            runId: null,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 0,
+            status: "waiting",
+            title: "Container folder",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "approval_request",
+            requestId,
+            requestKind: "container",
+            container: {
+              _tag: "folder",
+              path: folderPath,
+              requestedMode: "ro",
+              answers: ["allowRo", "allowProject", "decline"],
+            },
+          },
+        });
+      };
+      addPendingFolder(forbiddenReqId, "/tmp/noli-test-profile/.ssh");
+      addPendingFolder(validReqId, "/srv/allowed-fixtures");
+
+      const settledRequestIds: Array<RuntimeRequestId> = [];
+      const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+        getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+          Effect.succeed(pendingRequests.get(rid) ?? {}),
+        getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+          Effect.succeed(pendingRequests.get(rid)?.request),
+      } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+      const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+        write: (input: { readonly events: ReadonlyArray<unknown> }) =>
+          Effect.sync(() => {
+            for (const ev of input.events) {
+              const typed = ev as {
+                readonly type?: string;
+                readonly payload?: { readonly id?: RuntimeRequestId };
+              };
+              if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                settledRequestIds.push(typed.payload.id);
+                const cur = pendingRequests.get(typed.payload.id);
+                if (cur !== undefined) {
+                  pendingRequests.set(typed.payload.id, {
+                    ...cur,
+                    request: { ...cur.request, status: "resolved", resolvedAt: now },
+                  });
+                }
+              }
+            }
+            return input.events;
+          }),
+      } as unknown as EventSink.EventSinkV2["Service"]);
+      let nextEventSeq = 1;
+      const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+        allocate: {
+          event: () => Effect.sync(() => EventId.make(`evt:approval:${nextEventSeq++}`)),
+        },
+      } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+
+      const { state, layer } = makeHarness({
+        extraLayers: Layer.mergeAll(mockProjectionLayer, mockEventSinkLayer, mockIdLayer),
+      });
+      state.validateFolderOverride = (folder) =>
+        folder.path.includes(".ssh")
+          ? Effect.fail(
+              new ContainerOperationError({
+                operation: "validateSharedFolder",
+                detail: `Shared folder ${folder.path} overlaps credential path (.ssh) and is refused.`,
+              }),
+            )
+          : Effect.succeed({
+              source: folder.path,
+              target: "/noli/mounts/allowed-fixtures",
+              mode: folder.mode,
+            });
+
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* reconciler.registerContainerThread({
+          threadId,
+          projectId,
+          projectRootPath: "/repo/main",
+          worktreePath: "/repo/wt-approval",
+        });
+        yield* reconciler.ensureRunning(threadId);
+
+        // 1. Forbidden folder path fails BEFORE writing containerPolicy or settling the approval.
+        const forbiddenExit = yield* Effect.exit(
+          reconciler.answerApproval({
+            threadId,
+            requestId: forbiddenReqId,
+            answer: "allowProject",
+          }),
+        );
+        expect(Exit.isFailure(forbiddenExit)).toBe(true);
+        expect(settledRequestIds).not.toContain(forbiddenReqId);
+        expect((yield* settings.getSettings).containerPolicy.projects[projectId]).toBeUndefined();
+
+        // 2. Valid folder approval settles durably & returns BEFORE Docker recreate completes (Rule #1).
+        const createStarted = yield* Deferred.make<void>();
+        const createGate = yield* Deferred.make<void>();
+        state.createStarted = createStarted;
+        state.createGate = createGate;
+        yield* reconciler.answerApproval({
+          threadId,
+          requestId: validReqId,
+          answer: "allowProject",
+        });
+        expect(settledRequestIds).toContain(validReqId);
+        expect(
+          (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+        ).toEqual([{ path: "/srv/allowed-fixtures", mode: "ro" }]);
+        // Docker recreate was dispatched asynchronously and is waiting on createGate.
+        yield* Deferred.await(createStarted);
+        yield* Deferred.succeed(createGate, undefined);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "rejects bidirectional shared-folder overlap with confined container worktrees (both child and parent)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-bidir-overlap-" }),
+        );
+        const parentDir = pathSvc.join(tmpRoot, "worktrees");
+        const confinedWt = pathSvc.join(parentDir, "thread-a");
+        const childDir = pathSvc.join(confinedWt, "nested");
+        const safeDir = pathSvc.join(tmpRoot, "safe-data");
+        yield* fs.makeDirectory(childDir, { recursive: true });
+        yield* fs.makeDirectory(safeDir, { recursive: true });
+
+        const common = {
+          platform: "linux" as const,
+          homeDir: pathSvc.join(tmpRoot, "fake-home"),
+          stateDir: pathSvc.join(tmpRoot, "fake-state"),
+          baseDir: pathSvc.join(tmpRoot, "fake-base"),
+          engineSockets: new Set<string>(),
+          confinedWorktreeRoots: [confinedWt],
+        };
+
+        // Child inside confined worktree is rejected.
+        const childExit = yield* Effect.exit(
+          ContainerRuntime.validateSharedFoldersForContainer({
+            ...common,
+            folders: [{ path: childDir, mode: "ro" }],
+          }),
+        );
+        expect(Exit.isFailure(childExit)).toBe(true);
+
+        // Parent directory containing confined worktree is ALSO rejected (bidirectional!).
+        const parentExit = yield* Effect.exit(
+          ContainerRuntime.validateSharedFoldersForContainer({
+            ...common,
+            folders: [{ path: parentDir, mode: "ro" }],
+          }),
+        );
+        expect(Exit.isFailure(parentExit)).toBe(true);
+
+        // Unrelated sibling directory succeeds.
+        const ok = yield* ContainerRuntime.validateSharedFoldersForContainer({
+          ...common,
+          folders: [{ path: safeDir, mode: "ro" }],
+        });
+        expect(ok).toHaveLength(1);
+        expect(ok[0]?.source).toBe(safeDir);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

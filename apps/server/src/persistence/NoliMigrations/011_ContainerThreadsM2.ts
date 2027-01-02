@@ -108,4 +108,21 @@ export default Effect.gen(function* () {
     CREATE INDEX container_host_forks_target ON container_host_forks (target_thread_id)
     WHERE target_thread_id IS NOT NULL
   `;
+
+  // Durable command receipts for container RPC idempotency across retries and restarts (Rule #1).
+  yield* sql`
+    CREATE TABLE container_operations (
+      command_id TEXT NOT NULL PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
+      grant_id TEXT,
+      error TEXT,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE INDEX container_operations_thread_updated
+    ON container_operations (thread_id, updated_at)
+  `;
 });

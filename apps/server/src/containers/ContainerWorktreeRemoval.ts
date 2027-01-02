@@ -10,9 +10,8 @@ import {
 } from "@noli/contracts/containers";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as ChildProcess from "effect/process/ChildProcess";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
@@ -42,6 +41,10 @@ const pathExists = (targetPath: string) =>
     ),
   );
 
+/** Returns true strictly when `lstat` reports ENOENT (absent on disk). */
+export const isWorktreeAbsentOnDisk = (targetPath: string): Effect.Effect<boolean> =>
+  Effect.map(pathExists(targetPath), (exists) => !exists);
+
 /**
  * Permit-scoped F5 removal for confined worktrees: verifies Docker container absence first,
  * deletes the directory directly from Node, prunes from host root, and releases the F5 guard
@@ -56,6 +59,7 @@ export const removeConfinedWorktree = Effect.fn("ContainerWorktreeRemoval.remove
         ContainerStore.ContainerStore["Service"],
         "markWorktreeRemoved" | "resetWorktreeBinding"
       >;
+      readonly spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"] | undefined;
     },
   ): Effect.fn.Return<
     void,
@@ -99,8 +103,7 @@ export const removeConfinedWorktree = Effect.fn("ContainerWorktreeRemoval.remove
     }
 
     // Best-effort host-root prune with hooks & fsmonitor disabled; never spawns inside worktreePath.
-    const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
-    if (Option.isSome(spawner) && input.projectRootPath !== null) {
+    if (deps.spawner !== undefined && input.projectRootPath !== null) {
       const cmd = ChildProcess.make(
         "git",
         ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "worktree", "prune"],
@@ -113,7 +116,7 @@ export const removeConfinedWorktree = Effect.fn("ContainerWorktreeRemoval.remove
           env: { GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
         },
       );
-      yield* spawner.value.exitCode(cmd).pipe(Effect.ignore);
+      yield* deps.spawner.exitCode(cmd).pipe(Effect.ignore);
     }
 
     const now = DateTime.formatIso(yield* DateTime.now);

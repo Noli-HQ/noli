@@ -1,7 +1,15 @@
 import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
-import { CommandId, MessageId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@noli/contracts/baseSchemas";
+import { ContainerConfinementError } from "@noli/contracts/containers";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
+import type { ServerProvider } from "@noli/contracts/server";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -12,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
@@ -20,6 +29,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -61,6 +71,8 @@ interface LaunchFixtureOptions {
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>;
+  readonly containersEnabled?: boolean;
+  readonly providers?: ReadonlyArray<ServerProvider>;
   readonly containerServices?: Layer.Layer<
     ContainerStore.ContainerStore | ContainerReconciler.ContainerReconciler
   >;
@@ -90,6 +102,30 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     name: "thread-launch",
     baseDir: options.workspaceRoot,
     adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [codexAdapter]),
+    ...(options.containersEnabled === true
+      ? {
+          environmentDescriptor: {
+            environmentId: EnvironmentId.make("env-local"),
+            label: "Test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false, containers: true },
+          },
+        }
+      : {}),
+    ...(options.providers === undefined
+      ? {}
+      : {
+          providerRegistry: Layer.effect(
+            ProviderRegistry.ProviderRegistry,
+            Effect.map(ProviderRegistry.ProviderRegistry, (service) =>
+              ProviderRegistry.ProviderRegistry.of({
+                ...service,
+                getProviders: Effect.succeed(options.providers!),
+              }),
+            ),
+          ).pipe(Layer.provide(ProviderRegistry.layerEmpty)),
+        }),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -1161,12 +1197,83 @@ const claudeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
   openSession: () => Effect.die("provider execution is disabled in launch tests"),
 };
 
+const isContainerConfinementError = Schema.is(ContainerConfinementError);
+const isThreadLaunchError = Schema.is(ThreadLaunch.ThreadLaunchError);
+
+const extractConfinementCode = (cause: Cause.Cause<unknown>): string | undefined => {
+  const squashed = Cause.squash(cause);
+  if (isContainerConfinementError(squashed)) return squashed.code;
+  if (isThreadLaunchError(squashed) && isContainerConfinementError(squashed.cause)) {
+    return squashed.cause.code;
+  }
+  return undefined;
+};
+
+const testContainerProviders: ReadonlyArray<ServerProvider> = [
+  {
+    instanceId: modelSelection.instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-01T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+  },
+  {
+    instanceId: claudeSelection.instanceId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-01T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+  },
+];
+
 it.live(
-  "refuses container launch on local workspace, unsupported driver, and unauthorized direct thread.create",
+  "refuses container launch on local workspace, unsupported driver, disabled capability, and unauthorized direct thread.create",
   () =>
     withGitRepo("launch-container-gates-", ({ repo }) =>
       Effect.gen(function* () {
-        const fixture = makeLaunchFixture({ workspaceRoot: repo });
+        // Default fixture (capabilities.containers OFF) fails closed on container launches.
+        const disabledFixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          adapters: [codexAdapter, claudeAdapter],
+          providers: testContainerProviders,
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const disabledExit = yield* Effect.exit(
+            launches.launch({
+              ...launchInput({
+                command: "launch:ctr-disabled",
+                thread: "thread:ctr-disabled",
+                workspace: { type: "worktree", baseRef: "HEAD" },
+              }),
+              modelSelection: claudeSelection,
+              executionTarget: "container",
+            }),
+          );
+          assert.isTrue(Exit.isFailure(disabledExit));
+          if (Exit.isFailure(disabledExit)) {
+            assert.equal(extractConfinementCode(disabledExit.cause), "peer_unsupported");
+          }
+        }).pipe(Effect.provide(disabledFixture.layer));
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          adapters: [codexAdapter, claudeAdapter],
+          containersEnabled: true,
+          providers: testContainerProviders,
+        });
         yield* Effect.gen(function* () {
           const launches = yield* ThreadLaunch.ThreadLaunchService;
           const management = yield* ThreadManagement.ThreadManagementService;
@@ -1178,10 +1285,14 @@ it.live(
                 thread: "thread:ctr-local",
                 workspace: { type: "root" },
               }),
+              modelSelection: claudeSelection,
               executionTarget: "container",
             }),
           );
           assert.isTrue(Exit.isFailure(localExit));
+          if (Exit.isFailure(localExit)) {
+            assert.equal(extractConfinementCode(localExit.cause), "local_workspace_unsupported");
+          }
 
           const unsupportedDriverExit = yield* Effect.exit(
             launches.launch({
@@ -1194,6 +1305,9 @@ it.live(
             }),
           );
           assert.isTrue(Exit.isFailure(unsupportedDriverExit));
+          if (Exit.isFailure(unsupportedDriverExit)) {
+            assert.equal(extractConfinementCode(unsupportedDriverExit.cause), "unsupported_driver");
+          }
 
           const directCreateExit = yield* Effect.exit(
             management.dispatch({
@@ -1294,6 +1408,8 @@ it.live(
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
           adapters: [codexAdapter, claudeAdapter],
+          containersEnabled: true,
+          providers: testContainerProviders,
           containerServices,
         });
         yield* Effect.gen(function* () {
@@ -1367,7 +1483,7 @@ it.live(
           );
           assert.isTrue(Exit.isFailure(existingExit));
           if (Exit.isFailure(existingExit)) {
-            assert.include(String(Cause.squash(existingExit.cause)), "confined");
+            assert.equal(extractConfinementCode(existingExit.cause), "confined_path");
           }
         }).pipe(Effect.provide(fixture.layer));
 
@@ -1390,7 +1506,7 @@ it.live(
           );
           assert.isTrue(Exit.isFailure(rootExit));
           if (Exit.isFailure(rootExit)) {
-            assert.include(String(Cause.squash(rootExit.cause)), "confined");
+            assert.equal(extractConfinementCode(rootExit.cause), "confined_path");
           }
         }).pipe(Effect.provide(confinedRootFixture.layer));
       }).pipe(

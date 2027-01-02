@@ -2,7 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { CommandId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type {
   ContainerActualState,
   ContainerDesiredState,
@@ -11,12 +11,16 @@ import type {
   ContainerGrantKind,
   ContainerGrantMode,
   ContainerGrantScope,
+  ContainerOperationKind,
+  ContainerOperationRecord,
+  ContainerOperationStatus,
   ContainerRecord,
   ContainerTaintReason,
   ContainerWorkspaceMode,
   ExecutionTarget,
 } from "@noli/contracts/containers";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -90,6 +94,25 @@ interface RuntimeResourceSqlRow {
   readonly docker_id: string | null;
   readonly created_at: string;
 }
+
+interface ContainerOperationSqlRow {
+  readonly command_id: string;
+  readonly thread_id: string;
+  readonly kind: string;
+  readonly status: string;
+  readonly grant_id: string | null;
+  readonly error: string | null;
+  readonly updated_at: string;
+}
+
+const decodeOperation = (row: ContainerOperationSqlRow): ContainerOperationRecord => ({
+  commandId: row.command_id as CommandId,
+  kind: row.kind as ContainerOperationKind,
+  status: row.status as ContainerOperationStatus,
+  updatedAt: row.updated_at,
+  ...(row.error === null ? {} : { error: row.error }),
+  ...(row.grant_id === null ? {} : { grantId: row.grant_id }),
+});
 
 const projectWireActualState = (row: ThreadContainerRow): ContainerActualState => {
   if (
@@ -205,6 +228,9 @@ export class ContainerStore extends Context.Service<
     readonly listRunning: (projectId?: ProjectId) => Effect.Effect<ReadonlyArray<ContainerRecord>>;
     readonly listAllActiveContainers: () => Effect.Effect<ReadonlyArray<ContainerRecord>>;
     readonly listPendingCleanups: () => Effect.Effect<ReadonlyArray<ContainerRecord>>;
+    readonly listDeletedAwaitingWorktreeRemoval: () => Effect.Effect<
+      ReadonlyArray<ContainerRecord>
+    >;
     readonly countRetainedDeletes: () => Effect.Effect<number>;
     /** Returns false when conditional upsert matched a terminal deleted row (0 rows written). */
     readonly upsert: (record: ContainerRecord) => Effect.Effect<boolean>;
@@ -264,6 +290,30 @@ export class ContainerStore extends Context.Service<
       kind: ContainerRuntimeResourceKind,
       idOrName: string,
     ) => boolean;
+    /** Durable command receipts for container RPC idempotency (Rule #1). */
+    readonly recordOperationIfAbsent: (input: {
+      readonly commandId: CommandId;
+      readonly threadId: ThreadId;
+      readonly kind: ContainerOperationKind;
+      readonly updatedAt: string;
+      readonly grantId?: string | undefined;
+    }) => Effect.Effect<{ readonly inserted: boolean; readonly record: ContainerOperationRecord }>;
+    readonly settleOperation: (input: {
+      readonly commandId: CommandId;
+      readonly threadId: ThreadId;
+      readonly status: "succeeded" | "failed";
+      readonly updatedAt: string;
+      readonly error?: string | undefined;
+      readonly grantId?: string | undefined;
+      readonly retentionCutoffIso: string;
+      readonly maxSettledPerThread: number;
+    }) => Effect.Effect<void>;
+    readonly getOperation: (commandId: CommandId) => Effect.Effect<ContainerOperationRecord | null>;
+    readonly listRecentOperations: (
+      threadId: ThreadId,
+      cutoffIso: string,
+      maxSettled: number,
+    ) => Effect.Effect<ReadonlyArray<ContainerOperationRecord>>;
   }
 >()("noli/containers/ContainerStore") {}
 
@@ -346,15 +396,42 @@ const make = Effect.gen(function* () {
   });
 
   // F5: hydrate all unremoved confined worktrees on startup via the partial index.
-  const initialRows = yield* sql<{ readonly thread_id: string; readonly worktree_path: string }>`
-    SELECT thread_id, worktree_path
+  // For deleted rows whose directory is already ENOENT (e.g., M1 deleted rows or externally
+  // removed directories), immediately record worktree_removed_at to release the guard.
+  const initialRows = yield* sql<{
+    readonly thread_id: string;
+    readonly worktree_path: string;
+    readonly actual_state: string;
+  }>`
+    SELECT thread_id, worktree_path, actual_state
     FROM thread_containers
     WHERE worktree_path IS NOT NULL
       AND execution_target = 'container'
       AND worktree_removed_at IS NULL
   `.pipe(Effect.orDie);
 
+  const startupNowIso = DateTime.formatIso(yield* DateTime.now);
   for (const row of initialRows) {
+    if (row.actual_state === "deleted") {
+      const existsOnDisk = yield* Effect.promise(() =>
+        NodeFSP.lstat(row.worktree_path).then(
+          () => true,
+          (err: NodeJS.ErrnoException) => err.code !== "ENOENT",
+        ),
+      );
+      if (!existsOnDisk) {
+        yield* sql`
+          UPDATE thread_containers
+          SET worktree_removed_at = ${startupNowIso},
+              revision = revision + 1,
+              updated_at = ${startupNowIso}
+          WHERE thread_id = ${row.thread_id}
+            AND worktree_removed_at IS NULL
+        `.pipe(Effect.orDie);
+        yield* trackWorktree(row.thread_id, "container", row.worktree_path, startupNowIso);
+        continue;
+      }
+    }
     yield* trackWorktree(row.thread_id, "container", row.worktree_path, null);
   }
 
@@ -467,6 +544,20 @@ const make = Effect.gen(function* () {
         AND desired_state = 'deleted'
         AND actual_state != 'deleted'
       ORDER BY updated_at DESC
+    `.pipe(Effect.orDie);
+    return rows.map(decodeRecord);
+  });
+
+  const listDeletedAwaitingWorktreeRemoval = Effect.fn(
+    "ContainerStore.listDeletedAwaitingWorktreeRemoval",
+  )(function* () {
+    const rows = yield* sql<ThreadContainerRow>`
+      SELECT * FROM thread_containers
+      WHERE execution_target = 'container'
+        AND actual_state = 'deleted'
+        AND worktree_path IS NOT NULL
+        AND worktree_removed_at IS NULL
+      ORDER BY updated_at ASC
     `.pipe(Effect.orDie);
     return rows.map(decodeRecord);
   });
@@ -657,6 +748,7 @@ const make = Effect.gen(function* () {
     const written = yield* sql<{ readonly execution_target: string }>`
       UPDATE thread_containers
       SET worktree_path = NULL,
+          base_commit = NULL,
           container_id = NULL,
           config_digest = NULL,
           actual_state = 'absent',
@@ -1070,6 +1162,137 @@ const make = Effect.gen(function* () {
     return mirror.idsByKind[kind].has(trimmed) || mirror.namesByKind[kind].has(trimmed);
   };
 
+  const recordOperationIfAbsent = Effect.fn("ContainerStore.recordOperationIfAbsent")(
+    function* (input: {
+      readonly commandId: CommandId;
+      readonly threadId: ThreadId;
+      readonly kind: ContainerOperationKind;
+      readonly updatedAt: string;
+      readonly grantId?: string | undefined;
+    }) {
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const inserted = yield* sql<ContainerOperationSqlRow>`
+            INSERT OR IGNORE INTO container_operations (
+              command_id, thread_id, kind, status, grant_id, error, updated_at
+            ) VALUES (
+              ${input.commandId},
+              ${input.threadId},
+              ${input.kind},
+              'pending',
+              ${input.grantId ?? null},
+              NULL,
+              ${input.updatedAt}
+            )
+            RETURNING command_id, thread_id, kind, status, grant_id, error, updated_at
+          `;
+            if (inserted[0] !== undefined) {
+              return { inserted: true, record: decodeOperation(inserted[0]) };
+            }
+            const existing = yield* sql<ContainerOperationSqlRow>`
+            SELECT command_id, thread_id, kind, status, grant_id, error, updated_at
+            FROM container_operations
+            WHERE command_id = ${input.commandId}
+            LIMIT 1
+          `;
+            const row = existing[0];
+            return {
+              inserted: false,
+              record:
+                row !== undefined
+                  ? decodeOperation(row)
+                  : {
+                      commandId: input.commandId,
+                      kind: input.kind,
+                      status: "pending" as const,
+                      updatedAt: input.updatedAt,
+                      ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+                    },
+            };
+          }),
+        )
+        .pipe(Effect.orDie);
+    },
+  );
+
+  const settleOperation = Effect.fn("ContainerStore.settleOperation")(function* (input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly status: "succeeded" | "failed";
+    readonly updatedAt: string;
+    readonly error?: string | undefined;
+    readonly grantId?: string | undefined;
+    readonly retentionCutoffIso: string;
+    readonly maxSettledPerThread: number;
+  }) {
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            UPDATE container_operations
+            SET status = ${input.status},
+                error = ${input.error ?? null},
+                grant_id = COALESCE(${input.grantId ?? null}, grant_id),
+                updated_at = ${input.updatedAt}
+            WHERE command_id = ${input.commandId}
+          `;
+          // Retention: prune ONLY settled rows past TTL or exceeding per-thread cap; never evict pending.
+          yield* sql`
+            DELETE FROM container_operations
+            WHERE thread_id = ${input.threadId}
+              AND status != 'pending'
+              AND (
+                updated_at < ${input.retentionCutoffIso}
+                OR command_id NOT IN (
+                  SELECT command_id
+                  FROM container_operations
+                  WHERE thread_id = ${input.threadId} AND status != 'pending'
+                  ORDER BY updated_at DESC
+                  LIMIT ${input.maxSettledPerThread}
+                )
+              )
+          `;
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
+
+  const getOperation = Effect.fn("ContainerStore.getOperation")(function* (commandId: CommandId) {
+    const rows = yield* sql<ContainerOperationSqlRow>`
+      SELECT command_id, thread_id, kind, status, grant_id, error, updated_at
+      FROM container_operations
+      WHERE command_id = ${commandId}
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    return rows[0] === undefined ? null : decodeOperation(rows[0]);
+  });
+
+  const listRecentOperations = Effect.fn("ContainerStore.listRecentOperations")(function* (
+    threadId: ThreadId,
+    cutoffIso: string,
+    maxSettled: number,
+  ) {
+    const rows = yield* sql<ContainerOperationSqlRow>`
+      SELECT command_id, thread_id, kind, status, grant_id, error, updated_at
+      FROM container_operations
+      WHERE thread_id = ${threadId} AND status = 'pending'
+      UNION ALL
+      SELECT command_id, thread_id, kind, status, grant_id, error, updated_at
+      FROM (
+        SELECT command_id, thread_id, kind, status, grant_id, error, updated_at
+        FROM container_operations
+        WHERE thread_id = ${threadId}
+          AND status != 'pending'
+          AND updated_at >= ${cutoffIso}
+        ORDER BY updated_at DESC
+        LIMIT ${maxSettled}
+      )
+      ORDER BY updated_at ASC
+    `.pipe(Effect.orDie);
+    return rows.map(decodeOperation);
+  });
+
   return ContainerStore.of({
     get,
     isConfinedThread,
@@ -1078,6 +1301,7 @@ const make = Effect.gen(function* () {
     listRunning,
     listAllActiveContainers,
     listPendingCleanups,
+    listDeletedAwaitingWorktreeRemoval,
     countRetainedDeletes,
     upsert,
     setDesiredState,
@@ -1099,6 +1323,10 @@ const make = Effect.gen(function* () {
     removeRuntimeResourceByDockerId,
     listRuntimeResources,
     isRuntimeResource,
+    recordOperationIfAbsent,
+    settleOperation,
+    getOperation,
+    listRecentOperations,
   });
 });
 
@@ -1118,6 +1346,9 @@ export const layerEmpty = Layer.succeed(
       Effect.succeed([]),
     ),
     listPendingCleanups: Effect.fn("ContainerStore.listPendingCleanups")(() => Effect.succeed([])),
+    listDeletedAwaitingWorktreeRemoval: Effect.fn(
+      "ContainerStore.listDeletedAwaitingWorktreeRemoval",
+    )(() => Effect.succeed([])),
     countRetainedDeletes: Effect.fn("ContainerStore.countRetainedDeletes")(() => Effect.succeed(0)),
     upsert: Effect.fn("ContainerStore.upsert")(() => Effect.succeed(true)),
     setDesiredState: Effect.fn("ContainerStore.setDesiredState")(() => Effect.succeed(false)),
@@ -1149,5 +1380,22 @@ export const layerEmpty = Layer.succeed(
       Effect.succeed([]),
     ),
     isRuntimeResource: () => false,
+    recordOperationIfAbsent: Effect.fn("ContainerStore.recordOperationIfAbsent")((input) =>
+      Effect.succeed({
+        inserted: true,
+        record: {
+          commandId: input.commandId,
+          kind: input.kind,
+          status: "pending" as const,
+          updatedAt: input.updatedAt,
+          ...(input.grantId === undefined ? {} : { grantId: input.grantId }),
+        },
+      }),
+    ),
+    settleOperation: Effect.fn("ContainerStore.settleOperation")(() => Effect.void),
+    getOperation: Effect.fn("ContainerStore.getOperation")(() => Effect.succeed(null)),
+    listRecentOperations: Effect.fn("ContainerStore.listRecentOperations")(() =>
+      Effect.succeed([]),
+    ),
   }),
 );

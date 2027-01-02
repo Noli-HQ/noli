@@ -964,20 +964,13 @@ export const make = Effect.gen(function* () {
         : {}),
     };
     const now = yield* DateTime.now;
-    let containerDesiredRevision: number | undefined;
-    if (containerChild && Option.isSome(containerStore)) {
-      yield* containerStore.value.setDesiredState(threadId, "deleted", DateTime.formatIso(now), {
-        forceDelete: input.forceContainerDelete === true,
-      });
-      containerDesiredRevision = (yield* containerStore.value.get(threadId))?.desiredRevision;
-    }
     const plan = yield* planThreadDeletion({
       command,
       projection,
-      // Project removal cleans up the threads' and the project's Docker resources at once.
+      // Project removal cleans up the threads' and the project's Docker resources at once;
+      // EventSink.commitCommand atomically persists thread_containers.desired_state & force_delete.
       dockerCleanup: null,
       isContainerThread: containerChild,
-      containerDesiredRevision,
       attachmentIds: yield* threadProjections.getThreadAttachmentIds(threadId),
       now,
       idAllocator,
@@ -1053,6 +1046,7 @@ export const make = Effect.gen(function* () {
       // Acquire deletion lock and every child thread lock in sorted threadId order before
       // validating and committing ANY child thread.delete, so a stale child aborts atomically.
       const sortedIds = [...projectThreads].map((thread) => thread.id).toSorted();
+      const lockedIdSet = new Set(sortedIds);
       const withAllThreadLocks = <A, E, R>(
         ids: ReadonlyArray<ThreadId>,
         effect: Effect.Effect<A, E, R>,
@@ -1063,6 +1057,29 @@ export const make = Effect.gen(function* () {
         withAllThreadLocks(
           sortedIds,
           Effect.gen(function* () {
+            // Re-check live project threads under the deletion lock so a container thread created
+            // in the race window before lock acquisition cannot slip past confirmation validation.
+            const lockedSnapshot = yield* threadProjections
+              .getShellSnapshot({ projectId })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProjectOperationError({ operation: "list-threads", projectId, cause }),
+                ),
+              );
+            const liveLockedThreads = [
+              ...lockedSnapshot.threads,
+              ...lockedSnapshot.archivedThreads,
+            ];
+            for (const thread of liveLockedThreads) {
+              if (!lockedIdSet.has(thread.id)) {
+                return yield* new ProjectInvalidError({
+                  projectId,
+                  detail:
+                    "Project threads changed while preparing forced container deletion. Review and try again.",
+                });
+              }
+            }
             const lockedContainerIds: Array<ThreadId> = [];
             const activeRunThreadIds = new Set<ThreadId>();
             for (const thread of projectThreads) {

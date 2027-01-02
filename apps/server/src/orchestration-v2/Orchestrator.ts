@@ -316,7 +316,6 @@ import {
 import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
-import type { ContainerDesiredState } from "@noli/contracts/containers";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
@@ -2287,16 +2286,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* containerStore.value.isConfinedThread(thread.id);
     }
     return false;
-  });
-  const commitContainerDesiredState = Effect.fnUntraced(function* (
-    threadId: ThreadId,
-    desiredState: ContainerDesiredState,
-    options?: { readonly forceDelete?: boolean },
-  ) {
-    if (Option.isNone(containerStore)) return undefined;
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    yield* containerStore.value.setDesiredState(threadId, desiredState, nowIso, options);
-    return (yield* containerStore.value.get(threadId))?.desiredRevision;
   });
   const runtimePolicy = yield* RuntimePolicyV2;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
@@ -7879,9 +7868,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* serverSettings.getSettings.pipe(Effect.orDie),
         thread.projectId,
       ).stopOnArchive;
-      const containerDesiredRevision = containerThread
-        ? yield* commitContainerDesiredState(command.threadId, "absent")
-        : undefined;
       yield* Ref.update(effects, (existing) => [
         ...existing,
         {
@@ -7900,29 +7886,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               } satisfies PendingOrchestrationEffectV2,
             ]
           : []),
-        // Container archive runs on its own lane regardless of stopOnArchive (F6).
+        // Container archive runs on its own lane regardless of stopOnArchive (F6);
+        // EventSink.commitCommand atomically updates thread_containers & stamps desiredRevision.
         ...(containerThread
           ? [
               {
                 id: `effect:${command.commandId}:container.reconcile:absent`,
                 commandId: command.commandId,
                 threadId: command.threadId,
-                request: {
-                  type: "container.reconcile",
-                  desired: "absent" as const,
-                  ...(containerDesiredRevision === undefined
-                    ? {}
-                    : { desiredRevision: containerDesiredRevision }),
-                },
+                request: { type: "container.reconcile", desired: "absent" as const },
               } satisfies PendingOrchestrationEffectV2,
             ]
           : []),
       ]);
     }
     if (command.type === "thread.unarchive") {
-      const containerDesiredRevision = containerThread
-        ? yield* commitContainerDesiredState(command.threadId, "running")
-        : undefined;
       yield* Ref.update(effects, (existing) => [
         ...existing,
         {
@@ -7937,36 +7915,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 id: `effect:${command.commandId}:container.reconcile:running`,
                 commandId: command.commandId,
                 threadId: command.threadId,
-                request: {
-                  type: "container.reconcile",
-                  desired: "running" as const,
-                  ...(containerDesiredRevision === undefined
-                    ? {}
-                    : { desiredRevision: containerDesiredRevision }),
-                },
+                request: { type: "container.reconcile", desired: "running" as const },
               } satisfies PendingOrchestrationEffectV2,
             ]
           : []),
       ]);
     }
     if (command.type === "thread.settle" && containerThread) {
-      const containerDesiredRevision = yield* commitContainerDesiredState(
-        command.threadId,
-        "stopped",
-      );
       yield* Ref.update(effects, (existing) => [
         ...existing,
         {
           id: `effect:${command.commandId}:container.reconcile:stopped`,
           commandId: command.commandId,
           threadId: command.threadId,
-          request: {
-            type: "container.reconcile",
-            desired: "stopped" as const,
-            ...(containerDesiredRevision === undefined
-              ? {}
-              : { desiredRevision: containerDesiredRevision }),
-          },
+          request: { type: "container.reconcile", desired: "stopped" as const },
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
@@ -20599,18 +20561,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             );
           const containerThread = yield* isContainerThread(projection.thread);
-          const containerDesiredRevision = containerThread
-            ? yield* commitContainerDesiredState(deletion.threadId, "deleted", {
-                forceDelete: deletion.forceContainerDelete === true,
-              })
-            : undefined;
           return yield* mapDispatchError(command)(
             planThreadDeletion({
               command: deletion,
               projection,
               dockerCleanup: resolveDockerCleanup(settings, projection.thread.projectId),
               isContainerThread: containerThread,
-              containerDesiredRevision,
               attachmentIds: yield* projectionStore
                 .getThreadAttachmentIds(deletion.threadId)
                 .pipe(mapDispatchError(command)),

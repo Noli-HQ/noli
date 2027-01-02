@@ -30,6 +30,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+import { currentConfinedWorktreeRoots } from "./confinedWorktreeRegistry.ts";
 import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
@@ -96,6 +97,7 @@ export interface CreateThreadContainerInput {
   readonly image: string;
   readonly worktreePath: string;
   readonly projectRootPath?: string | undefined;
+  readonly expectedEngineId?: string | null | undefined;
   readonly hostGitPointerFile: string;
   readonly hostObjectsDir: string;
   readonly baseCommit: string;
@@ -187,6 +189,7 @@ export const validateSharedFoldersForContainer = Effect.fn(
   readonly projectRootPath?: string | undefined;
   readonly worktreePath?: string | undefined;
   readonly additionalProjectRoots?: ReadonlyArray<string> | undefined;
+  readonly confinedWorktreeRoots?: ReadonlyArray<string> | undefined;
 }): Effect.fn.Return<ReadonlyArray<ValidatedSharedFolderMount>, ContainerOperationError> {
   if (input.folders.length === 0) return [];
   const caseInsensitive = input.platform === "darwin" || input.platform === "win32";
@@ -281,10 +284,19 @@ export const validateSharedFoldersForContainer = Effect.fn(
         detail: `Shared folder ${raw} exposes a Docker engine socket and is refused.`,
       });
     }
-    if (isInsideConfinedWorktree(resolved)) {
+    // Bidirectional confined-worktree overlap check: refuses both paths inside a confined
+    // worktree AND parent directories containing another thread's confined worktree.
+    const confinedRoots = input.confinedWorktreeRoots ?? [...currentConfinedWorktreeRoots()];
+    if (
+      isInsideConfinedWorktree(resolved) ||
+      confinedRoots.some(
+        (root) =>
+          pathsOverlap(resolved, root, caseInsensitive) || pathsOverlap(raw, root, caseInsensitive),
+      )
+    ) {
       return yield* new ContainerOperationError({
         operation: "validateSharedFolder",
-        detail: `Shared folder ${raw} lies inside another confined container worktree and is refused.`,
+        detail: `Shared folder ${raw} overlaps a confined container worktree and is refused.`,
       });
     }
     for (const forbidden of blockedOverlapRoots) {
@@ -385,6 +397,13 @@ export class ContainerRuntime extends Context.Service<
       containerId: string,
       expectedEngineId?: string | null,
     ) => Effect.Effect<ContainerInspectMetadata>;
+    /** Validates shared folder mounts against broad roots, sockets, credentials, projects, and confined worktrees. */
+    readonly validateSharedFolders: (input: {
+      readonly folders: ReadonlyArray<ContainerSharedFolderMount>;
+      readonly projectRootPath?: string | undefined;
+      readonly worktreePath?: string | undefined;
+      readonly endpointSocket?: string | null | undefined;
+    }) => Effect.Effect<ReadonlyArray<ValidatedSharedFolderMount>, ContainerOperationError>;
   }
 >()("noli/containers/ContainerRuntime") {}
 
@@ -512,6 +531,7 @@ const make = Effect.gen(function* () {
   const tools = yield* ContainerToolsVolume.ContainerToolsVolume;
   const platform = yield* HostProcess.Platform;
   const homeDir = yield* HostProcess.HomeDirectory;
+  const hostEnv = yield* Effect.serviceOption(HostProcess.Environment);
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
@@ -994,40 +1014,78 @@ const make = Effect.gen(function* () {
     Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
   );
 
+  const validateSharedFolders = Effect.fn("ContainerRuntime.validateSharedFolders")(
+    function* (input: {
+      readonly folders: ReadonlyArray<ContainerSharedFolderMount>;
+      readonly projectRootPath?: string | undefined;
+      readonly worktreePath?: string | undefined;
+      readonly endpointSocket?: string | null | undefined;
+    }): Effect.fn.Return<ReadonlyArray<ValidatedSharedFolderMount>, ContainerOperationError> {
+      if (input.folders.length === 0) return [];
+      const stateDir = Option.isSome(serverConfig) ? serverConfig.value.stateDir : paths.stateDir;
+      const baseDir = Option.isSome(serverConfig) ? serverConfig.value.baseDir : paths.stateDir;
+      const dockerEngineSetting =
+        (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null)))?.dockerEngine ?? "";
+      const discovered = yield* engine
+        .discover(dockerEngineSetting)
+        .pipe(Effect.orElseSucceed(() => ({ selected: null, candidates: [] })));
+      const endpointSocket = input.endpointSocket ?? discovered.selected?.socketPath ?? null;
+      const runtimeDirs = [
+        Option.isSome(hostEnv) ? hostEnv.value.XDG_RUNTIME_DIR : undefined,
+        DockerPolicy.runUserRuntimeDir(endpointSocket),
+        ...discovered.candidates.map((candidate) =>
+          DockerPolicy.runUserRuntimeDir(candidate.socketPath),
+        ),
+      ].filter((dir): dir is string => dir != null && dir.length > 0);
+      const engineSockets = new Set(
+        DockerPolicy.dockerEngineSocketPaths({
+          home: homeDir,
+          endpointSocket,
+          discovered: discovered.candidates.map((candidate) => candidate.socketPath),
+          runtimeDirs,
+        }),
+      );
+      // Fail CLOSED when registered project roots cannot be enumerated so a project repository
+      // can never be mounted into a container due to a store read failure.
+      if (Option.isNone(projectStore)) {
+        return yield* new ContainerOperationError({
+          operation: "validateSharedFolder",
+          detail: "ProjectStoreV2 is unavailable to validate shared folder overlap.",
+        });
+      }
+      const registeredProjects = yield* projectStore.value.list().pipe(
+        Effect.mapError(
+          (err) =>
+            new ContainerOperationError({
+              operation: "validateSharedFolder",
+              detail: `Could not enumerate registered project roots to validate shared folder mounts: ${String(err)}`,
+            }),
+        ),
+      );
+      return yield* validateSharedFoldersForContainer({
+        folders: input.folders,
+        platform,
+        homeDir,
+        stateDir,
+        baseDir,
+        engineSockets,
+        projectRootPath: input.projectRootPath,
+        worktreePath: input.worktreePath,
+        additionalProjectRoots: registeredProjects.map((project) => project.workspaceRoot),
+      });
+    },
+  );
+
   const createAndStartContainer = Effect.fn("ContainerRuntime.createAndStartContainer")(function* (
     input: CreateThreadContainerInput,
   ) {
-    const { connection, identity } = yield* connectEngine();
+    const { connection, identity } = yield* connectEngine(input.expectedEngineId);
     const effectiveLimits = input.limits ?? DEFAULT_CONTAINER_LIMITS;
-    const stateDir = Option.isSome(serverConfig) ? serverConfig.value.stateDir : paths.stateDir;
-    const baseDir = Option.isSome(serverConfig) ? serverConfig.value.baseDir : paths.stateDir;
-    const dockerEngineSetting =
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null)))?.dockerEngine ?? "";
-    const discovered = yield* engine
-      .discover(dockerEngineSetting)
-      .pipe(Effect.orElseSucceed(() => ({ selected: null, candidates: [] })));
-    const engineSockets = new Set(
-      DockerPolicy.dockerEngineSocketPaths({
-        home: homeDir,
-        endpointSocket: connection.endpoint.socketPath,
-        discovered: discovered.candidates.map((candidate) => candidate.socketPath),
-      }),
-    );
-    const additionalProjectRoots = Option.isSome(projectStore)
-      ? (yield* projectStore.value.list().pipe(Effect.orElseSucceed(() => []))).map(
-          (project) => project.workspaceRoot,
-        )
-      : [];
-    const validatedFolders = yield* validateSharedFoldersForContainer({
+    const validatedFolders = yield* validateSharedFolders({
       folders: input.sharedFolders ?? [],
-      platform,
-      homeDir,
-      stateDir,
-      baseDir,
-      engineSockets,
       projectRootPath: input.projectRootPath,
       worktreePath: input.worktreePath,
-      additionalProjectRoots,
+      endpointSocket: connection.endpoint.socketPath,
     });
 
     yield* ensureImage(connection, input.image);
@@ -1539,6 +1597,7 @@ const make = Effect.gen(function* () {
     removeVolumes,
     verifyContainerAbsent,
     inspectContainerMetadata,
+    validateSharedFolders,
   });
 });
 
