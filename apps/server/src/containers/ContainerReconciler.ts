@@ -474,6 +474,7 @@ const make = Effect.gen(function* () {
   const ingress = yield* ContainerIngress.ContainerIngress;
   const paths = yield* ContainerPaths.ContainerPaths;
   const env = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
@@ -522,7 +523,33 @@ const make = Effect.gen(function* () {
   const engineStatusPubSub = yield* PubSub.unbounded<ContainerEngineStatus>();
   const bgScope = yield* Scope.make();
   yield* Effect.addFinalizer(() => Scope.close(bgScope, Exit.void));
-  const approvalLock = yield* Semaphore.make(1);
+  const projectApprovalLocks = new Map<
+    ProjectId,
+    { readonly semaphore: Semaphore.Semaphore; waiters: number }
+  >();
+  const withProjectApprovalLock = <A, E, R>(
+    projectId: ProjectId,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        let entry = projectApprovalLocks.get(projectId);
+        if (entry === undefined) {
+          entry = { semaphore: Semaphore.makeUnsafe(1), waiters: 0 };
+          projectApprovalLocks.set(projectId, entry);
+        }
+        entry.waiters += 1;
+        return entry;
+      }),
+      (entry) => entry.semaphore.withPermits(1)(effect),
+      (entry) =>
+        Effect.sync(() => {
+          entry.waiters -= 1;
+          if (entry.waiters === 0 && projectApprovalLocks.get(projectId) === entry) {
+            projectApprovalLocks.delete(projectId);
+          }
+        }),
+    );
 
   const readServerSettings = Effect.fnUntraced(function* () {
     if (Option.isNone(serverSettings)) return DEFAULT_SERVER_SETTINGS;
@@ -2038,11 +2065,29 @@ const make = Effect.gen(function* () {
           },
           nowMs,
         );
-        yield* Effect.interruptible(input.work).pipe(
-          Effect.onExit((exit) => settle(exit).pipe(Effect.ignoreCause)),
-          Effect.ignoreCause,
-          Effect.forkIn(bgScope),
+        let settled = false;
+        const settleOnce = Effect.fnUntraced(function* (exit: Exit.Exit<void, ContainerError>) {
+          if (settled) return;
+          settled = true;
+          yield* settle(exit).pipe(Effect.ignoreCause);
+        });
+        // Start immediately up to yieldNow so onExit is installed synchronously before forkIn
+        // returns (keeping input.work async while ensuring shutdown cannot skip settlement).
+        let onExitInstalled = false;
+        const child = Effect.uninterruptibleMask((restore) =>
+          Effect.sync(() => {
+            onExitInstalled = true;
+          }).pipe(
+            Effect.andThen(
+              restore(Effect.yieldNow.pipe(Effect.andThen(Effect.interruptible(input.work)))),
+            ),
+            Effect.onExit((exit) => settleOnce(exit)),
+          ),
         );
+        yield* child.pipe(Effect.ignoreCause, Effect.forkIn(bgScope, { startImmediately: true }));
+        if (!onExitInstalled && !settled) {
+          yield* settleOnce(Exit.interrupt());
+        }
         return { commandId: input.commandId } satisfies ContainerOperationAccepted;
       }),
     );
@@ -2359,7 +2404,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const answerApprovalLocked = Effect.fnUntraced(function* (input: ContainerAnswerApprovalInput) {
+  const readPendingApproval = Effect.fnUntraced(function* (input: ContainerAnswerApprovalInput) {
     if (Option.isNone(projectionStore)) {
       return yield* new ContainerOperationError({
         operation: "answerApproval",
@@ -2406,11 +2451,21 @@ const make = Effect.gen(function* () {
         detail: `Thread ${input.threadId} is not an active container thread.`,
       });
     }
+    return { context, request, detail, record };
+  });
 
-    // 1. Validate target and policy preconditions BEFORE settling or persisting any grant/policy.
+  const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
+    input: ContainerAnswerApprovalInput,
+  ) {
+    const initial = yield* readPendingApproval(input);
     const settingsService = Option.isSome(serverSettings) ? serverSettings.value : null;
+
+    // 1. Validate candidate target, Docker engine socket discovery, and filesystem realpaths
+    // BEFORE taking the per-project lock so slow endpoint/FS checks never block other approvals.
     let validatedSiteHost: string | null = null;
     let validatedFolder: { readonly path: string; readonly mode: "ro" | "rw" } | null = null;
+    let rawFolderPath: string | null = null;
+    const preResolvedExisting = new Map<string, string>();
     if (input.answer !== "decline") {
       if (input.answer === "allowProject" && settingsService === null) {
         return yield* new ContainerOperationError({
@@ -2418,33 +2473,34 @@ const make = Effect.gen(function* () {
           detail: "ServerSettingsService is unavailable for project policy updates.",
         });
       }
-      if (detail._tag === "site") {
-        const normalized = normalizeContainerSiteHost(detail.host);
+      if (initial.detail._tag === "site") {
+        const normalized = normalizeContainerSiteHost(initial.detail.host);
         if (normalized === null || CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized)) {
           return yield* new ContainerOperationError({
             operation: "answerApproval",
-            detail: `Site ${detail.host} cannot be granted for generic container egress.`,
+            detail: `Site ${initial.detail.host} cannot be granted for generic container egress.`,
           });
         }
         validatedSiteHost = normalized;
       } else {
-        const folderPath = (detail.resolvedPath ?? detail.path).trim();
+        const folderPath = (initial.detail.resolvedPath ?? initial.detail.path).trim();
         if (folderPath.length === 0) {
           return yield* new ContainerOperationError({
             operation: "answerApproval",
             detail: "Shared folder path cannot be empty.",
           });
         }
+        rawFolderPath = folderPath;
         const mode: "ro" | "rw" =
           input.answer === "allowRw"
             ? "rw"
             : input.answer === "allowRo"
               ? "ro"
-              : detail.requestedMode;
+              : initial.detail.requestedMode;
         const checkedCandidate = yield* runtime.validateSharedFolders({
           folders: [{ path: folderPath, mode }],
-          projectRootPath: record.projectRootPath ?? undefined,
-          worktreePath: record.worktreePath ?? undefined,
+          projectRootPath: initial.record.projectRootPath ?? undefined,
+          worktreePath: initial.record.worktreePath ?? undefined,
         });
         const resolvedFolder = checkedCandidate[0];
         if (resolvedFolder === undefined) {
@@ -2453,155 +2509,185 @@ const make = Effect.gen(function* () {
             detail: `Shared folder ${folderPath} failed validation.`,
           });
         }
-        // Validate the full resulting shared-folder set so overlapping subdirectories fail
-        // cleanly before settling the approval or writing policy/grants.
-        const { effective } = yield* resolveEffectiveForRecord(record);
-        const existingFolders = effective.effectiveSharedFolders
-          .filter((entry) => entry.path !== folderPath && entry.path !== resolvedFolder.source)
-          .map((entry) => ({ path: entry.path, mode: entry.mode }));
-        if (existingFolders.length > 0) {
-          yield* runtime.validateSharedFolders({
-            folders: [
-              ...existingFolders,
-              { path: resolvedFolder.source, mode: resolvedFolder.mode },
-            ],
-            projectRootPath: record.projectRootPath ?? undefined,
-            worktreePath: record.worktreePath ?? undefined,
-          });
+        const { effective: initialEffective } = yield* resolveEffectiveForRecord(initial.record);
+        for (const entry of initialEffective.effectiveSharedFolders) {
+          preResolvedExisting.set(
+            entry.path,
+            yield* ContainerRuntime.resolveSharedFolderRealPath(entry.path),
+          );
         }
         validatedFolder = { path: resolvedFolder.source, mode: resolvedFolder.mode };
       }
     }
 
-    // 2. Durably claim and settle the approval FIRST so concurrent conflicting answers cannot
-    // both execute side effects (and allocation/write failures abort cleanly).
-    yield* settleContainerApproval(input.threadId, request, context, input.answer);
+    // 2. Serialize only the per-project policy re-check, approval settlement, and durable
+    // policy/grant persistence (no Docker endpoint discovery or container/broker I/O under lock).
+    return yield* withProjectApprovalLock(
+      initial.record.projectId,
+      Effect.gen(function* () {
+        const latest = yield* readPendingApproval(input);
+        const record = latest.record;
+        if (validatedFolder !== null) {
+          const { effective } = yield* resolveEffectiveForRecord(record);
+          for (const entry of effective.effectiveSharedFolders) {
+            if (entry.path === rawFolderPath || entry.path === validatedFolder.path) {
+              continue;
+            }
+            const existingReal =
+              preResolvedExisting.get(entry.path) ??
+              (yield* ContainerRuntime.resolveSharedFolderRealPath(entry.path));
+            if (
+              ContainerRuntime.sharedFolderPathsEqual(validatedFolder.path, existingReal, platform)
+            ) {
+              continue;
+            }
+            if (
+              ContainerRuntime.sharedFolderPathsOverlap(
+                validatedFolder.path,
+                existingReal,
+                platform,
+              )
+            ) {
+              return yield* new ContainerOperationError({
+                operation: "validateSharedFolder",
+                detail: `Shared folder ${validatedFolder.path} overlaps existing shared folder ${existingReal}.`,
+              });
+            }
+          }
+        }
 
-    if (input.answer === "decline") return;
-
-    // 3. Persist durable policy/grant intent synchronously, then dispatch broker/Docker work
-    // asynchronously in bgScope (Rule #1: acknowledge acceptance, never block on Docker/broker).
-    const opCommandId = CommandId.make(`container-approval-op:${input.requestId}`);
-    if (validatedSiteHost !== null) {
-      let persistedGrantId: string | undefined;
-      if (input.answer === "allowProject" && settingsService !== null) {
-        yield* settingsService
-          .updateContainerPolicy((policy) => {
-            const currentProject = policy.projects[record.projectId] ?? {
-              allowedSites: [],
-              sharedFolders: [],
-            };
-            const nextSites = currentProject.allowedSites.includes(validatedSiteHost)
-              ? currentProject.allowedSites
-              : [...currentProject.allowedSites, validatedSiteHost];
-            return {
-              ...policy,
-              projects: {
-                ...policy.projects,
-                [record.projectId]: {
-                  ...currentProject,
-                  allowedSites: nextSites,
-                },
-              },
-            };
-          })
-          .pipe(
-            Effect.mapError(
-              (err) =>
-                new ContainerOperationError({
-                  operation: "answerApproval",
-                  detail: err.message,
-                }),
-            ),
-          );
-      } else {
-        persistedGrantId = yield* store.insertGrant({
-          id: `grant_${NodeCrypto.randomUUID()}`,
-          scope: "thread",
-          threadId: input.threadId,
-          projectId: record.projectId,
-          kind: "site",
-          target: validatedSiteHost,
-          mode: null,
-          createdAt: yield* nowIso,
-          revokedAt: null,
-        });
-      }
-      yield* runBackgroundOperation({
-        threadId: input.threadId,
-        commandId: opCommandId,
-        kind: "grant_site",
-        grantId: persistedGrantId,
-        work: syncEgressPolicy(input.threadId),
-      });
-      return;
-    }
-
-    if (validatedFolder !== null) {
-      let persistedGrantId: string | undefined;
-      if (input.answer === "allowProject" && settingsService !== null) {
-        yield* settingsService
-          .updateContainerPolicy((policy) => {
-            const currentProject = policy.projects[record.projectId] ?? {
-              allowedSites: [],
-              sharedFolders: [],
-            };
-            const nextFolders = currentProject.sharedFolders.filter(
-              (entry) => entry.path !== validatedFolder.path,
+        // 3. Protect approval settlement -> durable grant/policy persistence -> background
+        // dispatch from caller cancellation so an answered approval cannot drop its intent.
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* settleContainerApproval(
+              input.threadId,
+              latest.request,
+              latest.context,
+              input.answer,
             );
-            nextFolders.push({ path: validatedFolder.path, mode: validatedFolder.mode });
-            return {
-              ...policy,
-              projects: {
-                ...policy.projects,
-                [record.projectId]: {
-                  ...currentProject,
-                  sharedFolders: nextFolders,
-                },
-              },
-            };
-          })
-          .pipe(
-            Effect.mapError(
-              (err) =>
-                new ContainerOperationError({
-                  operation: "answerApproval",
-                  detail: err.message,
-                }),
-            ),
-          );
-      } else {
-        persistedGrantId = yield* store.insertGrant({
-          id: `grant_${NodeCrypto.randomUUID()}`,
-          scope: "thread",
-          threadId: input.threadId,
-          projectId: record.projectId,
-          kind: "folder",
-          target: validatedFolder.path,
-          mode: validatedFolder.mode,
-          createdAt: yield* nowIso,
-          revokedAt: null,
-        });
-      }
-      yield* runBackgroundOperation({
-        threadId: input.threadId,
-        commandId: opCommandId,
-        kind: "restart",
-        grantId: persistedGrantId,
-        work: Effect.gen(function* () {
-          yield* reconcileMountChange(input.threadId);
-          yield* syncEgressPolicy(input.threadId);
-        }),
-      });
-    }
-  });
+            if (input.answer === "decline") return;
 
-  // Serialize local approval validation, settlement, and policy/grant writes (zero Docker/broker
-  // I/O under the permit) so concurrent folder approvals always validate against latest policy.
-  const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
-    input: ContainerAnswerApprovalInput,
-  ) {
-    return yield* approvalLock.withPermits(1)(answerApprovalLocked(input));
+            const opCommandId = CommandId.make(`container-approval-op:${input.requestId}`);
+            if (validatedSiteHost !== null) {
+              let persistedGrantId: string | undefined;
+              if (input.answer === "allowProject" && settingsService !== null) {
+                yield* settingsService
+                  .updateContainerPolicy((policy) => {
+                    const currentProject = policy.projects[record.projectId] ?? {
+                      allowedSites: [],
+                      sharedFolders: [],
+                    };
+                    const nextSites = currentProject.allowedSites.includes(validatedSiteHost)
+                      ? currentProject.allowedSites
+                      : [...currentProject.allowedSites, validatedSiteHost];
+                    return {
+                      ...policy,
+                      projects: {
+                        ...policy.projects,
+                        [record.projectId]: {
+                          ...currentProject,
+                          allowedSites: nextSites,
+                        },
+                      },
+                    };
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (err) =>
+                        new ContainerOperationError({
+                          operation: "answerApproval",
+                          detail: err.message,
+                        }),
+                    ),
+                  );
+              } else {
+                persistedGrantId = yield* store.insertGrant({
+                  id: `grant_${NodeCrypto.randomUUID()}`,
+                  scope: "thread",
+                  threadId: input.threadId,
+                  projectId: record.projectId,
+                  kind: "site",
+                  target: validatedSiteHost,
+                  mode: null,
+                  createdAt: yield* nowIso,
+                  revokedAt: null,
+                });
+              }
+              yield* runBackgroundOperation({
+                threadId: input.threadId,
+                commandId: opCommandId,
+                kind: "grant_site",
+                grantId: persistedGrantId,
+                work: syncEgressPolicy(input.threadId),
+              });
+              return;
+            }
+
+            if (validatedFolder !== null) {
+              let persistedGrantId: string | undefined;
+              if (input.answer === "allowProject" && settingsService !== null) {
+                yield* settingsService
+                  .updateContainerPolicy((policy) => {
+                    const currentProject = policy.projects[record.projectId] ?? {
+                      allowedSites: [],
+                      sharedFolders: [],
+                    };
+                    const nextFolders = currentProject.sharedFolders.filter(
+                      (entry) => entry.path !== validatedFolder.path,
+                    );
+                    nextFolders.push({
+                      path: validatedFolder.path,
+                      mode: validatedFolder.mode,
+                    });
+                    return {
+                      ...policy,
+                      projects: {
+                        ...policy.projects,
+                        [record.projectId]: {
+                          ...currentProject,
+                          sharedFolders: nextFolders,
+                        },
+                      },
+                    };
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (err) =>
+                        new ContainerOperationError({
+                          operation: "answerApproval",
+                          detail: err.message,
+                        }),
+                    ),
+                  );
+              } else {
+                persistedGrantId = yield* store.insertGrant({
+                  id: `grant_${NodeCrypto.randomUUID()}`,
+                  scope: "thread",
+                  threadId: input.threadId,
+                  projectId: record.projectId,
+                  kind: "folder",
+                  target: validatedFolder.path,
+                  mode: validatedFolder.mode,
+                  createdAt: yield* nowIso,
+                  revokedAt: null,
+                });
+              }
+              yield* runBackgroundOperation({
+                threadId: input.threadId,
+                commandId: opCommandId,
+                kind: "restart",
+                grantId: persistedGrantId,
+                work: Effect.gen(function* () {
+                  yield* reconcileMountChange(input.threadId);
+                  yield* syncEgressPolicy(input.threadId);
+                }),
+              });
+            }
+          }),
+        );
+      }),
+    );
   });
 
   const buildDeletionPreviewEntries = Effect.fnUntraced(function* (input: {

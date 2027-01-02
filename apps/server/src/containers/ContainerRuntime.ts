@@ -162,6 +162,31 @@ const pathsOverlap = (a: string, b: string, caseInsensitive: boolean): boolean =
   return right.startsWith(leftPrefix) || left.startsWith(rightPrefix);
 };
 
+export const sharedFolderPathsEqual = (
+  a: string,
+  b: string,
+  platform: NodeJS.Platform,
+): boolean => {
+  const caseInsensitive = platform === "darwin" || platform === "win32";
+  return normalizeComparePath(a, caseInsensitive) === normalizeComparePath(b, caseInsensitive);
+};
+
+export const sharedFolderPathsOverlap = (
+  a: string,
+  b: string,
+  platform: NodeJS.Platform,
+): boolean => pathsOverlap(a, b, platform === "darwin" || platform === "win32");
+
+export const resolveSharedFolderRealPath = (raw: string): Effect.Effect<string> =>
+  Effect.promise(async () => {
+    const abs = NodePath.resolve(raw);
+    try {
+      return await NodeFSP.realpath(abs);
+    } catch {
+      return abs;
+    }
+  });
+
 const mountSlugForFolder = (resolvedPath: string): string => {
   const base = NodePath.basename(resolvedPath)
     .toLowerCase()
