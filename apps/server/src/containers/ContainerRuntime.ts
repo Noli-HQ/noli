@@ -162,15 +162,6 @@ const pathsOverlap = (a: string, b: string, caseInsensitive: boolean): boolean =
   return right.startsWith(leftPrefix) || left.startsWith(rightPrefix);
 };
 
-export const sharedFolderPathsEqual = (
-  a: string,
-  b: string,
-  platform: NodeJS.Platform,
-): boolean => {
-  const caseInsensitive = platform === "darwin" || platform === "win32";
-  return normalizeComparePath(a, caseInsensitive) === normalizeComparePath(b, caseInsensitive);
-};
-
 export const sharedFolderPathsOverlap = (
   a: string,
   b: string,

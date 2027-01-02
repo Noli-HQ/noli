@@ -2237,4 +2237,224 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         expect(ok[0]?.source).toBe(safeDir);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "rejects symlink-alias shared folder approval before settling and isolates concurrent approvals across projects",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const tmpRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "noli-alias-approval-" }),
+        );
+        const realDir = pathSvc.join(tmpRoot, "real-data");
+        const aliasLink = pathSvc.join(tmpRoot, "alias-data");
+        const projectAExtra = pathSvc.join(tmpRoot, "project-a-extra");
+        const otherDir = pathSvc.join(tmpRoot, "project-b-data");
+        yield* fs.makeDirectory(realDir, { recursive: true });
+        yield* fs.makeDirectory(projectAExtra, { recursive: true });
+        yield* fs.makeDirectory(otherDir, { recursive: true });
+        yield* fs.symlink(realDir, aliasLink);
+
+        const threadA = ThreadId.make("thread-alias-a");
+        const projectA = ProjectId.make("project-alias-a");
+        const threadB = ThreadId.make("thread-alias-b");
+        const projectB = ProjectId.make("project-alias-b");
+        const aliasReqId = RuntimeRequestId.make("req:alias-real");
+        const projectAReqId = RuntimeRequestId.make("req:project-a-slow");
+        const projectBReqId = RuntimeRequestId.make("req:project-b-fast");
+        const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+        const pendingRequests = new Map<
+          RuntimeRequestId,
+          {
+            readonly request: OrchestrationV2RuntimeRequest;
+            readonly node: OrchestrationV2ExecutionNode;
+            readonly item: OrchestrationV2TurnItem;
+          }
+        >();
+        const addPendingFolder = (
+          requestId: RuntimeRequestId,
+          tid: ThreadId,
+          folderPath: string,
+        ) => {
+          const nodeId = NodeId.make(`node:${requestId}`);
+          pendingRequests.set(requestId, {
+            request: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "container",
+              status: "pending",
+              responseCapability: { type: "server" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+            node: {
+              id: nodeId,
+              threadId: tid,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: nodeId,
+              kind: "approval_request",
+              status: "waiting",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: requestId,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+            item: {
+              id: TurnItemId.make(`item:${requestId}`),
+              threadId: tid,
+              runId: null,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 0,
+              status: "waiting",
+              title: "Container folder",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "approval_request",
+              requestId,
+              requestKind: "container",
+              container: {
+                _tag: "folder",
+                path: folderPath,
+                requestedMode: "rw",
+                answers: ["allowRw", "allowProject", "decline"],
+              },
+            },
+          });
+        };
+        addPendingFolder(aliasReqId, threadA, realDir);
+        addPendingFolder(projectAReqId, threadA, projectAExtra);
+        addPendingFolder(projectBReqId, threadB, otherDir);
+
+        const settledRequestIds: Array<RuntimeRequestId> = [];
+        const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+          getRuntimeResponseContext: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid) ?? {}),
+          getRuntimeRequest: (_tid: ThreadId, rid: RuntimeRequestId) =>
+            Effect.succeed(pendingRequests.get(rid)?.request),
+        } as unknown as ProjectionStore.ProjectionStoreV2["Service"]);
+        const mockEventSinkLayer = Layer.succeed(EventSink.EventSinkV2, {
+          write: (input: { readonly events: ReadonlyArray<unknown> }) =>
+            Effect.sync(() => {
+              for (const ev of input.events) {
+                const typed = ev as {
+                  readonly type?: string;
+                  readonly payload?: { readonly id?: RuntimeRequestId };
+                };
+                if (typed.type === "runtime-request.updated" && typed.payload?.id) {
+                  settledRequestIds.push(typed.payload.id);
+                  const cur = pendingRequests.get(typed.payload.id);
+                  if (cur !== undefined) {
+                    pendingRequests.set(typed.payload.id, {
+                      ...cur,
+                      request: { ...cur.request, status: "resolved", resolvedAt: now },
+                    });
+                  }
+                }
+              }
+              return input.events;
+            }),
+        } as unknown as EventSink.EventSinkV2["Service"]);
+        let nextEventSeq = 1;
+        const mockIdLayer = Layer.succeed(IdAllocator.IdAllocatorV2, {
+          allocate: {
+            event: () => Effect.sync(() => EventId.make(`evt:alias:${nextEventSeq++}`)),
+          },
+        } as unknown as IdAllocator.IdAllocatorV2["Service"]);
+
+        const projectAValidationStarted = yield* Deferred.make<void>();
+        const projectAValidationRelease = yield* Deferred.make<void>();
+        const { state, layer } = makeHarness({
+          extraLayers: Layer.mergeAll(mockProjectionLayer, mockEventSinkLayer, mockIdLayer),
+        });
+        state.validateFolderOverride = (folder) =>
+          Effect.gen(function* () {
+            if (folder.path.endsWith("project-a-extra")) {
+              yield* Deferred.succeed(projectAValidationStarted, undefined);
+              yield* Deferred.await(projectAValidationRelease);
+            }
+            return {
+              source: folder.path,
+              target: "/noli/mounts/test-alias",
+              mode: folder.mode,
+            };
+          });
+
+        return yield* Effect.gen(function* () {
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* reconciler.registerContainerThread({
+            threadId: threadA,
+            projectId: projectA,
+            projectRootPath: "/repo/a",
+            worktreePath: "/repo/wt-a",
+          });
+          yield* reconciler.registerContainerThread({
+            threadId: threadB,
+            projectId: projectB,
+            projectRootPath: "/repo/b",
+            worktreePath: "/repo/wt-b",
+          });
+          yield* reconciler.ensureRunning(threadA);
+          yield* reconciler.ensureRunning(threadB);
+
+          // 1. Existing symlink-alias policy entry rejects approval for its canonical realpath
+          // before settling so rebuild never hits a duplicate-realpath failure.
+          yield* settings.updateContainerPolicy((policy) => ({
+            ...policy,
+            projects: {
+              ...policy.projects,
+              [projectA]: {
+                allowedSites: [],
+                sharedFolders: [{ path: aliasLink, mode: "ro" }],
+              },
+            },
+          }));
+          const aliasExit = yield* Effect.exit(
+            reconciler.answerApproval({
+              threadId: threadA,
+              requestId: aliasReqId,
+              answer: "allowProject",
+            }),
+          );
+          expect(Exit.isFailure(aliasExit)).toBe(true);
+          expect(settledRequestIds).not.toContain(aliasReqId);
+          expect(
+            (yield* settings.getSettings).containerPolicy.projects[projectA]?.sharedFolders,
+          ).toEqual([{ path: aliasLink, mode: "ro" }]);
+
+          // 2. Slow validation on project A does not block concurrent approval on project B.
+          const slowFiber = yield* Effect.forkChild(
+            reconciler.answerApproval({
+              threadId: threadA,
+              requestId: projectAReqId,
+              answer: "allowProject",
+            }),
+          );
+          yield* Deferred.await(projectAValidationStarted);
+          yield* reconciler.answerApproval({
+            threadId: threadB,
+            requestId: projectBReqId,
+            answer: "allowProject",
+          });
+          expect(settledRequestIds).toContain(projectBReqId);
+          yield* Deferred.succeed(projectAValidationRelease, undefined);
+          yield* Fiber.join(slowFiber);
+          expect(settledRequestIds).toContain(projectAReqId);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
