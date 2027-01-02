@@ -66,8 +66,6 @@ export const ContainerConnectionSummary = Schema.Struct({
   expiresAt: Schema.String,
 });
 
-export const ContainerStatusInput = Schema.Struct({});
-
 export const ContainerStatusResult = Schema.Struct({
   threadId: ThreadId,
   state: Schema.String,
@@ -164,7 +162,6 @@ const ContainerRequestFolderTool = Tool.make("container_request_folder", {
 const ContainerStatusTool = Tool.make("container_status", {
   description:
     "Read this container thread's runtime state, generation, workspace mode, and active container-to-container connections. Always scoped to the calling container thread.",
-  parameters: ContainerStatusInput,
   success: ContainerStatusResult,
   failure: OrchestratorMcpFailure,
   dependencies,
