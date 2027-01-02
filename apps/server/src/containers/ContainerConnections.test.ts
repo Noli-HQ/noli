@@ -1000,7 +1000,7 @@ describe("ContainerConnections & Migration 016", () => {
           targetEnvironmentId: PEER_ENV_ID,
           targetThreadId: dst,
           targetPort: 3000,
-          ttlMs: CONTAINER_C2C_MAX_TTL_MS,
+          ttlMs: CONTAINER_C2C_DEFAULT_TTL_MS,
         });
         yield* controls.settleApproval(requested.requestId!, "allowThread");
         yield* connections.reconcileNow;
@@ -1026,7 +1026,7 @@ describe("ContainerConnections & Migration 016", () => {
         const renewed = yield* connections.renewConnection({
           commandId: CommandId.make("cmd-mesh-renew"),
           grantId: conn.id,
-          ttlMs: CONTAINER_C2C_DEFAULT_TTL_MS,
+          ttlMs: CONTAINER_C2C_MAX_TTL_MS,
         });
         expect(renewed.connection.revision).toBe(2);
         yield* connections.reconcileNow;
@@ -2176,7 +2176,6 @@ describe("M4-C1: Single-owner container_policy multiplexing & ContainerEditor li
   const EDITOR_PEER_ID = "b".repeat(64);
 
   const makeIntegratedEditorHarness = (options?: {
-    readonly withLocalHelper?: boolean;
     readonly managedPolicyDocument?: Parameters<typeof ManagedPolicy.layerTest>[0];
   }) => {
     const base = makeHarness({ withMesh: true });
@@ -2324,15 +2323,37 @@ describe("M4-C1: Single-owner container_policy multiplexing & ContainerEditor li
           });
           yield* Fiber.join(waitAttached);
 
-          // Policy session drop delivers SessionLost and transitions attached grant to disconnected.
+          // Policy session drop delivers SessionLost while epoch 2 open is gated -> preparing +
+          // disconnectExpiresAt set + isMeshEditorSshReady === false; releasing the gate re-installs
+          // the grant into disconnected and restores isMeshEditorSshReady === true.
+          const gate = yield* Deferred.make<void>();
+          harness.controls.policyOpenGate = gate;
+          const waitPreparing = yield* editor.changes.pipe(
+            Stream.filter(
+              (item) =>
+                item.grantId === "ed-local" &&
+                item.status === "preparing" &&
+                item.disconnectExpiresAt !== undefined,
+            ),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* harness.controls.disconnectPolicySession();
+          yield* Fiber.join(waitPreparing);
+          const whileGated = yield* editor.get("ed-local");
+          expect(whileGated?.status).toBe("preparing");
+          expect(whileGated?.disconnectExpiresAt).toBeDefined();
+          expect(yield* connections.isMeshEditorSshReady).toBe(false);
+
           const waitDisconnected = yield* editor.changes.pipe(
             Stream.filter((item) => item.grantId === "ed-local" && item.status === "disconnected"),
             Stream.runHead,
             Effect.forkChild({ startImmediately: true }),
           );
-          yield* harness.controls.disconnectPolicySession();
+          harness.controls.policyOpenGate = undefined;
+          yield* Deferred.succeed(gate, undefined);
           yield* Fiber.join(waitDisconnected);
-          expect(yield* connections.isMeshEditorSshReady).toBe(false);
+          expect(yield* connections.isMeshEditorSshReady).toBe(true);
         }).pipe(Effect.provide(harness.layer));
       }),
   );
@@ -2342,7 +2363,7 @@ describe("M4-C1: Single-owner container_policy multiplexing & ContainerEditor li
     () =>
       Effect.gen(function* () {
         // (a) local_only helper wakes on requestHelper and opens container_policy even with enabled: false.
-        const localOnly = makeIntegratedEditorHarness({ withLocalHelper: true });
+        const localOnly = makeIntegratedEditorHarness();
         localOnly.setStatus({
           ...localOnly.currentStatus(),
           enabled: false,
@@ -2403,6 +2424,23 @@ describe("M4-C1: Single-owner container_policy multiplexing & ContainerEditor li
           expect(status.managedPolicyAllowsEditors).toBe(false);
           expect(status.editorSshAvailable).toBe(false);
           expect(status.unavailableReason).toContain("Example Corp");
+
+          // Direct editorRegister must also fail closed under containerEditors: false so persisted
+          // grants can never be re-registered on SessionReady.
+          const refusedReg = yield* Effect.exit(
+            connections.editorRegister({
+              grantId: "ed-persisted",
+              direction: "local",
+              controllerInstanceId: EDITOR_LOCAL_ID,
+              targetInstanceId: EDITOR_LOCAL_ID,
+              threadId: ThreadId.make("t-policy-denied"),
+              threadSlug: MeshControl.deriveContainerThreadSlug("t-policy-denied"),
+              generation: 1,
+              pairingIdentity: null,
+              expiresAtMs: BASE_TIME_MS + 3_600_000,
+            }),
+          );
+          expect(Exit.isFailure(refusedReg)).toBe(true);
         }).pipe(Effect.provide(policyDenied.layer));
       }),
   );
@@ -2540,7 +2578,113 @@ describe("M4-C1: Single-owner container_policy multiplexing & ContainerEditor li
           yield* harness.controls.pushStatusUpdate(chatOnlyStatus);
           yield* Fiber.join(waitRoleRevoked);
           expect((yield* editor.get("ed-inbound-role"))?.status).toBe("revoked");
+
+          // Repeating status frames for an already-chat-only controller must NOT re-fire invalidation.
+          let extraInvalidations = 0;
+          const unregisterSpy = connections.registerPairingInvalidationListener(() =>
+            Effect.sync(() => {
+              extraInvalidations += 1;
+            }),
+          );
+          yield* harness.controls.pushStatusUpdate(chatOnlyStatus);
+          yield* harness.controls.pushStatusUpdate(chatOnlyStatus);
+          yield* Effect.yieldNow;
+          yield* connections.reconcileNow;
+          unregisterSpy();
+          expect(extraInvalidations).toBe(0);
         }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "skips duplicate c2c_register on same-epoch Step 3 bind retry, rejects non-extending renewals, and stays idle when IPC 10 helper reports zero container caps",
+    () =>
+      Effect.gen(function* () {
+        // (a) Step 3 broker.c2cBind failure + retry in the same policyEpoch must NOT re-send c2c_register,
+        //     and non-extending renewConnection must be rejected up front.
+        const c2cHarness = makeHarness({ withMesh: true });
+        let failBind = true;
+        c2cHarness.controls.bindHook = (input) => {
+          if (failBind) {
+            return Effect.fail(
+              new ContainerOperationError({ operation: "c2cBind", detail: "transient bind error" }),
+            );
+          }
+          const port = c2cHarness.controls.nextListenPort++;
+          return Effect.succeed({
+            ok: true,
+            grant_id: input.grantId,
+            listen_port: port,
+            listenPort: port,
+          });
+        };
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_TIME_MS);
+          const store = yield* ContainerStore.ContainerStore;
+          const connections = yield* ContainerConnections.ContainerConnections;
+          const src = ThreadId.make("t-step3-retry-src");
+          const dst = ThreadId.make("t-step3-retry-dst");
+          yield* store.upsert(makeContainerRecord(src));
+
+          const requested = yield* connections.requestConnection({
+            commandId: CommandId.make("cmd-step3-retry"),
+            sourceThreadId: src,
+            targetEnvironmentId: PEER_ENV_ID,
+            targetThreadId: dst,
+            targetPort: 4000,
+            ttlMs: 2 * CONTAINER_C2C_DEFAULT_TTL_MS,
+          });
+          const grantId = (yield* c2cHarness.controls.settleApproval(
+            requested.requestId!,
+            "allowThread",
+          )).grantId!;
+
+          // First reconcile fails Step 3 after Step 2 registered in policyEpoch 1.
+          yield* connections.reconcileNow;
+          expect((yield* connections.getConnection(grantId))?.installedState).toBe("failed");
+
+          // Retry in the same policyEpoch succeeds Step 3 WITHOUT sending a second c2c_register.
+          failBind = false;
+          yield* connections.reconcileNow;
+          expect((yield* connections.getConnection(grantId))?.installedState).toBe("installed");
+          expect(
+            c2cHarness.controls.policyOps.filter((op) =>
+              op.startsWith(`c2c_register:1:outbound:${grantId}`),
+            ),
+          ).toHaveLength(1);
+
+          // Non-extending renewal (1h <= current 2h expiry) fails closed up front.
+          const nonExtending = yield* Effect.exit(
+            connections.renewConnection({
+              commandId: CommandId.make("cmd-non-extending"),
+              grantId,
+              ttlMs: CONTAINER_C2C_DEFAULT_TTL_MS,
+            }),
+          );
+          expect(Exit.isFailure(nonExtending)).toBe(true);
+        }).pipe(Effect.provide(c2cHarness.layer));
+
+        // (b) IPC 10 helper answering { desktop_ipc: 10, c2c_api: 0, container_ssh_api: 0 } stays
+        //     strictly idle (zero retry loop across 5 minutes).
+        const zeroCaps = makeHarness({ withMesh: true });
+        let capQueries = 0;
+        zeroCaps.controls.capabilitiesHook = () =>
+          Effect.sync(() => {
+            capQueries += 1;
+            return { desktop_ipc: 10, c2c_api: 0, container_ssh_api: 0, broker_ready: false };
+          });
+        yield* Effect.gen(function* () {
+          yield* TestClock.setTime(BASE_TIME_MS);
+          const connections = yield* ContainerConnections.ContainerConnections;
+          yield* connections.reconcileStartup;
+          expect(yield* connections.isMeshC2cReady).toBe(false);
+          expect(yield* connections.isMeshEditorSshReady).toBe(false);
+          const queriesAfterStartup = capQueries;
+          expect(queriesAfterStartup).toBeGreaterThan(0);
+
+          yield* TestClock.adjust(Duration.minutes(5));
+          expect(capQueries).toBe(queriesAfterStartup);
+        }).pipe(Effect.provide(zeroCaps.layer));
       }),
   );
 });

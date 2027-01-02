@@ -995,3 +995,73 @@ it.live(
     );
   },
 );
+
+it.live(
+  "probes container_capabilities when status omits ipc_version, preserves >= 10 across later status frames, and caches legacy < 10 refusals",
+  () =>
+    Effect.gen(function* () {
+      // (a) Pre-PR-#8 IPC 10 helper: status omits ipc_version, container_capabilities returns desktop_ipc: 10.
+      yield* withHelper(
+        (request) => {
+          if (request.op === "status") {
+            return STATUS;
+          }
+          if (request.op === "container_capabilities") {
+            return { desktop_ipc: 10, c2c_api: 1, container_ssh_api: 1, broker_ready: true };
+          }
+          if (request.op === "ssh_info" && request.instance_id === STATUS.instance_id) {
+            return { host_key: "ssh-ed25519 AAAAselfkey" };
+          }
+          return new Refusal("unexpected op");
+        },
+        (control, sent) =>
+          Effect.gen(function* () {
+            const caps = yield* control.containerCapabilities!();
+            expect(caps.desktop_ipc).toBe(10);
+            // Subsequent status frame omitting ipc_version MUST NOT downgrade observedIpcVersion.
+            yield* control.status;
+            const selfKey = yield* control.sshInfoSelf!(STATUS.instance_id);
+            expect(selfKey.hostKey).toBe("ssh-ed25519 AAAAselfkey");
+            expect(sent.map((entry) => entry.op)).toEqual([
+              "status",
+              "container_capabilities",
+              "status",
+              "ssh_info",
+            ]);
+          }),
+      );
+
+      // (b) Legacy helper omitting ipc_version that rejects container_capabilities caches < 10 so
+      //     zero further IPC 10 ops reach the socket.
+      yield* withHelper(
+        (request) => {
+          if (request.op === "status") {
+            return STATUS;
+          }
+          if (request.op === "container_capabilities") {
+            return new Refusal("unknown control operation");
+          }
+          return new Refusal(`unexpected op ${String(request.op)}`);
+        },
+        (control, sent) =>
+          Effect.gen(function* () {
+            const slug = MeshControl.deriveContainerThreadSlug("thread:legacy-omit");
+            expect(Exit.isFailure(yield* Effect.exit(control.containerCapabilities!()))).toBe(true);
+            expect(Exit.isFailure(yield* Effect.exit(control.containerCapabilities!()))).toBe(true);
+            expect(
+              Exit.isFailure(yield* Effect.exit(Effect.scoped(control.openContainerPolicy!()))),
+            ).toBe(true);
+            expect(
+              Exit.isFailure(
+                yield* Effect.exit(
+                  control.sshContainerDial!({ instanceId: "inst-a", threadSlug: slug }),
+                ),
+              ),
+            ).toBe(true);
+            expect(Exit.isFailure(yield* Effect.exit(control.sshInfoSelf!()))).toBe(true);
+            // Only the initial status + single container_capabilities probe hit the legacy socket.
+            expect(sent.map((entry) => entry.op)).toEqual(["status", "container_capabilities"]);
+          }),
+      );
+    }),
+);

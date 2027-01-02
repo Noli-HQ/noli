@@ -30,9 +30,11 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { containerEditorUri, interactiveSshCommand } from "../mesh/MeshEditorLaunch.ts";
+import * as MeshHelper from "../mesh/MeshHelper.ts";
 import * as MeshIngress from "../mesh/MeshIngress.ts";
 import * as MeshSsh from "../mesh/MeshSsh.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -407,6 +409,7 @@ const make = Effect.gen(function* () {
   const threads = yield* ContainerEditorThreadPort;
   const managedPolicy = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
   const meshSsh = yield* Effect.serviceOption(MeshSsh.MeshSsh);
+  const meshLocalHelper = yield* Effect.serviceOption(MeshHelper.MeshLocalHelper);
   const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const maxLifetimeMs = Math.min(
     yield* ContainerEditorMaxLifetime,
@@ -418,12 +421,15 @@ const make = Effect.gen(function* () {
   const deadlinesMoved = yield* Queue.sliding<void>(1);
 
   let session: { readonly policyEpoch: number; readonly instanceId: string } | null = null;
+  let retaining: Fiber.Fiber<void> | null = null;
   /** Grants the current session holds. A row that says `active` proves nothing about the helper. */
   const installed = new Set<string>();
   /** Grants that ended while something may still be installing them. */
   const ending = new Set<string>();
   /** Grants being taken back, by `bindingKey`. The helper refuses a second one for a container. */
   const dismantling = new Map<string, Fiber.Fiber<void>>();
+  /** Grants opened via `grantEditor` while preparing whose SSH alias waits for `SessionReady`. */
+  const pendingAliasGrants = new Map<string, { readonly allowRefresh: boolean }>();
 
   const nowIso = Effect.map(Clock.currentTimeMillis, isoAt);
 
@@ -479,6 +485,7 @@ const make = Effect.gen(function* () {
   ) {
     ending.add(grant.id);
     installed.delete(grant.id);
+    pendingAliasGrants.delete(grant.id);
     yield* Queue.offer(deadlinesMoved, undefined);
     yield* publish(grant);
     // Even one never seen installed is revoked: its registration may have been on its way.
@@ -554,6 +561,53 @@ const make = Effect.gen(function* () {
     return pairing.allowsEditors ? null : "role_lost";
   });
 
+  const resolveSshAlias: ContainerEditor["Service"]["sshAlias"] = Effect.fn(
+    "ContainerEditor.sshAlias",
+  )(function* (grantId) {
+    const grant = yield* store.get(grantId);
+    if (
+      grant === null ||
+      grant.direction === "inbound" ||
+      !isLiveEditorGrant(grant) ||
+      isPastDue(grant, yield* nowIso)
+    ) {
+      return yield* new ContainerEditorEndedError({ grantId });
+    }
+    // Both take aliases away, and could take this one right after it was written.
+    if (retaining !== null) yield* Fiber.await(retaining);
+    const earlier = dismantling.get(bindingKey(grant));
+    if (earlier !== undefined) yield* Fiber.await(earlier);
+    const alias = yield* ssh.aliasFor(sshTarget(grant));
+    // Ended while the alias was being written: what ended it found none to drop.
+    const current = yield* store.get(grantId);
+    if (current === null || !isLiveEditorGrant(current)) {
+      yield* dropAlias(grant);
+      return yield* new ContainerEditorEndedError({ grantId });
+    }
+    return alias;
+  });
+
+  const materializeAliasForGrant = Effect.fn("ContainerEditor.materializeAlias")(function* (
+    grantId: string,
+    allowRefresh: boolean,
+    refreshFirst: boolean,
+  ) {
+    const sshService = Option.getOrUndefined(meshSsh);
+    if (refreshFirst && allowRefresh && sshService !== undefined) {
+      yield* sshService.refresh;
+    }
+    return yield* resolveSshAlias(grantId).pipe(
+      Effect.catchIf(
+        (err) =>
+          err._tag === "MeshError" &&
+          err.reason === "ssh_config_consent" &&
+          allowRefresh &&
+          sshService !== undefined,
+        () => sshService!.refresh.pipe(Effect.andThen(resolveSshAlias(grantId))),
+      ),
+    );
+  });
+
   /**
    * Hands one grant to the helper, with the lease it was given and never a new one. Ownership is
    * checked here too: the container or the pairing may have changed since the grant was recorded,
@@ -575,6 +629,34 @@ const make = Effect.gen(function* () {
       const current = yield* store.activate(grantId, now);
       // What ended it takes it back from the helper as well.
       if (current === null) return;
+      const pendingAlias = pendingAliasGrants.get(grantId);
+      if (pendingAlias !== undefined && current.direction !== "inbound") {
+        const sshService = Option.getOrUndefined(meshSsh);
+        const materialized = yield* Effect.gen(function* () {
+          let refreshFirst = false;
+          if (pendingAlias.allowRefresh && sshService !== undefined) {
+            const sshStatus = yield* sshService.status;
+            refreshFirst = sshStatus.config === "absent" || sshStatus.config === "moved";
+          }
+          yield* materializeAliasForGrant(grantId, pendingAlias.allowRefresh, refreshFirst);
+          return "ok" as const;
+        }).pipe(
+          Effect.catch((err) =>
+            err._tag === "MeshError" && err.reason === "unavailable"
+              ? Effect.succeed("retry" as const)
+              : Effect.logWarning(
+                  "Could not materialize container SSH alias after helper started",
+                  {
+                    grantId,
+                    detail: err instanceof Error ? err.message : String(err),
+                  },
+                ).pipe(Effect.as("done" as const)),
+          ),
+        );
+        if (materialized !== "retry") {
+          pendingAliasGrants.delete(grantId);
+        }
+      }
       // In one step: `ready` must never follow the `revoked` of a grant that ended meanwhile, nor
       // be said of a session that is gone.
       const told = yield* Effect.sync(() => {
@@ -842,7 +924,7 @@ const make = Effect.gen(function* () {
   }
   if (recovers) yield* mesh.requestHelper;
   // Reads what is live when it runs, and every new alias waits for it.
-  const retaining = yield* inBackground(
+  retaining = yield* inBackground(
     Effect.gen(function* () {
       const live = yield* store.listLive();
       yield* ssh.retain(live.filter((grant) => grant.direction !== "inbound").map(sshTarget));
@@ -860,40 +942,16 @@ const make = Effect.gen(function* () {
   yield* Effect.forkScoped(expireWorker);
   yield* Effect.forkScoped(Stream.runForEach(mesh.events, onMeshEvent));
 
-  const resolveSshAlias: ContainerEditor["Service"]["sshAlias"] = Effect.fn(
-    "ContainerEditor.sshAlias",
-  )(function* (grantId) {
-    const grant = yield* store.get(grantId);
-    if (
-      grant === null ||
-      grant.direction === "inbound" ||
-      !isLiveEditorGrant(grant) ||
-      isPastDue(grant, yield* nowIso)
-    ) {
-      return yield* new ContainerEditorEndedError({ grantId });
-    }
-    // Both take aliases away, and could take this one right after it was written.
-    yield* Fiber.await(retaining);
-    const earlier = dismantling.get(bindingKey(grant));
-    if (earlier !== undefined) yield* Fiber.await(earlier);
-    const alias = yield* ssh.aliasFor(sshTarget(grant));
-    // Ended while the alias was being written: what ended it found none to drop.
-    const current = yield* store.get(grantId);
-    if (current === null || !isLiveEditorGrant(current)) {
-      yield* dropAlias(grant);
-      return yield* new ContainerEditorEndedError({ grantId });
-    }
-    return alias;
-  });
-
   const toWireAttachment = (
     grant: ContainerEditorGrant,
     now: string,
     alias: string | null,
+    editorOverride?: ContainerEditorKind,
   ): ContainerEditorAttachmentWire => {
     const base = attachmentAt(grant, now);
     const isLive = base.status !== "expired" && base.status !== "revoked";
     const effectiveAlias = isLive && grant.direction !== "inbound" ? alias : null;
+    const effectiveEditor = editorOverride ?? grant.editor;
     return {
       grantId: base.grantId,
       threadId: base.threadId,
@@ -901,7 +959,7 @@ const make = Effect.gen(function* () {
       instanceId: base.instanceId,
       threadSlug: base.threadSlug,
       workspace: base.workspace,
-      editor: grant.editor,
+      editor: effectiveEditor,
       hardExpiresAt: base.hardExpiresAt as IsoDateTime,
       ...(base.disconnectExpiresAt === undefined
         ? {}
@@ -909,7 +967,8 @@ const make = Effect.gen(function* () {
       status: base.status,
       sshAlias: effectiveAlias,
       sshCommand: effectiveAlias === null ? null : interactiveSshCommand(effectiveAlias),
-      editorUri: effectiveAlias === null ? null : containerEditorUri(grant.editor, effectiveAlias),
+      editorUri:
+        effectiveAlias === null ? null : containerEditorUri(effectiveEditor, effectiveAlias),
     };
   };
 
@@ -1034,8 +1093,10 @@ const make = Effect.gen(function* () {
       route = { direction: "local" };
     }
 
-    // Verify or establish `~/.ssh/config` include consent before creating a local/outbound lease.
+    // Check `~/.ssh/config` consent locally before opening, but defer `sshService.refresh` until
+    // AFTER `open()` triggers `mesh.requestHelper` so `local_only` cold start never deadlocks.
     const sshService = Option.getOrUndefined(meshSsh);
+    let needsSshRefresh = false;
     if (route.direction !== "inbound" && sshService !== undefined) {
       const sshStatus = yield* sshService.status;
       if (sshStatus.config === "absent" || sshStatus.config === "moved") {
@@ -1046,12 +1107,13 @@ const make = Effect.gen(function* () {
               "Allow Noli to manage its OpenSSH config block before creating a container SSH alias.",
           });
         }
-        yield* sshService.refresh.pipe(
-          Effect.mapError((err) => mapEditorError("grantEditor", err)),
-        );
+        needsSshRefresh = true;
       }
     }
 
+    const existingLiveBefore = new Set(
+      (yield* store.listLive({ threadId: input.threadId })).map((item) => item.id),
+    );
     const opened = yield* open({
       grantId: input.commandId,
       threadId: input.threadId,
@@ -1067,31 +1129,51 @@ const make = Effect.gen(function* () {
         detail: "The editor session ended immediately after opening.",
       });
     }
+    const createdNewGrant = !existingLiveBefore.has(opened.grantId) && isLiveEditorGrant(grant);
 
     let alias: string | null = null;
     if (route.direction !== "inbound") {
-      alias = yield* resolveSshAlias(opened.grantId).pipe(
+      const allowRefresh = input.manageSshConfig === true;
+      alias = yield* materializeAliasForGrant(opened.grantId, allowRefresh, needsSshRefresh).pipe(
         Effect.catchIf(
-          (err) =>
-            err._tag === "MeshError" &&
-            err.reason === "ssh_config_consent" &&
-            input.manageSshConfig === true &&
-            sshService !== undefined,
-          () => sshService!.refresh.pipe(Effect.andThen(resolveSshAlias(opened.grantId))),
-        ),
-        Effect.catchIf(
-          // Helper may still be starting lazily in local_only mode; return preparing wire state.
+          // Helper may still be starting lazily in local_only mode; defer alias until SessionReady.
           (err) =>
             err._tag === "MeshError" &&
             err.reason === "unavailable" &&
             opened.status === "preparing",
-          () => Effect.succeed<string | null>(null),
+          () =>
+            Effect.gen(function* () {
+              pendingAliasGrants.set(opened.grantId, { allowRefresh });
+              // If SessionReady already raced ahead and finished `install()`, materialize immediately.
+              if (installed.has(opened.grantId)) {
+                const retried = yield* materializeAliasForGrant(
+                  opened.grantId,
+                  allowRefresh,
+                  needsSshRefresh,
+                ).pipe(
+                  Effect.tap(() => Effect.sync(() => pendingAliasGrants.delete(opened.grantId))),
+                  Effect.orElseSucceed(() => null),
+                );
+                if (retried !== null) {
+                  yield* publish(grant);
+                  return retried;
+                }
+              }
+              return null;
+            }),
         ),
-        Effect.mapError((err) => mapEditorError("grantEditor", err)),
+        Effect.catch((err) =>
+          Effect.gen(function* () {
+            if (createdNewGrant) {
+              yield* endGrant(opened.grantId, "revoked", "alias_failed");
+            }
+            return yield* mapEditorError("grantEditor", err);
+          }),
+        ),
       );
     }
 
-    return toWireAttachment(grant, yield* nowIso, alias);
+    return toWireAttachment(grant, yield* nowIso, alias, input.editor);
   });
 
   const renewEditor: ContainerEditor["Service"]["renewEditor"] = Effect.fn(
@@ -1142,21 +1224,45 @@ const make = Effect.gen(function* () {
   const subscribeEditor: ContainerEditor["Service"]["subscribeEditor"] = (threadId) =>
     Stream.unwrap(
       Effect.gen(function* () {
-        // Subscribe to both attachment and capability changes before reading initial state.
+        // Subscribe to attachment, capability, and local-helper state changes before reading initial state.
         const attachmentSub = yield* PubSub.subscribe(changed);
         const capStream =
           Option.isSome(serverEnvironment) &&
           serverEnvironment.value.subscribeContainerCapabilities !== undefined
             ? Stream.as(yield* serverEnvironment.value.subscribeContainerCapabilities, undefined)
             : Stream.empty;
+        const initialLocalState = Option.isSome(meshLocalHelper)
+          ? yield* SubscriptionRef.get(meshLocalHelper.value.state)
+          : null;
+        let sawInitialLocalState = false;
+        const localHelperStream = Option.isSome(meshLocalHelper)
+          ? SubscriptionRef.changes(meshLocalHelper.value.state).pipe(
+              Stream.filter((state) => {
+                if (
+                  !sawInitialLocalState &&
+                  initialLocalState !== null &&
+                  state.mode === initialLocalState.mode &&
+                  state.epoch === initialLocalState.epoch &&
+                  state.unavailable === initialLocalState.unavailable
+                ) {
+                  sawInitialLocalState = true;
+                  return false;
+                }
+                sawInitialLocalState = true;
+                return true;
+              }),
+              Stream.as(undefined),
+            )
+          : Stream.empty;
         const initial = yield* editorStatus(threadId);
         const attachmentTriggers = Stream.fromSubscription(attachmentSub).pipe(
           Stream.filter((item) => item.threadId === threadId),
           Stream.as(undefined),
         );
-        const updates = Stream.merge(attachmentTriggers, capStream).pipe(
-          Stream.mapEffect(() => editorStatus(threadId)),
-        );
+        const updates = Stream.merge(
+          Stream.merge(attachmentTriggers, capStream),
+          localHelperStream,
+        ).pipe(Stream.mapEffect(() => editorStatus(threadId)));
         return Stream.concat(Stream.make(initial), updates);
       }),
     );

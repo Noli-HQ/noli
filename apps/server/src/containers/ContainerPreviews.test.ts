@@ -78,11 +78,12 @@ const startBroker = (
       await new Promise<void>((resolve) => server.listen(paths.controlSocketPath, resolve));
       return { root, server, sockets, requests, paths };
     }),
-    ({ root, server, sockets }) =>
+    ({ root, server, sockets, paths }) =>
       Effect.promise(async () => {
         for (const socket of sockets) socket.destroy();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         NodeFS.rmSync(root, { recursive: true, force: true });
+        NodeFS.rmSync(NodePath.dirname(paths.controlSocketPath), { recursive: true, force: true });
       }),
   ).pipe(
     Effect.map((broker) => ({

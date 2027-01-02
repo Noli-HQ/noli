@@ -248,7 +248,11 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     readonly binding: Omit<ContainerIngress.ContainerProviderAuthBinding, "generation">;
   }) {
     const { operation } = input;
-    const { connection, identity } = yield* runtime.connectEngine();
+    const {
+      connection,
+      engineProfile: connectedProfile,
+      identity,
+    } = yield* runtime.connectEngine();
     yield* sweepOrphans(connection);
     const engineId = connection.info.id;
     const image = ContainerRuntime.DEFAULT_CONTAINER_IMAGE;
@@ -275,7 +279,8 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
 
     const caPem = yield* broker.prepareCA(connection.endpoint.socketPath, brokerThreadId, 1);
     const engineProfile =
-      connection.containerEngine?.kind === "profile" ? connection.containerEngine.profile : null;
+      connectedProfile ??
+      (connection.containerEngine?.kind === "profile" ? connection.containerEngine.profile : null);
     const selinuxEnforcingPodman =
       engineProfile?.family === "podman" && engineProfile.selinux === "enforcing";
     const helperMeta = selinuxEnforcingPodman

@@ -137,7 +137,7 @@ export const computeContainerConfigDigest = (input: {
     .map((folder) => `${folder.path}\u0000${folder.mode}`)
     .toSorted();
   const payload = [
-    "v1",
+    "v2",
     `image=${input.image}`,
     `cpuCores=${input.limits.cpuCores}`,
     `memoryGb=${input.limits.memoryGb}`,
@@ -2496,17 +2496,24 @@ const make = Effect.gen(function* () {
     if (Option.isSome(inputs)) {
       yield* inputs.value.removeThreadInputs(threadId).pipe(Effect.ignore);
     }
+    const legacyMeta = ContainerPaths.legacyThreadMetadataPaths(paths.stateDir, threadId);
     yield* Effect.promise(() =>
-      NodeFSP.rm(ContainerPaths.transcriptMirrorsDirFor(paths.stateDir, threadId), {
-        recursive: true,
-        force: true,
-      }).catch(() => {}),
-    );
-    yield* Effect.promise(() =>
-      NodeFSP.rm(ContainerPaths.threadMetadataPaths(paths.stateDir, threadId).directory, {
-        recursive: true,
-        force: true,
-      }).catch(() => {}),
+      Promise.all([
+        NodeFSP.rm(ContainerPaths.transcriptMirrorsDirFor(paths.stateDir, threadId), {
+          recursive: true,
+          force: true,
+        }).catch(() => {}),
+        NodeFSP.rm(ContainerPaths.threadMetadataPaths(paths.stateDir, threadId).directory, {
+          recursive: true,
+          force: true,
+        }).catch(() => {}),
+        NodeFSP.rm(legacyMeta.caDir, { recursive: true, force: true }).catch(() => {}),
+        NodeFSP.rm(legacyMeta.gitPointerPath, { force: true }).catch(() => {}),
+        NodeFSP.rm(legacyMeta.passwdPath, { force: true }).catch(() => {}),
+        NodeFSP.rm(legacyMeta.groupPath, { force: true }).catch(() => {}),
+        NodeFSP.rm(legacyMeta.overlaysDir, { recursive: true, force: true }).catch(() => {}),
+        NodeFSP.rm(legacyMeta.inputsDir, { recursive: true, force: true }).catch(() => {}),
+      ]),
     );
     yield* store.deletePushedRefsForThread(threadId);
     overlayOmittedByThread.delete(threadId);
@@ -3713,6 +3720,9 @@ const make = Effect.gen(function* () {
   });
 
   const retryEngine = Effect.fn("ContainerReconciler.retryEngine")(function* () {
+    if (runtime.invalidateEngineCache !== undefined) {
+      yield* runtime.invalidateEngineCache();
+    }
     if (Option.isSome(engineWatch)) {
       yield* engineWatch.value.probeNow.pipe(Effect.ignoreCause, Effect.forkIn(bgScope));
     }

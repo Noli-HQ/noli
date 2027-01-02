@@ -99,7 +99,7 @@ describe("WebSocket RPC contracts", () => {
       Exit.isSuccess(
         decodeContainerEngineStatus({
           status: "ready",
-          product: "podman",
+          product: "linux",
           endpoint: "/run/user/1000/podman/podman.sock",
           engineFamily: "podman",
           rootless: true,

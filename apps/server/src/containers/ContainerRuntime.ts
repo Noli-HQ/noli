@@ -560,6 +560,8 @@ export class ContainerRuntime extends Context.Service<
       persist: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ContainerConfinementError, R>;
     readonly probeEngineStatus: (retainedDeletes?: number) => Effect.Effect<ContainerEngineStatus>;
+    /** Clears cached engine qualification results so the next probe re-qualifies live. */
+    readonly invalidateEngineCache?: () => Effect.Effect<void>;
     readonly writeCABundle: (
       threadId: ThreadId,
       caPem: string,
@@ -838,13 +840,51 @@ const writeHelperGitPointer = Effect.fnUntraced(function* (pointerPath: string) 
 const removeDirectoryQuiet = (dir: string): Effect.Effect<void> =>
   Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {}));
 
-interface CachedEngineQualification {
-  readonly socketPath: string;
-  readonly profile: ContainerEnginePolicy.ContainerEngineProfile;
-  readonly supportedWorkspaceModes: ReadonlyArray<ContainerWorkspaceMode>;
-  readonly uid: number;
-  readonly gid: number;
-}
+type CachedEngineQualification =
+  | {
+      readonly kind: "ready";
+      readonly socketPath: string;
+      readonly engineId: string;
+      readonly profile: ContainerEnginePolicy.ContainerEngineProfile;
+      readonly supportedWorkspaceModes: ReadonlyArray<ContainerWorkspaceMode>;
+      readonly uid: number;
+      readonly gid: number;
+    }
+  | {
+      readonly kind: "refused";
+      readonly socketPath: string;
+      readonly engineId: string;
+      readonly error: ContainerEngineUnavailable;
+      readonly uid: number;
+      readonly gid: number;
+      readonly detectionKey: string;
+    };
+
+const sameWorkspaceModes = (
+  a: ReadonlyArray<ContainerWorkspaceMode>,
+  b: ReadonlyArray<ContainerWorkspaceMode>,
+): boolean => a.length === b.length && a.every((mode, index) => mode === b[index]);
+
+const detectionFingerprint = (
+  connection: Pick<DockerEngine.DockerConnection, "windowsContainers" | "containerEngine">,
+  supportedModes: ReadonlyArray<ContainerWorkspaceMode>,
+): string => {
+  const detection = connection.containerEngine;
+  return JSON.stringify([
+    connection.windowsContainers,
+    detection?.kind ?? "none",
+    detection === undefined
+      ? null
+      : detection.kind === "refused"
+        ? detection.refusal
+        : [
+            detection.profile.family,
+            detection.profile.rootless,
+            detection.profile.family === "podman" ? detection.profile.selinux : null,
+          ],
+    supportedModes,
+  ]);
+};
 
 const make = Effect.gen(function* () {
   const engine = yield* DockerEngine.DockerEngine;
@@ -870,18 +910,43 @@ const make = Effect.gen(function* () {
   const qualificationCache = new Map<string, CachedEngineQualification>();
   const qualificationFlights = new Map<
     string,
-    Deferred.Deferred<CachedEngineQualification, ContainerEngineUnavailable>
+    Deferred.Deferred<
+      Extract<CachedEngineQualification, { readonly kind: "ready" }>,
+      ContainerEngineUnavailable | "leader_interrupted"
+    >
   >();
+  let qualificationEpoch = 0;
   const helperMetadataDirByContainerId = new Map<string, string>();
 
   const invalidateEngineQualification = (socketPath?: string) => {
+    qualificationEpoch += 1;
     if (socketPath === undefined) {
       qualificationCache.clear();
+      qualificationFlights.clear();
       return;
     }
+    const prefix = `${socketPath}\0`;
     for (const [key, entry] of qualificationCache) {
       if (entry.socketPath === socketPath) qualificationCache.delete(key);
     }
+    for (const key of qualificationFlights.keys()) {
+      if (key.startsWith(prefix)) qualificationFlights.delete(key);
+    }
+  };
+
+  const storeQualificationEntry = (
+    cacheKey: string,
+    entry: CachedEngineQualification,
+    startEpoch: number,
+  ) => {
+    if (qualificationEpoch !== startEpoch) return;
+    // Evict stale engineId entries on the same socketPath when replacing it.
+    for (const [key, existing] of qualificationCache) {
+      if (existing.socketPath === entry.socketPath && key !== cacheKey) {
+        qualificationCache.delete(key);
+      }
+    }
+    qualificationCache.set(cacheKey, entry);
   };
 
   const mapEngineError =
@@ -910,98 +975,149 @@ const make = Effect.gen(function* () {
     connection: DockerEngine.DockerConnection,
     identity: ContainerIdentityConfig,
     requestedWorkspaceMode?: ContainerWorkspaceMode,
-  ): Effect.fn.Return<CachedEngineQualification, ContainerEngineUnavailable> {
+  ): Effect.fn.Return<
+    Extract<CachedEngineQualification, { readonly kind: "ready" }>,
+    ContainerEngineUnavailable
+  > {
     const socketPath = connection.endpoint.socketPath;
     const detection = connection.containerEngine;
-    if (connection.windowsContainers || detection === undefined || detection.kind === "refused") {
-      invalidateEngineQualification(socketPath);
-      const profile = yield* ContainerEnginePolicy.qualifyContainerEngine({
-        connection,
-        workspaceMode: requestedWorkspaceMode ?? "volume",
-        identity: { uid: identity.uid, gid: identity.gid },
-      }).pipe(Effect.provide(qualificationFsLayer));
-      const modes = ContainerEnginePolicy.containerWorkspaceModes(detection!);
-      return {
-        socketPath,
-        profile,
-        supportedWorkspaceModes: modes,
-        uid: identity.uid,
-        gid: identity.gid,
-      };
-    }
+    const engineId =
+      detection?.kind === "profile" ? detection.profile.engineId : connection.info.id;
+    const supportedWorkspaceModes =
+      detection === undefined ? [] : ContainerEnginePolicy.containerWorkspaceModes(detection);
+    const detectionKey = detectionFingerprint(connection, supportedWorkspaceModes);
+    const cacheKey = `${socketPath}\0${engineId}`;
 
-    const supportedWorkspaceModes = ContainerEnginePolicy.containerWorkspaceModes(detection);
-    const cacheKey = `${socketPath}\0${detection.profile.engineId}`;
-    const cached = qualificationCache.get(cacheKey);
-    const cacheMatches =
-      cached !== undefined &&
-      cached.uid === identity.uid &&
-      cached.gid === identity.gid &&
-      cached.profile.family === detection.profile.family &&
-      cached.profile.rootless === detection.profile.rootless &&
-      (cached.profile.family !== "podman" ||
-        (detection.profile.family === "podman" &&
-          cached.profile.selinux === detection.profile.selinux));
+    for (;;) {
+      const cached = qualificationCache.get(cacheKey);
+      if (cached !== undefined && cached.uid === identity.uid && cached.gid === identity.gid) {
+        if (cached.kind === "refused" && cached.detectionKey === detectionKey) {
+          return yield* cached.error;
+        }
+        if (
+          cached.kind === "ready" &&
+          !connection.windowsContainers &&
+          detection?.kind === "profile" &&
+          cached.profile.family === detection.profile.family &&
+          cached.profile.rootless === detection.profile.rootless &&
+          (cached.profile.family !== "podman" ||
+            (detection.profile.family === "podman" &&
+              cached.profile.selinux === detection.profile.selinux)) &&
+          sameWorkspaceModes(cached.supportedWorkspaceModes, supportedWorkspaceModes)
+        ) {
+          yield* enforceWorkspaceMode(cached.supportedWorkspaceModes, requestedWorkspaceMode);
+          return cached;
+        }
+      }
 
-    if (cacheMatches) {
-      yield* enforceWorkspaceMode(cached.supportedWorkspaceModes, requestedWorkspaceMode);
-      return cached;
-    }
+      // Coalesce concurrent cold qualifications per (socket, engineId) without holding a lock across I/O.
+      const existingFlight = qualificationFlights.get(cacheKey);
+      if (existingFlight !== undefined) {
+        const awaited = yield* Deferred.await(existingFlight).pipe(
+          Effect.map((entry) => ({ ok: true as const, entry })),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+        );
+        if (!awaited.ok) {
+          if (awaited.err === "leader_interrupted") continue;
+          return yield* awaited.err;
+        }
+        yield* enforceWorkspaceMode(awaited.entry.supportedWorkspaceModes, requestedWorkspaceMode);
+        return awaited.entry;
+      }
 
-    // Coalesce concurrent cold qualifications per (socket, engineId) without holding a lock across I/O.
-    const existingFlight = qualificationFlights.get(cacheKey);
-    if (existingFlight !== undefined) {
-      const qualified = yield* Deferred.await(existingFlight);
-      yield* enforceWorkspaceMode(qualified.supportedWorkspaceModes, requestedWorkspaceMode);
-      return qualified;
-    }
-
-    const flight = yield* Deferred.make<CachedEngineQualification, ContainerEngineUnavailable>();
-    qualificationFlights.set(cacheKey, flight);
-
-    const probeWorkspaceMode: ContainerWorkspaceMode = supportedWorkspaceModes[0] ?? "volume";
-    const qualified = yield* ContainerEnginePolicy.qualifyContainerEngine({
-      connection,
-      workspaceMode: probeWorkspaceMode,
-      identity: { uid: identity.uid, gid: identity.gid },
-    }).pipe(
-      Effect.provide(qualificationFsLayer),
-      Effect.map((profile): CachedEngineQualification => ({
-        socketPath,
-        profile,
-        supportedWorkspaceModes,
-        uid: identity.uid,
-        gid: identity.gid,
-      })),
-      Effect.tap((entry) =>
+      const outcome = yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          qualificationCache.set(cacheKey, entry);
-          yield* Deferred.succeed(flight, entry);
-        }),
-      ),
-      Effect.tapError((err) =>
-        Effect.gen(function* () {
-          invalidateEngineQualification(socketPath);
-          yield* Deferred.fail(flight, err);
-        }),
-      ),
-      Effect.ensuring(
-        Effect.gen(function* () {
-          if (qualificationFlights.get(cacheKey) === flight) {
-            qualificationFlights.delete(cacheKey);
+          if (qualificationFlights.has(cacheKey)) {
+            return { _tag: "retry" as const };
           }
-          yield* Deferred.fail(
-            flight,
-            new ContainerEngineUnavailable({
-              reason: "Container engine qualification was interrupted.",
-            }),
-          ).pipe(Effect.ignore);
-        }),
-      ),
-    );
+          const startEpoch = qualificationEpoch;
+          const flight = yield* Deferred.make<
+            Extract<CachedEngineQualification, { readonly kind: "ready" }>,
+            ContainerEngineUnavailable | "leader_interrupted"
+          >();
+          qualificationFlights.set(cacheKey, flight);
 
-    yield* enforceWorkspaceMode(qualified.supportedWorkspaceModes, requestedWorkspaceMode);
-    return qualified;
+          let sawTransportError = false;
+          const trackedConnection: Pick<
+            DockerEngine.DockerConnection,
+            "containerEngine" | "windowsContainers" | "send"
+          > = {
+            ...(connection.containerEngine === undefined
+              ? {}
+              : { containerEngine: connection.containerEngine }),
+            windowsContainers: connection.windowsContainers,
+            send: (op, method, path, body) =>
+              connection.send(op, method, path, body).pipe(
+                Effect.tapError(() =>
+                  Effect.sync(() => {
+                    sawTransportError = true;
+                    invalidateEngineQualification(socketPath);
+                  }),
+                ),
+              ),
+          };
+          const probeWorkspaceMode: ContainerWorkspaceMode = supportedWorkspaceModes[0] ?? "volume";
+
+          const result = yield* restore(
+            ContainerEnginePolicy.qualifyContainerEngine({
+              connection: trackedConnection,
+              workspaceMode: probeWorkspaceMode,
+              identity: { uid: identity.uid, gid: identity.gid },
+            }).pipe(Effect.provide(qualificationFsLayer)),
+          ).pipe(
+            Effect.map(
+              (profile): Extract<CachedEngineQualification, { readonly kind: "ready" }> => ({
+                kind: "ready",
+                socketPath,
+                engineId,
+                profile,
+                supportedWorkspaceModes,
+                uid: identity.uid,
+                gid: identity.gid,
+              }),
+            ),
+            Effect.tap((entry) =>
+              Effect.gen(function* () {
+                storeQualificationEntry(cacheKey, entry, startEpoch);
+                yield* Deferred.succeed(flight, entry);
+              }),
+            ),
+            Effect.tapError((err) =>
+              Effect.gen(function* () {
+                if (!sawTransportError) {
+                  storeQualificationEntry(
+                    cacheKey,
+                    {
+                      kind: "refused",
+                      socketPath,
+                      engineId,
+                      error: err,
+                      uid: identity.uid,
+                      gid: identity.gid,
+                      detectionKey,
+                    },
+                    startEpoch,
+                  );
+                }
+                yield* Deferred.fail(flight, err);
+              }),
+            ),
+            Effect.ensuring(
+              Effect.gen(function* () {
+                if (qualificationFlights.get(cacheKey) === flight) {
+                  qualificationFlights.delete(cacheKey);
+                }
+                yield* Deferred.fail(flight, "leader_interrupted").pipe(Effect.ignore);
+              }),
+            ),
+          );
+          return { _tag: "done" as const, entry: result };
+        }),
+      );
+      if (outcome._tag === "retry") continue;
+      yield* enforceWorkspaceMode(outcome.entry.supportedWorkspaceModes, requestedWorkspaceMode);
+      return outcome.entry;
+    }
   });
 
   // F7: runtime containers & volumes carry codes.noli.owner=runtime and codes.noli.runtime-thread,
@@ -1270,13 +1386,16 @@ const make = Effect.gen(function* () {
       Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
     );
     if (!qualified.ok) {
+      // Policy/qualification refusals without an explicit engineKind map to non-polled `broker_error`
+      // (matching ContainerExit) so ContainerEngineWatch never runs a 30s probe loop on refused engines.
       const issueKind: ContainerEngineIssueKind =
         qualified.err.engineKind === "rootless_docker" ||
         qualified.err.engineKind === "windows_containers" ||
         qualified.err.engineKind === "docker_missing" ||
+        qualified.err.engineKind === "docker_stopped" ||
         qualified.err.engineKind === "broker_error"
           ? qualified.err.engineKind
-          : "docker_stopped";
+          : "broker_error";
       return {
         status: issueKind,
         product: conn.info.product,
@@ -1317,7 +1436,13 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(mapEngineError(conn.endpoint.socketPath)));
     if (inspected.status === 200) return;
     if (inspected.status === 404) {
-      yield* pullDockerImage(conn, image);
+      yield* pullDockerImage(conn, image).pipe(
+        Effect.tapError((err) =>
+          err._tag === "ContainerEngineUnavailable"
+            ? Effect.sync(() => invalidateEngineQualification(conn.endpoint.socketPath))
+            : Effect.void,
+        ),
+      );
       return;
     }
     return yield* new ContainerOperationError({
@@ -1513,6 +1638,7 @@ const make = Effect.gen(function* () {
             recordRuntimeResource,
             updateRuntimeResourceId,
             forgetRuntimeResource,
+            onTransportError: () => invalidateEngineQualification(connection.endpoint.socketPath),
           },
         });
 
@@ -1544,14 +1670,6 @@ const make = Effect.gen(function* () {
         }
 
         const containerName = threadContainerName(input.threadId, input.generation);
-        yield* recordRuntimeResource({
-          engineId: connection.info.id,
-          kind: "container",
-          name: containerName,
-          role: "thread-container",
-          threadId: input.threadId,
-          dockerId: null,
-        });
 
         const workspaceMounts: ReadonlyArray<Record<string, unknown>> = isVolumeMode
           ? [
@@ -1712,6 +1830,15 @@ const make = Effect.gen(function* () {
               )
             : baseHostConfig;
 
+        yield* recordRuntimeResource({
+          engineId: connection.info.id,
+          kind: "container",
+          name: containerName,
+          role: "thread-container",
+          threadId: input.threadId,
+          dockerId: null,
+        });
+
         const createBody = {
           Image: input.image,
           User: "0:0",
@@ -1842,25 +1969,16 @@ const make = Effect.gen(function* () {
           input.threadId,
           inspectName,
         );
-        const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
-          helperMeta.passwdPath,
-          helperMeta.groupPath,
-          identity.uid,
-          identity.gid,
-        );
 
         let keepHelperMeta = false;
         return yield* Effect.ensuring(
           Effect.gen(function* () {
-            yield* removeConflictingOrphan(connection, inspectName, input.threadId, role);
-            yield* recordRuntimeResource({
-              engineId: connection.info.id,
-              kind: "container",
-              name: inspectName,
-              role,
-              threadId: input.threadId,
-              dockerId: null,
-            });
+            const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
+              helperMeta.passwdPath,
+              helperMeta.groupPath,
+              identity.uid,
+              identity.gid,
+            );
 
             const baseHostConfig = {
               NetworkMode: "none",
@@ -1918,6 +2036,16 @@ const make = Effect.gen(function* () {
                     [helperMeta.directory],
                   )
                 : baseHostConfig;
+
+            yield* removeConflictingOrphan(connection, inspectName, input.threadId, role);
+            yield* recordRuntimeResource({
+              engineId: connection.info.id,
+              kind: "container",
+              name: inspectName,
+              role,
+              threadId: input.threadId,
+              dockerId: null,
+            });
 
             const createResp = yield* connection
               .send(
@@ -2069,26 +2197,17 @@ const make = Effect.gen(function* () {
           input.threadId,
           inspectName,
         );
-        const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
-          helperMeta.passwdPath,
-          helperMeta.groupPath,
-          identity.uid,
-          identity.gid,
-        );
-        const helperGitPointer = yield* writeHelperGitPointer(helperMeta.gitPointerPath);
 
         let keepHelperMeta = false;
         return yield* Effect.ensuring(
           Effect.gen(function* () {
-            yield* removeConflictingOrphan(connection, inspectName, input.threadId, inspectRole);
-            yield* recordRuntimeResource({
-              engineId: connection.info.id,
-              kind: "container",
-              name: inspectName,
-              role: inspectRole,
-              threadId: input.threadId,
-              dockerId: null,
-            });
+            const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
+              helperMeta.passwdPath,
+              helperMeta.groupPath,
+              identity.uid,
+              identity.gid,
+            );
+            const helperGitPointer = yield* writeHelperGitPointer(helperMeta.gitPointerPath);
 
             const baseHostConfig = {
               NetworkMode: "none",
@@ -2170,6 +2289,16 @@ const make = Effect.gen(function* () {
                     [helperMeta.directory],
                   )
                 : baseHostConfig;
+
+            yield* removeConflictingOrphan(connection, inspectName, input.threadId, inspectRole);
+            yield* recordRuntimeResource({
+              engineId: connection.info.id,
+              kind: "container",
+              name: inspectName,
+              role: inspectRole,
+              threadId: input.threadId,
+              dockerId: null,
+            });
 
             const createResp = yield* connection
               .send(
@@ -2482,6 +2611,7 @@ const make = Effect.gen(function* () {
               recordRuntimeResource,
               updateRuntimeResourceId,
               forgetRuntimeResource,
+              onTransportError: () => invalidateEngineQualification(connection.endpoint.socketPath),
             },
           });
 
@@ -2492,30 +2622,16 @@ const make = Effect.gen(function* () {
             input.threadId,
             seedName,
           );
-          const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
-            helperMeta.passwdPath,
-            helperMeta.groupPath,
-            identity.uid,
-            identity.gid,
-          );
 
           let keepHelperMeta = false;
           return yield* Effect.ensuring(
             Effect.gen(function* () {
-              yield* removeConflictingOrphan(
-                connection,
-                seedName,
-                input.threadId,
-                "workspace-seed",
+              const { passwdPath, groupPath } = yield* ContainerToolsVolume.writeIdentityFilesAt(
+                helperMeta.passwdPath,
+                helperMeta.groupPath,
+                identity.uid,
+                identity.gid,
               );
-              yield* recordRuntimeResource({
-                engineId: connection.info.id,
-                kind: "container",
-                name: seedName,
-                role: "workspace-seed",
-                threadId: input.threadId,
-                dockerId: null,
-              });
 
               const baseHostConfig = {
                 NetworkMode: "none",
@@ -2570,6 +2686,21 @@ const make = Effect.gen(function* () {
                       [helperMeta.directory],
                     )
                   : baseHostConfig;
+
+              yield* removeConflictingOrphan(
+                connection,
+                seedName,
+                input.threadId,
+                "workspace-seed",
+              );
+              yield* recordRuntimeResource({
+                engineId: connection.info.id,
+                kind: "container",
+                name: seedName,
+                role: "workspace-seed",
+                threadId: input.threadId,
+                dockerId: null,
+              });
 
               // Network-disabled pinned seed helper mounting ONLY owned volumes + tools + passwd/group.
               // ZERO Host project-data binds! All Git commands execute via broker as harnessUser.
@@ -2893,14 +3024,12 @@ const make = Effect.gen(function* () {
             dockerIdOrName: containerId,
           });
         }
+        // Only remove helper metadata after the container is confirmed removed or 404.
+        helperMetadataDirByContainerId.delete(containerId);
+        if (helperDir !== undefined) {
+          yield* removeDirectoryQuiet(helperDir);
+        }
       }),
-    ).pipe(
-      Effect.ensuring(
-        Effect.suspend(() => {
-          helperMetadataDirByContainerId.delete(containerId);
-          return helperDir === undefined ? Effect.void : removeDirectoryQuiet(helperDir);
-        }),
-      ),
     );
   });
 
@@ -2988,6 +3117,9 @@ const make = Effect.gen(function* () {
     assertEngineSwitchAllowed,
     withEngineSwitchGuard,
     probeEngineStatus,
+    invalidateEngineCache: Effect.fn("ContainerRuntime.invalidateEngineCache")(() =>
+      Effect.sync(() => invalidateEngineQualification()),
+    ),
     writeCABundle,
     createAndStartContainer,
     createAndStartGitInspectContainer,

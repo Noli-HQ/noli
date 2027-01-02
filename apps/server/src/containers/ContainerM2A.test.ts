@@ -2023,10 +2023,10 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
             await NodeFSP.mkdir(graphRoot, { recursive: true });
           });
 
-          const testUid =
-            typeof process.getuid === "function" && process.getuid() > 0 ? process.getuid() : 1000;
-          const testGid =
-            typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 1000;
+          const rawUid = typeof process.getuid === "function" ? process.getuid() : 0;
+          const rawGid = typeof process.getgid === "function" ? process.getgid() : 0;
+          const testUid = rawUid > 0 && rawGid > 0 ? rawUid : 1000;
+          const testGid = rawUid > 0 && rawGid > 0 ? rawGid : 1000;
           const podmanEngineId = DockerEngineId.make(`podman:${"a".repeat(32)}`);
           const endpoint = {
             socketPath: NodePath.join(tmpRoot, "podman.sock"),
@@ -2034,6 +2034,9 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
           };
           let connectFails = false;
           let probeVolumeCreates = 0;
+          let probeAppearsLocally = true;
+          let probeGate: Deferred.Deferred<void> | null = null;
+          let probeStarted: Deferred.Deferred<void> | null = null;
           let containerCounter = 0;
           const createdPayloads = new Map<string, Record<string, unknown>>();
 
@@ -2079,7 +2082,7 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
                       info: {
                         id: podmanEngineId,
                         name: "podman-rootless",
-                        product: "podman",
+                        product: "linux",
                         operatingSystem: "Fedora",
                         architecture: "arm64",
                         serverVersion: "5.2.0",
@@ -2095,52 +2098,64 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
                       containerEngine: podmanDetection,
                       get: () => Effect.succeed({}),
                       send: (op: string, method: string, path: string, body?: unknown) =>
-                        Effect.promise(async () => {
+                        Effect.gen(function* () {
                           const req =
                             typeof body === "object" && body !== null
                               ? (body as Record<string, unknown>)
                               : {};
                           if (op === "createEngineProbe" && method === "POST") {
                             probeVolumeCreates += 1;
+                            if (probeStarted !== null) {
+                              yield* Deferred.succeed(probeStarted, undefined);
+                            }
+                            if (probeGate !== null) {
+                              yield* Deferred.await(probeGate);
+                            }
                             const name = String(req.Name ?? "");
-                            await NodeFSP.mkdir(NodePath.join(volumePath, name), {
-                              recursive: true,
-                            });
+                            if (probeAppearsLocally) {
+                              yield* Effect.promise(() =>
+                                NodeFSP.mkdir(NodePath.join(volumePath, name), {
+                                  recursive: true,
+                                }),
+                              );
+                            }
                             return { status: 201, body: { Name: name } };
                           }
-                          if (op === "removeEngineProbe" && method === "DELETE") {
-                            const name = path.split("/").at(-1) ?? "";
-                            await NodeFSP.rm(NodePath.join(volumePath, name), {
-                              recursive: true,
-                              force: true,
-                            }).catch(() => {});
-                            return { status: 204, body: null };
-                          }
-                          if (method === "GET" && path.startsWith("/images/")) {
-                            return { status: 200, body: { Id: "sha256:test" } };
-                          }
-                          if (method === "GET" && path.startsWith("/volumes/")) {
-                            return { status: 200, body: { Name: path.split("/").at(-1) } };
-                          }
-                          if (method === "POST" && path.startsWith("/containers/create")) {
-                            containerCounter += 1;
-                            const id = `cid-podman-${containerCounter}`;
-                            createdPayloads.set(op, req);
-                            return { status: 201, body: { Id: id } };
-                          }
-                          if (method === "POST" && path.endsWith("/start")) {
-                            return { status: 204, body: null };
-                          }
-                          if (method === "POST" && path.endsWith("/wait")) {
-                            return { status: 200, body: { StatusCode: 0 } };
-                          }
-                          if (method === "DELETE" && path.startsWith("/containers/")) {
-                            return { status: 204, body: null };
-                          }
-                          if (method === "GET" && path.startsWith("/containers/")) {
-                            return { status: 404, body: { message: "not found" } };
-                          }
-                          return { status: 200, body: {} };
+                          return yield* Effect.promise(async () => {
+                            if (op === "removeEngineProbe" && method === "DELETE") {
+                              const name = path.split("/").at(-1) ?? "";
+                              await NodeFSP.rm(NodePath.join(volumePath, name), {
+                                recursive: true,
+                                force: true,
+                              }).catch(() => {});
+                              return { status: 204, body: null };
+                            }
+                            if (method === "GET" && path.startsWith("/images/")) {
+                              return { status: 200, body: { Id: "sha256:test" } };
+                            }
+                            if (method === "GET" && path.startsWith("/volumes/")) {
+                              return { status: 200, body: { Name: path.split("/").at(-1) } };
+                            }
+                            if (method === "POST" && path.startsWith("/containers/create")) {
+                              containerCounter += 1;
+                              const id = `cid-podman-${containerCounter}`;
+                              createdPayloads.set(op, req);
+                              return { status: 201, body: { Id: id } };
+                            }
+                            if (method === "POST" && path.endsWith("/start")) {
+                              return { status: 204, body: null };
+                            }
+                            if (method === "POST" && path.endsWith("/wait")) {
+                              return { status: 200, body: { StatusCode: 0 } };
+                            }
+                            if (method === "DELETE" && path.startsWith("/containers/")) {
+                              return { status: 204, body: null };
+                            }
+                            if (method === "GET" && path.startsWith("/containers/")) {
+                              return { status: 404, body: { message: "not found" } };
+                            }
+                            return { status: 200, body: {} };
+                          });
                         }),
                       call: () => Effect.succeed({ status: 200, bytes: Buffer.alloc(0) }),
                       read: () => Effect.die("unused"),
@@ -2181,14 +2196,32 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
             Effect.provide(runtimeLayer),
           );
 
-          // 1. First probe runs live local-volume qualification and surfaces Podman + SELinux metadata.
-          const firstStatus = yield* runtime.probeEngineStatus(0);
+          // 1. Concurrent probes coalesce via single-flight and surface Podman + SELinux metadata.
+          probeStarted = yield* Deferred.make<void>();
+          probeGate = yield* Deferred.make<void>();
+          const concurrentA = yield* Effect.forkChild(runtime.probeEngineStatus(0));
+          yield* Deferred.await(probeStarted);
+          const concurrentB = yield* Effect.forkChild(runtime.probeEngineStatus(0), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(probeGate, undefined);
+          const [firstStatus, coalescedStatus] = yield* Effect.all([
+            Fiber.join(concurrentA),
+            Fiber.join(concurrentB),
+          ]);
+          probeStarted = null;
+          probeGate = null;
           expect(firstStatus).toMatchObject({
             status: "ready",
-            product: "podman",
+            product: "linux",
             engineFamily: "podman",
             rootless: true,
             selinuxEnforcing: true,
+            supportedWorkspaceModes: ["volume"],
+          });
+          expect(coalescedStatus).toMatchObject({
+            status: "ready",
+            engineFamily: "podman",
             supportedWorkspaceModes: ["volume"],
           });
           expect(probeVolumeCreates).toBe(1);
@@ -2302,6 +2335,25 @@ describe("M4-C1: Rootless Podman qualification caching, SELinux metadata isolati
           yield* runtime.removeContainer(inspectHelper.containerId, podmanEngineId);
           expect(NodeFS.existsSync(inspectHelper.helperMetadataDir!)).toBe(false);
           expect(NodeFS.existsSync(threadMeta.passwdPath)).toBe(true);
+
+          // 6. A refused Podman engine (e.g. forwarded socket whose probe volume does not appear locally)
+          //    maps to non-polled `broker_error` (NOT `docker_stopped`) and caches the refusal so
+          //    repeated status probes perform zero extra probe volume writes until invalidated.
+          probeAppearsLocally = false;
+          yield* runtime.invalidateEngineCache!();
+          const refusedFirst = yield* runtime.probeEngineStatus(0);
+          expect(refusedFirst.status).toBe("broker_error");
+          const probesAfterRefusal = probeVolumeCreates;
+          const refusedCached = yield* runtime.probeEngineStatus(0);
+          expect(refusedCached.status).toBe("broker_error");
+          expect(probeVolumeCreates).toBe(probesAfterRefusal);
+
+          // Explicit cache invalidation (e.g. retryEngine) re-probes and recovers once local again.
+          probeAppearsLocally = true;
+          yield* runtime.invalidateEngineCache!();
+          const recoveredAgain = yield* runtime.probeEngineStatus(0);
+          expect(recoveredAgain.status).toBe("ready");
+          expect(probeVolumeCreates).toBe(probesAfterRefusal + 1);
         }),
       ),
   );

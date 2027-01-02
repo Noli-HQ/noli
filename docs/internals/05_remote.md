@@ -311,12 +311,11 @@ lease ([`ContainerEditor`](../../apps/server/src/containers/ContainerEditor.ts))
   container's loopback listener, enforces bounded monotonic leases, and revokes both ends when
   either container stops, rebuilds, or deletes or when the Mesh pairing changes or loses full-control
   authority.
-- **Rootless Podman and SELinux isolation.** [`ContainerRuntime`](../../apps/server/src/containers/ContainerRuntime.ts)
-  qualifies each `(socket, engineId)` via [`ContainerEnginePolicy`](../../apps/server/src/containers/ContainerEnginePolicy.ts)
-  (proving a local Podman volume store so forwarded sockets and rootful Podman are refused) and
-  applies `--userns=keep-id`. Under enforcing SELinux, only `volume` workspaces are supported so
-  host checkouts are never relabelled, and every thread container and ephemeral helper container
-  mounts generated files from its own directory (`threads/<slug>/` vs `helpers/<name>/`) so `:ro,Z`
+- **Rootless Podman and SELinux.** [`ContainerRuntime`](../../apps/server/src/containers/ContainerRuntime.ts)
+  refuses forwarded sockets and rootful Podman via
+  [`ContainerEnginePolicy`](../../apps/server/src/containers/ContainerEnginePolicy.ts). Under
+  enforcing SELinux, only `volume` workspaces are allowed so host checkouts are never relabelled,
+  and each thread and ephemeral helper mounts its own private metadata directory so `:ro,Z`
   relabelling cannot steal files from a running container.
 
 ## The Mesh helper on Windows

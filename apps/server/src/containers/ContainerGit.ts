@@ -1218,8 +1218,15 @@ const make = Effect.gen(function* () {
         ]).pipe(Effect.ignore);
       }
     }
+    const legacyGitPointer = ContainerPaths.legacyThreadMetadataPaths(
+      paths.stateDir,
+      input.threadId,
+    ).gitPointerPath;
     yield* Effect.promise(() =>
-      NodeFSP.rm(paths.gitPointerPathFor(input.threadId), { force: true }).catch(() => {}),
+      Promise.all([
+        NodeFSP.rm(paths.gitPointerPathFor(input.threadId), { force: true }).catch(() => {}),
+        NodeFSP.rm(legacyGitPointer, { force: true }).catch(() => {}),
+      ]),
     );
   });
 

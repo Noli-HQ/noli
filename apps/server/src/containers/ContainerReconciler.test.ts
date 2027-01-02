@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -15,6 +15,7 @@ import {
   ContainerDeleteConfirmationStaleError,
   ContainerEngineUnavailable,
   ContainerOperationError,
+  DEFAULT_CONTAINER_LIMITS,
   type ContainerGrant,
   type ContainerOperationRecord,
   type ContainerRecord,
@@ -63,6 +64,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
 import {
+  clearAllConfinedWorktreeRoots,
   registerActiveContainerTerminal,
   unregisterActiveContainerTerminal,
 } from "./confinedWorktreeRegistry.ts";
@@ -77,6 +79,7 @@ import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
 import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
+import * as ContainerInputs from "./ContainerInputs.ts";
 import * as ContainerLayers from "./ContainerLayers.ts";
 import * as ContainerModelGateway from "./ContainerModelGateway.ts";
 import * as ContainerOpenCodeLaunch from "./ContainerOpenCodeLaunch.ts";
@@ -170,6 +173,7 @@ const makeHarness = <TExtra = never>(options?: {
   readonly settingsOverrides?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly settingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly extraLayers?: Layer.Layer<TExtra>;
+  readonly stateDir?: string;
 }) => {
   const state: HarnessState = {
     records: new Map(),
@@ -849,18 +853,24 @@ const makeHarness = <TExtra = never>(options?: {
 
   const pathsLayer = Layer.succeed(
     ContainerPaths.ContainerPaths,
-    ContainerPaths.ContainerPaths.of({
-      stateDir: "/tmp/noli-test-ctr",
-      controlSocketPath: "/tmp/noli-test-ctr/b.sock",
-      ingressSocketPath: "/tmp/noli-test-ctr/i.sock",
-      caRootDir: "/tmp/noli-test-ctr/ca",
-      gitPointersDir: "/tmp/noli-test-ctr/gp",
-      identitiesDir: "/tmp/noli-test-ctr/id",
-      caDirFor: (id) => `/tmp/noli-test-ctr/ca/${id}`,
-      gitPointerPathFor: (id) => `/tmp/noli-test-ctr/gp/${id}.gitfile`,
-      passwdPathFor: (id) => `/tmp/noli-test-ctr/id/${id}.passwd`,
-      groupPathFor: (id) => `/tmp/noli-test-ctr/id/${id}.group`,
-    }),
+    options?.stateDir !== undefined
+      ? ContainerPaths.deriveContainerPaths({
+          platform: "linux",
+          stateDir: options.stateDir,
+          runtimeDir: undefined,
+        })
+      : ContainerPaths.ContainerPaths.of({
+          stateDir: "/tmp/noli-test-ctr",
+          controlSocketPath: "/tmp/noli-test-ctr/b.sock",
+          ingressSocketPath: "/tmp/noli-test-ctr/i.sock",
+          caRootDir: "/tmp/noli-test-ctr/ca",
+          gitPointersDir: "/tmp/noli-test-ctr/gp",
+          identitiesDir: "/tmp/noli-test-ctr/id",
+          caDirFor: (id) => `/tmp/noli-test-ctr/ca/${id}`,
+          gitPointerPathFor: (id) => `/tmp/noli-test-ctr/gp/${id}.gitfile`,
+          passwdPathFor: (id) => `/tmp/noli-test-ctr/id/${id}.passwd`,
+          groupPathFor: (id) => `/tmp/noli-test-ctr/id/${id}.group`,
+        }),
   );
 
   const gitLayer = Layer.succeed(
@@ -1270,6 +1280,10 @@ const makeHarness = <TExtra = never>(options?: {
 };
 
 describe("ContainerReconciler M1 lifecycle and security gates", () => {
+  afterEach(() => {
+    clearAllConfinedWorktreeRoots();
+  });
+
   it.effect("refuses Workspace: Local when registering a container thread", () => {
     const { layer } = makeHarness();
     return Effect.gen(function* () {
@@ -5703,5 +5717,102 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         unregister?.();
       }).pipe(Effect.provide(layer));
     },
+  );
+
+  it.effect(
+    "drifts pre-upgrade v1 configDigest to force recreate onto per-thread metadata dirs and cleans up both new and legacy host metadata on delete",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmpStateDir = yield* fs.makeTempDirectoryScoped({ prefix: "noli-m4-upgrade-" });
+          const threadId = ThreadId.make("t-upgrade-legacy");
+          const projectId = ProjectId.make("p-upgrade-legacy");
+          const newMeta = ContainerPaths.threadMetadataPaths(tmpStateDir, threadId);
+          const legacyMeta = ContainerPaths.legacyThreadMetadataPaths(tmpStateDir, threadId);
+
+          // 1. Pre-upgrade v1 digest differs from current v2 digest so existing containers drift and recreate.
+          const v2Digest = ContainerReconciler.computeContainerConfigDigest({
+            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+            limits: DEFAULT_CONTAINER_LIMITS,
+            sharedFolders: [],
+          });
+          const legacyV1Digest = "legacy-v1-config-digest";
+          expect(v2Digest).not.toBe(legacyV1Digest);
+
+          // Seed both new threads/<slug>/ and legacy top-level metadata files before recreation/deletion.
+          yield* fs.makeDirectory(newMeta.caDir, { recursive: true });
+          yield* fs.writeFileString(newMeta.passwdPath, "noli:x:1000:1000::/home/noli:/bin/bash\n");
+          yield* fs.makeDirectory(legacyMeta.caDir, { recursive: true });
+          yield* fs.writeFileString(path.join(legacyMeta.caDir, "ca.crt"), "legacy-ca\n");
+          yield* fs.makeDirectory(path.dirname(legacyMeta.gitPointerPath), { recursive: true });
+          yield* fs.writeFileString(legacyMeta.gitPointerPath, "gitdir: /noli/gitdir\n");
+          yield* fs.makeDirectory(path.dirname(legacyMeta.passwdPath), { recursive: true });
+          yield* fs.writeFileString(legacyMeta.passwdPath, "legacy-passwd\n");
+          yield* fs.writeFileString(legacyMeta.groupPath, "legacy-group\n");
+          yield* fs.makeDirectory(legacyMeta.overlaysDir, { recursive: true });
+          yield* fs.writeFileString(path.join(legacyMeta.overlaysDir, "ov"), "legacy-ov\n");
+          yield* fs.makeDirectory(legacyMeta.inputsDir, { recursive: true });
+          yield* fs.writeFileString(path.join(legacyMeta.inputsDir, "note.txt"), "legacy-input\n");
+
+          const derivedPaths = ContainerPaths.deriveContainerPaths({
+            platform: "linux",
+            stateDir: tmpStateDir,
+            runtimeDir: undefined,
+          });
+          const inputsLayer = ContainerInputs.layer.pipe(
+            Layer.provide(Layer.succeed(ContainerPaths.ContainerPaths, derivedPaths)),
+          );
+          const { state, layer } = makeHarness({
+            stateDir: tmpStateDir,
+            extraLayers: inputsLayer,
+          });
+          yield* Effect.gen(function* () {
+            const reconciler = yield* ContainerReconciler.ContainerReconciler;
+            const store = yield* ContainerStore.ContainerStore;
+            yield* reconciler.registerContainerThread({
+              threadId,
+              projectId,
+              projectRootPath: "/repo/main",
+              worktreePath: "/repo/wt-upgrade",
+            });
+            // Simulate a pre-upgrade running container whose stored digest was computed under v1.
+            yield* store.setDesiredState(threadId, "running", "2027-01-01T00:00:00.000Z");
+            yield* store.updateState(threadId, {
+              containerId: "cid-pre-upgrade",
+              engineId: state.connectedEngineId,
+              configDigest: legacyV1Digest,
+              actualState: "running",
+              generation: 1,
+              updatedAt: "2027-01-01T00:00:00.000Z",
+            });
+            const preUpgrade = yield* store.get(threadId);
+            expect(preUpgrade?.configDigest).toBe(legacyV1Digest);
+
+            // Reconciling start sees v1 != v2 configDigest, migrates legacy inputs, and recreates.
+            yield* reconciler.ensureRunning(threadId);
+            const afterUpgrade = yield* store.get(threadId);
+            expect(afterUpgrade?.generation).toBe(2);
+            expect(afterUpgrade?.configDigest).toBe(v2Digest);
+            expect(state.createCalls).toBe(1);
+            expect(state.removedContainers).toContain("cid-pre-upgrade");
+            expect(yield* fs.readFileString(path.join(newMeta.inputsDir, "note.txt"))).toBe(
+              "legacy-input\n",
+            );
+
+            // Deleting the thread cleans up BOTH threads/<slug>/ AND all legacy top-level files.
+            yield* reconciler.deleteThread(threadId, { force: true });
+          }).pipe(Effect.provide(layer));
+
+          expect(yield* fs.exists(newMeta.directory)).toBe(false);
+          expect(yield* fs.exists(legacyMeta.caDir)).toBe(false);
+          expect(yield* fs.exists(legacyMeta.gitPointerPath)).toBe(false);
+          expect(yield* fs.exists(legacyMeta.passwdPath)).toBe(false);
+          expect(yield* fs.exists(legacyMeta.groupPath)).toBe(false);
+          expect(yield* fs.exists(legacyMeta.overlaysDir)).toBe(false);
+          expect(yield* fs.exists(legacyMeta.inputsDir)).toBe(false);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -55,6 +55,7 @@ export interface VolumeInitHooks {
     readonly kind: ContainerStore.ContainerRuntimeResourceKind;
     readonly name: string;
   }) => Effect.Effect<void>;
+  readonly onTransportError?: (() => void) | undefined;
 }
 
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
@@ -375,6 +376,11 @@ export const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphem
           dockerId: null,
         });
 
+        const mapTransportError = (err: { readonly message: string }) => {
+          input.hooks.onTransportError?.();
+          return new ContainerEngineUnavailable({ reason: err.message });
+        };
+
         const created = yield* input.conn
           .send(
             `create:${input.role}`,
@@ -389,7 +395,7 @@ export const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphem
               HostConfig: hostConfig,
             },
           )
-          .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+          .pipe(Effect.mapError(mapTransportError));
 
         const containerId =
           typeof record(created.body).Id === "string" ? (record(created.body).Id as string) : null;
@@ -420,9 +426,7 @@ export const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphem
                 "POST",
                 `/containers/${encodeURIComponent(containerId)}/start`,
               )
-              .pipe(
-                Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-              );
+              .pipe(Effect.mapError(mapTransportError));
             if (started.status >= 300 && started.status !== 304) {
               return yield* new ContainerOperationError({
                 operation: input.role,
@@ -459,11 +463,9 @@ export const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphem
                   "GET",
                   `/containers/${encodeURIComponent(containerId)}/json`,
                 )
-                .pipe(
-                  Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
-                );
+                .pipe(Effect.mapError(mapTransportError));
               if (inspected.status !== 200) {
-                return yield* new ContainerEngineUnavailable({ reason: waited.err.message });
+                return yield* mapTransportError(waited.err);
               }
               const state = record(record(inspected.body).State);
               if (state.Running !== true) {
@@ -584,7 +586,12 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       });
       const existing = yield* input.conn
         .send("inspectThreadVolume", "GET", `/volumes/${encodeURIComponent(name)}`)
-        .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        .pipe(
+          Effect.mapError((err) => {
+            input.hooks.onTransportError?.();
+            return new ContainerEngineUnavailable({ reason: err.message });
+          }),
+        );
       if (existing.status === 200) {
         if (role === "home") homeExistedBefore = true;
         continue;
@@ -609,7 +616,12 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
             "noli.project_id": input.projectId,
           }),
         })
-        .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+        .pipe(
+          Effect.mapError((err) => {
+            input.hooks.onTransportError?.();
+            return new ContainerEngineUnavailable({ reason: err.message });
+          }),
+        );
       if (created.status >= 300) {
         return yield* new ContainerOperationError({
           operation: "createThreadVolume",

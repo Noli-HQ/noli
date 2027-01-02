@@ -59,6 +59,19 @@ export const threadMetadataPaths = (stateDir: string, threadId: string) => {
   };
 };
 
+/** Pre-M4 top-level per-thread metadata paths kept for upgrade migration and delete cleanup. */
+export const legacyThreadMetadataPaths = (stateDir: string, threadId: string) => {
+  const slug = containerThreadSlug(threadId);
+  return {
+    caDir: NodePath.join(stateDir, "ca", slug),
+    gitPointerPath: NodePath.join(stateDir, "git-pointers", `${slug}.gitfile`),
+    passwdPath: NodePath.join(stateDir, "identities", `${slug}.passwd`),
+    groupPath: NodePath.join(stateDir, "identities", `${slug}.group`),
+    overlaysDir: NodePath.join(overlaysRootDir(stateDir), slug),
+    inputsDir: NodePath.join(inputsRootDir(stateDir), slug),
+  };
+};
+
 /** The folder under a thread's that holds what its helper containers are given. */
 export const HELPER_METADATA_FOLDER = "helpers";
 const CONTAINER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;

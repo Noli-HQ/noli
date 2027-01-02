@@ -951,8 +951,23 @@ const exchange = (address: string, request: object, keepOpen: boolean) =>
 const make = Effect.gen(function* () {
   const paths = yield* MeshPaths.MeshPaths;
   let observedIpcVersion: number | null = null;
+  let explicitLegacyIpc = false;
+  const resetObservedIpc = () => {
+    observedIpcVersion = null;
+    explicitLegacyIpc = false;
+  };
   const noteStatusIpc = (status: HelperStatus) => {
-    observedIpcVersion = isHelperIpc10(status) ? MESH_DESKTOP_IPC_10 : isHelperIpc9(status) ? 9 : 8;
+    if (status.ipc_version !== undefined) {
+      observedIpcVersion = status.ipc_version;
+      explicitLegacyIpc = status.ipc_version < MESH_DESKTOP_IPC_10;
+      return;
+    }
+    // Earlier IPC 10 helpers omit `ipc_version` in `status` and advertise IPC 10 via
+    // `container_capabilities`; never downgrade a probed >= 10 back to 8/9.
+    if (observedIpcVersion !== null && observedIpcVersion >= MESH_DESKTOP_IPC_10) {
+      return;
+    }
+    observedIpcVersion = isHelperIpc9(status) ? 9 : 8;
   };
 
   const call = Effect.fn("MeshControl.call")(function* (request: object, keepOpen: boolean) {
@@ -965,7 +980,7 @@ const make = Effect.gen(function* () {
       }),
       Effect.tapError((err) =>
         Effect.sync(() => {
-          if (err._tag === "MeshHelperUnavailableError") observedIpcVersion = null;
+          if (err._tag === "MeshHelperUnavailableError") resetObservedIpc();
         }),
       ),
     );
@@ -998,10 +1013,46 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  // Probe `container_capabilities` unless the helper explicitly declared `ipc_version < 10`
+  // or already rejected `container_capabilities` as unsupported (Noli Rule #7 capability gating).
+  const probeContainerCapabilities = Effect.fnUntraced(function* () {
+    if (observedIpcVersion === null) {
+      yield* statusAfter({ op: "status" });
+    }
+    if (explicitLegacyIpc) {
+      return yield* new MeshHelperRejectedError({
+        detail: "Noli Mesh helper does not advertise desktop IPC 10 container support.",
+      });
+    }
+    const { value } = yield* call({ op: "container_capabilities" }, false).pipe(
+      Effect.catchIf(isUnsupportedControlError, () => {
+        observedIpcVersion = Math.min(observedIpcVersion ?? 8, 9);
+        explicitLegacyIpc = true;
+        return Effect.fail(
+          new MeshHelperRejectedError({
+            detail: "Noli Mesh helper does not advertise desktop IPC 10 container support.",
+          }),
+        );
+      }),
+    );
+    const caps = yield* decodeContainerCapabilities(value).pipe(
+      Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
+    );
+    observedIpcVersion = caps.desktop_ipc;
+    explicitLegacyIpc = caps.desktop_ipc < MESH_DESKTOP_IPC_10;
+    return caps;
+  });
+
   // Never send IPC 10 container ops to an IPC 8/9 helper (Noli Rule #7 capability gating).
   const requireHelperIpc10 = Effect.fnUntraced(function* () {
     if (observedIpcVersion === null) {
       yield* statusAfter({ op: "status" });
+    }
+    if ((observedIpcVersion ?? 0) >= MESH_DESKTOP_IPC_10) {
+      return;
+    }
+    if (!explicitLegacyIpc) {
+      yield* probeContainerCapabilities();
     }
     if ((observedIpcVersion ?? 0) < MESH_DESKTOP_IPC_10) {
       return yield* new MeshHelperRejectedError({
@@ -1114,6 +1165,7 @@ const make = Effect.gen(function* () {
                 const finishWithError = (error: MeshControlError) => {
                   if (settled) return;
                   settled = true;
+                  if (error._tag === "MeshHelperUnavailableError") resetObservedIpc();
                   socket.setTimeout(0);
                   socket.destroy();
                   Queue.failCauseUnsafe(queue, Cause.fail(error));
@@ -1277,13 +1329,7 @@ const make = Effect.gen(function* () {
       return value;
     }),
     containerCapabilities: Effect.fn("MeshControl.containerCapabilities")(function* () {
-      yield* requireHelperIpc10();
-      const { value } = yield* call({ op: "container_capabilities" }, false);
-      const caps = yield* decodeContainerCapabilities(value).pipe(
-        Effect.mapError((cause) => new MeshHelperProtocolError({ cause })),
-      );
-      observedIpcVersion = caps.desktop_ipc;
-      return caps;
+      return yield* probeContainerCapabilities();
     }),
     openContainerPolicy: Effect.fn("MeshControl.openContainerPolicy")(function* () {
       yield* requireHelperIpc10();

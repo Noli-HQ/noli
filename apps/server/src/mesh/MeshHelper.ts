@@ -348,6 +348,8 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     })),
   );
 
+  let restartedForBroker = false;
+
   const runOnce = Effect.gen(function* () {
     let info = yield* probeHelperInfo;
     // In remote mode, retry a transient `--version` probe failure once immediately before spawning
@@ -398,20 +400,31 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     }));
     if (!info.answered && mode === "remote") {
       // One deferred re-probe refreshes version/mark metadata if the host was momentarily busy.
+      // Never clear `unavailable` while the running child lacks `--container-broker`; restart once
+      // so the helper respawns with `--container-broker` attached.
       yield* Effect.sleep(RESTART_DELAY).pipe(
         Effect.andThen(probeHelperInfo),
         Effect.flatMap((retried) =>
           retried.answered
-            ? SubscriptionRef.set(version, retried.coreVersion).pipe(
-                Effect.andThen(Ref.set(forwardedMark, retried.honoursForwardedMark)),
-                Effect.andThen(
-                  SubscriptionRef.update(local.state, (state) => ({
+            ? Effect.gen(function* () {
+                yield* SubscriptionRef.set(version, retried.coreVersion);
+                yield* Ref.set(forwardedMark, retried.honoursForwardedMark);
+                if (!retried.servesContainers) {
+                  yield* SubscriptionRef.update(local.state, (state) => ({
                     ...state,
-                    unavailable:
-                      withheld ?? (retried.servesContainers ? null : CONTAINER_SSH_OUTDATED),
-                  })),
-                ),
-              )
+                    unavailable: withheld ?? CONTAINER_SSH_OUTDATED,
+                  }));
+                  return;
+                }
+                if (broker !== undefined && !restartedForBroker) {
+                  restartedForBroker = true;
+                  yield* Effect.logInfo(
+                    "Restarting Noli Mesh helper with container broker after delayed version probe",
+                    { pid: Number(child.pid), coreVersion: retried.coreVersion },
+                  );
+                  yield* child.kill().pipe(Effect.ignore);
+                }
+              })
             : Effect.void,
         ),
         Effect.ignoreCause,
