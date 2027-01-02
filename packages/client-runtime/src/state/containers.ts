@@ -4,6 +4,7 @@ import type {
   ContainerBlockedEntry,
   ContainerEffectiveGrant,
   ContainerEngineIssueKind,
+  ContainerEngineStatus,
   ContainerGrantScope,
   ContainerGrantSiteInput,
   ContainerListBlockedResult,
@@ -237,6 +238,8 @@ export interface ContainerPendingOp {
   readonly createdAtMs: number;
   /** False until the RPC accept call resolves so concurrent snapshots never prune an in-flight RPC. */
   readonly accepted: boolean;
+  /** True only for `importAndPurgeDeleted` ops on deleted threads listed in `pendingCleanups`. */
+  readonly deletedCleanup?: true;
   readonly grantId?: string;
   readonly host?: string;
   readonly scope?: ContainerGrantScope;
@@ -512,6 +515,10 @@ export interface ContainerOpsTracker {
   ) => void;
   readonly markAccepted: (key: string, commandId: CommandId) => void;
   readonly clearOnRpcFailure: (key: string, commandId: CommandId) => void;
+  readonly clearMissingPendingCleanups: (
+    environmentId: EnvironmentId,
+    activeThreadIds: ReadonlySet<ThreadId>,
+  ) => void;
   readonly reconcileFromEvent: (
     key: string,
     event: ContainerStateEvent,
@@ -589,6 +596,28 @@ export function createContainerOpsTracker(options?: {
       nextPending.delete(commandId);
       writeState(key, { ...current, pendingOps: nextPending });
     },
+    clearMissingPendingCleanups: (environmentId, activeThreadIds) => {
+      const updates: Array<readonly [string, ContainerThreadOpsState]> = [];
+      for (const [key, state] of states) {
+        if (state.pendingOps.size === 0) continue;
+        const ref = parseThreadKey(key);
+        if (ref.environmentId !== environmentId || activeThreadIds.has(ref.threadId)) continue;
+        let changed = false;
+        const nextPending = new Map(state.pendingOps);
+        for (const [commandId, op] of nextPending) {
+          if (op.deletedCleanup === true && op.accepted) {
+            nextPending.delete(commandId);
+            changed = true;
+          }
+        }
+        if (changed) {
+          updates.push([key, { ...state, pendingOps: nextPending }]);
+        }
+      }
+      for (const [key, next] of updates) {
+        writeState(key, next);
+      }
+    },
     reconcileFromEvent: (key, event, nowMs = now()) => {
       const ops =
         event.type === "snapshot"
@@ -659,6 +688,29 @@ export function createContainerOpsTracker(options?: {
         settledListeners.delete(listener);
       };
     },
+  };
+}
+
+interface EngineStatusRefreshState {
+  readonly liveKey: string | null;
+  readonly changes: number;
+}
+
+const INITIAL_ENGINE_STATUS_REFRESH: EngineStatusRefreshState = {
+  liveKey: null,
+  changes: 0,
+};
+
+function nextEngineStatusRefresh(
+  previous: EngineStatusRefreshState,
+  live: ContainerEngineStatus | null,
+): EngineStatusRefreshState {
+  if (live === null) return previous;
+  const key = `${live.status}:${live.retainedDeletes}`;
+  if (previous.liveKey === key) return previous;
+  return {
+    liveKey: key,
+    changes: previous.liveKey === null ? previous.changes : previous.changes + 1,
   };
 }
 
@@ -746,7 +798,7 @@ export function createContainerEnvironmentAtoms<R, E>(
 
   const cleanupSettledByEnvironment = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
-      let count = 0;
+      let count = Option.getOrElse(get.self<number>(), () => 0);
       const unsubscribe = opsTracker.onSettled((event) => {
         if (event.environmentId === environmentId && event.operation.kind === "import_commits") {
           count += 1;
@@ -758,30 +810,31 @@ export function createContainerEnvironmentAtoms<R, E>(
     }),
   );
 
-  // Refreshes `pendingCleanups` when `engineStatusLive` changes status/retainedDeletes or an
-  // import/discard operation settles, while dropping `engineStatusLive` immediately when hidden.
-  const pendingCleanupsRefreshTrigger = Atom.family((environmentId: EnvironmentId) => {
-    let lastLiveKey: string | null = null;
-    let liveChanges = 0;
-    return Atom.make((get) => {
-      get.addFinalizer(() => {
-        lastLiveKey = null;
-      });
-      const manual = get(pendingCleanupsChanged(environmentId));
-      const settled = get(cleanupSettledByEnvironment(environmentId));
+  // Tracks per-registry `engineStatusLive` transitions via `get.self()` so recomputes keep
+  // `liveKey`, separate `AtomRegistry` instances stay isolated, and unmounts reset naturally.
+  const engineStatusLiveChanges = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): EngineStatusRefreshState => {
+      const previous = Option.getOrElse(
+        get.self<EngineStatusRefreshState>(),
+        () => INITIAL_ENGINE_STATUS_REFRESH,
+      );
       const live = Option.getOrNull(
         AsyncResult.value(get(engineStatusLive({ environmentId, input: {} }))),
       );
-      if (live !== null) {
-        const key = `${live.status}:${live.retainedDeletes}`;
-        if (lastLiveKey !== null && lastLiveKey !== key) {
-          liveChanges += 1;
-        }
-        lastLiveKey = key;
-      }
+      return nextEngineStatusRefresh(previous, live);
+    }),
+  );
+
+  // Refreshes `pendingCleanups` when `engineStatusLive` changes status/retainedDeletes or an
+  // import/discard operation settles, while dropping `engineStatusLive` immediately when hidden.
+  const pendingCleanupsRefreshTrigger = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const manual = get(pendingCleanupsChanged(environmentId));
+      const settled = get(cleanupSettledByEnvironment(environmentId));
+      const liveChanges = get(engineStatusLiveChanges(environmentId)).changes;
       return `${manual}:${settled}:${liveChanges}`;
-    });
-  });
+    }),
+  );
 
   return {
     engineStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -797,6 +850,13 @@ export function createContainerEnvironmentAtoms<R, E>(
       idleTtlMs: 0,
       staleTimeMs: 0,
       refreshTrigger: ({ environmentId }) => pendingCleanupsRefreshTrigger(environmentId),
+      onAnswer: ({ environmentId }, result) =>
+        Effect.sync(() => {
+          opsTracker.clearMissingPendingCleanups(
+            environmentId,
+            new Set(result.entries.map((entry) => entry.threadId)),
+          );
+        }),
     }),
     /** Event-driven machine engine readiness; subscribed only while an active container surface shows. */
     engineStatusLive,
@@ -914,7 +974,7 @@ export function createContainerEnvironmentAtoms<R, E>(
     importAndPurgeDeleted: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:containers:import-and-purge-deleted",
       tag: WS_METHODS.containerImportAndPurgeDeleted,
-      ...trackOpHooks(() => ({ kind: "import_commits" })),
+      ...trackOpHooks(() => ({ kind: "import_commits", deletedCleanup: true })),
       onSuccess: (target, registry) =>
         Effect.sync(() => {
           opsTracker.markAccepted(

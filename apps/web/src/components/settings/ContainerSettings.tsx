@@ -39,6 +39,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { SettingsGroup } from "./SettingsGroup";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
 import {
@@ -1209,52 +1210,66 @@ function ContainerStorageSection({
     (entry) => entry.serverConfig?.environment.capabilities.containers !== true,
   );
 
+  if (hasUnsupportedMachine) {
+    return (
+      <SettingsSection id="container-storage" title={gt`Storage`} variant="plain">
+        <SettingsScopeNotice
+          inline
+          target="environment"
+          eligibleEnvironmentIds={eligibleEnvironmentIds}
+        >
+          {gt`Update the selected machines or select one that supports containers to edit archived container retention.`}
+        </SettingsScopeNotice>
+        {containerEnvironments.length > 0 ? (
+          <SettingsGroup className="empty:hidden">
+            {containerEnvironments.map((environment) => (
+              <PendingCleanupsForEnvironment
+                key={environment.environmentId}
+                environmentId={environment.environmentId}
+                label={environment.label}
+                showMachineLabel={containerEnvironments.length > 1}
+              />
+            ))}
+          </SettingsGroup>
+        ) : null}
+      </SettingsSection>
+    );
+  }
+
   return (
     <SettingsSection id="container-storage" title={gt`Storage`}>
-      {hasUnsupportedMachine ? (
-        <div className="py-2">
-          <SettingsScopeNotice
-            inline
-            target="environment"
-            eligibleEnvironmentIds={eligibleEnvironmentIds}
+      <SettingsRow
+        id="container-archived-retention"
+        title={gt`Archived container data`}
+        description={gt`Archived containers keep their home folder and private Git history. Data is deleted only after unimported commits are imported or none remain.`}
+        serverScoped
+        settingKeys={["containerPreferences"]}
+        settingField="archivedRetention"
+        mixed={retentionMixed}
+        control={
+          <Select
+            value={retentionMixed ? null : retention}
+            onValueChange={(next) => {
+              const value = ARCHIVED_RETENTIONS.find((candidate) => candidate === next);
+              if (value === undefined || (!retentionMixed && value === retention)) return;
+              updateSettings({ containerPreferences: { archivedRetention: value } });
+            }}
           >
-            {gt`Update the selected machines or select one that supports containers to edit archived container retention.`}
-          </SettingsScopeNotice>
-        </div>
-      ) : (
-        <SettingsRow
-          id="container-archived-retention"
-          title={gt`Archived container data`}
-          description={gt`Archived containers keep their home folder and private Git history. Data is deleted only after unimported commits are imported or none remain.`}
-          serverScoped
-          settingKeys={["containerPreferences"]}
-          settingField="archivedRetention"
-          mixed={retentionMixed}
-          control={
-            <Select
-              value={retentionMixed ? null : retention}
-              onValueChange={(next) => {
-                const value = ARCHIVED_RETENTIONS.find((candidate) => candidate === next);
-                if (value === undefined || (!retentionMixed && value === retention)) return;
-                updateSettings({ containerPreferences: { archivedRetention: value } });
-              }}
-            >
-              <SelectTrigger size="sm" aria-label={gt`Archived container data`}>
-                <SelectValue>
-                  {retentionMixed ? gt`Mixed` : m(ARCHIVED_RETENTION_LABELS[retention])}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                {ARCHIVED_RETENTIONS.map((option) => (
-                  <SelectItem key={option} value={option}>
-                    {m(ARCHIVED_RETENTION_LABELS[option])}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
-          }
-        />
-      )}
+            <SelectTrigger size="sm" aria-label={gt`Archived container data`}>
+              <SelectValue>
+                {retentionMixed ? gt`Mixed` : m(ARCHIVED_RETENTION_LABELS[retention])}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {ARCHIVED_RETENTIONS.map((option) => (
+                <SelectItem key={option} value={option}>
+                  {m(ARCHIVED_RETENTION_LABELS[option])}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        }
+      />
       {containerEnvironments.map((environment) => (
         <PendingCleanupsForEnvironment
           key={environment.environmentId}

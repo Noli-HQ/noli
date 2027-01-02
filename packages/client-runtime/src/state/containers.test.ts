@@ -4,13 +4,38 @@ import type {
   ContainerActualState,
   ContainerBlockedEntry,
   ContainerEffectiveGrant,
+  ContainerEngineStatus,
   ContainerOperationRecord,
   ContainerThreadSnapshot,
 } from "@noli/contracts/containers";
+import { WS_METHODS } from "@noli/contracts/rpc";
+import type { ServerConfig } from "@noli/contracts/server";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
+import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
+import * as EnvironmentRegistry from "../connection/registry.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import type * as RpcSession from "../rpc/session.ts";
 import {
   applyContainerStateEvent,
   CONTAINER_RECENT_OPERATIONS_MAX,
+  createContainerEnvironmentAtoms,
   createContainerOpsTracker,
   mergeContainerBlockedPage,
   NOTIFIED_OP_IDS_MAX,
@@ -435,7 +460,7 @@ describe("reconcileOperations and ContainerOpsTracker (v3 §5.3 regressions)", (
     expect(fullRingSnapshot.pendingOps.has(freshCmd)).toBe(false);
   });
 
-  it("retains settledErrors for failed operations and drops pending ops when ring is full of pending items", () => {
+  it("retains settledErrors for failed operations and drops overflow settled ops while preserving pending ops when ring is full", () => {
     const baseMs = Date.parse("2027-01-01T12:00:00.000Z");
     const tracker = createContainerOpsTracker({ now: () => baseMs });
     const cmdFail = CommandId.make("cmd-cleanup-fail");
@@ -483,6 +508,234 @@ describe("reconcileOperations and ContainerOpsTracker (v3 §5.3 regressions)", (
     expect(updated.recentOperations).toHaveLength(CONTAINER_RECENT_OPERATIONS_MAX);
     expect(updated.recentOperations.every((op) => op.status === "pending")).toBe(true);
   });
+
+  it("clears stale accepted deleted-cleanup ops absent from refreshed pendingCleanups without touching live import ops", () => {
+    const tracker = createContainerOpsTracker({
+      now: () => Date.parse("2027-01-01T12:00:00.000Z"),
+    });
+    const deletedThread = ThreadId.make("thread-deleted-gone");
+    const stillPendingThread = ThreadId.make("thread-deleted-still-listed");
+    const liveThread = ThreadId.make("thread-live-import");
+    const deletedKey = threadKey({ environmentId: ENV_ID, threadId: deletedThread });
+    const stillPendingKey = threadKey({ environmentId: ENV_ID, threadId: stillPendingThread });
+    const liveKey = threadKey({ environmentId: ENV_ID, threadId: liveThread });
+
+    const cmdGone = CommandId.make("cmd-deleted-gone");
+    const cmdListed = CommandId.make("cmd-deleted-listed");
+    const cmdLive = CommandId.make("cmd-live-import");
+
+    tracker.registerPending(deletedKey, {
+      commandId: cmdGone,
+      kind: "import_commits",
+      deletedCleanup: true,
+    });
+    tracker.markAccepted(deletedKey, cmdGone);
+
+    tracker.registerPending(stillPendingKey, {
+      commandId: cmdListed,
+      kind: "import_commits",
+      deletedCleanup: true,
+    });
+    tracker.markAccepted(stillPendingKey, cmdListed);
+
+    tracker.registerPending(liveKey, { commandId: cmdLive, kind: "import_commits" });
+    tracker.markAccepted(liveKey, cmdLive);
+
+    tracker.clearMissingPendingCleanups(ENV_ID, new Set([stillPendingThread]));
+
+    expect(tracker.get(deletedKey).pendingOps.size).toBe(0);
+    expect(tracker.get(stillPendingKey).pendingOps.has(cmdListed)).toBe(true);
+    expect(tracker.get(liveKey).pendingOps.has(cmdLive)).toBe(true);
+  });
+});
+
+describe("createContainerEnvironmentAtoms pendingCleanups live refresh", () => {
+  it.effect(
+    "refreshes pendingCleanups only on engineStatusLive changes and isolates state across AtomRegistry instances",
+    () =>
+      Effect.gen(function* () {
+        const enginePubSub = yield* PubSub.unbounded<ContainerEngineStatus>();
+        const engineSubStarted = yield* Queue.unbounded<void>();
+        const listPendingCalls = yield* Queue.unbounded<number>();
+        let callCount = 0;
+
+        const client = {
+          [WS_METHODS.subscribeContainerEngineStatus]: () =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const subscription = yield* PubSub.subscribe(enginePubSub);
+                yield* Queue.offer(engineSubStarted, undefined);
+                return Stream.fromSubscription(subscription);
+              }),
+            ),
+          [WS_METHODS.containerListPendingCleanups]: () =>
+            Effect.gen(function* () {
+              callCount += 1;
+              yield* Queue.offer(listPendingCalls, callCount);
+              return { entries: [] };
+            }),
+        } as unknown as RpcSession.RpcSession["client"];
+
+        const supervisorState = yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          network: "online",
+          phase: "connected",
+          attempt: 1,
+          generation: 1,
+        });
+        const supervisorSession = yield* SubscriptionRef.make(
+          Option.some({
+            client,
+            initialConfig: Effect.succeed({
+              environment: { capabilities: { containers: true } },
+            } as unknown as ServerConfig),
+          } as unknown as RpcSession.RpcSession),
+        );
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: new PrimaryConnectionTarget({
+            environmentId: ENV_ID,
+            label: "Local",
+            httpBaseUrl: "https://local.example.test",
+            wsBaseUrl: "wss://local.example.test",
+          }),
+          state: supervisorState,
+          session: supervisorSession,
+          prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+        const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (
+          _environmentId,
+          effect,
+        ) => Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+        const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+          _environmentId,
+          stream,
+        ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+        const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+          run,
+          followStream,
+          stateChanges: () => SubscriptionRef.changes(supervisorState),
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+        );
+        const atoms = createContainerEnvironmentAtoms(runtime);
+        const pendingAtom = atoms.pendingCleanups({ environmentId: ENV_ID, input: {} });
+        const liveAtom = atoms.engineStatusLive({ environmentId: ENV_ID, input: {} });
+
+        const mountRegistry = () =>
+          Effect.gen(function* () {
+            const registry = AtomRegistry.make();
+            const firstSuccess = yield* Deferred.make<void>();
+            const liveEvents = yield* Queue.unbounded<ContainerEngineStatus>();
+            const unsubPending = registry.subscribe(
+              pendingAtom,
+              (result) => {
+                if (AsyncResult.isSuccess(result)) {
+                  Deferred.doneUnsafe(firstSuccess, Exit.void);
+                }
+              },
+              { immediate: true },
+            );
+            const unsubLive = registry.subscribe(
+              liveAtom,
+              (result) => {
+                if (AsyncResult.isSuccess(result)) {
+                  Queue.offerUnsafe(liveEvents, result.value);
+                }
+              },
+              { immediate: true },
+            );
+            const dispose = () => {
+              unsubPending();
+              unsubLive();
+              registry.dispose();
+            };
+            return { registry, firstSuccess, liveEvents, dispose };
+          });
+
+        const first = yield* mountRegistry();
+        yield* Effect.addFinalizer(() => Effect.sync(first.dispose));
+
+        expect(yield* Queue.take(listPendingCalls)).toBe(1);
+        yield* Deferred.await(first.firstSuccess);
+        yield* Queue.take(engineSubStarted);
+
+        // Initial engineStatusLive snapshot must NOT trigger a redundant refetch.
+        yield* PubSub.publish(enginePubSub, {
+          status: "ready",
+          product: "desktop",
+          endpoint: "/var/run/docker.sock",
+          retainedDeletes: 2,
+          checkedAt: "2027-01-01T12:00:00.000Z",
+        });
+        yield* Queue.take(first.liveEvents);
+        yield* Effect.yieldNow;
+        expect(callCount).toBe(1);
+
+        // Identical status + retainedDeletes (new checkedAt) must NOT refetch.
+        yield* PubSub.publish(enginePubSub, {
+          status: "ready",
+          product: "desktop",
+          endpoint: "/var/run/docker.sock",
+          retainedDeletes: 2,
+          checkedAt: "2027-01-01T12:00:05.000Z",
+        });
+        yield* Queue.take(first.liveEvents);
+        yield* Effect.yieldNow;
+        expect(callCount).toBe(1);
+
+        // Changing retainedDeletes bumps the trigger and runs a second pendingCleanups query.
+        yield* PubSub.publish(enginePubSub, {
+          status: "ready",
+          product: "desktop",
+          endpoint: "/var/run/docker.sock",
+          retainedDeletes: 1,
+          checkedAt: "2027-01-01T12:00:10.000Z",
+        });
+        yield* Queue.take(first.liveEvents);
+        expect(yield* Queue.take(listPendingCalls)).toBe(2);
+
+        first.dispose();
+
+        // A separate AtomRegistry sharing the same atoms instance keeps isolated liveKey state:
+        // its initial snapshot ("docker_stopped:1") differs from first's last ("ready:1") yet
+        // must NOT trigger a redundant refetch until its own subsequent change.
+        const second = yield* mountRegistry();
+        yield* Effect.addFinalizer(() => Effect.sync(second.dispose));
+
+        expect(yield* Queue.take(listPendingCalls)).toBe(3);
+        yield* Deferred.await(second.firstSuccess);
+        yield* Queue.take(engineSubStarted);
+
+        yield* PubSub.publish(enginePubSub, {
+          status: "docker_stopped",
+          product: null,
+          endpoint: null,
+          canLaunchEngine: true,
+          detail: null,
+          retainedDeletes: 1,
+          checkedAt: "2027-01-01T12:00:15.000Z",
+        });
+        yield* Queue.take(second.liveEvents);
+        yield* Effect.yieldNow;
+        expect(callCount).toBe(3);
+
+        yield* PubSub.publish(enginePubSub, {
+          status: "ready",
+          product: "desktop",
+          endpoint: "/var/run/docker.sock",
+          retainedDeletes: 0,
+          checkedAt: "2027-01-01T12:00:20.000Z",
+        });
+        yield* Queue.take(second.liveEvents);
+        expect(yield* Queue.take(listPendingCalls)).toBe(4);
+      }).pipe(Effect.scoped),
+  );
 });
 
 describe("applyContainerStateEvent and mergeContainerBlockedPage", () => {
