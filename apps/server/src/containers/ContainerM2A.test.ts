@@ -976,7 +976,6 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
                 repoPath: "/acme/app.git",
                 normalizedRepo: "github.com/acme/app",
                 sanitizedHttpsUrl: "https://github.com/acme/app.git",
-                rawSshPrefix: null,
               },
             ]),
         } as unknown as ContainerGit.ContainerGit["Service"]);

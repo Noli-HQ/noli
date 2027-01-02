@@ -3368,7 +3368,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           count: 7,
           lastSeenAt: "2026-12-01T00:00:00.000Z",
         });
-        state.blockedHits.set(`${threadId}|prior-only.example|443|host_not_allowed`, {
+        state.blockedHits.set(`${threadId}\u0000prior-only.example\u0000443`, {
           threadId,
           host: "prior-only.example",
           port: 443,
