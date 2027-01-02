@@ -11,6 +11,7 @@ import type {
   RunId,
   ThreadId,
 } from "@noli/contracts/baseSchemas";
+import type { ContainerShellStatus, ExecutionTarget } from "@noli/contracts/containers";
 import type { OrchestrationProjectShell } from "@noli/contracts/orchestrationProject";
 import type {
   OrchestrationV2ProviderGoal,
@@ -218,6 +219,8 @@ export interface EnvironmentThreadShell {
   readonly interactionMode: OrchestrationV2ThreadShell["interactionMode"];
   readonly branch: string | null;
   readonly worktreePath: string | null;
+  readonly executionTarget?: ExecutionTarget;
+  readonly containerStatus?: ContainerShellStatus | null;
   readonly lineage: OrchestrationV2ThreadShell["lineage"];
   readonly forkedFrom: OrchestrationV2ThreadShell["forkedFrom"];
   readonly linkOrigin: OrchestrationV2ThreadShell["linkOrigin"] | null;
@@ -401,6 +404,8 @@ export function presentThreadShell(
     interactionMode: thread.interactionMode,
     branch: thread.branch,
     worktreePath: thread.worktreePath,
+    executionTarget: thread.executionTarget ?? "host",
+    containerStatus: thread.containerStatus ?? null,
     pullRequests,
     linkedPullRequest: thread.linkedPullRequest ?? null,
     branchPullRequest:

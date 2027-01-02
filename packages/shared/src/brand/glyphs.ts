@@ -38,6 +38,18 @@ export const TOOL_GLYPHS = {
 } as const;
 
 /**
+ * Two-cell 20×18 execution-target glyphs: closed ring (container), open right wall (host),
+ * and knocked-apart ring (needs rebuild). Waiting for Docker reuses `STATUS_GLYPHS.offline`.
+ */
+export const RUN_IN_GLYPHS = {
+  container: "⣏⣹",
+  host: "⣏⣉",
+  needsRebuild: "⡏⣸",
+} as const;
+
+export type RunInGlyphName = keyof typeof RUN_IN_GLYPHS;
+
+/**
  * At rest, the wordmark's two trail dots: dots 2 and 5 across the cell, the far (left) one smaller
  * and dimmer, as on the mark.
  */
@@ -58,3 +70,8 @@ export const STREAM_CURSOR = { pattern: "⠇", blinkMs: 1000 } as const;
 
 /** A live tool row scans a lit band along a dotted rule: 30 steps over 2.2s. */
 export const LIVE_TOOL_SCAN = { durationMs: 2200, steps: 30 } as const;
+
+/** One-shot container wall bridge opening after a grant is approved: 3 discrete steps over 240ms. */
+export const WALL_OPEN_MS = 240;
+export const WALL_OPEN_STEPS = 3;
+export const WALL_OPEN = { durationMs: WALL_OPEN_MS, steps: WALL_OPEN_STEPS } as const;

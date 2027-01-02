@@ -256,12 +256,29 @@
   }
 }
 
+/* Container wall bridge opening after a grant is approved: three discrete steps over 240ms. */
+[data-wall-bridge="opening"] {
+  animation: wall-open 240ms steps(3, end) both;
+  animation-play-state: var(--visible-animation-state, paused);
+}
+
+@keyframes wall-open {
+  0% {
+    clip-path: inset(0 50% 0 50%);
+  }
+  100% {
+    clip-path: inset(0 0% 0 0%);
+  }
+}
+
 /* Instruments keep their lit dots and marks legible when the system forces its colours. */
 @media (forced-colors: active) {
   [data-braille-columns] [data-lit],
   [data-meter-mark],
   [data-status-bar-trace] [data-lit],
   [data-effort-meter] [data-lit],
+  [data-wall-bridge] [data-lit],
+  [data-wall-dot="warn"],
   circle[data-lit] {
     fill: CanvasText;
   }
@@ -320,5 +337,9 @@
   }
   [data-ghost-bob] {
     animation: none;
+  }
+  [data-wall-bridge="opening"] {
+    animation: none;
+    clip-path: none;
   }
 }

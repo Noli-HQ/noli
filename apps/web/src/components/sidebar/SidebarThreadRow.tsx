@@ -1718,6 +1718,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             </span>
           </span>
         );
+      case "runIn":
+        return null;
       case "branch":
         if (!checkoutThread.branch) return null;
         return token.form === "compact" ? (

@@ -35,6 +35,7 @@ export type SettingsPath =
   | "/settings/browser"
   | "/settings/devices"
   | "/settings/docker"
+  | "/settings/containers"
   | "/settings/scheduled-tasks"
   | "/settings/source-control"
   | "/settings/worktrees"
@@ -74,6 +75,8 @@ export interface SettingsSearchItem {
   readonly mcpGatewayOnly?: boolean;
   /** Shown only where a connected machine serves Docker. */
   readonly dockerOnly?: boolean;
+  /** Shown only where a connected machine supports Noli Containers. */
+  readonly containersOnly?: boolean;
   /** Shown only when Friends is turned on in Labs. */
   readonly friendsOnly?: boolean;
   readonly environmentOnly?: boolean;
@@ -101,6 +104,7 @@ export interface SettingsSearchAvailability {
   readonly capabilities?: Pick<ExecutionEnvironmentCapabilities, SettingsSearchCapability>;
   readonly hasMcpGatewayEnvironment?: boolean;
   readonly hasDockerEnvironment?: boolean;
+  readonly hasContainersEnvironment?: boolean;
   readonly friendsEnabled?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
@@ -123,6 +127,9 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string | Msg
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
   "/settings/docker": "Docker",
+  "/settings/containers": msg({
+    context: "settings page for Noli Containers",
+  })`Containers`,
   "/settings/scheduled-tasks": msg("Scheduled tasks"),
   "/settings/tools": msg("Tools"),
   "/settings/skills": msg("Skills"),
@@ -179,6 +186,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       "/settings/browser",
       "/settings/devices",
       "/settings/docker",
+      "/settings/containers",
       "/settings/scheduled-tasks",
     ],
   },
@@ -200,16 +208,18 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
 /**
  * Sidebar groups. Secrets shows only when some environment's server enables secret providers,
  * Tools when a machine has sent its configuration, Docker only when a connected machine serves
- * it, and Friends only when toggled on in Labs.
+ * it, Containers only when a connected machine supports them, and Friends only when toggled on
+ * in Labs.
  */
 export function settingsNavGroups(
   hasSecretProvidersEnvironment: boolean,
   hasMcpGatewayEnvironment: boolean,
   hasDockerEnvironment: boolean,
   friendsEnabled = false,
+  hasContainersEnvironment = false,
 ) {
   return NAV_GROUPS_BY_AVAILABILITY[
-    `${hasSecretProvidersEnvironment ? 1 : 0}${hasMcpGatewayEnvironment ? 1 : 0}${hasDockerEnvironment ? 1 : 0}${friendsEnabled ? 1 : 0}`
+    `${hasSecretProvidersEnvironment ? 1 : 0}${hasMcpGatewayEnvironment ? 1 : 0}${hasDockerEnvironment ? 1 : 0}${friendsEnabled ? 1 : 0}${hasContainersEnvironment ? 1 : 0}`
   ]!;
 }
 
@@ -222,16 +232,23 @@ const navGroupsWithout = (hidden: ReadonlySet<string>) =>
 /** Built once per combination, so the sidebar gets a stable list. */
 const NAV_GROUPS_BY_AVAILABILITY: Readonly<Record<string, ReturnType<typeof navGroupsWithout>>> =
   Object.fromEntries(
-    Array.from({ length: 16 }, (_, bits) => {
-      const [secrets, tools, docker, friends] = [bits & 8, bits & 4, bits & 2, bits & 1];
+    Array.from({ length: 32 }, (_, bits) => {
+      const [secrets, tools, docker, friends, containers] = [
+        bits & 16,
+        bits & 8,
+        bits & 4,
+        bits & 2,
+        bits & 1,
+      ];
       const hidden = new Set([
         ...(secrets ? [] : ["/settings/secrets"]),
         ...(tools ? [] : ["/settings/tools"]),
         ...(docker ? [] : ["/settings/docker"]),
         ...(friends ? [] : ["/settings/friends"]),
+        ...(containers ? [] : ["/settings/containers"]),
       ]);
       return [
-        `${secrets ? 1 : 0}${tools ? 1 : 0}${docker ? 1 : 0}${friends ? 1 : 0}`,
+        `${secrets ? 1 : 0}${tools ? 1 : 0}${docker ? 1 : 0}${friends ? 1 : 0}${containers ? 1 : 0}`,
         navGroupsWithout(hidden),
       ];
     }),
@@ -261,6 +278,9 @@ const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right
     ],
     secondary: true,
     ...(command.startsWith("docker.") ? { dockerOnly: true } : {}),
+    ...(command.startsWith("container.") || command === "composer.runIn"
+      ? { containersOnly: true }
+      : {}),
     ...(command === "thread.shareFriend" ? { friendsOnly: true } : {}),
   };
 });
@@ -1540,6 +1560,38 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "container-defaults",
+    title: msg("Container defaults"),
+    to: "/settings/containers",
+    containersOnly: true,
+    scope: "project-defaults",
+    searchTerms: [
+      msg(
+        "run new threads in container host allowed sites package registries shared folders policy defaults",
+      ),
+    ],
+  },
+  {
+    id: "container-limits",
+    title: msg("Container limits"),
+    to: "/settings/containers",
+    containersOnly: true,
+    scope: "project-defaults",
+    searchTerms: [msg("container cpu cores memory gb processes pids resource limits")],
+  },
+  {
+    id: "container-storage",
+    title: msg("Archived container data"),
+    to: "/settings/containers",
+    containersOnly: true,
+    scope: "project-defaults",
+    searchTerms: [
+      msg(
+        "container storage archived retention home folder private git pending cleanups import discard volumes",
+      ),
+    ],
+  },
+  {
     id: "browser-profiles",
     title: msg("Browser profiles"),
     to: "/settings/browser",
@@ -1882,6 +1934,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/browser": null,
   "/settings/devices": null,
   "/settings/docker": "project-defaults",
+  "/settings/containers": "project-defaults",
   "/settings/source-control": "environment-defaults",
   "/settings/worktrees": "project-defaults",
   "/settings/connections": "connections",
@@ -2022,6 +2075,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&
       (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true) &&
       (!item.dockerOnly || availability.hasDockerEnvironment === true) &&
+      (!item.containersOnly || availability.hasContainersEnvironment === true) &&
       (!item.friendsOnly || availability.friendsEnabled === true),
   );
 }

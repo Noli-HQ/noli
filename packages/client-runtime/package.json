@@ -337,6 +337,10 @@
     "./state/docker": {
       "types": "./src/state/docker.ts",
       "default": "./src/state/docker.ts"
+    },
+    "./state/containers": {
+      "types": "./src/state/containers.ts",
+      "default": "./src/state/containers.ts"
     }
   },
   "dependencies": {

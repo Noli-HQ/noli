@@ -1,0 +1,573 @@
+import { describe, expect, it, vi } from "@effect/vitest";
+import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type {
+  ContainerActualState,
+  ContainerBlockedEntry,
+  ContainerEffectiveGrant,
+  ContainerOperationRecord,
+  ContainerThreadSnapshot,
+} from "@noli/contracts/containers";
+
+import {
+  applyContainerStateEvent,
+  createContainerOpsTracker,
+  mergeContainerBlockedPage,
+  NOTIFIED_OP_IDS_MAX,
+  projectContainerWallState,
+  reconcileOperations,
+  resolveContainerDisplayState,
+  SNAPSHOT_OP_STALE_MS,
+  type ContainerPendingOp,
+} from "./containers.ts";
+import { threadKey } from "./entities.ts";
+import {
+  resolveThreadListRowStatus,
+  resolveThreadListStatus,
+  shouldRecedeThreadListRow,
+  type ThreadListStatusInput,
+} from "./threadStatus.ts";
+
+const ENV_ID = EnvironmentId.make("env-local");
+const PROJECT_ID = ProjectId.make("proj-1");
+const THREAD_ID = ThreadId.make("thread-1");
+const THREAD_KEY = threadKey({ environmentId: ENV_ID, threadId: THREAD_ID });
+
+function makeGrant(
+  id: string,
+  target: string,
+  overrides: Partial<ContainerEffectiveGrant> = {},
+): ContainerEffectiveGrant {
+  return {
+    id: `thread:site:${id}`,
+    origin: "thread",
+    grantId: id,
+    kind: "site",
+    target,
+    mode: null,
+    createdAt: "2027-01-01T12:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeBlocked(
+  id: string,
+  hostPort: string,
+  lastSeenAt: string,
+  count = 1,
+): ContainerBlockedEntry {
+  return {
+    id,
+    hostPort,
+    count,
+    lastSeenAt,
+    allowable: true,
+    denyReason: null,
+  };
+}
+
+function makeSnapshot(overrides: Partial<ContainerThreadSnapshot> = {}): ContainerThreadSnapshot {
+  return {
+    record: {
+      threadId: THREAD_ID,
+      projectId: PROJECT_ID,
+      executionTarget: "container",
+      workspaceMode: "bind_worktree",
+      worktreePath: "/home/user/worktrees/thread-1",
+      projectRootPath: "/home/user/repo",
+      containerId: "ctr-1",
+      engineId: "eng-1",
+      image: "noli-box:latest",
+      toolsVolume: "vol-tools",
+      gitdirVolume: "vol-gitdir",
+      homeVolume: "vol-home",
+      baseRef: "main",
+      baseCommit: "abc123",
+      generation: 1,
+      revision: 1,
+      desiredRevision: 1,
+      configDigest: "sha256:digest",
+      forceDelete: false,
+      deleteBlockedReason: null,
+      worktreeRemovedAt: null,
+      desiredState: "running",
+      actualState: "running",
+      taintReason: null,
+      lastError: null,
+      createdAt: "2027-01-01T12:00:00.000Z",
+      updatedAt: "2027-01-01T12:00:00.000Z",
+    },
+    engineStatus: {
+      status: "ready",
+      product: "desktop",
+      endpoint: "/var/run/docker.sock",
+      retainedDeletes: 0,
+      checkedAt: "2027-01-01T12:00:00.000Z",
+    },
+    startedAt: "2027-01-01T12:00:01.000Z",
+    imageDigest: "sha256:image",
+    grants: [makeGrant("g1", "registry.npmjs.org")],
+    accounts: [],
+    ports: [],
+    blocked: [],
+    blockedTotal: 0,
+    blockedNextCursor: null,
+    unimportedCommits: 0,
+    uncommittedFiles: 0,
+    recentOperations: [],
+    omitted: [],
+    pendingRestart: false,
+    hostFork: null,
+    ...overrides,
+  };
+}
+
+function makeStatusInput(overrides: Partial<ThreadListStatusInput> = {}): ThreadListStatusInput {
+  return {
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    pendingSubagentRequest: null,
+    pendingGuestMessageCount: 0,
+    runtime: null,
+    blockedOnThreadWait: false,
+    connectionPhase: "connected",
+    remoteWorking: false,
+    containerStatus: null,
+    ...overrides,
+  };
+}
+
+describe("reconcileOperations and ContainerOpsTracker (v3 §5.3 regressions)", () => {
+  it("reports a delayed failure once across unmount/reconnect and never replays it on a second reconnect", () => {
+    let clockMs = Date.parse("2027-01-01T12:00:00.000Z");
+    const tracker = createContainerOpsTracker({ now: () => clockMs });
+    const onFailure = vi.fn();
+    tracker.onFailure(onFailure);
+
+    const cmd1 = CommandId.make("cmd-revoke-1");
+    tracker.registerPending(THREAD_KEY, {
+      commandId: cmd1,
+      kind: "revoke_grant",
+      grantId: "g1",
+    });
+    tracker.markAccepted(THREAD_KEY, cmd1);
+
+    const beforeUnmount = projectContainerWallState(
+      makeSnapshot({ grants: [makeGrant("g1", "registry.npmjs.org")] }),
+      tracker.get(THREAD_KEY).pendingOps,
+    );
+    expect(beforeUnmount.sites[0]?.revoking).toBe(true);
+
+    // Panel unmounts (`idleTtlMs: 0`); server fails cmd1 while unsubscribed.
+    clockMs += 5_000;
+    const failedOp: ContainerOperationRecord = {
+      commandId: cmd1,
+      kind: "revoke_grant",
+      status: "failed",
+      updatedAt: "2027-01-01T12:00:05.000Z",
+      error: "broker busy",
+      grantId: "g1",
+    };
+    const reconnectSnapshot = makeSnapshot({
+      grants: [makeGrant("g1", "registry.npmjs.org")],
+      recentOperations: [failedOp],
+    });
+
+    // Remount receives authoritative snapshot carrying the failed operation.
+    tracker.reconcileFromEvent(THREAD_KEY, { type: "snapshot", snapshot: reconnectSnapshot });
+    const afterReconnect = projectContainerWallState(
+      reconnectSnapshot,
+      tracker.get(THREAD_KEY).pendingOps,
+    );
+    expect(afterReconnect.sites[0]?.revoking).toBe(false);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure).toHaveBeenCalledWith({
+      commandId: cmd1,
+      kind: "revoke_grant",
+      error: "broker busy",
+      grantId: "g1",
+      environmentId: ENV_ID,
+      threadId: THREAD_ID,
+    });
+
+    // Second reconnect snapshot with identical recentOperations must not re-fire the toast.
+    clockMs += 2_000;
+    tracker.reconcileFromEvent(THREAD_KEY, { type: "snapshot", snapshot: reconnectSnapshot });
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an in-flight operation active across unmount/remount until an update settles it", () => {
+    const nowMs = Date.parse("2027-01-01T12:01:00.000Z");
+    const tracker = createContainerOpsTracker({ now: () => nowMs });
+    const cmd2 = CommandId.make("cmd-rebuild-2");
+
+    tracker.registerPending(THREAD_KEY, {
+      commandId: cmd2,
+      kind: "rebuild",
+      clearHome: false,
+    });
+    tracker.markAccepted(THREAD_KEY, cmd2);
+
+    // Remount receives snapshot while rebuild is still running on the server.
+    const remountSnapshot = makeSnapshot({
+      recentOperations: [
+        {
+          commandId: cmd2,
+          kind: "rebuild",
+          status: "pending",
+          updatedAt: "2027-01-01T12:01:00.000Z",
+        },
+      ],
+    });
+    tracker.reconcileFromEvent(THREAD_KEY, { type: "snapshot", snapshot: remountSnapshot });
+    expect(
+      projectContainerWallState(remountSnapshot, tracker.get(THREAD_KEY).pendingOps).rebuilding,
+    ).toBe(true);
+
+    // Subsequent update settles cmd2 as succeeded.
+    tracker.reconcileFromEvent(THREAD_KEY, {
+      type: "update",
+      settledOperations: [
+        {
+          commandId: cmd2,
+          kind: "rebuild",
+          status: "succeeded",
+          updatedAt: "2027-01-01T12:01:12.000Z",
+        },
+      ],
+    });
+    expect(
+      projectContainerWallState(remountSnapshot, tracker.get(THREAD_KEY).pendingOps).rebuilding,
+    ).toBe(false);
+    expect(tracker.get(THREAD_KEY).pendingOps.size).toBe(0);
+  });
+
+  it("isolates overlapping opposing grant/revoke ops strictly by grantId", () => {
+    const nowMs = Date.parse("2027-01-01T12:02:00.000Z");
+    const cmd1 = CommandId.make("cmd-revoke-g1");
+    const cmd2 = CommandId.make("cmd-grant-g2");
+
+    const initialPending = new Map<CommandId, ContainerPendingOp>([
+      [
+        cmd1,
+        {
+          commandId: cmd1,
+          kind: "revoke_grant",
+          grantId: "g1",
+          createdAtMs: nowMs,
+          accepted: true,
+        },
+      ],
+      [
+        cmd2,
+        {
+          commandId: cmd2,
+          kind: "grant_site",
+          host: "api.example.com",
+          scope: "thread",
+          createdAtMs: nowMs,
+          accepted: true,
+        },
+      ],
+    ]);
+
+    // cmd2 settles with grantId "g2" for the SAME host while cmd1 revoking "g1" is still pending.
+    const afterGrant = reconcileOperations(
+      initialPending,
+      [],
+      [
+        {
+          commandId: cmd2,
+          kind: "grant_site",
+          status: "succeeded",
+          updatedAt: "2027-01-01T12:02:01.000Z",
+          grantId: "g2",
+        },
+      ],
+      "delta",
+      nowMs + 1_000,
+    );
+    const snapshotWithBoth = makeSnapshot({
+      grants: [makeGrant("g1", "api.example.com"), makeGrant("g2", "api.example.com")],
+    });
+    const wallWhilePending = projectContainerWallState(snapshotWithBoth, afterGrant.pendingOps);
+    expect(wallWhilePending.sites.map((row) => [row.grantId, row.revoking])).toEqual([
+      ["g1", true],
+      ["g2", false],
+    ]);
+
+    // Failing cmd1 restores only "g1" without affecting "g2".
+    const afterRevokeFail = reconcileOperations(
+      afterGrant.pendingOps,
+      afterGrant.notifiedOpIds,
+      [
+        {
+          commandId: cmd1,
+          kind: "revoke_grant",
+          status: "failed",
+          updatedAt: "2027-01-01T12:02:02.000Z",
+          error: "teardown timed out",
+          grantId: "g1",
+        },
+      ],
+      "delta",
+      nowMs + 2_000,
+    );
+    expect(afterRevokeFail.failureNotices).toHaveLength(1);
+    expect(afterRevokeFail.failureNotices[0]?.grantId).toBe("g1");
+    const wallAfterFail = projectContainerWallState(snapshotWithBoth, afterRevokeFail.pendingOps);
+    expect(wallAfterFail.sites.map((row) => [row.grantId, row.revoking])).toEqual([
+      ["g1", false],
+      ["g2", false],
+    ]);
+  });
+
+  it("prunes stale accepted ops absent from snapshots while keeping unaccepted RPCs and bounding notifiedOpIds", () => {
+    const baseMs = Date.parse("2027-01-01T12:00:00.000Z");
+    const staleCmd = CommandId.make("cmd-stale");
+    const inFlightCmd = CommandId.make("cmd-inflight");
+    const pending = new Map<CommandId, ContainerPendingOp>([
+      [
+        staleCmd,
+        {
+          commandId: staleCmd,
+          kind: "restart",
+          createdAtMs: baseMs,
+          accepted: true,
+        },
+      ],
+      [
+        inFlightCmd,
+        {
+          commandId: inFlightCmd,
+          kind: "import_commits",
+          createdAtMs: baseMs,
+          accepted: false,
+        },
+      ],
+    ]);
+
+    const afterStale = reconcileOperations(
+      pending,
+      [],
+      [],
+      "snapshot",
+      baseMs + SNAPSHOT_OP_STALE_MS,
+    );
+    expect(afterStale.pendingOps.has(staleCmd)).toBe(false);
+    expect(afterStale.pendingOps.has(inFlightCmd)).toBe(true);
+
+    // FIFO cap at 64 notified IDs.
+    let notified: ReadonlyArray<CommandId> = [];
+    for (let i = 0; i < NOTIFIED_OP_IDS_MAX + 10; i += 1) {
+      const id = CommandId.make(`cmd-${i}`);
+      const res = reconcileOperations(
+        new Map(),
+        notified,
+        [
+          {
+            commandId: id,
+            kind: "restart",
+            status: "succeeded",
+            updatedAt: "2027-01-01T12:00:00.000Z",
+          },
+        ],
+        "delta",
+        baseMs,
+      );
+      notified = res.notifiedOpIds;
+    }
+    expect(notified).toHaveLength(NOTIFIED_OP_IDS_MAX);
+    expect(notified[0]).toBe(CommandId.make("cmd-10"));
+    expect(notified.at(-1)).toBe(CommandId.make(`cmd-${NOTIFIED_OP_IDS_MAX + 9}`));
+  });
+});
+
+describe("applyContainerStateEvent and mergeContainerBlockedPage", () => {
+  it("preserves object identity of unchanged sections and merges blocked entries newest-first", () => {
+    const initial = makeSnapshot({
+      blocked: [
+        makeBlocked("b1", "a.example:443", "2027-01-01T12:00:01.000Z", 1),
+        makeBlocked("b2", "b.example:443", "2027-01-01T12:00:02.000Z", 1),
+      ],
+      blockedTotal: 2,
+    });
+    const afterUpdate = applyContainerStateEvent(initial, {
+      type: "update",
+      blockedAddedOrUpdated: [
+        makeBlocked("b1", "a.example:443", "2027-01-01T12:00:05.000Z", 2),
+        makeBlocked("b3", "c.example:443", "2027-01-01T12:00:04.000Z", 1),
+      ],
+      blockedTotal: 3,
+    })!;
+
+    expect(afterUpdate.grants).toBe(initial.grants);
+    expect(afterUpdate.accounts).toBe(initial.accounts);
+    expect(afterUpdate.ports).toBe(initial.ports);
+    expect(afterUpdate.blocked.map((entry) => [entry.id, entry.count])).toEqual([
+      ["b1", 2],
+      ["b3", 1],
+      ["b2", 1],
+    ]);
+
+    const afterPage = mergeContainerBlockedPage(afterUpdate, {
+      entries: [
+        makeBlocked("b2", "b.example:443", "2027-01-01T12:00:02.000Z", 1),
+        makeBlocked("b0", "z.example:443", "2027-01-01T12:00:00.000Z", 1),
+      ],
+      total: 4,
+      nextCursor: null,
+    });
+    expect(afterPage.blocked.map((entry) => entry.id)).toEqual(["b1", "b3", "b2", "b0"]);
+    expect(afterPage.blockedTotal).toBe(4);
+    expect(afterPage.blockedNextCursor).toBeNull();
+  });
+});
+
+describe("resolveContainerDisplayState", () => {
+  it.each([
+    { actualState: "creating", engineIssue: null, threadArchived: false, expected: "starting" },
+    { actualState: "running", engineIssue: null, threadArchived: false, expected: "running" },
+    { actualState: "stopping", engineIssue: null, threadArchived: false, expected: "stopping" },
+    { actualState: "stopped", engineIssue: null, threadArchived: false, expected: "stopped" },
+    { actualState: "absent", engineIssue: null, threadArchived: false, expected: "stopped" },
+    { actualState: "absent", engineIssue: null, threadArchived: true, expected: "archived" },
+    { actualState: "failed", engineIssue: null, threadArchived: false, expected: "failed" },
+    {
+      actualState: "delete_pending_import",
+      engineIssue: null,
+      threadArchived: false,
+      expected: "failed",
+    },
+    {
+      actualState: "needs_rebuild",
+      engineIssue: null,
+      threadArchived: false,
+      expected: "needs_rebuild",
+    },
+    { actualState: "deleted", engineIssue: null, threadArchived: false, expected: "deleted" },
+    {
+      actualState: "running",
+      engineIssue: "docker_stopped",
+      threadArchived: false,
+      expected: "waiting_for_docker",
+    },
+    {
+      actualState: "deleted",
+      engineIssue: "docker_stopped",
+      threadArchived: false,
+      expected: "deleted",
+    },
+  ] as const)(
+    "maps $actualState (engineIssue=$engineIssue, archived=$threadArchived) to $expected",
+    ({ actualState, engineIssue, threadArchived, expected }) => {
+      expect(
+        resolveContainerDisplayState({
+          actualState: actualState as ContainerActualState,
+          engineIssue,
+          threadArchived,
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it("closes all wall bridges whenever displayState is not running", () => {
+    const stopped = makeSnapshot({
+      record: { ...makeSnapshot().record, actualState: "stopped" },
+    });
+    const wall = projectContainerWallState(stopped, new Map());
+    expect(wall.wallOpen).toBe(false);
+    expect(wall.grants.every((grant) => !grant.bridgeOpen)).toBe(true);
+  });
+});
+
+describe("threadStatus container fault precedence", () => {
+  it("ranks requests and connection offline above container faults, and faults above run states", () => {
+    const needsRebuild = {
+      actualState: "needs_rebuild" as const,
+      engineIssue: "docker_stopped" as const,
+      taintReason: "port_squat" as const,
+    };
+    const waitingDocker = {
+      actualState: "stopped" as const,
+      engineIssue: "docker_stopped" as const,
+      taintReason: null,
+    };
+
+    expect(
+      resolveThreadListStatus(
+        makeStatusInput({ hasPendingApprovals: true, containerStatus: needsRebuild }),
+      ),
+    ).toBe("approval");
+    expect(
+      resolveThreadListStatus(
+        makeStatusInput({ connectionPhase: "offline", containerStatus: needsRebuild }),
+      ),
+    ).toBe("offline");
+    expect(
+      resolveThreadListStatus(
+        makeStatusInput({
+          containerStatus: needsRebuild,
+          runtime: {
+            status: "running",
+            activeRunId: null,
+            providerInstanceId: "claudeAgent:default" as never,
+            providerName: null,
+            lastError: null,
+            lastErrorClass: null,
+            lastErrorCode: null,
+            usageLimitResetAt: null,
+            updatedAt: "2027-01-01T12:00:00.000Z",
+          },
+        }),
+      ),
+    ).toBe("needs_rebuild");
+    expect(resolveThreadListStatus(makeStatusInput({ containerStatus: waitingDocker }))).toBe(
+      "waiting_for_docker",
+    );
+    expect(
+      resolveThreadListStatus(
+        makeStatusInput({
+          containerStatus: {
+            actualState: "deleted",
+            engineIssue: "docker_stopped",
+            taintReason: null,
+          },
+        }),
+      ),
+    ).toBe("ready");
+  });
+
+  it("never auto-settles or recedes needs_rebuild or waiting_for_docker rows", () => {
+    for (const status of ["needs_rebuild", "waiting_for_docker"] as const) {
+      expect(
+        shouldRecedeThreadListRow({
+          status,
+          isUnread: false,
+          isWoke: false,
+          isActive: false,
+          isSelected: false,
+        }),
+      ).toBe(false);
+    }
+
+    const row = resolveThreadListRowStatus({
+      ...makeStatusInput({
+        containerStatus: {
+          actualState: "needs_rebuild",
+          engineIssue: null,
+          taintReason: "port_squat",
+        },
+      }),
+      latestRun: {
+        runId: "run-1" as never,
+        status: "failed",
+        requestedAt: "2027-01-01T12:00:00.000Z",
+        startedAt: "2027-01-01T12:00:00.000Z",
+        completedAt: "2027-01-01T12:00:05.000Z",
+        assistantMessageId: null,
+      },
+      lastVisitedAt: "2027-01-01T12:01:00.000Z",
+    });
+    expect(row).toBe("needs_rebuild");
+  });
+});

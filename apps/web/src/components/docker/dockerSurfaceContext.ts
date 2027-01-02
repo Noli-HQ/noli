@@ -1,12 +1,12 @@
 import { AuthSettingsWriteScope, AuthTerminalOperateScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { DockerResourceScope } from "@noli/contracts/docker";
-import { createContext, use, useSyncExternalStore } from "react";
+import { createContext, use } from "react";
 
-import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
-import { useOwnerWindow } from "../../lib/ownerWindow";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironmentScope } from "../../state/session";
+
+export { useDocumentVisible } from "../../lib/useDocumentVisible";
 
 /** What every part of a map or thread block shares: one machine, its scope and what you may do. */
 export interface DockerSurface {
@@ -38,14 +38,4 @@ export function useDockerSurfaceValue(
     useServerConfigs().get(environmentId)?.environment.capabilities.dockerVolumeFiles === true;
   // Volume files need the terminal scope: a volume can hold secrets a terminal could read anyway.
   return { environmentId, scope, operate, clean, browse: volumeFiles && operate };
-}
-
-/** Docker's live subscriptions drop while their window is hidden. */
-export function useDocumentVisible() {
-  const view = useOwnerWindow();
-  return useSyncExternalStore(
-    (listener) => subscribeDocumentActivity(listener, view),
-    () => getDocumentActivity(view).visible,
-    () => true,
-  );
 }

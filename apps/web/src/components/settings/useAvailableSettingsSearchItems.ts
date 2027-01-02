@@ -38,6 +38,16 @@ export function useHasDockerEnvironment() {
   );
 }
 
+/** Any connected machine whose server supports Noli Containers; gates the Containers page, nav and search. */
+export function useHasContainersEnvironment() {
+  const { environments } = useEnvironments();
+  return environments.some(
+    (environment) =>
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.containers === true,
+  );
+}
+
 export function useAvailableSettingsSearchItems(active = true) {
   const { environments } = useEnvironments();
   // Explicit booleans keep flags out of the filter cache so environment updates do not rebuild the list.
@@ -99,6 +109,7 @@ export function useAvailableSettingsSearchItems(active = true) {
     hasSecretProvidersEnvironment,
     hasMcpGatewayEnvironment: useHasMcpGatewayEnvironment(),
     hasDockerEnvironment: useHasDockerEnvironment(),
+    hasContainersEnvironment: useHasContainersEnvironment(),
     friendsEnabled,
   });
 }

@@ -4,9 +4,12 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   BRAILLE_CELL,
   BRAILLE_DOTS,
+  BRAILLE_PAIR_CELL,
+  BRAILLE_PAIR_UNLIT_DOTS,
   ICON_DOT_RADIUS,
   brailleDots,
   brailleFrameSvg,
+  brailleMultiCellDots,
   brailleSvg,
 } from "./braille.ts";
 import {
@@ -19,7 +22,15 @@ import {
   effortRankForLevels,
   effortRankForName,
 } from "./effort.ts";
-import { IDLE_PAIR, STATUS_GLYPHS, TOOL_GLYPHS } from "./glyphs.ts";
+import {
+  IDLE_PAIR,
+  RUN_IN_GLYPHS,
+  STATUS_GLYPHS,
+  TOOL_GLYPHS,
+  WALL_OPEN,
+  WALL_OPEN_MS,
+  WALL_OPEN_STEPS,
+} from "./glyphs.ts";
 import { cloudsGlyphs } from "./machineGlyphs/clouds.ts";
 import { funGlyphs } from "./machineGlyphs/fun.ts";
 import { hardwareGlyphs } from "./machineGlyphs/hardware.ts";
@@ -149,6 +160,81 @@ describe("status glyphs", () => {
     const rowGap = BRAILLE_CELL.rows[1] - BRAILLE_CELL.rows[0];
     expect(ICON_DOT_RADIUS).toBeGreaterThan(BRAILLE_CELL.radius);
     expect(ICON_DOT_RADIUS * 2).toBeLessThan(rowGap);
+  });
+});
+
+describe("run-in glyphs", () => {
+  it("decodes every two-cell run-in glyph in slot order with unique cell-dot keys", () => {
+    const dotsByCell = (pattern: string) => {
+      const dots = brailleMultiCellDots(pattern);
+      const keys = dots.map(({ cell, dot }) => `${cell}:${dot}`);
+      expect(new Set(keys).size).toBe(keys.length);
+      return [
+        dots.filter(({ cell }) => cell === 0).map(({ dot }) => dot),
+        dots.filter(({ cell }) => cell === 1).map(({ dot }) => dot),
+      ];
+    };
+
+    expect(dotsByCell(RUN_IN_GLYPHS.container)).toEqual([
+      [1, 2, 3, 7, 4, 8],
+      [1, 7, 4, 5, 6, 8],
+    ]);
+    expect(dotsByCell(RUN_IN_GLYPHS.host)).toEqual([
+      [1, 2, 3, 7, 4, 8],
+      [1, 7, 4, 8],
+    ]);
+    expect(dotsByCell(RUN_IN_GLYPHS.needsRebuild)).toEqual([
+      [1, 2, 3, 7, 4],
+      [7, 4, 5, 6, 8],
+    ]);
+    expect(() => brailleMultiCellDots("")).toThrow(RangeError);
+    expect(() => brailleMultiCellDots("⣏a")).toThrow(RangeError);
+  });
+
+  it("keeps all run-in shapes distinct and free of single-cell collisions", () => {
+    const patterns = Object.values(RUN_IN_GLYPHS);
+    expect(new Set(patterns).size).toBe(patterns.length);
+    const singleCellVocabulary = new Set<string>([
+      ...Object.values(STATUS_GLYPHS),
+      ...Object.values(TOOL_GLYPHS),
+    ]);
+    for (const pattern of patterns) {
+      const cells = [...pattern];
+      expect(cells).toHaveLength(BRAILLE_PAIR_CELL.cells);
+      for (const cell of cells) {
+        expect(singleCellVocabulary.has(cell)).toBe(false);
+      }
+    }
+  });
+
+  it("keeps every dot inside the 20×18 pair cell with positive clearance at ICON_DOT_RADIUS", () => {
+    const r = ICON_DOT_RADIUS;
+    const allSets = [
+      BRAILLE_PAIR_UNLIT_DOTS,
+      ...Object.values(RUN_IN_GLYPHS).map((pattern) => brailleMultiCellDots(pattern)),
+    ];
+    for (const dots of allSets) {
+      for (const { cx, cy } of dots) {
+        expect(cx - r).toBeGreaterThan(0);
+        expect(cx + r).toBeLessThan(BRAILLE_PAIR_CELL.width);
+        expect(cy - r).toBeGreaterThan(0);
+        expect(cy + r).toBeLessThan(BRAILLE_PAIR_CELL.height);
+      }
+      for (let i = 0; i < dots.length; i += 1) {
+        for (let j = i + 1; j < dots.length; j += 1) {
+          const a = dots[i]!;
+          const b = dots[j]!;
+          const dist = Math.hypot(a.cx - b.cx, a.cy - b.cy);
+          expect(dist).toBeGreaterThan(r * 2);
+        }
+      }
+    }
+  });
+
+  it("pins the one-shot wall bridge opening timing", () => {
+    expect(WALL_OPEN).toEqual({ durationMs: 240, steps: 3 });
+    expect(WALL_OPEN_MS).toBe(240);
+    expect(WALL_OPEN_STEPS).toBe(3);
   });
 });
 

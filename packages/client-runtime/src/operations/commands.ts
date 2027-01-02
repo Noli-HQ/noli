@@ -15,6 +15,11 @@ import {
   type ThreadId,
 } from "@noli/contracts/baseSchemas";
 import type { ChatAttachment, UploadChatAttachment } from "@noli/contracts/chatAttachment";
+import {
+  ContainerConfinementError,
+  type ContainerDeleteConfirmation,
+  type ExecutionTarget,
+} from "@noli/contracts/containers";
 import type { DockerProjectVolumesRemoval } from "@noli/contracts/docker";
 import type { ThreadEnvMode } from "@noli/contracts/environment";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
@@ -101,6 +106,8 @@ export interface DeleteProjectInput extends CommandMetadata {
   readonly force?: boolean;
   /** Also remove these of the project's Docker volumes; the rest become the user's. */
   readonly dockerVolumes?: DockerProjectVolumesRemoval;
+  readonly forceContainerDelete?: boolean;
+  readonly containerDeleteConfirmation?: ContainerDeleteConfirmation;
   readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
   readonly snapshotSequence?: number;
 }
@@ -112,6 +119,8 @@ export interface ThreadCommandInput extends CommandMetadata {
 export interface DeleteThreadInput extends ThreadCommandInput {
   /** The server deletes only a thread with no runs and no messages. */
   readonly onlyIfUnused?: boolean;
+  readonly forceContainerDelete?: boolean;
+  readonly containerDeleteConfirmation?: ContainerDeleteConfirmation;
 }
 export type ArchiveThreadInput = ThreadCommandInput;
 export type UnarchiveThreadInput = ThreadCommandInput;
@@ -199,6 +208,7 @@ interface StartThreadBootstrap {
     readonly modelSelection: ModelSelection;
     readonly runtimeMode: RuntimeMode;
     readonly interactionMode: ProviderInteractionMode;
+    readonly executionTarget?: ExecutionTarget;
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly createdAt: string;
@@ -213,6 +223,8 @@ interface StartThreadBootstrap {
     readonly projectId: ProjectId;
     readonly title: string;
   };
+  /** Execution target override when launching without `createThread` (reusing an empty thread). */
+  readonly executionTarget?: ExecutionTarget;
   readonly prepareWorktree?: {
     readonly requireWorktree?: boolean;
     readonly projectCwd: string;
@@ -548,6 +560,9 @@ const mutateProject = Effect.fn("EnvironmentCommands.mutateProject")(function* (
         readonly commandId: CommandId;
         readonly projectId: ProjectId;
         readonly force?: boolean;
+        readonly dockerVolumes?: DockerProjectVolumesRemoval;
+        readonly forceContainerDelete?: boolean;
+        readonly containerDeleteConfirmation?: ContainerDeleteConfirmation;
         readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
         readonly snapshotSequence?: number;
       },
@@ -611,6 +626,12 @@ export const deleteProject = Effect.fn("EnvironmentCommands.deleteProject")(func
     projectId: input.projectId,
     ...(input.force === undefined ? {} : { force: input.force }),
     ...(input.dockerVolumes === undefined ? {} : { dockerVolumes: input.dockerVolumes }),
+    ...(input.forceContainerDelete === undefined
+      ? {}
+      : { forceContainerDelete: input.forceContainerDelete }),
+    ...(input.containerDeleteConfirmation === undefined
+      ? {}
+      : { containerDeleteConfirmation: input.containerDeleteConfirmation }),
     ...(input.expectedThreadIds === undefined
       ? {}
       : { expectedThreadIds: input.expectedThreadIds }),
@@ -635,6 +656,12 @@ export const deleteThread = Effect.fn("EnvironmentCommands.deleteThread")(functi
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
     ...(input.onlyIfUnused === undefined ? {} : { onlyIfUnused: input.onlyIfUnused }),
+    ...(input.forceContainerDelete === undefined
+      ? {}
+      : { forceContainerDelete: input.forceContainerDelete }),
+    ...(input.containerDeleteConfirmation === undefined
+      ? {}
+      : { containerDeleteConfirmation: input.containerDeleteConfirmation }),
   });
 });
 
@@ -940,6 +967,13 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
+    const executionTarget = bootstrap?.executionTarget ?? input.bootstrap?.executionTarget;
+    if (executionTarget === "container" && workspaceStrategy.type !== "worktree") {
+      return yield* new ContainerConfinementError({
+        code: "local_workspace_unsupported",
+        reason: "Containers require a dedicated worktree.",
+      });
+    }
     const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
       commandId,
       creationSource: input.creationSource ?? "web",
@@ -951,6 +985,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       modelSelection: input.modelSelection ?? thread.modelSelection,
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
+      ...(executionTarget === undefined ? {} : { executionTarget }),
       workspaceStrategy,
       ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
       initialMessage: {

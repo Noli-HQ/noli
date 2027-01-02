@@ -816,7 +816,7 @@ describe("composerDraftStore context persistence", () => {
       const key = scopedThreadKey(threadRef);
       const otherRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("no-picture"));
       const older = JSON.stringify({
-        version: 9,
+        version: 10,
         state: {
           draftsByThreadKey: { [key]: { prompt: "older", attachments: [image] } },
           draftThreadsByThreadKey: {},
@@ -2330,5 +2330,94 @@ describe("composerDraftStore checkout pull request", () => {
     liveBranchSync("main");
 
     expect(toLink()).toBeNull();
+  });
+});
+
+describe("composerDraftStore executionTarget and machine-switch guard", () => {
+  const projectA = scopeProjectRef(TEST_ENVIRONMENT_ID, ProjectId.make("project-container-a"));
+  const projectB = scopeProjectRef(
+    EnvironmentId.make("env-remote-no-containers"),
+    ProjectId.make("project-container-b"),
+  );
+  const threadId = ThreadId.make("thread-container-draft");
+  const draftId = DraftId.make("draft-container");
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  const store = () => useComposerDraftStore.getState();
+
+  it("coerces Container drafts to worktree mode and restores previous Host mode on toggle back", () => {
+    store().setProjectDraftThreadId(projectA, draftId, { threadId, envMode: "local" });
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "container",
+      executionTargetExplicit: true,
+    });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+      worktreePath: null,
+    });
+
+    // Attempting to switch back to local while in container stays coerced to worktree.
+    store().setDraftThreadContext(draftId, { envMode: "local" });
+    expect(store().getDraftSession(draftId)?.envMode).toBe("worktree");
+
+    // Switching back to Host restores the previous local mode.
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "host",
+      executionTargetExplicit: true,
+    });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      executionTarget: "host",
+      executionTargetExplicit: true,
+      envMode: "local",
+    });
+  });
+
+  it("preserves explicit Container choice across machine switches while resetting inherited ones", () => {
+    // Explicit Container choice survives switching to another machine.
+    store().setProjectDraftThreadId(projectA, draftId, {
+      threadId,
+      executionTarget: "container",
+      executionTargetExplicit: true,
+    });
+    store().setDraftThreadContext(draftId, { projectRef: projectB });
+    expect(store().getDraftSession(draftId)).toMatchObject({
+      environmentId: projectB.environmentId,
+      projectId: projectB.projectId,
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+    });
+
+    // Inherited (non-explicit) Container clears on machine switch so the new machine default applies.
+    const inheritedDraft = DraftId.make("draft-container-inherited");
+    store().setProjectDraftThreadId(projectA, inheritedDraft, {
+      threadId: ThreadId.make("thread-container-inherited"),
+      executionTarget: "container",
+      executionTargetExplicit: false,
+    });
+    store().setDraftThreadContext(inheritedDraft, { projectRef: projectB });
+    expect(store().getDraftSession(inheritedDraft)?.executionTarget).toBeUndefined();
+    expect(store().getDraftSession(inheritedDraft)?.executionTargetExplicit).toBeUndefined();
+  });
+
+  it("omits in-memory previousHostEnvMode from persisted storage while preserving executionTarget", () => {
+    store().setProjectDraftThreadId(projectA, draftId, { threadId, envMode: "local" });
+    store().setDraftThreadContext(draftId, {
+      executionTarget: "container",
+      executionTargetExplicit: true,
+    });
+    const persisted = partializeComposerDraftStoreState(store());
+    const saved = persisted.draftThreadsByThreadKey[draftId];
+    expect(saved).toMatchObject({
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+    });
+    expect(saved && "previousHostEnvMode" in saved).toBe(false);
   });
 });

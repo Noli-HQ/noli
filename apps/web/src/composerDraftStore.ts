@@ -32,6 +32,7 @@ import {
   EnvironmentContextRecord,
   IssueContextRecord,
 } from "@noli/contracts/composerContext";
+import { ExecutionTarget } from "@noli/contracts/containers";
 import type { ScopedProjectRef, ScopedThreadRef } from "@noli/contracts/environment";
 import { PreviewAnnotationPayloadSchema, type PreviewAnnotationPayload } from "@noli/contracts/ipc";
 import {
@@ -137,6 +138,7 @@ import { UnifiedSettings } from "@noli/contracts/settings";
 const isElementContextDetails = Schema.is(ElementContextDetails);
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
 const isRuntimeMode = Schema.is(RuntimeMode);
+const isExecutionTarget = Schema.is(ExecutionTarget);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const isReviewCommentContext = Schema.is(ReviewCommentContextSchema);
 const isThreadContextRecord = Schema.is(ThreadContextRecord);
@@ -147,7 +149,7 @@ const isPreviewAnnotationPayload = Schema.is(PreviewAnnotationPayloadSchema);
 const isResponseContextRecord = Schema.is(ResponseContextRecord);
 
 export const COMPOSER_DRAFT_STORAGE_KEY = "noli:composer-drafts:v1";
-const COMPOSER_DRAFT_STORAGE_VERSION = 9;
+const COMPOSER_DRAFT_STORAGE_VERSION = 10;
 const DraftThreadEnvModeSchema = Schema.Literals(["local", "worktree"]);
 export type DraftThreadEnvMode = typeof DraftThreadEnvModeSchema.Type;
 
@@ -511,6 +513,8 @@ const PersistedDraftThreadState = Schema.Struct({
   envMode: DraftThreadEnvModeSchema,
   startFromOrigin: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   workspaceExplicit: Schema.optionalKey(Schema.Boolean),
+  executionTarget: Schema.optionalKey(ExecutionTarget),
+  executionTargetExplicit: Schema.optionalKey(Schema.Boolean),
   checkoutPullRequest: Schema.optionalKey(
     Schema.Struct({ url: Schema.String, branch: Schema.String }),
   ),
@@ -622,6 +626,12 @@ export interface DraftSessionState {
   startFromOrigin: boolean;
   /** The user chose the workspace; without it a draft moving machine takes the new project's default. */
   workspaceExplicit?: true;
+  /** Selected execution target for an unstarted draft (`container` or `host`). */
+  executionTarget?: ExecutionTarget;
+  /** Explicit user choice survives machine switches so Container never silently falls back to Host. */
+  executionTargetExplicit?: true;
+  /** In-memory only: host workspace mode remembered before switching to Container. */
+  previousHostEnvMode?: DraftThreadEnvMode;
   /** Linked to the thread when the draft is sent on this branch. */
   checkoutPullRequest?: DraftCheckoutPullRequest;
   /**
@@ -708,6 +718,8 @@ interface ComposerDraftStoreState {
       envMode?: DraftThreadEnvMode;
       startFromOrigin?: boolean;
       workspaceExplicit?: boolean;
+      executionTarget?: ExecutionTarget | null;
+      executionTargetExplicit?: boolean;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
       environmentSelection?: "auto" | "manual";
@@ -728,6 +740,8 @@ interface ComposerDraftStoreState {
       envMode?: DraftThreadEnvMode;
       startFromOrigin?: boolean;
       workspaceExplicit?: boolean;
+      executionTarget?: ExecutionTarget | null;
+      executionTargetExplicit?: boolean;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
       environmentSelection?: "auto" | "manual";
@@ -746,6 +760,8 @@ interface ComposerDraftStoreState {
       envMode?: DraftThreadEnvMode;
       startFromOrigin?: boolean;
       workspaceExplicit?: boolean;
+      executionTarget?: ExecutionTarget | null;
+      executionTargetExplicit?: boolean;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
       environmentSelection?: "auto" | "manual";
@@ -1872,6 +1888,98 @@ function toProjectDraftSession(
   };
 }
 
+function resolveDraftExecutionTargetState(input: {
+  readonly existing: DraftThreadState | undefined;
+  readonly projectChanged: boolean;
+  readonly resolvedWorktreePath: string | null;
+  readonly options?: {
+    readonly worktreePath?: string | null;
+    readonly envMode?: DraftThreadEnvMode;
+    readonly workspaceExplicit?: boolean;
+    readonly executionTarget?: ExecutionTarget | null;
+    readonly executionTargetExplicit?: boolean;
+  };
+}): {
+  readonly executionTarget?: ExecutionTarget;
+  readonly executionTargetExplicit?: true;
+  readonly previousHostEnvMode?: DraftThreadEnvMode;
+  readonly envMode: DraftThreadEnvMode;
+  readonly worktreePath: string | null;
+} {
+  const { existing, projectChanged, resolvedWorktreePath, options } = input;
+  let executionTarget: ExecutionTarget | undefined;
+  let executionTargetExplicit: true | undefined;
+
+  if (options?.executionTarget !== undefined) {
+    if (options.executionTarget === null) {
+      executionTarget = undefined;
+      executionTargetExplicit = undefined;
+    } else {
+      executionTarget = options.executionTarget;
+      executionTargetExplicit =
+        options.executionTargetExplicit !== undefined
+          ? options.executionTargetExplicit
+            ? true
+            : undefined
+          : existing?.executionTargetExplicit;
+    }
+  } else if (projectChanged) {
+    if (existing?.executionTargetExplicit === true && existing.executionTarget !== undefined) {
+      // Preserve explicit user target across machine switches; incompatible machines block send instead of downgrading.
+      executionTarget = existing.executionTarget;
+      executionTargetExplicit = true;
+    } else {
+      executionTarget = undefined;
+      executionTargetExplicit = undefined;
+    }
+  } else {
+    executionTarget = existing?.executionTarget;
+    executionTargetExplicit =
+      options?.executionTargetExplicit !== undefined
+        ? options.executionTargetExplicit
+          ? true
+          : undefined
+        : existing?.executionTargetExplicit;
+  }
+
+  const baseEnvMode: DraftThreadEnvMode =
+    options?.envMode ?? (resolvedWorktreePath ? "worktree" : (existing?.envMode ?? "local"));
+  const workspaceExplicit = options?.workspaceExplicit ?? existing?.workspaceExplicit;
+
+  if (executionTarget === "container") {
+    const enteringContainer = existing?.executionTarget !== "container";
+    const previousHostEnvMode = enteringContainer
+      ? existing !== undefined
+        ? existing.envMode
+        : options?.envMode
+      : existing?.previousHostEnvMode;
+    return {
+      executionTarget,
+      ...(executionTargetExplicit ? { executionTargetExplicit } : {}),
+      ...(previousHostEnvMode !== undefined ? { previousHostEnvMode } : {}),
+      envMode: "worktree",
+      worktreePath: options?.worktreePath === undefined ? null : resolvedWorktreePath,
+    };
+  }
+
+  const leavingContainer = existing?.executionTarget === "container";
+  const restoredEnvMode =
+    leavingContainer &&
+    options?.envMode === undefined &&
+    !workspaceExplicit &&
+    resolvedWorktreePath === null &&
+    existing?.previousHostEnvMode !== undefined
+      ? existing.previousHostEnvMode
+      : baseEnvMode;
+
+  return {
+    ...(executionTarget !== undefined ? { executionTarget } : {}),
+    ...(executionTargetExplicit ? { executionTargetExplicit } : {}),
+    envMode: restoredEnvMode,
+    worktreePath: resolvedWorktreePath,
+  };
+}
+
 function createDraftThreadState(
   projectRef: ScopedProjectRef,
   threadId: ThreadId,
@@ -1885,6 +1993,8 @@ function createDraftThreadState(
     envMode?: DraftThreadEnvMode;
     startFromOrigin?: boolean;
     workspaceExplicit?: boolean;
+    executionTarget?: ExecutionTarget | null;
+    executionTargetExplicit?: boolean;
     runtimeMode?: RuntimeMode;
     interactionMode?: ProviderInteractionMode;
     environmentSelection?: "auto" | "manual";
@@ -1897,12 +2007,18 @@ function createDraftThreadState(
     existingThread !== undefined &&
     (existingThread.environmentId !== projectRef.environmentId ||
       existingThread.projectId !== projectRef.projectId);
-  const nextWorktreePath =
+  const resolvedWorktreePath =
     options?.worktreePath === undefined
       ? projectChanged
         ? null
         : (existingThread?.worktreePath ?? null)
       : (options.worktreePath ?? null);
+  const targetState = resolveDraftExecutionTargetState({
+    existing: existingThread,
+    projectChanged,
+    resolvedWorktreePath,
+    ...(options ? { options } : {}),
+  });
   const nextBranch =
     options?.branch === undefined
       ? projectChanged
@@ -1944,12 +2060,18 @@ function createDraftThreadState(
     ...(options?.branch === undefined && !projectChanged && existingThread?.branchAutomatic
       ? { branchAutomatic: true as const }
       : {}),
-    worktreePath: nextWorktreePath,
-    envMode:
-      options?.envMode ?? (nextWorktreePath ? "worktree" : (existingThread?.envMode ?? "local")),
+    worktreePath: targetState.worktreePath,
+    envMode: targetState.envMode,
     startFromOrigin: nextStartFromOrigin,
     ...((options?.workspaceExplicit ?? existingThread?.workspaceExplicit)
       ? { workspaceExplicit: true as const }
+      : {}),
+    ...(targetState.executionTarget !== undefined
+      ? { executionTarget: targetState.executionTarget }
+      : {}),
+    ...(targetState.executionTargetExplicit ? { executionTargetExplicit: true as const } : {}),
+    ...(targetState.previousHostEnvMode !== undefined
+      ? { previousHostEnvMode: targetState.previousHostEnvMode }
       : {}),
     ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
     ...(!projectChanged && existingThread?.worktreeRepositories !== undefined
@@ -2018,6 +2140,9 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     left.envMode === right.envMode &&
     left.startFromOrigin === right.startFromOrigin &&
     left.workspaceExplicit === right.workspaceExplicit &&
+    left.executionTarget === right.executionTarget &&
+    left.executionTargetExplicit === right.executionTargetExplicit &&
+    left.previousHostEnvMode === right.previousHostEnvMode &&
     checkoutPullRequestsEqual(left.checkoutPullRequest, right.checkoutPullRequest) &&
     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
     sameThreadGroup(left.group, right.group) &&
@@ -2195,9 +2320,19 @@ function normalizePersistedDraftThreads(
         branch: typeof branch === "string" ? branch : null,
         ...(candidateDraftThread.branchAutomatic === true ? { branchAutomatic: true } : {}),
         worktreePath: normalizedWorktreePath,
-        envMode: normalizeDraftThreadEnvMode(candidateDraftThread.envMode, normalizedWorktreePath),
+        envMode:
+          isExecutionTarget(candidateDraftThread.executionTarget) &&
+          candidateDraftThread.executionTarget === "container"
+            ? "worktree"
+            : normalizeDraftThreadEnvMode(candidateDraftThread.envMode, normalizedWorktreePath),
         startFromOrigin,
         ...(candidateDraftThread.workspaceExplicit === true ? { workspaceExplicit: true } : {}),
+        ...(isExecutionTarget(candidateDraftThread.executionTarget)
+          ? { executionTarget: candidateDraftThread.executionTarget }
+          : {}),
+        ...(candidateDraftThread.executionTargetExplicit === true
+          ? { executionTargetExplicit: true }
+          : {}),
         ...(candidateDraftThread.environmentSelection === "manual" ||
         candidateDraftThread.environmentSelection === "auto"
           ? { environmentSelection: candidateDraftThread.environmentSelection }
@@ -2744,7 +2879,11 @@ export function partializeComposerDraftStoreState(
     if (!keptSessionKeys.has(threadKey)) {
       continue;
     }
-    const { worktreeRepositories, ...persistedDraftThread } = draftThread;
+    const {
+      worktreeRepositories,
+      previousHostEnvMode: _memoryOnly,
+      ...persistedDraftThread
+    } = draftThread;
     persistedDraftThreadsByThreadKey[threadKey] = {
       ...persistedDraftThread,
       // The turn is dispatched only after its uploads finish, so a reload restores an unsent draft.
@@ -3067,6 +3206,10 @@ function toHydratedDraftThreadState(
     envMode: persistedDraftThread.envMode,
     startFromOrigin: persistedDraftThread.startFromOrigin,
     ...(persistedDraftThread.workspaceExplicit ? { workspaceExplicit: true } : {}),
+    ...(persistedDraftThread.executionTarget
+      ? { executionTarget: persistedDraftThread.executionTarget }
+      : {}),
+    ...(persistedDraftThread.executionTargetExplicit ? { executionTargetExplicit: true } : {}),
     ...(persistedDraftThread.environmentSelection
       ? { environmentSelection: persistedDraftThread.environmentSelection }
       : {}),
@@ -3325,19 +3468,25 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const projectChanged =
               nextProjectRef.environmentId !== existing.environmentId ||
               nextProjectRef.projectId !== existing.projectId;
-            const nextWorktreePath =
+            const resolvedWorktreePath =
               options.worktreePath === undefined
                 ? projectChanged
                   ? null
                   : existing.worktreePath
                 : (options.worktreePath ?? null);
+            const targetState = resolveDraftExecutionTargetState({
+              existing,
+              projectChanged,
+              resolvedWorktreePath,
+              options,
+            });
+            const nextWorktreePath = targetState.worktreePath;
             const resetAutomaticBranch =
               existing.branchAutomatic &&
-              options.envMode !== undefined &&
-              existing.envMode !== options.envMode &&
+              targetState.envMode !== existing.envMode &&
               !nextWorktreePath &&
               !existing.checkoutPullRequest &&
-              (options.envMode === "local" ||
+              (targetState.envMode === "local" ||
                 readWorktreeBaseBranch({
                   environmentId: existing.environmentId,
                   id: existing.projectId,
@@ -3392,11 +3541,19 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 ? { branchAutomatic: true as const }
                 : {}),
               worktreePath: nextWorktreePath,
-              envMode:
-                options.envMode ?? (nextWorktreePath ? "worktree" : (existing.envMode ?? "local")),
+              envMode: targetState.envMode,
               startFromOrigin: nextStartFromOrigin,
               ...((options.workspaceExplicit ?? existing.workspaceExplicit)
                 ? { workspaceExplicit: true as const }
+                : {}),
+              ...(targetState.executionTarget !== undefined
+                ? { executionTarget: targetState.executionTarget }
+                : {}),
+              ...(targetState.executionTargetExplicit
+                ? { executionTargetExplicit: true as const }
+                : {}),
+              ...(targetState.previousHostEnvMode !== undefined
+                ? { previousHostEnvMode: targetState.previousHostEnvMode }
                 : {}),
               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
               ...(worktreeRepositories ? { worktreeRepositories } : {}),
@@ -3418,6 +3575,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               nextDraftThread.envMode === existing.envMode &&
               nextDraftThread.startFromOrigin === existing.startFromOrigin &&
               nextDraftThread.workspaceExplicit === existing.workspaceExplicit &&
+              nextDraftThread.executionTarget === existing.executionTarget &&
+              nextDraftThread.executionTargetExplicit === existing.executionTargetExplicit &&
+              nextDraftThread.previousHostEnvMode === existing.previousHostEnvMode &&
               checkoutPullRequestsEqual(
                 nextDraftThread.checkoutPullRequest,
                 existing.checkoutPullRequest,

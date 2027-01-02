@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import { useContext } from "react";
 
+import { containerEnvironment } from "../../state/containers";
 import { serverEnvironment } from "../../state/server";
 import { sourceControlEnvironment, settingsDiscoveryInput } from "../../state/sourceControl";
 import type { SettingsPath } from "./settingsSearch";
@@ -34,6 +35,15 @@ export function useSettingsSectionPrefetch() {
         const input = { environmentId: entry.environmentId, input: {} };
         registry.mount(serverEnvironment.scheduledTasksLive(input))();
       }
+    }
+    if (
+      to === "/settings/containers" &&
+      environment?.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.containers === true
+    ) {
+      registry.mount(
+        containerEnvironment.engineStatus({ environmentId: environment.environmentId, input: {} }),
+      )();
     }
   };
 }

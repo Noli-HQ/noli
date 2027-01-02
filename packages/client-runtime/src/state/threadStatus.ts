@@ -9,6 +9,8 @@ export type ThreadListStatus =
   | "input"
   | "action"
   | "request"
+  | "needs_rebuild"
+  | "waiting_for_docker"
   | "preparing"
   | "working"
   | "waiting"
@@ -26,6 +28,7 @@ export type ThreadListStatusInput = Pick<
   | "blockedOnThreadWait"
   | "connectionPhase"
   | "remoteWorking"
+  | "containerStatus"
 > & {
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest"> | undefined;
@@ -87,6 +90,16 @@ export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadLi
   if (request) return request;
   const connectionStatus = resolveThreadConnectionStatus(thread);
   if (connectionStatus !== null) return connectionStatus;
+  if (thread.containerStatus?.actualState === "needs_rebuild") {
+    return "needs_rebuild";
+  }
+  if (
+    thread.containerStatus != null &&
+    thread.containerStatus.engineIssue !== null &&
+    thread.containerStatus.actualState !== "deleted"
+  ) {
+    return "waiting_for_docker";
+  }
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
     return "waiting";
   }
@@ -130,7 +143,9 @@ export function shouldRecedeThreadListRow(input: {
     input.isSelected ||
     input.status === "input" ||
     input.status === "action" ||
-    input.status === "request"
+    input.status === "request" ||
+    input.status === "needs_rebuild" ||
+    input.status === "waiting_for_docker"
   ) {
     return false;
   }

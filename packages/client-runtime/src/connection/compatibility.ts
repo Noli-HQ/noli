@@ -2,6 +2,7 @@ import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
+  CONTAINER_APPROVALS_CAPABILITY,
   DOCKER_APPROVAL_ASKS_CAPABILITY,
   DOCKER_APPROVALS_CAPABILITY,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
@@ -71,6 +72,14 @@ const clientCapabilities = new Set<string>([
 export function advertiseDockerApprovals(): void {
   clientCapabilities.add(DOCKER_APPROVALS_CAPABILITY);
   clientCapabilities.add(DOCKER_APPROVAL_ASKS_CAPABILITY);
+}
+
+/**
+ * Advertised only by platforms that render and answer container approval cards; mobile clients
+ * sharing this runtime leave it off until they render container approvals.
+ */
+export function advertiseContainerApprovals(): void {
+  clientCapabilities.add(CONTAINER_APPROVALS_CAPABILITY);
 }
 
 /** What this client reads, as the `CLIENT_CAPABILITIES_QUERY_PARAM` value. */
