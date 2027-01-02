@@ -411,6 +411,15 @@ const make = Effect.gen(function* () {
   `.pipe(Effect.orDie);
 
   const startupNowIso = DateTime.formatIso(yield* DateTime.now);
+  // Fail any in-flight command receipts left pending when a previous process exited.
+  yield* sql`
+    UPDATE container_operations
+    SET status = 'failed',
+        error = 'Interrupted by server restart.',
+        updated_at = ${startupNowIso}
+    WHERE status = 'pending'
+  `.pipe(Effect.orDie);
+
   for (const row of initialRows) {
     if (row.actual_state === "deleted") {
       const existsOnDisk = yield* Effect.promise(() =>
@@ -423,6 +432,7 @@ const make = Effect.gen(function* () {
         yield* sql`
           UPDATE thread_containers
           SET worktree_removed_at = ${startupNowIso},
+              container_id = NULL,
               revision = revision + 1,
               updated_at = ${startupNowIso}
           WHERE thread_id = ${row.thread_id}
@@ -775,6 +785,7 @@ const make = Effect.gen(function* () {
     }>`
       UPDATE thread_containers
       SET worktree_removed_at = ${removedAt},
+          container_id = NULL,
           revision = revision + 1,
           updated_at = ${removedAt}
       WHERE thread_id = ${threadId}

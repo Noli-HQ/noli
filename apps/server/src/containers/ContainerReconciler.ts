@@ -57,6 +57,7 @@ import type {
   OrchestrationV2RuntimeRequest,
 } from "@noli/contracts/orchestrationV2";
 import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -88,6 +89,8 @@ const DELETED_ROW_RETENTION = Duration.days(30);
 export const RECENT_OPERATIONS_MAX = 32;
 export const RECENT_OPERATIONS_TTL_MS = 5 * 60_000;
 const RECENT_OPERATIONS_MAX_THREADS = 256;
+const OPERATION_RECEIPT_RETENTION = Duration.hours(24);
+const OPERATION_RECEIPT_MAX_PER_THREAD = 256;
 const DELETE_CONFIRMATION_TTL_MS = 15 * 60_000;
 const DELETE_CONFIRMATION_MAX = 256;
 
@@ -822,7 +825,7 @@ const make = Effect.gen(function* () {
         image: effectiveImage,
         worktreePath: record.worktreePath,
         projectRootPath: record.projectRootPath,
-        expectedEngineId: record.engineId,
+        expectedEngineId: connection.info.id,
         hostGitPointerFile: preparedGit.hostGitPointerFile,
         hostObjectsDir: preparedGit.hostObjectsDir,
         baseCommit: record.baseCommit ?? preparedGit.baseCommit,
@@ -1373,8 +1376,10 @@ const make = Effect.gen(function* () {
       threadId,
       projectRootPath: record.projectRootPath,
     });
+    const retainContainerIdForWorktreeRemoval =
+      force && record.worktreePath !== null && record.worktreeRemovedAt === null;
     yield* store.updateState(threadId, {
-      containerId: null,
+      containerId: retainContainerIdForWorktreeRemoval ? record.containerId : null,
       configDigest: null,
       actualState: "deleted",
       deleteBlockedReason: null,
@@ -1435,8 +1440,8 @@ const make = Effect.gen(function* () {
             yield* ingress.closeThread(input.threadId);
             yield* runtime.stopContainer(current.containerId, current.engineId);
             yield* runtime.removeContainer(current.containerId, current.engineId);
+            // Retain containerId until removeConfinedWorktree confirms absence and resets binding.
             yield* store.updateState(input.threadId, {
-              containerId: null,
               configDigest: null,
               actualState: "absent",
               updatedAt: yield* nowIso,
@@ -1714,17 +1719,28 @@ const make = Effect.gen(function* () {
       } else if (rec.forceDelete) {
         yield* runSingleFlight(
           rec.threadId,
-          ContainerWorktreeRemoval.removeConfinedWorktree(
-            {
-              threadId: rec.threadId,
-              worktreePath: rec.worktreePath,
-              projectRootPath: rec.projectRootPath,
-              containerId: rec.containerId,
-              engineId: rec.engineId,
-              mode: "delete",
-            },
-            { runtime, store, spawner: Option.getOrUndefined(spawner) },
-          ).pipe(
+          Effect.gen(function* () {
+            const latest = yield* store.get(rec.threadId);
+            if (
+              latest === null ||
+              !latest.forceDelete ||
+              latest.worktreePath === null ||
+              latest.worktreeRemovedAt !== null
+            ) {
+              return;
+            }
+            yield* ContainerWorktreeRemoval.removeConfinedWorktree(
+              {
+                threadId: latest.threadId,
+                worktreePath: latest.worktreePath,
+                projectRootPath: latest.projectRootPath,
+                containerId: latest.containerId,
+                engineId: latest.engineId,
+                mode: "delete",
+              },
+              { runtime, store, spawner: Option.getOrUndefined(spawner) },
+            );
+          }).pipe(
             Effect.catch((err) =>
               Effect.logWarning("Retried confined worktree removal still deferred.", {
                 threadId: rec.threadId,
@@ -1970,63 +1986,43 @@ const make = Effect.gen(function* () {
       },
       nowMs,
     );
-    const onSuccess = Effect.fn("ContainerReconciler.operationSucceeded")(function* () {
-      const doneNow = yield* DateTime.now;
-      const doneIso = DateTime.formatIso(doneNow);
-      const retentionCutoffIso = DateTime.formatIso(
-        DateTime.subtractDuration(doneNow, Duration.millis(RECENT_OPERATIONS_TTL_MS)),
-      );
-      yield* store.settleOperation({
-        commandId: input.commandId,
-        threadId: input.threadId,
-        status: "succeeded",
-        updatedAt: doneIso,
-        grantId: input.grantId,
-        retentionCutoffIso,
-        maxSettledPerThread: RECENT_OPERATIONS_MAX,
-      });
-      const settled = recentOps.settle(
-        input.threadId,
-        {
-          commandId: input.commandId,
-          kind: input.kind,
-          ok: true,
-          updatedAt: doneIso,
-          grantId: input.grantId,
-        },
-        DateTime.toEpochMillis(doneNow),
-      );
-      yield* publishThreadUpdate(input.threadId, {
-        type: "update",
-        settledOperations: [settled],
-      });
-    });
-    const onFailure = Effect.fn("ContainerReconciler.operationFailed")(function* (
-      err: ContainerError,
+    const settle = Effect.fn("ContainerReconciler.settleOperation")(function* (
+      exit: Exit.Exit<void, ContainerError>,
     ) {
       const doneNow = yield* DateTime.now;
       const doneIso = DateTime.formatIso(doneNow);
       const retentionCutoffIso = DateTime.formatIso(
-        DateTime.subtractDuration(doneNow, Duration.millis(RECENT_OPERATIONS_TTL_MS)),
+        DateTime.subtractDuration(doneNow, OPERATION_RECEIPT_RETENTION),
       );
+      const error = Exit.match(exit, {
+        onSuccess: () => undefined,
+        onFailure: (cause) => {
+          if (Cause.hasInterruptsOnly(cause)) {
+            return "Operation interrupted.";
+          }
+          const squashed = Cause.squash(cause);
+          return squashed instanceof Error ? squashed.message : String(squashed);
+        },
+      });
+      const ok = Exit.isSuccess(exit);
       yield* store.settleOperation({
         commandId: input.commandId,
         threadId: input.threadId,
-        status: "failed",
+        status: ok ? "succeeded" : "failed",
         updatedAt: doneIso,
-        error: err.message,
+        error,
         grantId: input.grantId,
         retentionCutoffIso,
-        maxSettledPerThread: RECENT_OPERATIONS_MAX,
+        maxSettledPerThread: OPERATION_RECEIPT_MAX_PER_THREAD,
       });
       const settled = recentOps.settle(
         input.threadId,
         {
           commandId: input.commandId,
           kind: input.kind,
-          ok: false,
+          ok,
           updatedAt: doneIso,
-          error: err.message,
+          ...(error === undefined ? {} : { error }),
           grantId: input.grantId,
         },
         DateTime.toEpochMillis(doneNow),
@@ -2036,7 +2032,11 @@ const make = Effect.gen(function* () {
         settledOperations: [settled],
       });
     });
-    yield* input.work.pipe(Effect.matchEffect({ onSuccess, onFailure }), Effect.forkIn(bgScope));
+    yield* input.work.pipe(
+      Effect.onExit((exit) => settle(exit).pipe(Effect.ignoreCause)),
+      Effect.ignoreCause,
+      Effect.forkIn(bgScope),
+    );
     return { commandId: input.commandId } satisfies ContainerOperationAccepted;
   });
 
@@ -2185,19 +2185,18 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const removeStoppedContainerAfterMountChange = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const reconcileMountChange = Effect.fnUntraced(function* (threadId: ThreadId) {
     yield* runSingleFlight(
       threadId,
       Effect.gen(function* () {
         const current = yield* store.get(threadId);
-        if (
-          current === null ||
-          isTerminalDeleted(current) ||
-          current.desiredState === "running" ||
-          current.containerId === null
-        ) {
+        if (current === null || isTerminalDeleted(current)) return;
+        if (current.desiredState === "running") {
+          // Rechecked inside single-flight: recreate without overwriting desiredState.
+          yield* startAndAttachSingleFlight(current, true, false);
           return;
         }
+        if (current.containerId === null) return;
         yield* broker.detach(threadId);
         yield* ingress.closeThread(threadId);
         yield* runtime.stopContainer(current.containerId, current.engineId);
@@ -2245,15 +2244,7 @@ const make = Effect.gen(function* () {
       grantId: input.grantId,
       work: Effect.gen(function* () {
         if (grant.kind === "folder") {
-          const current = yield* store.get(input.threadId);
-          if (current !== null && !isTerminalDeleted(current)) {
-            if (current.desiredState === "running") {
-              yield* rebuildThread(input.threadId, { clearHome: false });
-            } else if (current.containerId !== null) {
-              // Stopped/absent desired state: remove container without booting into running.
-              yield* removeStoppedContainerAfterMountChange(input.threadId);
-            }
-          }
+          yield* reconcileMountChange(input.threadId);
         }
         yield* syncEgressPolicy(input.threadId);
       }),
@@ -2444,16 +2435,32 @@ const make = Effect.gen(function* () {
             : input.answer === "allowRo"
               ? "ro"
               : detail.requestedMode;
-        const checked = yield* runtime.validateSharedFolders({
+        const checkedCandidate = yield* runtime.validateSharedFolders({
           folders: [{ path: folderPath, mode }],
           projectRootPath: record.projectRootPath ?? undefined,
           worktreePath: record.worktreePath ?? undefined,
         });
-        const resolvedFolder = checked[0];
+        const resolvedFolder = checkedCandidate[0];
         if (resolvedFolder === undefined) {
           return yield* new ContainerOperationError({
             operation: "answerApproval",
             detail: `Shared folder ${folderPath} failed validation.`,
+          });
+        }
+        // Validate the full resulting shared-folder set so overlapping subdirectories fail
+        // cleanly before settling the approval or writing policy/grants.
+        const { effective } = yield* resolveEffectiveForRecord(record);
+        const existingFolders = effective.effectiveSharedFolders
+          .filter((entry) => entry.path !== folderPath && entry.path !== resolvedFolder.source)
+          .map((entry) => ({ path: entry.path, mode: entry.mode }));
+        if (existingFolders.length > 0) {
+          yield* runtime.validateSharedFolders({
+            folders: [
+              ...existingFolders,
+              { path: resolvedFolder.source, mode: resolvedFolder.mode },
+            ],
+            projectRootPath: record.projectRootPath ?? undefined,
+            worktreePath: record.worktreePath ?? undefined,
           });
         }
         validatedFolder = { path: resolvedFolder.source, mode: resolvedFolder.mode };
@@ -2576,14 +2583,7 @@ const make = Effect.gen(function* () {
         kind: "restart",
         grantId: persistedGrantId,
         work: Effect.gen(function* () {
-          const current = yield* store.get(input.threadId);
-          if (current !== null && !isTerminalDeleted(current)) {
-            if (current.desiredState === "running") {
-              yield* rebuildThread(input.threadId, { clearHome: false });
-            } else if (current.containerId !== null) {
-              yield* removeStoppedContainerAfterMountChange(input.threadId);
-            }
-          }
+          yield* reconcileMountChange(input.threadId);
           yield* syncEgressPolicy(input.threadId);
         }),
       });

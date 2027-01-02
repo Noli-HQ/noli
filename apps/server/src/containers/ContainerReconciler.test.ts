@@ -271,7 +271,11 @@ const makeHarness = (options?: {
         Effect.sync(() => {
           const cur = state.records.get(threadId);
           if (cur === undefined) return;
-          state.records.set(threadId, { ...cur, worktreeRemovedAt: removedAt });
+          state.records.set(threadId, {
+            ...cur,
+            containerId: null,
+            worktreeRemovedAt: removedAt,
+          });
         }),
       ),
       resetWorktreeBinding: Effect.fn("TestStore.resetWorktreeBinding")((threadId, updatedAt) =>
@@ -547,7 +551,7 @@ const makeHarness = (options?: {
         Effect.succeed(`/tmp/noli-test-ctr/ca/${id}`),
       ),
       createAndStartContainer: Effect.fn("TestRuntime.createAndStartContainer")(function* (input) {
-        yield* requireEngine();
+        yield* requireEngine(input.expectedEngineId);
         state.createCalls += 1;
         if (state.createStarted !== null) {
           yield* Deferred.succeed(state.createStarted, undefined);
@@ -630,16 +634,26 @@ const makeHarness = (options?: {
           readonly target: string;
           readonly mode: "ro" | "rw";
         }> = [];
+        const overlaps = (a: string, b: string) =>
+          a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
         for (const folder of input.folders) {
-          if (state.validateFolderOverride !== null) {
-            out.push(yield* state.validateFolderOverride(folder));
-          } else {
-            out.push({
-              source: folder.path,
-              target: `/noli/mounts/test`,
-              mode: folder.mode,
-            });
+          const validated =
+            state.validateFolderOverride !== null
+              ? yield* state.validateFolderOverride(folder)
+              : {
+                  source: folder.path,
+                  target: `/noli/mounts/test`,
+                  mode: folder.mode,
+                };
+          for (const existing of out) {
+            if (overlaps(validated.source, existing.source)) {
+              return yield* new ContainerOperationError({
+                operation: "validateSharedFolder",
+                detail: `Shared folder ${folder.path} overlaps existing shared folder ${existing.source}.`,
+              });
+            }
           }
+          out.push(validated);
         }
         return out;
       }),
@@ -1891,11 +1905,13 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         });
         yield* reconciler.ensureRunning(threadForced);
 
-        // Simulate container still seen on first verification so worktree removal is deferred.
+        // Simulate container still seen on first verification so worktree removal is deferred
+        // while containerId stays populated so retries still verify container absence.
         state.verifyAbsent = false;
         yield* reconciler.deleteThread(threadForced, { force: true });
         expect(state.records.get(threadForced)?.actualState).toBe("deleted");
         expect(state.records.get(threadForced)?.worktreeRemovedAt).toBeNull();
+        expect(state.records.get(threadForced)?.containerId).not.toBeNull();
         expect(yield* fs.exists(wtForced)).toBe(true);
 
         // Seed a legacy M1 deleted row whose directory is already ENOENT on disk.
@@ -1909,14 +1925,73 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           actualState: "deleted",
         });
 
-        // Once engine confirms container absent, reconcilePending removes wtForced AND releases wtGone.
+        // While verifyAbsent is still false, retry MUST keep wtForced intact and retain containerId,
+        // while still releasing the already-absent wtGone guard.
+        yield* reconciler.reconcilePending();
+        expect(yield* fs.exists(wtForced)).toBe(true);
+        expect(state.records.get(threadForced)?.worktreeRemovedAt).toBeNull();
+        expect(state.records.get(threadForced)?.containerId).not.toBeNull();
+        expect(state.records.get(threadMissing)?.worktreeRemovedAt).not.toBeNull();
+        expect(state.records.get(threadMissing)?.containerId).toBeNull();
+
+        // Once engine confirms container absent, reconcilePending removes wtForced and clears containerId.
         state.verifyAbsent = true;
         yield* reconciler.reconcilePending();
         expect(yield* fs.exists(wtForced)).toBe(false);
         expect(state.records.get(threadForced)?.worktreeRemovedAt).not.toBeNull();
-        expect(state.records.get(threadMissing)?.worktreeRemovedAt).not.toBeNull();
+        expect(state.records.get(threadForced)?.containerId).toBeNull();
       }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
     },
+  );
+
+  it.effect(
+    "marks leftover pending container_operations rows as failed on ContainerStore startup",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* migration010;
+        yield* migration011;
+        const threadId = ThreadId.make("t-op-restart");
+        const pendingCmd = CommandId.make("cmd-pending-before-restart");
+        const settledCmd = CommandId.make("cmd-settled-before-restart");
+        const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
+
+        yield* Effect.gen(function* () {
+          const store = yield* ContainerStore.ContainerStore;
+          const pendingReceipt = yield* store.recordOperationIfAbsent({
+            commandId: pendingCmd,
+            threadId,
+            kind: "rebuild",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          });
+          expect(pendingReceipt.inserted).toBe(true);
+          expect(pendingReceipt.record.status).toBe("pending");
+          yield* store.recordOperationIfAbsent({
+            commandId: settledCmd,
+            threadId,
+            kind: "restart",
+            updatedAt: "2026-12-01T00:00:01.000Z",
+          });
+          yield* store.settleOperation({
+            commandId: settledCmd,
+            threadId,
+            status: "succeeded",
+            updatedAt: "2026-12-01T00:00:02.000Z",
+            retentionCutoffIso: "2026-11-30T00:00:00.000Z",
+            maxSettledPerThread: 256,
+          });
+        }).pipe(Effect.provide(Layer.fresh(ContainerStore.layer).pipe(Layer.provide(sqlLayer))));
+
+        // Simulate server restart by constructing a fresh ContainerStore over the same database.
+        yield* Effect.gen(function* () {
+          const store = yield* ContainerStore.ContainerStore;
+          const orphaned = yield* store.getOperation(pendingCmd);
+          expect(orphaned?.status).toBe("failed");
+          expect(orphaned?.error).toBe("Interrupted by server restart.");
+          const preserved = yield* store.getOperation(settledCmd);
+          expect(preserved?.status).toBe("succeeded");
+        }).pipe(Effect.provide(Layer.fresh(ContainerStore.layer).pipe(Layer.provide(sqlLayer))));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect(
@@ -1926,6 +2001,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       const projectId = ProjectId.make("p-approval");
       const forbiddenReqId = RuntimeRequestId.make("req:forbidden-folder");
       const validReqId = RuntimeRequestId.make("req:valid-folder");
+      const overlapReqId = RuntimeRequestId.make("req:overlap-folder");
       const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
 
       const pendingRequests = new Map<
@@ -1996,6 +2072,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       };
       addPendingFolder(forbiddenReqId, "/tmp/noli-test-profile/.ssh");
       addPendingFolder(validReqId, "/srv/allowed-fixtures");
+      addPendingFolder(overlapReqId, "/srv/allowed-fixtures/sub");
 
       const settledRequestIds: Array<RuntimeRequestId> = [];
       const mockProjectionLayer = Layer.succeed(ProjectionStore.ProjectionStoreV2, {
@@ -2090,6 +2167,20 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         // Docker recreate was dispatched asynchronously and is waiting on createGate.
         yield* Deferred.await(createStarted);
         yield* Deferred.succeed(createGate, undefined);
+
+        // 3. Overlapping subdirectory of an already-shared folder fails BEFORE settling or writing policy.
+        const overlapExit = yield* Effect.exit(
+          reconciler.answerApproval({
+            threadId,
+            requestId: overlapReqId,
+            answer: "allowProject",
+          }),
+        );
+        expect(Exit.isFailure(overlapExit)).toBe(true);
+        expect(settledRequestIds).not.toContain(overlapReqId);
+        expect(
+          (yield* settings.getSettings).containerPolicy.projects[projectId]?.sharedFolders,
+        ).toEqual([{ path: "/srv/allowed-fixtures", mode: "ro" }]);
       }).pipe(Effect.provide(layer));
     },
   );
