@@ -55,14 +55,14 @@ export interface BrokerReleasePin {
 
 const DEFAULT_REGISTRY_BASE = "https://github.com/Noli-HQ/container-broker/releases/download";
 const DEFAULT_CONTRACTS: BrokerContracts = {
-  bridge_protocol: 1,
+  bridge_protocol: 2,
 };
 
 export const DEFAULT_BROKER_RELEASE_PIN: BrokerReleasePin = {
-  tag: "v0.0.0",
-  version: "0.0.0",
-  sourceCommit: "60a611bd8e6f23b557ace003f42ab6c8bd7bd58e",
-  manifestSha256: "3298d6c1d74bff04ccb5447dd064204bbc5833523d2fc77cd05d1b945d3feb1e",
+  tag: "canary-0.0.0-canary.20270102.1",
+  version: "0.0.0-canary.20270102.1",
+  sourceCommit: "7efa7b82caadf1bd1243f19fbaee6d42ed71f590",
+  manifestSha256: "1f683db25bda2d0d14c4d3ca9383fadc699358964f24f96ea965febeb0f5aba5",
   registryBase: DEFAULT_REGISTRY_BASE,
   contracts: DEFAULT_CONTRACTS,
 };

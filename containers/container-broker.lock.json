@@ -1,12 +1,12 @@
 {
-  "registry": "https://github.com/Noli-HQ/container-broker/releases/download/v0.0.0",
-  "manifest_sha256": "3298d6c1d74bff04ccb5447dd064204bbc5833523d2fc77cd05d1b945d3feb1e",
+  "registry": "https://github.com/Noli-HQ/container-broker/releases/download/canary-0.0.0-canary.20270102.1",
+  "manifest_sha256": "1f683db25bda2d0d14c4d3ca9383fadc699358964f24f96ea965febeb0f5aba5",
   "artifacts": [
     {
       "archive": {
         "filename": "noli-container-broker-darwin-arm64.tar.gz",
-        "sha256": "fdb3edc0ba36e1bcca340e8395a9982086aff60835517e9061c642c011c8ee6b",
-        "size": 2879106
+        "sha256": "fbb9b9dfd5c9d600cafc35d79099e77f05015df98d5b293f6cfd19749d7e6132",
+        "size": 3110360
       },
       "binary": "noli-container-broker",
       "build": {
@@ -25,7 +25,7 @@
           "-trimpath",
           "-buildvcs=false",
           "-ldflags",
-          "-s -w -X main.version=0.0.0"
+          "-s -w -X main.version=0.0.0-canary.20270102.1"
         ],
         "go_experiment": "",
         "go_flags": "",
@@ -35,8 +35,8 @@
       },
       "executable": {
         "filename": "noli-container-broker",
-        "sha256": "f429b46dd4032c9b94fdde28ca4a0bf589f82a507d3d839ed85f01d87c2eaa5d",
-        "size": 6959586
+        "sha256": "fe9bcf8405522bd6cc64c868a134e73c5fd3323594a329f9bc0e3cb33c281c84",
+        "size": 7585906
       },
       "goarch": "arm64",
       "goos": "darwin",
@@ -67,140 +67,9 @@
     },
     {
       "archive": {
-        "filename": "noli-container-broker-darwin-amd64.tar.gz",
-        "sha256": "a63967a8b53d680fc7ddec69d6a3791703585e9b462c355cc480e8d85adc8e3f",
-        "size": 3133669
-      },
-      "binary": "noli-container-broker",
-      "build": {
-        "binary_settings": {
-          "-buildmode": "exe",
-          "-compiler": "gc",
-          "-trimpath": "true",
-          "CGO_ENABLED": "0",
-          "GOAMD64": "v1",
-          "GOARCH": "amd64",
-          "GOOS": "darwin"
-        },
-        "cgo_enabled": "0",
-        "command_flags": [
-          "-mod=readonly",
-          "-trimpath",
-          "-buildvcs=false",
-          "-ldflags",
-          "-s -w -X main.version=0.0.0"
-        ],
-        "go_experiment": "",
-        "go_flags": "",
-        "go_version": "go1.27.4",
-        "goarch": "amd64",
-        "goos": "darwin"
-      },
-      "executable": {
-        "filename": "noli-container-broker",
-        "sha256": "929aea302486e83f495740da0210542a0f6e7ed4f182b90351e74fac73e6fb7c",
-        "size": 7516304
-      },
-      "goarch": "amd64",
-      "goos": "darwin",
-      "id": "noli-container-broker-darwin-amd64",
-      "license": {
-        "filename": "LICENSE",
-        "sha256": "8e2d8b8c6bca4b73d686b88afa93956b5edbee4454e0c20593392b0e43d7d694",
-        "size": 34912
-      },
-      "notices": [
-        {
-          "filename": "notices/GO-LICENSE",
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
-          "size": 1453
-        },
-        {
-          "filename": "notices/MODULES.txt",
-          "sha256": "03a73e44b439689b0f4890dbd73cfd6f259a27721fc8ae7bd20485c8d48c5d8b",
-          "size": 113
-        },
-        {
-          "filename": "notices/github.com__hashicorp__yamux@v0.1.2/LICENSE",
-          "sha256": "ba36895caa0717b51eacc64ad50ef0b399482e1b82b93cfcdd065307409b3d9d",
-          "size": 15956
-        }
-      ],
-      "target": "darwin-amd64"
-    },
-    {
-      "archive": {
-        "filename": "noli-container-broker-linux-arm64.tar.gz",
-        "sha256": "d7c4ded535391b0996fc4906394ec259c3b9d7c5048542c82a149b71196df8d5",
-        "size": 2774902
-      },
-      "binary": "noli-container-broker",
-      "build": {
-        "binary_settings": {
-          "-buildmode": "exe",
-          "-compiler": "gc",
-          "-trimpath": "true",
-          "CGO_ENABLED": "0",
-          "GOARCH": "arm64",
-          "GOARM64": "v8.0",
-          "GOOS": "linux"
-        },
-        "cgo_enabled": "0",
-        "command_flags": [
-          "-mod=readonly",
-          "-trimpath",
-          "-buildvcs=false",
-          "-ldflags",
-          "-s -w -X main.version=0.0.0"
-        ],
-        "go_experiment": "",
-        "go_flags": "",
-        "go_version": "go1.27.4",
-        "goarch": "arm64",
-        "goos": "linux"
-      },
-      "executable": {
-        "filename": "noli-container-broker",
-        "sha256": "5ee9e425dbeeda66ab5b48e186d0c359a22e65652c7cb554f8057b185e23c786",
-        "size": 6750368
-      },
-      "goarch": "arm64",
-      "goos": "linux",
-      "id": "noli-container-broker-linux-arm64",
-      "license": {
-        "filename": "LICENSE",
-        "sha256": "8e2d8b8c6bca4b73d686b88afa93956b5edbee4454e0c20593392b0e43d7d694",
-        "size": 34912
-      },
-      "notices": [
-        {
-          "filename": "notices/GO-LICENSE",
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
-          "size": 1453
-        },
-        {
-          "filename": "notices/MODULES.txt",
-          "sha256": "a412bebf14f36d09323488f359b8ef1dbbefa238748e14ac21aeb61372613cf1",
-          "size": 155
-        },
-        {
-          "filename": "notices/github.com__hashicorp__yamux@v0.1.2/LICENSE",
-          "sha256": "ba36895caa0717b51eacc64ad50ef0b399482e1b82b93cfcdd065307409b3d9d",
-          "size": 15956
-        },
-        {
-          "filename": "notices/golang.org__x__sys@v0.50.0/LICENSE",
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
-          "size": 1453
-        }
-      ],
-      "target": "linux-arm64"
-    },
-    {
-      "archive": {
         "filename": "noli-container-broker-linux-amd64.tar.gz",
-        "sha256": "8ed48b26add9de64bff8ff2c760c65fb0ee0f160c30473a1359a10afa7579d7e",
-        "size": 3085170
+        "sha256": "c3f64a2151d8973ca4249c238747a5be73e2d97e155b40d2008bc8b70f61c1d3",
+        "size": 3325147
       },
       "binary": "noli-container-broker",
       "build": {
@@ -219,7 +88,7 @@
           "-trimpath",
           "-buildvcs=false",
           "-ldflags",
-          "-s -w -X main.version=0.0.0"
+          "-s -w -X main.version=0.0.0-canary.20270102.1"
         ],
         "go_experiment": "",
         "go_flags": "",
@@ -229,8 +98,8 @@
       },
       "executable": {
         "filename": "noli-container-broker",
-        "sha256": "609b5d1a911406ed5278ae42bef8d1607e205afd475a1a05188d4f38b3026af1",
-        "size": 7356576
+        "sha256": "9cc9cdce2a9bfa1643e9b6e94b8338b30a38f82029cd15e57a26cb7e6a65c542",
+        "size": 7999648
       },
       "goarch": "amd64",
       "goos": "linux",
@@ -266,82 +135,9 @@
     },
     {
       "archive": {
-        "filename": "noli-container-broker-windows-arm64.tar.gz",
-        "sha256": "6804b0aa569d2f9c053772553ce8d28a22ddd61b72cf32b5dcea24c37b21f78f",
-        "size": 2843087
-      },
-      "binary": "noli-container-broker",
-      "build": {
-        "binary_settings": {
-          "-buildmode": "exe",
-          "-compiler": "gc",
-          "-trimpath": "true",
-          "CGO_ENABLED": "0",
-          "GOARCH": "arm64",
-          "GOARM64": "v8.0",
-          "GOOS": "windows"
-        },
-        "cgo_enabled": "0",
-        "command_flags": [
-          "-mod=readonly",
-          "-trimpath",
-          "-buildvcs=false",
-          "-ldflags",
-          "-s -w -X main.version=0.0.0"
-        ],
-        "go_experiment": "",
-        "go_flags": "",
-        "go_version": "go1.27.4",
-        "goarch": "arm64",
-        "goos": "windows"
-      },
-      "executable": {
-        "filename": "noli-container-broker.exe",
-        "sha256": "28ea4031a854e4b2a36cc403f456875d7cf21b593e1a2b863564768b5709d317",
-        "size": 6948864
-      },
-      "goarch": "arm64",
-      "goos": "windows",
-      "id": "noli-container-broker-windows-arm64",
-      "license": {
-        "filename": "LICENSE",
-        "sha256": "8e2d8b8c6bca4b73d686b88afa93956b5edbee4454e0c20593392b0e43d7d694",
-        "size": 34912
-      },
-      "notices": [
-        {
-          "filename": "notices/GO-LICENSE",
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
-          "size": 1453
-        },
-        {
-          "filename": "notices/MODULES.txt",
-          "sha256": "533b58a0a4fa7b554db89900b0c285a162debab5427d1e4360babd724bdf0c0c",
-          "size": 237
-        },
-        {
-          "filename": "notices/github.com__hashicorp__yamux@v0.1.2/LICENSE",
-          "sha256": "ba36895caa0717b51eacc64ad50ef0b399482e1b82b93cfcdd065307409b3d9d",
-          "size": 15956
-        },
-        {
-          "filename": "notices/github.com__tailscale__go-winio@v0.0.0-20231025203758-c4f33415bf55/LICENSE",
-          "sha256": "cf248820bf1178370bb4f1670a59f8748d46bc96d0f64080cd631511c6046409",
-          "size": 1077
-        },
-        {
-          "filename": "notices/golang.org__x__sys@v0.50.0/LICENSE",
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
-          "size": 1453
-        }
-      ],
-      "target": "windows-arm64"
-    },
-    {
-      "archive": {
         "filename": "noli-container-broker-windows-amd64.tar.gz",
-        "sha256": "87e375c51108312a6ea73f7bc3f4a36d674eacf47218c3375cc8ede642b4a676",
-        "size": 3189487
+        "sha256": "2c1ca364ecaa54bb2e2a23363526170392cbb0290c9f124adbc9ceb9bad684e3",
+        "size": 3449809
       },
       "binary": "noli-container-broker",
       "build": {
@@ -360,7 +156,7 @@
           "-trimpath",
           "-buildvcs=false",
           "-ldflags",
-          "-s -w -X main.version=0.0.0"
+          "-s -w -X main.version=0.0.0-canary.20270102.1"
         ],
         "go_experiment": "",
         "go_flags": "",
@@ -370,8 +166,8 @@
       },
       "executable": {
         "filename": "noli-container-broker.exe",
-        "sha256": "2e90f7d92892819e4085a3fcd1a15844e2f1dce786cad48963dcf3a608bf8d10",
-        "size": 7663104
+        "sha256": "524cd2a028ff753dfb6072dad28887198817fb24faf19e025cade9484e9744fa",
+        "size": 8368128
       },
       "goarch": "amd64",
       "goos": "windows",
@@ -413,8 +209,8 @@
     {
       "archive": {
         "filename": "noli-bridge-linux-arm64.tar.gz",
-        "sha256": "625fd6291271e2fa6119d05c5f9412bc480e6e51adf2466458fd16d42c697a5d",
-        "size": 1784937
+        "sha256": "651c766d62c534abea24218fb1842a12865f31b77b4b94ccb0e131d0a79d3099",
+        "size": 1861955
       },
       "binary": "noli-bridge",
       "build": {
@@ -433,7 +229,7 @@
           "-trimpath",
           "-buildvcs=false",
           "-ldflags",
-          "-s -w -X main.version=0.0.0"
+          "-s -w -X main.version=0.0.0-canary.20270102.1"
         ],
         "go_experiment": "",
         "go_flags": "",
@@ -443,8 +239,8 @@
       },
       "executable": {
         "filename": "noli-bridge",
-        "sha256": "2d2b6432e1b707ee10638da75304b322e10e3bb3887bced749b66dd087db668a",
-        "size": 4194464
+        "sha256": "d70810ad03a3385f7d428c70f95ee936d1336463ce457716f3bf37fec9089612",
+        "size": 4456608
       },
       "goarch": "arm64",
       "goos": "linux",
@@ -481,8 +277,8 @@
     {
       "archive": {
         "filename": "noli-bridge-linux-amd64.tar.gz",
-        "sha256": "f887bc482f2823d0c4511b0fe2b970028ffc9e351679c8d873106f535c6d2e8c",
-        "size": 1972024
+        "sha256": "6483f73f9c2b86317641dd49c30db67c994dc4be1d2f240b8f8225af927f442d",
+        "size": 2059760
       },
       "binary": "noli-bridge",
       "build": {
@@ -501,7 +297,7 @@
           "-trimpath",
           "-buildvcs=false",
           "-ldflags",
-          "-s -w -X main.version=0.0.0"
+          "-s -w -X main.version=0.0.0-canary.20270102.1"
         ],
         "go_experiment": "",
         "go_flags": "",
@@ -511,8 +307,8 @@
       },
       "executable": {
         "filename": "noli-bridge",
-        "sha256": "a30a9331e74876fc08b20fde59f9746e7cfdd56484149fb0a1614d48061e5e93",
-        "size": 4550816
+        "sha256": "2ba399a8cd1a300874b7a9742a6aa6dcd7c7765bc20ef214014fd6c55ededc8b",
+        "size": 4772000
       },
       "goarch": "amd64",
       "goos": "linux",
@@ -547,12 +343,14 @@
       "target": "linux-amd64"
     }
   ],
+  "channel": "canary",
   "contracts": {
-    "bridge_protocol": 1
+    "bridge_protocol": 2
   },
+  "prerelease": true,
   "repository": "Noli-HQ/container-broker",
   "schema_version": 1,
-  "source_commit": "60a611bd8e6f23b557ace003f42ab6c8bd7bd58e",
-  "tag": "v0.0.0",
-  "version": "0.0.0"
+  "source_commit": "7efa7b82caadf1bd1243f19fbaee6d42ed71f590",
+  "tag": "canary-0.0.0-canary.20270102.1",
+  "version": "0.0.0-canary.20270102.1"
 }

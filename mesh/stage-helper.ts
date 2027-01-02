@@ -51,15 +51,15 @@ export interface MeshReleasePin {
 
 const DEFAULT_REGISTRY_BASE = "https://github.com/Noli-HQ/noli-mesh-core/releases/download";
 const DEFAULT_CONTRACTS: MeshContracts = {
-  desktop_ipc: 9,
+  desktop_ipc: 10,
   mesh_wire: 1,
   state: 3,
 };
 
 export const DEFAULT_MESH_RELEASE_PIN: MeshReleasePin = {
-  tag: "v0.2.6",
-  version: "0.2.6",
-  sourceCommit: "e9cb11c2264d7defdc2752504b6b007a5a7ca97e",
+  tag: "canary-0.2.7-canary.20270102.1",
+  version: "0.2.7-canary.20270102.1",
+  sourceCommit: "020c5fc5994ddba0f1599e4573c356298dd10c23",
   registryBase: DEFAULT_REGISTRY_BASE,
   contracts: DEFAULT_CONTRACTS,
 };
