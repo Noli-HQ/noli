@@ -1027,7 +1027,9 @@ export const BranchToolbar = memo(function BranchToolbar({
                 {...(showEnvironmentPicker ? { onEnvironmentChange } : {})}
                 {...(addTargets.length > 0 ? { onAddToMachine: () => onAddToMachine(null) } : {})}
               />
-              {showGitControls || runInChoice !== null ? <ContextSeparator /> : null}
+              {showGitControls || runInChoice !== null || showLockedContainer ? (
+                <ContextSeparator />
+              ) : null}
             </>
           )}
           {runInChoice !== null ? (

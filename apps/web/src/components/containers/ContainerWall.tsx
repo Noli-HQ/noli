@@ -6,7 +6,11 @@ import {
   type ContainerWallGrantRow,
 } from "@noli/client-runtime/state/containers";
 import { CommandId, type ProjectId } from "@noli/contracts/baseSchemas";
-import type { ContainerBlockedEntry, ContainerThreadSnapshot } from "@noli/contracts/containers";
+import type {
+  ContainerBlockedEntry,
+  ContainerExposedPort,
+  ContainerThreadSnapshot,
+} from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { BRAILLE_CELL } from "@noli/shared/brand/braille";
 import { normalizeContainerSiteHost } from "@noli/shared/containerPolicy";
@@ -556,12 +560,13 @@ export function ContainerWall({
     });
   };
 
-  const handleOpenPortPreview = async (previewUrl: string) => {
+  const handleOpenPortPreview = async ({ port, previewUrl }: ContainerExposedPort) => {
     if (canOpenInAppPreview) {
       const result = await openPreviewSession({
         openPreview,
         threadRef,
-        url: previewUrl,
+        // The browser maps the container's own port; `previewUrl` has this machine's.
+        url: `http://localhost:${port}`,
       });
       if (result._tag === "Success") {
         useRightPanelStore.getState().openBrowser(threadRef, result.value.tabId);
@@ -785,7 +790,7 @@ export function ContainerWall({
                       size="xs"
                       variant="outline"
                       disabled={!wallState.wallOpen}
-                      onClick={() => void handleOpenPortPreview(port.previewUrl)}
+                      onClick={() => void handleOpenPortPreview(port)}
                     >
                       <T>Open preview</T>
                     </Button>

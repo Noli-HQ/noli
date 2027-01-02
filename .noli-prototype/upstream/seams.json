@@ -542,6 +542,26 @@
     "purpose": "Deny loopback-network and host-privileged permission prompts (openExternal, media, geolocation, clipboard-read) on desktop container preview partitions"
   },
   {
+    "file": "apps/web/src/browser/previewWebviewConfigState.ts",
+    "symbol": "containerWebviewConfigAtom, closeContainerPreview",
+    "purpose": "Give a container's pages a session of their own, and close the desktop's way in when the container stops"
+  },
+  {
+    "file": "apps/web/src/browser/HostedBrowserWebview.tsx",
+    "symbol": "usePreviewWebviewConfig(threadRef.environmentId, profileId, container)",
+    "purpose": "Load a container's page in the container's session"
+  },
+  {
+    "file": "apps/web/src/browser/ElectronBrowserHost.tsx",
+    "symbol": "usePreviewContainer, containerPreviewUrl",
+    "purpose": "Load no page before its container is known, and open its localhost at the container's name"
+  },
+  {
+    "file": "apps/web/src/components/preview/PreviewView.tsx",
+    "symbol": "usePreviewContainer, containerPreviewUrl",
+    "purpose": "Open a typed localhost address at the container's name"
+  },
+  {
     "file": "apps/web/src/components/BranchToolbar.tsx",
     "symbol": "useRunIn, BranchToolbarRunInSelector, RunInMenuGroup, RunInPanelRow, LockedContainerControl",
     "purpose": "Offer Container or Host for a new thread, force a Container draft into a new worktree, and open a started thread's container"

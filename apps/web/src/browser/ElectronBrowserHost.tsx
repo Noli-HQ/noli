@@ -27,6 +27,7 @@ import { useBrowserDefaults } from "./browserDefaults";
 import { useBrowserPointerStore } from "./browserPointerStore";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
 import { openUrlInPreview } from "./openFileInPreview";
+import { containerPreviewUrl, usePreviewContainer } from "./previewContainer";
 import { rendersServerTabNatively } from "./previewRuntime";
 import { previewRuntimeTabId } from "./previewRuntimeTabId";
 
@@ -166,13 +167,28 @@ export function ElectronBrowserHost() {
   );
 }
 
-function AuthorizedBrowserWebview(props: ComponentProps<typeof HostedBrowserWebview>) {
+function AuthorizedBrowserWebview(
+  props: Omit<ComponentProps<typeof HostedBrowserWebview>, "container">,
+) {
   const canOperatePreview = useEnvironmentScope(
     props.threadRef.environmentId,
     AuthPreviewOperateScope,
   );
   const profileId = useTabProfileId(props.profileId);
-  return canOperatePreview ? <HostedBrowserWebview {...props} profileId={profileId} /> : null;
+  const container = usePreviewContainer(props.threadRef);
+  if (!canOperatePreview || container === undefined) return null;
+  return (
+    <HostedBrowserWebview
+      // Electron keeps a guest in the session it attached with.
+      key={container ?? "host"}
+      {...props}
+      initialUrl={
+        props.initialUrl === null ? null : containerPreviewUrl(container, props.initialUrl)
+      }
+      profileId={profileId}
+      container={container}
+    />
+  );
 }
 
 // Latch after hydration: Electron fixes the partition when the guest attaches.

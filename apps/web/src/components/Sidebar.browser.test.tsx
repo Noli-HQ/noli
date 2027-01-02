@@ -12,6 +12,7 @@ import { sortSettledThreads } from "@noli/client-runtime/state/thread-sort";
 import * as shelfHooks from "../state/olderSettledShelf";
 import type { EnvironmentThreadShell } from "@noli/client-runtime/state/shell";
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContainerEngineIssueKind } from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { IssueTrackerKind } from "@noli/contracts/issue";
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
@@ -1741,11 +1742,13 @@ describe("sidebar host mark", () => {
     );
     stack.defer(() => vi.mocked(defaultsToContainer).mockRestore());
     vi.mocked(useProjects).mockReturnValue([contained, plain]);
+    stack.defer(() => vi.mocked(useProjects).mockRestore());
     vi.mocked(useQuietThreadShells).mockReturnValue([
       threadShell(contained.id, 0),
       { ...threadShell(contained.id, 1), executionTarget: "container" },
       threadShell(plain.id, 2),
     ]);
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
     await using screen = await render(
       <SharedTooltipProvider>
         <SidebarProvider>
@@ -1758,6 +1761,40 @@ describe("sidebar host mark", () => {
     const marks = [...document.querySelectorAll('[data-sidebar-run-in="host"]')];
     expect(marks.map((mark) => mark.textContent)).toEqual(["Host"]);
     expect(marks[0]?.closest("li")?.textContent).toContain("Thread 0");
+  });
+});
+
+describe("sidebar container faults", () => {
+  it("waits for Docker only when it is stopped, the one problem that ends by itself", async () => {
+    using stack = new DisposableStack();
+    const activeProject = project("active");
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    stack.defer(() => vi.mocked(useProjects).mockRestore());
+    const faulty = (index: number, engineIssue: ContainerEngineIssueKind) => ({
+      ...threadShell(activeProject.id, index),
+      executionTarget: "container" as const,
+      containerStatus: {
+        actualState: "stopped" as const,
+        engineIssue,
+        taintReason: null,
+      },
+    });
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      faulty(0, "docker_stopped"),
+      faulty(1, "rootless_docker"),
+    ]);
+    stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+    await using screen = await render(
+      <SharedTooltipProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </SharedTooltipProvider>,
+    );
+
+    const row = (title: string) => screen.getByRole("listitem").filter({ hasText: title });
+    await expect.element(row("Thread 0")).toHaveTextContent("Waiting for Docker");
+    await expect.element(row("Thread 1")).toHaveTextContent("Docker needs attention");
   });
 });
 

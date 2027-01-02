@@ -299,6 +299,8 @@ export function LockedContainerControl({
     <SharedTooltipTrigger
       render={
         <span
+          role="img"
+          aria-label={place}
           className="inline-flex h-7 min-w-0 items-center gap-1.5 px-1.75 text-sm text-muted-foreground/70 sm:h-6 sm:text-xs"
           data-composer-context-control
         />

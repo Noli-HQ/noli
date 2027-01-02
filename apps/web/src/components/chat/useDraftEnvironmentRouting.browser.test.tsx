@@ -4,6 +4,7 @@ import { PrimaryConnectionTarget } from "@noli/client-runtime/connection";
 import { chooseLoadBalancedEnvironment } from "@noli/client-runtime/load-balancing";
 import * as Option from "effect/Option";
 import { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import { type ContainerPolicy, DEFAULT_CONTAINER_POLICY } from "@noli/contracts/containers";
 import type { VcsListRefsInput, VcsRef } from "@noli/contracts/git";
 import type { ProjectReadFileResult } from "@noli/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
@@ -843,6 +844,7 @@ function inContainer(
   input: Parameters<typeof useDraftEnvironmentRouting>[0],
   serving: ReadonlyArray<EnvironmentId>,
   containerSupport: ServerProvider["containerSupport"] & string = "supported",
+  containerPolicy: ContainerPolicy = DEFAULT_CONTAINER_POLICY,
 ): Parameters<typeof useDraftEnvironmentRouting>[0] {
   return {
     ...input,
@@ -852,9 +854,10 @@ function inContainer(
         id,
         {
           ...machine,
-          // Routing reads only the capability from the config.
+          // Routing reads only the capability and the settings from the config.
           serverConfig: {
             environment: { capabilities: { containers: serving.includes(id) } },
+            settings: { ...DEFAULT_UNIFIED_SETTINGS, containerPolicy },
           } as unknown as EnvironmentPresentation["serverConfig"],
         },
       ]),
@@ -891,6 +894,42 @@ it("Auto balance takes a Container draft only where its account runs in a contai
       executionTargetExplicit: true,
       envMode: "worktree",
     });
+});
+
+it("Auto balance keeps a Host draft on the host where the new machine defaults to Container", async () => {
+  const { a, b, draftId, input, store } = setup();
+  const routed = (policy: ContainerPolicy) => ({
+    ...inContainer(withOfflineMachine(input, a), [a, b], "supported", policy),
+    inContainer: false,
+  });
+  await using _screen = await render(
+    <Harness
+      input={routed({ ...DEFAULT_CONTAINER_POLICY, defaultExecutionTarget: "container" })}
+    />,
+  );
+  // Without a choice of its own, the draft would take the new machine's default.
+  await expect
+    .poll(() => store.getDraftSession(draftId))
+    .toMatchObject({
+      environmentId: b,
+      executionTarget: "host",
+      executionTargetExplicit: true,
+    });
+});
+
+it("Auto balance does not choose Host for a draft whose own default has not loaded", async () => {
+  const { a, b, draftId, input, store } = setup();
+  const routed = inContainer(withOfflineMachine(input, a), [a, b], "supported", {
+    ...DEFAULT_CONTAINER_POLICY,
+    defaultExecutionTarget: "container",
+  });
+  const environmentById = new Map(routed.environmentById);
+  environmentById.set(a, { ...environmentById.get(a)!, serverConfig: null });
+  await using _screen = await render(
+    <Harness input={{ ...routed, environmentById, inContainer: false }} />,
+  );
+  await expect.poll(() => store.getDraftSession(draftId)?.environmentId).toBe(b);
+  expect(store.getDraftSession(draftId)?.executionTarget).toBeUndefined();
 });
 
 it("keeps a Container draft's base branch on a machine that defaults to Local", async () => {

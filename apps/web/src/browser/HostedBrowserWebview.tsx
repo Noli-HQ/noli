@@ -1,3 +1,4 @@
+import type { ThreadId } from "@noli/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import type { DesktopPreviewColorScheme } from "@noli/contracts/ipc";
 import type { PreviewViewportSetting } from "@noli/contracts/preview";
@@ -68,6 +69,8 @@ export function HostedBrowserWebview(props: {
   readonly pictureInPicture: boolean;
   /** Fixed for the tab lifetime; Electron reads partition before guest attachment. */
   readonly profileId: string | undefined;
+  /** The thread whose container the page belongs to, or null. Fixed like the profile. */
+  readonly container: ThreadId | null;
   readonly zoomFactor: number;
   readonly serverDriven?: boolean;
   readonly serverRendering?: {
@@ -84,11 +87,12 @@ export function HostedBrowserWebview(props: {
     pictureInPicture,
     zoomFactor,
     profileId,
+    container,
     serverDriven = false,
     serverRendering,
   } = props;
   const clientSettingsHydrated = useClientSettingsHydrated();
-  const config = usePreviewWebviewConfig(threadRef.environmentId, profileId);
+  const config = usePreviewWebviewConfig(threadRef.environmentId, profileId, container);
   const [initialSrc] = useState(() => initialUrl ?? "about:blank");
   const tabLeaseRef = useRef<AcquiredDesktopTab | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);

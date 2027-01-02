@@ -9,6 +9,7 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import type { MessageResolver } from "../../i18n/messages";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ThreadContextRecord } from "@noli/contracts/composerContext";
+import type { ExecutionTarget } from "@noli/contracts/containers";
 import type { ScopedProjectRef } from "@noli/contracts/environment";
 import { type ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { resolveReportedProviderEnabled } from "@noli/contracts/settings";
@@ -113,9 +114,40 @@ async function readDestinationWorkspace(
     : workspace;
 }
 
-/** An automatic move takes Container along as a choice: the new machine's default may be Host. */
-const carriedRunIn = (inContainer: boolean) =>
-  inContainer ? { executionTarget: "container" as const, executionTargetExplicit: true } : {};
+/**
+ * An automatic move takes where the draft runs along as a choice when the new machine's default
+ * is the other one, which would replace it, even in the middle of a send.
+ */
+const carriedRunIn = (inContainer: boolean, pinsHost: boolean) =>
+  inContainer
+    ? { executionTarget: "container" as const, executionTargetExplicit: true }
+    : pinsHost
+      ? { executionTarget: "host" as const, executionTargetExplicit: true }
+      : {};
+
+/** Where the project's new threads run on its machine. Host until the machine's settings load. */
+function defaultRunIn(
+  environmentById: DraftEnvironmentRoutingInput["environmentById"],
+  projectRef: ScopedProjectRef,
+): ExecutionTarget {
+  const config = environmentById.get(projectRef.environmentId)?.serverConfig;
+  return config?.settings && config.environment.capabilities.containers === true
+    ? resolveProjectContainerPolicy(config.settings.containerPolicy, projectRef.projectId)
+        .defaultExecutionTarget
+    : "host";
+}
+
+/**
+ * Whether a Host draft needs Host as a choice to keep it. Until its own machine's settings load,
+ * it only looks like Host, and choosing that for it could take it out of a container.
+ */
+const pinsHostOnMove = (
+  environmentById: DraftEnvironmentRoutingInput["environmentById"],
+  from: EnvironmentId,
+  to: ScopedProjectRef,
+): boolean =>
+  Boolean(environmentById.get(from)?.serverConfig?.settings) &&
+  defaultRunIn(environmentById, to) === "container";
 
 function reportBaseLookupFailure(m: MessageResolver) {
   toastManager.add(
@@ -248,6 +280,18 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     needsLoadBalancing ? loadBalancingCandidates : [],
     loadBalancingSettings.loadBalancingWeights,
   );
+  const balancedProjectId = logicalProjectEnvironments.find(
+    (environment) => environment.environmentId === loadBalancing.environmentId,
+  )?.projectId;
+  const balancingPinsHost =
+    draftThread !== null &&
+    loadBalancing.environmentId !== null &&
+    balancedProjectId != null &&
+    pinsHostOnMove(
+      environmentById,
+      draftThread.environmentId,
+      scopeProjectRef(loadBalancing.environmentId, balancedProjectId),
+    );
   const mountedRoutingScope = useRef<object | null>(null);
   // oxlint-disable-next-line noli/no-unreasoned-state-sync -- invalidates send preparation when the draft or project scope closes
   useLayoutEffect(() => {
@@ -282,6 +326,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         current.input.draftId === draftId &&
         current.input.activeProjectKey === activeProjectKey &&
         current.input.selectedProvider === selectedProvider &&
+        current.input.inContainer === inContainer &&
         current.input.activeProviderInstanceId === activeProviderInstanceId &&
         // A local pick also switches to manual. Accept that only when staying on this machine.
         matchesDraftDuringBaseLookup(originalDraft, getDraftSession(draftId), !shouldBalance) &&
@@ -389,7 +434,16 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
           projectRef,
           environmentSelection: "auto",
           loadBalancedEnvironmentId: target.environmentId,
-          ...(moved ? carriedRunIn(inContainer) : {}),
+          ...(moved
+            ? carriedRunIn(
+                inContainer,
+                pinsHostOnMove(
+                  current.input.environmentById,
+                  originalDraft.environmentId,
+                  projectRef,
+                ),
+              )
+            : {}),
           ...workspace,
           branch,
           branchAutomatic: originalDraft.branchAutomatic || branch !== originalDraft.branch,
@@ -430,7 +484,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       projectRef,
       environmentSelection: "auto",
       loadBalancedEnvironmentId: target.environmentId,
-      ...(changesProject(draft, projectRef) ? carriedRunIn(inContainer) : {}),
+      ...(changesProject(draft, projectRef) ? carriedRunIn(inContainer, balancingPinsHost) : {}),
       ...(base === null ? {} : { branch: base }),
     });
     if (changesProject(draft, projectRef)) {
@@ -485,6 +539,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     getDraftSession,
     setDraftThreadContext,
     inContainer,
+    balancingPinsHost,
   ]);
   // A change in flight belongs to the draft and project it started on.
   const environmentChangeRef = useRef<{
@@ -596,10 +651,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         automatic: false,
         destination: {
           containersSupported: config?.environment.capabilities.containers === true,
-          defaultTarget: config
-            ? resolveProjectContainerPolicy(config.settings.containerPolicy, projectRef.projectId)
-                .defaultExecutionTarget
-            : "host",
+          defaultTarget: defaultRunIn(environmentById, projectRef),
         },
       });
     };
