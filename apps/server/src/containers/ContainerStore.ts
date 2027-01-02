@@ -430,6 +430,32 @@ export class ContainerStore extends Context.Service<
     ) => Effect.Effect<boolean>;
     /** Directly persists `force_delete = 1` even when `desired_state` is already `'deleted'`. */
     readonly markForceDelete: (threadId: ThreadId, updatedAt: string) => Effect.Effect<boolean>;
+    /** Clears `force_delete` and records `delete_blocked_reason` when post-stop volume drift occurs. */
+    readonly blockDeleteOnDrift: (
+      threadId: ThreadId,
+      reason: string,
+      updatedAt: string,
+    ) => Effect.Effect<void>;
+    /** O(1) indexed query returning only the single next due retention deadline (`thread_containers_purge_due`). */
+    readonly nextDueRetention: () => Effect.Effect<{
+      readonly threadId: ThreadId;
+      readonly purgeAfter: string;
+    } | null>;
+    /** Lists archived container rows parked with `retention_blocked_reason IS NOT NULL`. */
+    readonly listRetentionBlocked: () => Effect.Effect<
+      ReadonlyArray<{
+        readonly record: ContainerRecord;
+        readonly retentionBlockedReason: string;
+      }>
+    >;
+    /** Lists non-deleted archived container rows (`desired_state = 'absent'`) for retention policy updates. */
+    readonly listArchivedForRetention: () => Effect.Effect<
+      ReadonlyArray<{
+        readonly record: ContainerRecord;
+        readonly purgeAfter: string | null;
+        readonly retentionBlockedReason: string | null;
+      }>
+    >;
     readonly markWorktreeRemoved: (threadId: ThreadId, removedAt: string) => Effect.Effect<void>;
     /** Resets placeholder binding after an aborted launch without tombstoning desired_state. */
     readonly resetWorktreeBinding: (threadId: ThreadId, updatedAt: string) => Effect.Effect<void>;
@@ -1164,6 +1190,77 @@ const make = Effect.gen(function* () {
     return written.length > 0;
   });
 
+  const blockDeleteOnDrift = Effect.fn("ContainerStore.blockDeleteOnDrift")(function* (
+    threadId: ThreadId,
+    reason: string,
+    updatedAt: string,
+  ) {
+    yield* sql`
+      UPDATE thread_containers
+      SET force_delete = 0,
+          delete_blocked_reason = ${reason},
+          last_error = ${reason},
+          revision = revision + 1,
+          updated_at = ${updatedAt}
+      WHERE thread_id = ${threadId}
+        AND desired_state = 'deleted'
+        AND actual_state != 'deleted'
+    `.pipe(Effect.orDie);
+  });
+
+  const nextDueRetention = Effect.fn("ContainerStore.nextDueRetention")(function* () {
+    const rows = yield* sql<{
+      readonly thread_id: string;
+      readonly purge_after: string;
+    }>`
+      SELECT thread_id, purge_after
+      FROM thread_containers
+      WHERE purge_after IS NOT NULL
+        AND retention_blocked_reason IS NULL
+        AND actual_state != 'deleted'
+      ORDER BY purge_after ASC, thread_id ASC
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    const row = rows[0];
+    return row === undefined
+      ? null
+      : { threadId: row.thread_id as ThreadId, purgeAfter: row.purge_after };
+  });
+
+  const listRetentionBlocked = Effect.fn("ContainerStore.listRetentionBlocked")(function* () {
+    const rows = yield* sql<ThreadContainerRow>`
+      SELECT *
+      FROM thread_containers
+      WHERE execution_target = 'container'
+        AND retention_blocked_reason IS NOT NULL
+        AND actual_state != 'deleted'
+      ORDER BY updated_at DESC
+    `.pipe(Effect.orDie);
+    return rows.flatMap((row) =>
+      row.retention_blocked_reason === null || row.retention_blocked_reason === undefined
+        ? []
+        : [{ record: decodeRecord(row), retentionBlockedReason: row.retention_blocked_reason }],
+    );
+  });
+
+  const listArchivedForRetention = Effect.fn("ContainerStore.listArchivedForRetention")(
+    function* () {
+      const rows = yield* sql<ThreadContainerRow>`
+      SELECT *
+      FROM thread_containers
+      WHERE execution_target = 'container'
+        AND desired_state = 'absent'
+        AND actual_state != 'deleted'
+      ORDER BY updated_at ASC
+    `.pipe(Effect.orDie);
+      return rows.map((row) => ({
+        record: decodeRecord(row),
+        purgeAfter: row.purge_after ?? null,
+        retentionBlockedReason: row.retention_blocked_reason ?? null,
+      }));
+    },
+  );
+
   const resetWorktreeBinding = Effect.fn("ContainerStore.resetWorktreeBinding")(function* (
     threadId: ThreadId,
     updatedAt: string,
@@ -1524,7 +1621,7 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.orDie);
   });
 
-  // F5: never prune rows whose worktree has not yet been confirmed removed.
+  // F5: never prune bind-worktree rows whose worktree has not yet been confirmed removed.
   const pruneOldDeleted = Effect.fn("ContainerStore.pruneOldDeleted")(function* (
     cutoffIso: string,
   ) {
@@ -1532,7 +1629,7 @@ const make = Effect.gen(function* () {
       DELETE FROM thread_containers
       WHERE actual_state = 'deleted'
         AND desired_state = 'deleted'
-        AND worktree_removed_at IS NOT NULL
+        AND (worktree_path IS NULL OR worktree_removed_at IS NOT NULL)
         AND updated_at < ${cutoffIso}
     `;
     yield* sql`
@@ -2145,6 +2242,10 @@ const make = Effect.gen(function* () {
     upsert,
     setDesiredState,
     markForceDelete,
+    blockDeleteOnDrift,
+    nextDueRetention,
+    listRetentionBlocked,
+    listArchivedForRetention,
     markWorktreeRemoved,
     resetWorktreeBinding,
     updateState,
@@ -2208,6 +2309,14 @@ export const layerEmpty = Layer.succeed(
     upsert: Effect.fn("ContainerStore.upsert")(() => Effect.succeed(true)),
     setDesiredState: Effect.fn("ContainerStore.setDesiredState")(() => Effect.succeed(false)),
     markForceDelete: Effect.fn("ContainerStore.markForceDelete")(() => Effect.succeed(false)),
+    blockDeleteOnDrift: Effect.fn("ContainerStore.blockDeleteOnDrift")(() => Effect.void),
+    nextDueRetention: Effect.fn("ContainerStore.nextDueRetention")(() => Effect.succeed(null)),
+    listRetentionBlocked: Effect.fn("ContainerStore.listRetentionBlocked")(() =>
+      Effect.succeed([]),
+    ),
+    listArchivedForRetention: Effect.fn("ContainerStore.listArchivedForRetention")(() =>
+      Effect.succeed([]),
+    ),
     markWorktreeRemoved: Effect.fn("ContainerStore.markWorktreeRemoved")(() => Effect.void),
     resetWorktreeBinding: Effect.fn("ContainerStore.resetWorktreeBinding")(() => Effect.void),
     updateState: Effect.fn("ContainerStore.updateState")(() => Effect.void),

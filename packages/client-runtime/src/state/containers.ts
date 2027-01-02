@@ -207,6 +207,26 @@ export function applyContainerStateEvent(
     omitted: event.omitted ?? previous.omitted,
     pendingRestart: event.pendingRestart ?? previous.pendingRestart,
     hostFork: event.hostFork !== undefined ? event.hostFork : previous.hostFork,
+    ...(event.workspaceVolume !== undefined
+      ? { workspaceVolume: event.workspaceVolume }
+      : previous.workspaceVolume !== undefined
+        ? { workspaceVolume: previous.workspaceVolume }
+        : {}),
+    ...(event.workspaceSeededAt !== undefined
+      ? { workspaceSeededAt: event.workspaceSeededAt }
+      : previous.workspaceSeededAt !== undefined
+        ? { workspaceSeededAt: previous.workspaceSeededAt }
+        : {}),
+    ...(event.purgeAfter !== undefined
+      ? { purgeAfter: event.purgeAfter }
+      : previous.purgeAfter !== undefined
+        ? { purgeAfter: previous.purgeAfter }
+        : {}),
+    ...(event.retentionBlockedReason !== undefined
+      ? { retentionBlockedReason: event.retentionBlockedReason }
+      : previous.retentionBlockedReason !== undefined
+        ? { retentionBlockedReason: previous.retentionBlockedReason }
+        : {}),
   };
 }
 

@@ -3492,7 +3492,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           if (choice.action === "cancel") return;
           confirmedByContainerDialog = true;
           bulkForceContainerDelete = choice.forceContainerDelete;
-          bulkContainerConfirmations = choice.forceContainerDelete ? choice.confirmations : null;
+          bulkContainerConfirmations = choice.confirmations ?? null;
+        } else {
+          bulkContainerConfirmations = initialPreview.confirmations;
         }
       }
 
@@ -3531,9 +3533,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           const thread = threadByKeyRef.current.get(threadKey);
           if (!thread) return null;
           const isContainerThread = isBulkContainerAffected(thread);
-          const confirmation = bulkForceContainerDelete
-            ? bulkContainerConfirmations?.get(previewKeyForThread(thread.environmentId, thread.id))
-            : undefined;
+          const confirmation = bulkContainerConfirmations?.get(
+            previewKeyForThread(thread.environmentId, thread.id),
+          );
           const result = await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
             deletedThreadKeys,
             ...(isContainerThread

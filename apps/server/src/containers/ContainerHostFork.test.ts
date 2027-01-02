@@ -73,6 +73,12 @@ const makeFixture = (
     /** Changes on top of the usual ones; null removes a file. */
     readonly commit?: Commit;
     readonly commands?: ReadonlyArray<string>;
+    readonly volumeDisclosure?: {
+      readonly uncommittedFiles?: number | null;
+      readonly ignoredFiles?: number | null;
+      readonly stashes?: number | null;
+      readonly privateTags?: number | null;
+    };
   } = {},
 ) =>
   Effect.acquireRelease(
@@ -162,7 +168,20 @@ const makeFixture = (
               baseCommit: base,
               projectCommands: options.commands ?? ["cd . && bash ./scripts/setup.sh --fast"],
             }),
-          importCommits: () => Effect.succeed({ commitSha: tip, uncommittedFiles: 2 }),
+          importCommits: () =>
+            Effect.succeed({
+              commitSha: tip,
+              uncommittedFiles: options.volumeDisclosure?.uncommittedFiles ?? 2,
+              ...(options.volumeDisclosure?.ignoredFiles !== undefined
+                ? { ignoredFiles: options.volumeDisclosure.ignoredFiles }
+                : {}),
+              ...(options.volumeDisclosure?.stashes !== undefined
+                ? { stashes: options.volumeDisclosure.stashes }
+                : {}),
+              ...(options.volumeDisclosure?.privateTags !== undefined
+                ? { privateTags: options.volumeDisclosure.privateTags }
+                : {}),
+            }),
           hasNewerCommits: () => Effect.sync(() => state.newerCommits),
           isBusy: () => Effect.sync(() => state.busy),
           createHostThread: (input) =>
@@ -733,3 +752,26 @@ it("names the files commands and links reach, and nothing outside the repository
   expect(symlinkTargetReversesNamedSegment("d/../payload.json")).toBe(true);
   expect(symlinkTargetReversesNamedSegment("../../shared/payload.json")).toBe(false);
 });
+
+it.effect(
+  "discloses uncommitted, ignored, stash, and private tag counts on volume-mode host fork review",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        volumeDisclosure: {
+          uncommittedFiles: 3,
+          ignoredFiles: 5,
+          stashes: 1,
+          privateTags: 2,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const { review, worktree } = yield* fork(fixture);
+        expect(review.uncommittedFiles).toBe(3);
+        expect(review.ignoredFiles).toBe(5);
+        expect(review.stashes).toBe(1);
+        expect(review.privateTags).toBe(2);
+        expect(fixture.files(worktree)).toEqual(["app.ts", "data.json"]);
+      }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+    }).pipe(Effect.scoped),
+);

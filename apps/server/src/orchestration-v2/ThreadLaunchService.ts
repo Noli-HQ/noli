@@ -925,6 +925,21 @@ const make = Effect.gen(function* () {
         .getThreadShell(threadId)
         .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       isContainerTarget = committedShell?.executionTarget === "container";
+      const existingContainerRow =
+        isContainerTarget && Option.isSome(containerStore)
+          ? yield* containerStore.value.get(threadId)
+          : null;
+      const resolvedContainerWorkspaceMode = isContainerTarget
+        ? (existingContainerRow?.workspaceMode ??
+          resolveProjectContainerPolicy(
+            (yield* serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+            )).containerPolicy,
+            input.projectId,
+          ).workspaceMode)
+        : "bind_worktree";
+      const isVolumeWorkspaceMode =
+        isContainerTarget && resolvedContainerWorkspaceMode === "volume";
       let containerBranchSettled = false;
 
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
@@ -1077,139 +1092,180 @@ const make = Effect.gen(function* () {
           }
         }
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
-        // Set when a repository the project only contains could not get its worktree.
-        let leftOutDetail: string | undefined;
-        let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
-        const progress: GitVcsDriver.CreateWorktreeProgress = {
-          onWorktreeClaimed: (path) =>
-            Effect.sync(() => {
-              createdWorktreePath = path;
-              // A task folder has already claimed the name its repositories share.
-              createdBranch ??= branch;
-            }),
-          onCheckoutProgress: (progress) =>
-            setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
-          onSubmodulesStarted: () =>
-            setupTracker
-              .stageStatus(threadId, "checkout", "done")
-              .pipe(Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running"))),
-          onSubmodulesDisabled: ({ source }) =>
-            setupTracker.stageStatus(threadId, "submodules", "skipped", `disabled in ${source}`),
-          onSubmoduleLine: (line) => {
-            // Paths may contain quotes; git closes the path with "': ".
-            const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
-            if (submodulePath !== undefined) {
-              return setupTracker.stage(threadId, "submodules", { detail: submodulePath });
-            }
-            if (parseGitCloneProgressLine(line) === null) return Effect.void;
-            // Git redraws on every percent; hold the websocket to one update a second.
-            return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-              if (now - submoduleProgressReportedAt < 1000) return Effect.void;
-              submoduleProgressReportedAt = now;
-              return setupTracker.stage(threadId, "submodules", {
-                detail: line.trim().replace(/\s+/g, " "),
-              });
-            });
-          },
-          onSubmodulesFinished: ({ ok, detail }) =>
-            setupTracker.stageStatus(
+        if (isVolumeWorkspaceMode) {
+          yield* Scope.close(checkoutScope, Exit.void);
+          yield* setupTracker.markUncancellable(threadId);
+          if (Option.isNone(containerReconciler)) {
+            return yield* mapError(
+              input,
+              "provision-worktree",
               threadId,
-              "submodules",
-              ok ? "done" : "warning",
-              ok ? undefined : (detail ?? "submodule checkout failed"),
+            )(
+              new ContainerConfinementError({
+                code: "container_tainted",
+                reason:
+                  "Container reconciler is unavailable; cannot seed Inside Docker volume workspace.",
+              }),
+            );
+          }
+          yield* containerReconciler.value
+            .registerVolumeThread({
+              threadId,
+              projectId: input.projectId,
+              projectRootPath: project.workspaceRoot,
+              baseRef: startRef,
+              threadBranch: branch,
+            })
+            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          worktreePath = null;
+          yield* setupTracker.update(threadId, (snapshot) => ({
+            ...snapshot,
+            worktreePath: null,
+            branch,
+            stages: snapshot.stages.map((stage) =>
+              stage.id === "submodules" && stage.status === "pending"
+                ? { ...stage, status: "skipped", detail: "none" }
+                : stage,
             ),
-        };
-        const worktree =
-          taskPlan === null
-            ? (yield* git
-                .createWorktree(
-                  {
-                    cwd: project.workspaceRoot,
-                    refName: startRef,
-                    newRefName: branch!,
-                    baseRefName,
-                    path: null,
-                  },
-                  {
-                    progress,
-                    preparedCheckout,
-                    ...(isContainerTarget ? { confined: true, submodules: "none" as const } : {}),
-                  },
-                )
-                .pipe(
-                  Effect.catchIf(
-                    (error) => error.reason === "ref_not_found",
-                    (cause) =>
-                      Effect.fail(
-                        new ThreadLaunchBaseRefError({
-                          projectId: project.id,
-                          projectTitle: project.title,
-                          workspaceRoot: project.workspaceRoot,
-                          baseRef: requestedBaseRef,
-                          cause,
-                        }),
-                      ),
-                  ),
-                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                )).worktree
-            : yield* taskFolders
-                .create({
-                  plan: taskPlan,
-                  branch: branch!,
-                  projectStart: { refName: startRef, baseRefName },
-                  baseBranch: input.workspaceStrategy.baseRef,
-                  startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
-                  projectCommands: projectCommandsNow,
-                  projectProgress: progress,
-                  onClaimed: (taskFolder, claimedBranch) =>
-                    Effect.sync(() => {
-                      createdTaskFolder = taskFolder.root;
-                      createdWorktreePath = taskFolder.projectPath;
-                      createdBranch = claimedBranch;
+          }));
+          yield* setupTracker.stageStatus(threadId, "checkout", "done");
+        } else {
+          // Set when a repository the project only contains could not get its worktree.
+          let leftOutDetail: string | undefined;
+          let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
+          const progress: GitVcsDriver.CreateWorktreeProgress = {
+            onWorktreeClaimed: (path) =>
+              Effect.sync(() => {
+                createdWorktreePath = path;
+                // A task folder has already claimed the name its repositories share.
+                createdBranch ??= branch;
+              }),
+            onCheckoutProgress: (progress) =>
+              setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
+            onSubmodulesStarted: () =>
+              setupTracker
+                .stageStatus(threadId, "checkout", "done")
+                .pipe(Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running"))),
+            onSubmodulesDisabled: ({ source }) =>
+              setupTracker.stageStatus(threadId, "submodules", "skipped", `disabled in ${source}`),
+            onSubmoduleLine: (line) => {
+              // Paths may contain quotes; git closes the path with "': ".
+              const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
+              if (submodulePath !== undefined) {
+                return setupTracker.stage(threadId, "submodules", { detail: submodulePath });
+              }
+              if (parseGitCloneProgressLine(line) === null) return Effect.void;
+              // Git redraws on every percent; hold the websocket to one update a second.
+              return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+                if (now - submoduleProgressReportedAt < 1000) return Effect.void;
+                submoduleProgressReportedAt = now;
+                return setupTracker.stage(threadId, "submodules", {
+                  detail: line.trim().replace(/\s+/g, " "),
+                });
+              });
+            },
+            onSubmodulesFinished: ({ ok, detail }) =>
+              setupTracker.stageStatus(
+                threadId,
+                "submodules",
+                ok ? "done" : "warning",
+                ok ? undefined : (detail ?? "submodule checkout failed"),
+              ),
+          };
+          const worktree =
+            taskPlan === null
+              ? (yield* git
+                  .createWorktree(
+                    {
+                      cwd: project.workspaceRoot,
+                      refName: startRef,
+                      newRefName: branch!,
+                      baseRefName,
+                      path: null,
+                    },
+                    {
+                      progress,
+                      preparedCheckout,
+                      ...(isContainerTarget ? { confined: true, submodules: "none" as const } : {}),
+                    },
+                  )
+                  .pipe(
+                    Effect.catchIf(
+                      (error) => error.reason === "ref_not_found",
+                      (cause) =>
+                        Effect.fail(
+                          new ThreadLaunchBaseRefError({
+                            projectId: project.id,
+                            projectTitle: project.title,
+                            workspaceRoot: project.workspaceRoot,
+                            baseRef: requestedBaseRef,
+                            cause,
+                          }),
+                        ),
+                    ),
+                    Effect.mapError(mapError(input, "provision-worktree", threadId)),
+                  )).worktree
+              : yield* taskFolders
+                  .create({
+                    plan: taskPlan,
+                    branch: branch!,
+                    projectStart: { refName: startRef, baseRefName },
+                    baseBranch: input.workspaceStrategy.baseRef,
+                    startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                    projectCommands: projectCommandsNow,
+                    projectProgress: progress,
+                    onClaimed: (taskFolder, claimedBranch) =>
+                      Effect.sync(() => {
+                        createdTaskFolder = taskFolder.root;
+                        createdWorktreePath = taskFolder.projectPath;
+                        createdBranch = claimedBranch;
+                      }),
+                    onRepository: ({ name, done, total }) =>
+                      setupTracker.stage(threadId, "checkout", {
+                        detail: `${name} (${done} of ${total})`,
+                      }),
+                  })
+                  .pipe(
+                    Effect.map((created) => {
+                      // A repository added later can check out a branch the user already had.
+                      launchRepositories = new Set([
+                        created.taskFolder.projectRoot,
+                        ...created.taskFolder.repositories.map((entry) => entry.repositoryPath),
+                      ]);
+                      leftOutDetail = TaskFolders.leftOutRepositoriesDetail(
+                        created.skippedRepositories,
+                      );
+                      if (created.existingBranchIn?.size) {
+                        launchRepositories = launchRepositories.difference(
+                          created.existingBranchIn,
+                        );
+                      }
+                      return {
+                        path: created.taskFolder.projectPath,
+                        refName: created.branch,
+                      };
                     }),
-                  onRepository: ({ name, done, total }) =>
-                    setupTracker.stage(threadId, "checkout", {
-                      detail: `${name} (${done} of ${total})`,
-                    }),
-                })
-                .pipe(
-                  Effect.map((created) => {
-                    // A repository added later can check out a branch the user already had.
-                    launchRepositories = new Set([
-                      created.taskFolder.projectRoot,
-                      ...created.taskFolder.repositories.map((entry) => entry.repositoryPath),
-                    ]);
-                    leftOutDetail = TaskFolders.leftOutRepositoriesDetail(
-                      created.skippedRepositories,
-                    );
-                    if (created.existingBranchIn?.size) {
-                      launchRepositories = launchRepositories.difference(created.existingBranchIn);
-                    }
-                    return {
-                      path: created.taskFolder.projectPath,
-                      refName: created.branch,
-                    };
-                  }),
-                  Effect.mapError(mapError(input, "provision-worktree", threadId)),
-                );
-        yield* Scope.close(checkoutScope, Exit.void);
-        worktreePath = worktree.path;
-        branch = worktree.refName;
-        createdWorktreePath = worktreePath;
-        createdBranch = branch;
-        yield* setupTracker.update(threadId, (snapshot) => ({
-          ...snapshot,
-          worktreePath,
-          branch,
-          stages: snapshot.stages.map((stage) =>
-            stage.id === "submodules" && stage.status === "pending"
-              ? { ...stage, status: "skipped", detail: "none" }
-              : stage,
-          ),
-        }));
-        yield* leftOutDetail === undefined
-          ? setupTracker.stageStatus(threadId, "checkout", "done")
-          : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
+                    Effect.mapError(mapError(input, "provision-worktree", threadId)),
+                  );
+          yield* Scope.close(checkoutScope, Exit.void);
+          worktreePath = worktree.path;
+          branch = worktree.refName;
+          createdWorktreePath = worktreePath;
+          createdBranch = branch;
+          yield* setupTracker.update(threadId, (snapshot) => ({
+            ...snapshot,
+            worktreePath,
+            branch,
+            stages: snapshot.stages.map((stage) =>
+              stage.id === "submodules" && stage.status === "pending"
+                ? { ...stage, status: "skipped", detail: "none" }
+                : stage,
+            ),
+          }));
+          yield* leftOutDetail === undefined
+            ? setupTracker.stageStatus(threadId, "checkout", "done")
+            : setupTracker.stageStatus(threadId, "checkout", "warning", leftOutDetail);
+        }
       }
 
       // Server Addendum #4: for container threads, markUncancellable -> bindWorktree (arming
@@ -2279,17 +2335,29 @@ const make = Effect.gen(function* () {
         }
       }
 
-      // Fork preparation before the full projection read; it is only part of the reply.
-      // An empty launch has no run to resume: its retry prepares the worktree again while
-      // the thread has none, OR heals a missing container binding even when worktreePath !== null
-      // (Server Addendum #4 & UI Addendum #1).
+      // Empty launches have no run to resume: retries re-prepare missing worktrees or container
+      // bindings; volume-mode threads permanently keep worktreePath=null and check workspaceSeededAt.
+      const existingContainerForResume =
+        committedThread.executionTarget === "container" && Option.isSome(containerStore)
+          ? yield* containerStore.value.get(threadId)
+          : null;
+      const existingContainerMetaForResume =
+        existingContainerForResume?.workspaceMode === "volume" && Option.isSome(containerStore)
+          ? yield* containerStore.value.getRuntimeMeta(threadId)
+          : null;
+      const isSeededVolumeContainer =
+        existingContainerForResume?.workspaceMode === "volume" &&
+        existingContainerMetaForResume?.workspaceSeededAt !== null &&
+        existingContainerMetaForResume?.workspaceSeededAt !== undefined;
       const missingContainerBinding =
         committedThread.executionTarget === "container" &&
+        existingContainerForResume?.workspaceMode !== "volume" &&
         committedThread.worktreePath !== null &&
         Option.isSome(containerStore) &&
-        ((yield* containerStore.value.get(threadId))?.worktreePath ?? null) === null;
+        (existingContainerForResume?.worktreePath ?? null) === null;
       const resumesEmptyWorktree =
         runId === null &&
+        !isSeededVolumeContainer &&
         ((Option.isSome(launchReceipt) &&
           workspaceStrategy.type === "worktree" &&
           committedThread.worktreePath === null) ||
@@ -2297,12 +2365,24 @@ const make = Effect.gen(function* () {
       const shouldSchedule = runId !== null || Option.isNone(launchReceipt) || resumesEmptyWorktree;
       if (shouldSchedule && (yield* reservePreparation(input.commandId))) {
         yield* Effect.gen(function* () {
-          // An overlapping retry may have bound a worktree and released the reservation
-          // since `committedThread` was read; only a read under the reservation is current.
+          // An overlapping retry may have bound a worktree (or seeded a volume) and released the
+          // reservation since `committedThread` was read; only a read under the reservation is current.
           if (resumesEmptyWorktree) {
             const latest = yield* threads
               .getThreadShell(threadId)
               .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+            if (latest?.executionTarget === "container" && Option.isSome(containerStore)) {
+              const latestContainer = yield* containerStore.value.get(threadId);
+              if (latestContainer?.workspaceMode === "volume") {
+                const latestMeta = yield* containerStore.value.getRuntimeMeta(threadId);
+                if (
+                  latestMeta?.workspaceSeededAt !== null &&
+                  latestMeta?.workspaceSeededAt !== undefined
+                ) {
+                  return yield* releasePreparation(input.commandId);
+                }
+              }
+            }
             if (latest?.worktreePath !== null) {
               const stillMissingBinding =
                 latest?.executionTarget === "container" &&

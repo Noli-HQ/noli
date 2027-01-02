@@ -775,5 +775,30 @@
     "file": "apps/server/src/provider/ProviderInstanceRegistry.ts",
     "symbol": "antigravityContainerQualified",
     "purpose": "Report Antigravity as supported in containers only on a Google sign-in with recorded gateway operations"
+  },
+  {
+    "file": "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+    "symbol": "judges, ForgeAgentReach",
+    "purpose": "Let the lazy text generation judge for Auto effort (off when omitted), and add the forge reach to its sessions"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
+    "symbol": "registerVolumeThread",
+    "purpose": "Seed Inside Docker volume-mode threads without creating a Host worktree"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "symbol": "hasVolumeModeContainer, expectedContentDigest",
+    "purpose": "Require server-issued delete confirmation tokens and forward content digests for volume-mode thread deletion"
+  },
+  {
+    "file": "apps/server/src/project/ProjectService.ts",
+    "symbol": "projectHasVolumeContainer, expectedContentDigest",
+    "purpose": "Require server-issued delete confirmation tokens and forward content digests for project deletion containing volume-mode threads"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/EffectWorker.ts",
+    "symbol": "expectedContentDigest",
+    "purpose": "Forward confirmed content digest to ContainerReconciler.deleteThread for post-stop drift verification"
   }
 ]

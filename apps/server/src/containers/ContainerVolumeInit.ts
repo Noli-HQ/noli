@@ -2,7 +2,11 @@
 import * as NodeCrypto from "node:crypto";
 
 import type { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
-import { ContainerEngineUnavailable, ContainerOperationError } from "@noli/contracts/containers";
+import {
+  ContainerEngineUnavailable,
+  ContainerOperationError,
+  type ContainerWorkspaceMode,
+} from "@noli/contracts/containers";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -53,11 +57,14 @@ export interface VolumeInitHooks {
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 /**
- * Unconditional root stub normalization script (Server v2 §5.2): runs in the pinned base image
- * with no `/workspace`, granted folders, network, or `git`, replacing symlink/wrong-type stubs.
+ * Unconditional root stub normalization script (Server v2 §5.2 & Addendum §3): runs in the pinned
+ * base image with no Host `/workspace` bind, granted folders, network, or `git`, replacing
+ * symlink/wrong-type stubs (including Fast Mode's `/workspace/.git` stub on `workspace_volume`).
  */
 export function buildRootVolumeInitScript(input: {
   readonly needsRecursiveChown: boolean;
+  readonly hasWorkspaceVolume?: boolean | undefined;
+  readonly chownWorkspaceRecursive?: boolean | undefined;
 }): string {
   const lines: Array<string> = [
     "set -eu",
@@ -71,6 +78,21 @@ export function buildRootVolumeInitScript(input: {
     "done",
     "mkdir -p -- /noli/gitdir/objects/info /noli/gitdir/refs/heads /noli/gitdir/refs/tags",
   ];
+
+  if (input.hasWorkspaceVolume === true) {
+    // Addendum §3: unconditionally normalize Fast Mode's `/workspace/.git` bind-mount stub before
+    // every container create so a container-planted symlink or directory can never intercept it.
+    lines.push(
+      "if [ -L /noli/workspace-vol/.git ] || [ -d /noli/workspace-vol/.git ] || { [ -e /noli/workspace-vol/.git ] && [ ! -f /noli/workspace-vol/.git ]; }; then",
+      "  rm -rf -- /noli/workspace-vol/.git",
+      "fi",
+      "if [ ! -e /noli/workspace-vol/.git ]; then : > /noli/workspace-vol/.git; fi",
+      'chown -h "$NOLI_UID:$NOLI_GID" /noli/workspace-vol /noli/workspace-vol/.git',
+    );
+    if (input.chownWorkspaceRecursive === true) {
+      lines.push('chown -hR "$NOLI_UID:$NOLI_GID" /noli/workspace-vol');
+    }
+  }
 
   // Unconditionally normalize every overlay target stub inside dedicated harness volumes.
   for (const target of CONTAINER_OVERLAY_TARGETS) {
@@ -271,7 +293,7 @@ export function buildHarnessGitSeedScript(input: {
   return lines.join("\n");
 }
 
-const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphemeralInitContainer")(
+export const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphemeralInitContainer")(
   function* (input: {
     readonly conn: DockerEngine.DockerConnection;
     readonly threadId: ThreadId;
@@ -428,9 +450,8 @@ const runEphemeralInitContainer = Effect.fn("ContainerVolumeInit.runEphemeralIni
 );
 
 /**
- * Ensures all 5 thread volumes (`home`, `claude`, `codex`, `opencode`, `gitdir`) exist, runs
- * unconditional pinned-image root stub normalization, optionally runs M1 `.claude` migration as
- * harness user, and seeds the private gitdir once as the harness user (never root!).
+ * Ensures thread volumes exist, normalizes root mountpoint stubs in the pinned image, and seeds
+ * bind-worktree gitdirs as harness user (`ContainerWorkspaceSeed` owns volume-mode seeding).
  */
 export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThreadVolumes")(
   function* (input: {
@@ -439,12 +460,14 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     readonly projectId: ProjectId;
     /** Always Noli's pinned image (never the user's `image` override). */
     readonly pinnedImage: string;
+    readonly workspaceMode?: ContainerWorkspaceMode | undefined;
+    readonly workspaceVolume?: string | null | undefined;
     readonly homeVolume: string;
     readonly claudeVolume: string;
     readonly codexVolume: string;
     readonly opencodeVolume: string;
     readonly gitdirVolume: string;
-    readonly hostObjectsDir: string;
+    readonly hostObjectsDir: string | null;
     readonly passwdPath: string;
     readonly groupPath: string;
     readonly baseCommit: string;
@@ -455,18 +478,30 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     readonly gitdirSeededAt: string | null;
     readonly hooks: VolumeInitHooks;
   }) {
-    const volumeSpecs = [
+    const workspaceMode: ContainerWorkspaceMode = input.workspaceMode ?? "bind_worktree";
+    const isVolumeMode = workspaceMode === "volume";
+    if (isVolumeMode && (!input.workspaceVolume || input.workspaceVolume.trim().length === 0)) {
+      return yield* new ContainerOperationError({
+        operation: "prepareThreadVolumes",
+        detail: `Volume workspace mode requires a named workspaceVolume for thread ${input.threadId}.`,
+      });
+    }
+    const volumeSpecs: ReadonlyArray<readonly [string, string]> = [
       [input.homeVolume, "home"],
       [input.claudeVolume, "claude"],
       [input.codexVolume, "codex"],
       [input.opencodeVolume, "opencode"],
       [input.gitdirVolume, "gitdir"],
-    ] as const;
+      ...(isVolumeMode && input.workspaceVolume
+        ? [[input.workspaceVolume, "workspace"] as const]
+        : []),
+    ];
 
     let createdHomeFresh = false;
     let createdClaudeFresh = false;
     let createdOpencodeFresh = false;
     let createdGitdirFresh = false;
+    let createdWorkspaceFresh = false;
     let homeExistedBefore = false;
 
     for (const [name, role] of volumeSpecs) {
@@ -510,6 +545,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       if (role === "claude") createdClaudeFresh = true;
       if (role === "opencode") createdOpencodeFresh = true;
       if (role === "gitdir") createdGitdirFresh = true;
+      if (role === "workspace") createdWorkspaceFresh = true;
     }
 
     const needsRecursiveChown =
@@ -519,7 +555,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       createdOpencodeFresh ||
       createdGitdirFresh;
 
-    // 1. Unconditional root stub normalization in pinned image (NO skip condition, NO /workspace, NO git).
+    // 1. Unconditional root stub normalization in pinned image (NO skip condition, NO Host binds, NO git).
     yield* runEphemeralInitContainer({
       conn: input.conn,
       threadId: input.threadId,
@@ -527,7 +563,11 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       pinnedImage: input.pinnedImage,
       user: "0:0",
       env: [`NOLI_UID=${input.identity.uid}`, `NOLI_GID=${input.identity.gid}`],
-      script: buildRootVolumeInitScript({ needsRecursiveChown }),
+      script: buildRootVolumeInitScript({
+        needsRecursiveChown,
+        hasWorkspaceVolume: isVolumeMode,
+        chownWorkspaceRecursive: createdWorkspaceFresh,
+      }),
       capAdd: ["CHOWN", "FOWNER", "DAC_OVERRIDE"],
       mounts: [
         {
@@ -560,6 +600,16 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
           Target: "/noli/gitdir",
           VolumeOptions: { NoCopy: true },
         },
+        ...(isVolumeMode && input.workspaceVolume
+          ? [
+              {
+                Type: "volume",
+                Source: input.workspaceVolume,
+                Target: "/noli/workspace-vol",
+                VolumeOptions: { NoCopy: true },
+              },
+            ]
+          : []),
       ],
       hooks: input.hooks,
     });
@@ -646,9 +696,16 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
       });
     }
 
-    // 4. One-time Git seeding as harness user (re-runs if a missing gitdir volume was recreated).
+    // 4. One-time Git seeding as harness user (bind_worktree mode only; volume mode is seeded
+    // self-contained by ContainerWorkspaceSeed with zero Host /noli/git-objects alternates).
     let nextGitdirSeededAt = input.gitdirSeededAt;
-    if (nextGitdirSeededAt === null || createdGitdirFresh) {
+    if (!isVolumeMode && (nextGitdirSeededAt === null || createdGitdirFresh)) {
+      if (input.hostObjectsDir === null) {
+        return yield* new ContainerOperationError({
+          operation: "git-seed",
+          detail: "Bind-worktree git seeding requires hostObjectsDir.",
+        });
+      }
       yield* runEphemeralInitContainer({
         conn: input.conn,
         threadId: input.threadId,

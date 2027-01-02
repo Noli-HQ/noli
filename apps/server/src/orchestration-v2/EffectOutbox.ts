@@ -165,6 +165,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("container.cleanup"),
     force: Schema.Boolean,
     desiredRevision: Schema.optional(NonNegativeInt),
+    expectedContentDigest: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("attachment.cleanup"),

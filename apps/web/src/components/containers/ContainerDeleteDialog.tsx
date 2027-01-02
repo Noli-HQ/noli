@@ -16,6 +16,7 @@ import { hostEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useEnvironmentQuery } from "../../state/query";
 import { readEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { Fact, Facts } from "../chat/DockerApproval";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -32,6 +33,8 @@ import {
   type ContainerDeleteDialogRequest,
 } from "./containerDeleteDialogStore";
 import {
+  entryHasPreservationData,
+  hasNonCommitVolumeData,
   needsContainerDeleteDialog,
   resolveContainerDeleteDialogMode,
   waitForContainerOpSettlement,
@@ -51,37 +54,77 @@ function formatEntryDataLabel(
   entry: ContainerDeleteEntrySummary,
   gt: ReturnType<typeof useGT>,
 ): string {
-  if (entry.unimportedCommits > 0 && entry.uncommittedFilesInVolume > 0) {
-    return gt`${plural(
-      { commits: entry.unimportedCommits },
-      {
-        one: part`${{ commits: entry.unimportedCommits }} commit`,
-        other: part`${{ commits: entry.unimportedCommits }} commits`,
-      },
-    )}, ${plural(
-      { files: entry.uncommittedFilesInVolume },
-      {
-        one: part`${{ files: entry.uncommittedFilesInVolume }} file`,
-        other: part`${{ files: entry.uncommittedFilesInVolume }} files`,
-      },
-    )}`;
-  }
+  const parts: Array<string> = [];
   if (entry.unimportedCommits > 0) {
-    return gt`${plural(
-      { count: entry.unimportedCommits },
-      {
-        one: part`${{ count: entry.unimportedCommits }} commit`,
-        other: part`${{ count: entry.unimportedCommits }} commits`,
-      },
-    )}`;
+    parts.push(
+      gt`${plural(
+        { count: entry.unimportedCommits },
+        {
+          one: part`${{ count: entry.unimportedCommits }} commit`,
+          other: part`${{ count: entry.unimportedCommits }} commits`,
+        },
+      )}`,
+    );
   }
-  return gt`${plural(
-    { count: entry.uncommittedFilesInVolume },
-    {
-      one: part`${{ count: entry.uncommittedFilesInVolume }} uncommitted file`,
-      other: part`${{ count: entry.uncommittedFilesInVolume }} uncommitted files`,
-    },
-  )}`;
+  if (entry.uncommittedFilesInVolume > 0) {
+    parts.push(
+      gt`${plural(
+        { count: entry.uncommittedFilesInVolume },
+        {
+          one: part`${{ count: entry.uncommittedFilesInVolume }} uncommitted file`,
+          other: part`${{ count: entry.uncommittedFilesInVolume }} uncommitted files`,
+        },
+      )}`,
+    );
+  }
+  if (entry.ignoredFilesInVolume > 0) {
+    parts.push(
+      gt`${plural(
+        { count: entry.ignoredFilesInVolume },
+        {
+          one: part`${{ count: entry.ignoredFilesInVolume }} ignored file`,
+          other: part`${{ count: entry.ignoredFilesInVolume }} ignored files`,
+        },
+      )}`,
+    );
+  }
+  if (entry.stashCount > 0) {
+    parts.push(
+      gt`${plural(
+        { count: entry.stashCount },
+        {
+          one: part`${{ count: entry.stashCount }} stash`,
+          other: part`${{ count: entry.stashCount }} stashes`,
+        },
+      )}`,
+    );
+  }
+  if (entry.tagCount > 0) {
+    parts.push(
+      gt`${plural(
+        { count: entry.tagCount },
+        {
+          one: part`${{ count: entry.tagCount }} private tag`,
+          other: part`${{ count: entry.tagCount }} private tags`,
+        },
+      )}`,
+    );
+  }
+  if (entry.unresolvedRefCount > 0) {
+    parts.push(
+      gt`${plural(
+        { count: entry.unresolvedRefCount },
+        {
+          one: part`${{ count: entry.unresolvedRefCount }} private ref`,
+          other: part`${{ count: entry.unresolvedRefCount }} private refs`,
+        },
+      )}`,
+    );
+  }
+  if (entry.hasConflicts) {
+    parts.push(gt`conflicts`);
+  }
+  return parts.join(", ");
 }
 
 /**
@@ -236,7 +279,11 @@ export function ContainerDeleteDialog({
     }
 
     if (!needsContainerDeleteDialog(refreshed)) {
-      finishContainerDelete(requestId, { action: "delete", forceContainerDelete: false });
+      finishContainerDelete(requestId, {
+        action: "delete",
+        forceContainerDelete: false,
+        confirmations: refreshed.confirmations,
+      });
       return;
     }
 
@@ -264,11 +311,10 @@ export function ContainerDeleteDialog({
 
   const primaryMachineLabel = state.entries[0]?.machineLabel ?? unavailableMachineText;
 
-  const affectedWithData = state.entries.filter(
-    (entry) =>
-      entry.status === "ready" &&
-      (entry.unimportedCommits > 0 || entry.uncommittedFilesInVolume > 0),
-  );
+  const affectedWithData = state.entries.filter(entryHasPreservationData);
+  const showVolumeInventory = !isUnavailable && hasNonCommitVolumeData(state);
+  const allEntriesVolume =
+    state.entries.length > 0 && state.entries.every((entry) => entry.workspaceMode === "volume");
 
   const importLabel =
     busy === "importing"
@@ -291,59 +337,75 @@ export function ContainerDeleteDialog({
     }
     if (mode === "ready") {
       if (request.kind === "thread") {
-        return gt`No unimported commits remain. Deletes the container and its home folder. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+        return allEntriesVolume
+          ? gt`No unimported commits or workspace changes remain. Deletes the container, its home folder, and its Inside Docker workspace.`
+          : gt`No unimported commits remain. Deletes the container and its home folder. Host files stay on ${{ machine: primaryMachineLabel }}.`;
       }
       if (request.kind === "project") {
-        return gt`No unimported commits remain in this project's containers. Host files stay on their machines.`;
+        return allEntriesVolume
+          ? gt`No unimported commits or workspace changes remain in this project's containers.`
+          : gt`No unimported commits remain in this project's containers. Host files stay on their machines.`;
       }
-      return gt`No unimported commits remain in the selected containers. Host files stay on their machines.`;
+      return allEntriesVolume
+        ? gt`No unimported commits or workspace changes remain in the selected containers.`
+        : gt`No unimported commits remain in the selected containers. Host files stay on their machines.`;
     }
-    if (state.totalUnimportedCommits === 0 && state.totalUncommittedFilesInVolume > 0) {
+    if (state.totalUnimportedCommits === 0 && hasNonCommitVolumeData(state)) {
       if (request.kind === "thread") {
-        return gt`This container has ${plural(
-          { count: state.totalUncommittedFilesInVolume },
-          {
-            one: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted file`,
-            other: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted files`,
-          },
-        )} inside Docker. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+        return gt`This container has changes stored only inside Docker. Deleting removes them permanently.`;
       }
-      return gt`Affected containers have ${plural(
-        { files: state.totalUncommittedFilesInVolume },
-        {
-          one: part`${{ files: state.totalUncommittedFilesInVolume }} uncommitted file`,
-          other: part`${{ files: state.totalUncommittedFilesInVolume }} uncommitted files`,
-        },
-      )} across ${plural(
+      return gt`Affected containers have changes stored only inside Docker across ${plural(
         { threads: affectedWithData.length },
         {
           one: part`${{ threads: affectedWithData.length }} thread`,
           other: part`${{ threads: affectedWithData.length }} threads`,
         },
-      )}. Host files stay on their machines.`;
+      )}. Deleting removes them permanently.`;
     }
     if (request.kind === "thread") {
-      return gt`This container has ${plural(
-        { count: state.totalUnimportedCommits },
-        {
-          one: part`${{ count: state.totalUnimportedCommits }} unimported commit`,
-          other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
-        },
-      )}. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+      return allEntriesVolume
+        ? gt`This container has ${plural(
+            { count: state.totalUnimportedCommits },
+            {
+              one: part`${{ count: state.totalUnimportedCommits }} unimported commit`,
+              other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
+            },
+          )}. Its Inside Docker workspace is removed with the container.`
+        : gt`This container has ${plural(
+            { count: state.totalUnimportedCommits },
+            {
+              one: part`${{ count: state.totalUnimportedCommits }} unimported commit`,
+              other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
+            },
+          )}. Host files stay on ${{ machine: primaryMachineLabel }}.`;
     }
-    return gt`Affected containers have ${plural(
-      { commits: state.totalUnimportedCommits },
-      {
-        one: part`${{ commits: state.totalUnimportedCommits }} unimported commit`,
-        other: part`${{ commits: state.totalUnimportedCommits }} unimported commits`,
-      },
-    )} across ${plural(
-      { threads: affectedWithData.length },
-      {
-        one: part`${{ threads: affectedWithData.length }} thread`,
-        other: part`${{ threads: affectedWithData.length }} threads`,
-      },
-    )}. Host files stay on their machines.`;
+    return allEntriesVolume
+      ? gt`Affected containers have ${plural(
+          { commits: state.totalUnimportedCommits },
+          {
+            one: part`${{ commits: state.totalUnimportedCommits }} unimported commit`,
+            other: part`${{ commits: state.totalUnimportedCommits }} unimported commits`,
+          },
+        )} across ${plural(
+          { threads: affectedWithData.length },
+          {
+            one: part`${{ threads: affectedWithData.length }} thread`,
+            other: part`${{ threads: affectedWithData.length }} threads`,
+          },
+        )}. Inside Docker workspaces are removed with their containers.`
+      : gt`Affected containers have ${plural(
+          { commits: state.totalUnimportedCommits },
+          {
+            one: part`${{ commits: state.totalUnimportedCommits }} unimported commit`,
+            other: part`${{ commits: state.totalUnimportedCommits }} unimported commits`,
+          },
+        )} across ${plural(
+          { threads: affectedWithData.length },
+          {
+            one: part`${{ threads: affectedWithData.length }} thread`,
+            other: part`${{ threads: affectedWithData.length }} threads`,
+          },
+        )}. Host files stay on their machines.`;
   })();
 
   return (
@@ -389,18 +451,79 @@ export function ContainerDeleteDialog({
             </p>
           ) : null}
 
-          {!isUnavailable &&
-          state.totalUnimportedCommits > 0 &&
-          state.totalUncommittedFilesInVolume > 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {gt`${plural(
-                { count: state.totalUncommittedFilesInVolume },
-                {
-                  one: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted file inside Docker is deleted too.`,
-                  other: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted files inside Docker are deleted too.`,
-                },
-              )}`}
-            </p>
+          {showVolumeInventory ? (
+            <Facts>
+              {state.totalUncommittedFilesInVolume > 0 ? (
+                <Fact label={gt({ context: "container delete fact" })`uncommitted`}>
+                  <span className="tabular-nums">
+                    {gt`${plural(
+                      { count: state.totalUncommittedFilesInVolume },
+                      {
+                        one: part`${{ count: state.totalUncommittedFilesInVolume }} file inside Docker`,
+                        other: part`${{ count: state.totalUncommittedFilesInVolume }} files inside Docker`,
+                      },
+                    )}`}
+                  </span>
+                </Fact>
+              ) : null}
+              {state.totalIgnoredFilesInVolume > 0 ? (
+                <Fact label={gt({ context: "container delete fact" })`ignored`}>
+                  <span className="tabular-nums">
+                    {gt`${plural(
+                      { count: state.totalIgnoredFilesInVolume },
+                      {
+                        one: part`${{ count: state.totalIgnoredFilesInVolume }} file inside Docker`,
+                        other: part`${{ count: state.totalIgnoredFilesInVolume }} files inside Docker`,
+                      },
+                    )}`}
+                  </span>
+                </Fact>
+              ) : null}
+              {state.totalStashes > 0 ? (
+                <Fact label={gt({ context: "container delete fact" })`stashes`}>
+                  <span className="tabular-nums">
+                    {gt`${plural(
+                      { count: state.totalStashes },
+                      {
+                        one: part`${{ count: state.totalStashes }} stash`,
+                        other: part`${{ count: state.totalStashes }} stashes`,
+                      },
+                    )}`}
+                  </span>
+                </Fact>
+              ) : null}
+              {state.totalPrivateTags > 0 ? (
+                <Fact label={gt({ context: "container delete fact" })`private tags`}>
+                  <span className="tabular-nums">
+                    {gt`${plural(
+                      { count: state.totalPrivateTags },
+                      {
+                        one: part`${{ count: state.totalPrivateTags }} tag`,
+                        other: part`${{ count: state.totalPrivateTags }} tags`,
+                      },
+                    )}`}
+                  </span>
+                </Fact>
+              ) : null}
+              {state.totalUnresolvedRefs > 0 ? (
+                <Fact label={gt({ context: "container delete fact" })`private refs`}>
+                  <span className="tabular-nums">
+                    {gt`${plural(
+                      { count: state.totalUnresolvedRefs },
+                      {
+                        one: part`${{ count: state.totalUnresolvedRefs }} ref`,
+                        other: part`${{ count: state.totalUnresolvedRefs }} refs`,
+                      },
+                    )}`}
+                  </span>
+                </Fact>
+              ) : null}
+              {state.hasAnyConflicts ? (
+                <Fact label={gt({ context: "container delete fact" })`git state`}>
+                  <T>Unresolved merge or rebase in progress</T>
+                </Fact>
+              ) : null}
+            </Facts>
           ) : null}
 
           {!isUnavailable && request.kind !== "thread" && affectedWithData.length > 0 ? (
@@ -490,15 +613,15 @@ export function ContainerDeleteDialog({
               </Button>
             </>
           ) : hasUnimported ? (
-            <>
-              <Button
-                variant="destructive-outline"
-                disabled={busy !== null || !canForceDelete}
-                onClick={handleForceDelete}
-              >
-                <T>Delete without importing</T>
-              </Button>
-              {state.totalUnimportedCommits > 0 ? (
+            state.totalUnimportedCommits > 0 ? (
+              <>
+                <Button
+                  variant="destructive-outline"
+                  disabled={busy !== null || !canForceDelete}
+                  onClick={handleForceDelete}
+                >
+                  <T>Delete without importing</T>
+                </Button>
                 <Button
                   variant="default"
                   disabled={busy !== null || !canImportAll}
@@ -506,16 +629,25 @@ export function ContainerDeleteDialog({
                 >
                   {importLabel}
                 </Button>
-              ) : null}
-            </>
+              </>
+            ) : (
+              <Button
+                variant="destructive"
+                disabled={busy !== null || !canForceDelete}
+                onClick={handleForceDelete}
+              >
+                <T>Discard and delete</T>
+              </Button>
+            )
           ) : (
             <Button
               variant="destructive"
-              disabled={busy !== null}
+              disabled={busy !== null || (state.hasVolumeWorkspace && state.confirmations === null)}
               onClick={() =>
                 finishContainerDelete(requestId, {
                   action: "delete",
                   forceContainerDelete: false,
+                  confirmations: state.confirmations,
                 })
               }
             >

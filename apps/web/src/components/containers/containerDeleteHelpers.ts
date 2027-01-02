@@ -9,8 +9,10 @@ import { containerEnvironment } from "../../state/containers";
 
 export {
   aggregateContainerDeletePreviews,
+  entryHasPreservationData,
   extractContainerDeleteStaleNotice,
   hasContainerThreadInCascade,
+  hasNonCommitVolumeData,
   isContainerDeleteStaleError,
   isThreadDeleteCancelled,
   mapThreadDeleteResultForBulk,

@@ -645,3 +645,97 @@ describe("resolveContainerApprovalChoices", () => {
     });
   });
 });
+
+describe("Inside Docker volume preservation inventory aggregation", () => {
+  it("enters Mode 1 for ignored files, stashes, private tags, unresolved refs, or conflicts even with zero commits and zero uncommitted files", () => {
+    const confirmation = makeConfirmation("tok-vol-inv", [
+      { threadId: threadA, generation: 1, revision: 3 },
+    ]);
+    const state = aggregateContainerDeletePreviews([
+      {
+        key: previewKeyForThread(envLocal, threadA),
+        environmentId: envLocal,
+        machineLabel: "MacBook",
+        outcome: {
+          ok: true,
+          result: {
+            affected: [
+              {
+                _tag: "ready",
+                threadId: threadA,
+                title: "Fast mode thread",
+                unimportedCommits: 0,
+                uncommittedFilesInVolume: 0,
+                ignoredFilesInVolume: 3,
+                stashCount: 2,
+                tagCount: 1,
+                unresolvedRefCount: 1,
+                hasConflicts: true,
+                workspaceMode: "volume",
+                machineLabel: "MacBook",
+                checkedAt: nowIso,
+              },
+            ],
+            totalUnimportedCommits: 0,
+            unavailableCount: 0,
+            confirmation,
+          },
+        },
+      },
+    ]);
+
+    expect(needsContainerDeleteDialog(state)).toBe(true);
+    expect(resolveContainerDeleteDialogMode(state)).toBe("unimported");
+    expect(state.hasVolumeWorkspace).toBe(true);
+    expect(state.totalIgnoredFilesInVolume).toBe(3);
+    expect(state.totalStashes).toBe(2);
+    expect(state.totalPrivateTags).toBe(1);
+    expect(state.totalUnresolvedRefs).toBe(1);
+    expect(state.hasAnyConflicts).toBe(true);
+    expect(state.confirmations?.get(previewKeyForThread(envLocal, threadA))).toEqual(confirmation);
+  });
+
+  it("retains server confirmation tokens for clean volume-mode threads so clean delete forwards contentDigest", () => {
+    const confirmation: ContainerDeleteConfirmation = {
+      token: "tok-vol-clean",
+      previewedAt: nowIso,
+      entries: [{ threadId: threadA, generation: 1, revision: 2, contentDigest: "a".repeat(64) }],
+    };
+    const state = aggregateContainerDeletePreviews([
+      {
+        key: previewKeyForThread(envLocal, threadA),
+        environmentId: envLocal,
+        machineLabel: "MacBook",
+        outcome: {
+          ok: true,
+          result: {
+            affected: [
+              {
+                _tag: "ready",
+                threadId: threadA,
+                title: "Clean fast mode",
+                unimportedCommits: 0,
+                uncommittedFilesInVolume: 0,
+                ignoredFilesInVolume: 0,
+                stashCount: 0,
+                tagCount: 0,
+                unresolvedRefCount: 0,
+                hasConflicts: false,
+                workspaceMode: "volume",
+                machineLabel: "MacBook",
+                checkedAt: nowIso,
+              },
+            ],
+            totalUnimportedCommits: 0,
+            unavailableCount: 0,
+            confirmation,
+          },
+        },
+      },
+    ]);
+
+    expect(needsContainerDeleteDialog(state)).toBe(false);
+    expect(state.hasVolumeWorkspace).toBe(true);
+    expect(state.confirmations?.get(previewKeyForThread(envLocal, threadA))).toEqual(confirmation);
+  });
+});

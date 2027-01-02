@@ -1,0 +1,563 @@
+import * as NodeNet from "node:net";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ContainerRecord } from "@noli/contracts/containers";
+import { ContainerEngineUnavailable } from "@noli/contracts/containers";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+
+import * as ContainerBroker from "./ContainerBroker.ts";
+import * as ContainerGit from "./ContainerGit.ts";
+import * as ContainerRuntime from "./ContainerRuntime.ts";
+import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerWorkspaceInspection from "./ContainerWorkspaceInspection.ts";
+
+const makeHostRepo = Effect.fn("test.makeHostRepo")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const root = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "noli-ws-inspect-" }),
+  );
+  const repo = path.join(root, "repo");
+  yield* fs.makeDirectory(repo, { recursive: true });
+  const runGit = (...args: ReadonlyArray<string>) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const out = yield* spawner.string(
+          ChildProcess.make("git", ["-C", repo, ...args], {
+            cwd: repo,
+            extendEnv: true,
+            env: {
+              GIT_AUTHOR_NAME: "Test User",
+              GIT_AUTHOR_EMAIL: "test@example.com",
+              GIT_COMMITTER_NAME: "Test User",
+              GIT_COMMITTER_EMAIL: "test@example.com",
+            },
+          }),
+        );
+        return out.trim();
+      }),
+    );
+  yield* runGit("init", "-b", "main");
+  yield* fs.writeFileString(path.join(repo, "a.txt"), "one\n");
+  yield* runGit("add", "a.txt");
+  yield* runGit("commit", "-m", "base");
+  const baseSha = yield* runGit("rev-parse", "HEAD");
+
+  // Create a loose commit that exists in Host object DB (e.g. unreachable/unimported) vs an imported commit.
+  yield* fs.writeFileString(path.join(repo, "a.txt"), "two\n");
+  yield* runGit("add", "a.txt");
+  yield* runGit("commit", "-m", "imported");
+  const importedSha = yield* runGit("rev-parse", "HEAD");
+
+  yield* fs.writeFileString(path.join(repo, "a.txt"), "three\n");
+  yield* runGit("add", "a.txt");
+  yield* runGit("commit", "-m", "loose-unimported");
+  const looseSha = yield* runGit("rev-parse", "HEAD");
+
+  // Reset main back to baseSha so looseSha exists as an object in Host ODB but is NOT reachable from imported refs.
+  yield* runGit("reset", "--hard", baseSha);
+  return { root, repo, baseSha, importedSha, looseSha, runGit };
+});
+
+const encodeExitFrame = (exitCode: number): Buffer => {
+  const buf = Buffer.allocUnsafe(4);
+  buf.writeInt32BE(exitCode, 0);
+  return ContainerBroker.encodeExecFrame(ContainerBroker.EXEC_FRAME_EXIT, buf);
+};
+
+const openScriptedSocket = (stdout: string, exitCode = 0): Effect.Effect<NodeNet.Socket> =>
+  Effect.promise(
+    () =>
+      new Promise<NodeNet.Socket>((resolve, reject) => {
+        const server = NodeNet.createServer((serverSock) => {
+          server.close();
+          if (stdout.length > 0) {
+            serverSock.write(
+              ContainerBroker.encodeExecFrame(
+                ContainerBroker.EXEC_FRAME_STDOUT,
+                Buffer.from(stdout, "utf8"),
+              ),
+            );
+          }
+          serverSock.write(encodeExitFrame(exitCode));
+          serverSock.end();
+        });
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => {
+          const addr = server.address();
+          if (addr === null || typeof addr === "string") {
+            server.close();
+            reject(new Error("Could not bind loopback test socket"));
+            return;
+          }
+          const client = NodeNet.createConnection({ host: "127.0.0.1", port: addr.port }, () =>
+            resolve(client),
+          );
+          client.once("error", (err) => {
+            server.close();
+            reject(err);
+          });
+        });
+      }),
+  );
+
+describe("ContainerWorkspaceInspection pure parsers", () => {
+  it("parsePorcelainZInventory counts uncommitted, ignored, renames, conflicts independently and fails closed on budget/malformed input", () => {
+    const sample = [
+      "M  staged.ts",
+      " M modified.ts",
+      "?? untracked.txt",
+      "R  renamed-new.ts",
+      "renamed-old.ts",
+      "UU conflicted.ts",
+      "!! dist/bundle.js",
+      "!! .env.local",
+      "",
+    ].join("\0");
+
+    const parsed = ContainerWorkspaceInspection.parsePorcelainZInventory(sample);
+    expect(parsed.overBudget).toBe(false);
+    expect(parsed.uncommitted).toBe(5);
+    expect(parsed.ignored).toBe(2);
+    expect(parsed.hasConflicts).toBe(true);
+
+    // Budget overflow fails closed.
+    const over = ContainerWorkspaceInspection.parsePorcelainZInventory(sample, 4);
+    expect(over.overBudget).toBe(true);
+
+    // Malformed token fails closed.
+    const malformed = ContainerWorkspaceInspection.parsePorcelainZInventory("BADTOKEN\0");
+    expect(malformed.overBudget).toBe(true);
+  });
+
+  it("parseForEachRefZ counts tags (lightweight + annotated), stash, and additional private refs independently", () => {
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const shaC = "c".repeat(40);
+    const shaD = "d".repeat(40);
+    const stdout =
+      `refs/heads/main\0commit\0${shaA}\0\0\n` +
+      `refs/remotes/origin/main\0commit\0${shaA}\0\0\n` +
+      `refs/tags/v1.0\0tag\0${shaB}\0${shaA}\0\n` +
+      `refs/tags/lightweight\0commit\0${shaC}\0\0\n` +
+      `refs/stash\0commit\0${shaD}\0\0\n` +
+      `refs/notes/commits\0commit\0${shaC}\0\0\n`;
+
+    const parsed = ContainerWorkspaceInspection.parseForEachRefZ(stdout);
+    expect(parsed.overBudget).toBe(false);
+    expect(parsed.hasStashRef).toBe(true);
+    expect(parsed.tagCount).toBe(2);
+    expect(parsed.unresolvedRefCount).toBe(1);
+
+    // Malformed SHA fails closed.
+    const bad = ContainerWorkspaceInspection.parseForEachRefZ(
+      "refs/heads/main\0commit\0notasha\0\0",
+    );
+    expect(bad.overBudget).toBe(true);
+  });
+
+  it("computeWorkspaceContentDigest shifts on any preservation inventory or diff change and isWorkspaceCleanForPurge requires all zeros", () => {
+    const baseCounts: ContainerWorkspaceInspection.WorkspacePreservationCounts = {
+      unimportedCommits: 0,
+      uncommitted: 0,
+      ignored: 0,
+      stash: 0,
+      tag: 0,
+      unresolvedRef: 0,
+      hasConflicts: false,
+      inProgressOperation: false,
+    };
+    expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge(baseCounts)).toBe(true);
+    expect(
+      ContainerWorkspaceInspection.isWorkspaceCleanForPurge({ ...baseCounts, ignored: 1 }),
+    ).toBe(false);
+    expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge({ ...baseCounts, stash: 1 })).toBe(
+      false,
+    );
+    expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge({ ...baseCounts, tag: 1 })).toBe(
+      false,
+    );
+    expect(
+      ContainerWorkspaceInspection.isWorkspaceCleanForPurge({ ...baseCounts, unresolvedRef: 1 }),
+    ).toBe(false);
+
+    const d1 = ContainerWorkspaceInspection.computeWorkspaceContentDigest({
+      workspaceMode: "volume",
+      baseCommit: "a".repeat(40),
+      headSha: "a".repeat(40),
+      refs: [],
+      stashOids: [],
+      inProgressOps: [],
+      statusEntries: [],
+      diffRawHash: "1111",
+      counts: baseCounts,
+    });
+    const d2 = ContainerWorkspaceInspection.computeWorkspaceContentDigest({
+      workspaceMode: "volume",
+      baseCommit: "a".repeat(40),
+      headSha: "a".repeat(40),
+      refs: [],
+      stashOids: [],
+      inProgressOps: [],
+      statusEntries: [],
+      diffRawHash: "2222",
+      counts: baseCounts,
+    });
+    expect(d1).not.toBe(d2);
+  });
+});
+
+describe("ContainerWorkspaceInspection service", () => {
+  it.effect(
+    "inspects volume workspace as non-root harness_user with zero host object binds, hardened Git config, and Host cat-file/rev-list unimported comparison",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const { repo, baseSha, importedSha, looseSha, runGit } = yield* makeHostRepo();
+          const threadId = ThreadId.make("t-inspect-vol-1");
+          const workspaceVol = ContainerRuntime.workspaceVolumeName(threadId);
+          const gitdirVol = ContainerRuntime.gitdirVolumeName(threadId);
+          const importedRef = ContainerGit.hostImportedThreadRef(threadId);
+          yield* runGit("update-ref", importedRef, importedSha);
+
+          const record: ContainerRecord = {
+            threadId,
+            projectId: ProjectId.make("p-inspect-1"),
+            executionTarget: "container",
+            workspaceMode: "volume",
+            worktreePath: null,
+            projectRootPath: repo,
+            containerId: null,
+            engineId: "engine-1",
+            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+            toolsVolume: null,
+            gitdirVolume: gitdirVol,
+            homeVolume: ContainerRuntime.homeVolumeName(threadId),
+            baseRef: ContainerGit.hostBaseKeepRef(threadId),
+            baseCommit: baseSha,
+            generation: 1,
+            revision: 2,
+            desiredRevision: 1,
+            configDigest: null,
+            forceDelete: false,
+            deleteBlockedReason: null,
+            worktreeRemovedAt: null,
+            desiredState: "running",
+            actualState: "stopped",
+            taintReason: null,
+            lastError: null,
+            createdAt: "2027-01-01T00:00:00.000Z",
+            updatedAt: "2027-01-01T00:00:00.000Z",
+          };
+
+          const inspectCreates: Array<ContainerRuntime.CreateWorkspaceInspectContainerInput> = [];
+          const execCalls: Array<{ readonly user: string; readonly cmd: ReadonlyArray<string> }> =
+            [];
+
+          const storeLayer = Layer.effect(
+            ContainerStore.ContainerStore,
+            Effect.map(ContainerStore.ContainerStore, (empty) =>
+              ContainerStore.ContainerStore.of({
+                ...empty,
+                getRuntimeMeta: () =>
+                  Effect.succeed({
+                    threadId,
+                    claudeVolume: null,
+                    codexVolume: null,
+                    opencodeVolume: null,
+                    antigravityVolume: null,
+                    workspaceVolume: workspaceVol,
+                    workspaceSeededAt: "2027-01-01T00:01:00.000Z",
+                    uncommittedFiles: 0,
+                    purgeAfter: null,
+                    retentionBlockedReason: null,
+                    volumeLayout: 3,
+                    gitdirSeededAt: "2027-01-01T00:01:00.000Z",
+                    threadBranch: "main",
+                    overlayDesired: null,
+                    overlayMounted: null,
+                    clearHomePending: false,
+                    blockedOverflow: 0,
+                  }),
+                isRuntimeResource: () => true,
+              }),
+            ),
+          ).pipe(Layer.provide(ContainerStore.layerEmpty));
+
+          const runtimeLayer = Layer.succeed(ContainerRuntime.ContainerRuntime, {
+            connectEngine: () =>
+              Effect.succeed({
+                connection: {
+                  endpoint: { socketPath: "/var/run/docker.sock", source: "known" },
+                  info: { id: "engine-1" },
+                } as never,
+                identity: {
+                  uid: 1000,
+                  gid: 1000,
+                  harnessUser: "1000:1000",
+                  bridgeUser: "65532:1000",
+                },
+              }),
+            verifyVolumesExist: (names: ReadonlyArray<string>, engineId: string) =>
+              Effect.succeed({ engineId, existing: names, missing: [] }),
+            createAndStartWorkspaceInspectContainer: (
+              input: ContainerRuntime.CreateWorkspaceInspectContainerInput,
+            ) =>
+              Effect.sync(() => {
+                inspectCreates.push(input);
+                return {
+                  containerId: "cid-inspect-vol-1",
+                  dockerEndpoint: "/var/run/docker.sock",
+                  identity: {
+                    uid: 1000,
+                    gid: 1000,
+                    harnessUser: "1000:1000",
+                    bridgeUser: "65532:1000",
+                  },
+                };
+              }),
+            stopContainer: () => Effect.void,
+            removeContainer: () => Effect.void,
+          } as unknown as ContainerRuntime.ContainerRuntime["Service"]);
+
+          const brokerLayer = Layer.succeed(ContainerBroker.ContainerBroker, {
+            ensureRunning: () => Effect.succeed("/usr/local/bin/container-broker"),
+            attach: () => Effect.succeed({ ok: true }),
+            detach: () => Effect.void,
+            openExecStream: (input: {
+              readonly user: string;
+              readonly cmd: ReadonlyArray<string>;
+            }) => {
+              execCalls.push({ user: input.user, cmd: input.cmd });
+              const cmd = input.cmd;
+              if (cmd.includes("rev-parse")) {
+                return openScriptedSocket(`${looseSha}\n`);
+              }
+              if (cmd.includes("for-each-ref")) {
+                const refsOut =
+                  `refs/heads/main\0commit\0${looseSha}\0\0\n` +
+                  `refs/tags/v0.1\0tag\0${"1".repeat(40)}\0${looseSha}\0\n` +
+                  `refs/stash\0commit\0${"2".repeat(40)}\0\0\n` +
+                  `refs/notes/review\0commit\0${"3".repeat(40)}\0\0\n`;
+                return openScriptedSocket(refsOut);
+              }
+              if (cmd.includes("log") && cmd.includes("refs/stash")) {
+                return openScriptedSocket(`${"2".repeat(40)}\n${"4".repeat(40)}\n`);
+              }
+              if (cmd[0] === "ls") {
+                return openScriptedSocket("HEAD\nconfig\nobjects\nrefs\n");
+              }
+              if (cmd.includes("status")) {
+                return openScriptedSocket("M  src/app.ts\0?? scratch.txt\0!! .cache/out.bin\0");
+              }
+              if (cmd.includes("diff")) {
+                return openScriptedSocket(":100644 100644 abc def M\0src/app.ts\0");
+              }
+              if (cmd.includes("rev-list")) {
+                // Report importedSha (preserved!), looseSha (exists loose on host but NOT imported!), and a brand-new unseen SHA.
+                const unseenSha = "f".repeat(40);
+                return openScriptedSocket(`${importedSha}\n${looseSha}\n${unseenSha}\n`);
+              }
+              return openScriptedSocket("");
+            },
+          } as unknown as ContainerBroker.ContainerBroker["Service"]);
+
+          const gitLayer = Layer.succeed(ContainerGit.ContainerGit, {
+            ensureGitPointerFile: (id: ThreadId) => Effect.succeed(`/tmp/gp/${id}.gitfile`),
+            listHostImportedShas: () => Effect.succeed([importedSha]),
+          } as unknown as ContainerGit.ContainerGit["Service"]);
+
+          const layer = ContainerWorkspaceInspection.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                storeLayer,
+                runtimeLayer,
+                brokerLayer,
+                gitLayer,
+                Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              ),
+            ),
+          );
+
+          const result = yield* Effect.gen(function* () {
+            const inspector = yield* ContainerWorkspaceInspection.ContainerWorkspaceInspection;
+            return yield* inspector.inspectWorkspace(record);
+          }).pipe(Effect.provide(layer));
+
+          expect(result.status).toBe("inspected");
+          if (result.status !== "inspected") return;
+
+          // Zero Host /noli/git-objects bind and zero Host worktree bind for volume mode.
+          expect(inspectCreates).toHaveLength(1);
+          expect(inspectCreates[0]?.hostObjectsDir).toBeNull();
+          expect(inspectCreates[0]?.worktreePath).toBeNull();
+          expect(inspectCreates[0]?.workspaceVolume).toBe(workspaceVol);
+
+          // Every Git invocation ran as non-root harness_user with untrusted-config hardening.
+          for (const call of execCalls) {
+            expect(call.user).toBe("1000:1000");
+            if (call.cmd[0] === "git") {
+              expect(call.cmd).toContain("core.hooksPath=/dev/null");
+              expect(call.cmd).toContain("core.fsmonitor=false");
+              expect(call.cmd).toContain("submodule.recurse=false");
+            }
+          }
+
+          // importedSha is preserved; BOTH looseSha (unreachable on Host) and unseenSha count as unimported!
+          expect(result.counts).toEqual({
+            unimportedCommits: 2,
+            uncommitted: 2,
+            ignored: 1,
+            stash: 2,
+            tag: 1,
+            unresolvedRef: 1,
+            hasConflicts: false,
+            inProgressOperation: false,
+          });
+          expect(result.contentDigest).toMatch(/^[0-9a-f]{64}$/u);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "fails closed as unknown on missing volume or engine unavailability without creating volumes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const threadId = ThreadId.make("t-inspect-failclosed");
+          const workspaceVol = ContainerRuntime.workspaceVolumeName(threadId);
+          const gitdirVol = ContainerRuntime.gitdirVolumeName(threadId);
+          const record: ContainerRecord = {
+            threadId,
+            projectId: ProjectId.make("p-inspect-fail"),
+            executionTarget: "container",
+            workspaceMode: "volume",
+            worktreePath: null,
+            projectRootPath: "/tmp/repo",
+            containerId: null,
+            engineId: "engine-1",
+            image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+            toolsVolume: null,
+            gitdirVolume: gitdirVol,
+            homeVolume: ContainerRuntime.homeVolumeName(threadId),
+            baseRef: ContainerGit.hostBaseKeepRef(threadId),
+            baseCommit: "a".repeat(40),
+            generation: 1,
+            revision: 1,
+            desiredRevision: 1,
+            configDigest: null,
+            forceDelete: false,
+            deleteBlockedReason: null,
+            worktreeRemovedAt: null,
+            desiredState: "running",
+            actualState: "stopped",
+            taintReason: null,
+            lastError: null,
+            createdAt: "2027-01-01T00:00:00.000Z",
+            updatedAt: "2027-01-01T00:00:00.000Z",
+          };
+
+          let engineDown = false;
+          let inspectContainerCreated = 0;
+
+          const storeLayer = Layer.effect(
+            ContainerStore.ContainerStore,
+            Effect.map(ContainerStore.ContainerStore, (empty) =>
+              ContainerStore.ContainerStore.of({
+                ...empty,
+                getRuntimeMeta: () =>
+                  Effect.succeed({
+                    threadId,
+                    claudeVolume: null,
+                    codexVolume: null,
+                    opencodeVolume: null,
+                    antigravityVolume: null,
+                    workspaceVolume: workspaceVol,
+                    workspaceSeededAt: "2027-01-01T00:01:00.000Z",
+                    uncommittedFiles: 0,
+                    purgeAfter: null,
+                    retentionBlockedReason: null,
+                    volumeLayout: 3,
+                    gitdirSeededAt: "2027-01-01T00:01:00.000Z",
+                    threadBranch: "main",
+                    overlayDesired: null,
+                    overlayMounted: null,
+                    clearHomePending: false,
+                    blockedOverflow: 0,
+                  }),
+                isRuntimeResource: () => true,
+              }),
+            ),
+          ).pipe(Layer.provide(ContainerStore.layerEmpty));
+
+          const runtimeLayer = Layer.succeed(ContainerRuntime.ContainerRuntime, {
+            connectEngine: () =>
+              engineDown
+                ? Effect.fail(new ContainerEngineUnavailable({ reason: "Docker stopped" }))
+                : Effect.succeed({
+                    connection: {
+                      endpoint: { socketPath: "/var/run/docker.sock", source: "known" },
+                      info: { id: "engine-1" },
+                    } as never,
+                    identity: {
+                      uid: 1000,
+                      gid: 1000,
+                      harnessUser: "1000:1000",
+                      bridgeUser: "65532:1000",
+                    },
+                  }),
+            verifyVolumesExist: (_names: ReadonlyArray<string>, engineId: string) =>
+              Effect.succeed({ engineId, existing: [gitdirVol], missing: [workspaceVol] }),
+            createAndStartWorkspaceInspectContainer: () => {
+              inspectContainerCreated += 1;
+              return Effect.die("must not create container when volume is missing");
+            },
+          } as unknown as ContainerRuntime.ContainerRuntime["Service"]);
+
+          const brokerLayer = Layer.succeed(ContainerBroker.ContainerBroker, {} as never);
+          const gitLayer = Layer.succeed(ContainerGit.ContainerGit, {} as never);
+
+          const layer = ContainerWorkspaceInspection.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                storeLayer,
+                runtimeLayer,
+                brokerLayer,
+                gitLayer,
+                Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              ),
+            ),
+          );
+
+          const { missingResult, downResult } = yield* Effect.gen(function* () {
+            const inspector = yield* ContainerWorkspaceInspection.ContainerWorkspaceInspection;
+            const first = yield* inspector.inspectWorkspace(record);
+            engineDown = true;
+            const second = yield* inspector.inspectWorkspace(record);
+            return { missingResult: first, downResult: second };
+          }).pipe(Effect.provide(layer));
+
+          expect(missingResult.status).toBe("unknown");
+          if (missingResult.status === "unknown") {
+            expect(missingResult.reason).toBe("inspect_failed");
+          }
+          expect(inspectContainerCreated).toBe(0);
+
+          expect(downResult.status).toBe("unknown");
+          if (downResult.status === "unknown") {
+            expect(downResult.reason).toBe("docker_stopped");
+          }
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+});

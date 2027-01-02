@@ -212,29 +212,52 @@ const make = Effect.gen(function* () {
                   detail: `Thread ${record.threadId} is missing gitdirVolume or projectRootPath.`,
                 });
               }
-              const hostObjectsDir = yield* git.resolveHostObjectsDir(record.projectRootPath);
+              const isVolumeMode = record.workspaceMode === "volume";
+              const runtimeMeta = isVolumeMode
+                ? yield* store.getRuntimeMeta(record.threadId)
+                : null;
+              const hostObjectsDir = isVolumeMode
+                ? null
+                : yield* git.resolveHostObjectsDir(record.projectRootPath);
               const brokerThreadId = ThreadId.make(
                 `${record.threadId}:inspect-${inspectClass.toLowerCase()}`,
               );
 
               let created: ContainerRuntime.CreatedGitInspectContainer;
               if (inspectClass === "W") {
-                if (record.worktreePath === null) {
-                  return yield* new ContainerOperationError({
-                    operation: "acquireInspectContainer",
-                    detail: `Thread ${record.threadId} has no worktreePath for Class W inspection.`,
+                if (isVolumeMode) {
+                  const workspaceVolume =
+                    runtimeMeta?.workspaceVolume ??
+                    ContainerRuntime.workspaceVolumeName(record.threadId);
+                  const hostGitPointerFile = yield* git.ensureGitPointerFile(record.threadId);
+                  created = yield* runtime.createAndStartWorkspaceInspectContainer({
+                    threadId: record.threadId,
+                    image: record.image,
+                    gitdirVolume: record.gitdirVolume,
+                    hostObjectsDir: null,
+                    worktreePath: null,
+                    workspaceVolume,
+                    hostGitPointerFile,
+                    expectedEngineId: record.engineId,
+                  });
+                } else {
+                  if (record.worktreePath === null) {
+                    return yield* new ContainerOperationError({
+                      operation: "acquireInspectContainer",
+                      detail: `Thread ${record.threadId} has no worktreePath for Class W inspection.`,
+                    });
+                  }
+                  const hostGitPointerFile = yield* git.ensureGitPointerFile(record.threadId);
+                  created = yield* runtime.createAndStartWorkspaceInspectContainer({
+                    threadId: record.threadId,
+                    image: record.image,
+                    gitdirVolume: record.gitdirVolume,
+                    hostObjectsDir,
+                    worktreePath: record.worktreePath,
+                    hostGitPointerFile,
+                    expectedEngineId: record.engineId,
                   });
                 }
-                const hostGitPointerFile = yield* git.ensureGitPointerFile(record.threadId);
-                created = yield* runtime.createAndStartWorkspaceInspectContainer({
-                  threadId: record.threadId,
-                  image: record.image,
-                  gitdirVolume: record.gitdirVolume,
-                  hostObjectsDir,
-                  worktreePath: record.worktreePath,
-                  hostGitPointerFile,
-                  expectedEngineId: record.engineId,
-                });
               } else {
                 created = yield* runtime.createAndStartGitInspectContainer({
                   threadId: record.threadId,

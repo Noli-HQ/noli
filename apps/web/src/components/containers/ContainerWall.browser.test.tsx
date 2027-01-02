@@ -208,3 +208,40 @@ it("closes every crossing and its preview when the container is stopped", async 
   await expect.element(openPreview).toBeDisabled();
   expect(screen.container.querySelector("[data-wall-bridge]")).toBeNull();
 });
+
+it("renders Inside Docker storage with closed bridge and no Host path for volume-mode threads", async () => {
+  setup();
+  const base = snapshot("running");
+  const volumeSnapshot = decodeSnapshot({
+    ...base,
+    record: {
+      ...base.record,
+      workspaceMode: "volume",
+      worktreePath: null,
+    },
+    workspaceVolume: "noli-ws-thread-wall",
+    workspaceSeededAt: at,
+  });
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <ContainerWall
+        threadRef={threadRef}
+        projectId={null}
+        projectName={null}
+        machineLabel="Studio"
+        snapshot={volumeSnapshot}
+        opsState={EMPTY_CONTAINER_THREAD_OPS}
+        threadArchived={false}
+        loadingMoreBlocked={false}
+        onLoadMoreBlocked={() => {}}
+      />
+    </RegistryContext.Provider>,
+  );
+
+  const files = screen.getByRole("region", { name: "Files" });
+  await expect.element(files.getByText("/workspace")).toBeVisible();
+  await expect.element(files.getByText("Inside Docker")).toBeVisible();
+  await expect.element(files.getByText("/work/fix-auth")).not.toBeInTheDocument();
+  expect(files.element().querySelector("[data-wall-bridge]")).toBeNull();
+});

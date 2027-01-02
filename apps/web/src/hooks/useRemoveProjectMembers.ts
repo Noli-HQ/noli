@@ -144,7 +144,9 @@ export function useRemoveProjectMembers() {
         if (choice.action === "cancel") return false;
         confirmedByContainerDialog = true;
         forceContainerDelete = choice.forceContainerDelete;
-        confirmations = choice.forceContainerDelete ? choice.confirmations : null;
+        confirmations = choice.confirmations ?? null;
+      } else {
+        confirmations = initialPreview.confirmations;
       }
     }
 
@@ -175,7 +177,7 @@ export function useRemoveProjectMembers() {
           .capabilities.containers === true;
       const memberKey = previewKeyForProject(member.environmentId, member.id);
       let memberForce = forceContainerDelete;
-      let memberConfirmation = memberForce ? confirmations?.get(memberKey) : undefined;
+      let memberConfirmation = confirmations?.get(memberKey);
       const runMemberDelete = () =>
         deleteProject({
           environmentId: member.environmentId,
@@ -218,9 +220,7 @@ export function useRemoveProjectMembers() {
           return false;
         }
         memberForce = choice.forceContainerDelete;
-        memberConfirmation = choice.forceContainerDelete
-          ? choice.confirmations.get(memberKey)
-          : undefined;
+        memberConfirmation = choice.confirmations?.get(memberKey);
         if (memberForce) {
           pendingImportWatch?.cancel();
           pendingImportWatch = null;

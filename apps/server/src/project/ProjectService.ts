@@ -905,7 +905,10 @@ export const make = Effect.gen(function* () {
   const deleteChildThread = Effect.fn("ProjectService.deleteChildThread")(function* (
     input: ProjectDeleteInput,
     threadId: ThreadId,
-    options?: { readonly skipRevalidation?: boolean },
+    options?: {
+      readonly skipRevalidation?: boolean;
+      readonly expectedContentDigest?: string | null | undefined;
+    },
   ) {
     yield* legacyImporter.ensureTranscript(threadId);
     const projection = yield* threadProjections.getThreadRecords(
@@ -927,15 +930,20 @@ export const make = Effect.gen(function* () {
       return;
     }
     const containerChild = yield* isContainerChild(threadId, projection.thread.executionTarget);
+    const isVolumeChild =
+      containerChild &&
+      Option.isSome(containerStore) &&
+      (yield* containerStore.value.get(threadId))?.workspaceMode === "volume";
     if (
-      input.forceContainerDelete === true &&
+      (input.forceContainerDelete === true || isVolumeChild) &&
       containerChild &&
       options?.skipRevalidation !== true
     ) {
       if (Option.isNone(containers)) {
         return yield* new ProjectInvalidError({
           projectId: input.projectId,
-          detail: "Container reconciler is unavailable; cannot force-delete project containers.",
+          detail:
+            "Container reconciler is unavailable; cannot validate project container deletion.",
         });
       }
       const hasActiveRun = projection.runs.some((run) =>
@@ -963,14 +971,10 @@ export const make = Effect.gen(function* () {
       type: "thread.delete" as const,
       commandId: CommandId.make(`${input.commandId}:delete-thread:${threadId}`),
       threadId,
-      ...(input.forceContainerDelete === true
-        ? {
-            forceContainerDelete: true,
-            ...(input.containerDeleteConfirmation === undefined
-              ? {}
-              : { containerDeleteConfirmation: input.containerDeleteConfirmation }),
-          }
-        : {}),
+      ...(input.forceContainerDelete === true ? { forceContainerDelete: true } : {}),
+      ...(input.containerDeleteConfirmation === undefined
+        ? {}
+        : { containerDeleteConfirmation: input.containerDeleteConfirmation }),
     };
     const now = yield* DateTime.now;
     const plan = yield* planThreadDeletion({
@@ -980,6 +984,9 @@ export const make = Effect.gen(function* () {
       // EventSink.commitCommand atomically persists thread_containers.desired_state & force_delete.
       dockerCleanup: null,
       isContainerThread: containerChild,
+      ...(options?.expectedContentDigest != null
+        ? { expectedContentDigest: options.expectedContentDigest }
+        : {}),
       attachmentIds: yield* threadProjections.getThreadAttachmentIds(threadId),
       now,
       idAllocator,
@@ -1045,11 +1052,20 @@ export const make = Effect.gen(function* () {
         }
       }
     }
-    if (input.forceContainerDelete === true) {
+    // Addendum §4: both forced container deletes AND any project containing a volume-mode
+    // container thread (even when clean) must validate the server-issued confirmation token
+    // atomically across all children under lock before deleting ANY child thread.
+    let projectHasVolumeContainer = false;
+    if (Option.isSome(containerStore)) {
+      const containerRecords = yield* containerStore.value.listByProject(projectId);
+      projectHasVolumeContainer = containerRecords.some((rec) => rec.workspaceMode === "volume");
+    }
+    if (input.forceContainerDelete === true || projectHasVolumeContainer) {
       if (Option.isNone(containers)) {
         return yield* new ProjectInvalidError({
           projectId,
-          detail: "Container reconciler is unavailable; cannot force-delete project containers.",
+          detail:
+            "Container reconciler is unavailable; cannot validate project container deletion.",
         });
       }
       // Acquire deletion lock and every child thread lock in sorted threadId order before
@@ -1085,7 +1101,7 @@ export const make = Effect.gen(function* () {
                 return yield* new ProjectInvalidError({
                   projectId,
                   detail:
-                    "Project threads changed while preparing forced container deletion. Review and try again.",
+                    "Project threads changed while preparing container deletion. Review and try again.",
                   code: "delete_confirmation_stale",
                 });
               }
@@ -1114,8 +1130,9 @@ export const make = Effect.gen(function* () {
                 if (projection.runs.length > 0) activeRunThreadIds.add(thread.id);
               }
             }
+            let confirmedDigestsByThread: ReadonlyMap<ThreadId, string | null> = new Map();
             if (lockedContainerIds.length > 0) {
-              yield* containers.value
+              confirmedDigestsByThread = yield* containers.value
                 .validateDeleteConfirmation({
                   scope: "project",
                   targetId: projectId,
@@ -1157,7 +1174,10 @@ export const make = Effect.gen(function* () {
             yield* Effect.forEach(
               projectThreads,
               (thread) =>
-                deleteChildThread(input, thread.id, { skipRevalidation: true }).pipe(
+                deleteChildThread(input, thread.id, {
+                  skipRevalidation: true,
+                  expectedContentDigest: confirmedDigestsByThread.get(thread.id),
+                }).pipe(
                   Effect.mapError((cause) =>
                     isProjectInvalidError(cause)
                       ? cause

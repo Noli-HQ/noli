@@ -20689,6 +20689,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const planDeletion = Effect.fn("Orchestrator.planDeletion")(function* (
           deletion: typeof command,
+          expectedContentDigest?: string | null,
         ) {
           const projection = yield* projectionStore
             .getThreadRecords(
@@ -20718,6 +20719,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               projection,
               dockerCleanup: resolveDockerCleanup(settings, projection.thread.projectId),
               isContainerThread: containerThread,
+              ...(expectedContentDigest != null ? { expectedContentDigest } : {}),
               attachmentIds: yield* projectionStore
                 .getThreadAttachmentIds(deletion.threadId)
                 .pipe(mapDispatchError(command)),
@@ -20740,55 +20742,69 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             return { events: [], effects: [] };
           }
         }
-        // Forced container delete validates the server-issued confirmation token and refuses
-        // active runs across all affected threads under the deletion locks (Rule #1: zero Docker I/O).
-        if (command.forceContainerDelete === true) {
+        // Forced container delete AND every volume-mode thread delete (even when clean, Addendum §4)
+        // validate the server-issued confirmation token and refuse active runs across all affected
+        // threads under the deletion locks (Rule #1: zero Docker I/O).
+        let confirmedDigestsByThread: ReadonlyMap<ThreadId, string | null> = new Map();
+        const allDeleteIds = [command.threadId, ...cascadeIds];
+        const affectedContainerIds: Array<ThreadId> = [];
+        const activeRunIds = new Set<ThreadId>();
+        let hasVolumeModeContainer = false;
+        for (const targetId of allDeleteIds) {
+          const targetProjection = yield* projectionStore
+            .getThreadRecords(targetId, ["runs"], {
+              runStatuses: ["preparing", "queued", "starting", "running", "waiting"],
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: targetId, cause }),
+              ),
+            );
+          if (yield* isContainerThread(targetProjection.thread)) {
+            affectedContainerIds.push(targetId);
+            if (targetProjection.runs.length > 0) activeRunIds.add(targetId);
+            if (Option.isSome(containerStore)) {
+              const containerRec = yield* containerStore.value.get(targetId);
+              if (containerRec?.workspaceMode === "volume") {
+                hasVolumeModeContainer = true;
+              }
+            }
+          }
+        }
+        if (
+          affectedContainerIds.length > 0 &&
+          (command.forceContainerDelete === true || hasVolumeModeContainer)
+        ) {
           if (Option.isNone(containerReconciler)) {
             return yield* new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
-              cause: "Container reconciler is unavailable; cannot force-delete container threads.",
+              cause:
+                "Container reconciler is unavailable; cannot validate container deletion confirmation.",
             });
           }
-          const allDeleteIds = [command.threadId, ...cascadeIds];
-          const affectedContainerIds: Array<ThreadId> = [];
-          const activeRunIds = new Set<ThreadId>();
-          for (const targetId of allDeleteIds) {
-            const targetProjection = yield* projectionStore
-              .getThreadRecords(targetId, ["runs"], {
-                runStatuses: ["preparing", "queued", "starting", "running", "waiting"],
-              })
-              .pipe(
-                Effect.mapError(
-                  (cause) => new OrchestratorProjectionError({ threadId: targetId, cause }),
-                ),
-              );
-            if (yield* isContainerThread(targetProjection.thread)) {
-              affectedContainerIds.push(targetId);
-              if (targetProjection.runs.length > 0) activeRunIds.add(targetId);
-            }
-          }
-          if (affectedContainerIds.length > 0) {
-            yield* containerReconciler.value
-              .validateDeleteConfirmation({
-                scope: "thread",
-                targetId: command.threadId,
-                affectedThreadIds: affectedContainerIds,
-                confirmation: command.containerDeleteConfirmation,
-                activeRunThreadIds: activeRunIds,
-              })
-              .pipe(mapDispatchError(command));
-          }
+          confirmedDigestsByThread = yield* containerReconciler.value
+            .validateDeleteConfirmation({
+              scope: "thread",
+              targetId: command.threadId,
+              affectedThreadIds: affectedContainerIds,
+              confirmation: command.containerDeleteConfirmation,
+              activeRunThreadIds: activeRunIds,
+            })
+            .pipe(mapDispatchError(command));
         }
         // The dispatch wrapper holds each cascaded thread's lock, so none can commit after this plan.
         const plans = [
-          yield* planDeletion(command),
+          yield* planDeletion(command, confirmedDigestsByThread.get(command.threadId)),
           ...(yield* Effect.forEach(cascadeIds, (threadId) =>
-            planDeletion({
-              ...command,
-              commandId: CommandId.make(`${command.commandId}:cascade:${threadId}`),
-              threadId,
-            }),
+            planDeletion(
+              {
+                ...command,
+                commandId: CommandId.make(`${command.commandId}:cascade:${threadId}`),
+                threadId,
+              },
+              confirmedDigestsByThread.get(threadId),
+            ),
           )),
         ];
         return {

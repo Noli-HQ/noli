@@ -268,6 +268,11 @@ export class ContainerGit extends Context.Service<
     readonly importCommits: (
       input: ContainerGitImportInput,
     ) => Effect.Effect<ContainerGitImportResult, ContainerOperationError>;
+    /** Returns all durable host-imported commit SHAs (HEAD, branch tips, and preserved history). */
+    readonly listHostImportedShas: (
+      projectRootPath: string,
+      threadId: ThreadId,
+    ) => Effect.Effect<ReadonlyArray<string>, ContainerOperationError>;
     readonly countUnimportedCommits: (
       input: ContainerGitImportInput & {
         readonly baseCommit: string;
@@ -349,12 +354,19 @@ const make = Effect.gen(function* () {
     args: ReadonlyArray<string>,
     env?: Readonly<Record<string, string>>,
     timeout: Duration.Input = Duration.seconds(30),
+    stdin?: string | undefined,
   ) {
-    const command = ChildProcess.make(
-      "git",
-      ["-C", projectRootPath, ...args],
-      env === undefined ? {} : { env, extendEnv: true },
-    );
+    const command = ChildProcess.make("git", ["-C", projectRootPath, ...args], {
+      ...(env === undefined ? {} : { env, extendEnv: true }),
+      ...(stdin === undefined
+        ? {}
+        : {
+            stdin: {
+              stream: Stream.encodeText(Stream.make(stdin)),
+              endOnDone: true,
+            },
+          }),
+    });
     return yield* runChecked(operation, command, timeout);
   });
 
@@ -638,99 +650,138 @@ const make = Effect.gen(function* () {
     const importedRef = hostImportedThreadRef(input.threadId);
     const branchPrefix = hostImportedBranchPrefix(input.threadId);
     const historyPrefix = hostImportedHistoryPrefix(input.threadId);
+    const stagingPrefix = `refs/noli/import-staging/${ContainerPaths.containerThreadSlug(input.threadId)}/${NodeCrypto.randomBytes(6).toString("hex")}`;
+    const stagedHeadRef = `${stagingPrefix}/HEAD`;
+    const stagedBranchPrefix = `${stagingPrefix}/branches`;
 
-    // Pin previously imported tips before clearing/force-updating so a rebase/reset in the container
-    // never makes earlier host-imported commits unreachable. Fail closed if pinning fails.
-    const previousShas = yield* listHostImportedShas(input.projectRootPath, input.threadId);
-    for (const prevSha of previousShas) {
-      yield* runGitInProjectRoot("preserveImportedTip", input.projectRootPath, [
-        "update-ref",
-        `${historyPrefix}/${prevSha}`,
-        prevSha,
-      ]);
-    }
-
-    // Clear stale imported branch refs after pinning history so renaming `foo` -> `foo/bar`
-    // between imports never triggers a Git ref directory/file conflict during fetch.
-    const existingBranchRefsRaw = yield* runGitInProjectRoot(
-      "listHostImportedBranches",
-      input.projectRootPath,
-      ["for-each-ref", "--format=%(refname)", branchPrefix],
-    );
-    const incomingBranchRefs = new Set(
-      containerBranches.map((branch) => `${branchPrefix}/${branch.name}`),
-    );
-    for (const line of existingBranchRefsRaw.split("\n")) {
-      const refName = line.trim();
-      if (refName.length === 0 || incomingBranchRefs.has(refName)) continue;
-      yield* runGitInProjectRoot("pruneStaleImportedBranch", input.projectRootPath, [
-        "update-ref",
-        "-d",
-        refName,
-      ]);
-    }
+    const cleanupStagingRefs = Effect.gen(function* () {
+      const stagedRaw = yield* runGitInProjectRoot("listStagedImportRefs", input.projectRootPath, [
+        "for-each-ref",
+        "--format=%(refname)",
+        stagingPrefix,
+      ]).pipe(Effect.orElseSucceed(() => ""));
+      const deleteLines = stagedRaw
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((refName) => refName.length > 0)
+        .map((refName) => `delete ${refName}`);
+      if (deleteLines.length > 0) {
+        yield* runGitInProjectRoot(
+          "cleanupStagedImportRefs",
+          input.projectRootPath,
+          ["update-ref", "--stdin"],
+          undefined,
+          Duration.seconds(30),
+          `${deleteLines.join("\n")}\n`,
+        ).pipe(Effect.ignore);
+      }
+    });
 
     const maxBytes = input.maxStdoutBytes ?? IMPORT_MAX_PACK_BYTES;
     const uploadPackCmd =
       'exec "$NOLI_BROKER_BIN" exec-stdio --control "$NOLI_BROKER_CONTROL" --thread "$NOLI_BROKER_THREAD" --user "$NOLI_BROKER_USER" --workdir /tmp --max-stdout-bytes "$NOLI_MAX_STDOUT_BYTES" -- git-upload-pack /noli/gitdir #';
 
-    const refspecs = [`+HEAD:${importedRef}`, `+refs/heads/*:${branchPrefix}/*`];
-    yield* runGitInProjectRoot(
-      "importCommits",
-      input.projectRootPath,
-      [
-        "-c",
-        "transfer.fsckObjects=true",
-        "-c",
-        "fetch.fsckObjects=true",
-        "-c",
-        "protocol.file.allow=always",
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        `--upload-pack=${uploadPackCmd}`,
-        ".",
-        ...refspecs,
-      ],
-      {
-        NOLI_BROKER_BIN: input.brokerBin,
-        NOLI_BROKER_CONTROL: input.controlSocketPath,
-        NOLI_BROKER_THREAD: input.execThreadId ?? input.threadId,
-        NOLI_BROKER_USER: input.containerUser,
-        NOLI_MAX_STDOUT_BYTES: String(maxBytes),
-      },
-      IMPORT_TIMEOUT,
-    );
+    const { importedCommit, importedBranches } = yield* Effect.ensuring(
+      Effect.gen(function* () {
+        // Fetch into temporary staging refs first so failed or interrupted imports never leave
+        // live imported thread refs partially updated (Plan §6.3).
+        const refspecs = [`+HEAD:${stagedHeadRef}`, `+refs/heads/*:${stagedBranchPrefix}/*`];
+        yield* runGitInProjectRoot(
+          "importCommits",
+          input.projectRootPath,
+          [
+            "-c",
+            "transfer.fsckObjects=true",
+            "-c",
+            "fetch.fsckObjects=true",
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            `--upload-pack=${uploadPackCmd}`,
+            ".",
+            ...refspecs,
+          ],
+          {
+            NOLI_BROKER_BIN: input.brokerBin,
+            NOLI_BROKER_CONTROL: input.controlSocketPath,
+            NOLI_BROKER_THREAD: input.execThreadId ?? input.threadId,
+            NOLI_BROKER_USER: input.containerUser,
+            NOLI_MAX_STDOUT_BYTES: String(maxBytes),
+          },
+          IMPORT_TIMEOUT,
+        );
 
-    const importedCommit = yield* runGitInProjectRoot(
-      "resolveImportedCommit",
-      input.projectRootPath,
-      ["rev-parse", "--verify", `${importedRef}^{commit}`],
-    );
-    if (importedCommit !== expectedHead) {
-      return yield* new ContainerOperationError({
-        operation: "importCommits",
-        detail: `Imported HEAD commit ${importedCommit} does not match container HEAD ${expectedHead}.`,
-      });
-    }
+        const stagedCommit = yield* runGitInProjectRoot(
+          "resolveImportedCommit",
+          input.projectRootPath,
+          ["rev-parse", "--verify", `${stagedHeadRef}^{commit}`],
+        );
+        if (stagedCommit !== expectedHead) {
+          return yield* new ContainerOperationError({
+            operation: "importCommits",
+            detail: `Imported HEAD commit ${stagedCommit} does not match container HEAD ${expectedHead}.`,
+          });
+        }
 
-    const importedBranches: Array<string> = [];
-    for (const branch of containerBranches) {
-      const targetRef = `${branchPrefix}/${branch.name}`;
-      const gotSha = yield* runGitInProjectRoot("verifyImportedBranch", input.projectRootPath, [
-        "rev-parse",
-        "--verify",
-        "--end-of-options",
-        `${targetRef}^{commit}`,
-      ]);
-      if (gotSha !== branch.sha) {
-        return yield* new ContainerOperationError({
-          operation: "importCommits",
-          detail: `Imported branch ${branch.name} (${gotSha}) does not match container tip (${branch.sha}).`,
-        });
-      }
-      importedBranches.push(targetRef);
-    }
+        const verifiedBranches: Array<{ readonly targetRef: string; readonly sha: string }> = [];
+        for (const branch of containerBranches) {
+          const stagedRef = `${stagedBranchPrefix}/${branch.name}`;
+          const gotSha = yield* runGitInProjectRoot("verifyImportedBranch", input.projectRootPath, [
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            `${stagedRef}^{commit}`,
+          ]);
+          if (gotSha !== branch.sha) {
+            return yield* new ContainerOperationError({
+              operation: "importCommits",
+              detail: `Imported branch ${branch.name} (${gotSha}) does not match container tip (${branch.sha}).`,
+            });
+          }
+          verifiedBranches.push({ targetRef: `${branchPrefix}/${branch.name}`, sha: branch.sha });
+        }
+
+        // Collect previous tips and stale branches, then promote EVERYTHING in one atomic
+        // `git update-ref --stdin` transaction preserving prior history across rewrites/renames.
+        const previousShas = yield* listHostImportedShas(input.projectRootPath, input.threadId);
+        const existingBranchRefsRaw = yield* runGitInProjectRoot(
+          "listHostImportedBranches",
+          input.projectRootPath,
+          ["for-each-ref", "--format=%(refname)", branchPrefix],
+        );
+        const incomingBranchRefs = new Set(verifiedBranches.map((entry) => entry.targetRef));
+        const txLines: Array<string> = [];
+        for (const prevSha of previousShas) {
+          txLines.push(`update ${historyPrefix}/${prevSha} ${prevSha}`);
+        }
+        for (const line of existingBranchRefsRaw.split("\n")) {
+          const refName = line.trim();
+          if (refName.length === 0 || incomingBranchRefs.has(refName)) continue;
+          txLines.push(`delete ${refName}`);
+        }
+        txLines.push(`update ${importedRef} ${stagedCommit}`);
+        for (const branch of verifiedBranches) {
+          txLines.push(`update ${branch.targetRef} ${branch.sha}`);
+        }
+
+        yield* runGitInProjectRoot(
+          "promoteImportedRefs",
+          input.projectRootPath,
+          ["update-ref", "--stdin"],
+          undefined,
+          Duration.seconds(30),
+          `${txLines.join("\n")}\n`,
+        );
+
+        return {
+          importedCommit: stagedCommit,
+          importedBranches: verifiedBranches.map((entry) => entry.targetRef),
+        };
+      }),
+      cleanupStagingRefs,
+    );
 
     // Server v2 §6.5: fast-forward the recorded host thread branch ONLY on explicit import,
     // never on delete, never onto the default branch (fail closed when defaultBranch is null),
@@ -835,6 +886,7 @@ const make = Effect.gen(function* () {
     readHostRemotes,
     prepareIsolation,
     importCommits,
+    listHostImportedShas,
     countUnimportedCommits,
     cleanupIsolation,
   });
