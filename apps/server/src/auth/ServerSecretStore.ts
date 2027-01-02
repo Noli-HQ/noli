@@ -10,9 +10,28 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import * as ServerConfig from "../config.ts";
+import * as HostProcess from "@noli/shared/HostProcess";
 import { makeOwnerOnly } from "@noli/shared/ownerOnlyDirectory";
 import { routineSpan } from "@noli/shared/observability";
+import * as ServerConfig from "../config.ts";
+
+// Encode `%` alongside Windows-forbidden filename characters so the mapping is injective and
+// produces portable filenames on NTFS while leaving plain ASCII names (e.g. `server-signing-key`,
+// `secret-request-*`) untouched.
+const WINDOWS_UNSAFE_OR_ESCAPE = /[<>:"|?*\x00-\x1f%]/g;
+const WINDOWS_RESERVED_DEVICE =
+  /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(?: *(?:\.|$))/i;
+
+export const encodeSecretFileName = (name: string): string => {
+  let encoded = name.replace(
+    WINDOWS_UNSAFE_OR_ESCAPE,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
+  );
+  if (WINDOWS_RESERVED_DEVICE.test(encoded)) {
+    encoded = `%${encoded.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}${encoded.slice(1)}`;
+  }
+  return `${encoded}.bin`;
+};
 
 const secretStoreErrorContext = {
   resource: Schema.String,
@@ -183,38 +202,79 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  const isWindows = yield* HostProcess.isWindows;
+
   // Some names carry text from outside the server; one with a separator would leave the directory.
-  const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
-    /[/\\\0]/.test(name)
-      ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
-      : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+  const resolveSecretPaths = (
+    name: string,
+  ): Effect.Effect<
+    { readonly primary: string; readonly legacy: string | undefined },
+    SecretStoreNameError
+  > => {
+    if (/[/\\\0]/.test(name)) {
+      return Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }));
+    }
+    const fileName = encodeSecretFileName(name);
+    const legacyFileName = `${name}.bin`;
+    return Effect.succeed({
+      primary: path.join(serverConfig.secretsDir, fileName),
+      // Existing POSIX vaults may hold pre-encoding files (e.g. `account:<id>:<ns>.bin`);
+      // Windows NTFS rejects those names outright, and names containing `%` must never map
+      // their legacy path onto another secret's percent-encoded primary path.
+      legacy:
+        !isWindows && !name.includes("%") && legacyFileName !== fileName
+          ? path.join(serverConfig.secretsDir, legacyFileName)
+          : undefined,
+    });
+  };
   const emptySecretRepair = yield* Semaphore.make(1);
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
 
+  const readSecretFile = (name: string, secretPath: string) =>
+    fileSystem.readFile(secretPath).pipe(
+      Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
+      Effect.catch((cause) =>
+        cause.reason._tag === "NotFound"
+          ? Effect.succeedNone
+          : Effect.fail(
+              new SecretStoreReadError({
+                resource: `secret ${name}`,
+                cause,
+              }),
+            ),
+      ),
+    );
+
   const get: ServerSecretStore["Service"]["get"] = (name) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) =>
-        fileSystem.readFile(secretPath).pipe(
-          Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
-          Effect.catch((cause) =>
-            cause.reason._tag === "NotFound"
-              ? Effect.succeedNone
-              : Effect.fail(
-                  new SecretStoreReadError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
+    resolveSecretPaths(name).pipe(
+      Effect.flatMap(({ primary, legacy }) =>
+        legacy === undefined
+          ? readSecretFile(name, primary)
+          : readSecretFile(name, primary).pipe(
+              Effect.filterOrElse(Option.isSome, () =>
+                readSecretFile(name, legacy).pipe(
+                  // Re-check primary once after a legacy miss so a reader racing with a migrating
+                  // `set` (which publishes primary then removes legacy) never observes None.
+                  Effect.filterOrElse(Option.isSome, () => readSecretFile(name, primary)),
                 ),
-          ),
-        ),
+              ),
+            ),
       ),
       Effect.withSpan("ServerSecretStore.get", { attributes: routineSpan }),
     );
 
   const set: ServerSecretStore["Service"]["set"] = (name, value) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) => setAt(name, secretPath, value)),
+    resolveSecretPaths(name).pipe(
+      Effect.flatMap(({ primary, legacy }) =>
+        setAt(name, primary, value).pipe(
+          Effect.andThen(
+            legacy === undefined
+              ? Effect.void
+              : fileSystem.remove(legacy, { force: true }).pipe(Effect.ignore),
+          ),
+        ),
+      ),
       Effect.withSpan("ServerSecretStore.set"),
     );
 
@@ -250,7 +310,37 @@ export const make = Effect.gen(function* () {
   // `link` publishes the fully written temp file under the final name, or fails with
   // AlreadyExists, so a concurrent reader never observes a partially written secret.
   const create: ServerSecretStore["Service"]["create"] = (name, value) =>
-    resolveSecretPath(name).pipe(Effect.flatMap((secretPath) => createAt(name, secretPath, value)));
+    resolveSecretPaths(name).pipe(
+      Effect.flatMap(({ primary, legacy }) =>
+        legacy === undefined
+          ? createAt(name, primary, value)
+          : fileSystem.exists(legacy).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new SecretStorePersistError({
+                    resource: `secret ${name}`,
+                    cause,
+                  }),
+              ),
+              Effect.flatMap((legacyExists) =>
+                legacyExists
+                  ? Effect.fail(
+                      new SecretStorePersistError({
+                        resource: `secret ${name}`,
+                        cause: PlatformError.systemError({
+                          _tag: "AlreadyExists",
+                          module: "FileSystem",
+                          method: "link",
+                          pathOrDescriptor: legacy,
+                          description: "Legacy secret file already exists.",
+                        }),
+                      }),
+                    )
+                  : createAt(name, primary, value),
+              ),
+            ),
+      ),
+    );
 
   const createAt = (name: string, secretPath: string, value: Uint8Array) =>
     crypto.uuidV4().pipe(
@@ -341,20 +431,26 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("ServerSecretStore.getOrCreateRandom"),
     );
 
+  const removeSecretFile = (name: string, secretPath: string) =>
+    fileSystem.remove(secretPath).pipe(
+      Effect.catch((cause) =>
+        cause.reason._tag === "NotFound"
+          ? Effect.void
+          : Effect.fail(
+              new SecretStoreRemoveError({
+                resource: `secret ${name}`,
+                cause,
+              }),
+            ),
+      ),
+    );
+
   const remove: ServerSecretStore["Service"]["remove"] = (name) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) =>
-        fileSystem.remove(secretPath).pipe(
-          Effect.catch((cause) =>
-            cause.reason._tag === "NotFound"
-              ? Effect.void
-              : Effect.fail(
-                  new SecretStoreRemoveError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
-                ),
-          ),
+    resolveSecretPaths(name).pipe(
+      Effect.flatMap(({ primary, legacy }) =>
+        // Remove legacy first so an interrupted delete never exposes a stale legacy copy.
+        (legacy === undefined ? Effect.void : removeSecretFile(name, legacy)).pipe(
+          Effect.andThen(removeSecretFile(name, primary)),
         ),
       ),
       Effect.withSpan("ServerSecretStore.remove"),
