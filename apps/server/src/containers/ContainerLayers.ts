@@ -1,5 +1,6 @@
 import { ThreadId } from "@noli/contracts/baseSchemas";
 import { ContainerOperationError, type ContainerRecord } from "@noli/contracts/containers";
+import { MeshError } from "@noli/contracts/mesh";
 import { NOLI_PROJECT_FILE_NAME } from "@noli/contracts/noliProjectFile";
 import { ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES } from "@noli/contracts/orchestrationV2";
 import { parseNoliProjectFile } from "@noli/shared/noliProjectFile";
@@ -10,8 +11,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 
 import * as LinuxHarnesses from "../managedTools/LinuxHarnesses.ts";
+import * as MeshSsh from "../mesh/MeshSsh.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -23,6 +26,8 @@ import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerClaudeLaunch from "./ContainerClaudeLaunch.ts";
 import * as ContainerCodexLaunch from "./ContainerCodexLaunch.ts";
 import * as ContainerConnections from "./ContainerConnections.ts";
+import * as ContainerEditor from "./ContainerEditor.ts";
+import * as ContainerEditorStore from "./ContainerEditorStore.ts";
 import * as ContainerEngineWatch from "./ContainerEngineWatch.ts";
 import * as ContainerExit from "./ContainerExit.ts";
 import * as ContainerFiles from "./ContainerFiles.ts";
@@ -583,11 +588,128 @@ export const layerGuardedFileSystem = ConfinedFileSystem.guardFileSystemLayer;
 /** Single memoized ContainerStore layer shared by ContainerLayers and Docker hiding (F7). */
 export const layerStore = ContainerStore.layer;
 
+/** Bridges ContainerEditor to ContainerConnections' single-owner `container_policy` session. */
+export const layerEditorMeshPort = Layer.effect(
+  ContainerEditor.ContainerEditorMeshPort,
+  Effect.map(ContainerConnections.ContainerConnections, (connections) =>
+    ContainerEditor.ContainerEditorMeshPort.of({
+      unavailable: connections.editorUnavailable,
+      localInstanceId: connections.localMeshInstanceId,
+      currentPairing: connections.currentEditorPairing,
+      requestHelper: connections.requestEditorHelper,
+      register: connections.editorRegister,
+      renew: connections.editorRenew,
+      revoke: connections.editorRevoke,
+      events: connections.editorEvents,
+    }),
+  ),
+);
+
+/** Bridges ContainerEditor to managed OpenSSH container aliases (`MeshContainerSsh`). */
+const layerEditorSshPort = Layer.effect(
+  ContainerEditor.ContainerEditorSshPort,
+  Effect.map(Effect.serviceOption(MeshSsh.MeshContainerSsh), (ssh) =>
+    Option.isSome(ssh)
+      ? ContainerEditor.ContainerEditorSshPort.of({
+          aliasFor: ssh.value.aliasFor,
+          ...(ssh.value.lookupAlias === undefined ? {} : { lookupAlias: ssh.value.lookupAlias }),
+          drop: ssh.value.drop,
+          retain: ssh.value.retain,
+        })
+      : ContainerEditor.ContainerEditorSshPort.of({
+          aliasFor: Effect.fn("ContainerEditor.ContainerEditorSshPort.aliasFor")(() =>
+            Effect.fail(
+              new MeshError({
+                reason: "unavailable",
+                detail: "Container SSH configuration is unavailable on this machine.",
+              }),
+            ),
+          ),
+          lookupAlias: Effect.fn("ContainerEditor.ContainerEditorSshPort.lookupAlias")(() =>
+            Effect.succeed(null),
+          ),
+          drop: Effect.fn("ContainerEditor.ContainerEditorSshPort.drop")(() => Effect.void),
+          retain: Effect.fn("ContainerEditor.ContainerEditorSshPort.retain")(() => Effect.void),
+        }),
+  ),
+);
+
+/** Bridges ContainerEditor to live running thread container generations. */
+export const layerEditorThreadPort = Layer.effect(
+  ContainerEditor.ContainerEditorThreadPort,
+  Effect.map(ContainerStore.ContainerStore, (store) =>
+    ContainerEditor.ContainerEditorThreadPort.of({
+      runningGeneration: Effect.fn("ContainerEditorThreadPort.runningGeneration")(
+        function* (threadId) {
+          const record = yield* store.get(threadId);
+          return record !== null &&
+            record.executionTarget === "container" &&
+            record.desiredState === "running" &&
+            record.actualState === "running" &&
+            record.taintReason === null
+            ? record.generation
+            : null;
+        },
+      ),
+    }),
+  ),
+);
+
+/** Hooks container thread & Mesh pairing invalidation plus push notifications into ContainerEditor. */
+export const layerEditorLifecycle = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const editor = yield* ContainerEditor.ContainerEditor;
+    const reconciler = yield* ContainerReconciler.ContainerReconciler;
+    const connections = yield* ContainerConnections.ContainerConnections;
+    const store = yield* ContainerStore.ContainerStore;
+
+    const unregisterLifecycle = reconciler.registerLifecycleListener((threadId, reason) =>
+      Effect.gen(function* () {
+        if (reason === "import") return;
+        if (reason === "delete") {
+          yield* editor.endForThread(threadId, "deleted");
+          return;
+        }
+        if (reason === "rebuild") {
+          yield* editor.endForThread(threadId, "rebuilt");
+          return;
+        }
+        const record = yield* store.get(threadId);
+        const endReason =
+          record?.desiredState === "absent"
+            ? "archived"
+            : record?.desiredState === "stopped"
+              ? "settled"
+              : "container_stopped";
+        yield* editor.endForThread(threadId, endReason);
+      }),
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(unregisterLifecycle));
+
+    const unregisterPairing = connections.registerPairingInvalidationListener((event) =>
+      event.pairingIdentity === undefined
+        ? Effect.void
+        : editor.endForPairing(event.pairingIdentity, event.reason),
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(unregisterPairing));
+
+    if (reconciler.notifyEditorChanged !== undefined) {
+      const notifyEditorChanged = reconciler.notifyEditorChanged;
+      yield* editor.changes.pipe(
+        Stream.runForEach((attachment) => notifyEditorChanged(attachment.threadId)),
+        Effect.ignoreCause,
+        Effect.forkScoped,
+      );
+    }
+  }),
+);
+
 /** Composes all container services so `noliServerLayers.ts` wires them in one seam. */
 export const layer = (() => {
   const stage0 = Layer.mergeAll(
     layerTransport,
     layerStore,
+    ContainerEditorStore.layer,
     ContainerGitCredentials.layer,
     ContainerHostFork.layerDispatcher,
   );
@@ -632,7 +754,13 @@ export const layer = (() => {
     ContainerOpenCodeLaunch.layer,
     ContainerConnections.layer,
   ).pipe(Layer.provideMerge(stage4));
-  const stage6 = ContainerFiles.layer.pipe(Layer.provideMerge(stage5));
+  const stage5b = ContainerEditor.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerEditorMeshPort, layerEditorSshPort, layerEditorThreadPort)),
+    Layer.provideMerge(stage5),
+  );
+  const stage6 = Layer.mergeAll(ContainerFiles.layer, layerEditorLifecycle).pipe(
+    Layer.provideMerge(stage5b),
+  );
   return Layer.mergeAll(ContainerTranscripts.layer, ContainerAntigravityLaunch.layer).pipe(
     Layer.provideMerge(stage6),
   );

@@ -1191,4 +1191,26 @@ describe("container RPC and policy authorization", () => {
     );
     expect(WS_METHODS.containerListConnections in CLIENT_GUARDED_RPC_SCOPES).toBe(false);
   });
+
+  it("requires terminal:operate for container editor mutations and orchestration:read for status/subscription", () => {
+    for (const method of [
+      WS_METHODS.containerGrantEditor,
+      WS_METHODS.containerRenewEditor,
+      WS_METHODS.containerRevokeEditor,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthTerminalOperateScope);
+      expect(CLIENT_GUARDED_RPC_SCOPES[method]).toBe(AuthTerminalOperateScope);
+      expect(clientRpcRequiredScopes(method, {})).toEqual([AuthTerminalOperateScope]);
+    }
+    expect(requiredScopeForRpcMethod(WS_METHODS.subscribeContainerEditor)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.subscribeContainerEditor]).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.containerEditorStatus)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(WS_METHODS.containerEditorStatus in CLIENT_GUARDED_RPC_SCOPES).toBe(false);
+  });
 });

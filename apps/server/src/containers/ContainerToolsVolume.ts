@@ -174,6 +174,48 @@ function hashFileStreaming(filePath: string): Promise<string> {
 }
 
 /**
+ * Writes host-synthesized read-only `/etc/passwd` and `/etc/group` files at caller-chosen paths
+ * so each thread or ephemeral helper container owns its own SELinux-relabellable identity files.
+ */
+export const writeIdentityFilesAt = Effect.fn("ContainerToolsVolume.writeIdentityFilesAt")(
+  function* (passwdPath: string, groupPath: string, uid: number, gid: number) {
+    const passwd = [
+      "root:x:0:0:root:/root:/bin/sh",
+      `noli-agent:x:${uid}:${gid}:Noli Agent:/noli/home:/bin/bash`,
+      `noli-bridge:x:${CONTAINER_BRIDGE_UID}:${gid}:Noli Bridge:/nonexistent:/usr/sbin/nologin`,
+      "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
+      "",
+    ].join("\n");
+    const group = [
+      "root:x:0:",
+      `noli-agent:x:${gid}:noli-agent,noli-bridge`,
+      "nogroup:x:65534:",
+      "",
+    ].join("\n");
+
+    yield* Effect.tryPromise({
+      try: async () => {
+        await NodeFSP.mkdir(NodePath.dirname(passwdPath), { recursive: true, mode: 0o700 });
+        await NodeFSP.mkdir(NodePath.dirname(groupPath), { recursive: true, mode: 0o700 });
+        await NodeFSP.rm(passwdPath, { force: true });
+        await NodeFSP.writeFile(passwdPath, passwd, { mode: 0o444 });
+        await NodeFSP.chmod(passwdPath, 0o444);
+        await NodeFSP.rm(groupPath, { force: true });
+        await NodeFSP.writeFile(groupPath, group, { mode: 0o444 });
+        await NodeFSP.chmod(groupPath, 0o444);
+      },
+      catch: (cause) =>
+        new ContainerOperationError({
+          operation: "writeIdentityFiles",
+          detail: cause instanceof Error ? cause.message : String(cause),
+        }),
+    });
+
+    return { passwdPath, groupPath };
+  },
+);
+
+/**
  * Writes host-synthesized read-only `/etc/passwd` and `/etc/group` files so dynamic host UIDs
  * and the distinct `noli-bridge` UID (`65532`) resolve inside the container without mutating images.
  */
@@ -183,39 +225,12 @@ export const ensureIdentityFiles = Effect.fn("ContainerToolsVolume.ensureIdentit
   uid: number,
   gid: number,
 ) {
-  const passwdPath = paths.passwdPathFor(threadId);
-  const groupPath = paths.groupPathFor(threadId);
-  const passwd = [
-    "root:x:0:0:root:/root:/bin/sh",
-    `noli-agent:x:${uid}:${gid}:Noli Agent:/noli/home:/bin/bash`,
-    `noli-bridge:x:${CONTAINER_BRIDGE_UID}:${gid}:Noli Bridge:/nonexistent:/usr/sbin/nologin`,
-    "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
-    "",
-  ].join("\n");
-  const group = [
-    "root:x:0:",
-    `noli-agent:x:${gid}:noli-agent,noli-bridge`,
-    "nogroup:x:65534:",
-    "",
-  ].join("\n");
-
-  yield* Effect.tryPromise({
-    try: async () => {
-      await NodeFSP.rm(passwdPath, { force: true });
-      await NodeFSP.writeFile(passwdPath, passwd, { mode: 0o444 });
-      await NodeFSP.chmod(passwdPath, 0o444);
-      await NodeFSP.rm(groupPath, { force: true });
-      await NodeFSP.writeFile(groupPath, group, { mode: 0o444 });
-      await NodeFSP.chmod(groupPath, 0o444);
-    },
-    catch: (cause) =>
-      new ContainerOperationError({
-        operation: "writeIdentityFiles",
-        detail: cause instanceof Error ? cause.message : String(cause),
-      }),
-  });
-
-  return { passwdPath, groupPath };
+  return yield* writeIdentityFilesAt(
+    paths.passwdPathFor(threadId),
+    paths.groupPathFor(threadId),
+    uid,
+    gid,
+  );
 });
 
 const isStaticExecutableFile = async (filePath: string, arch: "arm64" | "amd64") => {

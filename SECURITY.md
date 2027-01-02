@@ -83,6 +83,30 @@ also have no route to shared content. The human-only controls are an application
 boundary. An operator with arbitrary code execution as the OS user already controls
 that user's computer.
 
+## Confined threads (Noli Containers)
+
+A thread running in **Noli Containers** adds a confinement boundary between the
+agent's processes and the host OS account:
+
+- **Host-gateway credential isolation.** The container runs with
+  `NetworkMode: "none"`, a read-only rootfs, and dropped capabilities. Provider
+  and Git credentials remain on the host gateway (`ContainerIngress`,
+  `ContainerModelGateway`, `ContainerGitAuthz`) and are never written into the
+  container; the container never receives the host Docker/Podman socket.
+- **Monotonic confinement.** Container confinement never silently downgrades to
+  host execution across forks, delegations, or paired Mesh peer links. Moving
+  work back to the host requires an explicit human review flow (Continue on Host).
+- **Explicit human authority for cross-boundary leases.** Widening host container
+  policy (`containerPolicy`) requires `access:write` (never held by remote Mesh
+  controllers). Container-to-container (C2C) ports and editor SSH access require
+  explicit human consent/approval, bind to container generations and Mesh pairing
+  identities, and revoke on stop, rebuild, delete, expiry, or pairing/role change.
+- **Engine and SELinux boundaries.** Rootful Podman and forwarded Podman sockets
+  are refused; rootless Podman is qualified with a live local-volume probe and
+  `--userns=keep-id`. Under enforcing SELinux, only `volume` workspaces are
+  allowed (no host bind relabelling) and ephemeral helpers use isolated metadata
+  directories separate from the running thread container.
+
 ## A real finding crosses one of these
 
 1. **No credential → session.** Any route or socket granting access without
@@ -91,9 +115,10 @@ that user's computer.
    declared scope; pairing or token exchange widening a grant; an
    `mcp-client` session reaching a non-`/mcp` route; a read-only MCP grant
    calling a write tool.
-3. **Mode or policy escalation.** An agent, MCP client, or peer link acting
-   above its runtime-mode ceiling, `linkOrigin`, `Noli-Mode-Limit`, or managed
-   policy.
+3. **Mode, policy, or confinement escalation.** An agent, MCP client, or peer
+   link acting above its runtime-mode ceiling, `linkOrigin`, `Noli-Mode-Limit`,
+   managed policy, or container confinement boundary (including silent downgrade
+   from container to host execution or leaking host credentials into a container).
 4. **Revocation that doesn't take effect.** A revoked session, pairing link,
    or peer link that still works. Documented exception: signed asset URLs last
    until they expire.
@@ -188,6 +213,7 @@ that user's computer.
 - MCP: [`auth/McpOAuth.ts`](apps/server/src/auth/McpOAuth.ts), [`mcp/McpToolAccess.ts`](apps/server/src/mcp/McpToolAccess.ts), [`mcp/threadAccess.ts`](apps/server/src/mcp/threadAccess.ts), [`mcp/linkOrigin.ts`](apps/server/src/mcp/linkOrigin.ts)
 - Files and assets: [`workspace/WorkspaceFileSystem.ts`](apps/server/src/workspace/WorkspaceFileSystem.ts), [`assets/AssetAccess.ts`](apps/server/src/assets/AssetAccess.ts)
 - Managed policy: [`apps/server/src/policy`](apps/server/src/policy)
+- Container confinement, engine policy, C2C & editor SSH leases: [`apps/server/src/containers`](apps/server/src/containers)
 - Desktop preview isolation: [`preview/WebviewPreferences.ts`](apps/desktop/src/preview/WebviewPreferences.ts)
 
 ## How to audit and triage

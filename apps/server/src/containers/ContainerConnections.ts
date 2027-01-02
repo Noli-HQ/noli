@@ -23,6 +23,7 @@ import {
   type ContainerRequestConnectionInput,
   type ContainerRevokeConnectionInput,
 } from "@noli/contracts/containers";
+import { managedCapabilityDenial } from "@noli/contracts/managedPolicy";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -32,20 +33,30 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as MeshControl from "../mesh/MeshControl.ts";
+import * as MeshHelper from "../mesh/MeshHelper.ts";
 import * as MeshIngress from "../mesh/MeshIngress.ts";
 import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
+import {
+  type ContainerEditorBinding,
+  ContainerEditorMeshError,
+  type ContainerEditorMeshEvent,
+  type ContainerEditorPairing,
+} from "./ContainerEditor.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
@@ -237,6 +248,12 @@ export type ConnectionRequestStatusOutcome =
       readonly requestId: RuntimeRequestId;
     };
 
+interface ContainerPairingInvalidationEvent {
+  readonly pairingIdentity?: string | undefined;
+  readonly peerInstanceId?: string | undefined;
+  readonly reason: "role_lost" | "pairing_replaced" | "unpaired";
+}
+
 export class ContainerConnections extends Context.Service<
   ContainerConnections,
   {
@@ -273,6 +290,29 @@ export class ContainerConnections extends Context.Service<
     readonly reconcileNow: Effect.Effect<void>;
     /** Reports whether IPC 10 + restricted broker are currently ready for cross-machine C2C. */
     readonly isMeshC2cReady: Effect.Effect<boolean>;
+    /** Reports whether IPC 10 + restricted broker + policy allow container editor SSH. */
+    readonly isMeshEditorSshReady: Effect.Effect<boolean>;
+    /** Shared single-owner `container_policy` bridge for ContainerEditor (never opens a 2nd session). */
+    readonly editorUnavailable: Effect.Effect<string | null>;
+    readonly localMeshInstanceId: Effect.Effect<string | null>;
+    readonly currentEditorPairing: (
+      direction: "inbound" | "outbound",
+      peerInstanceId: string,
+    ) => Effect.Effect<ContainerEditorPairing | null, ContainerEditorMeshError>;
+    readonly requestEditorHelper: Effect.Effect<void>;
+    readonly editorRegister: (
+      binding: ContainerEditorBinding,
+    ) => Effect.Effect<void, ContainerEditorMeshError>;
+    readonly editorRenew: (
+      grantId: string,
+      expiresAtMs: number,
+    ) => Effect.Effect<void, ContainerEditorMeshError>;
+    readonly editorRevoke: (grantId: string) => Effect.Effect<void, ContainerEditorMeshError>;
+    readonly editorEvents: Stream.Stream<ContainerEditorMeshEvent>;
+    /** Subscribes to authoritative Mesh pairing replacement, role-loss, and unpair events. */
+    readonly registerPairingInvalidationListener: (
+      listener: (event: ContainerPairingInvalidationEvent) => Effect.Effect<void>,
+    ) => () => void;
   }
 >()("noli/containers/ContainerConnections") {}
 
@@ -417,6 +457,8 @@ interface InstalledGrantRuntime {
   readonly sourceThreadId: ThreadId;
   readonly localPort: number | null;
   readonly policyEpoch: number | null;
+  readonly policyRegisteredEpoch: number | null;
+  readonly policyExpiresAtMs: number | null;
   readonly brokerEpoch: number;
   readonly threadEpoch: number;
   readonly revision: number;
@@ -469,8 +511,10 @@ const make = Effect.gen(function* () {
   const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   const meshControl = yield* Effect.serviceOption(MeshControl.MeshControl);
+  const meshLocalHelper = yield* Effect.serviceOption(MeshHelper.MeshLocalHelper);
   const meshIngress = yield* Effect.serviceOption(MeshIngress.MeshIngress);
   const meshPaths = yield* Effect.serviceOption(MeshPaths.MeshPaths);
+  const managedPolicy = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
   const customPeerTransport = yield* Effect.serviceOption(ContainerC2CPeerTransport);
 
   const localEnvironmentId = Option.isSome(serverEnvironment)
@@ -497,15 +541,87 @@ const make = Effect.gen(function* () {
     string,
     { readonly generation: number; readonly fiber: Fiber.Fiber<void, never> }
   >();
+  const pairingInvalidationListeners = new Set<
+    (event: ContainerPairingInvalidationEvent) => Effect.Effect<void>
+  >();
+  const editorEventsPubSub = yield* PubSub.sliding<ContainerEditorMeshEvent>(256);
   const policyLock = Semaphore.makeUnsafe(1);
 
   let brokerEpoch = 1;
+  let brokerLifecycleSeq = 1;
   let activePolicySession: MeshControl.ContainerPolicySession | null = null;
   let activePolicyScope: Scope.Closeable | null = null;
+  let activePolicyInstanceId: string | null = null;
+  let activePolicyCaps: { readonly c2c: boolean; readonly containerSsh: boolean } = {
+    c2c: false,
+    containerSsh: false,
+  };
+  let editorBrokerFenced = false;
+  const editorRegisteredInPolicyEpoch = new Map<
+    string,
+    { readonly policyEpoch: number; readonly expiresAtMs: number }
+  >();
+  let lastProbedHelperCaps: {
+    readonly supported: boolean;
+    readonly c2c: boolean;
+    readonly containerSsh: boolean;
+    readonly legacy: boolean;
+    readonly localHelperEpoch: number | null;
+  } | null = null;
+  let lastBrokerCapabilities: {
+    readonly brokerEpoch: number;
+    readonly probedOk: boolean;
+    readonly ready: boolean;
+    readonly c2c: boolean;
+    readonly containerSsh: boolean;
+  } | null = null;
   let meshC2cReady = false;
+  let meshEditorSshReady = false;
   let cachedLocalInstanceId: string | null = null;
   let retryBackoffMs = RECONCILE_RETRY_MIN_MS;
   let retryFiber: Fiber.Fiber<void, never> | null = null;
+
+  const editorPolicyDenial = (): string | null =>
+    Option.isSome(managedPolicy)
+      ? (managedCapabilityDenial(managedPolicy.value.summary, "containerEditors") ?? null)
+      : null;
+
+  const notifyThreadsConnectionsChanged = (
+    row: Pick<
+      ContainerStore.ContainerC2CGrantRow,
+      "direction" | "sourceThreadId" | "targetThreadId"
+    >,
+  ): Effect.Effect<void> => {
+    const notify = reconciler.notifyConnectionsChanged;
+    if (notify === undefined) return Effect.void;
+    const threads = new Set<ThreadId>();
+    if (row.direction === "local" || row.direction === "outbound") {
+      threads.add(row.sourceThreadId);
+    }
+    if (row.direction === "local" || row.direction === "inbound") {
+      threads.add(row.targetThreadId);
+    }
+    return Effect.forEach(threads, (threadId) => notify(threadId).pipe(Effect.ignore), {
+      discard: true,
+    });
+  };
+
+  const notifyPairingInvalidated = (
+    event: ContainerPairingInvalidationEvent,
+  ): Effect.Effect<void> =>
+    Effect.forEach(
+      Array.from(pairingInvalidationListeners),
+      (listener) => listener(event).pipe(Effect.ignoreCause),
+      { discard: true },
+    );
+
+  const registerPairingInvalidationListener: ContainerConnections["Service"]["registerPairingInvalidationListener"] =
+    (listener) => {
+      pairingInvalidationListeners.add(listener);
+      return () => {
+        pairingInvalidationListeners.delete(listener);
+      };
+    };
 
   const reconcileWake = yield* Queue.sliding<void>(1);
   const expiryWake = yield* Queue.sliding<void>(1);
@@ -578,14 +694,21 @@ const make = Effect.gen(function* () {
     retryBackoffMs = RECONCILE_RETRY_MIN_MS;
   });
 
-  const setMeshC2cReady = Effect.fnUntraced(function* (ready: boolean) {
-    if (meshC2cReady === ready) return;
-    meshC2cReady = ready;
+  const setMeshContainerCapabilities = Effect.fnUntraced(function* (next: {
+    readonly c2c: boolean;
+    readonly editorSsh: boolean;
+  }) {
+    if (meshC2cReady === next.c2c && meshEditorSshReady === next.editorSsh) return;
+    meshC2cReady = next.c2c;
+    meshEditorSshReady = next.editorSsh;
     if (
       Option.isSome(serverEnvironment) &&
       serverEnvironment.value.setContainerCapabilities !== undefined
     ) {
-      yield* serverEnvironment.value.setContainerCapabilities({ containerC2c: ready });
+      yield* serverEnvironment.value.setContainerCapabilities({
+        containerC2c: next.c2c,
+        containerEditorSsh: next.editorSsh,
+      });
     }
   });
 
@@ -779,47 +902,153 @@ const make = Effect.gen(function* () {
     c2cWatchByThread.set(threadId, { generation, fiber });
   });
 
-  const checkHelperSupportsIpc10C2c = Effect.fnUntraced(function* () {
+  const isDefiniteUnsupportedCapabilityError = (err: MeshControl.MeshControlError): boolean => {
+    if (err._tag !== "MeshHelperRejectedError") return false;
+    if (MeshControl.isUnsupportedControlError(err)) return true;
+    return /does not advertise desktop IPC 10/i.test(err.detail);
+  };
+
+  const checkHelperContainerCapabilities = Effect.fnUntraced(function* () {
     if (Option.isNone(meshControl) || meshControl.value.containerCapabilities === undefined) {
-      return { supported: false as const, caps: null };
+      return {
+        c2c: false,
+        containerSsh: false,
+        any: false,
+        caps: null,
+        authoritative: true,
+        legacy: true,
+      };
     }
-    const caps = yield* meshControl.value
-      .containerCapabilities()
-      .pipe(Effect.orElseSucceed(() => null));
-    if (!MeshControl.helperSupportsC2c(caps)) {
-      return { supported: false as const, caps };
+    const probed = yield* meshControl.value.containerCapabilities().pipe(
+      Effect.map((caps) => ({ ok: true as const, caps })),
+      Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+    );
+    if (!probed.ok) {
+      if (probed.err._tag === "MeshHelperUnavailableError") {
+        lastProbedHelperCaps = null;
+        return {
+          c2c: false,
+          containerSsh: false,
+          any: false,
+          caps: null,
+          authoritative: false,
+          legacy: false,
+        };
+      }
+      if (!isDefiniteUnsupportedCapabilityError(probed.err)) {
+        // Do not permanently cache transient protocol errors or busy rejections as unsupported.
+        return {
+          c2c: false,
+          containerSsh: false,
+          any: false,
+          caps: null,
+          authoritative: false,
+          legacy: false,
+        };
+      }
+      const localEpoch = Option.isSome(meshLocalHelper)
+        ? (yield* SubscriptionRef.get(meshLocalHelper.value.state)).epoch
+        : null;
+      lastProbedHelperCaps = {
+        supported: false,
+        c2c: false,
+        containerSsh: false,
+        legacy: true,
+        localHelperEpoch: localEpoch,
+      };
+      return {
+        c2c: false,
+        containerSsh: false,
+        any: false,
+        caps: null,
+        authoritative: true,
+        legacy: true,
+      };
     }
-    return { supported: true as const, caps: caps! };
+    const c2c = MeshControl.helperSupportsC2c(probed.caps);
+    const containerSsh = MeshControl.helperSupportsContainerSsh(probed.caps);
+    const legacy = !MeshControl.isHelperIpc10(probed.caps);
+    const localEpoch = Option.isSome(meshLocalHelper)
+      ? (yield* SubscriptionRef.get(meshLocalHelper.value.state)).epoch
+      : null;
+    lastProbedHelperCaps = {
+      supported: c2c || containerSsh,
+      c2c,
+      containerSsh,
+      legacy,
+      localHelperEpoch: localEpoch,
+    };
+    return {
+      c2c,
+      containerSsh,
+      any: c2c || containerSsh,
+      caps: probed.caps,
+      authoritative: true,
+      legacy,
+    };
   });
 
-  // Fail closed unless restricted broker explicitly advertises meshBrokerApi >= 1 and dial_local.
-  const probeBrokerReadyForMesh = Effect.fnUntraced(function* () {
-    if (broker.probeRestrictedSocket === undefined) return false;
+  const checkHelperSupportsIpc10C2c = Effect.fnUntraced(function* () {
+    const res = yield* checkHelperContainerCapabilities();
+    return { supported: res.c2c, caps: res.caps };
+  });
+
+  // Fail closed unless restricted broker explicitly advertises meshBrokerApi >= 1 and required ops.
+  const probeBrokerCapabilitiesForMesh = Effect.fnUntraced(function* () {
+    if (broker.probeRestrictedSocket === undefined) {
+      return { probedOk: false, ready: false, c2c: false, containerSsh: false };
+    }
+    const epochAtProbe = brokerEpoch;
     const probed = yield* broker
       .probeRestrictedSocket()
       .pipe(
         Effect.orElseSucceed(() => ({ ok: false }) as ContainerBroker.BrokerRestrictedProbeResult),
       );
-    if (!probed.ok) return false;
+    if (!probed.ok) {
+      return { probedOk: false, ready: false, c2c: false, containerSsh: false };
+    }
     if (probed.meshBrokerApi === undefined || probed.meshBrokerApi < MESH_BROKER_API_VERSION) {
-      return false;
+      const res = { probedOk: true, ready: false, c2c: false, containerSsh: false };
+      if (brokerEpoch === epochAtProbe) {
+        lastBrokerCapabilities = { brokerEpoch: epochAtProbe, ...res };
+      }
+      return res;
     }
-    if (probed.ops === undefined || !probed.ops.includes("dial_local")) {
-      return false;
+    const ops = probed.ops ?? [];
+    const c2c = ops.includes("dial_local");
+    const containerSsh = ops.includes("exec_stdio") && ops.includes("sftp_stdio");
+    const res = { probedOk: true, ready: c2c || containerSsh, c2c, containerSsh };
+    if (brokerEpoch === epochAtProbe) {
+      lastBrokerCapabilities = { brokerEpoch: epochAtProbe, ...res };
     }
-    return true;
+    return res;
+  });
+
+  const probeBrokerReadyForMesh = Effect.fnUntraced(function* () {
+    const res = yield* probeBrokerCapabilitiesForMesh();
+    return res.c2c;
   });
 
   const fenceMeshPolicySession = Effect.fnUntraced(function* (options?: {
     readonly unbindOutbound?: boolean | undefined;
   }) {
+    const hadSession = activePolicySession !== null;
+    const wasBrokerFenced = editorBrokerFenced;
     const scopeToClose = activePolicyScope;
     activePolicySession = null;
     activePolicyScope = null;
-    yield* setMeshC2cReady(false);
+    activePolicyInstanceId = null;
+    activePolicyCaps = { c2c: false, containerSsh: false };
+    editorBrokerFenced = false;
+    editorRegisteredInPolicyEpoch.clear();
+    lastProbedHelperCaps = null;
+    yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
+    if (hadSession && !wasBrokerFenced) {
+      yield* PubSub.publish(editorEventsPubSub, { _tag: "SessionLost" });
+    }
     const toUnbind: Array<string> = [];
     for (const [grantId, rt] of installedByGrant) {
-      if (rt.policyEpoch !== null) {
+      if (rt.policyEpoch !== null || rt.policyRegisteredEpoch !== null) {
         if (options?.unbindOutbound === true && rt.direction === "outbound") {
           toUnbind.push(grantId);
         }
@@ -828,6 +1057,8 @@ const make = Effect.gen(function* () {
           state: "absent",
           localPort: null,
           policyEpoch: null,
+          policyRegisteredEpoch: null,
+          policyExpiresAtMs: null,
         });
       }
     }
@@ -849,12 +1080,12 @@ const make = Effect.gen(function* () {
             return activePolicySession;
           }
           if (Option.isNone(meshControl) || meshControl.value.openContainerPolicy === undefined) {
-            yield* setMeshC2cReady(false);
+            yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
             return null;
           }
-          const { supported } = yield* checkHelperSupportsIpc10C2c();
-          if (!supported) {
-            yield* setMeshC2cReady(false);
+          const helperCaps = yield* checkHelperContainerCapabilities();
+          if (!helperCaps.any) {
+            yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
             return null;
           }
           const sessionScope = yield* Scope.fork(bgScope);
@@ -864,28 +1095,92 @@ const make = Effect.gen(function* () {
           );
           if (opened === null) {
             yield* Scope.close(sessionScope, Exit.void).pipe(Effect.ignore);
-            yield* setMeshC2cReady(false);
+            yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
             return null;
           }
-          activePolicySession = opened;
-          activePolicyScope = sessionScope;
+          let sessionClosed = false;
+          // Watch session close immediately so a disconnect during init is never missed.
+          yield* opened.closed.pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                sessionClosed = true;
+                if (activePolicySession === opened) {
+                  yield* fenceMeshPolicySession();
+                  yield* wakeReconcile();
+                }
+              }),
+            ),
+            Effect.ignoreCause,
+            Effect.forkIn(bgScope),
+          );
 
-          const brokerReady = yield* probeBrokerReadyForMesh();
+          const status = yield* meshControl.value.status.pipe(Effect.orElseSucceed(() => null));
+          const helperInstanceId =
+            status !== null && status.instance_id.trim().length > 0
+              ? status.instance_id
+              : cachedLocalInstanceId;
+          if (helperInstanceId !== null && helperInstanceId.length > 0) {
+            cachedLocalInstanceId = helperInstanceId;
+          }
+
+          const brokerCaps = yield* probeBrokerCapabilitiesForMesh();
+          const effectiveC2c = helperCaps.c2c && brokerCaps.c2c;
+          const effectiveEditorSsh =
+            helperCaps.containerSsh && brokerCaps.containerSsh && editorPolicyDenial() === null;
           yield* opened
             .brokerState({
-              ready: brokerReady,
+              ready: effectiveC2c || effectiveEditorSsh,
               meshBrokerApi: MESH_BROKER_API_VERSION,
-              c2c: brokerReady,
-              containerSsh: false,
+              c2c: effectiveC2c,
+              containerSsh: effectiveEditorSsh,
             })
             .pipe(Effect.ignore);
-          yield* setMeshC2cReady(brokerReady);
 
-          // Consume coalesced Mesh -> Node grant_state events (`attached | detached | retired`).
+          if (sessionClosed) {
+            yield* Scope.close(sessionScope, Exit.void).pipe(Effect.ignore);
+            yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
+            return null;
+          }
+
+          const brokerUnreadyForEditors =
+            helperCaps.containerSsh && !brokerCaps.containerSsh && editorPolicyDenial() === null;
+          yield* setMeshContainerCapabilities({ c2c: effectiveC2c, editorSsh: effectiveEditorSsh });
+          if (sessionClosed) {
+            yield* Scope.close(sessionScope, Exit.void).pipe(Effect.ignore);
+            yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
+            return null;
+          }
+          // Publish active session state and SessionReady atomically with zero intermediate yields
+          // so concurrent `editorEvents` subscribers never observe a duplicate SessionReady.
+          yield* Effect.sync(() => {
+            activePolicySession = opened;
+            activePolicyScope = sessionScope;
+            activePolicyInstanceId = helperInstanceId;
+            activePolicyCaps = { c2c: helperCaps.c2c, containerSsh: helperCaps.containerSsh };
+            editorBrokerFenced = brokerUnreadyForEditors;
+            if (helperInstanceId !== null && !brokerUnreadyForEditors) {
+              PubSub.publishUnsafe(editorEventsPubSub, {
+                _tag: "SessionReady",
+                policyEpoch: opened.policyEpoch,
+                instanceId: helperInstanceId,
+              });
+            }
+          });
+
+          // Consume coalesced Mesh -> Node grant_state events (`attached | detached | retired`)
+          // and fan out to both ContainerEditor and C2C over the single-owner session.
           yield* opened.events.pipe(
             Stream.runForEach((event) =>
               Effect.gen(function* () {
+                yield* PubSub.publish(editorEventsPubSub, {
+                  _tag: "GrantState",
+                  policyEpoch: event.policy_epoch,
+                  grantId: event.grant_id,
+                  state: event.state,
+                  reason: event.reason,
+                });
                 if (event.state === "retired") {
+                  editorRegisteredInPolicyEpoch.delete(event.grant_id);
                   yield* retireGrantLocally({
                     grantId: event.grant_id,
                     reason: event.reason || "mesh_retired",
@@ -898,24 +1193,268 @@ const make = Effect.gen(function* () {
             Effect.forkIn(sessionScope),
           );
 
-          // Fence immediately on policy session disconnect (Addendum §7: fenced, non-terminal).
-          yield* opened.closed.pipe(
-            Effect.andThen(
-              Effect.gen(function* () {
-                if (activePolicySession === opened) {
-                  yield* fenceMeshPolicySession();
-                  yield* wakeReconcile();
-                }
-              }),
-            ),
-            Effect.ignoreCause,
-            Effect.forkIn(bgScope),
-          );
-
           return opened;
         }),
       );
     },
+  );
+
+  const mapPolicyErrorToEditorMeshError = (
+    err: MeshControl.MeshControlError,
+  ): ContainerEditorMeshError =>
+    new ContainerEditorMeshError({
+      reason:
+        err._tag === "MeshHelperUnavailableError" ||
+        (err._tag === "MeshHelperRejectedError" && /\bbusy\b/i.test(err.detail))
+          ? "unavailable"
+          : "refused",
+      detail: err.message,
+    });
+
+  const localMeshInstanceId: ContainerConnections["Service"]["localMeshInstanceId"] = Effect.gen(
+    function* () {
+      if (activePolicyInstanceId !== null && activePolicyInstanceId.trim().length > 0) {
+        return activePolicyInstanceId;
+      }
+      if (cachedLocalInstanceId !== null && cachedLocalInstanceId.trim().length > 0) {
+        return cachedLocalInstanceId;
+      }
+      if (Option.isSome(meshControl)) {
+        const status = yield* meshControl.value.status.pipe(Effect.orElseSucceed(() => null));
+        if (status !== null && status.instance_id.trim().length > 0) {
+          cachedLocalInstanceId = status.instance_id;
+          return status.instance_id;
+        }
+      }
+      return null;
+    },
+  ).pipe(Effect.withSpan("ContainerConnections.localMeshInstanceId"));
+
+  const editorUnavailable: ContainerConnections["Service"]["editorUnavailable"] = Effect.gen(
+    function* () {
+      const denial = editorPolicyDenial();
+      if (denial !== null) return denial;
+      if (Option.isNone(meshControl)) {
+        return "The Noli Mesh helper is unavailable on this machine.";
+      }
+      const localState = Option.isSome(meshLocalHelper)
+        ? yield* SubscriptionRef.get(meshLocalHelper.value.state)
+        : null;
+      if (localState?.unavailable !== null && localState?.unavailable !== undefined) {
+        return localState.unavailable;
+      }
+      if (broker.probeRestrictedSocket === undefined) {
+        return "Noli's container broker does not support container editor SSH.";
+      }
+      // Fast-path from cached active policy session so status/open/subscribe never block on live IPC/broker probes.
+      if (activePolicySession !== null) {
+        if (!activePolicyCaps.containerSsh) {
+          return "Noli's Mesh helper is too old to open containers in an editor. Update Noli, then try again.";
+        }
+        if (meshEditorSshReady) {
+          return null;
+        }
+        if (
+          lastBrokerCapabilities !== null &&
+          lastBrokerCapabilities.brokerEpoch === brokerEpoch &&
+          lastBrokerCapabilities.probedOk &&
+          !lastBrokerCapabilities.containerSsh
+        ) {
+          return "Noli's container broker does not support container editor SSH. Update Noli, then try again.";
+        }
+        return null;
+      }
+      if (
+        lastProbedHelperCaps !== null &&
+        !lastProbedHelperCaps.containerSsh &&
+        (localState === null || lastProbedHelperCaps.localHelperEpoch === localState.epoch)
+      ) {
+        return "Noli's Mesh helper is too old to open containers in an editor. Update Noli, then try again.";
+      }
+      // In local_only standby (mode === null, unavailable === null), allow ContainerEditor.open to
+      // trigger requestHelper lazily instead of failing before the helper is requested.
+      if (localState === null || localState.mode !== null) {
+        const helperCaps = yield* checkHelperContainerCapabilities();
+        if (helperCaps.authoritative && !helperCaps.containerSsh) {
+          return "Noli's Mesh helper is too old to open containers in an editor. Update Noli, then try again.";
+        }
+      }
+      const brokerCaps =
+        lastBrokerCapabilities !== null && lastBrokerCapabilities.brokerEpoch === brokerEpoch
+          ? lastBrokerCapabilities
+          : yield* probeBrokerCapabilitiesForMesh();
+      if (brokerCaps.probedOk && !brokerCaps.containerSsh) {
+        return "Noli's container broker does not support container editor SSH. Update Noli, then try again.";
+      }
+      return null;
+    },
+  ).pipe(Effect.withSpan("ContainerConnections.editorUnavailable"));
+
+  const currentEditorPairing: ContainerConnections["Service"]["currentEditorPairing"] = Effect.fn(
+    "ContainerConnections.currentEditorPairing",
+  )(function* (direction, peerInstanceId) {
+    if (Option.isNone(meshControl)) {
+      return yield* new ContainerEditorMeshError({
+        reason: "unavailable",
+        detail: "Noli Mesh is unavailable on this machine.",
+      });
+    }
+    const status = yield* meshControl.value.status.pipe(
+      Effect.mapError(mapPolicyErrorToEditorMeshError),
+    );
+    if (!isMeshPairingAuthoritative(status)) {
+      return yield* new ContainerEditorMeshError({
+        reason: "unavailable",
+        detail: "Noli Mesh is not currently online.",
+      });
+    }
+    if (direction === "inbound") {
+      const controller = status.controllers.find((entry) => entry.controller_id === peerInstanceId);
+      if (controller === undefined) return null;
+      return {
+        identity: `${controller.controller_id}:${controller.generation}`,
+        allowsEditors: MeshIngress.meshRoleMayLink(controller.role),
+      } satisfies ContainerEditorPairing;
+    }
+    const server = status.servers.find((entry) => entry.instance_id === peerInstanceId);
+    if (server === undefined) return null;
+    return {
+      identity: `server:${server.instance_id}:${server.peer_id}`,
+      allowsEditors: true,
+    } satisfies ContainerEditorPairing;
+  });
+
+  const requestEditorHelper: ContainerConnections["Service"]["requestEditorHelper"] = Effect.gen(
+    function* () {
+      if (Option.isSome(meshLocalHelper)) {
+        yield* meshLocalHelper.value.request;
+      }
+      yield* wakeReconcile();
+    },
+  ).pipe(Effect.withSpan("ContainerConnections.requestEditorHelper"));
+
+  const editorRegister: ContainerConnections["Service"]["editorRegister"] = Effect.fn(
+    "ContainerConnections.editorRegister",
+  )(function* (binding) {
+    const denial = editorPolicyDenial();
+    if (denial !== null) {
+      return yield* new ContainerEditorMeshError({
+        reason: "refused",
+        detail: denial,
+      });
+    }
+    const session = activePolicySession;
+    if (session === null || editorBrokerFenced) {
+      return yield* new ContainerEditorMeshError({
+        reason: "unavailable",
+        detail:
+          session === null
+            ? "Mesh container_policy session is not active."
+            : "Container broker is restarting; editor SSH is temporarily unavailable.",
+      });
+    }
+    if (
+      binding.direction === "local" &&
+      binding.controllerInstanceId !== binding.targetInstanceId
+    ) {
+      return yield* new ContainerEditorMeshError({
+        reason: "refused",
+        detail: "Local container editor grant requires matching source and target instance IDs.",
+      });
+    }
+    const existing = editorRegisteredInPolicyEpoch.get(binding.grantId);
+    if (existing !== undefined && existing.policyEpoch === session.policyEpoch) {
+      // Already registered in this policy_epoch (e.g. broker reset + same-epoch SessionReady):
+      // skip duplicate editor_register so Mesh never refuses with "grant_id is already active".
+      if (binding.expiresAtMs > existing.expiresAtMs) {
+        yield* session
+          .grantRenew({ grantId: binding.grantId, expiresAtMs: binding.expiresAtMs })
+          .pipe(Effect.mapError(mapPolicyErrorToEditorMeshError), Effect.asVoid);
+        if (activePolicySession === session) {
+          editorRegisteredInPolicyEpoch.set(binding.grantId, {
+            policyEpoch: session.policyEpoch,
+            expiresAtMs: binding.expiresAtMs,
+          });
+        }
+      }
+      return;
+    }
+    yield* session
+      .editorRegister({
+        grantId: binding.grantId,
+        direction: binding.direction,
+        sourcePeerId: binding.controllerInstanceId,
+        targetPeerId: binding.targetInstanceId,
+        targetThreadId: binding.threadId,
+        targetSlug: binding.threadSlug,
+        ...(binding.direction === "outbound" ? {} : { targetGeneration: binding.generation }),
+        expiresAtMs: binding.expiresAtMs,
+      })
+      .pipe(Effect.mapError(mapPolicyErrorToEditorMeshError), Effect.asVoid);
+    if (activePolicySession === session) {
+      editorRegisteredInPolicyEpoch.set(binding.grantId, {
+        policyEpoch: session.policyEpoch,
+        expiresAtMs: binding.expiresAtMs,
+      });
+    }
+  });
+
+  const editorRenew: ContainerConnections["Service"]["editorRenew"] = Effect.fn(
+    "ContainerConnections.editorRenew",
+  )(function* (grantId, expiresAtMs) {
+    const session = activePolicySession;
+    if (session === null) {
+      return yield* new ContainerEditorMeshError({
+        reason: "unavailable",
+        detail: "Mesh container_policy session is not active.",
+      });
+    }
+    yield* session
+      .grantRenew({ grantId, expiresAtMs })
+      .pipe(Effect.mapError(mapPolicyErrorToEditorMeshError), Effect.asVoid);
+    if (activePolicySession === session) {
+      const existing = editorRegisteredInPolicyEpoch.get(grantId);
+      if (existing !== undefined && existing.policyEpoch === session.policyEpoch) {
+        editorRegisteredInPolicyEpoch.set(grantId, {
+          policyEpoch: session.policyEpoch,
+          expiresAtMs: Math.max(existing.expiresAtMs, expiresAtMs),
+        });
+      }
+    }
+  });
+
+  const editorRevoke: ContainerConnections["Service"]["editorRevoke"] = Effect.fn(
+    "ContainerConnections.editorRevoke",
+  )(function* (grantId) {
+    const session = activePolicySession;
+    if (session === null) {
+      return yield* new ContainerEditorMeshError({
+        reason: "unavailable",
+        detail: "Mesh container_policy session is not active.",
+      });
+    }
+    yield* session
+      .grantRevoke({ grantId })
+      .pipe(Effect.mapError(mapPolicyErrorToEditorMeshError), Effect.asVoid);
+    editorRegisteredInPolicyEpoch.delete(grantId);
+  });
+
+  const editorEvents: Stream.Stream<ContainerEditorMeshEvent> = Stream.unwrap(
+    Effect.gen(function* () {
+      // Subscribe before reading activePolicySession so no SessionReady/SessionLost is missed.
+      const subscription = yield* PubSub.subscribe(editorEventsPubSub);
+      const initial: ReadonlyArray<ContainerEditorMeshEvent> =
+        activePolicySession !== null && activePolicyInstanceId !== null && !editorBrokerFenced
+          ? [
+              {
+                _tag: "SessionReady",
+                policyEpoch: activePolicySession.policyEpoch,
+                instanceId: activePolicyInstanceId,
+              },
+            ]
+          : [];
+      return Stream.concat(Stream.fromIterable(initial), Stream.fromSubscription(subscription));
+    }),
   );
 
   const resolvePeerTarget = Effect.fnUntraced(function* (
@@ -1220,6 +1759,7 @@ const make = Effect.gen(function* () {
     if (result.status === "not_found") return null;
     // Immediately invalidate local admission (never wait on remote peer).
     yield* teardownLocalRuntimeForGrant(result.row);
+    yield* notifyThreadsConnectionsChanged(result.row);
     yield* wakeExpiry();
     if (shouldNotify && result.row.peerNotificationPending) {
       yield* deliverPendingRevocationNotification(result.row).pipe(
@@ -1310,6 +1850,8 @@ const make = Effect.gen(function* () {
               sourceThreadId: snapshot.sourceThreadId,
               localPort: null,
               policyEpoch: null,
+              policyRegisteredEpoch: null,
+              policyExpiresAtMs: null,
               brokerEpoch,
               threadEpoch: currentThreadEpoch(snapshot.sourceThreadId, snapshot.sourceGeneration),
               revision: snapshot.revision,
@@ -1347,6 +1889,8 @@ const make = Effect.gen(function* () {
               sourceThreadId: snapshot.sourceThreadId,
               localPort: null,
               policyEpoch: null,
+              policyRegisteredEpoch: null,
+              policyExpiresAtMs: null,
               brokerEpoch,
               threadEpoch: tEpoch,
               revision: snapshot.revision,
@@ -1365,6 +1909,8 @@ const make = Effect.gen(function* () {
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
             policyEpoch: null,
+            policyRegisteredEpoch: null,
+            policyExpiresAtMs: null,
             brokerEpoch: epochAtStart,
             threadEpoch: tEpochAtStart,
             revision: snapshot.revision,
@@ -1414,6 +1960,8 @@ const make = Effect.gen(function* () {
               sourceThreadId: snapshot.sourceThreadId,
               localPort: null,
               policyEpoch: null,
+              policyRegisteredEpoch: null,
+              policyExpiresAtMs: null,
               brokerEpoch: epochAtStart,
               threadEpoch: tEpochAtStart,
               revision: snapshot.revision,
@@ -1443,6 +1991,8 @@ const make = Effect.gen(function* () {
             sourceThreadId: snapshot.sourceThreadId,
             localPort: bound.res.listenPort,
             policyEpoch: null,
+            policyRegisteredEpoch: null,
+            policyExpiresAtMs: null,
             brokerEpoch: epochAtStart,
             threadEpoch: tEpochAtStart,
             revision: activated.revision,
@@ -1451,6 +2001,7 @@ const make = Effect.gen(function* () {
             error: null,
           });
           recordMonotonicDeadline(snapshot.id, expiresAtMs - currentTimeMs);
+          yield* notifyThreadsConnectionsChanged(activated);
           yield* ensureC2CWatch(snapshot.sourceThreadId, snapshot.sourceGeneration);
           return false;
         }
@@ -1478,6 +2029,8 @@ const make = Effect.gen(function* () {
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
             policyEpoch: null,
+            policyRegisteredEpoch: null,
+            policyExpiresAtMs: null,
             brokerEpoch,
             threadEpoch: currentThreadEpoch(snapshot.sourceThreadId, snapshot.sourceGeneration),
             revision: snapshot.revision,
@@ -1502,12 +2055,19 @@ const make = Effect.gen(function* () {
             return false;
           }
           if (targetRec!.actualState !== "running") {
+            const priorRt = installedByGrant.get(snapshot.id);
             installedByGrant.set(snapshot.id, {
               state: "absent",
               direction: "inbound",
               sourceThreadId: snapshot.sourceThreadId,
               localPort: null,
               policyEpoch: null,
+              policyRegisteredEpoch:
+                priorRt?.policyRegisteredEpoch === policy.policyEpoch ? policy.policyEpoch : null,
+              policyExpiresAtMs:
+                priorRt?.policyRegisteredEpoch === policy.policyEpoch
+                  ? priorRt.policyExpiresAtMs
+                  : null,
               brokerEpoch,
               threadEpoch: 1,
               revision: snapshot.revision,
@@ -1536,6 +2096,14 @@ const make = Effect.gen(function* () {
             if (currentInstalled.revision !== snapshot.revision) {
               const epochAtStart = policy.policyEpoch;
               const bEpochAtStart = brokerEpoch;
+              const installedExpiresAtMs = currentInstalled.policyExpiresAtMs ?? 0;
+              if (boundedExpiresAtMs <= installedExpiresAtMs) {
+                installedByGrant.set(snapshot.id, {
+                  ...currentInstalled,
+                  revision: snapshot.revision,
+                });
+                return false;
+              }
               const renewed = yield* policy
                 .grantRenew({ grantId: snapshot.id, expiresAtMs: boundedExpiresAtMs })
                 .pipe(
@@ -1559,6 +2127,7 @@ const make = Effect.gen(function* () {
               ) {
                 installedByGrant.set(snapshot.id, {
                   ...currentInstalled,
+                  policyExpiresAtMs: boundedExpiresAtMs,
                   revision: snapshot.revision,
                 });
                 recordMonotonicDeadline(snapshot.id, remainingMs);
@@ -1571,24 +2140,43 @@ const make = Effect.gen(function* () {
 
           const epochAtStart = policy.policyEpoch;
           const bEpochAtStart = brokerEpoch;
-          const reg = yield* policy
-            .c2cRegister({
-              direction: "inbound",
-              targetPeerId: snapshot.targetInstanceId,
-              targetGeneration: snapshot.targetGeneration,
-              grant: {
-                grantId: snapshot.id,
-                sourcePeerId: snapshot.sourceInstanceId,
-                sourceThreadId: snapshot.sourceThreadId,
-                targetThreadId: snapshot.targetThreadId,
-                targetPort: snapshot.targetPort,
-                expiresAtMs: boundedExpiresAtMs,
-              },
-            })
-            .pipe(
-              Effect.as({ ok: true as const }),
-              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-            );
+          const alreadyRegisteredInPolicy =
+            currentInstalled?.policyRegisteredEpoch === epochAtStart;
+          let effectivePolicyExpiresAtMs = currentInstalled?.policyExpiresAtMs ?? null;
+          let reg: { readonly ok: true } | { readonly ok: false; readonly err: Error };
+          if (alreadyRegisteredInPolicy) {
+            if (boundedExpiresAtMs > (effectivePolicyExpiresAtMs ?? 0)) {
+              reg = yield* policy
+                .grantRenew({ grantId: snapshot.id, expiresAtMs: boundedExpiresAtMs })
+                .pipe(
+                  Effect.as({ ok: true as const }),
+                  Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+                );
+              if (reg.ok) effectivePolicyExpiresAtMs = boundedExpiresAtMs;
+            } else {
+              reg = { ok: true as const };
+            }
+          } else {
+            reg = yield* policy
+              .c2cRegister({
+                direction: "inbound",
+                targetPeerId: snapshot.targetInstanceId,
+                targetGeneration: snapshot.targetGeneration,
+                grant: {
+                  grantId: snapshot.id,
+                  sourcePeerId: snapshot.sourceInstanceId,
+                  sourceThreadId: snapshot.sourceThreadId,
+                  targetThreadId: snapshot.targetThreadId,
+                  targetPort: snapshot.targetPort,
+                  expiresAtMs: boundedExpiresAtMs,
+                },
+              })
+              .pipe(
+                Effect.as({ ok: true as const }),
+                Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+              );
+            if (reg.ok) effectivePolicyExpiresAtMs = boundedExpiresAtMs;
+          }
           const afterReg = yield* c2cStore.getC2CGrant(snapshot.id);
           if (
             afterReg === null ||
@@ -1606,7 +2194,25 @@ const make = Effect.gen(function* () {
             brokerEpoch !== bEpochAtStart
           ) {
             // Non-terminal race: never issue terminal grantRevoke; let next pass reconcile cleanly.
-            installedByGrant.delete(snapshot.id);
+            if (reg.ok && activePolicySession?.policyEpoch === epochAtStart) {
+              installedByGrant.set(snapshot.id, {
+                state: "absent",
+                direction: "inbound",
+                sourceThreadId: snapshot.sourceThreadId,
+                localPort: null,
+                policyEpoch: epochAtStart,
+                policyRegisteredEpoch: epochAtStart,
+                policyExpiresAtMs: effectivePolicyExpiresAtMs,
+                brokerEpoch,
+                threadEpoch: 1,
+                revision: snapshot.revision,
+                sourceGeneration: snapshot.sourceGeneration,
+                targetGeneration: snapshot.targetGeneration,
+                error: null,
+              });
+            } else {
+              installedByGrant.delete(snapshot.id);
+            }
             return true;
           }
           if (!reg.ok) {
@@ -1615,7 +2221,9 @@ const make = Effect.gen(function* () {
               direction: "inbound",
               sourceThreadId: snapshot.sourceThreadId,
               localPort: null,
-              policyEpoch: null,
+              policyEpoch: alreadyRegisteredInPolicy ? epochAtStart : null,
+              policyRegisteredEpoch: alreadyRegisteredInPolicy ? epochAtStart : null,
+              policyExpiresAtMs: alreadyRegisteredInPolicy ? effectivePolicyExpiresAtMs : null,
               brokerEpoch: bEpochAtStart,
               threadEpoch: 1,
               revision: snapshot.revision,
@@ -1631,6 +2239,8 @@ const make = Effect.gen(function* () {
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
             policyEpoch: epochAtStart,
+            policyRegisteredEpoch: epochAtStart,
+            policyExpiresAtMs: effectivePolicyExpiresAtMs,
             brokerEpoch: bEpochAtStart,
             threadEpoch: 1,
             revision: snapshot.revision,
@@ -1657,12 +2267,19 @@ const make = Effect.gen(function* () {
         }
         const tEpoch = currentThreadEpoch(snapshot.sourceThreadId, snapshot.sourceGeneration);
         if (sourceRec!.actualState !== "running") {
+          const priorRt = installedByGrant.get(snapshot.id);
           installedByGrant.set(snapshot.id, {
             state: "absent",
             direction: "outbound",
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
             policyEpoch: null,
+            policyRegisteredEpoch:
+              priorRt?.policyRegisteredEpoch === policy.policyEpoch ? policy.policyEpoch : null,
+            policyExpiresAtMs:
+              priorRt?.policyRegisteredEpoch === policy.policyEpoch
+                ? priorRt.policyExpiresAtMs
+                : null,
             brokerEpoch,
             threadEpoch: tEpoch,
             revision: snapshot.revision,
@@ -1754,12 +2371,16 @@ const make = Effect.gen(function* () {
             return false;
           }
           const boundedExpiresAtMs = nowAfterPeer + boundedTtlMs;
-          const localRenew = yield* policy
-            .grantRenew({ grantId: snapshot.id, expiresAtMs: boundedExpiresAtMs })
-            .pipe(
-              Effect.as(true),
-              Effect.orElseSucceed(() => false),
-            );
+          const installedExpiresAtMs = currentInstalled.policyExpiresAtMs ?? 0;
+          const needsPolicyRenew = boundedExpiresAtMs > installedExpiresAtMs;
+          const localRenew = needsPolicyRenew
+            ? yield* policy
+                .grantRenew({ grantId: snapshot.id, expiresAtMs: boundedExpiresAtMs })
+                .pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                )
+            : true;
           const afterLocalRenew = yield* c2cStore.getC2CGrant(snapshot.id);
           if (
             afterLocalRenew === null ||
@@ -1791,6 +2412,9 @@ const make = Effect.gen(function* () {
           }
           installedByGrant.set(snapshot.id, {
             ...currentInstalled,
+            policyExpiresAtMs: needsPolicyRenew
+              ? boundedExpiresAtMs
+              : currentInstalled.policyExpiresAtMs,
             revision: activated.revision,
           });
           recordMonotonicDeadline(snapshot.id, boundedTtlMs);
@@ -1802,12 +2426,20 @@ const make = Effect.gen(function* () {
         const epochAtStart = policy.policyEpoch;
         const bEpochAtStart = brokerEpoch;
         const tEpochAtStart = tEpoch;
+        const priorRegisteredEpoch =
+          currentInstalled?.policyRegisteredEpoch === epochAtStart ? epochAtStart : null;
+        const priorPolicyExpiresAtMs =
+          priorRegisteredEpoch === epochAtStart
+            ? (currentInstalled?.policyExpiresAtMs ?? null)
+            : null;
         installedByGrant.set(snapshot.id, {
           state: "installing",
           direction: "outbound",
           sourceThreadId: snapshot.sourceThreadId,
           localPort: null,
-          policyEpoch: null,
+          policyEpoch: priorRegisteredEpoch,
+          policyRegisteredEpoch: priorRegisteredEpoch,
+          policyExpiresAtMs: priorPolicyExpiresAtMs,
           brokerEpoch: bEpochAtStart,
           threadEpoch: tEpochAtStart,
           revision: snapshot.revision,
@@ -1869,7 +2501,28 @@ const make = Effect.gen(function* () {
           return false;
         }
         if (afterPeer.revision !== snapshot.revision) {
-          installedByGrant.delete(snapshot.id);
+          if (
+            priorRegisteredEpoch === epochAtStart &&
+            activePolicySession?.policyEpoch === epochAtStart
+          ) {
+            installedByGrant.set(snapshot.id, {
+              state: "absent",
+              direction: "outbound",
+              sourceThreadId: snapshot.sourceThreadId,
+              localPort: null,
+              policyEpoch: epochAtStart,
+              policyRegisteredEpoch: epochAtStart,
+              policyExpiresAtMs: priorPolicyExpiresAtMs,
+              brokerEpoch,
+              threadEpoch: currentThreadEpoch(snapshot.sourceThreadId, snapshot.sourceGeneration),
+              revision: snapshot.revision,
+              sourceGeneration: snapshot.sourceGeneration,
+              targetGeneration: snapshot.targetGeneration,
+              error: null,
+            });
+          } else {
+            installedByGrant.delete(snapshot.id);
+          }
           return true;
         }
         if (!peerResp.ok) {
@@ -1878,7 +2531,9 @@ const make = Effect.gen(function* () {
             direction: "outbound",
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
-            policyEpoch: null,
+            policyEpoch: priorRegisteredEpoch,
+            policyRegisteredEpoch: priorRegisteredEpoch,
+            policyExpiresAtMs: priorPolicyExpiresAtMs,
             brokerEpoch: bEpochAtStart,
             threadEpoch: tEpochAtStart,
             revision: snapshot.revision,
@@ -1907,7 +2562,9 @@ const make = Effect.gen(function* () {
             direction: "outbound",
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
-            policyEpoch: null,
+            policyEpoch: priorRegisteredEpoch,
+            policyRegisteredEpoch: priorRegisteredEpoch,
+            policyExpiresAtMs: priorPolicyExpiresAtMs,
             brokerEpoch: bEpochAtStart,
             threadEpoch: tEpochAtStart,
             revision: snapshot.revision,
@@ -1929,7 +2586,9 @@ const make = Effect.gen(function* () {
             direction: "outbound",
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
-            policyEpoch: null,
+            policyEpoch: priorRegisteredEpoch,
+            policyRegisteredEpoch: priorRegisteredEpoch,
+            policyExpiresAtMs: priorPolicyExpiresAtMs,
             brokerEpoch: bEpochAtStart,
             threadEpoch: tEpochAtStart,
             revision: snapshot.revision,
@@ -1965,39 +2624,75 @@ const make = Effect.gen(function* () {
         const boundedExpiresAtMs = nowAfterConfirm + boundedTtlMs;
 
         // Step 2: Install outbound Mesh binding in local container_policy session.
-        const regMesh = yield* policy
-          .c2cRegister({
-            direction: "outbound",
-            targetPeerId: snapshot.targetInstanceId,
-            sourceGeneration: snapshot.sourceGeneration,
-            grant: {
-              grantId: snapshot.id,
-              sourcePeerId: snapshot.sourceInstanceId,
+        // If already registered in this policy_epoch (e.g. retrying Step 3 broker.c2cBind), skip
+        // duplicate c2c_register so Mesh never rejects with "grant_id is already active".
+        let effectivePolicyExpiresAtMs = priorPolicyExpiresAtMs;
+        if (priorRegisteredEpoch === epochAtStart) {
+          if (boundedExpiresAtMs > (priorPolicyExpiresAtMs ?? 0)) {
+            const renewMesh = yield* policy
+              .grantRenew({ grantId: snapshot.id, expiresAtMs: boundedExpiresAtMs })
+              .pipe(
+                Effect.as({ ok: true as const }),
+                Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+              );
+            if (!renewMesh.ok) {
+              installedByGrant.set(snapshot.id, {
+                state: "failed",
+                direction: "outbound",
+                sourceThreadId: snapshot.sourceThreadId,
+                localPort: null,
+                policyEpoch: epochAtStart,
+                policyRegisteredEpoch: epochAtStart,
+                policyExpiresAtMs: priorPolicyExpiresAtMs,
+                brokerEpoch: bEpochAtStart,
+                threadEpoch: tEpochAtStart,
+                revision: snapshot.revision,
+                sourceGeneration: snapshot.sourceGeneration,
+                targetGeneration: peerResp.resp.targetGeneration,
+                error: renewMesh.err.message,
+              });
+              return true;
+            }
+            effectivePolicyExpiresAtMs = boundedExpiresAtMs;
+          }
+        } else {
+          const regMesh = yield* policy
+            .c2cRegister({
+              direction: "outbound",
+              targetPeerId: snapshot.targetInstanceId,
+              sourceGeneration: snapshot.sourceGeneration,
+              grant: {
+                grantId: snapshot.id,
+                sourcePeerId: snapshot.sourceInstanceId,
+                sourceThreadId: snapshot.sourceThreadId,
+                targetThreadId: snapshot.targetThreadId,
+                targetPort: snapshot.targetPort,
+                expiresAtMs: boundedExpiresAtMs,
+              },
+            })
+            .pipe(
+              Effect.as({ ok: true as const }),
+              Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+            );
+          if (!regMesh.ok) {
+            installedByGrant.set(snapshot.id, {
+              state: "failed",
+              direction: "outbound",
               sourceThreadId: snapshot.sourceThreadId,
-              targetThreadId: snapshot.targetThreadId,
-              targetPort: snapshot.targetPort,
-              expiresAtMs: boundedExpiresAtMs,
-            },
-          })
-          .pipe(
-            Effect.as({ ok: true as const }),
-            Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
-          );
-        if (!regMesh.ok) {
-          installedByGrant.set(snapshot.id, {
-            state: "failed",
-            direction: "outbound",
-            sourceThreadId: snapshot.sourceThreadId,
-            localPort: null,
-            policyEpoch: null,
-            brokerEpoch: bEpochAtStart,
-            threadEpoch: tEpochAtStart,
-            revision: snapshot.revision,
-            sourceGeneration: snapshot.sourceGeneration,
-            targetGeneration: peerResp.resp.targetGeneration,
-            error: regMesh.err.message,
-          });
-          return true;
+              localPort: null,
+              policyEpoch: null,
+              policyRegisteredEpoch: null,
+              policyExpiresAtMs: null,
+              brokerEpoch: bEpochAtStart,
+              threadEpoch: tEpochAtStart,
+              revision: snapshot.revision,
+              sourceGeneration: snapshot.sourceGeneration,
+              targetGeneration: peerResp.resp.targetGeneration,
+              error: regMesh.err.message,
+            });
+            return true;
+          }
+          effectivePolicyExpiresAtMs = boundedExpiresAtMs;
         }
 
         // Step 3: Ask source broker to bind OS-allocated 127.0.0.1:0 targeting Mesh's .c2c endpoint.
@@ -2009,6 +2704,8 @@ const make = Effect.gen(function* () {
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
             policyEpoch: epochAtStart,
+            policyRegisteredEpoch: epochAtStart,
+            policyExpiresAtMs: effectivePolicyExpiresAtMs,
             brokerEpoch: bEpochAtStart,
             threadEpoch: tEpochAtStart,
             revision: snapshot.revision,
@@ -2071,17 +2768,37 @@ const make = Effect.gen(function* () {
           if (bound.ok && broker.c2cUnbind !== undefined) {
             yield* broker.c2cUnbind({ grantId: snapshot.id }).pipe(Effect.ignore);
           }
-          installedByGrant.delete(snapshot.id);
+          if (activePolicySession?.policyEpoch === epochAtStart) {
+            installedByGrant.set(snapshot.id, {
+              state: "absent",
+              direction: "outbound",
+              sourceThreadId: snapshot.sourceThreadId,
+              localPort: null,
+              policyEpoch: epochAtStart,
+              policyRegisteredEpoch: epochAtStart,
+              policyExpiresAtMs: effectivePolicyExpiresAtMs,
+              brokerEpoch,
+              threadEpoch: currentThreadEpoch(snapshot.sourceThreadId, snapshot.sourceGeneration),
+              revision: snapshot.revision,
+              sourceGeneration: snapshot.sourceGeneration,
+              targetGeneration: peerResp.resp.targetGeneration,
+              error: null,
+            });
+          } else {
+            installedByGrant.delete(snapshot.id);
+          }
           return true;
         }
         if (!bound.ok) {
-          // Non-terminal bind failure: keep registered in policy session (or let retry re-bind) without terminal revoke.
+          // Non-terminal bind failure: keep policyRegisteredEpoch so retry skips duplicate c2c_register.
           installedByGrant.set(snapshot.id, {
             state: "failed",
             direction: "outbound",
             sourceThreadId: snapshot.sourceThreadId,
             localPort: null,
             policyEpoch: epochAtStart,
+            policyRegisteredEpoch: epochAtStart,
+            policyExpiresAtMs: effectivePolicyExpiresAtMs,
             brokerEpoch: bEpochAtStart,
             threadEpoch: tEpochAtStart,
             revision: snapshot.revision,
@@ -2111,12 +2828,29 @@ const make = Effect.gen(function* () {
             latestAfterCas.desiredState === "expired"
           ) {
             yield* policy.grantRevoke({ grantId: snapshot.id }).pipe(Effect.ignore);
+            installedByGrant.delete(snapshot.id);
+            return false;
           }
-          installedByGrant.delete(snapshot.id);
-          return (
-            latestAfterCas !== null &&
-            (latestAfterCas.desiredState === "pending" || latestAfterCas.desiredState === "active")
-          );
+          if (activePolicySession?.policyEpoch === epochAtStart) {
+            installedByGrant.set(snapshot.id, {
+              state: "absent",
+              direction: "outbound",
+              sourceThreadId: snapshot.sourceThreadId,
+              localPort: null,
+              policyEpoch: epochAtStart,
+              policyRegisteredEpoch: epochAtStart,
+              policyExpiresAtMs: effectivePolicyExpiresAtMs,
+              brokerEpoch,
+              threadEpoch: currentThreadEpoch(snapshot.sourceThreadId, snapshot.sourceGeneration),
+              revision: snapshot.revision,
+              sourceGeneration: snapshot.sourceGeneration,
+              targetGeneration: peerResp.resp.targetGeneration,
+              error: null,
+            });
+          } else {
+            installedByGrant.delete(snapshot.id);
+          }
+          return true;
         }
         installedByGrant.set(snapshot.id, {
           state: "installed",
@@ -2124,6 +2858,8 @@ const make = Effect.gen(function* () {
           sourceThreadId: snapshot.sourceThreadId,
           localPort: bound.res.listenPort,
           policyEpoch: epochAtStart,
+          policyRegisteredEpoch: epochAtStart,
+          policyExpiresAtMs: effectivePolicyExpiresAtMs,
           brokerEpoch: bEpochAtStart,
           threadEpoch: tEpochAtStart,
           revision: activated.revision,
@@ -2132,6 +2868,7 @@ const make = Effect.gen(function* () {
           error: null,
         });
         recordMonotonicDeadline(snapshot.id, boundedTtlMs);
+        yield* notifyThreadsConnectionsChanged(activated);
         yield* ensureC2CWatch(snapshot.sourceThreadId, snapshot.sourceGeneration);
         return false;
       }),
@@ -2230,46 +2967,114 @@ const make = Effect.gen(function* () {
     let brokerReadinessNeedsRetry = false;
 
     // Re-open policy session & recover broker readiness even when zero grants exist, while
-    // staying completely idle (zero timers) when Mesh is absent/not running, disabled, or when
-    // no cross-machine grants await broker startup (event-driven via statusStream & onBrokerReady).
+    // staying completely idle (zero timers) when Mesh is absent/not running, legacy-only, or when
+    // no cross-machine grants await broker startup (event-driven via statusStream, local.state & onBrokerReady).
     if (Option.isSome(meshControl)) {
+      const localState = Option.isSome(meshLocalHelper)
+        ? yield* SubscriptionRef.get(meshLocalHelper.value.state)
+        : null;
       const helperStatus = yield* meshControl.value.status.pipe(Effect.orElseSucceed(() => null));
-      const meshDisabled = helperStatus !== null && !helperStatus.enabled;
-      if (!meshDisabled) {
+      if (helperStatus !== null && helperStatus.instance_id.length > 0) {
+        if (cachedLocalInstanceId !== null && cachedLocalInstanceId !== helperStatus.instance_id) {
+          lastProbedHelperCaps = null;
+        }
+        cachedLocalInstanceId = helperStatus.instance_id;
+      }
+      const helperRunning = helperStatus !== null || (localState?.mode ?? null) !== null;
+      if (helperRunning) {
         let openedNow = false;
         if (activePolicySession === null) {
-          const opened = yield* ensurePolicySession();
-          openedNow = opened !== null;
-          const onlineLegacyHelper =
-            helperStatus !== null &&
-            helperStatus.state === "online" &&
-            (helperStatus.ipc_version ?? 8) < 10;
-          if (
-            opened === null &&
-            helperStatus !== null &&
-            helperStatus.enabled &&
-            !onlineLegacyHelper
-          ) {
-            needsRetry = true;
+          const alreadyKnownUnsupported =
+            lastProbedHelperCaps !== null &&
+            !lastProbedHelperCaps.supported &&
+            (localState === null || lastProbedHelperCaps.localHelperEpoch === localState.epoch);
+          if (!alreadyKnownUnsupported) {
+            const opened = yield* ensurePolicySession();
+            openedNow = opened !== null;
+            const authoritativeUnsupported =
+              lastProbedHelperCaps !== null && !lastProbedHelperCaps.supported;
+            const canRetryOpen =
+              opened === null &&
+              !authoritativeUnsupported &&
+              (localState?.mode === "local_only" ||
+                (helperStatus !== null &&
+                  (helperStatus.enabled ||
+                    helperStatus.ipc_version === undefined ||
+                    helperStatus.ipc_version >= 10)));
+            if (canRetryOpen) {
+              needsRetry = true;
+            }
           }
         }
-        if (activePolicySession !== null && !meshC2cReady) {
-          if (openedNow) {
-            brokerReadinessNeedsRetry = true;
-          } else {
-            const brokerReady = yield* probeBrokerReadyForMesh();
-            if (brokerReady) {
-              yield* activePolicySession
-                .brokerState({
-                  ready: true,
-                  meshBrokerApi: MESH_BROKER_API_VERSION,
-                  c2c: true,
-                  containerSsh: false,
-                })
-                .pipe(Effect.ignore);
-              yield* setMeshC2cReady(true);
-            } else {
+        if (activePolicySession !== null) {
+          const wantC2c = activePolicyCaps.c2c && !meshC2cReady;
+          const wantEditorSsh =
+            activePolicyCaps.containerSsh &&
+            editorPolicyDenial() === null &&
+            (!meshEditorSshReady || editorBrokerFenced);
+          if (wantC2c || wantEditorSsh) {
+            if (openedNow) {
               brokerReadinessNeedsRetry = true;
+            } else {
+              const session = activePolicySession;
+              const probeBrokerEpoch = brokerEpoch;
+              const brokerCaps = yield* probeBrokerCapabilitiesForMesh();
+              if (activePolicySession !== session || brokerEpoch !== probeBrokerEpoch) {
+                brokerReadinessNeedsRetry = true;
+              } else {
+                const nextC2c = activePolicyCaps.c2c && brokerCaps.c2c;
+                const nextEditorSsh =
+                  activePolicyCaps.containerSsh &&
+                  brokerCaps.containerSsh &&
+                  editorPolicyDenial() === null;
+                const shouldUnfenceEditor = editorBrokerFenced && nextEditorSsh;
+                if (
+                  nextC2c !== meshC2cReady ||
+                  nextEditorSsh !== meshEditorSshReady ||
+                  shouldUnfenceEditor
+                ) {
+                  brokerLifecycleSeq += 1;
+                  const brokerStateApplied = yield* session
+                    .brokerState({
+                      ready: nextC2c || nextEditorSsh,
+                      meshBrokerApi: MESH_BROKER_API_VERSION,
+                      c2c: nextC2c,
+                      containerSsh: nextEditorSsh,
+                    })
+                    .pipe(
+                      Effect.as(true),
+                      Effect.orElseSucceed(() => false),
+                    );
+                  if (
+                    !brokerStateApplied ||
+                    activePolicySession !== session ||
+                    brokerEpoch !== probeBrokerEpoch
+                  ) {
+                    brokerReadinessNeedsRetry = true;
+                  } else {
+                    yield* setMeshContainerCapabilities({ c2c: nextC2c, editorSsh: nextEditorSsh });
+                    if (shouldUnfenceEditor && activePolicyInstanceId !== null) {
+                      const instanceId = activePolicyInstanceId;
+                      yield* Effect.sync(() => {
+                        if (
+                          activePolicySession === session &&
+                          brokerEpoch === probeBrokerEpoch &&
+                          editorBrokerFenced
+                        ) {
+                          editorBrokerFenced = false;
+                          PubSub.publishUnsafe(editorEventsPubSub, {
+                            _tag: "SessionReady",
+                            policyEpoch: session.policyEpoch,
+                            instanceId,
+                          });
+                        }
+                      });
+                    }
+                  }
+                } else {
+                  brokerReadinessNeedsRetry = true;
+                }
+              }
             }
           }
         }
@@ -2370,6 +3175,18 @@ const make = Effect.gen(function* () {
       yield* broker
         .onBrokerReset(() => {
           brokerEpoch += 1;
+          brokerLifecycleSeq += 1;
+          const resetBrokerEpoch = brokerEpoch;
+          const resetLifecycleSeq = brokerLifecycleSeq;
+          lastBrokerCapabilities = null;
+          if (
+            activePolicySession !== null &&
+            activePolicyInstanceId !== null &&
+            !editorBrokerFenced
+          ) {
+            editorBrokerFenced = true;
+            PubSub.publishUnsafe(editorEventsPubSub, { _tag: "SessionLost" });
+          }
           for (const [grantId, rt] of installedByGrant) {
             installedByGrant.set(grantId, {
               ...rt,
@@ -2379,7 +3196,13 @@ const make = Effect.gen(function* () {
           }
           runBg(
             Effect.gen(function* () {
-              yield* setMeshC2cReady(false);
+              if (brokerEpoch !== resetBrokerEpoch || brokerLifecycleSeq !== resetLifecycleSeq) {
+                return;
+              }
+              yield* setMeshContainerCapabilities({ c2c: false, editorSsh: false });
+              if (brokerEpoch !== resetBrokerEpoch || brokerLifecycleSeq !== resetLifecycleSeq) {
+                return;
+              }
               if (activePolicySession !== null) {
                 yield* activePolicySession
                   .brokerState({
@@ -2399,6 +3222,7 @@ const make = Effect.gen(function* () {
     if (broker.onBrokerReady !== undefined) {
       yield* broker
         .onBrokerReady(() => {
+          brokerLifecycleSeq += 1;
           runBg(wakeReconcile().pipe(Effect.ignoreCause));
         })
         .pipe(Scope.provide(bgScope));
@@ -2462,10 +3286,39 @@ const make = Effect.gen(function* () {
   );
   yield* Effect.addFinalizer(() => Effect.sync(unregisterLifecycle));
 
+  // Watch MeshLocalHelper state changes so local_only startup/restart wakes policy session cleanly.
+  if (Option.isSome(meshLocalHelper)) {
+    yield* SubscriptionRef.changes(meshLocalHelper.value.state).pipe(
+      Stream.runForEach((state) =>
+        Effect.gen(function* () {
+          if (state.mode === null) {
+            lastProbedHelperCaps = null;
+            if (activePolicySession !== null) {
+              yield* fenceMeshPolicySession();
+            }
+          } else {
+            if (
+              lastProbedHelperCaps !== null &&
+              lastProbedHelperCaps.localHelperEpoch !== state.epoch
+            ) {
+              lastProbedHelperCaps = null;
+            }
+            yield* wakeReconcile();
+          }
+        }),
+      ),
+      Effect.ignoreCause,
+      Effect.forkIn(bgScope),
+    );
+  }
+
   // Watch Mesh controller status changes with backed-off retry so helper restarts never strand pairing checks.
   if (Option.isSome(meshControl)) {
-    const controllerGenerations = new Map<string, string>();
-    const knownServers = new Set<string>();
+    const controllerGenerations = new Map<
+      string,
+      { readonly gen: string; readonly role: string }
+    >();
+    const knownServers = new Map<string, string>();
     const meshControlService = meshControl.value;
     let statusBackoffMs = STATUS_STREAM_MIN_BACKOFF_MS;
     yield* Effect.forever(
@@ -2474,6 +3327,9 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             statusBackoffMs = STATUS_STREAM_MIN_BACKOFF_MS;
             if (status.instance_id.length > 0) {
+              if (cachedLocalInstanceId !== null && cachedLocalInstanceId !== status.instance_id) {
+                lastProbedHelperCaps = null;
+              }
               cachedLocalInstanceId = status.instance_id;
             }
             if (!isMeshPairingAuthoritative(status)) {
@@ -2487,45 +3343,71 @@ const make = Effect.gen(function* () {
             >();
             for (const c of status.controllers) {
               currentControllers.set(c.controller_id, { gen: c.generation, role: c.role });
-              const prevGen = controllerGenerations.get(c.controller_id);
-              if (
-                (prevGen !== undefined && prevGen !== c.generation) ||
-                !MeshIngress.meshRoleMayLink(c.role)
-              ) {
+              const prev = controllerGenerations.get(c.controller_id);
+              const genChanged = prev !== undefined && prev.gen !== c.generation;
+              const roleLost =
+                prev !== undefined &&
+                MeshIngress.meshRoleMayLink(prev.role) &&
+                !MeshIngress.meshRoleMayLink(c.role);
+              if (genChanged || roleLost) {
+                const pairingIdentity = `${c.controller_id}:${prev.gen}`;
                 yield* handlePairingReplaced({
-                  pairingIdentity: prevGen ? `${c.controller_id}:${prevGen}` : undefined,
+                  pairingIdentity,
                   peerInstanceId: c.controller_id,
-                  reason: prevGen !== c.generation ? "pairing_replaced" : "role_downgraded",
+                  reason: genChanged ? "pairing_replaced" : "role_downgraded",
+                });
+                yield* notifyPairingInvalidated({
+                  pairingIdentity,
+                  peerInstanceId: c.controller_id,
+                  reason: genChanged ? "pairing_replaced" : "role_lost",
                 });
               }
-              controllerGenerations.set(c.controller_id, c.generation);
+              controllerGenerations.set(c.controller_id, { gen: c.generation, role: c.role });
             }
-            for (const [controllerId, prevGen] of controllerGenerations.entries()) {
+            for (const [controllerId, prev] of controllerGenerations.entries()) {
               if (!currentControllers.has(controllerId)) {
                 controllerGenerations.delete(controllerId);
+                const pairingIdentity = `${controllerId}:${prev.gen}`;
                 yield* handlePairingReplaced({
-                  pairingIdentity: `${controllerId}:${prevGen}`,
+                  pairingIdentity,
                   reason: "pairing_revoked",
                 });
-              }
-            }
-            const currentServers = new Set(status.servers.map((s) => s.instance_id));
-            for (const prevServer of knownServers) {
-              if (!currentServers.has(prevServer)) {
-                knownServers.delete(prevServer);
-                yield* handlePairingReplaced({
-                  peerInstanceId: prevServer,
-                  reason: "server_forgotten",
+                yield* notifyPairingInvalidated({
+                  pairingIdentity,
+                  peerInstanceId: controllerId,
+                  reason: "unpaired",
                 });
               }
             }
-            for (const s of currentServers) knownServers.add(s);
+            const currentServers = new Map(
+              status.servers.map((s) => [s.instance_id, s.peer_id] as const),
+            );
+            for (const [prevServer, prevPeerId] of knownServers.entries()) {
+              const currentPeerId = currentServers.get(prevServer);
+              if (currentPeerId === undefined || currentPeerId !== prevPeerId) {
+                const reason = currentPeerId === undefined ? "unpaired" : "pairing_replaced";
+                if (currentPeerId === undefined) {
+                  knownServers.delete(prevServer);
+                }
+                yield* handlePairingReplaced({
+                  peerInstanceId: prevServer,
+                  reason: currentPeerId === undefined ? "server_forgotten" : "pairing_replaced",
+                });
+                yield* notifyPairingInvalidated({
+                  pairingIdentity: `server:${prevServer}:${prevPeerId}`,
+                  peerInstanceId: prevServer,
+                  reason,
+                });
+              }
+            }
+            for (const [serverId, peerId] of currentServers) knownServers.set(serverId, peerId);
             yield* reconcileActivePairingsFromStatus(status);
             yield* wakeReconcile();
           }),
         ),
         Effect.catchCause(() =>
           Effect.gen(function* () {
+            lastProbedHelperCaps = null;
             const delay = statusBackoffMs;
             statusBackoffMs = Math.min(STATUS_STREAM_MAX_BACKOFF_MS, statusBackoffMs * 2);
             yield* Effect.sleep(Duration.millis(delay));
@@ -2936,12 +3818,28 @@ const make = Effect.gen(function* () {
         reason: "Inbound container connections must be renewed from the source machine.",
       });
     }
+    if (current.desiredState === "revoked" || current.desiredState === "expired") {
+      if (current.desiredState === "expired") {
+        yield* teardownLocalRuntimeForGrant(current);
+      }
+      return yield* new ContainerConfinementError({
+        code: current.desiredState === "expired" ? "connection_expired" : "connection_revoked",
+        reason: `Connection grant ${input.grantId} is ${current.desiredState} and cannot be renewed.`,
+      });
+    }
 
     const now = yield* DateTime.now;
     const nowStr = DateTime.formatIso(now);
-    const expiresAt = DateTime.formatIso(
-      DateTime.addDuration(now, Duration.millis(ttlChecked.ttlMs)),
-    );
+    const nextExpiresAt = DateTime.addDuration(now, Duration.millis(ttlChecked.ttlMs));
+    const nextExpiresAtMs = DateTime.toEpochMillis(nextExpiresAt);
+    const currentExpiresAtMs = Date.parse(current.expiresAt);
+    if (!Number.isNaN(currentExpiresAtMs) && nextExpiresAtMs <= currentExpiresAtMs) {
+      return yield* new ContainerConfinementError({
+        code: "connection_conflict",
+        reason: "Renewal must extend the connection grant beyond its current expiry.",
+      });
+    }
+    const expiresAt = DateTime.formatIso(nextExpiresAt);
 
     const renewed = yield* c2cStore.renewC2CGrant({
       id: input.grantId,
@@ -2971,6 +3869,7 @@ const make = Effect.gen(function* () {
       });
     }
 
+    yield* notifyThreadsConnectionsChanged(renewed.row);
     yield* wakeReconcile();
     yield* wakeExpiry();
     const result: ContainerConnectionMutationResult = {
@@ -3553,6 +4452,16 @@ const make = Effect.gen(function* () {
     reconcileStartup: reconcileStartup(),
     reconcileNow: runReconcilePass(),
     isMeshC2cReady: Effect.sync(() => meshC2cReady),
+    isMeshEditorSshReady: Effect.sync(() => meshEditorSshReady),
+    editorUnavailable,
+    localMeshInstanceId,
+    currentEditorPairing,
+    requestEditorHelper,
+    editorRegister,
+    editorRenew,
+    editorRevoke,
+    editorEvents,
+    registerPairingInvalidationListener,
   });
 });
 

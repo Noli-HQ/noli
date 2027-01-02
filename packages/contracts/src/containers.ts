@@ -80,6 +80,10 @@ export const ContainerEngineStatus = Schema.Union([
     status: Schema.Literal("ready"),
     product: DockerEngineProduct,
     endpoint: Schema.String,
+    engineFamily: Schema.optionalKey(ContainerEngineFamily),
+    rootless: Schema.optionalKey(Schema.Boolean),
+    selinuxEnforcing: Schema.optionalKey(Schema.Boolean),
+    supportedWorkspaceModes: Schema.optionalKey(Schema.Array(ContainerWorkspaceMode)),
     retainedDeletes: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
     checkedAt: IsoDateTime,
   }),
@@ -592,6 +596,8 @@ export const ContainerStateEvent = Schema.Union([
     workspaceSeededAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
     purgeAfter: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
     retentionBlockedReason: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    connectionsChanged: Schema.optionalKey(Schema.Boolean),
+    editorChanged: Schema.optionalKey(Schema.Boolean),
   }),
 ]);
 export type ContainerStateEvent = typeof ContainerStateEvent.Type;
@@ -793,6 +799,80 @@ export const ContainerConnectionMutationResult = Schema.Struct({
 });
 export type ContainerConnectionMutationResult = typeof ContainerConnectionMutationResult.Type;
 
+export const ContainerEditorKind = Schema.Literals(["vscode", "cursor", "ssh"]);
+export type ContainerEditorKind = typeof ContainerEditorKind.Type;
+
+export const ContainerEditorAttachmentStatus = Schema.Literals([
+  "preparing",
+  "ready",
+  "attached",
+  "disconnected",
+  "expired",
+  "revoked",
+]);
+export type ContainerEditorAttachmentStatus = typeof ContainerEditorAttachmentStatus.Type;
+
+export const ContainerEditorAttachmentWire = Schema.Struct({
+  grantId: TrimmedNonEmptyString,
+  threadId: ThreadId,
+  generation: NonNegativeInt,
+  instanceId: TrimmedNonEmptyString,
+  threadSlug: TrimmedNonEmptyString,
+  workspace: Schema.Literal("/workspace"),
+  editor: ContainerEditorKind,
+  hardExpiresAt: IsoDateTime,
+  disconnectExpiresAt: Schema.optionalKey(IsoDateTime),
+  status: ContainerEditorAttachmentStatus,
+  sshAlias: Schema.NullOr(TrimmedNonEmptyString),
+  sshCommand: Schema.NullOr(TrimmedNonEmptyString),
+  editorUri: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type ContainerEditorAttachmentWire = typeof ContainerEditorAttachmentWire.Type;
+
+export const ContainerGrantEditorRemoteTarget = Schema.Struct({
+  instanceId: TrimmedNonEmptyString,
+  generation: PositiveInt,
+});
+export type ContainerGrantEditorRemoteTarget = typeof ContainerGrantEditorRemoteTarget.Type;
+
+export const ContainerGrantEditorInput = Schema.Struct({
+  commandId: CommandId,
+  threadId: ThreadId,
+  editor: ContainerEditorKind,
+  lifetimeMs: Schema.optionalKey(PositiveInt),
+  trustContainer: Schema.Boolean,
+  manageSshConfig: Schema.optionalKey(Schema.Boolean),
+  remoteTarget: Schema.optionalKey(ContainerGrantEditorRemoteTarget),
+});
+export type ContainerGrantEditorInput = typeof ContainerGrantEditorInput.Type;
+
+export const ContainerRenewEditorInput = Schema.Struct({
+  commandId: CommandId,
+  grantId: TrimmedNonEmptyString,
+  lifetimeMs: Schema.optionalKey(PositiveInt),
+});
+export type ContainerRenewEditorInput = typeof ContainerRenewEditorInput.Type;
+
+export const ContainerRevokeEditorInput = Schema.Struct({
+  commandId: CommandId,
+  grantId: TrimmedNonEmptyString,
+});
+export type ContainerRevokeEditorInput = typeof ContainerRevokeEditorInput.Type;
+
+export const ContainerRevokeEditorResult = Schema.Struct({
+  commandId: CommandId,
+  revoked: Schema.Literal(true),
+});
+export type ContainerRevokeEditorResult = typeof ContainerRevokeEditorResult.Type;
+
+export const ContainerEditorStatusResult = Schema.Struct({
+  attachments: Schema.Array(ContainerEditorAttachmentWire),
+  editorSshAvailable: Schema.Boolean,
+  unavailableReason: Schema.NullOr(Schema.String),
+  managedPolicyAllowsEditors: Schema.Boolean,
+});
+export type ContainerEditorStatusResult = typeof ContainerEditorStatusResult.Type;
+
 /**
  * The Docker engine or container broker is unavailable for a confined thread.
  * Always classified non-fallback: a container thread waits with this notice and never runs on host.
@@ -840,6 +920,9 @@ export const ContainerConfinementErrorCode = Schema.Literals([
   "connection_conflict",
   "mesh_unavailable",
   "remote_confinement_required",
+  "workspace_mode_unsupported",
+  "editor_consent_required",
+  "editor_unavailable",
 ]);
 export type ContainerConfinementErrorCode = typeof ContainerConfinementErrorCode.Type;
 

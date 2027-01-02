@@ -7,6 +7,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- random container names, and removal of the container's own CA and identity files.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import type { AccountId } from "@noli/contracts/accounts";
 import { ThreadId } from "@noli/contracts/baseSchemas";
@@ -35,6 +36,7 @@ import {
   isCloudCodeQualified,
 } from "./cloudCodeManifest.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
+import { containerHostConfig } from "./ContainerEnginePolicy.ts";
 import { containerHarnessEnvironment } from "./containerHarnessEnv.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
@@ -179,7 +181,13 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
 
   const removeHostFiles = (name: string) =>
     Effect.forEach(
-      [paths.caDirFor(name), paths.passwdPathFor(name), paths.groupPathFor(name)],
+      [
+        paths.caDirFor(name),
+        paths.passwdPathFor(name),
+        paths.groupPathFor(name),
+        ContainerPaths.helperMetadataPaths(paths.stateDir, name, name).directory,
+        ContainerPaths.threadMetadataPaths(paths.stateDir, name).directory,
+      ],
       (path) =>
         Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true }).catch(() => {})),
       { discard: true },
@@ -240,7 +248,11 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     readonly binding: Omit<ContainerIngress.ContainerProviderAuthBinding, "generation">;
   }) {
     const { operation } = input;
-    const { connection, identity } = yield* runtime.connectEngine();
+    const {
+      connection,
+      engineProfile: connectedProfile,
+      identity,
+    } = yield* runtime.connectEngine();
     yield* sweepOrphans(connection);
     const engineId = connection.info.id;
     const image = ContainerRuntime.DEFAULT_CONTAINER_IMAGE;
@@ -266,13 +278,27 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
     yield* Effect.addFinalizer(() => ingress.closeThread(brokerThreadId));
 
     const caPem = yield* broker.prepareCA(connection.endpoint.socketPath, brokerThreadId, 1);
-    const caDir = yield* runtime.writeCABundle(brokerThreadId, caPem);
-    const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
-      paths,
-      name,
-      identity.uid,
-      identity.gid,
-    );
+    const engineProfile =
+      connectedProfile ??
+      (connection.containerEngine?.kind === "profile" ? connection.containerEngine.profile : null);
+    const selinuxEnforcingPodman =
+      engineProfile?.family === "podman" && engineProfile.selinux === "enforcing";
+    const helperMeta = selinuxEnforcingPodman
+      ? ContainerPaths.helperMetadataPaths(paths.stateDir, name, name)
+      : null;
+    const caDir =
+      helperMeta !== null
+        ? yield* ContainerRuntime.writeCABundleAt(NodePath.join(helperMeta.directory, "ca"), caPem)
+        : yield* runtime.writeCABundle(brokerThreadId, caPem);
+    const { passwdPath, groupPath } =
+      helperMeta !== null
+        ? yield* ContainerToolsVolume.writeIdentityFilesAt(
+            helperMeta.passwdPath,
+            helperMeta.groupPath,
+            identity.uid,
+            identity.gid,
+          )
+        : yield* ContainerToolsVolume.ensureIdentityFiles(paths, name, identity.uid, identity.gid);
     yield* store.registerRuntimeResource({
       engineId,
       kind: "container",
@@ -290,6 +316,34 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
       Target,
       ReadOnly: true,
     });
+    const baseHostConfig = {
+      NetworkMode: "none",
+      CapDrop: ["ALL"],
+      CapAdd: ["KILL"],
+      SecurityOpt: ["no-new-privileges:true"],
+      ReadonlyRootfs: true,
+      PidsLimit: 128,
+      Memory: 1024 * 1024 * 1024,
+      Tmpfs: {
+        "/tmp": "rw,nosuid,nodev,size=64m",
+        [SYSTEM_HOME]: `rw,nosuid,nodev,noexec,size=64m,mode=0700,uid=${identity.uid},gid=${identity.gid}`,
+      },
+      Mounts: [
+        readOnlyBind(caDir, "/noli/ca"),
+        readOnlyBind(passwdPath, "/etc/passwd"),
+        readOnlyBind(groupPath, "/etc/group"),
+        { Type: "volume", Source: toolsVolume, Target: "/noli/bin", ReadOnly: true },
+      ],
+    };
+    const hostConfig =
+      engineProfile !== null
+        ? yield* containerHostConfig(
+            engineProfile,
+            "system",
+            baseHostConfig,
+            helperMeta === null ? [] : [helperMeta.directory],
+          )
+        : baseHostConfig;
     const created = yield* (
       connection
         .send(
@@ -306,25 +360,7 @@ export const make = Effect.fn("ContainerSystemRuntime.make")(function* (
               "codes.noli.owner": "runtime",
               ...(environmentId === undefined ? {} : { "codes.noli.environment": environmentId }),
             },
-            HostConfig: {
-              NetworkMode: "none",
-              CapDrop: ["ALL"],
-              CapAdd: ["KILL"],
-              SecurityOpt: ["no-new-privileges:true"],
-              ReadonlyRootfs: true,
-              PidsLimit: 128,
-              Memory: 1024 * 1024 * 1024,
-              Tmpfs: {
-                "/tmp": "rw,nosuid,nodev,size=64m",
-                [SYSTEM_HOME]: `rw,nosuid,nodev,noexec,size=64m,mode=0700,uid=${identity.uid},gid=${identity.gid}`,
-              },
-              Mounts: [
-                readOnlyBind(caDir, "/noli/ca"),
-                readOnlyBind(passwdPath, "/etc/passwd"),
-                readOnlyBind(groupPath, "/etc/group"),
-                { Type: "volume", Source: toolsVolume, Target: "/noli/bin", ReadOnly: true },
-              ],
-            },
+            HostConfig: hostConfig,
           },
         )
         // Interrupted halfway, Docker could still make the container after its removal below.

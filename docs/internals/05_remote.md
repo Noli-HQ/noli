@@ -62,6 +62,10 @@ approves it by the linking machine's Mesh grant, not by a code (below).
 - **Mode ceilings always narrow.** Forwarded calls carry the calling agent's modes in
   `Noli-Mode-Limit`, which the receiving `/mcp` can only intersect downward with the link's approved
   access.
+- **Container confinement is monotonic.** Work originating from a confined container thread carries
+  `confinement: "container"` across forks, delegations, and paired Mesh links. The receiving
+  environment must confine the work in a container or fail closed; confined work never silently
+  downgrades to host execution.
 - **Non-full-access links are fenced by `linkOrigin`.** Threads launched by a peer link (and their
   derived forks, subagents, and spawned threads) carry an immutable `linkOrigin` stamp enforced in
   shared access rules ([`mcp/linkOrigin.ts`](../../apps/server/src/mcp/linkOrigin.ts)). Below full
@@ -298,6 +302,21 @@ lease ([`ContainerEditor`](../../apps/server/src/containers/ContainerEditor.ts))
   and its last one closing, never a channel. A lost helper pauses a grant, which the next one takes
   up with what was left of it; a new container, pairing or machine identity ends it for good. After
   a crash, a grant that was connected ends, because nothing recorded when that stopped.
+- **One `container_policy` session per helper.** `noli-mesh` permits only one active
+  `container_policy` control session; [`ContainerConnections`](../../apps/server/src/containers/ContainerConnections.ts)
+  owns it and multiplexes both container-to-container (C2C) and [`ContainerEditor`](../../apps/server/src/containers/ContainerEditor.ts)
+  leases over the broker's restricted socket (`--container-broker`).
+- **Container-to-container (C2C) leases bind both generations.** Cross-machine C2C requires
+  explicit human approval, installs and verifies target admission before binding the source
+  container's loopback listener, enforces bounded monotonic leases, and revokes both ends when
+  either container stops, rebuilds, or deletes or when the Mesh pairing changes or loses full-control
+  authority.
+- **Rootless Podman and SELinux.** [`ContainerRuntime`](../../apps/server/src/containers/ContainerRuntime.ts)
+  refuses forwarded sockets and rootful Podman via
+  [`ContainerEnginePolicy`](../../apps/server/src/containers/ContainerEnginePolicy.ts). Under
+  enforcing SELinux, only `volume` workspaces are allowed so host checkouts are never relabelled,
+  and each thread and ephemeral helper mounts its own private metadata directory so `:ro,Z`
+  relabelling cannot steal files from a running container.
 
 ## The Mesh helper on Windows
 

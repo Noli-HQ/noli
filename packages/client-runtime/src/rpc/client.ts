@@ -101,6 +101,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeContainerState
   | typeof WS_METHODS.subscribeContainerStats
   | typeof WS_METHODS.subscribeContainerLogs
+  | typeof WS_METHODS.subscribeContainerEditor
   | typeof WS_METHODS.subscribeResourceTelemetry
   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
   | typeof WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes

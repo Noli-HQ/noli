@@ -115,6 +115,8 @@ const withHelperThatWrites = <A>(
     readonly limits?: ManagedPolicyLimits;
     /** Answers the first `--version` with no exit code of success, as on a busy machine. */
     readonly firstProbeFails?: boolean;
+    /** Answers the first N `--version` probes with failure before succeeding. */
+    readonly failProbesCount?: number;
   },
 ) =>
   Effect.gen(function* () {
@@ -127,24 +129,26 @@ const withHelperThatWrites = <A>(
         const serves = args[0] === "serve";
         const probesVersion = args[0] === "--version";
         if (probesVersion) probes += 1;
+        const failCount = options?.failProbesCount ?? (options?.firstProbeFails === true ? 1 : 0);
         const answersVersion =
-          probesVersion &&
-          options?.versionStdout !== undefined &&
-          !(options.firstProbeFails === true && probes === 1);
+          probesVersion && options?.versionStdout !== undefined && probes > failCount;
+        const killed = yield* Deferred.make<void>();
         if (serves) {
           yield* Queue.offer(starts, args);
           yield* Effect.addFinalizer(() => Queue.offer(ended, undefined));
         }
         const exitCode =
           serves && options?.holdExit !== undefined
-            ? Deferred.await(options.holdExit).pipe(Effect.as(ChildProcessSpawner.ExitCode(1)))
+            ? Effect.raceFirst(Deferred.await(options.holdExit), Deferred.await(killed)).pipe(
+                Effect.as(ChildProcessSpawner.ExitCode(1)),
+              )
             : Effect.succeed(ChildProcessSpawner.ExitCode(answersVersion ? 0 : 1));
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode,
           exitStatus: Effect.map(exitCode, (code) => ({ _tag: "Exited", code })),
           isRunning: Effect.succeed(false),
-          kill: () => Effect.void,
+          kill: () => Deferred.succeed(killed, undefined).pipe(Effect.asVoid),
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
           stdout: answersVersion
@@ -384,6 +388,49 @@ describe("a helper where policy allows no remote clients", () => {
         { versionStdout: M4_HELPER, holdExit, limits: { containerEditors: false } },
       );
     }).pipe(withBroker),
+  );
+
+  it.effect(
+    "restarts a remote helper once with --container-broker instead of clearing unavailable while running without it",
+    () =>
+      Effect.gen(function* () {
+        const holdExit = yield* Deferred.make<void>();
+        yield* withHelperThatWrites(
+          "",
+          ({ starts, ended, local, version }) =>
+            Effect.gen(function* () {
+              // Both initial --version probes fail, so the first remote child runs without --container-broker.
+              const firstArgs = yield* Queue.take(starts);
+              expect(firstArgs).toContain("--ingress");
+              expect(firstArgs).not.toContain("--container-broker");
+              expect(yield* unavailableIn(local)).toContain("trying again");
+
+              // After the deferred re-probe succeeds, the child is restarted (keeping unavailable non-null
+              // until the restarted child is spawned WITH --container-broker).
+              yield* Effect.raceFirst(
+                Queue.take(ended),
+                Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow))),
+              );
+              expect((yield* SubscriptionRef.get(local.state)).unavailable).not.toBeNull();
+
+              const secondArgs = yield* Effect.raceFirst(
+                Queue.take(starts),
+                Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow))),
+              );
+              expect(secondArgs).toContain("--container-broker");
+              expect(secondArgs).toContain("/state/broker-mesh.sock");
+              expect(yield* version).toBe("0.2.7");
+              const recovered = yield* SubscriptionRef.changes(local.state).pipe(
+                Stream.filter((state) => state.mode === "remote" && state.epoch === 2),
+                Stream.runHead,
+              );
+              expect(recovered).toEqual(
+                Option.some({ mode: "remote", epoch: 2, unavailable: null }),
+              );
+            }),
+          { versionStdout: M4_HELPER, holdExit, failProbesCount: 2 },
+        );
+      }).pipe(withBroker),
   );
 });
 

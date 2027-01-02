@@ -19,6 +19,7 @@ import * as AccountStore from "./accounts/AccountStore.ts";
 import { accountsViewChanges } from "./accounts/accountsView.ts";
 import type * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ContainerConnections from "./containers/ContainerConnections.ts";
+import * as ContainerEditor from "./containers/ContainerEditor.ts";
 import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as DockerService from "./docker/DockerService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
@@ -77,12 +78,23 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
   const containerConnections = yield* Effect.serviceOption(
     ContainerConnections.ContainerConnections,
   );
+  const containerEditor = yield* Effect.serviceOption(ContainerEditor.ContainerEditor);
   const requireContainerConnections = Effect.fnUntraced(function* (operation: string) {
     const svc = Option.getOrUndefined(containerConnections);
     if (svc === undefined) {
       return yield* new ContainerOperationError({
         operation,
         detail: "ContainerConnections service is unavailable.",
+      });
+    }
+    return svc;
+  });
+  const requireContainerEditor = Effect.fnUntraced(function* (operation: string) {
+    const svc = Option.getOrUndefined(containerEditor);
+    if (svc === undefined) {
+      return yield* new ContainerOperationError({
+        operation,
+        detail: "ContainerEditor service is unavailable.",
       });
     }
     return svc;
@@ -293,6 +305,32 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
       Option.isSome(containerConnections)
         ? containerConnections.value.listConnections(input)
         : Effect.succeed({ connections: [] }),
+    [WS_METHODS.containerGrantEditor]: (input) =>
+      requireContainerEditor("grantEditor").pipe(
+        Effect.flatMap((svc) => svc.grantEditor(input, { meshController: session.meshController })),
+      ),
+    [WS_METHODS.containerRenewEditor]: (input) =>
+      requireContainerEditor("renewEditor").pipe(Effect.flatMap((svc) => svc.renewEditor(input))),
+    [WS_METHODS.containerRevokeEditor]: (input) =>
+      requireContainerEditor("revokeEditor").pipe(Effect.flatMap((svc) => svc.revokeEditor(input))),
+    [WS_METHODS.containerEditorStatus]: ({ threadId }) =>
+      Option.isSome(containerEditor)
+        ? containerEditor.value.editorStatus(threadId)
+        : Effect.succeed({
+            attachments: [],
+            editorSshAvailable: false,
+            unavailableReason: "Container editor service is unavailable.",
+            managedPolicyAllowsEditors: true,
+          }),
+    [WS_METHODS.subscribeContainerEditor]: ({ threadId }) =>
+      Option.isSome(containerEditor)
+        ? containerEditor.value.subscribeEditor(threadId)
+        : Stream.make({
+            attachments: [],
+            editorSshAvailable: false,
+            unavailableReason: "Container editor service is unavailable.",
+            managedPolicyAllowsEditors: true,
+          }),
     [WS_METHODS.subscribeMeshStatus]: (_input) => mesh.statusChanges,
     [WS_METHODS.subscribeMeshPresence]: (_input) =>
       MeshPresence.snapshots(meshPresence, mesh.statusChanges),

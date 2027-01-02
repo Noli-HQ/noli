@@ -140,6 +140,7 @@ const makeMachine = (options: {
           ensureToolsVolume: () => Effect.succeed({ volumeName: "noli-tools", arch: "arm64" }),
         }),
         Layer.succeed(ContainerPaths.ContainerPaths, {
+          stateDir,
           caDirFor: (name: string) => at("ca", name),
           passwdPathFor: (name: string) => at(`${name}.passwd`),
           groupPathFor: (name: string) => at(`${name}.group`),

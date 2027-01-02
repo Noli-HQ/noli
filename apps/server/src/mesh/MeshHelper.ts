@@ -348,8 +348,15 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     })),
   );
 
+  let restartedForBroker = false;
+
   const runOnce = Effect.gen(function* () {
-    const info = yield* probeHelperInfo;
+    let info = yield* probeHelperInfo;
+    // In remote mode, retry a transient `--version` probe failure once immediately before spawning
+    // so `--container-broker` and the version ref do not stick on null across a transient hiccup.
+    if (!info.answered && mode === "remote") {
+      info = yield* probeHelperInfo;
+    }
     // Publish the probed version before spawning so the first helper status frame already sees it.
     yield* SubscriptionRef.set(version, info.coreVersion);
     const unavailable =
@@ -365,6 +372,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
       yield* editorsUnavailable(unavailable);
       return info.answered;
     }
+    const containerBrokerArg = info.servesContainers ? broker : undefined;
     const child = yield* spawner.spawn(
       ChildProcess.make(
         binary,
@@ -373,7 +381,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
           paths,
           name,
           // Not only for editors: containers of paired machines talk through it too.
-          containerBroker: info.servesContainers ? broker : undefined,
+          containerBroker: containerBrokerArg,
         }),
         {
           detached: false,
@@ -385,12 +393,48 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
         },
       ),
     );
+    if (containerBrokerArg !== undefined) {
+      restartedForBroker = false;
+    }
     yield* Ref.set(forwardedMark, info.honoursForwardedMark);
     yield* SubscriptionRef.update(local.state, ({ epoch }) => ({
       mode,
       epoch: epoch + 1,
       unavailable,
     }));
+    if (!info.answered && mode === "remote") {
+      // One deferred re-probe refreshes version/mark metadata if the host was momentarily busy.
+      // Never clear `unavailable` while the running child lacks `--container-broker`; restart once
+      // so the helper respawns with `--container-broker` attached.
+      yield* Effect.sleep(RESTART_DELAY).pipe(
+        Effect.andThen(probeHelperInfo),
+        Effect.flatMap((retried) =>
+          retried.answered
+            ? Effect.gen(function* () {
+                yield* SubscriptionRef.set(version, retried.coreVersion);
+                yield* Ref.set(forwardedMark, retried.honoursForwardedMark);
+                if (!retried.servesContainers) {
+                  yield* SubscriptionRef.update(local.state, (state) => ({
+                    ...state,
+                    unavailable: withheld ?? CONTAINER_SSH_OUTDATED,
+                  }));
+                  return;
+                }
+                if (broker !== undefined && !restartedForBroker) {
+                  restartedForBroker = true;
+                  yield* Effect.logInfo(
+                    "Restarting Noli Mesh helper with container broker after delayed version probe",
+                    { pid: Number(child.pid), coreVersion: retried.coreVersion },
+                  );
+                  yield* child.kill().pipe(Effect.ignore);
+                }
+              })
+            : Effect.void,
+        ),
+        Effect.ignoreCause,
+        Effect.forkScoped,
+      );
+    }
     yield* Effect.logInfo("Noli Mesh helper started", {
       pid: Number(child.pid),
       mode,

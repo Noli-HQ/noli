@@ -55,8 +55,29 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
   ) {
     const dir = ContainerPaths.inputsDirFor(paths.stateDir, threadId);
+    const legacyDir = ContainerPaths.legacyThreadMetadataPaths(paths.stateDir, threadId).inputsDir;
     yield* Effect.tryPromise({
-      try: () => NodeFSP.mkdir(dir, { recursive: true, mode: 0o755 }),
+      try: async () => {
+        await NodeFSP.mkdir(dir, { recursive: true, mode: 0o755 });
+        // Carry forward pre-M4 staged attachments so recreated containers keep reading them.
+        if (legacyDir !== dir) {
+          const entries = await NodeFSP.readdir(legacyDir, { withFileTypes: true }).catch(() => []);
+          for (const entry of entries) {
+            if (!entry.isFile() || entry.isSymbolicLink()) continue;
+            const src = NodePath.join(legacyDir, entry.name);
+            const dst = NodePath.join(dir, entry.name);
+            const exists = await NodeFSP.lstat(dst)
+              .then(() => true)
+              .catch(() => false);
+            if (exists) continue;
+            const bytes = await NodeFSP.readFile(src);
+            const tmp = `${dst}.tmp.${process.pid}.${NodeCrypto.randomBytes(4).toString("hex")}`;
+            await NodeFSP.writeFile(tmp, bytes, { mode: 0o444 });
+            await NodeFSP.chmod(tmp, 0o444);
+            await NodeFSP.rename(tmp, dst);
+          }
+        }
+      },
       catch: (cause) =>
         new ContainerOperationError({
           operation: "ensureInputsDir",
@@ -109,7 +130,13 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
   ) {
     const dir = ContainerPaths.inputsDirFor(paths.stateDir, threadId);
-    yield* Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {}));
+    const legacyDir = ContainerPaths.legacyThreadMetadataPaths(paths.stateDir, threadId).inputsDir;
+    yield* Effect.promise(() =>
+      Promise.all([
+        NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => {}),
+        NodeFSP.rm(legacyDir, { recursive: true, force: true }).catch(() => {}),
+      ]),
+    );
   });
 
   return ContainerInputs.of({
