@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { CommandId } from "@noli/contracts/baseSchemas";
+import type { ContainerEngineIssueKind } from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { STATUS_GLYPHS } from "@noli/shared/brand/glyphs";
 import { part, plural, T, useGT, useMessages } from "gt-react";
@@ -20,15 +21,18 @@ import {
   openLocalDockerApp,
   useOpenDockerEngineSettings,
 } from "../containers/containerNavigation";
-import { containerNoticeText } from "../containers/containerNoticeCopy";
-import { forgetHostFork, useUnreleasedHostFork } from "../containers/hostForkStore";
+import { containerNoticeText, waitsForDocker } from "../containers/containerNoticeCopy";
+import { forgetHostFork } from "../containers/hostForkStore";
 import {
   type ContainerDraftBlock,
   containerDraftBlock,
   type ContainerNotice,
   resolveContainerNotices,
 } from "../containers/runIn.logic";
-import type { useContainerThreadState } from "../containers/useContainerThreadState";
+import {
+  type useContainerThreadState,
+  useUnreleasedHostFork,
+} from "../containers/useContainerThreadState";
 import { chooseDraftRunIn, type useRunIn } from "../containers/useRunIn";
 import { BrailleGlyph, RunInGlyph } from "../motion/BrailleGlyph";
 import { Button } from "../ui/button";
@@ -85,7 +89,10 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
   const restart = useAtomCommand(containerEnvironment.restart, { reportFailure: true });
   const openDockerEngineSettings = useStableCallback(useOpenDockerEngineSettings());
   const [retrying, setRetrying] = useState(false);
-  const unreleasedFork = useUnreleasedHostFork(isDraft ? null : threadRef);
+  const unreleasedFork = useUnreleasedHostFork(
+    isDraft ? null : threadRef,
+    runIn.machine.containersSupported,
+  );
 
   const draftBlock = isDraft
     ? containerDraftBlock({
@@ -123,10 +130,10 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
         <T>Use Host</T>
       </Button>
     );
-  const engineActions = (
+  const engineActions = (issue: ContainerEngineIssueKind) => (
     <>
       <Button size="xs" variant="ghost" onClick={() => openDockerEngineSettings(environmentId)}>
-        <T>Docker settings</T>
+        {issue === "rootless_docker" ? gt`Choose engine` : gt`Docker settings`}
       </Button>
       {canLaunchLocalDockerEngine({ environmentId, hostEnvironmentId, engineStatus }) ? (
         <Button
@@ -171,7 +178,7 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
         return (
           <>
             {hostAction}
-            {engineActions}
+            {engineActions(notice.issue)}
           </>
         );
       case "account":
@@ -216,7 +223,6 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
   };
 
   const items = notices.map((notice): ComposerBannerStackItem => {
-    const waiting = notice.kind === "engine" && notice.phase === "thread";
     return {
       id: `container:${notice.kind}:${environmentId}:${threadId}`,
       variant: notice.kind === "needs_rebuild" ? "error" : "warning",
@@ -227,10 +233,8 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
         ) : (
           <RunInGlyph state={notice.kind === "needs_rebuild" ? "needsRebuild" : "container"} />
         ),
-      title: waiting
-        ? gt`Waiting for Docker on ${{ machine }}.`
-        : containerNoticeText(notice, machine, m),
-      ...(waiting ? { description: gt`New messages wait until it is back.` } : {}),
+      title: containerNoticeText(notice, machine, m),
+      ...(waitsForDocker(notice) ? { description: gt`New messages wait until it is back.` } : {}),
       actions: actionsFor(notice),
     };
   });
@@ -241,13 +245,13 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
       group: "environment",
       icon: <RunInGlyph state="host" />,
       title:
-        unreleasedFork === 0
+        unreleasedFork.heldCount === 0
           ? gt`Project scripts are off in this worktree.`
           : gt`${plural(
-              { count: unreleasedFork },
+              { count: unreleasedFork.heldCount },
               {
-                one: part`${{ count: unreleasedFork }} file is held back from this worktree.`,
-                other: part`${{ count: unreleasedFork }} files are held back from this worktree.`,
+                one: part`${{ count: unreleasedFork.heldCount }} file is held back from this worktree.`,
+                other: part`${{ count: unreleasedFork.heldCount }} files are held back from this worktree.`,
               },
             )}`,
       actions: (
@@ -259,8 +263,12 @@ export function useContainerComposerBanners(input: ContainerComposerBannersInput
           <T>Review held files</T>
         </Button>
       ),
-      dismissLabel: gt`Dismiss held files notice`,
-      onDismiss: () => forgetHostFork(threadRef),
+      ...(unreleasedFork.confirmed
+        ? {}
+        : {
+            dismissLabel: gt`Dismiss held files notice`,
+            onDismiss: () => forgetHostFork(threadRef),
+          }),
     });
   }
   return { bannerItems: items, draftBlock };

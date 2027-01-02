@@ -258,11 +258,12 @@ function EngineWarningRow({
     engineStatus.status === "rootless_docker"
       ? gt`This Docker engine does not support shared folders for containers.`
       : engineStatus.status === "windows_containers"
-        ? gt`Switch Docker Desktop to Linux containers to run Noli Containers.`
+        ? gt`Switch Docker Desktop to Linux containers.`
         : engineStatus.status === "docker_missing"
           ? gt`No Docker engine was found on this machine.`
           : engineStatus.status === "broker_error"
-            ? (engineStatus.detail ?? gt`The container broker is not responding on this machine.`)
+            ? (engineStatus.detail ??
+              gt`Noli's container service is not responding on this machine.`)
             : gt`Docker is not running on this machine.`;
   return (
     <SettingsRow
@@ -307,24 +308,19 @@ function ProjectsWithContainerDefaults({
   });
   if (projects.length === 0) return null;
   return (
-    <SettingsRow
-      title={gt`Projects with their own container defaults`}
-      description={gt`Open a project to see or remove its container rules.`}
-    >
+    <SettingsRow title={gt`Projects with their own container defaults`}>
       <ul className="flex flex-col gap-1 pb-2">
         {projects.map(({ projectId, project, group }) => (
           <li key={projectId} className="flex min-w-0 items-center gap-3">
             <span className="min-w-0 flex-1 truncate text-sm text-foreground">
               {group.displayName}
             </span>
-            <span className="shrink-0 font-chrome text-xs text-muted-foreground">
-              {[
-                ...(project.defaultExecutionTarget !== undefined ? [gt`run in`] : []),
-                ...(project.sitesPreset !== undefined || project.allowedSites.length > 0
-                  ? [gt({ context: "allowed container sites summary" })`sites`]
-                  : []),
-                ...(project.sharedFolders.length > 0 ? [gt`folders`] : []),
-              ].join(" · ")}
+            <span className="flex shrink-0 items-center gap-3 font-chrome text-xs text-muted-foreground">
+              {project.defaultExecutionTarget !== undefined ? <span>{gt`run in`}</span> : null}
+              {project.sitesPreset !== undefined || project.allowedSites.length > 0 ? (
+                <span>{gt({ context: "allowed container sites summary" })`sites`}</span>
+              ) : null}
+              {project.sharedFolders.length > 0 ? <span>{gt`folders`}</span> : null}
             </span>
             <Button
               size="xs"
@@ -371,7 +367,7 @@ function AllowedSitesList({
       return;
     }
     if (CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized)) {
-      setValidationError(gt`Provider hosts always route through this machine's gateway.`);
+      setValidationError(gt`Provider APIs always go through this machine.`);
       return;
     }
     if (ownSites.includes(normalized) || inheritedSites.includes(normalized)) {
@@ -410,7 +406,7 @@ function AllowedSitesList({
         </p>
       ) : null}
       {inheritedSites.length > 0 || ownSites.length > 0 ? (
-        <ul className="flex flex-col border-s-2 border-border ps-3">
+        <ul className="flex flex-col">
           {inheritedSites.map((host) => (
             <li key={`machine:${host}`} className="flex min-h-7 min-w-0 items-center gap-3">
               <code
@@ -473,7 +469,7 @@ function SharedFoldersList({
     );
   }
   return (
-    <ul className="mt-1 mb-2 flex flex-col border-s-2 border-border ps-3">
+    <ul className="mt-1 mb-2 flex flex-col">
       {inheritedFolders.map((folder) => (
         <li
           key={`machine:${folder.path}:${folder.mode}`}
@@ -561,11 +557,9 @@ function ContainerDefaultsSection({
     <SettingsSection
       id="container-defaults"
       title={gt`Defaults`}
-      description={
-        project === null
-          ? gt`Security-boundary rules for new containers on this machine.`
-          : gt`Overrides for this project. Outlined controls follow this machine's defaults until you change them.`
-      }
+      {...(project === null
+        ? {}
+        : { description: gt`Anything you don't change here follows this machine.` })}
     >
       {!canWrite ? (
         <p className="px-3 py-2 text-xs text-muted-foreground sm:px-4">
@@ -698,7 +692,7 @@ function ContainerDefaultsSection({
             ? gt`Always allowed in ${{ project: projectName }}`
             : gt`Always allowed sites`
         }
-        description={gt`Domains containers can reach without asking. Provider APIs always stay on this machine's gateway.`}
+        description={gt`Containers reach these without asking. Provider APIs always go through this machine.`}
       >
         <AllowedSitesList
           inheritedSites={inheritedSites}
@@ -741,7 +735,7 @@ function ContainerDefaultsSection({
             ? gt`Shared folders in ${{ project: projectName }}`
             : gt`Shared folders`
         }
-        description={gt`Host folders mounted into containers alongside the worktree.`}
+        description={gt`Folders on this machine that containers can open.`}
       >
         <SharedFoldersList
           inheritedFolders={inheritedFolders}
@@ -823,12 +817,11 @@ function ContainerLimitsSection({
     <SettingsSection
       id="container-limits"
       title={gt`Limits`}
-      description={gt`Per-container CPU, memory and process caps. Applies when a container starts or rebuilds.`}
+      description={gt`For each container. Changes apply when it starts or is rebuilt.`}
     >
       <SettingsRow
         id="container-limit-cpu"
         title={gt`CPU`}
-        description={gt`Maximum CPU cores one thread container may use.`}
         serverScoped
         settingKeys={["containerPreferences"]}
         settingField="limits.cpuCores"
@@ -859,7 +852,6 @@ function ContainerLimitsSection({
       <SettingsRow
         id="container-limit-memory"
         title={gt`Memory`}
-        description={gt`Maximum memory one thread container may use.`}
         serverScoped
         settingKeys={["containerPreferences"]}
         settingField="limits.memoryGb"
@@ -892,7 +884,6 @@ function ContainerLimitsSection({
       <SettingsRow
         id="container-limit-pids"
         title={gt`Processes`}
-        description={gt`Maximum processes allowed inside one thread container.`}
         serverScoped
         settingKeys={["containerPreferences"]}
         settingField="limits.pidsLimit"
@@ -1026,7 +1017,7 @@ function PendingCleanupRow({
         setRowError(
           failure instanceof Error
             ? failure.message
-            : gt`Can't discard volumes while Docker is unavailable.`,
+            : gt`Can't discard data while Docker is unavailable.`,
         );
       }
       return;
@@ -1065,7 +1056,7 @@ function PendingCleanupRow({
       if (!isAtomCommandInterrupted(discardResult)) {
         const failure = squashAtomCommandFailure(discardResult);
         setRowError(
-          failure instanceof Error ? failure.message : gt`Could not discard container volumes.`,
+          failure instanceof Error ? failure.message : gt`Could not discard container data.`,
         );
       }
     }
@@ -1091,7 +1082,7 @@ function PendingCleanupRow({
             disabled={!canImportAndPurge || isBusy || previewingDiscard}
             onClick={() => void handleImport()}
           >
-            {busyMode === "import" ? gt`Importing…` : gt`Import commits and purge`}
+            {busyMode === "import" ? gt`Importing…` : gt`Import commits and delete data`}
           </Button>
           <Button
             size="xs"
@@ -1103,26 +1094,26 @@ function PendingCleanupRow({
               ? gt`Discarding…`
               : previewingDiscard
                 ? gt`Checking…`
-                : gt`Discard volumes`}
+                : gt`Discard data`}
           </Button>
         </div>
       </div>
       {discardPreview !== null ? (
         <div
           role="region"
-          aria-label={gt`Confirm discarding container volumes`}
-          className="flex flex-wrap items-center justify-between gap-2 border-s-2 border-destructive ps-3 py-1"
+          aria-label={gt`Confirm discarding container data`}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border px-3 py-2"
         >
           <p className="min-w-0 flex-1 text-xs text-foreground">
             {discardPreview.totalUnimportedCommits > 0
-              ? gt`Discard container volumes and permanently lose ${plural(
+              ? gt`Discard this container's data and lose ${plural(
                   { count: discardPreview.totalUnimportedCommits },
                   {
                     one: part`${{ count: discardPreview.totalUnimportedCommits }} unimported commit`,
                     other: part`${{ count: discardPreview.totalUnimportedCommits }} unimported commits`,
                   },
                 )}?`
-              : gt`Discard container volumes? No unimported commits were found, but container home files will be removed.`}
+              : gt`Discard this container's data? It has no unimported commits. Its home folder is deleted.`}
           </p>
           <div className="flex shrink-0 items-center gap-1.5">
             <Button
@@ -1139,7 +1130,7 @@ function PendingCleanupRow({
               disabled={!canDiscard || isBusy}
               onClick={() => void handleConfirmDiscard()}
             >
-              <T>Discard volumes</T>
+              <T>Discard data</T>
             </Button>
           </div>
         </div>
@@ -1175,10 +1166,10 @@ function PendingCleanupsForEnvironment({
     <SettingsRow
       title={
         showMachineLabel
-          ? gt`Pending container cleanups on ${{ machine: label }}`
-          : gt`Pending container cleanups`
+          ? gt`Kept container data on ${{ machine: label }}`
+          : gt`Kept container data`
       }
-      description={gt`Deleted threads whose unimported container volumes are kept until commits are imported or discarded.`}
+      description={gt`From deleted threads with unimported commits. Import the commits or discard the data.`}
     >
       <ul className="flex flex-col divide-y divide-border/60 pb-2">
         {entries.map((entry) => (
@@ -1241,7 +1232,7 @@ function ContainerStorageSection({
       <SettingsRow
         id="container-archived-retention"
         title={gt`Archived container data`}
-        description={gt`Archived containers keep their home folder and private Git history. Data is deleted only after unimported commits are imported or none remain.`}
+        description={gt`The home folder and private Git history. Noli never deletes them while commits are unimported.`}
         serverScoped
         settingKeys={["containerPreferences"]}
         settingField="archivedRetention"

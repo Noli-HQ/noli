@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { scopedThreadKey } from "@noli/client-runtime/environment";
 import { lazy, Suspense, useEffect } from "react";
 
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
@@ -109,12 +110,14 @@ export function ContainerDialogHost() {
   const request = useAtomValue(containerDialogRequestAtom);
   if (request === null) return null;
   const { kind, threadRef } = request;
+  const close = () => closeContainerDialog(request);
   const onOpenChange = (open: boolean) => {
-    if (!open) closeContainerDialog();
+    if (!open) close();
   };
+  // Keyed, so one thread's review can never stand in for another's.
   return (
-    <DialogWindow onWindowClosed={closeContainerDialog}>
-      <Suspense fallback={null}>
+    <DialogWindow onWindowClosed={close}>
+      <Suspense key={`${kind}:${scopedThreadKey(threadRef)}`} fallback={null}>
         {kind === "rebuild" ? (
           <LazyRebuildContainerDialog threadRef={threadRef} onOpenChange={onOpenChange} />
         ) : kind === "continue-on-host" ? (

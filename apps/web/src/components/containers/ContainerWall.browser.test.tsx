@@ -182,7 +182,7 @@ it("offers a blocked site only what this connection may grant", async () => {
   setup();
   await using screen = await render(wall("running"));
   const blocked = screen.getByRole("region", { name: "Blocked" });
-  await expect.element(blocked.getByText("Always uses gateway")).toBeVisible();
+  await expect.element(blocked.getByText("Goes through this machine")).toBeVisible();
 
   // One site may be allowed; the provider's own host never is.
   await blocked.getByRole("button", { name: "Allow…" }).click();
@@ -201,7 +201,7 @@ it("closes every crossing and its preview when the container is stopped", async 
   await using screen = await render(wall("running"));
   const openPreview = screen
     .getByRole("region", { name: "Ports" })
-    .getByRole("button", { name: "Open", exact: true });
+    .getByRole("button", { name: "Open preview" });
   await expect.element(openPreview).toBeEnabled();
 
   await screen.rerender(wall("stopped"));

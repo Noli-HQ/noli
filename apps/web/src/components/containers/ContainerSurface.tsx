@@ -40,6 +40,7 @@ import { BrailleMeter } from "../motion/BrailleMeter";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { containerNoticeText } from "./containerNoticeCopy";
 import { ContainerLogsDialog, RebuildContainerDialog } from "./ContainerDialogs";
 import { ContinueOnHostDialog } from "./ContinueOnHostDialog";
 import {
@@ -49,7 +50,7 @@ import {
   useOpenDockerEngineSettings,
 } from "./containerNavigation";
 import {
-  CONTAINER_DISPLAY_STATE_LABELS,
+  containerStateLabel,
   ContainerStatusGlyph,
   containerStatusToneClass,
 } from "./ContainerStatusGlyph";
@@ -62,11 +63,11 @@ const NO_READING = "–";
 function taintReasonText(reason: ContainerTaintReason, gt: ReturnType<typeof useGT>): string {
   switch (reason) {
     case "port_squat":
-      return gt`A process inside the container bound a reserved bridge port.`;
+      return gt`A program in the container took a port Noli needs.`;
     case "version_mismatch":
-      return gt`This container image predates a required security update.`;
+      return gt`This container is older than a required security update.`;
     case "bridge_error":
-      return gt`The container broker lost its control channel.`;
+      return gt`Noli lost contact with the container.`;
   }
 }
 
@@ -276,6 +277,10 @@ export function ContainerSurface({
   const memPercent =
     stats && stats.memoryLimitBytes > 0 ? (stats.memoryBytes / stats.memoryLimitBytes) * 100 : 0;
 
+  const engineIssue =
+    snapshot === null || snapshot.engineStatus.status === "ready"
+      ? null
+      : snapshot.engineStatus.status;
   const isBusy = wallState?.restarting === true || wallState?.rebuilding === true;
 
   const statusLabel =
@@ -284,7 +289,7 @@ export function ContainerSurface({
       : wallState?.restarting === true
         ? gt`Restarting`
         : displayState !== null
-          ? m(CONTAINER_DISPLAY_STATE_LABELS[displayState])
+          ? m(containerStateLabel(displayState, engineIssue))
           : gt`Loading…`;
 
   const actionsDisabled = displayState === null || displayState === "deleted";
@@ -486,13 +491,13 @@ export function ContainerSurface({
                 className="mx-3 mt-3 flex flex-wrap items-center gap-2 rounded-sm border border-warning/40 bg-warning-surface px-3 py-2 text-xs"
               >
                 <span className="min-w-0 flex-1 text-warning-foreground">
-                  <T>
-                    Waiting for Docker on{" "}
-                    <bdi>
-                      <Var>{machineLabel}</Var>
-                    </bdi>
-                    .
-                  </T>
+                  {engineIssue === null
+                    ? null
+                    : containerNoticeText(
+                        { kind: "engine", phase: "thread", issue: engineIssue },
+                        machineLabel,
+                        m,
+                      )}
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
@@ -500,7 +505,7 @@ export function ContainerSurface({
                     variant="outline"
                     onClick={() => openDockerEngineSettings(environmentId)}
                   >
-                    <T>Docker settings</T>
+                    {engineIssue === "rootless_docker" ? gt`Choose engine` : gt`Docker settings`}
                   </Button>
                   {canLaunchLocalDocker ? (
                     <Button

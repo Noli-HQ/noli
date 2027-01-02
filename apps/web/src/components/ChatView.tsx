@@ -2218,6 +2218,7 @@ export default function ChatView(props: ChatViewProps) {
       hasActiveProject: activeProject !== null && !showProviderSubagentBar,
       isGitRepo,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
+      inContainer: runIn.target === "container",
     });
   const terminalShortcutLabelOptions = {
     context: {
@@ -2277,6 +2278,7 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectIsScratch,
     projectGroupingSettings,
     sendInFlightRef,
+    inContainer: runIn.target === "container",
   });
 
   const { focusComposer: focusComposerStable, scheduleComposerFocus: scheduleComposerFocusStable } =
@@ -3827,6 +3829,8 @@ export default function ChatView(props: ChatViewProps) {
       containersSupported,
       machineLabel: runIn.machine.label,
       draftBlock: containerDraftBlock,
+      needsRebuild:
+        containerState?.displayState === "needs_rebuild" && containerState.busy === null,
       unsupportedAccounts: containerAccounts,
     },
     worktreeRepositories,

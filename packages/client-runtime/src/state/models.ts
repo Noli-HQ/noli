@@ -221,6 +221,8 @@ export interface EnvironmentThreadShell {
   readonly worktreePath: string | null;
   readonly executionTarget?: ExecutionTarget;
   readonly containerStatus?: ContainerShellStatus | null;
+  /** Set on a thread whose history was copied in, such as a Host thread continued from a container. */
+  readonly historyOrigin?: OrchestrationV2ThreadShell["historyOrigin"];
   readonly lineage: OrchestrationV2ThreadShell["lineage"];
   readonly forkedFrom: OrchestrationV2ThreadShell["forkedFrom"];
   readonly linkOrigin: OrchestrationV2ThreadShell["linkOrigin"] | null;
@@ -406,6 +408,7 @@ export function presentThreadShell(
     worktreePath: thread.worktreePath,
     executionTarget: thread.executionTarget ?? "host",
     containerStatus: thread.containerStatus ?? null,
+    ...(thread.historyOrigin === undefined ? {} : { historyOrigin: thread.historyOrigin }),
     pullRequests,
     linkedPullRequest: thread.linkedPullRequest ?? null,
     branchPullRequest:

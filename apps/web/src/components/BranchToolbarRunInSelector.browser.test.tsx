@@ -18,7 +18,7 @@ function setup() {
       "project-run-in",
       scopeProjectRef(EnvironmentId.make("env"), ProjectId.make("project")),
       draftId,
-      { threadId: ThreadId.make("thread-run-in"), envMode: "local" },
+      { threadId: ThreadId.make("thread-run-in"), envMode: "local", executionTarget: null },
     );
 }
 

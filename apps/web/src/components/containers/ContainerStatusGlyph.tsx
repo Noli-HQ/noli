@@ -1,5 +1,5 @@
 import type { ContainerDisplayState } from "@noli/client-runtime/state/containers";
-import type { ExecutionTarget } from "@noli/contracts/containers";
+import type { ContainerEngineIssueKind, ExecutionTarget } from "@noli/contracts/containers";
 import { STATUS_GLYPHS } from "@noli/shared/brand/glyphs";
 import { msg, type Msg } from "gt-react";
 
@@ -23,6 +23,16 @@ export const CONTAINER_DISPLAY_STATE_LABELS: Readonly<Record<ContainerDisplaySta
     needs_rebuild: msg({ context: "container lifecycle status" })`Needs rebuild`,
     deleted: msg({ context: "container lifecycle status" })`Deleted`,
   };
+
+/** What to call the state: only a stopped Docker is something to wait for. */
+export function containerStateLabel(
+  state: ContainerDisplayState,
+  engineIssue: ContainerEngineIssueKind | null,
+): string | Msg {
+  return state === "waiting_for_docker" && engineIssue !== null && engineIssue !== "docker_stopped"
+    ? msg("Docker needs attention")
+    : CONTAINER_DISPLAY_STATE_LABELS[state];
+}
 
 // `size-auto` keeps a control's square icon size off these wide cells.
 export const RUN_IN_GLYPH_CLASS = "size-auto h-3.5 shrink-0";

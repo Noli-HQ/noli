@@ -11,6 +11,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { part, plural, T, useGT, Var } from "gt-react";
 import { useEffect, useEffectEvent, useState } from "react";
 
+import { useUnmountSignal } from "../../lib/useUnmountSignal";
 import { randomUUID } from "../../lib/utils";
 import { containerEnvironment } from "../../state/containers";
 import { useServerConfigs } from "../../state/entities";
@@ -68,6 +69,7 @@ export function ContinueOnHostDialog({
   const [submitting, setSubmitting] = useState(false);
   const [staleNotice, setStaleNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const unmountSignal = useUnmountSignal();
 
   if (prevCanPrepare !== canPrepare) {
     setPrevCanPrepare(canPrepare);
@@ -94,14 +96,11 @@ export function ContinueOnHostDialog({
       setReview(result.value);
       return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      const failure = squashAtomCommandFailure(result);
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : gt`Could not inspect container commits before starting a Host thread.`,
-      );
-    }
+    // An interrupted read, such as a dropped connection, still needs a way to try again.
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+    setError(
+      failure instanceof Error ? failure.message : gt`Could not read the container's commits.`,
+    );
   };
 
   const runPrepare = async () => {
@@ -110,9 +109,11 @@ export function ContinueOnHostDialog({
       setError(gt`Starting a Host thread requires full terminal and repository access.`);
       return;
     }
+    const signal = unmountSignal.current;
     setPreparing(true);
     setError(null);
-    applyReviewResult(await fetchReview());
+    const result = await fetchReview();
+    if (!signal?.aborted) applyReviewResult(result);
   };
 
   const startInitialPrepare = useEffectEvent(() => fetchReview());
@@ -133,6 +134,7 @@ export function ContinueOnHostDialog({
 
   const handleConfirm = async () => {
     if (review === null || submitting || !canFork) return;
+    const signal = unmountSignal.current;
     setSubmitting(true);
     setStaleNotice(false);
     setError(null);
@@ -146,27 +148,32 @@ export function ContinueOnHostDialog({
         confirmedDigest: review.digest,
       },
     });
-    setSubmitting(false);
     if (result._tag === "Success") {
-      onOpenChange(false);
       const nextRef = scopeThreadRef(threadRef.environmentId, result.value.threadId);
       rememberHostFork(nextRef, review.held.length + review.heldMore);
+      if (signal?.aborted) return;
+      setSubmitting(false);
+      onOpenChange(false);
       void navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(nextRef),
       });
       return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      const failure = squashAtomCommandFailure(result);
-      if (isHostForkStaleError(failure)) {
-        setStaleNotice(true);
-        setReview(null);
-        void runPrepare();
-      } else {
-        setError(failure instanceof Error ? failure.message : gt`Could not start Host thread.`);
-      }
+    if (signal?.aborted) return;
+    setSubmitting(false);
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+    if (isHostForkStaleError(failure)) {
+      setStaleNotice(true);
+      setReview(null);
+      void runPrepare();
+    } else {
+      setError(failure instanceof Error ? failure.message : gt`Could not start Host thread.`);
     }
+  };
+  // Escape or a click outside must not hide whether the thread started.
+  const handleOpenChange = (open: boolean) => {
+    if (open || !submitting) onOpenChange(open);
   };
 
   const commits = review?.commits ?? fallbackCommits;
@@ -207,7 +214,7 @@ export function ContinueOnHostDialog({
   const permitted = canPrepare && canFork;
 
   return (
-    <Dialog open onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={handleOpenChange}>
       <DialogPopup className="max-w-lg">
         <DialogHeader>
           <DialogTitle>

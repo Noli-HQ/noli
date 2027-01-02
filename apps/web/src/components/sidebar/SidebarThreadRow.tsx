@@ -61,11 +61,9 @@ import {
 import { WaitingIcon } from "../brand/WaitingIcon";
 import { STATUS_GLYPHS, type StatusGlyphName } from "@noli/shared/brand/glyphs";
 import {
-  CONTAINER_DISPLAY_STATE_LABELS,
-  ContainerStatusGlyph,
+  EXECUTION_TARGET_LABELS,
   RUN_IN_GLYPH_SMALL_CLASS,
 } from "../containers/ContainerStatusGlyph";
-import { resolveContainerDisplayState } from "@noli/client-runtime/state/containers";
 import { BrailleGlyph, RunInGlyph } from "../motion/BrailleGlyph";
 import { BobbingGhostIcon } from "../motion/BobbingGhostIcon";
 import { BrailleSpinner } from "../motion/BrailleSpinner";
@@ -326,41 +324,6 @@ export function SidebarProviderStack(props: {
       })}
       {current}
     </span>
-  );
-}
-
-/** A container thread's quiet mark. It reads the row's own shell, so a row asks for nothing. */
-function SidebarContainerMark({
-  thread,
-}: {
-  readonly thread: Pick<SidebarThreadSummary, "containerStatus" | "archivedAt">;
-}) {
-  const gt = useGT();
-  const m = useMessages();
-  const status = thread.containerStatus ?? null;
-  const state =
-    status === null
-      ? null
-      : resolveContainerDisplayState({ ...status, threadArchived: thread.archivedAt !== null });
-  const label =
-    state === null
-      ? gt`Runs in a container`
-      : gt`Runs in a container: ${{ state: m(CONTAINER_DISPLAY_STATE_LABELS[state]) }}`;
-  return (
-    <SharedTooltipTrigger
-      render={
-        <span
-          role="img"
-          aria-label={label}
-          data-sidebar-container=""
-          className="inline-flex shrink-0 items-center text-icon-muted"
-        />
-      }
-      side="top"
-      label={label}
-    >
-      <ContainerStatusGlyph state={state} size="small" />
-    </SharedTooltipTrigger>
   );
 }
 
@@ -1007,6 +970,8 @@ type SidebarThreadRowProps = {
   jumpLabel: string | null;
   environmentLabel: string | null;
   environmentMachine: KnownMachineIconId;
+  /** The project's new threads run in a container, so a Host thread is the exception and says so. */
+  projectDefaultsToContainer?: boolean;
   project: EnvironmentProject | null;
   /** Projects whose icons the row tries, in order, when its own checkout has none. */
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -1714,8 +1679,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       providerEntryByInstanceId={props.providerEntryByInstanceId}
     />
   );
-  const containerMark =
-    thread.executionTarget === "container" ? <SidebarContainerMark thread={thread} /> : null;
+  // Null for every other thread, so the line it sits on can still fold away.
+  const hostExceptionMark =
+    props.projectDefaultsToContainer && thread.executionTarget !== "container" ? (
+      <span
+        data-sidebar-run-in="host"
+        className="inline-flex shrink-0 items-center gap-1 font-chrome text-2xs text-muted-foreground"
+      >
+        <RunInGlyph state="host" className={RUN_IN_GLYPH_SMALL_CLASS} />
+        {messages(EXECUTION_TARGET_LABELS.host)}
+      </span>
+    ) : null;
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
   const runningSubagents = thread.runningSubagentCount ?? 0;
   const subagentsLabel = gt`${plural(
@@ -1782,7 +1756,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "runIn":
-        return containerMark;
+        return hostExceptionMark;
       case "branch":
         if (!checkoutThread.branch) return null;
         return token.form === "compact" ? (

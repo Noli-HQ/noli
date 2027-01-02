@@ -48,7 +48,7 @@ const runInMachineAtom = Atom.family((key: string) => {
         ? resolveProjectContainerPolicy(settings.containerPolicy, projectId).defaultExecutionTarget
         : "host",
       label: environment.label,
-      os: environment.platform.os,
+      os: environment.platform?.os ?? "unknown",
     };
   }).pipe(Atom.withEquality(Equal.equals), Atom.withLabel(`web-run-in-machine:${key}`));
 });

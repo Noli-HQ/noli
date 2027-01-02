@@ -2405,6 +2405,24 @@ describe("composerDraftStore executionTarget and machine-switch guard", () => {
     expect(store().getDraftSession(inheritedDraft)?.executionTargetExplicit).toBeUndefined();
   });
 
+  it("gives Host back the worktree the draft left, unless its branch was changed meanwhile", () => {
+    const onWorktree = { branch: "fix/login", worktreePath: "/tmp/fix-login" };
+    const container = { executionTarget: "container", executionTargetExplicit: true } as const;
+    const host = { executionTarget: "host", executionTargetExplicit: true } as const;
+    store().setProjectDraftThreadId(projectA, draftId, { threadId, envMode: "worktree" });
+    store().setDraftThreadContext(draftId, onWorktree);
+
+    store().setDraftThreadContext(draftId, container);
+    expect(store().getDraftSession(draftId)?.worktreePath).toBeNull();
+    store().setDraftThreadContext(draftId, host);
+    expect(store().getDraftSession(draftId)).toMatchObject({ ...onWorktree, envMode: "worktree" });
+
+    store().setDraftThreadContext(draftId, container);
+    store().setDraftThreadContext(draftId, { branch: "main" });
+    store().setDraftThreadContext(draftId, host);
+    expect(store().getDraftSession(draftId)).toMatchObject({ branch: "main", worktreePath: null });
+  });
+
   it("omits in-memory previousHostEnvMode from persisted storage while preserving executionTarget", () => {
     store().setProjectDraftThreadId(projectA, draftId, { threadId, envMode: "local" });
     store().setDraftThreadContext(draftId, {

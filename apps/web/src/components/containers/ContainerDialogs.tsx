@@ -160,15 +160,11 @@ export function ContainerLogsDialog({
           <DialogTitle>
             <T>Container logs</T>
           </DialogTitle>
-          <DialogDescription>
-            {logs.data?.truncated ? (
-              <T>
-                The newest lines; earlier output is left out. New lines appear while this is open.
-              </T>
-            ) : (
-              <T>New lines appear while this is open.</T>
-            )}
-          </DialogDescription>
+          {logs.data?.truncated ? (
+            <DialogDescription>
+              <T>Earlier output is left out.</T>
+            </DialogDescription>
+          ) : null}
         </DialogHeader>
         <DialogPanel>
           {hasMetadata ? (

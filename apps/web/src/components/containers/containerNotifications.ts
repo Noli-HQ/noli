@@ -77,11 +77,7 @@ export function showDeletePendingImportToast(
       stackedThreadToast({
         type: "warning",
         title: m(msg("Container data kept until commits are imported")),
-        description: m(
-          msg(
-            "Unimported commits could not be imported automatically during deletion. Import or discard them in Container storage.",
-          ),
-        ),
+        description: m(msg("Import or discard them in Container storage.")),
         timeout: 12_000,
         actionProps: {
           children: m(msg("Open container storage")),

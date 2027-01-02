@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { T, useGT, Var } from "gt-react";
 import { type ReactNode, useEffect, useEffectEvent, useState } from "react";
 
+import { useUnmountSignal } from "../../lib/useUnmountSignal";
 import { randomUUID } from "../../lib/utils";
 import { containerEnvironment } from "../../state/containers";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -141,6 +142,7 @@ export function HeldFilesDialog({
   const [review, setReview] = useState<ContainerHostForkReview | null>(null);
   const [busy, setBusy] = useState<"reviewing" | "releasing" | null>("reviewing");
   const [error, setError] = useState<string | null>(null);
+  const unmountSignal = useUnmountSignal();
 
   const fetchReview = () =>
     prepareHostFork({
@@ -153,14 +155,16 @@ export function HeldFilesDialog({
       setReview(result.value);
       return;
     }
-    if (isAtomCommandInterrupted(result)) return;
-    const failure = squashAtomCommandFailure(result);
+    // An interrupted read, such as a dropped connection, still needs a way to try again.
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
     setError(failure instanceof Error ? failure.message : gt`Could not read the held files.`);
   };
   const reviewAgain = async () => {
+    const signal = unmountSignal.current;
     setBusy("reviewing");
     setReview(null);
-    applyReview(await fetchReview());
+    const result = await fetchReview();
+    if (!signal?.aborted) applyReview(result);
   };
 
   const startReview = useEffectEvent(fetchReview);
@@ -179,6 +183,7 @@ export function HeldFilesDialog({
 
   const release = async () => {
     if (review === null || busy !== null) return;
+    const signal = unmountSignal.current;
     setBusy("releasing");
     setError(null);
     const result = await releaseHeldFiles({
@@ -191,20 +196,24 @@ export function HeldFilesDialog({
         confirmedDigest: review.digest,
       },
     });
+    if (result._tag === "Success") forgetHostFork(threadRef);
+    if (signal?.aborted) return;
     setBusy(null);
     if (result._tag === "Success") {
-      forgetHostFork(threadRef);
       onOpenChange(false);
       return;
     }
-    if (isAtomCommandInterrupted(result)) return;
-    const failure = squashAtomCommandFailure(result);
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
     setError(failure instanceof Error ? failure.message : gt`Could not release the held files.`);
     if (isHostForkStaleError(failure)) await reviewAgain();
   };
+  // Escape or a click outside must not hide whether the files were released.
+  const handleOpenChange = (open: boolean) => {
+    if (open || busy !== "releasing") onOpenChange(open);
+  };
 
   return (
-    <Dialog open onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={handleOpenChange}>
       <DialogPopup className="max-w-lg">
         <DialogHeader>
           <DialogTitle>

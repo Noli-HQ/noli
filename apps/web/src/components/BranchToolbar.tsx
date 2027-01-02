@@ -74,7 +74,10 @@ import {
   RunInMenuGroup,
   RunInPanelRow,
 } from "./BranchToolbarRunInSelector";
-import { RUN_IN_GLYPH_SMALL_CLASS } from "./containers/ContainerStatusGlyph";
+import {
+  EXECUTION_TARGET_LABELS,
+  RUN_IN_GLYPH_SMALL_CLASS,
+} from "./containers/ContainerStatusGlyph";
 import { useRunIn } from "./containers/useRunIn";
 import { RunInGlyph } from "./motion/BrailleGlyph";
 import { PreviousWorktreeItemContent } from "./PreviousWorktreeItemContent";
@@ -385,7 +388,12 @@ const RunContextSelector = memo(function RunContextSelector({
       </ComposerContextLabel>
       {mode === "machine" && !offersWorkspaceModes ? workspaceIcon : null}
       {mode === "toolbar" && runInChoice !== null ? (
-        <RunInGlyph state={runInChoice.runIn.target} className={RUN_IN_GLYPH_SMALL_CLASS} />
+        <span className="inline-flex shrink-0 items-center gap-1">
+          <RunInGlyph state={runInChoice.runIn.target} className={RUN_IN_GLYPH_SMALL_CLASS} />
+          <span className={runInChoice.runIn.target === "host" ? undefined : "sr-only"}>
+            {m(EXECUTION_TARGET_LABELS[runInChoice.runIn.target])}
+          </span>
+        </span>
       ) : null}
     </>
   );
@@ -436,7 +444,7 @@ const RunContextSelector = memo(function RunContextSelector({
         className={
           isPanel
             ? "w-(--anchor-width)"
-            : previousWorktreeLabel
+            : previousWorktreeLabel || runInChoice !== null || inContainer
               ? "w-[min(21rem,calc(100vw-2rem))]"
               : undefined
         }
@@ -997,7 +1005,10 @@ export const BranchToolbar = memo(function BranchToolbar({
           ) : null}
         </div>
       ) : null}
-      {showGitControls || showEnvironmentIndicator || runInChoice !== null ? (
+      {showGitControls ||
+      showEnvironmentIndicator ||
+      runInChoice !== null ||
+      showLockedContainer ? (
         <div
           className={cn(
             "min-h-7 min-w-10 items-center gap-1 sm:min-h-6",

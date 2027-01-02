@@ -217,7 +217,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                       ...(startFromOrigin ? { startFromOrigin: true } : {}),
                       ...(worktreeRepositories ? { repositories: worktreeRepositories } : {}),
                     },
-                    runSetupScript: true,
+                    // The project's scripts never run on the host for a container.
+                    ...(executionTarget === "container" ? {} : { runSetupScript: true }),
                   },
                   createdAt: createdAt,
                 },

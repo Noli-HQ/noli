@@ -138,6 +138,7 @@ describe("composerRunInBlock", () => {
     containersSupported: true,
     machineLabel: "Studio",
     draftBlock: null,
+    needsRebuild: false,
     unsupportedAccounts: new Map([[codex, "Codex"]]),
   } as const;
 
@@ -156,5 +157,11 @@ describe("composerRunInBlock", () => {
       phase: "draft",
     });
     expect(composerRunInBlock({ ...runIn, target: "host" }, [codex])).toBeNull();
+  });
+
+  it("refuses a message to a container that has to be rebuilt first", () => {
+    expect(composerRunInBlock({ ...runIn, needsRebuild: true }, [claude])).toEqual({
+      kind: "needs_rebuild",
+    });
   });
 });

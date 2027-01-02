@@ -851,7 +851,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
 }
 
 function RunInItemIcon({ className }: { className?: string }) {
-  return <RunInGlyph state="container" className={className} />;
+  return <RunInGlyph state="host" className={className} />;
 }
 
 const ITEM_ICONS: Record<

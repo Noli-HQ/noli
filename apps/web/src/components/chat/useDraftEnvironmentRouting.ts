@@ -17,9 +17,11 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
+import { resolveProjectContainerPolicy } from "@noli/shared/containerPolicy";
 import { isTriagePrompt, replaceTriagePlaybookLink } from "@noli/shared/triagePrompt";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { staysInContainer } from "../containers/runIn.logic";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   deriveLogicalProjectKeyFromSettings,
@@ -68,6 +70,8 @@ interface DraftEnvironmentRoutingInput {
   readonly activeProjectIsScratch: boolean;
   readonly projectGroupingSettings: ReturnType<typeof selectProjectGroupingSettings>;
   readonly sendInFlightRef: { readonly current: boolean };
+  /** The draft runs in a container, chosen or by default, so it only goes where it can have one. */
+  readonly inContainer: boolean;
 }
 
 // Multiple-model selections are kept per route, so a draft moving machine takes them along.
@@ -97,14 +101,21 @@ function hasMultipleModels(draft: DraftSessionState) {
 async function readDestinationWorkspace(
   draft: DraftSessionState,
   projectRef: ScopedProjectRef,
+  inContainer: boolean,
   signal = AbortSignal.timeout(5_000),
 ) {
   const workspace = await retargetDraftWorkspace(draft, projectRef, signal);
-  // Multiple models still need the user's chosen worktree base on a Local-default machine.
-  return workspace.envMode === "local" && worktreeBase(draft) && hasMultipleModels(draft)
-    ? { envMode: draft.envMode, startFromOrigin: draft.startFromOrigin }
+  // A container always gets a worktree, and multiple models still need the user's chosen worktree
+  // base, so neither takes a Local default: that would drop the base branch with it.
+  return workspace.envMode === "local" &&
+    (inContainer || (worktreeBase(draft) && hasMultipleModels(draft)))
+    ? { envMode: "worktree" as const, startFromOrigin: draft.startFromOrigin }
     : workspace;
 }
+
+/** An automatic move takes Container along as a choice: the new machine's default may be Host. */
+const carriedRunIn = (inContainer: boolean) =>
+  inContainer ? { executionTarget: "container" as const, executionTargetExplicit: true } : {};
 
 function reportBaseLookupFailure(m: MessageResolver) {
   toastManager.add(
@@ -169,6 +180,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     activeProjectIsScratch,
     projectGroupingSettings,
     sendInFlightRef,
+    inContainer,
   } = input;
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const getDraftSession = useComposerDraftStore((store) => store.getDraftSession);
@@ -194,9 +206,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
           return (
             environment?.connection.phase === "connected" &&
             (loadBalancingSettings.loadBalancingWeights[candidate.environmentId] ?? 50) > 0 &&
-            // A draft the user put in a container only goes where it can have one.
-            (draftThread?.executionTarget !== "container" ||
-              draftThread.executionTargetExplicit !== true ||
+            (!inContainer ||
               environment.serverConfig?.environment.capabilities.containers === true) &&
             providersByEnvironment
               .get(candidate.environmentId)
@@ -205,6 +215,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
                   (activeProviderInstanceId === null ||
                     provider.instanceId === activeProviderInstanceId) &&
                   provider.driver === selectedProvider &&
+                  (!inContainer || provider.containerSupport === "supported") &&
                   (environment.serverConfig?.settings
                     ? resolveReportedProviderEnabled(
                         environment.serverConfig.settings,
@@ -337,7 +348,9 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       }
       const projectRef = scopeProjectRef(target.environmentId, target.projectId);
       const moved = changesProject(originalDraft, projectRef);
-      const workspace = moved ? await readDestinationWorkspace(originalDraft, projectRef) : {};
+      const workspace = moved
+        ? await readDestinationWorkspace(originalDraft, projectRef, inContainer)
+        : {};
       const isWorktree = (workspace.envMode ?? originalDraft.envMode) === "worktree";
       const forceWorktree = !isWorktree && hasMultipleModels(originalDraft);
       using preparedBase =
@@ -376,6 +389,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
           projectRef,
           environmentSelection: "auto",
           loadBalancedEnvironmentId: target.environmentId,
+          ...(moved ? carriedRunIn(inContainer) : {}),
           ...workspace,
           branch,
           branchAutomatic: originalDraft.branchAutomatic || branch !== originalDraft.branch,
@@ -416,11 +430,15 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       projectRef,
       environmentSelection: "auto",
       loadBalancedEnvironmentId: target.environmentId,
+      ...(changesProject(draft, projectRef) ? carriedRunIn(inContainer) : {}),
       ...(base === null ? {} : { branch: base }),
     });
     if (changesProject(draft, projectRef)) {
-      const current = { envMode: draft.envMode, startFromOrigin: draft.startFromOrigin };
-      const workspace = readDestinationWorkspace(draft, projectRef);
+      const current = {
+        envMode: inContainer ? ("worktree" as const) : draft.envMode,
+        startFromOrigin: draft.startFromOrigin,
+      };
+      const workspace = readDestinationWorkspace(draft, projectRef, inContainer);
       trackPendingWorkspaceDefault(
         draftId,
         projectRef,
@@ -441,7 +459,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
             )
               return;
             const branch =
-              (resolvedWorkspace.envMode ?? draft.envMode) !== "worktree"
+              (resolvedWorkspace.envMode ?? current.envMode) !== "worktree"
                 ? null
                 : resolvedBase === null
                   ? base
@@ -466,6 +484,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     sendInFlightRef,
     getDraftSession,
     setDraftThreadContext,
+    inContainer,
   ]);
   // A change in flight belongs to the draft and project it started on.
   const environmentChangeRef = useRef<{
@@ -569,6 +588,21 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
         return null;
       return currentDraft;
     };
+    const containerAt = (draft: DraftSessionState, projectRef: ScopedProjectRef) => {
+      const config = environmentById.get(projectRef.environmentId)?.serverConfig;
+      return staysInContainer({
+        draftTarget: draft.executionTarget,
+        draftTargetExplicit: draft.executionTargetExplicit === true,
+        automatic: false,
+        destination: {
+          containersSupported: config?.environment.capabilities.containers === true,
+          defaultTarget: config
+            ? resolveProjectContainerPolicy(config.settings.containerPolicy, projectRef.projectId)
+                .defaultExecutionTarget
+            : "host",
+        },
+      });
+    };
     // `triagePrompt` is the prompt the target machine prepared for a triage draft.
     const retarget = async (
       project: (typeof allProjects)[number],
@@ -595,6 +629,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
           : readDestinationWorkspace(
               draft,
               projectRef,
+              containerAt(draft, projectRef),
               AbortSignal.any([request.controller.signal, controller.signal]),
             );
       const base = worktreeBase(draft);

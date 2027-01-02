@@ -84,6 +84,21 @@ interface NewThreadWorkspaceOptions {
   executionTarget?: ExecutionTarget | null;
 }
 
+/**
+ * The current checkout and an existing worktree belong to the host, so asking for either asks for
+ * Host too. Otherwise a Container default would move the draft to a worktree nobody asked for.
+ */
+function withHostForHostWorkspace<Options extends NewThreadWorkspaceOptions>(
+  options: Options | undefined,
+): Options | undefined {
+  return options !== undefined &&
+    options.executionTarget === undefined &&
+    options.workspaceExplicit !== false &&
+    (options.envMode === "local" || options.worktreePath != null)
+    ? { ...options, executionTarget: "host" }
+    : options;
+}
+
 function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undefined) {
   return {
     ...(options?.branch !== undefined ? { branch: options.branch } : {}),
@@ -91,7 +106,7 @@ function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undef
     ...(options?.envMode !== undefined ? { envMode: options.envMode } : {}),
     ...(options?.startFromOrigin !== undefined ? { startFromOrigin: options.startFromOrigin } : {}),
     ...(options?.envMode !== undefined || options?.startFromOrigin !== undefined
-      ? { workspaceExplicit: true }
+      ? { workspaceExplicit: options.workspaceExplicit ?? true }
       : {}),
     ...(options?.executionTarget !== undefined
       ? { executionTarget: options.executionTarget, executionTargetExplicit: true }
@@ -113,11 +128,13 @@ export function createNewThreadHandler(router: AnyRouter) {
 
   return (
     projectRef: ScopedProjectRef,
-    options?: {
+    requested?: {
       branch?: string | null;
       worktreePath?: string | null;
       envMode?: DraftThreadEnvMode;
       startFromOrigin?: boolean;
+      /** False when these only repeat the last draft, so a new default may still replace them. */
+      workspaceExplicit?: boolean;
       /** Where the thread runs, as the user's own choice. */
       executionTarget?: ExecutionTarget;
       replace?: boolean;
@@ -130,6 +147,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       group?: ThreadGroup;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
+    const options = withHostForHostWorkspace(requested);
     const projects = readProjects();
     const projectGroupingSettings = selectProjectGroupingSettings(getClientSettings());
     // Read at call time; status pushes replace the config map and would recreate every sidebar handler.
@@ -442,7 +460,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         envMode: initialEnvMode,
         startFromOrigin: options?.startFromOrigin ?? startFromOriginFor(initialEnvMode),
         ...(options?.envMode !== undefined || options?.startFromOrigin !== undefined
-          ? { workspaceExplicit: true }
+          ? { workspaceExplicit: options.workspaceExplicit ?? true }
           : {}),
         ...(options?.executionTarget !== undefined
           ? { executionTarget: options.executionTarget, executionTargetExplicit: true }

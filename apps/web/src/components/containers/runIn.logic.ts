@@ -1,6 +1,7 @@
 import type {
   ContainerEngineIssueKind,
   ContainerEngineStatus,
+  ContainerHostForkSummary,
   ExecutionTarget,
 } from "@noli/contracts/containers";
 import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
@@ -37,6 +38,26 @@ export function inheritedRunInChange(input: {
     input.containersSupported && input.defaultTarget === "container" ? "container" : undefined;
   if (input.draftTarget === inherited) return undefined;
   return inherited ?? null;
+}
+
+/**
+ * Whether a draft is still in a container after it moves machine. The user's own choice and every
+ * automatic move keep it there. A machine the user picks applies its own default to the rest.
+ */
+export function staysInContainer(input: {
+  readonly draftTarget: ExecutionTarget | undefined;
+  readonly draftTargetExplicit: boolean;
+  readonly automatic: boolean;
+  readonly destination: {
+    readonly containersSupported: boolean;
+    readonly defaultTarget: ExecutionTarget;
+  };
+}): boolean {
+  if (input.draftTarget === "container" && (input.draftTargetExplicit || input.automatic)) {
+    return true;
+  }
+  if (input.draftTargetExplicit || input.automatic) return false;
+  return input.destination.containersSupported && input.destination.defaultTarget === "container";
 }
 
 /** Why a draft cannot start in a container here, whichever account it uses. */
@@ -138,4 +159,27 @@ export function resolveContainerNotices(input: {
   }
   if (input.thread.needsRebuild) return [{ kind: "needs_rebuild" }, ...account];
   return input.thread.pendingRestart ? [{ kind: "pending_restart" }, ...account] : account;
+}
+
+export interface UnreleasedHostFork {
+  readonly heldCount: number;
+  /** False while only this client's own note says so, which the user may then dismiss. */
+  readonly confirmed: boolean;
+}
+
+/**
+ * What a Host fork still holds back, or null for a thread that holds nothing. The server decides
+ * once it has answered. Until then the client that confirmed the fork goes by its own note.
+ */
+export function unreleasedHostFork(
+  /** Undefined until the server answers, and null when the thread is no fork. */
+  served: ContainerHostForkSummary | null | undefined,
+  remembered: number | null,
+): UnreleasedHostFork | null {
+  if (served === undefined) {
+    return remembered === null ? null : { heldCount: remembered, confirmed: false };
+  }
+  return served === null || served.releasedAt !== null
+    ? null
+    : { heldCount: served.heldCount, confirmed: true };
 }

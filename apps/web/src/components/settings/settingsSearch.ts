@@ -1586,9 +1586,7 @@ const SETTINGS_SEARCH_ITEMS = [
     containersOnly: true,
     scope: "project-defaults",
     searchTerms: [
-      msg(
-        "container storage archived retention home folder private git pending cleanups import discard volumes",
-      ),
+      msg("container storage archived retention home folder private git kept data import discard"),
     ],
   },
   {

@@ -18,6 +18,9 @@ export function openContainerDialog(request: ContainerDialogRequest): void {
   appAtomRegistry.set(containerDialogRequestAtom, request);
 }
 
-export function closeContainerDialog(): void {
-  appAtomRegistry.set(containerDialogRequestAtom, null);
+/** Closes `request` unless another one has replaced it meanwhile. */
+export function closeContainerDialog(request: ContainerDialogRequest): void {
+  if (appAtomRegistry.get(containerDialogRequestAtom) === request) {
+    appAtomRegistry.set(containerDialogRequestAtom, null);
+  }
 }

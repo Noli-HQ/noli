@@ -25,6 +25,14 @@ function engineIssueText(
   }
 }
 
+/**
+ * Whether a started thread goes on by itself once the problem is over. Noli only watches for a
+ * stopped Docker to start again; every other engine problem needs the user.
+ */
+export function waitsForDocker(notice: ContainerNotice): boolean {
+  return notice.kind === "engine" && notice.phase === "thread" && notice.issue === "docker_stopped";
+}
+
 /** What a container notice says, in the composer's banner and when it refuses a send. */
 export function containerNoticeText(
   notice: ContainerNotice,
@@ -37,7 +45,9 @@ export function containerNoticeText(
     case "needs_git":
       return resolve(msg("Containers need a Git project."));
     case "engine":
-      return engineIssueText(notice.issue, machine, resolve);
+      return waitsForDocker(notice)
+        ? resolve(msg`Waiting for Docker on ${{ machine }}.`)
+        : engineIssueText(notice.issue, machine, resolve);
     case "account":
       return resolve(msg`${{ account: notice.names.join(", ") }} can't run in a container yet.`);
     case "needs_rebuild":

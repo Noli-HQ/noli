@@ -62,6 +62,7 @@ import {
   addPreparingComposerImages,
   removePreparingComposerImages,
 } from "~/components/chat/preparingComposerImages";
+import { chooseDraftRunIn } from "~/components/containers/useRunIn";
 import { buildAskAboutPullRequestHandoff } from "~/components/pullRequest/pullRequestDetail.logic";
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
@@ -222,6 +223,56 @@ it("a first New worktree send reaches launch while Git status is pending", async
   launch.release();
   await expect.element(projectCheck).not.toBeInTheDocument();
   await expect.element(editor).toHaveTextContent("Start without waiting for status");
+});
+
+it("does not start on the host when the draft moves to a container while the send waits", async () => {
+  using _environment = installFakeEnvironment([], { capabilities: { containers: true } });
+  using _refs = answerRpc(WS_METHODS.vcsListRefs, () =>
+    Effect.succeed({
+      refs: [],
+      isRepo: true,
+      hasPrimaryRemote: false,
+      nextCursor: null,
+      totalCount: 0,
+    }),
+  );
+  const approval = Promise.withResolvers<void>();
+  const layoutCommands = vi.fn(() =>
+    Effect.promise(() => approval.promise).pipe(Effect.as({ commands: [] })),
+  );
+  using _layoutCommands = answerRpc(WS_METHODS.workspaceLayoutCommands, layoutCommands);
+  const launch = vi.fn(() => Effect.never);
+  using _launch = answerRpc(ORCHESTRATION_V2_WS_METHODS.launchThread, launch);
+  const draftId = DraftId.make("draft-run-in-while-sending");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+      threadId: ThreadId.make("thread-run-in-while-sending"),
+      envMode: "worktree",
+      workspaceExplicit: true,
+    });
+  await using _app = await openApp(`/draft/${draftId}`);
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await userEvent.click(editor);
+  await insertText("Keep me where I was sent");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(layoutCommands).toHaveBeenCalled());
+
+  await act(() => chooseDraftRunIn(draftId, "container"));
+  approval.resolve();
+
+  await expect
+    .element(
+      page.getByText("Draft changed while preparing this message. Review it and send again."),
+    )
+    .toBeVisible();
+  await expect.element(editor).toHaveTextContent("Keep me where I was sent");
+  expect(launch).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getDraftSession(draftId)?.executionTarget).toBe(
+    "container",
+  );
 });
 
 it("reports a first send that stopped because the user left, and keeps the draft", async () => {

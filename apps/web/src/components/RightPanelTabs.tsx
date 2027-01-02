@@ -526,7 +526,7 @@ function RightPanelEmptyState(props: {
       ? [
           {
             label: msg({ context: "right panel tab, thread container runtime" })`Container`,
-            description: msg("Inspect this thread's container, allowed sites, and folders."),
+            description: msg("See what this thread's container can reach."),
             icon: ContainerLauncherIcon,
             shortcut: "R",
             available: props.containerAvailable,

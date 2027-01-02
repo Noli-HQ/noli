@@ -246,6 +246,7 @@ function setup() {
     activeProjectIsScratch: false,
     projectGroupingSettings: DEFAULT_UNIFIED_SETTINGS,
     sendInFlightRef: { current: false },
+    inContainer: false,
   };
   resources.refreshSelection.mockImplementation(async (ids) => (ids.includes(b) ? b : null));
   return { a, b, draftId, input, store };
@@ -835,4 +836,106 @@ it("keeps a remote base the user picked when Auto balance moves the draft to ano
     envMode: "worktree",
     branch: "origin/release/next",
   });
+});
+
+/** The same routing for a Container draft, with containers on the machines `serving` names. */
+function inContainer(
+  input: Parameters<typeof useDraftEnvironmentRouting>[0],
+  serving: ReadonlyArray<EnvironmentId>,
+  containerSupport: ServerProvider["containerSupport"] & string = "supported",
+): Parameters<typeof useDraftEnvironmentRouting>[0] {
+  return {
+    ...input,
+    inContainer: true,
+    environmentById: new Map(
+      [...input.environmentById].map(([id, machine]) => [
+        id,
+        {
+          ...machine,
+          // Routing reads only the capability from the config.
+          serverConfig: {
+            environment: { capabilities: { containers: serving.includes(id) } },
+          } as unknown as EnvironmentPresentation["serverConfig"],
+        },
+      ]),
+    ),
+    providersByEnvironment: new Map(
+      [...input.providersByEnvironment].map(([id, providers]) => [
+        id,
+        providers.map((provider) => ({ ...provider, containerSupport })),
+      ]),
+    ),
+  };
+}
+
+it("Auto balance takes a Container draft only where its account runs in a container", async () => {
+  const { a, b, draftId, input, store } = setup();
+  // Inherited from the source machine's default, so the destination's own default is Host.
+  store.setDraftThreadContext(draftId, {
+    executionTarget: "container",
+    executionTargetExplicit: false,
+  });
+  const offline = withOfflineMachine(input, a);
+  await using screen = await render(<Harness input={inContainer(offline, [a])} />);
+  expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+
+  await screen.rerender(<Harness input={inContainer(offline, [a, b], "unsupported")} />);
+  expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
+
+  await screen.rerender(<Harness input={inContainer(offline, [a, b])} />);
+  await expect
+    .poll(() => store.getDraftSession(draftId))
+    .toMatchObject({
+      environmentId: b,
+      executionTarget: "container",
+      executionTargetExplicit: true,
+      envMode: "worktree",
+    });
+});
+
+it("keeps a Container draft's base branch on a machine that defaults to Local", async () => {
+  const { a, b, draftId, input, store, selectionsOn } = fanoutSetup();
+  // Several models would keep the base by themselves.
+  appAtomRegistry.set(selectionsOn(a), null);
+  resources.projects = resources.projects.map((project) => ({
+    ...project,
+    defaultThreadEnvMode: "local" as const,
+  }));
+  resources.refs = [
+    { name: "main", current: true, isDefault: true, worktreePath: null },
+    {
+      name: "origin/release/next",
+      isRemote: true,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+    },
+  ];
+  store.setDraftThreadContext(draftId, { envMode: "local" });
+  store.setDraftThreadContext(draftId, {
+    executionTarget: "container",
+    executionTargetExplicit: true,
+  });
+  store.setDraftThreadContext(draftId, { branch: "origin/release/next" });
+  await using screen = await render(
+    <Harness
+      input={{
+        ...inContainer(input, [b]),
+        automaticEnvironment: false,
+        draftThread: store.getDraftSession(draftId),
+      }}
+    />,
+  );
+  await screen.getByRole("button", { name: `Switch to ${b}` }).click();
+  await expect
+    .poll(() => store.getDraftSession(draftId))
+    .toMatchObject({
+      environmentId: b,
+      executionTarget: "container",
+      envMode: "worktree",
+      branch: "origin/release/next",
+    });
+  // Host still gets back the workspace it had before.
+  store.setDraftThreadContext(draftId, { executionTarget: "host", executionTargetExplicit: true });
+  expect(store.getDraftSession(draftId)?.envMode).toBe("local");
 });

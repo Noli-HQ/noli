@@ -11,10 +11,11 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 import { ComposerControl, ComposerSelectControl } from "./chat/ComposerControl";
 import { useComposerMenuProps } from "./chat/composerEventScope";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
+import { THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS } from "./chat/threadDetailsPanelStyles";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { openContainerSurface } from "./containers/containerNavigation";
 import {
-  CONTAINER_DISPLAY_STATE_LABELS,
+  containerStateLabel,
   ContainerStatusGlyph,
   containerStatusToneClass,
   EXECUTION_TARGET_LABELS,
@@ -147,9 +148,17 @@ export function BranchToolbarRunInSelector({
         }
       >
         <RunInGlyph state={runIn.target} className={RUN_IN_GLYPH_SMALL_CLASS} />
-        <ComposerContextLabel>
-          <SelectValue />
-        </ComposerContextLabel>
+        {runIn.target === "host" ? (
+          // Host keeps its name on a strip too narrow for the other labels: it is the riskier
+          // choice, and its glyph alone differs from Container by two dots.
+          <span className="shrink-0">
+            <SelectValue />
+          </span>
+        ) : (
+          <ComposerContextLabel>
+            <SelectValue />
+          </ComposerContextLabel>
+        )}
       </SharedTooltipTrigger>
       <SelectPopup
         alignItemWithTrigger={false}
@@ -245,7 +254,7 @@ export function LockedContainerControl({
         ? gt`Restarting`
         : displayState === null
           ? null
-          : m(CONTAINER_DISPLAY_STATE_LABELS[displayState]);
+          : m(containerStateLabel(displayState, container.engineIssue));
   const label = m(EXECUTION_TARGET_LABELS.container);
   const content: ReactNode = (
     <>
@@ -259,11 +268,19 @@ export function LockedContainerControl({
     </>
   );
   const name = state === null ? gt`Open container` : gt`Open container: ${{ state }}`;
-  return layout === "panel" ? (
-    <ThreadDetailsControl aria-label={name} onClick={() => openContainerSurface(threadRef)}>
-      {content}
-    </ThreadDetailsControl>
-  ) : (
+  const place = state === null ? gt`Runs in a container` : gt`Runs in a container: ${{ state }}`;
+  if (layout === "panel") {
+    return container.readable ? (
+      <ThreadDetailsControl aria-label={name} onClick={() => openContainerSurface(threadRef)}>
+        {content}
+      </ThreadDetailsControl>
+    ) : (
+      <span className={cn("inline-flex items-center", THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS)}>
+        {content}
+      </span>
+    );
+  }
+  return container.readable ? (
     <SharedTooltipTrigger
       render={
         <ComposerControl
@@ -275,6 +292,18 @@ export function LockedContainerControl({
         />
       }
       label={name}
+    >
+      {content}
+    </SharedTooltipTrigger>
+  ) : (
+    <SharedTooltipTrigger
+      render={
+        <span
+          className="inline-flex h-7 min-w-0 items-center gap-1.5 px-1.75 text-sm text-muted-foreground/70 sm:h-6 sm:text-xs"
+          data-composer-context-control
+        />
+      }
+      label={place}
     >
       {content}
     </SharedTooltipTrigger>

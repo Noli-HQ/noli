@@ -146,10 +146,13 @@ export function useCommandPaletteContainerItems(input: {
           searchTerms: ["container", "restart", "apply", "settings"],
           icon: <RotateCwIcon className={ITEM_ICON_CLASS} />,
           run: async () => {
-            await restart({
+            const result = await restart({
               environmentId: thread.environmentId,
               input: { commandId: CommandId.make(randomUUID()), threadId: thread.id },
             });
+            if (result._tag === "Success") {
+              toastManager.add({ type: "info", title: gt`Restarting container` });
+            }
           },
         };
       case "rebuild":

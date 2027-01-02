@@ -8,10 +8,9 @@ import { resolveStorage } from "../../lib/storage";
 const MAX_REMEMBERED_FORKS = 50;
 
 /**
- * Host threads started from a container on this client that are not released yet, with the number
- * of files each holds back. A fork without held files still keeps the project's commands off.
- * Neither the thread's shell nor a container stream says so for a Host thread, so the client that
- * confirmed the fork remembers it.
+ * Host threads this client started from a container, with the number of files each held back then.
+ * It fills the time until the server says what the fork holds, and answers for a server that
+ * cannot. A fork without held files still keeps the project's commands off.
  */
 const useHostForkStore = create<{
   readonly heldByThreadKey: Readonly<Record<string, number>>;
@@ -47,8 +46,7 @@ export function forgetHostFork(threadRef: ScopedThreadRef): void {
   }));
 }
 
-/** How many files an unreleased fork holds back, or null for any other thread. */
-export function useUnreleasedHostFork(threadRef: ScopedThreadRef | null): number | null {
+export function useRememberedHostFork(threadRef: ScopedThreadRef | null): number | null {
   return useHostForkStore((state) =>
     threadRef === null ? null : (state.heldByThreadKey[scopedThreadKey(threadRef)] ?? null),
   );
