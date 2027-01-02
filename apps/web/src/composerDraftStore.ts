@@ -608,6 +608,11 @@ export function composerDraftHasUserContent(
   return /\S/.test(draft.prompt) || composerDraftHasNonPromptContent(draft);
 }
 
+interface PreviousHostWorktree {
+  readonly path: string;
+  readonly branch: string | null;
+}
+
 export interface DraftSessionState {
   threadId: ThreadId;
   environmentId: EnvironmentId;
@@ -632,6 +637,8 @@ export interface DraftSessionState {
   executionTargetExplicit?: true;
   /** In-memory only: host workspace mode remembered before switching to Container. */
   previousHostEnvMode?: DraftThreadEnvMode;
+  /** In-memory only: the worktree the draft left for Container, and the branch it was on. */
+  previousHostWorktree?: PreviousHostWorktree;
   /** Linked to the thread when the draft is sent on this branch. */
   checkoutPullRequest?: DraftCheckoutPullRequest;
   /**
@@ -1903,6 +1910,7 @@ function resolveDraftExecutionTargetState(input: {
   readonly executionTarget?: ExecutionTarget;
   readonly executionTargetExplicit?: true;
   readonly previousHostEnvMode?: DraftThreadEnvMode;
+  readonly previousHostWorktree?: PreviousHostWorktree;
   readonly envMode: DraftThreadEnvMode;
   readonly worktreePath: string | null;
 } {
@@ -1952,16 +1960,35 @@ function resolveDraftExecutionTargetState(input: {
         ? existing.envMode
         : options?.envMode
       : existing?.previousHostEnvMode;
+    const previousHostWorktree = projectChanged
+      ? undefined
+      : !enteringContainer
+        ? existing?.previousHostWorktree
+        : existing !== undefined && existing.worktreePath !== null
+          ? { path: existing.worktreePath, branch: existing.branch }
+          : undefined;
     return {
       executionTarget,
       ...(executionTargetExplicit ? { executionTargetExplicit } : {}),
       ...(previousHostEnvMode !== undefined ? { previousHostEnvMode } : {}),
+      ...(previousHostWorktree !== undefined ? { previousHostWorktree } : {}),
       envMode: "worktree",
       worktreePath: null,
     };
   }
 
   const leavingContainer = existing?.executionTarget === "container";
+  // A base picked while in Container names another branch, so that worktree no longer fits.
+  const previousHostWorktree = existing?.previousHostWorktree;
+  const returnedWorktree =
+    leavingContainer &&
+    !projectChanged &&
+    options?.worktreePath === undefined &&
+    options?.envMode === undefined &&
+    previousHostWorktree !== undefined &&
+    previousHostWorktree.branch === existing.branch
+      ? previousHostWorktree.path
+      : null;
   const restoredEnvMode =
     leavingContainer &&
     options?.envMode === undefined &&
@@ -1975,7 +2002,7 @@ function resolveDraftExecutionTargetState(input: {
     ...(executionTarget !== undefined ? { executionTarget } : {}),
     ...(executionTargetExplicit ? { executionTargetExplicit } : {}),
     envMode: restoredEnvMode,
-    worktreePath: resolvedWorktreePath,
+    worktreePath: returnedWorktree ?? resolvedWorktreePath,
   };
 }
 
@@ -2072,6 +2099,9 @@ function createDraftThreadState(
     ...(targetState.previousHostEnvMode !== undefined
       ? { previousHostEnvMode: targetState.previousHostEnvMode }
       : {}),
+    ...(targetState.previousHostWorktree !== undefined
+      ? { previousHostWorktree: targetState.previousHostWorktree }
+      : {}),
     ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
     ...(!projectChanged && existingThread?.worktreeRepositories !== undefined
       ? { worktreeRepositories: existingThread.worktreeRepositories }
@@ -2098,6 +2128,13 @@ function resolveCheckoutPullRequest(
 ): DraftCheckoutPullRequest | undefined {
   if (explicit !== undefined) return explicit ?? undefined;
   return projectChanged ? undefined : existing?.checkoutPullRequest;
+}
+
+function previousHostWorktreesEqual(
+  left: PreviousHostWorktree | undefined,
+  right: PreviousHostWorktree | undefined,
+): boolean {
+  return left === right || (left?.path === right?.path && left?.branch === right?.branch);
 }
 
 function checkoutPullRequestsEqual(
@@ -2142,6 +2179,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     left.executionTarget === right.executionTarget &&
     left.executionTargetExplicit === right.executionTargetExplicit &&
     left.previousHostEnvMode === right.previousHostEnvMode &&
+    previousHostWorktreesEqual(left.previousHostWorktree, right.previousHostWorktree) &&
     checkoutPullRequestsEqual(left.checkoutPullRequest, right.checkoutPullRequest) &&
     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
     sameThreadGroup(left.group, right.group) &&
@@ -2887,6 +2925,7 @@ export function partializeComposerDraftStoreState(
     const {
       worktreeRepositories,
       previousHostEnvMode: _memoryOnly,
+      previousHostWorktree: _previousWorktree,
       ...persistedDraftThread
     } = draftThread;
     persistedDraftThreadsByThreadKey[threadKey] = {
@@ -3560,6 +3599,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(targetState.previousHostEnvMode !== undefined
                 ? { previousHostEnvMode: targetState.previousHostEnvMode }
                 : {}),
+              ...(targetState.previousHostWorktree !== undefined
+                ? { previousHostWorktree: targetState.previousHostWorktree }
+                : {}),
               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
               ...(worktreeRepositories ? { worktreeRepositories } : {}),
               ...(existing.group ? { group: existing.group } : {}),
@@ -3583,6 +3625,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               nextDraftThread.executionTarget === existing.executionTarget &&
               nextDraftThread.executionTargetExplicit === existing.executionTargetExplicit &&
               nextDraftThread.previousHostEnvMode === existing.previousHostEnvMode &&
+              previousHostWorktreesEqual(
+                nextDraftThread.previousHostWorktree,
+                existing.previousHostWorktree,
+              ) &&
               checkoutPullRequestsEqual(
                 nextDraftThread.checkoutPullRequest,
                 existing.checkoutPullRequest,

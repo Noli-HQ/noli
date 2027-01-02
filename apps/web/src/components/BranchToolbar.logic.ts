@@ -89,12 +89,15 @@ export function shouldShowComposerContextStrip(input: {
   hasActiveProject: boolean;
   isGitRepo: boolean;
   showEnvironmentIndicator: boolean;
+  /** The strip then holds the Run in choice, or opens the thread's container. */
+  inContainer: boolean;
 }): boolean {
   // A new thread always shows the strip, since it names the permissions the first send uses.
   return (
     input.hasActiveProject &&
     (input.isDraftHeroState ||
-      (input.persistInActiveThreads && (input.isGitRepo || input.showEnvironmentIndicator)))
+      (input.persistInActiveThreads &&
+        (input.isGitRepo || input.showEnvironmentIndicator || input.inContainer)))
   );
 }
 
@@ -114,6 +117,11 @@ export function resolveContextStripLabelsCompact(input: {
 export function resolveEnvModeLabel(mode: EnvMode, resolve: MessageResolver = mSource): string {
   return mode === "worktree" ? resolve(msg("New worktree")) : resolve(msg("Current checkout"));
 }
+
+/** Why a Container draft cannot use the current checkout or a worktree that already exists. */
+export const CONTAINER_WORKTREE_REASON = msg(
+  "Containers use a new worktree, so Git on this machine stays isolated.",
+);
 
 export const WORKTREE_SUBMODULES_LABELS: Record<WorktreeSubmodules, string> = {
   recursive: msg("Recursive"),

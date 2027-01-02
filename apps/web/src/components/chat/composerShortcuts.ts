@@ -10,6 +10,7 @@ const COMPOSER_SHORTCUT_KEYS = [
   "composer.increaseEffort",
   "composer.decreaseEffort",
   "composer.host",
+  "composer.runIn",
   "composer.effort",
   "composer.mode",
   "composer.workspace",
@@ -45,6 +46,7 @@ export function composerShortcutCommands(
       if (!event.repeat) composerRef.current?.stepReasoningEffort(-1);
     },
     "composer.host": openControl(composerRef, "composer.host"),
+    "composer.runIn": openControl(composerRef, "composer.runIn"),
     "composer.effort": openControl(composerRef, "composer.effort"),
     "composer.mode": openControl(composerRef, "composer.mode"),
     "composer.workspace": openControl(composerRef, "composer.workspace"),

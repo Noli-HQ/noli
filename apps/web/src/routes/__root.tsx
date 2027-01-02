@@ -22,6 +22,7 @@ import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPalette } from "../components/CommandPalette";
 import {
   ContainerDeleteDialogHost,
+  ContainerDialogHost,
   CustomSnoozeDialogHost,
   DockerCleanupDialogHost,
   UseInAnotherAppDialogHost,
@@ -166,6 +167,7 @@ function RootRouteBranch() {
       <UseInAnotherAppDialogHost />
       <DockerCleanupDialogHost />
       <ContainerDeleteDialogHost />
+      <ContainerDialogHost />
       <MeshPairingPromptHost />
       {import.meta.env.DEV ? <DevReplayHost /> : null}
     </>

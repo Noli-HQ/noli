@@ -2,6 +2,7 @@ import { useMessages, msg, plural, part } from "gt-react";
 import { thrownErrorMessage } from "@noli/client-runtime/errors";
 
 import type { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { ExecutionTarget } from "@noli/contracts/containers";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
 import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import { scopeThreadRef } from "@noli/client-runtime/environment";
@@ -54,6 +55,8 @@ interface MultipleModelSendInput {
   readonly runtimeMode: RuntimeMode;
   readonly startFromOrigin: boolean;
   readonly worktreeRepositories: ReadonlyArray<{ readonly path: string }> | undefined;
+  /** Where every thread runs; undefined on a machine without containers. */
+  readonly executionTarget: ExecutionTarget | undefined;
   readonly resetLocalDispatch: ReturnType<typeof useLocalDispatchState>["resetLocalDispatch"];
   readonly setThreadError: ReturnType<typeof makeThreadErrorSetter>;
 }
@@ -76,6 +79,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     runtimeMode,
     startFromOrigin,
     worktreeRepositories,
+    executionTarget,
     resetLocalDispatch,
     setThreadError,
   } = input;
@@ -202,6 +206,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                       interactionMode: DEFAULT_INTERACTION_MODE,
                       branch,
                       worktreePath: null,
+                      ...(executionTarget === undefined ? {} : { executionTarget }),
                       createdAt: createdAt,
                       ...(group ? { group } : {}),
                     },
@@ -212,7 +217,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                       ...(startFromOrigin ? { startFromOrigin: true } : {}),
                       ...(worktreeRepositories ? { repositories: worktreeRepositories } : {}),
                     },
-                    runSetupScript: true,
+                    // The project's scripts never run on the host for a container.
+                    ...(executionTarget === "container" ? {} : { runSetupScript: true }),
                   },
                   createdAt: createdAt,
                 },

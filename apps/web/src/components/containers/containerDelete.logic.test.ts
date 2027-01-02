@@ -416,6 +416,9 @@ describe("hasContainerThreadInCascade", () => {
       },
     ];
     expect(hasContainerThreadInCascade(threadA, "host", forkOnly)).toBe(false);
+    // A caller without the thread's shell still finds its target among the candidates.
+    expect(hasContainerThreadInCascade(threadB, undefined, forkOnly)).toBe(true);
+    expect(hasContainerThreadInCascade(threadA, undefined, forkOnly)).toBe(false);
   });
 });
 

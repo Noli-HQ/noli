@@ -540,5 +540,125 @@
     "file": "apps/desktop/src/preview/BrowserSession.ts",
     "symbol": "isContainerPreviewPartition",
     "purpose": "Deny loopback-network and host-privileged permission prompts (openExternal, media, geolocation, clipboard-read) on desktop container preview partitions"
+  },
+  {
+    "file": "apps/web/src/browser/previewWebviewConfigState.ts",
+    "symbol": "containerWebviewConfigAtom, closeContainerPreview",
+    "purpose": "Give a container's pages a session of their own, and close the desktop's way in when the container stops"
+  },
+  {
+    "file": "apps/web/src/browser/HostedBrowserWebview.tsx",
+    "symbol": "usePreviewWebviewConfig(threadRef.environmentId, profileId, container)",
+    "purpose": "Load a container's page in the container's session"
+  },
+  {
+    "file": "apps/web/src/browser/ElectronBrowserHost.tsx",
+    "symbol": "usePreviewContainer, containerPreviewUrl",
+    "purpose": "Load no page before its container is known, and open its localhost at the container's name"
+  },
+  {
+    "file": "apps/web/src/components/preview/PreviewView.tsx",
+    "symbol": "usePreviewContainer, containerPreviewUrl",
+    "purpose": "Open a typed localhost address at the container's name"
+  },
+  {
+    "file": "apps/web/src/components/BranchToolbar.tsx",
+    "symbol": "useRunIn, BranchToolbarRunInSelector, RunInMenuGroup, RunInPanelRow, LockedContainerControl",
+    "purpose": "Offer Container or Host for a new thread, force a Container draft into a new worktree, and open a started thread's container"
+  },
+  {
+    "file": "apps/web/src/components/BranchToolbarEnvModeSelector.tsx",
+    "symbol": "CONTAINER_WORKTREE_REASON",
+    "purpose": "Disable the current checkout for a Container draft and say why"
+  },
+  {
+    "file": "apps/web/src/components/ComposerContextPermissions.tsx",
+    "symbol": "props.place",
+    "purpose": "Tell Full access in a container apart from Full access on the host"
+  },
+  {
+    "file": "apps/web/src/components/chat/ChatComposer.tsx",
+    "symbol": "runtimeModePlace",
+    "purpose": "Tell Full access in a container apart from Full access on the host"
+  },
+  {
+    "file": "apps/web/src/components/chat/ChatHeader.tsx",
+    "symbol": "ThreadContainerMark",
+    "purpose": "Mark a container thread beside its title and open its Container tab"
+  },
+  {
+    "file": "apps/web/src/components/chat/ThreadDetailsPanel.tsx",
+    "symbol": "panelSection=\"runIn\"",
+    "purpose": "Show where the thread runs under its machine in thread details"
+  },
+  {
+    "file": "apps/web/src/components/chat/composerShortcuts.ts",
+    "symbol": "\"composer.runIn\": openControl",
+    "purpose": "Open the Run in choice from its key"
+  },
+  {
+    "file": "apps/web/src/components/chat/useComposerSelection.ts",
+    "symbol": "unsupportedContainerAccounts",
+    "purpose": "Disable accounts that cannot run in this thread's container"
+  },
+  {
+    "file": "apps/web/src/components/chat/useComposerSend.ts",
+    "symbol": "composerRunInBlock, watchDraftRunIn, executionTarget: runIn.target, CONTAINER_WORKTREE_REASON",
+    "purpose": "Refuse a Container send its machine, account or workspace cannot run, and name the target on launch"
+  },
+  {
+    "file": "apps/web/src/components/chat/preparingComposerImages.ts",
+    "symbol": "watchDraftRunIn",
+    "purpose": "Stop a waiting send when the draft's Run in choice changes"
+  },
+  {
+    "file": "apps/web/src/components/chat/useMultipleModelSend.ts",
+    "symbol": "{ executionTarget }",
+    "purpose": "Start every thread of a multi-model send where the draft runs"
+  },
+  {
+    "file": "apps/web/src/components/chat/useDraftEnvironmentRouting.ts",
+    "symbol": "inContainer, staysInContainer",
+    "purpose": "Keep a Container draft on machines and accounts that can run it when Auto balance or the user moves it"
+  },
+  {
+    "file": "apps/web/src/components/ChatView.tsx",
+    "symbol": "useRunIn, useInheritedRunIn, useContainerThreadState, useContainerComposerBanners, unsupportedContainerAccounts",
+    "purpose": "Resolve where the thread runs, show container recovery banners, and guard sends"
+  },
+  {
+    "file": "apps/web/src/components/CommandPalette.tsx",
+    "symbol": "useCommandPaletteContainerItems, ContainerPaletteShortcuts",
+    "purpose": "Offer container commands in the palette and run them from bound keys"
+  },
+  {
+    "file": "apps/web/src/components/Sidebar.tsx",
+    "symbol": "runInDefaultsAtom, defaultsToContainer",
+    "purpose": "Tell each row whether its project defaults to Container"
+  },
+  {
+    "file": "apps/web/src/components/sidebar/SidebarThreadRow.tsx",
+    "symbol": "hostExceptionMark, projectDefaultsToContainer, \"needs_rebuild\", \"waiting_for_docker\"",
+    "purpose": "Say Host on the Host threads of a project that defaults to Container, and show container faults in the status slot"
+  },
+  {
+    "file": "apps/web/src/components/sidebar/SidebarThreadGroup.tsx",
+    "symbol": "needs_rebuild, waiting_for_docker",
+    "purpose": "Rank container faults in a collapsed group's status"
+  },
+  {
+    "file": "apps/web/src/hooks/useThreadActionMenu.ts",
+    "symbol": "executionTarget: \"container\"",
+    "purpose": "Start a container thread's new thread on branch in a container worktree"
+  },
+  {
+    "file": "apps/web/src/hooks/useHandleNewThread.ts",
+    "symbol": "hasExecutionTargetOption",
+    "purpose": "Open a draft with a chosen execution target and reset a reused draft to the default"
+  },
+  {
+    "file": "apps/web/src/routes/__root.tsx",
+    "symbol": "ContainerDialogHost",
+    "purpose": "Host the container rebuild, Host fork and held-files dialogs"
   }
 ]

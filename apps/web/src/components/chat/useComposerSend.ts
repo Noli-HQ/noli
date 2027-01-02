@@ -117,9 +117,14 @@ import { runMobileComposerTransition } from "./draftHeroTransition";
 import { useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
+import { CONTAINER_WORKTREE_REASON } from "../BranchToolbar.logic";
+import { containerNoticeText } from "../containers/containerNoticeCopy";
 import {
   approvalRedirectNotice,
+  type ComposerRunIn,
+  composerRunInBlock,
   composerDraftContentChanged,
+  watchDraftRunIn,
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
@@ -253,6 +258,7 @@ interface ComposerSendInput {
   readonly phase: SessionPhase;
   readonly runtimeMode: RuntimeMode;
   readonly sendEnvMode: DraftThreadEnvMode;
+  readonly runIn: ComposerRunIn;
   /** Tracked repositories a new worktree takes; undefined leaves the choice to the server. */
   readonly worktreeRepositories: ReadonlyArray<{ readonly path: string }> | undefined;
   readonly startFromOrigin: boolean;
@@ -354,6 +360,7 @@ export function useComposerSend(input: ComposerSendInput) {
     phase,
     runtimeMode,
     sendEnvMode,
+    runIn,
     worktreeRepositories,
     startFromOrigin,
     localCheckoutBranchMismatch,
@@ -435,6 +442,7 @@ export function useComposerSend(input: ComposerSendInput) {
     runtimeMode,
     startFromOrigin,
     worktreeRepositories,
+    executionTarget: runIn.containersSupported ? runIn.target : undefined,
     resetLocalDispatch,
     setThreadError,
   });
@@ -572,6 +580,10 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
+    // Where the thread runs cannot change once the send has checked that it can run there.
+    const runInChanged = watchDraftRunIn(() =>
+      draftId === null ? null : useComposerDraftStore.getState().getDraftSession(draftId),
+    );
     // Read before any wait; the composer on screen may belong to another thread after it.
     let sendCtx = detachedOverride
       ? detachedOverride.sendContext
@@ -687,6 +699,10 @@ export function useComposerSend(input: ComposerSendInput) {
       if ((await heldForImages).status === "cancelled") return;
       const draftAfterHold = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       if (!draftAfterHold) return;
+      if (runInChanged()) {
+        reportDraftChangedBeforeSend();
+        return;
+      }
       // A dictation sent after leaving the thread carries its transcript outside the draft.
       promptAtSend = detachedOverride ? detachedOverride.prompt : draftAfterHold.prompt;
       if (sendCtx) {
@@ -912,6 +928,29 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
+    // Refused here, with the draft untouched, rather than after the worktree is under way. A
+    // started thread whose machine lost Docker still sends: the server keeps the message waiting.
+    const runInBlock = composerRunInBlock(
+      runIn,
+      (multipleModelSelections ?? [sendCtx.selectedModelSelection]).map(
+        (selection) => selection.instanceId,
+      ),
+    );
+    if (runInBlock !== null) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: m(msg("Message not sent")),
+          description: containerNoticeText(
+            runInBlock,
+            runIn.machineLabel ?? m(msg("This machine")),
+            m,
+          ),
+        }),
+      );
+      notifyDirectAnnotationAttached();
+      return;
+    }
     let activeThreadBranch = input.activeThreadBranch;
     if (
       !activeThreadBranch &&
@@ -1187,6 +1226,7 @@ export function useComposerSend(input: ComposerSendInput) {
         projectIsGitRepo = false;
       }
       if (
+        runInChanged() ||
         composerDraftContentChanged(
           draftBeforeStatus,
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
@@ -1231,10 +1271,24 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const prepareWorktree = baseBranchForWorktree !== null;
+    const startsThread =
+      isLocalDraftThread || (activeMessageCount === 0 && activeThread.worktreePath === null);
+    if (
+      runIn.target === "container" &&
+      startsThread &&
+      !prepareWorktree &&
+      multipleModelSelections === null
+    ) {
+      setThreadError(threadIdForSend, m(CONTAINER_WORKTREE_REASON));
+      return;
+    }
     // A project may set its worktrees up with its own commands, which run only once a person
     // has approved their text. Asking takes as long as the user does, so the draft is compared
     // across it like any other wait before a send.
-    if (prepareWorktree || multipleModelSelections !== null) {
+    // None of them runs for a container, except where tracked repositories are checked out too.
+    const runsLayoutCommands =
+      runIn.target !== "container" || (activeProject.trackedFolders?.length ?? 0) > 0;
+    if (runsLayoutCommands && (prepareWorktree || multipleModelSelections !== null)) {
       const draftBeforeApproval = useComposerDraftStore
         .getState()
         .getComposerDraft(composerDraftTarget);
@@ -1264,6 +1318,7 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
       if (
+        runInChanged() ||
         composerDraftContentChanged(
           draftBeforeApproval,
           useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
@@ -1346,6 +1401,7 @@ export function useComposerSend(input: ComposerSendInput) {
       .getState()
       .getComposerDraft(composerDraftTarget);
     const draftChangedDuringPreparation = () => {
+      if (runInChanged()) return true;
       if (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true)
         return true;
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
@@ -1680,6 +1736,11 @@ export function useComposerSend(input: ComposerSendInput) {
       if (liveFileBlockReason !== null) {
         throw new Error(liveFileBlockReason);
       }
+      if (runInChanged()) {
+        throw new Error(
+          m(msg("Draft changed while preparing this message. Review it and send again.")),
+        );
+      }
       return turnAttachments;
     });
     if (failure === null && turnAttachmentsResult._tag === "Failure") {
@@ -1740,6 +1801,8 @@ export function useComposerSend(input: ComposerSendInput) {
                       interactionMode: DEFAULT_INTERACTION_MODE,
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
+                      // Named even for Host, so a default changed meanwhile cannot move the draft.
+                      ...(runIn.containersSupported ? { executionTarget: runIn.target } : {}),
                       createdAt: activeThread.createdAt,
                       ...(sendGroup ? { group: sendGroup } : {}),
                     },
@@ -1749,6 +1812,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       projectId: activeProject.id,
                       title: activeThread.title,
                     },
+                    ...(runIn.containersSupported ? { executionTarget: runIn.target } : {}),
                   }),
               ...(prepareWorktree
                 ? {
@@ -1760,7 +1824,8 @@ export function useComposerSend(input: ComposerSendInput) {
                       ...(startFromOrigin ? { startFromOrigin: true } : {}),
                       ...(worktreeRepositories ? { repositories: worktreeRepositories } : {}),
                     },
-                    runSetupScript: true,
+                    // The project's scripts never run on the host for a container.
+                    ...(runIn.target === "container" ? {} : { runSetupScript: true }),
                   }
                 : {}),
             }
@@ -1814,14 +1879,17 @@ export function useComposerSend(input: ComposerSendInput) {
       if (backgroundThreadRef) {
         try {
           backgroundDraftOpened = Boolean(
-            await handleNewThread(
-              scopeProjectRef(activeProject.environmentId, activeProject.id),
-              resolveBackgroundDraftWorkspaceOptions({
+            await handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
+              ...resolveBackgroundDraftWorkspaceOptions({
                 envMode: sendEnvMode,
                 branch: activeThreadBranch,
                 startFromOrigin,
               }),
-            ),
+              workspaceExplicit: draftThread?.workspaceExplicit === true,
+              ...(draftThread?.executionTargetExplicit === true
+                ? { executionTarget: runIn.target }
+                : {}),
+            }),
           );
         } catch (error) {
           clearBackgroundDraftSubmissionByRef(backgroundThreadRef);

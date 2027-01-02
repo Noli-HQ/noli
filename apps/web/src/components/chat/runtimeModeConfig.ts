@@ -3,6 +3,7 @@ import {
   providerRuntimeModeLimitMessage,
 } from "@noli/client-runtime/contract-labels";
 import type { ManagedPolicySummary } from "@noli/contracts/managedPolicy";
+import type { ExecutionTarget } from "@noli/contracts/containers";
 import type { RuntimeMode } from "@noli/contracts/providerPolicy";
 import type { ProviderRuntimeModeLimit } from "@noli/contracts/server";
 import { mSource, msg, type Msg } from "gt-react";
@@ -130,6 +131,24 @@ export function runtimeModeDenial(
   );
 }
 
+/** Where a thread's agent acts, on a machine that can run it in a container or as the user. */
+export interface RuntimeModePlace {
+  readonly target: ExecutionTarget;
+  readonly machine: string | null;
+}
+
+/** Full access reaches different things inside a container and on the machine itself. */
+function fullAccessDescription(place: RuntimeModePlace, resolve: MessageResolver): string {
+  if (place.target === "container") {
+    return resolve(
+      msg("Acts without asking inside this container. Site and folder rules still apply."),
+    );
+  }
+  return place.machine === null
+    ? resolve(msg("Acts as you on this machine, without asking."))
+    : resolve(msg`Acts as you on ${{ machine: place.machine }}, without asking.`);
+}
+
 /**
  * `limits` are modes the provider cannot run in the current folder. They stay listed, disabled
  * with the reason; a thread already in one keeps it and shows that reason as its description.
@@ -139,9 +158,14 @@ export function resolveRuntimeModeOptions(
   managedPolicy: ManagedPolicySummary | undefined,
   resolve: MessageResolver = mSource,
   limits?: ReadonlyArray<ProviderRuntimeModeLimit>,
+  place: RuntimeModePlace | null = null,
 ) {
   return modes.map((mode) => {
-    const option = resolveRuntimeModeOption(mode, resolve);
+    const base = resolveRuntimeModeOption(mode, resolve);
+    const option =
+      place !== null && mode === "full-access"
+        ? { ...base, description: fullAccessDescription(place, resolve) }
+        : base;
     const disabledReason =
       runtimeModeDenial(managedPolicy, mode, resolve) ??
       providerRuntimeModeLimitMessage(limits, mode, resolve);

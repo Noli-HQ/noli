@@ -13,7 +13,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { composerDraftContentChanged } from "./composerSend.logic";
+import { composerDraftContentChanged, watchDraftRunIn } from "./composerSend.logic";
 
 export interface PreparingComposerImage {
   readonly id: string;
@@ -222,6 +222,9 @@ export function watchComposerSendEdits(
   const cancelGeneration = cancelGenerations.get(targetKey);
   let draft = useComposerDraftStore.getState().getComposerDraft(draftTarget);
   let changed = false;
+  const runInChanged = watchDraftRunIn(() =>
+    useComposerDraftStore.getState().getDraftThread(draftTarget),
+  );
   const stopWatchingDraft = useComposerDraftStore.subscribe((state) => {
     const next = state.getComposerDraft(draftTarget);
     if (!preparedImagesJoiningDraft) {
@@ -242,7 +245,7 @@ export function watchComposerSendEdits(
     stopWatchingDraft();
     stopWatchingImages();
     if (cancelGenerations.get(targetKey) !== cancelGeneration) return "attachments-cancelled";
-    return changed ? "edited" : "ready";
+    return changed || runInChanged() ? "edited" : "ready";
   };
 }
 

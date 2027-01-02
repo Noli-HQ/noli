@@ -30,6 +30,7 @@ import { requestCustomSnooze } from "../customSnoozeDialogStore";
 import type { ScopedProjectRef } from "@noli/contracts/environment";
 import type { ThreadGroup } from "@noli/contracts/orchestrationV2";
 import type { ProjectIconColor } from "@noli/contracts/project";
+import type { ContainerEngineIssueKind } from "@noli/contracts/containers";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlarmClockOffIcon,
@@ -97,9 +98,11 @@ const HEADING_STATUS_RANK: Partial<Record<ThreadListStatus, number>> = {
   request: 2,
   limited: 2,
   failed: 3,
+  needs_rebuild: 3,
   preparing: 4,
   working: 4,
   waiting: 5,
+  waiting_for_docker: 5,
 };
 const UNREAD_DONE_RANK = 6;
 
@@ -108,8 +111,13 @@ function resolveHeadingStatus(
   members: readonly Thread[],
   localLastVisitedAtById: Readonly<Record<string, string>>,
 ) {
-  let best: { status: ThreadListStatus; unread: boolean; goal: boolean; rank: number } | null =
-    null;
+  let best: {
+    status: ThreadListStatus;
+    engineIssue: ContainerEngineIssueKind | null;
+    unread: boolean;
+    goal: boolean;
+    rank: number;
+  } | null = null;
   for (const thread of members) {
     const lastVisitedAt = resolveThreadLastVisitedAt(
       thread.lastVisitedAt,
@@ -121,7 +129,13 @@ function resolveHeadingStatus(
     const rank =
       status === "ready" ? (unread ? UNREAD_DONE_RANK : undefined) : HEADING_STATUS_RANK[status];
     if (rank !== undefined && (best === null || rank < best.rank)) {
-      best = { status, unread, goal: thread.goal?.status === "active", rank };
+      best = {
+        status,
+        engineIssue: thread.containerStatus?.engineIssue ?? null,
+        unread,
+        goal: thread.goal?.status === "active",
+        rank,
+      };
     }
   }
   return best;
@@ -323,7 +337,7 @@ export function SidebarThreadGroup(props: {
     ? resolveHeadingStatus(members, localLastVisitedAtById)
     : null;
   const status = headingStatus
-    ? resolveThreadStatusPresentation(gt, { ...headingStatus, woke: false })
+    ? resolveThreadStatusPresentation(gt, m, { ...headingStatus, woke: false })
     : null;
   const pullRequestCount = threadGroupPullRequestCount(members);
   const pullRequestLabel = `${pullRequestCount}${props.outline.partial ? "+" : ""}`;

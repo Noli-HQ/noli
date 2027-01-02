@@ -183,6 +183,7 @@ import { primaryServerKeybindingsAtom, environmentServerConfigsAtom } from "../s
 import { containerEnvironment } from "../state/containers";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useAtomCommand } from "../state/use-atom-command";
+import { defaultsToContainer, runInDefaultsAtom } from "./containers/containerDefaults";
 import { requestContainerDelete } from "./containers/containerDeleteDialogStore";
 import {
   aggregateContainerDeletePreviews,
@@ -1161,6 +1162,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeTarget?.kind === "draft" ? store.getPromotedDraftRedirect(routeTarget.draftId) : null,
   );
   const environmentMachineById = useEnvironmentMachines();
+  const runInDefaults = useAtomValue(runInDefaultsAtom);
   const projectGroupsRef = useRef(projectGroups);
   const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
@@ -4381,6 +4383,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           environmentMachine={
                             environmentMachineById.get(thread.environmentId) ?? "server"
                           }
+                          projectDefaultsToContainer={defaultsToContainer(
+                            runInDefaults,
+                            thread.environmentId,
+                            thread.projectId,
+                          )}
                           project={
                             projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
                           }

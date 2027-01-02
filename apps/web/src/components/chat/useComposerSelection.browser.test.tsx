@@ -92,6 +92,7 @@ function Picker(props: {
     providerStatuses: props.providers ?? providers,
     lockedProvider: null,
     supportsProviderSwitchingViaHandoff: true,
+    unsupportedContainerAccounts: new Map(),
     multipleModelSelections: null,
     runtimeMode: "full-access",
     isLocalDraftThread: false,

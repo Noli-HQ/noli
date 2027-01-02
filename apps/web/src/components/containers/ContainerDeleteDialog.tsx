@@ -155,14 +155,14 @@ export function ContainerDeleteDialog({
       appAtomRegistry.get(containerEnvironment.importCommits.permissionAtom(entry.environmentId)),
     );
 
-  const isAborted = () => abortRef.current?.signal.aborted === true;
-
   const handleRetry = async () => {
     if (busy !== null) return;
+    // Unmounting clears the ref, so only a signal read before the wait can report it.
+    const signal = abortRef.current?.signal;
     setBusy("retrying");
     setError(null);
     const next = await request.refreshPreview();
-    if (isAborted()) return;
+    if (signal?.aborted) return;
     setBusy(null);
     // Never delete directly on retry: even a clean preview requires an explicit Delete click.
     setState(next);
@@ -306,7 +306,7 @@ export function ContainerDeleteDialog({
             one: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted file`,
             other: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted files`,
           },
-        )} inside its volume. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+        )} inside Docker. Host files stay on ${{ machine: primaryMachineLabel }}.`;
       }
       return gt`Affected containers have ${plural(
         { files: state.totalUncommittedFilesInVolume },
@@ -373,8 +373,7 @@ export function ContainerDeleteDialog({
                   </T>
                 ) : (
                   <T>
-                    Container state changed while confirming deletion. Review the updated summary
-                    before continuing.
+                    This container changed since the last check. Review it again before you delete.
                   </T>
                 )}
               </p>
@@ -397,8 +396,8 @@ export function ContainerDeleteDialog({
               {gt`${plural(
                 { count: state.totalUncommittedFilesInVolume },
                 {
-                  one: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted file inside the container volume would also be removed.`,
-                  other: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted files inside container volumes would also be removed.`,
+                  one: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted file inside Docker is deleted too.`,
+                  other: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted files inside Docker are deleted too.`,
                 },
               )}`}
             </p>
@@ -493,7 +492,7 @@ export function ContainerDeleteDialog({
           ) : hasUnimported ? (
             <>
               <Button
-                variant="destructive"
+                variant="destructive-outline"
                 disabled={busy !== null || !canForceDelete}
                 onClick={handleForceDelete}
               >

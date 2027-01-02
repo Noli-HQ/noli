@@ -1,9 +1,55 @@
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ThreadContextRecord } from "@noli/contracts/composerContext";
+import type { ExecutionTarget } from "@noli/contracts/containers";
+import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "@noli/client-runtime/composer-editor/inline-context-references";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
+import {
+  type ContainerDraftBlock,
+  type ContainerNotice,
+  selectedUnsupportedAccounts,
+} from "../containers/runIn.logic";
+
+/** Where the composer's next send runs, and what stands in its way. */
+export interface ComposerRunIn {
+  readonly target: ExecutionTarget;
+  readonly containersSupported: boolean;
+  readonly machineLabel: string | null;
+  /** Why an unsent Container draft cannot start here. Null for a thread that exists. */
+  readonly draftBlock: ContainerDraftBlock | null;
+  /** The thread's container has to be rebuilt before it can take a message. */
+  readonly needsRebuild: boolean;
+  /** Names of the accounts that cannot run in a container; empty on the host. */
+  readonly unsupportedAccounts: ReadonlyMap<ProviderInstanceId, string>;
+}
+
+/** Why a send cannot run where the thread runs, or null. It never falls back to the host. */
+export function composerRunInBlock(
+  runIn: ComposerRunIn,
+  selected: ReadonlyArray<ProviderInstanceId>,
+): ContainerNotice | null {
+  if (runIn.target !== "container") return null;
+  if (runIn.draftBlock !== null) return { ...runIn.draftBlock, phase: "draft" };
+  if (runIn.needsRebuild) return { kind: "needs_rebuild" };
+  const names = selectedUnsupportedAccounts(runIn.unsupportedAccounts, selected);
+  return names.length === 0 ? null : { kind: "account", names };
+}
+
+/**
+ * Reports whether the draft's Run in choice changed since the call, for a send that waits. A draft
+ * that is gone was sent or closed, and another check answers for that.
+ */
+export function watchDraftRunIn(
+  readDraft: () => { readonly executionTarget?: ExecutionTarget } | null,
+): () => boolean {
+  const atStart = readDraft()?.executionTarget;
+  return () => {
+    const draft = readDraft();
+    return draft !== null && draft.executionTarget !== atStart;
+  };
+}
 
 /** Compare user content, including edited image bytes, without treating upload metadata as an edit. */
 export function composerDraftContentChanged(

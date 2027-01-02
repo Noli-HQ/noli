@@ -274,6 +274,13 @@ import {
 } from "./chat/ThreadHandoffBanner";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
 import { ComposerContextPermissions } from "./ComposerContextPermissions";
+import {
+  selectedUnsupportedAccounts,
+  unsupportedContainerAccounts,
+} from "./containers/runIn.logic";
+import { useContainerThreadState } from "./containers/useContainerThreadState";
+import { useInheritedRunIn, useRunIn } from "./containers/useRunIn";
+import { useContainerComposerBanners } from "./chat/useContainerComposerBanners";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { isEditableFocused } from "../lib/editableFocus";
 import { backgroundVoiceInput, hasPresentedActiveVoiceInput } from "../speech/voiceInputSession";
@@ -1550,6 +1557,20 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const runIn = useRunIn({
+    threadRef: routeThreadRef,
+    projectId: activeProject?.id ?? null,
+    draftId,
+  });
+  const containersSupported = runIn.machine.containersSupported;
+  useInheritedRunIn(isServerThread ? null : draftId, draftThread, runIn.machine);
+  const runtimeModePlace = containersSupported
+    ? { target: runIn.target, machine: runIn.machine.label }
+    : null;
+  const containerState = useContainerThreadState(
+    isServerThread ? routeThreadRef : null,
+    containersSupported,
+  );
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -2197,6 +2218,7 @@ export default function ChatView(props: ChatViewProps) {
       hasActiveProject: activeProject !== null && !showProviderSubagentBar,
       isGitRepo,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
+      inContainer: runIn.target === "container",
     });
   const terminalShortcutLabelOptions = {
     context: {
@@ -2256,6 +2278,7 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectIsScratch,
     projectGroupingSettings,
     sendInFlightRef,
+    inContainer: runIn.target === "container",
   });
 
   const { focusComposer: focusComposerStable, scheduleComposerFocus: scheduleComposerFocusStable } =
@@ -2442,14 +2465,13 @@ export default function ChatView(props: ChatViewProps) {
   const canReadContainer = useAtomValue(
     containerEnvironment.listBlocked.permissionAtom(isServerThread ? environmentId : null),
   );
-  const activeThreadExecutionTarget = activeThreadShell?.executionTarget ?? "host";
   const containerSurfaceOffered =
     isServerThread && serverConfig?.environment.capabilities.containers === true;
   const containerSurfaceAvailable =
-    containerSurfaceOffered && canReadContainer && activeThreadExecutionTarget === "container";
+    containerSurfaceOffered && canReadContainer && runIn.target === "container";
   const containerSurfaceDisabledReason = !canReadContainer
     ? messages(msg("This connection may not inspect containers."))
-    : activeThreadExecutionTarget !== "container"
+    : runIn.target !== "container"
       ? messages(msg("This thread runs on the host."))
       : null;
   const subagentsSurfaceAvailable =
@@ -2760,9 +2782,11 @@ export default function ChatView(props: ChatViewProps) {
       setPendingServerThreadBranchEntry({ threadId: pendingBranchThreadId, branch });
     }
   };
-  const envMode: DraftThreadEnvMode = canOverrideServerThreadEnvMode
-    ? (pendingServerThreadEnvMode ?? draftThread?.envMode ?? derivedEnvMode)
-    : derivedEnvMode;
+  const envMode: DraftThreadEnvMode = !canOverrideServerThreadEnvMode
+    ? derivedEnvMode
+    : runIn.target === "container"
+      ? "worktree"
+      : (pendingServerThreadEnvMode ?? draftThread?.envMode ?? derivedEnvMode);
   const forcedBase = useRememberedWorktreeBase(
     multipleModelSelections !== null && isLocalDraftThread && usesCheckoutBranch(draftThread)
       ? activeProject
@@ -2796,7 +2820,9 @@ export default function ChatView(props: ChatViewProps) {
     tracksGitRepositories: worktreeRepositoryChoices.tracksGitRepositories,
   });
   const prepareWorktreeOnEdit = useStableCallback(() => {
+    // A container's worktree is made confined at launch, so a prepared host one is no use to it.
     if (!isLocalDraftThread || sendEnvMode !== "worktree" || activeWorktreePath) return;
+    if (runIn.target === "container") return;
     createWorktreeWhileTyping(
       appAtomRegistry,
       vcsEnvironment,
@@ -3247,6 +3273,22 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const containerAccounts = unsupportedContainerAccounts(runIn.target, providerInstanceEntries);
+  const { bannerItems: containerBannerItems, draftBlock: containerDraftBlock } =
+    useContainerComposerBanners({
+      threadRef: routeThreadRef,
+      draftTarget: isLocalDraftThread ? (draftId ?? routeThreadRef) : null,
+      runIn,
+      container: containerState,
+      isGitProject: knownIsGitRepo !== false && !activeProjectIsScratch,
+      unsupportedAccounts: selectedUnsupportedAccounts(
+        containerAccounts,
+        multipleModelSelections?.map((selection) => selection.instanceId) ??
+          (activeProviderInstanceId === null ? [] : [activeProviderInstanceId]),
+      ),
+      canSwitchMachine: canChangeEnvironment,
+      composerRef,
+    });
   const [dismissedPrewalkRunId, setDismissedPrewalkRunId] = useState<RunId | null>(null);
   const prewalkRows = useQuietThreadVisibleTurnItems(
     serverProjection?.runs.some(
@@ -3377,6 +3419,7 @@ export default function ChatView(props: ChatViewProps) {
         ...prewalkItems,
         ...heldSendItems,
         ...systemComposerBannerItems,
+        ...containerBannerItems,
         ...handoffItems,
       ];
     }
@@ -3390,6 +3433,7 @@ export default function ChatView(props: ChatViewProps) {
       ...prewalkItems,
       ...heldSendItems,
       ...systemComposerBannerItems,
+      ...containerBannerItems,
       ...handoffItems,
       branchMismatchBannerItem(
         {
@@ -3730,6 +3774,7 @@ export default function ChatView(props: ChatViewProps) {
     providerStatuses,
     lockedProvider,
     supportsProviderSwitchingViaHandoff,
+    unsupportedContainerAccounts: containerAccounts,
     multipleModelSelections,
     runtimeMode,
     isLocalDraftThread,
@@ -3779,6 +3824,15 @@ export default function ChatView(props: ChatViewProps) {
     phase,
     runtimeMode,
     sendEnvMode,
+    runIn: {
+      target: runIn.target,
+      containersSupported,
+      machineLabel: runIn.machine.label,
+      draftBlock: containerDraftBlock,
+      needsRebuild:
+        containerState?.displayState === "needs_rebuild" && containerState.busy === null,
+      unsupportedAccounts: containerAccounts,
+    },
     worktreeRepositories,
     startFromOrigin,
     localCheckoutBranchMismatch,
@@ -4442,7 +4496,7 @@ export default function ChatView(props: ChatViewProps) {
                   onCancelWorktreeSetup={onCancelWorktreeSetupStable}
                   retryableWorkspacePreparationRunIds={retryableWorkspacePreparationRunIds}
                   onRetryWorkspacePreparation={onRetryWorkspacePreparationStable}
-                  {...(draftId
+                  {...(draftId && runIn.target === "host"
                     ? { onWorktreeSetupWorkLocally: onWorktreeSetupWorkLocallyStable }
                     : {})}
                   {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
@@ -4738,6 +4792,7 @@ export default function ChatView(props: ChatViewProps) {
                                 permissionsShownInStrip={
                                   showComposerContextStrip && !isServerThread
                                 }
+                                runtimeModePlace={runtimeModePlace}
                                 promptRef={promptRef}
                                 composerImagesRef={composerImagesRef}
                                 composerFilesRef={composerFilesRef}
@@ -4857,6 +4912,7 @@ export default function ChatView(props: ChatViewProps) {
                                               multipleModelSelections,
                                             )}
                                             cwd={gitCwd}
+                                            place={runtimeModePlace}
                                             onRuntimeModeChange={handleRuntimeModeChangeStable}
                                           />
                                         ),

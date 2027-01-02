@@ -54,6 +54,8 @@ interface ComposerSelectionInput {
   readonly providerStatuses: ReadonlyArray<ServerProvider>;
   readonly lockedProvider: ReturnType<typeof deriveLockedProvider>;
   readonly supportsProviderSwitchingViaHandoff: boolean;
+  /** Names of the accounts that cannot run in this thread's container; empty on the host. */
+  readonly unsupportedContainerAccounts: ReadonlyMap<ProviderInstanceId, string>;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
   readonly runtimeMode: RuntimeMode;
   readonly isLocalDraftThread: boolean;
@@ -89,6 +91,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     providerStatuses,
     lockedProvider,
     supportsProviderSwitchingViaHandoff,
+    unsupportedContainerAccounts,
     multipleModelSelections,
     runtimeMode,
     isLocalDraftThread,
@@ -141,6 +144,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
         }
       : null,
     messages,
+    unsupportedContainerAccounts,
   );
 
   const onProviderModelSelect = (

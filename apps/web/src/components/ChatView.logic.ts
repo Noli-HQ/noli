@@ -1462,8 +1462,14 @@ export function makeModelDisabledReason(
     "nextModelSelection"
   > | null,
   resolve: MessageResolver = mSource,
+  /** Names of the accounts that cannot run in this thread's container; empty on the host. */
+  unsupportedContainerAccounts?: ReadonlyMap<ProviderInstanceId, string>,
 ) {
   return (instanceId: ProviderInstanceId, model: string): string | null => {
+    const account = unsupportedContainerAccounts?.get(instanceId);
+    if (account !== undefined) {
+      return resolve(msg`${{ account }} can't run in a container yet.`);
+    }
     if (!context) return null;
     const reason = getStartedThreadModelChangeBlockReason(
       { ...context, nextModelSelection: { instanceId, model } },

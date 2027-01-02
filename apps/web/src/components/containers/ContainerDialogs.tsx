@@ -10,6 +10,7 @@ import { use, useState } from "react";
 
 import { useRelativeTimeState } from "../../hooks/useRelativeTimeState";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
+import { useUnmountSignal } from "../../lib/useUnmountSignal";
 import { randomUUID } from "../../lib/utils";
 import { containerEnvironment } from "../../state/containers";
 import { useEnvironmentQuery } from "../../state/query";
@@ -42,9 +43,11 @@ export function RebuildContainerDialog({
   const [clearHome, setClearHome] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const unmountSignal = useUnmountSignal();
 
   const handleRebuild = async () => {
     if (submitting) return;
+    const signal = unmountSignal.current;
     setSubmitting(true);
     setError(null);
     const result = await rebuild({
@@ -55,19 +58,23 @@ export function RebuildContainerDialog({
         clearHome,
       },
     });
+    if (signal?.aborted) return;
     setSubmitting(false);
     if (result._tag === "Success") {
       onOpenChange(false);
       return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      const failure = squashAtomCommandFailure(result);
-      setError(failure instanceof Error ? failure.message : gt`Could not start container rebuild.`);
-    }
+    // After an interrupted request, such as a dropped connection, Rebuild tries again.
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+    setError(failure instanceof Error ? failure.message : gt`Could not start container rebuild.`);
+  };
+  // Escape or a click outside must not hide whether the rebuild started.
+  const handleOpenChange = (open: boolean) => {
+    if (open || !submitting) onOpenChange(open);
   };
 
   return (
-    <Dialog open onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={handleOpenChange}>
       <DialogPopup className="max-w-md">
         <DialogHeader>
           <DialogTitle>
@@ -160,15 +167,11 @@ export function ContainerLogsDialog({
           <DialogTitle>
             <T>Container logs</T>
           </DialogTitle>
-          <DialogDescription>
-            {logs.data?.truncated ? (
-              <T>
-                The newest lines; earlier output is left out. New lines appear while this is open.
-              </T>
-            ) : (
-              <T>New lines appear while this is open.</T>
-            )}
-          </DialogDescription>
+          {logs.data?.truncated ? (
+            <DialogDescription>
+              <T>Earlier output is left out.</T>
+            </DialogDescription>
+          ) : null}
         </DialogHeader>
         <DialogPanel>
           {hasMetadata ? (

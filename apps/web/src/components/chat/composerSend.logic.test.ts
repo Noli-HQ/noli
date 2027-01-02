@@ -1,10 +1,12 @@
 import { EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { scopeThreadRef } from "@noli/client-runtime/environment";
 import { describe, expect, it } from "vite-plus/test";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
 import { threadContextRecord } from "@noli/shared/composerContextReferences";
 import {
   composerDraftContentChanged,
+  composerRunInBlock,
   environmentsReadingEveryThread,
   multipleModelSendBlock,
 } from "./composerSend.logic";
@@ -125,5 +127,41 @@ describe("environmentsReadingEveryThread", () => {
     expect(readers([localThread, remoteThread], local, [remote])).toEqual([local]);
     expect(readers([localThread, remoteThread], local, [])).toEqual([]);
     expect(readers([localThread, remoteThread], remote, [])).toEqual([]);
+  });
+});
+
+describe("composerRunInBlock", () => {
+  const claude = ProviderInstanceId.make("claude");
+  const codex = ProviderInstanceId.make("codex");
+  const runIn = {
+    target: "container",
+    containersSupported: true,
+    machineLabel: "Studio",
+    draftBlock: null,
+    needsRebuild: false,
+    unsupportedAccounts: new Map([[codex, "Codex"]]),
+  } as const;
+
+  it("refuses a whole multi-model send when one account cannot run in a container", () => {
+    expect(composerRunInBlock(runIn, [claude, codex])).toEqual({
+      kind: "account",
+      names: ["Codex"],
+    });
+    expect(composerRunInBlock(runIn, [claude])).toBeNull();
+  });
+
+  it("refuses a draft its machine cannot start, and never a Host send", () => {
+    const draftBlock = { kind: "machine_unsupported" } as const;
+    expect(composerRunInBlock({ ...runIn, draftBlock }, [claude])).toEqual({
+      kind: "machine_unsupported",
+      phase: "draft",
+    });
+    expect(composerRunInBlock({ ...runIn, target: "host" }, [codex])).toBeNull();
+  });
+
+  it("refuses a message to a container that has to be rebuilt first", () => {
+    expect(composerRunInBlock({ ...runIn, needsRebuild: true }, [claude])).toEqual({
+      kind: "needs_rebuild",
+    });
   });
 });

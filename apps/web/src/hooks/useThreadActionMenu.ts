@@ -270,12 +270,24 @@ export function useThreadActionMenu(input: {
         }
         case "new-thread-on-branch": {
           const result = await settlePromise(() =>
-            handleNewThread(scopeProjectRef(threadRef.environmentId, thread.projectId), {
-              branch: thread.branch,
-              worktreePath: thread.worktreePath,
-              envMode: thread.worktreePath ? "worktree" : "local",
-              startFromOrigin: false,
-            }),
+            handleNewThread(
+              scopeProjectRef(threadRef.environmentId, thread.projectId),
+              // Another thread cannot share a container's worktree, so it starts from its branch.
+              thread.executionTarget === "container"
+                ? {
+                    branch: thread.branch,
+                    worktreePath: null,
+                    envMode: "worktree",
+                    startFromOrigin: false,
+                    executionTarget: "container",
+                  }
+                : {
+                    branch: thread.branch,
+                    worktreePath: thread.worktreePath,
+                    envMode: thread.worktreePath ? "worktree" : "local",
+                    startFromOrigin: false,
+                  },
+            ),
           );
           if (result._tag === "Failure") {
             failureToast(m(msg("Could not create thread")), squashAtomCommandFailure(result), m);

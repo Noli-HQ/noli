@@ -5,17 +5,13 @@ import {
   squashAtomCommandFailure,
 } from "@noli/client-runtime/state/runtime";
 import { CommandId } from "@noli/contracts/baseSchemas";
-import {
-  ContainerConfinementError,
-  type ContainerHostForkHeldEntry,
-  type ContainerHostForkReview,
-} from "@noli/contracts/containers";
+import type { ContainerHostForkReview } from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { useNavigate } from "@tanstack/react-router";
-import * as Schema from "effect/Schema";
 import { part, plural, T, useGT, Var } from "gt-react";
 import { useEffect, useEffectEvent, useState } from "react";
 
+import { useUnmountSignal } from "../../lib/useUnmountSignal";
 import { randomUUID } from "../../lib/utils";
 import { containerEnvironment } from "../../state/containers";
 import { useServerConfigs } from "../../state/entities";
@@ -32,34 +28,8 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-
-const isConfinementError = Schema.is(ContainerConfinementError);
-
-function isHostForkStaleError(error: unknown): boolean {
-  if (isConfinementError(error)) {
-    return error.code === "host_fork_stale";
-  }
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { readonly code?: unknown }).code === "host_fork_stale"
-  );
-}
-
-function heldChangeLabel(
-  change: ContainerHostForkHeldEntry["change"],
-  gt: ReturnType<typeof useGT>,
-): string {
-  switch (change) {
-    case "added":
-      return gt({ context: "git file change status" })`added`;
-    case "modified":
-      return gt({ context: "git file change status" })`modified`;
-    case "deleted":
-      return gt({ context: "git file change status" })`deleted`;
-  }
-}
+import { HeldFilesList, isHostForkStaleError } from "./HeldFiles";
+import { rememberHostFork } from "./hostForkStore";
 
 /**
  * Human-initiated confirmation dialog for forking a confined Container thread into a new Host
@@ -99,6 +69,7 @@ export function ContinueOnHostDialog({
   const [submitting, setSubmitting] = useState(false);
   const [staleNotice, setStaleNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const unmountSignal = useUnmountSignal();
 
   if (prevCanPrepare !== canPrepare) {
     setPrevCanPrepare(canPrepare);
@@ -125,14 +96,11 @@ export function ContinueOnHostDialog({
       setReview(result.value);
       return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      const failure = squashAtomCommandFailure(result);
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : gt`Could not inspect container commits before starting a Host thread.`,
-      );
-    }
+    // An interrupted read, such as a dropped connection, still needs a way to try again.
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+    setError(
+      failure instanceof Error ? failure.message : gt`Could not read the container's commits.`,
+    );
   };
 
   const runPrepare = async () => {
@@ -141,9 +109,11 @@ export function ContinueOnHostDialog({
       setError(gt`Starting a Host thread requires full terminal and repository access.`);
       return;
     }
+    const signal = unmountSignal.current;
     setPreparing(true);
     setError(null);
-    applyReviewResult(await fetchReview());
+    const result = await fetchReview();
+    if (!signal?.aborted) applyReviewResult(result);
   };
 
   const startInitialPrepare = useEffectEvent(() => fetchReview());
@@ -164,6 +134,7 @@ export function ContinueOnHostDialog({
 
   const handleConfirm = async () => {
     if (review === null || submitting || !canFork) return;
+    const signal = unmountSignal.current;
     setSubmitting(true);
     setStaleNotice(false);
     setError(null);
@@ -177,26 +148,32 @@ export function ContinueOnHostDialog({
         confirmedDigest: review.digest,
       },
     });
-    setSubmitting(false);
     if (result._tag === "Success") {
-      onOpenChange(false);
       const nextRef = scopeThreadRef(threadRef.environmentId, result.value.threadId);
+      rememberHostFork(nextRef, review.held.length + review.heldMore);
+      if (signal?.aborted) return;
+      setSubmitting(false);
+      onOpenChange(false);
       void navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(nextRef),
       });
       return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      const failure = squashAtomCommandFailure(result);
-      if (isHostForkStaleError(failure)) {
-        setStaleNotice(true);
-        setReview(null);
-        void runPrepare();
-      } else {
-        setError(failure instanceof Error ? failure.message : gt`Could not start Host thread.`);
-      }
+    if (signal?.aborted) return;
+    setSubmitting(false);
+    const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+    if (isHostForkStaleError(failure)) {
+      setStaleNotice(true);
+      setReview(null);
+      void runPrepare();
+    } else {
+      setError(failure instanceof Error ? failure.message : gt`Could not start Host thread.`);
     }
+  };
+  // Escape or a click outside must not hide whether the thread started.
+  const handleOpenChange = (open: boolean) => {
+    if (open || !submitting) onOpenChange(open);
   };
 
   const commits = review?.commits ?? fallbackCommits;
@@ -237,7 +214,7 @@ export function ContinueOnHostDialog({
   const permitted = canPrepare && canFork;
 
   return (
-    <Dialog open onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={handleOpenChange}>
       <DialogPopup className="max-w-lg">
         <DialogHeader>
           <DialogTitle>
@@ -284,48 +261,12 @@ export function ContinueOnHostDialog({
           ) : null}
 
           {review !== null && review.held.length > 0 ? (
-            <section
-              aria-label={gt`Held files`}
-              className="flex flex-col gap-1.5 rounded-sm border border-warning/40 bg-warning-surface px-3 py-2.5"
-            >
-              <p className="font-chrome text-xs font-semibold text-warning-foreground">
-                <T>Held back for review</T>
-              </p>
-              <p className="text-xs text-muted-foreground">
-                <T>
-                  These files can execute automatically on the host, so they are omitted from the
-                  new Host worktree until you release them.
-                </T>
-              </p>
-              <ul className="mt-1 flex max-h-40 flex-col gap-1 overflow-y-auto">
-                {review.held.map((entry) => (
-                  <li
-                    key={`${entry.path}:${entry.change}`}
-                    className="flex min-w-0 flex-col gap-0.5 border-t border-border/50 pt-1 first:border-t-0 first:pt-0"
-                  >
-                    <div className="flex min-w-0 items-baseline gap-2">
-                      <code
-                        dir="ltr"
-                        className="min-w-0 flex-1 truncate font-chrome text-xs text-foreground"
-                      >
-                        {entry.path}
-                      </code>
-                      <span className="shrink-0 font-chrome text-2xs text-warning-foreground">
-                        {heldChangeLabel(entry.change, gt)}
-                      </span>
-                    </div>
-                    <span className="text-xs text-muted-foreground">{entry.reason}</span>
-                  </li>
-                ))}
-              </ul>
-              {review.heldMore > 0 ? (
-                <p className="font-chrome text-2xs text-muted-foreground">
-                  <T>
-                    And <Var>{review.heldMore}</Var> more
-                  </T>
-                </p>
-              ) : null}
-            </section>
+            <HeldFilesList held={review.held} heldMore={review.heldMore}>
+              <T>
+                These files can execute automatically on the host, so they are omitted from the new
+                Host worktree until you release them.
+              </T>
+            </HeldFilesList>
           ) : null}
 
           {!permitted ? (

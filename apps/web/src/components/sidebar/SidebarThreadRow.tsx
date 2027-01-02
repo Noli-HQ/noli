@@ -16,6 +16,7 @@ import { resolveThreadCurrentPullRequestLink } from "@noli/client-runtime/thread
 import { useDraggable } from "@dnd-kit/core";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { resolveContainerDisplayState } from "@noli/client-runtime/state/containers";
 import {
   canSnooze,
   hasQueuedTurnStart,
@@ -37,6 +38,7 @@ import { AuthOrchestrationOperateScope } from "@noli/contracts/auth";
 import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import type { KnownMachineIconId } from "@noli/contracts/machineIcons";
+import type { ContainerEngineIssueKind } from "@noli/contracts/containers";
 import type { ContextMenuSource } from "@noli/contracts/ipc";
 import type { ProjectIconColor } from "@noli/contracts/project";
 
@@ -60,7 +62,13 @@ import {
 } from "lucide-react";
 import { WaitingIcon } from "../brand/WaitingIcon";
 import { STATUS_GLYPHS, type StatusGlyphName } from "@noli/shared/brand/glyphs";
-import { BrailleGlyph } from "../motion/BrailleGlyph";
+import {
+  containerStateLabel,
+  EXECUTION_TARGET_LABELS,
+  RUN_IN_GLYPH_SMALL_CLASS,
+} from "../containers/ContainerStatusGlyph";
+import { useRunInMachine } from "../containers/useRunIn";
+import { BrailleGlyph, RunInGlyph } from "../motion/BrailleGlyph";
 import { BobbingGhostIcon } from "../motion/BobbingGhostIcon";
 import { BrailleSpinner } from "../motion/BrailleSpinner";
 import {
@@ -365,6 +373,27 @@ function SidebarThreadTooltip({
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
   const gt = useGT();
   const m = useMessages();
+  const inContainer = thread.executionTarget === "container";
+  const runInMachine = useRunInMachine(thread.environmentId, thread.projectId);
+  const hostMachine = !inContainer && runInMachine.containersSupported ? runInMachine.label : null;
+  const containerState = thread.containerStatus
+    ? m(
+        containerStateLabel(
+          resolveContainerDisplayState({
+            ...thread.containerStatus,
+            threadArchived: thread.archivedAt !== null,
+          }),
+          thread.containerStatus.engineIssue,
+        ),
+      )
+    : null;
+  const runsIn = inContainer
+    ? containerState === null
+      ? gt`Runs in a container`
+      : gt`Runs in a container: ${{ state: containerState }}`
+    : hostMachine === null
+      ? null
+      : gt`Runs on ${{ machine: hostMachine }}`;
   return (
     <>
       <ThreadHoverCard
@@ -399,7 +428,7 @@ function SidebarThreadTooltip({
             </div>
           </div>
         ) : null}
-        {environmentLabel ? (
+        {environmentLabel && hostMachine === null ? (
           <div className="flex min-w-0 items-center gap-2">
             <EnvironmentMachineIcon
               kind={environmentMachine}
@@ -410,6 +439,17 @@ function SidebarThreadTooltip({
               dir={textDirection(environmentLabel)}
             >
               {environmentLabel}
+            </div>
+          </div>
+        ) : null}
+        {runsIn !== null ? (
+          <div className="flex min-w-0 items-center gap-2 text-foreground/75">
+            <RunInGlyph
+              state={inContainer ? "container" : "host"}
+              className={RUN_IN_GLYPH_SMALL_CLASS}
+            />
+            <div className="min-w-0 truncate" dir={textDirection(hostMachine ?? runsIn)}>
+              {runsIn}
             </div>
           </div>
         ) : null}
@@ -759,8 +799,11 @@ export function TopStatusIcon(props: {
 /** A thread's status as rows show it: label, icon and color. Null when there is nothing to show. */
 export function resolveThreadStatusPresentation(
   gt: ReturnType<typeof useGT>,
+  m: MessageResolver,
   input: {
     readonly status: ThreadListStatus;
+    /** What is wrong with the container's Docker engine, when that is the status. */
+    readonly engineIssue: ContainerEngineIssueKind | null;
     /** The thread works on an active goal. */
     readonly goal: boolean;
     readonly woke: boolean;
@@ -823,19 +866,31 @@ export function resolveThreadStatusPresentation(
                       icon: "failed" as const,
                       className: "text-error-foreground",
                     }
-                  : input.woke
+                  : input.status === "needs_rebuild"
                     ? {
-                        label: gt({ context: "thread status: woke from snooze" })`Woke`,
-                        icon: "woke" as const,
-                        className: "text-(--instrument-lit-ink)",
+                        label: gt({ context: "container lifecycle status" })`Needs rebuild`,
+                        icon: "failed" as const,
+                        className: "text-error-foreground",
                       }
-                    : input.unread
+                    : input.status === "waiting_for_docker"
                       ? {
-                          label: gt({ context: "thread status" })`Done`,
-                          icon: "done" as const,
-                          className: "text-success-foreground",
+                          label: m(containerStateLabel(input.status, input.engineIssue)),
+                          icon: "connection" as const,
+                          className: "text-warning-foreground",
                         }
-                      : null;
+                      : input.woke
+                        ? {
+                            label: gt({ context: "thread status: woke from snooze" })`Woke`,
+                            icon: "woke" as const,
+                            className: "text-(--instrument-lit-ink)",
+                          }
+                        : input.unread
+                          ? {
+                              label: gt({ context: "thread status" })`Done`,
+                              icon: "done" as const,
+                              className: "text-success-foreground",
+                            }
+                          : null;
 }
 
 /** Resolves a thread row's status and top-right badge; null `topStatus` leaves the slot to time. */
@@ -844,6 +899,7 @@ export function resolveSidebarThreadStatus(
   lastVisitedAt: string | undefined,
   wokeAt: string | null,
   gt: ReturnType<typeof useGT>,
+  m: MessageResolver,
 ) {
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
   const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
@@ -865,8 +921,9 @@ export function resolveSidebarThreadStatus(
           icon: "connection" as const,
           className: "text-error-foreground",
         }
-      : resolveThreadStatusPresentation(gt, {
+      : resolveThreadStatusPresentation(gt, m, {
           status,
+          engineIssue: thread.containerStatus?.engineIssue ?? null,
           goal: thread.goal?.status === "active",
           woke: isWoke,
           unread: isUnread,
@@ -946,6 +1003,8 @@ type SidebarThreadRowProps = {
   jumpLabel: string | null;
   environmentLabel: string | null;
   environmentMachine: KnownMachineIconId;
+  /** The project's new threads run in a container, so a Host thread is the exception and says so. */
+  projectDefaultsToContainer?: boolean;
   project: EnvironmentProject | null;
   /** Projects whose icons the row tries, in order, when its own checkout has none. */
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -1154,6 +1213,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     lastVisitedAt,
     props.wokeAt,
     gt,
+    messages,
   );
   const shouldRecede = shouldRecedeThreadListRow({
     status,
@@ -1653,6 +1713,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       providerEntryByInstanceId={props.providerEntryByInstanceId}
     />
   );
+  // Null for every other thread, so the line it sits on can still fold away.
+  const hostExceptionMark =
+    props.projectDefaultsToContainer && thread.executionTarget !== "container" ? (
+      <span
+        data-sidebar-run-in="host"
+        className="inline-flex shrink-0 items-center gap-1 font-chrome text-2xs text-muted-foreground"
+      >
+        <RunInGlyph state="host" className={RUN_IN_GLYPH_SMALL_CLASS} />
+        {messages(EXECUTION_TARGET_LABELS.host)}
+      </span>
+    ) : null;
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
   const runningSubagents = thread.runningSubagentCount ?? 0;
   const subagentsLabel = gt`${plural(
@@ -1719,7 +1790,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "runIn":
-        return null;
+        return hostExceptionMark;
       case "branch":
         if (!checkoutThread.branch) return null;
         return token.form === "compact" ? (

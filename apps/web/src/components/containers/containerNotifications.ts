@@ -77,11 +77,7 @@ export function showDeletePendingImportToast(
       stackedThreadToast({
         type: "warning",
         title: m(msg("Container data kept until commits are imported")),
-        description: m(
-          msg(
-            "Unimported commits could not be imported automatically during deletion. Import or discard them in Container storage.",
-          ),
-        ),
+        description: m(msg("Import or discard them in Container storage.")),
         timeout: 12_000,
         actionProps: {
           children: m(msg("Open container storage")),
@@ -201,16 +197,26 @@ export function beginContainerDeletePendingImportWatch(
     watcher.router = router;
   }
 
-  watcher.inFlightCount += 1;
-  let released = false;
-
-  const scheduleExpiryIfIdle = (target: ActivePendingImportWatcher) => {
-    if (target.disposed || target.inFlightCount > 0) return;
+  const scheduleExpiry = (target: ActivePendingImportWatcher) => {
+    if (target.disposed) return;
     if (target.timer !== null) clearTimeout(target.timer);
     target.timer = setTimeout(() => {
+      // A delete still waiting on its dialog keeps the watcher; releasing it starts a new timer.
+      if (target.inFlightCount > 0) {
+        target.timer = null;
+        return;
+      }
       disposePendingImportWatcher(environmentId, target);
     }, POST_DELETE_WATCH_MS);
   };
+  const scheduleExpiryIfIdle = (target: ActivePendingImportWatcher) => {
+    if (target.inFlightCount === 0) scheduleExpiry(target);
+  };
+
+  watcher.inFlightCount += 1;
+  // An armed watcher reused mid-countdown gets its full window back.
+  if (watcher.timer !== null) scheduleExpiry(watcher);
+  let released = false;
 
   return {
     arm: () => {

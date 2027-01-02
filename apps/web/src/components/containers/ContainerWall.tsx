@@ -6,7 +6,11 @@ import {
   type ContainerWallGrantRow,
 } from "@noli/client-runtime/state/containers";
 import { CommandId, type ProjectId } from "@noli/contracts/baseSchemas";
-import type { ContainerBlockedEntry, ContainerThreadSnapshot } from "@noli/contracts/containers";
+import type {
+  ContainerBlockedEntry,
+  ContainerExposedPort,
+  ContainerThreadSnapshot,
+} from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
 import { BRAILLE_CELL } from "@noli/shared/brand/braille";
 import { normalizeContainerSiteHost } from "@noli/shared/containerPolicy";
@@ -164,7 +168,7 @@ function WallSectionHeader({ title }: { readonly title: string }) {
       <div className="col-start-1 flex items-center justify-center @md/container:col-start-2 @md/container:row-start-1">
         <WallSpineCell kind="header" open={false} />
       </div>
-      <h3 className="col-start-2 font-chrome text-2xs font-semibold tracking-wide text-muted-foreground uppercase @md/container:col-start-1 @md/container:row-start-1">
+      <h3 className="col-start-2 font-chrome text-xs font-medium text-muted-foreground @md/container:col-start-1 @md/container:row-start-1">
         {title}
       </h3>
     </div>
@@ -392,7 +396,7 @@ function BlockedHitRow({
             </Menu>
           ) : hit.denyReason === "gateway_only" ? (
             <span className="font-chrome text-2xs text-muted-foreground">
-              <T>Always uses gateway</T>
+              <T>Goes through this machine</T>
             </span>
           ) : hit.denyReason === "policy_private_ip" ? (
             <span className="font-chrome text-2xs text-muted-foreground">
@@ -556,12 +560,13 @@ export function ContainerWall({
     });
   };
 
-  const handleOpenPortPreview = async (previewUrl: string) => {
+  const handleOpenPortPreview = async ({ port, previewUrl }: ContainerExposedPort) => {
     if (canOpenInAppPreview) {
       const result = await openPreviewSession({
         openPreview,
         threadRef,
-        url: previewUrl,
+        // The browser maps the container's own port; `previewUrl` has this machine's.
+        url: `http://localhost:${port}`,
       });
       if (result._tag === "Success") {
         useRightPanelStore.getState().openBrowser(threadRef, result.value.tabId);
@@ -612,7 +617,7 @@ export function ContainerWall({
                   {snapshot.record.worktreePath ?? gt`Project worktree`}
                 </bdi>
                 <span className="font-chrome text-2xs text-muted-foreground">
-                  ({gt({ context: "folder access permission" })`Read and write`})
+                  {gt({ context: "folder access permission" })`Read and write`}
                 </span>
               </div>
             }
@@ -627,9 +632,7 @@ export function ContainerWall({
             outside={
               <div className="flex flex-col gap-1.5">
                 <p className="text-xs text-muted-foreground">
-                  <T>
-                    Commits stay here until you import them. Host Git doesn't run in this worktree.
-                  </T>
+                  <T>Commits stay here until you import them.</T>
                 </p>
                 <div>
                   <Button
@@ -783,16 +786,13 @@ export function ContainerWall({
                 }
                 outside={
                   <div className="flex items-center justify-end gap-2">
-                    <span className="text-xs text-muted-foreground">
-                      <T>Preview</T>
-                    </span>
                     <Button
                       size="xs"
                       variant="outline"
                       disabled={!wallState.wallOpen}
-                      onClick={() => void handleOpenPortPreview(port.previewUrl)}
+                      onClick={() => void handleOpenPortPreview(port)}
                     >
-                      {gt({ context: "verb, opens port preview" })`Open`}
+                      <T>Open preview</T>
                     </Button>
                   </div>
                 }

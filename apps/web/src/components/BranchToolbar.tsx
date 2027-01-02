@@ -16,6 +16,7 @@ import type { EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSch
 import { type M, msg, T, useGT, useMessages } from "gt-react";
 import { FolderGit2Icon, FolderGitIcon, FolderIcon, PlusIcon, ScaleIcon } from "lucide-react";
 import {
+  type ComponentProps,
   Fragment,
   type Ref,
   type MouseEvent as ReactMouseEvent,
@@ -47,6 +48,7 @@ import { useProject } from "../state/entities";
 import { environmentThreadShells } from "../state/threads";
 import {
   ADD_TO_MACHINE_LABEL_CLASS,
+  CONTAINER_WORKTREE_REASON,
   type EnvMode,
   type EnvironmentOption,
   type PreviousWorktreeSeed,
@@ -66,6 +68,18 @@ import { BranchToolbarEnvironmentSelector } from "./BranchToolbarEnvironmentSele
 import { openAddProjectToMachine } from "./AddProjectToMachineDialog";
 import { type AddProjectTarget, useAddProjectTargets } from "../hooks/useAddProjectTargets";
 import { BranchToolbarEnvModeSelector } from "./BranchToolbarEnvModeSelector";
+import {
+  BranchToolbarRunInSelector,
+  LockedContainerControl,
+  RunInMenuGroup,
+  RunInPanelRow,
+} from "./BranchToolbarRunInSelector";
+import {
+  EXECUTION_TARGET_LABELS,
+  RUN_IN_GLYPH_SMALL_CLASS,
+} from "./containers/ContainerStatusGlyph";
+import { useRunIn } from "./containers/useRunIn";
+import { RunInGlyph } from "./motion/BrailleGlyph";
 import { PreviousWorktreeItemContent } from "./PreviousWorktreeItemContent";
 import { WorktreeRepositoriesControl } from "./WorktreeRepositoriesControl";
 import { useWorktreeBaseBranch } from "../worktreeRepositoryChoiceStore";
@@ -136,7 +150,7 @@ export interface BranchToolbarHandle {
 
 interface BranchToolbarProps {
   layout?: "composer" | "panel";
-  panelSection?: "all" | "machine" | "workspace" | "branch";
+  panelSection?: "all" | "machine" | "runIn" | "workspace" | "branch";
   /** Marks the machine row's icon with local checkout or worktree, for when no workspace row shows. */
   badgeWorkspaceMode?: boolean;
   /** The machine row is hidden, so the workspace row shows even for a folder with no worktrees. */
@@ -228,6 +242,10 @@ interface RunContextSelectorProps {
   previousWorktreeLabel: string | null;
   previousWorktreeBranch: string | null;
   onUsePreviousWorktree: () => void;
+  /** An unsent draft's Run in choice, which the toolbar's one menu carries. */
+  runInChoice: ComponentProps<typeof RunInMenuGroup> | null;
+  /** The thread runs in a container, which always gets a worktree of its own. */
+  inContainer: boolean;
   addTargets: readonly AddProjectTarget[];
   onAddToMachine: (environmentId: EnvironmentId) => void;
 }
@@ -253,6 +271,8 @@ const RunContextSelector = memo(function RunContextSelector({
   previousWorktreeLabel,
   previousWorktreeBranch,
   onUsePreviousWorktree,
+  runInChoice,
+  inContainer,
   addTargets,
   onAddToMachine,
 }: RunContextSelectorProps) {
@@ -367,6 +387,14 @@ const RunContextSelector = memo(function RunContextSelector({
         )}
       </ComposerContextLabel>
       {mode === "machine" && !offersWorkspaceModes ? workspaceIcon : null}
+      {mode === "toolbar" && runInChoice !== null ? (
+        <span className="inline-flex shrink-0 items-center gap-1">
+          <RunInGlyph state={runInChoice.runIn.target} className={RUN_IN_GLYPH_SMALL_CLASS} />
+          <span className={runInChoice.runIn.target === "host" ? undefined : "sr-only"}>
+            {m(EXECUTION_TARGET_LABELS[runInChoice.runIn.target])}
+          </span>
+        </span>
+      ) : null}
     </>
   );
 
@@ -404,6 +432,7 @@ const RunContextSelector = memo(function RunContextSelector({
         data-composer-context-control
         data-composer-shortcut={[
           showMachineMenu && showEnvironmentPicker ? "composer.host" : "",
+          mode === "toolbar" && runInChoice !== null ? "composer.runIn" : "",
           showWorkspaceMenu && !envModeLocked ? "composer.workspace" : "",
         ].join(" ")}
       >
@@ -415,7 +444,7 @@ const RunContextSelector = memo(function RunContextSelector({
         className={
           isPanel
             ? "w-(--anchor-width)"
-            : previousWorktreeLabel
+            : previousWorktreeLabel || runInChoice !== null || inContainer
               ? "w-[min(21rem,calc(100vw-2rem))]"
               : undefined
         }
@@ -526,6 +555,12 @@ const RunContextSelector = memo(function RunContextSelector({
             {showWorkspaceMenu ? <MenuSeparator /> : null}
           </>
         ) : null}
+        {mode === "toolbar" && runInChoice !== null ? (
+          <>
+            <RunInMenuGroup {...runInChoice} />
+            {showWorkspaceMenu ? <MenuSeparator /> : null}
+          </>
+        ) : null}
         {showWorkspaceMenu ? (
           <MenuGroup>
             <MenuGroupLabel>
@@ -542,7 +577,7 @@ const RunContextSelector = memo(function RunContextSelector({
               }}
             >
               <MenuRadioItem
-                disabled={envModeLocked || forceNewWorktree}
+                disabled={envModeLocked || forceNewWorktree || inContainer}
                 value="local"
                 closeOnClick
               >
@@ -554,6 +589,11 @@ const RunContextSelector = memo(function RunContextSelector({
                   )}
                   <MiddleTruncate value={resolveCurrentWorkspaceLabel(activeWorktreePath, m)} />
                 </span>
+                {inContainer ? (
+                  <span className="block text-xs whitespace-normal text-muted-foreground">
+                    {m(CONTAINER_WORKTREE_REASON)}
+                  </span>
+                ) : null}
               </MenuRadioItem>
               <MenuRadioItem disabled={envModeLocked} value="worktree" closeOnClick>
                 <span className="flex min-w-0 items-center gap-1.5">
@@ -573,6 +613,12 @@ const RunContextSelector = memo(function RunContextSelector({
     </Menu>
   );
 });
+
+function ContextSeparator() {
+  return (
+    <Separator orientation="vertical" className="mx-0.5 h-3.5!" data-composer-context-control />
+  );
+}
 
 const COMPOSER_CONTEXT_MOTION_DURATION_MS = 180;
 const COMPOSER_CONTEXT_MOTION_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
@@ -774,11 +820,14 @@ export const BranchToolbar = memo(function BranchToolbar({
   // The composer retains resolved thread details while bootstrap cleanup can remove its shell.
   const activeProjectRef = scopeProjectRef(environmentId, projectId);
   const activeProject = useProject(activeProjectRef);
-  const activeWorktreePath = forceNewWorktree ? null : worktreePath;
-  const effectiveEnvMode = forceNewWorktree ? "worktree" : envMode;
+  const runIn = useRunIn({ threadRef, projectId, draftId: draftId ?? null });
+  const inContainer = runIn.target === "container";
+  const startsInNewWorktree = forceNewWorktree || (inContainer && !isServerThread);
+  const activeWorktreePath = startsInNewWorktree ? null : worktreePath;
+  const effectiveEnvMode = startsInNewWorktree ? "worktree" : envMode;
   const envModeLocked = envLocked || (isServerThread && activeWorktreePath !== null);
 
-  const canUsePreviousWorktree = !isServerThread && !envModeLocked && !forceNewWorktree;
+  const canUsePreviousWorktree = !isServerThread && !envModeLocked && !startsInNewWorktree;
   const previousWorktreeSeed = useAtomValue(
     canUsePreviousWorktree
       ? previousWorktreeSeedAtomFamily(
@@ -847,6 +896,15 @@ export const BranchToolbar = memo(function BranchToolbar({
     !envModeLocked &&
     (activeProject.trackedFolders?.length ?? 0) > 0;
 
+  // Without containers here only a draft that already asks for one still needs the choice.
+  const runInChoice =
+    !isServerThread &&
+    !envLocked &&
+    (inContainer || (runIn.machine.containersSupported && showGitControls))
+      ? { runIn, draftTarget: draftId ?? threadRef, isGitProject: showBranchControls }
+      : null;
+  const showLockedContainer = isServerThread && inContainer;
+
   const runContextProps = {
     forceNewWorktree,
     offersWorkspaceModes: showGitControls,
@@ -866,6 +924,8 @@ export const BranchToolbar = memo(function BranchToolbar({
     previousWorktreeLabel,
     previousWorktreeBranch: previousWorktreeSeed?.branch ?? null,
     onUsePreviousWorktree,
+    runInChoice,
+    inContainer,
     addTargets,
     onAddToMachine,
   } satisfies RunContextSelectorProps;
@@ -880,9 +940,12 @@ export const BranchToolbar = memo(function BranchToolbar({
     const showWorkspaceRow =
       (showGitControls || !showMachine || machineRowHidden) &&
       (panelSection === "all" || panelSection === "workspace");
+    const showRunInRow =
+      (runInChoice !== null || showLockedContainer) &&
+      (panelSection === "all" || panelSection === "runIn");
     const showBranchRow = panelSection === "all" || panelSection === "branch";
     // Thread details hides a block only when it is `:empty`, so skip the wrapper too.
-    if (!showMachineRow && !showWorkspaceRow && !showBranchRow) return null;
+    if (!showMachineRow && !showRunInRow && !showWorkspaceRow && !showBranchRow) return null;
     return (
       <div className="flex w-full flex-col" data-thread-panel-run-context>
         {showMachineRow ? (
@@ -892,6 +955,15 @@ export const BranchToolbar = memo(function BranchToolbar({
             badgeWorkspaceMode={badgeWorkspaceMode && showGitControls}
           />
         ) : null}
+        {!showRunInRow ? null : runInChoice !== null ? (
+          <RunInPanelRow {...runInChoice} />
+        ) : (
+          <LockedContainerControl
+            layout="panel"
+            threadRef={threadRef}
+            containersSupported={runIn.machine.containersSupported}
+          />
+        )}
         {showWorkspaceRow ? <RunContextSelector {...runContextProps} mode="workspace" /> : null}
         {showBranchRow ? (
           <BranchToolbarBranchSelector
@@ -925,9 +997,18 @@ export const BranchToolbar = memo(function BranchToolbar({
       {showGitControls ? (
         <div className="contents @xl/composer-surface:hidden">
           <RunContextSelector {...runContextProps} />
+          {showLockedContainer ? (
+            <LockedContainerControl
+              threadRef={threadRef}
+              containersSupported={runIn.machine.containersSupported}
+            />
+          ) : null}
         </div>
       ) : null}
-      {showGitControls || showEnvironmentIndicator ? (
+      {showGitControls ||
+      showEnvironmentIndicator ||
+      runInChoice !== null ||
+      showLockedContainer ? (
         <div
           className={cn(
             "min-h-7 min-w-10 items-center gap-1 sm:min-h-6",
@@ -946,15 +1027,25 @@ export const BranchToolbar = memo(function BranchToolbar({
                 {...(showEnvironmentPicker ? { onEnvironmentChange } : {})}
                 {...(addTargets.length > 0 ? { onAddToMachine: () => onAddToMachine(null) } : {})}
               />
-              {showGitControls ? (
-                <Separator
-                  orientation="vertical"
-                  className="mx-0.5 h-3.5!"
-                  data-composer-context-control
-                />
+              {showGitControls || runInChoice !== null || showLockedContainer ? (
+                <ContextSeparator />
               ) : null}
             </>
           )}
+          {runInChoice !== null ? (
+            <>
+              <BranchToolbarRunInSelector {...runInChoice} onChosen={onComposerFocusRequest} />
+              {showGitControls ? <ContextSeparator /> : null}
+            </>
+          ) : showLockedContainer ? (
+            <>
+              <LockedContainerControl
+                threadRef={threadRef}
+                containersSupported={runIn.machine.containersSupported}
+              />
+              {showGitControls ? <ContextSeparator /> : null}
+            </>
+          ) : null}
           {showGitControls ? (
             <BranchToolbarEnvModeSelector
               forceNewWorktree={forceNewWorktree}
@@ -965,6 +1056,7 @@ export const BranchToolbar = memo(function BranchToolbar({
               previousWorktreeLabel={previousWorktreeLabel}
               previousWorktreeBranch={previousWorktreeSeed?.branch ?? null}
               onUsePreviousWorktree={onUsePreviousWorktree}
+              inContainer={inContainer}
             />
           ) : null}
         </div>

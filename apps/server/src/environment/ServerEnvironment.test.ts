@@ -179,6 +179,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
       expect(second.capabilities.threadPullRequestLinking).toBe(true);
       expect(second.capabilities.serverResolvedCommandContext).toBe(true);
       expect(second.capabilities.projectProviderInstanceOverrides).toBe(true);
+      expect(second.capabilities.containers).toBe(true);
+      expect(second.capabilities.containerStats).toBe(true);
       expect(second.capabilities.wsAckWindow).toBe(4);
     }),
   );
