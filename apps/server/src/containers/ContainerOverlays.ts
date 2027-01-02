@@ -456,6 +456,8 @@ export const buildImmutableOverlaySnapshot = async (input: {
   );
   const omitted: Array<ContainerOmittedItem> = [];
   const budget = { remaining: MAX_OVERLAY_TOTAL_BYTES };
+  // Give OpenCode skills its own byte budget so shared skills are never double-charged against Claude/Codex.
+  const opencodeBudget = { remaining: MAX_OVERLAY_TOTAL_BYTES };
 
   try {
     await NodeFSP.mkdir(NodePath.join(stagingDir, "claude"), { recursive: true, mode: 0o755 });
@@ -477,15 +479,16 @@ export const buildImmutableOverlaySnapshot = async (input: {
               kind: "skill",
               labelPrefix: "opencode/skills",
               omitted,
-              budget,
+              budget: opencodeBudget,
               depth: 0,
             });
           }
           continue;
         }
-        // Immutable empty opencode.json stub preserves OPENCODE_CONFIG_CONTENT precedence and
-        // prevents an agent from planting a config file on disk inside /noli/home/.config/opencode.
-        await NodeFSP.writeFile(dstPath, "{}\n", { mode: 0o444 });
+        // Immutable stubs preserve OPENCODE_CONFIG_CONTENT precedence and prevent planting global
+        // opencode.json, opencode.jsonc, or AGENTS.md files inside opencode_volume.
+        const stubContent = target.relativePath.endsWith(".md") ? "" : "{}\n";
+        await NodeFSP.writeFile(dstPath, stubContent, { mode: 0o444 });
         await NodeFSP.chmod(dstPath, 0o444);
         continue;
       }

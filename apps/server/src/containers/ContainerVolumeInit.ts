@@ -11,7 +11,7 @@ import * as ContainerPaths from "./ContainerPaths.ts";
 import type * as ContainerStore from "./ContainerStore.ts";
 import { CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
 
-/** Volume layout version tracking separate `.claude`, `.codex`, `.config/opencode` volumes plus `.noli-tmp`. */
+/** Volume layout version tracking separate `.claude`, `.codex`, `opencode` volumes plus `.noli-tmp`. */
 export const CURRENT_VOLUME_LAYOUT = 3;
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -62,7 +62,8 @@ export function buildRootVolumeInitScript(input: {
   const lines: Array<string> = [
     "set -eu",
     // Ensure mountpoint directories inside /noli/home are real directories (never symlinks/files).
-    "for dir in /noli/home/.claude /noli/home/.codex /noli/home/.config /noli/home/.config/opencode /noli/home/.noli-tmp; do",
+    // opencode_volume mounts under ReadonlyRootfs (/noli/opencode-config/opencode) instead of /noli/home.
+    "for dir in /noli/home/.claude /noli/home/.codex /noli/home/.noli-tmp; do",
     '  if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then',
     '    rm -rf -- "$dir"',
     "  fi",
@@ -102,7 +103,7 @@ export function buildRootVolumeInitScript(input: {
     );
   } else {
     lines.push(
-      'chown -h "$NOLI_UID:$NOLI_GID" /noli/home /noli/home/.claude /noli/home/.codex /noli/home/.config /noli/home/.config/opencode /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir /noli/gitdir/objects /noli/gitdir/objects/info /noli/gitdir/refs /noli/gitdir/refs/heads /noli/gitdir/refs/tags',
+      'chown -h "$NOLI_UID:$NOLI_GID" /noli/home /noli/home/.claude /noli/home/.codex /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir /noli/gitdir/objects /noli/gitdir/objects/info /noli/gitdir/refs /noli/gitdir/refs/heads /noli/gitdir/refs/tags',
     );
   }
   lines.push(

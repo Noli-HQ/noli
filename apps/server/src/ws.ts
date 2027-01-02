@@ -175,6 +175,7 @@ import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ContainerRuntime from "./containers/ContainerRuntime.ts";
 import * as ContainerTarget from "./containers/ContainerTarget.ts";
+import { containerWorkspaceRef } from "./containers/confinedWorktreeRegistry.ts";
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -2398,36 +2399,61 @@ export const layerServerConfigWsRpc = (options: {
             settingsDefaultsDigest,
           }) {
             const nextPatch = patch;
+            const persistSettings =
+              providerInstanceMutation === undefined
+                ? serverSettings.updateSettings(
+                    nextPatch,
+                    nextPatch.allowUsageFor?.length
+                      ? { usageAccounts: accountStore.list }
+                      : undefined,
+                  )
+                : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
+            let settings: Effect.Success<typeof persistSettings>;
             if (nextPatch.dockerEngine !== undefined) {
               const containerRuntime = yield* Effect.serviceOption(
                 ContainerRuntime.ContainerRuntime,
               );
               if (
                 Option.isSome(containerRuntime) &&
-                containerRuntime.value.assertEngineSwitchAllowed !== undefined
+                containerRuntime.value.withEngineSwitchGuard !== undefined
               ) {
-                yield* containerRuntime.value
-                  .assertEngineSwitchAllowed(nextPatch.dockerEngine)
+                settings = yield* containerRuntime.value
+                  .withEngineSwitchGuard(nextPatch.dockerEngine, persistSettings)
                   .pipe(
-                    Effect.mapError(
-                      (cause) =>
-                        new ServerSettingsError({
-                          settingsPath: "dockerEngine",
-                          operation: "engine-switch-blocked",
-                          cause,
-                        }),
-                    ),
+                    Effect.catchTags({
+                      ContainerConfinementError: (cause) =>
+                        Effect.fail(
+                          new ServerSettingsError({
+                            settingsPath: "dockerEngine",
+                            operation: "engine-switch-blocked",
+                            cause,
+                          }),
+                        ),
+                    }),
                   );
+              } else {
+                if (
+                  Option.isSome(containerRuntime) &&
+                  containerRuntime.value.assertEngineSwitchAllowed !== undefined
+                ) {
+                  yield* containerRuntime.value
+                    .assertEngineSwitchAllowed(nextPatch.dockerEngine)
+                    .pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ServerSettingsError({
+                            settingsPath: "dockerEngine",
+                            operation: "engine-switch-blocked",
+                            cause,
+                          }),
+                      ),
+                    );
+                }
+                settings = yield* persistSettings;
               }
+            } else {
+              settings = yield* persistSettings;
             }
-            const settings = yield* providerInstanceMutation === undefined
-              ? serverSettings.updateSettings(
-                  nextPatch,
-                  nextPatch.allowUsageFor?.length
-                    ? { usageAccounts: accountStore.list }
-                    : undefined,
-                )
-              : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
             const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
@@ -4567,30 +4593,54 @@ const layerWsRpc = (
             sparseResult,
             settingsDefaultsDigest,
           }) {
+            const persistSettings = serverSettings.updateSettings(patch, {
+              scope,
+              ...(patch.allowUsageFor?.length ? { usageAccounts: accountStore.list } : {}),
+            });
+            let settings: Effect.Success<typeof persistSettings>;
             if (patch.dockerEngine !== undefined) {
               const containerRuntime = yield* Effect.serviceOption(
                 ContainerRuntime.ContainerRuntime,
               );
               if (
                 Option.isSome(containerRuntime) &&
-                containerRuntime.value.assertEngineSwitchAllowed !== undefined
+                containerRuntime.value.withEngineSwitchGuard !== undefined
               ) {
-                yield* containerRuntime.value.assertEngineSwitchAllowed(patch.dockerEngine).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new ServerSettingsError({
-                        settingsPath: "dockerEngine",
-                        operation: "engine-switch-blocked",
-                        cause,
-                      }),
-                  ),
-                );
+                settings = yield* containerRuntime.value
+                  .withEngineSwitchGuard(patch.dockerEngine, persistSettings)
+                  .pipe(
+                    Effect.catchTags({
+                      ContainerConfinementError: (cause) =>
+                        Effect.fail(
+                          new ServerSettingsError({
+                            settingsPath: "dockerEngine",
+                            operation: "engine-switch-blocked",
+                            cause,
+                          }),
+                        ),
+                    }),
+                  );
+              } else {
+                if (
+                  Option.isSome(containerRuntime) &&
+                  containerRuntime.value.assertEngineSwitchAllowed !== undefined
+                ) {
+                  yield* containerRuntime.value.assertEngineSwitchAllowed(patch.dockerEngine).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ServerSettingsError({
+                          settingsPath: "dockerEngine",
+                          operation: "engine-switch-blocked",
+                          cause,
+                        }),
+                    ),
+                  );
+                }
+                settings = yield* persistSettings;
               }
+            } else {
+              settings = yield* persistSettings;
             }
-            const settings = yield* serverSettings.updateSettings(patch, {
-              scope,
-              ...(patch.allowUsageFor?.length ? { usageAccounts: accountStore.list } : {}),
-            });
             const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
@@ -5050,14 +5100,9 @@ const layerWsRpc = (
                     ),
                   );
                 if (workspace.kind === "container") {
-                  if (thread.thread.worktreePath === null) {
-                    return yield* new AssetWorkspaceContextNotFoundError({
-                      resource: input.resource,
-                    });
-                  }
                   return yield* issueAssetUrl({
                     resource: input.resource,
-                    workspaceRoot: thread.thread.worktreePath,
+                    workspaceRoot: containerWorkspaceRef(workspace.threadId),
                   });
                 }
                 return yield* issueAssetUrl({
@@ -5066,14 +5111,9 @@ const layerWsRpc = (
                 });
               }
               if (thread.thread.executionTarget === "container") {
-                if (thread.thread.worktreePath === null) {
-                  return yield* new AssetWorkspaceContextNotFoundError({
-                    resource: input.resource,
-                  });
-                }
                 return yield* issueAssetUrl({
                   resource: input.resource,
-                  workspaceRoot: thread.thread.worktreePath,
+                  workspaceRoot: containerWorkspaceRef(thread.thread.id),
                 });
               }
               return yield* issueAssetUrl({

@@ -4,7 +4,7 @@ export type OverlayTargetKind = "file" | "directory";
 export interface ContainerOverlayTarget {
   readonly harness: OverlayHarness;
   readonly relativePath: string;
-  /** Path inside the thread container (under `.claude`, `.codex`, or `.config/opencode`). */
+  /** Path inside the thread container (under `.claude`, `.codex`, or `/noli/opencode-config/opencode`). */
   readonly containerPath: string;
   /** Relative path inside a published immutable overlay snapshot directory. */
   readonly snapshotRelativePath: string;
@@ -15,7 +15,9 @@ export interface ContainerOverlayTarget {
 
 export const CONTAINER_CLAUDE_MOUNT_ROOT = "/noli/home/.claude";
 export const CONTAINER_CODEX_MOUNT_ROOT = "/noli/home/.codex";
-export const CONTAINER_OPENCODE_MOUNT_ROOT = "/noli/home/.config/opencode";
+/** Read-only rootfs parent for `XDG_CONFIG_HOME` so `$NOLI_UID` cannot rename the parent of `opencode_volume`. */
+export const CONTAINER_OPENCODE_CONFIG_HOME = "/noli/opencode-config";
+export const CONTAINER_OPENCODE_MOUNT_ROOT = `${CONTAINER_OPENCODE_CONFIG_HOME}/opencode`;
 export const CONTAINER_TMP_DIR = "/noli/home/.noli-tmp";
 export const CONTAINER_INPUTS_DIR = "/noli/inputs";
 
@@ -43,7 +45,7 @@ const target = (
 
 /**
  * Authoritative list of immutable `:ro` overlay targets mounted over per-harness volume roots
- * (`/noli/home/.claude`, `/noli/home/.codex`, and `/noli/home/.config/opencode`). Every target
+ * (`/noli/home/.claude`, `/noli/home/.codex`, and `/noli/opencode-config/opencode`). Every target
  * is ALWAYS mounted (as an empty stub when absent on the host) so an agent cannot plant files
  * or symlinks there.
  */
@@ -72,10 +74,16 @@ export const CONTAINER_OVERLAY_TARGETS: ReadonlyArray<ContainerOverlayTarget> = 
   target("codex", "rules", "directory"),
   target("codex", "prompts", "directory"),
   target("codex", "plugins", "directory"),
-  // OpenCode files & folders (dedicated opencode_volume mounted at /noli/home/.config/opencode)
+  // OpenCode files & folders (dedicated opencode_volume mounted at /noli/opencode-config/opencode
+  // under ReadonlyRootfs so neither the parent dir nor any global config load point can be replaced).
   target("opencode", "opencode.json", "file"),
+  target("opencode", "opencode.jsonc", "file"),
+  target("opencode", "AGENTS.md", "file"),
   target("opencode", "skills", "directory"),
   target("opencode", "commands", "directory"),
+  target("opencode", "plugins", "directory"),
+  target("opencode", "agents", "directory"),
+  target("opencode", "tools", "directory"),
 ];
 
 export const CLAUDE_OVERLAY_TARGET_NAMES: ReadonlySet<string> = new Set(

@@ -92,6 +92,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import type { ProviderChangeRequestActivity } from "@noli/source-control-core/server/PullRequestProvider";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
+import { isContainerWorkspaceRef } from "../containers/confinedWorktreeRegistry.ts";
 import { createdPullRequestKey } from "./linkCreatedPullRequest.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
@@ -3802,6 +3803,10 @@ export const make = Effect.gen(function* () {
     cwd: string,
     branch: string,
   ) {
+    // Container threads run inside their single /workspace checkout; never call host realPath on container refs.
+    if (isContainerWorkspaceRef(cwd)) {
+      return cwd;
+    }
     const fail = (reason: GitManagerFailureReason, detail: string) =>
       new GitManagerError({ operation: "createPullRequest", cwd, reason, detail });
     const refName = `refs/heads/${branch}`;

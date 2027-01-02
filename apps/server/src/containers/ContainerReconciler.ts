@@ -92,6 +92,7 @@ import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
 import * as ContainerHostFork from "./ContainerHostFork.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerInputs from "./ContainerInputs.ts";
+import * as ContainerModelGateway from "./ContainerModelGateway.ts";
 import * as ContainerOverlays from "./ContainerOverlays.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerPreviews from "./ContainerPreviews.ts";
@@ -298,6 +299,35 @@ const sameSharedFolderRules = (
 ): boolean =>
   a.length === b.length && a.every((v, i) => v.path === b[i]?.path && v.mode === b[i]?.mode);
 
+const sameModelAccountApprovals = (
+  a: ReadonlyArray<{
+    readonly accountId: string;
+    readonly endpointFingerprint: string;
+    readonly approvedAt: string;
+  }>,
+  b: ReadonlyArray<{
+    readonly accountId: string;
+    readonly endpointFingerprint: string;
+    readonly approvedAt: string;
+  }>,
+): boolean =>
+  a.length === b.length &&
+  a.every(
+    (v, i) =>
+      v.accountId === b[i]?.accountId &&
+      v.endpointFingerprint === b[i]?.endpointFingerprint &&
+      v.approvedAt === b[i]?.approvedAt,
+  );
+
+const parseUrlHostname = (rawUrl: string): string | null => {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host.length > 0 ? host : null;
+  } catch {
+    return null;
+  }
+};
+
 const sameProjectPolicy = (
   a: ContainerPolicy["projects"][ProjectId] | undefined,
   b: ContainerPolicy["projects"][ProjectId] | undefined,
@@ -306,10 +336,12 @@ const sameProjectPolicy = (
   if (a === undefined || b === undefined) return false;
   return (
     a.defaultExecutionTarget === b.defaultExecutionTarget &&
+    a.workspaceMode === b.workspaceMode &&
     a.sitesPreset === b.sitesPreset &&
     a.image === b.image &&
     sameStringList(a.allowedSites, b.allowedSites) &&
-    sameSharedFolderRules(a.sharedFolders, b.sharedFolders)
+    sameSharedFolderRules(a.sharedFolders, b.sharedFolders) &&
+    sameModelAccountApprovals(a.modelAccounts ?? [], b.modelAccounts ?? [])
   );
 };
 
@@ -513,6 +545,7 @@ const make = Effect.gen(function* () {
   const hostForkDispatcher = yield* Effect.serviceOption(
     ContainerHostFork.ContainerHostForkDispatcher,
   );
+  const modelGateway = yield* Effect.serviceOption(ContainerModelGateway.ContainerModelGateway);
 
   const overlayOmittedByThread = new Map<string, ReadonlyArray<ContainerOmittedItem>>();
   const threadGitHosts = new Map<string, ReadonlySet<string>>();
@@ -845,11 +878,27 @@ const make = Effect.gen(function* () {
     return { gitHosts: prepared.gitHosts, remotes: prepared.remotes };
   });
 
+  const gatewayHostsForThread = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+  ): Effect.fn.Return<ReadonlyArray<string>> {
+    if (Option.isNone(modelGateway)) return CONTAINER_DEFAULT_GATEWAY_HOSTS;
+    const binding = yield* modelGateway.value.getBinding(threadId);
+    if (binding === null || binding.endpointKind !== "hosted_https") {
+      return CONTAINER_DEFAULT_GATEWAY_HOSTS;
+    }
+    const host = parseUrlHostname(binding.upstreamBaseUrl);
+    if (host === null || CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(host)) {
+      return CONTAINER_DEFAULT_GATEWAY_HOSTS;
+    }
+    return [...CONTAINER_DEFAULT_GATEWAY_HOSTS, host];
+  });
+
   const subtractGatewayHosts = (
     allowedHosts: ReadonlyArray<string>,
     gitHosts: ReadonlyArray<string>,
+    gatewayHosts: ReadonlyArray<string> = CONTAINER_DEFAULT_GATEWAY_HOSTS,
   ): ReadonlyArray<string> => {
-    const blocked = new Set<string>([...CONTAINER_DEFAULT_GATEWAY_HOSTS, ...gitHosts]);
+    const blocked = new Set<string>([...gatewayHosts, ...gitHosts]);
     return allowedHosts.filter((host) => !blocked.has(host.toLowerCase()));
   };
 
@@ -940,15 +989,16 @@ const make = Effect.gen(function* () {
   const resolveEffectiveForRecord = Effect.fnUntraced(function* (record: ContainerRecord) {
     const settings = yield* readServerSettings();
     const threadGrants = yield* store.listActiveThreadGrants(record.threadId);
+    const gatewayHosts = yield* gatewayHostsForThread(record.threadId);
     const effective = resolveEffectiveContainerPolicy({
       policy: settings.containerPolicy,
       projectId: record.projectId,
       threadGrants,
-      gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
+      gatewayHosts,
     });
     const resolvedPrefs = resolveProjectSettings(settings, record.projectId).settings
       .containerPreferences;
-    return { settings, effective, preferences: resolvedPrefs };
+    return { settings, effective, preferences: resolvedPrefs, gatewayHosts };
   });
 
   const publishThreadUpdate = (
@@ -1186,9 +1236,11 @@ const make = Effect.gen(function* () {
 
     if (!mustRecreate && record.actualState === "running" && record.containerId !== null) {
       const reusedGitCtx = yield* prepareGitContextForThread(record, record.generation);
+      const reusedGatewayHosts = yield* gatewayHostsForThread(record.threadId);
       const reusedAllowedHosts = subtractGatewayHosts(
         effective.allowedHosts,
         reusedGitCtx.gitHosts,
+        reusedGatewayHosts,
       );
       const reused = yield* broker
         .attach({
@@ -1199,7 +1251,7 @@ const make = Effect.gen(function* () {
           bridgeUser: identity.bridgeUser,
           harnessUser: identity.harnessUser,
           allowedHosts: reusedAllowedHosts,
-          gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
+          gatewayHosts: reusedGatewayHosts,
           gitHosts: reusedGitCtx.gitHosts,
         })
         .pipe(Effect.orElseSucceed(() => null));
@@ -1305,6 +1357,7 @@ const make = Effect.gen(function* () {
       }
       yield* store.updateState(record.threadId, {
         actualState: "creating",
+        engineId: connection.info.id,
         generation,
         taintReason: null,
         lastError: null,
@@ -1387,7 +1440,12 @@ const make = Effect.gen(function* () {
       current = (yield* store.get(record.threadId)) ?? record;
     }
 
-    const finalAllowedHosts = subtractGatewayHosts(effective.allowedHosts, activeGitCtx.gitHosts);
+    const finalGatewayHosts = yield* gatewayHostsForThread(record.threadId);
+    const finalAllowedHosts = subtractGatewayHosts(
+      effective.allowedHosts,
+      activeGitCtx.gitHosts,
+      finalGatewayHosts,
+    );
 
     const attached = yield* broker.attach({
       dockerEndpoint,
@@ -1397,7 +1455,7 @@ const make = Effect.gen(function* () {
       bridgeUser: identity.bridgeUser,
       harnessUser: identity.harnessUser,
       allowedHosts: finalAllowedHosts,
-      gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
+      gatewayHosts: finalGatewayHosts,
       gitHosts: activeGitCtx.gitHosts,
     });
 
@@ -1961,7 +2019,10 @@ const make = Effect.gen(function* () {
         record.homeVolume,
         deleteMeta?.claudeVolume ?? null,
         deleteMeta?.codexVolume ?? null,
-        deleteMeta?.opencodeVolume ?? null,
+        deleteMeta?.opencodeVolume ??
+          (record.engineId !== null || record.containerId !== null
+            ? ContainerRuntime.opencodeVolumeName(threadId)
+            : null),
         deleteMeta?.antigravityVolume ?? null,
         deleteMeta?.workspaceVolume ?? null,
         record.gitdirVolume,
@@ -2408,15 +2469,15 @@ const make = Effect.gen(function* () {
   ) {
     const record = yield* store.get(threadId);
     if (record === null || record.executionTarget !== "container") return;
-    const { effective } = yield* resolveEffectiveForRecord(record);
+    const { effective, gatewayHosts } = yield* resolveEffectiveForRecord(record);
     const gitHosts = [...(yield* resolveGitHostsForRecord(record))];
-    const allowedHosts = subtractGatewayHosts(effective.allowedHosts, gitHosts);
+    const allowedHosts = subtractGatewayHosts(effective.allowedHosts, gitHosts, gatewayHosts);
     if (record.actualState === "running") {
       // Never swallow broker update failures: failed revocation must surface honestly as failed.
       yield* broker.updatePolicy({
         threadId,
         allowedHosts,
-        gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
+        gatewayHosts,
         gitHosts,
       });
     }
@@ -2425,6 +2486,13 @@ const make = Effect.gen(function* () {
       grants: effective.effectiveGrants,
     });
   });
+
+  if (Option.isSome(modelGateway) && modelGateway.value.changes !== undefined) {
+    yield* modelGateway.value.changes.pipe(
+      Stream.runForEach((threadId) => syncEgressPolicy(threadId).pipe(Effect.ignoreCause)),
+      Effect.forkIn(bgScope),
+    );
+  }
 
   // Event-driven live settings push (Rule #6: zero idle polling). Per-event catchCause keeps the
   // stream alive even if a single policy push fails or hits a defect.
@@ -2932,11 +3000,8 @@ const make = Effect.gen(function* () {
     }
     const normalized = normalizeContainerSiteHost(input.host);
     const gitHosts = yield* resolveGitHostsForRecord(existing);
-    if (
-      normalized === null ||
-      CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized) ||
-      gitHosts.has(normalized)
-    ) {
+    const gatewayHosts = yield* gatewayHostsForThread(existing.threadId);
+    if (normalized === null || gatewayHosts.includes(normalized) || gitHosts.has(normalized)) {
       return yield* new ContainerOperationError({
         operation: "grantSite",
         detail: `Site ${input.host} cannot be granted for generic container egress.`,
@@ -3318,11 +3383,8 @@ const make = Effect.gen(function* () {
       if (initial.detail._tag === "site") {
         const normalized = normalizeContainerSiteHost(initial.detail.host);
         const gitHosts = yield* resolveGitHostsForRecord(initial.record);
-        if (
-          normalized === null ||
-          CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized) ||
-          gitHosts.has(normalized)
-        ) {
+        const gatewayHosts = yield* gatewayHostsForThread(initial.record.threadId);
+        if (normalized === null || gatewayHosts.includes(normalized) || gitHosts.has(normalized)) {
           return yield* new ContainerOperationError({
             operation: "answerApproval",
             detail: `Site ${initial.detail.host} cannot be granted for generic container egress.`,

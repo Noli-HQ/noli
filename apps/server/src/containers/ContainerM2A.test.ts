@@ -9,6 +9,7 @@ import { CheckpointRef, ProjectId, ThreadId } from "@noli/contracts/baseSchemas"
 import {
   ContainerConfinementError,
   ContainerEngineUnavailable,
+  ContainerOperationError,
   type ContainerRecord,
 } from "@noli/contracts/containers";
 import { DockerEngineId } from "@noli/contracts/docker";
@@ -1247,11 +1248,29 @@ describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resou
               Effect.succeed({ volumeName: "noli-tools-test", arch: "arm64" as const }),
           }),
         );
+        let storeListFails = false;
+        let activeStoreRecords: Array<ContainerRecord> = [];
+        const fakeStoreLayer = Layer.succeed(ContainerStore.ContainerStore, {
+          listAllActiveContainers: () =>
+            storeListFails
+              ? Effect.fail(
+                  new ContainerOperationError({
+                    operation: "listAllActiveContainers",
+                    detail: "sqlite busy",
+                  }),
+                )
+              : Effect.succeed(activeStoreRecords),
+          registerRuntimeResource: () => Effect.void,
+          setRuntimeResourceDockerId: () => Effect.void,
+          removeRuntimeResource: () => Effect.void,
+          removeRuntimeResourceByDockerId: () => Effect.void,
+        } as unknown as ContainerStore.ContainerStore["Service"]);
         const settingsLayer = ServerSettings.layerTest({ dockerEngine: "/var/run/docker-b.sock" });
         const runtimeLayer = ContainerRuntime.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
               fakeEngineLayer,
+              fakeStoreLayer,
               pathsLayer,
               toolsLayer,
               settingsLayer,
@@ -1314,6 +1333,66 @@ describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resou
         yield* Deferred.succeed(slowOpRelease, undefined);
         expect(yield* Fiber.join(inflightFiber)).toBe(true);
         expect(yield* runtime.hasActiveEngineOperations!()).toBe(false);
+        yield* runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock");
+
+        // 3. Engine switch is also blocked when any live, stopping, or pending-cleanup container exists,
+        // or when ContainerStore cannot be read (fail closed).
+        const baseLiveRecord: ContainerRecord = {
+          threadId,
+          projectId: ProjectId.make("p-e1"),
+          executionTarget: "container",
+          workspaceMode: "bind_worktree",
+          worktreePath: "/tmp/wt-e1",
+          projectRootPath: "/tmp/repo-e1",
+          containerId: "cid-e1",
+          engineId: "engine-b",
+          image: "buildpack-deps:noble-scm",
+          toolsVolume: null,
+          gitdirVolume: null,
+          homeVolume: null,
+          baseRef: null,
+          baseCommit: null,
+          generation: 1,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "running",
+          actualState: "running",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        };
+        for (const variant of [
+          { desiredState: "running" as const, actualState: "running" as const },
+          { desiredState: "stopped" as const, actualState: "stopping" as const },
+          { desiredState: "deleted" as const, actualState: "stopped" as const },
+        ]) {
+          activeStoreRecords = [{ ...baseLiveRecord, ...variant }];
+          const exit = yield* Effect.exit(
+            runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock"),
+          );
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            expect((Cause.squash(exit.cause) as ContainerConfinementError).code).toBe(
+              "engine_switch_blocked",
+            );
+          }
+        }
+        storeListFails = true;
+        const readFailExit = yield* Effect.exit(
+          runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock"),
+        );
+        expect(Exit.isFailure(readFailExit)).toBe(true);
+        storeListFails = false;
+
+        // Stopped container with desiredState === "stopped" permits switching cleanly.
+        activeStoreRecords = [
+          { ...baseLiveRecord, desiredState: "stopped", actualState: "stopped" },
+        ];
         yield* runtime.assertEngineSwitchAllowed!("/var/run/docker-other.sock");
       }),
   );

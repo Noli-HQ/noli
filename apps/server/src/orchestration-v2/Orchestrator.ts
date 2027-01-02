@@ -2283,10 +2283,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const containerTargets = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const isContainerThread = Effect.fnUntraced(function* (
-    thread: Pick<OrchestrationV2AppThread, "id" | "executionTarget">,
+    thread: Pick<OrchestrationV2AppThread, "id" | "executionTarget"> &
+      Partial<
+        Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "deletedAt" | "lineage">
+      >,
   ) {
     if (Option.isSome(containerTargets)) {
-      const resolved = yield* containerTargets.value.resolveThread(thread.id);
+      const initialThread =
+        thread.projectId !== undefined &&
+        thread.worktreePath !== undefined &&
+        thread.deletedAt !== undefined &&
+        thread.lineage !== undefined
+          ? {
+              id: thread.id,
+              projectId: thread.projectId,
+              worktreePath: thread.worktreePath,
+              deletedAt: thread.deletedAt,
+              executionTarget: thread.executionTarget,
+              lineage: thread.lineage,
+            }
+          : undefined;
+      const resolved = yield* containerTargets.value.resolveThread({
+        threadId: thread.id,
+        ...(initialThread === undefined ? {} : { initialThread }),
+      });
       return resolved.target !== "host";
     }
     if (thread.executionTarget === "container") return true;
@@ -2305,6 +2325,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const workspace = yield* containerTargets.value.resolveThreadWorkspace({
         threadId: thread.id,
         allowPending: true,
+        initialThread: {
+          id: thread.id,
+          projectId: thread.projectId,
+          worktreePath: thread.worktreePath,
+          deletedAt: thread.deletedAt,
+          executionTarget: thread.executionTarget,
+          lineage: thread.lineage,
+        },
       });
       if (workspace.kind === "container") {
         return ContainerTarget.containerWorkspaceRef(workspace.threadId);
@@ -2314,9 +2342,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (thread.executionTarget === "container") {
       return ContainerTarget.containerWorkspaceRef(thread.id);
     }
-    return yield* runtimePolicy
-      .resolve({ thread, modelSelection, includeWorkspace: false })
-      .pipe(Effect.map((policy) => policy.cwd));
+    const policy = yield* runtimePolicy.resolve({
+      thread,
+      modelSelection,
+      includeWorkspace: false,
+    });
+    if (policy.cwd === null) {
+      return yield* new ContainerTarget.ThreadWorkspaceResolutionError({
+        threadId: thread.id,
+        reason: "workspace_unavailable",
+        detail: `Could not resolve workspace cwd for thread ${thread.id}.`,
+      });
+    }
+    return policy.cwd;
   });
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -2396,11 +2434,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   /** Where the thread's turns run, for a router that must pick an account that can run there. */
   const routingTarget = (
-    thread: Partial<Pick<OrchestrationV2AppThread, "id" | "executionTarget">>,
+    thread: Partial<
+      Pick<
+        OrchestrationV2AppThread,
+        "id" | "projectId" | "worktreePath" | "deletedAt" | "executionTarget" | "lineage"
+      >
+    >,
   ) =>
     (thread.id === undefined
       ? Effect.succeed(thread.executionTarget === "container")
-      : isContainerThread({ id: thread.id, executionTarget: thread.executionTarget })
+      : isContainerThread({
+          id: thread.id,
+          executionTarget: thread.executionTarget,
+          ...(thread.projectId === undefined ? {} : { projectId: thread.projectId }),
+          ...(thread.worktreePath === undefined ? {} : { worktreePath: thread.worktreePath }),
+          ...(thread.deletedAt === undefined ? {} : { deletedAt: thread.deletedAt }),
+          ...(thread.lineage === undefined ? {} : { lineage: thread.lineage }),
+        })
     ).pipe(Effect.map((contained) => (contained ? { target: "container" as const } : {})));
 
   /** Maps "any account" to the account the router picks; the thread's own account keeps the turn while it can. */
@@ -4268,7 +4318,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.worktreePath !== null
           ? storedCheckpointScope.cwd
           : yield* resolveCheckpointCwd(projection.thread, queuedRun.modelSelection).pipe(
-              Effect.map((cwd) => cwd ?? process.cwd()),
               mapQueuedStartError,
             );
       // The thread may have moved between worktree and checkout while this message waited.
@@ -11023,7 +11072,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   runId,
                   rootNodeId,
                   providerThreadId: queuedProviderThread.id,
-                  cwd: cwd ?? selectedProviderSession?.cwd ?? process.cwd(),
+                  cwd,
                   createdAt: now,
                 }),
               ),
@@ -11640,7 +11689,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   runId,
                   rootNodeId,
                   providerThreadId,
-                  cwd: cwd ?? process.cwd(),
+                  cwd,
                   createdAt: now,
                 }),
               ),
@@ -12058,9 +12107,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: command.threadId,
         }),
       ));
-    const existingProviderSession = projection.providerSessions.find(
-      (candidate) => candidate.id === providerSessionId,
-    );
     const checkpointCwd = yield* resolveCheckpointCwd(projection.thread, modelSelection).pipe(
       mapDispatchError(command),
     );
@@ -12548,7 +12594,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId,
         rootNodeId,
         providerThreadId: providerThread.id,
-        cwd: checkpointCwd ?? existingProviderSession?.cwd ?? process.cwd(),
+        cwd: checkpointCwd,
         createdAt: now,
       })
       .pipe(
@@ -16567,7 +16613,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           runId: state.run.id,
           rootNodeId: state.rootNode.id,
           providerThreadId: state.providerThread.id,
-          cwd: checkpointCwd ?? process.cwd(),
+          cwd: checkpointCwd,
           createdAt: now,
         })
         .pipe(mapDispatchError(command));

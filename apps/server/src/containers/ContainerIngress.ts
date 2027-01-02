@@ -138,6 +138,8 @@ export interface ContainerModelAuthDecision {
   readonly dialIp?: string | undefined;
   readonly dialPort?: number | undefined;
   readonly maxFirstByteTimeoutMs?: number | undefined;
+  /** Optional teardown hook run after the JSON decision has finished flushing onto the socket. */
+  readonly afterReply?: Effect.Effect<void> | undefined;
 }
 
 export interface ContainerModelAuthBinding {
@@ -365,8 +367,22 @@ const make = Effect.gen(function* () {
     res: NodeHttp.ServerResponse,
     status: number,
     payload: unknown,
+    onFinished?: () => void,
   ) => {
-    if (req.socket.destroyed || res.writableEnded) return;
+    if (req.socket.destroyed || res.writableEnded) {
+      onFinished?.();
+      return;
+    }
+    if (onFinished !== undefined) {
+      let called = false;
+      const done = () => {
+        if (called) return;
+        called = true;
+        onFinished();
+      };
+      res.once("finish", done);
+      res.once("close", done);
+    }
     const body = JSON.stringify(payload);
     res.writeHead(status, {
       "content-type": "application/json",
@@ -693,22 +709,34 @@ const make = Effect.gen(function* () {
         return;
       }
       const decision = maybeDecision.value;
-      safeJsonReply(req, res, 200, {
-        allowed: decision.allowed,
-        ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
-        ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
-        ...(decision.upstreamUrl === undefined ? {} : { upstream_url: decision.upstreamUrl }),
-        ...(decision.injectHeaders === undefined ? {} : { inject_headers: decision.injectHeaders }),
-        ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
-        ...(decision.allowLoopbackDial === undefined
-          ? {}
-          : { allow_loopback_dial: decision.allowLoopbackDial }),
-        ...(decision.dialIp === undefined ? {} : { dial_ip: decision.dialIp }),
-        ...(decision.dialPort === undefined ? {} : { dial_port: decision.dialPort }),
-        ...(decision.maxFirstByteTimeoutMs === undefined
-          ? {}
-          : { max_first_byte_timeout_ms: decision.maxFirstByteTimeoutMs }),
-      });
+      safeJsonReply(
+        req,
+        res,
+        200,
+        {
+          allowed: decision.allowed,
+          ...(decision.denyStatus === undefined ? {} : { deny_status: decision.denyStatus }),
+          ...(decision.denyReason === undefined ? {} : { deny_reason: decision.denyReason }),
+          ...(decision.upstreamUrl === undefined ? {} : { upstream_url: decision.upstreamUrl }),
+          ...(decision.injectHeaders === undefined
+            ? {}
+            : { inject_headers: decision.injectHeaders }),
+          ...(decision.stripHeaders === undefined ? {} : { strip_headers: decision.stripHeaders }),
+          ...(decision.allowLoopbackDial === undefined
+            ? {}
+            : { allow_loopback_dial: decision.allowLoopbackDial }),
+          ...(decision.dialIp === undefined ? {} : { dial_ip: decision.dialIp }),
+          ...(decision.dialPort === undefined ? {} : { dial_port: decision.dialPort }),
+          ...(decision.maxFirstByteTimeoutMs === undefined
+            ? {}
+            : { max_first_byte_timeout_ms: decision.maxFirstByteTimeoutMs }),
+        },
+        decision.afterReply === undefined
+          ? undefined
+          : () => {
+              void runPromise(decision.afterReply!.pipe(Effect.ignoreCause));
+            },
+      );
     } catch (cause) {
       safeJsonReply(req, res, 502, {
         allowed: false,

@@ -52,6 +52,7 @@ import { filterContainerMcpServers } from "./containerMcpFilter.ts";
 import * as ContainerModelGateway from "./ContainerModelGateway.ts";
 import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerTarget from "./ContainerTarget.ts";
+import { CONTAINER_OPENCODE_CONFIG_HOME } from "./overlayTargets.ts";
 
 export const CONTAINER_OPENCODE_BIN = "/noli/bin/opencode";
 export const CONTAINER_OPENCODE_HOST = "127.0.0.1";
@@ -65,7 +66,9 @@ const STDIO_TAIL_MAX_CHARS = 4_096;
 
 export const CONTAINER_OPENCODE_MANAGED_HOME: OpenCodeManagedHome = {
   home: CONTAINER_HOME,
-  config: `${CONTAINER_HOME}/.config`,
+  // Mount opencode_volume under ReadonlyRootfs /noli/opencode-config so $NOLI_UID cannot rename
+  // the parent directory to bypass `:ro` overlays inside opencode_volume.
+  config: CONTAINER_OPENCODE_CONFIG_HOME,
   data: `${CONTAINER_HOME}/.local/share`,
   state: `${CONTAINER_HOME}/.local/state`,
   cache: `${CONTAINER_HOME}/.cache`,
@@ -193,6 +196,10 @@ class ContainerDialHttpAgent extends NodeHttp.Agent {
     void this.#dial().then(
       (socket) => {
         callback(null, socket);
+        // dialLocal returns a paused socket; resume after http.Agent attaches its parser on nextTick.
+        setImmediate(() => {
+          if (!socket.destroyed) socket.resume();
+        });
       },
       (err) => {
         callback(err instanceof Error ? err : new Error(String(err)), undefined as never);
@@ -250,7 +257,6 @@ export const makeContainerLoopbackHttpClient = Effect.fn(
       socket.once("close", () => {
         activeSockets.delete(socket);
       });
-      socket.resume();
       return socket;
     });
   });
@@ -362,17 +368,45 @@ interface RunningContainerOpenCodeProcess {
   readonly child: NodeChildProcess.ChildProcess;
   readonly exited: Deferred.Deferred<void>;
   readonly closeHttp: () => void;
+  readonly markPublished: () => void;
+  readonly isAlive: () => boolean;
   retired: boolean;
 }
 
-interface ThreadGenerationFlight {
+interface ThreadFlight {
   readonly owner: ContainerOpenCodeOwnerKey;
   readonly ready: Deferred.Deferred<
     RunningContainerOpenCodeProcess,
     OpenCodeRuntime.OpenCodeRuntimeError | ContainerConfinementError
   >;
+  readonly done: Deferred.Deferred<void>;
   superseded: boolean;
+  child: NodeChildProcess.ChildProcess | null;
 }
+
+const isChildProcessAlive = (child: NodeChildProcess.ChildProcess): boolean =>
+  child.exitCode === null && child.signalCode === null && !child.killed;
+
+const writeSpecStdinSafely = (
+  child: NodeChildProcess.ChildProcess,
+  line: string | undefined,
+  redact: (text: string) => string,
+): string | null => {
+  let writeError: string | null = null;
+  if (line !== undefined) {
+    try {
+      child.stdin?.write(line);
+    } catch (err) {
+      writeError = redact(err instanceof Error ? err.message : String(err));
+    }
+  }
+  try {
+    child.stdin?.end();
+  } catch {
+    // Guarded by stdin error listener attached before write.
+  }
+  return writeError;
+};
 
 const sameOwner = (a: ContainerOpenCodeOwnerKey, b: ContainerOpenCodeOwnerKey): boolean =>
   a.threadId === b.threadId &&
@@ -394,7 +428,7 @@ const isPortOccupiedError = (output: string): boolean =>
 const terminateProcess = Effect.fn("ContainerOpenCodeLaunch.terminateProcess")(function* (
   child: NodeChildProcess.ChildProcess,
 ) {
-  if (child.exitCode !== null || child.killed) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   const waitForExit = Effect.callback<void>((resume) => {
     const done = () => resume(Effect.void);
     child.once("exit", done);
@@ -439,13 +473,11 @@ const make = Effect.gen(function* () {
   const bgScope = yield* Scope.make();
   yield* Effect.addFinalizer(() => Scope.close(bgScope, Exit.void));
 
-  // Serialize ownership transitions by `(threadId, generation)` (single-machine environment scope),
-  // tracking active processes by thread so account/generation transitions retire the old server first.
+  // Serialize ownership transitions by thread (single-machine environment scope), keeping at most
+  // one active process and one serialized startup flight per thread so port 4096 never collides.
   const activeByThread = new Map<string, RunningContainerOpenCodeProcess>();
-  const flightsByKey = new Map<string, ThreadGenerationFlight>();
+  const flightsByThread = new Map<string, ThreadFlight>();
   const threadTransitionLocks = new Map<string, Deferred.Deferred<void>>();
-
-  const slotKey = (threadId: ThreadId, generation: number): string => `${threadId}:${generation}`;
 
   const withThreadTransition = <A, E, R>(
     threadId: ThreadId,
@@ -480,16 +512,31 @@ const make = Effect.gen(function* () {
     yield* Deferred.succeed(proc.exited, undefined).pipe(Effect.ignore);
   });
 
+  const supersedeFlight = Effect.fnUntraced(function* (flight: ThreadFlight) {
+    flight.superseded = true;
+    if (flightsByThread.get(flight.owner.threadId) === flight) {
+      flightsByThread.delete(flight.owner.threadId);
+    }
+    if (flight.child !== null) {
+      yield* terminateProcess(flight.child);
+    }
+    yield* Deferred.await(flight.done);
+  });
+
   const retireThread = Effect.fn("ContainerOpenCodeLaunch.retireThread")(function* (
     threadId: ThreadId,
   ) {
+    let flightToAwait: ThreadFlight | undefined;
     yield* withThreadTransition(
       threadId,
       Effect.gen(function* () {
-        for (const [key, flight] of flightsByKey) {
-          if (flight.owner.threadId === threadId) {
-            flight.superseded = true;
-            flightsByKey.delete(key);
+        const flight = flightsByThread.get(threadId);
+        if (flight !== undefined) {
+          flight.superseded = true;
+          flightsByThread.delete(threadId);
+          flightToAwait = flight;
+          if (flight.child !== null) {
+            yield* terminateProcess(flight.child);
           }
         }
         const existing = activeByThread.get(threadId);
@@ -500,6 +547,9 @@ const make = Effect.gen(function* () {
         yield* modelGateway.unbindThread(threadId);
       }),
     );
+    if (flightToAwait !== undefined) {
+      yield* Deferred.await(flightToAwait.done);
+    }
   });
 
   const unregisterLifecycle = reconciler.registerLifecycleListener((threadId, _reason) =>
@@ -526,7 +576,9 @@ const make = Effect.gen(function* () {
     readonly containerGatewayBaseUrl: string;
     readonly label: string;
     readonly endpoint: AccountEndpoint;
-    readonly isSuperseded: () => boolean;
+    readonly isStartupActive: () => boolean;
+    readonly isPublishedActive: (proc: RunningContainerOpenCodeProcess) => boolean;
+    readonly onChildSpawned?: (child: NodeChildProcess.ChildProcess) => void;
   }): Effect.fn.Return<
     RunningContainerOpenCodeProcess,
     OpenCodeRuntime.OpenCodeRuntimeError | ContainerConfinementError
@@ -574,125 +626,162 @@ const make = Effect.gen(function* () {
         ),
       );
 
-    const exited = yield* Deferred.make<void>();
-    let stdioTail = "";
-    let childExited = false;
-    let exitCode: number | null = null;
-    const rawPassword = Redacted.value(password);
-    const redactPassword = (text: string): string =>
-      rawPassword.length > 0 ? text.replaceAll(rawPassword, "[REDACTED]") : text;
+    // Acquire child process & HTTP bridge inside uninterruptibleMask so fiber interruption during
+    // the 15s readiness poll always terminates the child, closes HTTP sockets, and settles `exited`.
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const exited = yield* Deferred.make<void>();
+        let stdioTail = "";
+        let childExited = false;
+        let exitCode: number | null = null;
+        let stdinError: string | null = null;
+        const rawPassword = Redacted.value(password);
+        const redactPassword = (text: string): string =>
+          rawPassword.length > 0 ? text.replaceAll(rawPassword, "[REDACTED]") : text;
 
-    const child = NodeChildProcess.spawn(execSpec.command, [...execSpec.args], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdioTail = appendBoundedTail(stdioTail, redactPassword(chunk.toString("utf8")));
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stdioTail = appendBoundedTail(stdioTail, redactPassword(chunk.toString("utf8")));
-    });
-    child.once("exit", (code) => {
-      childExited = true;
-      exitCode = code;
-      Deferred.doneUnsafe(exited, Exit.void);
-    });
-    child.once("error", (err) => {
-      childExited = true;
-      stdioTail = appendBoundedTail(stdioTail, redactPassword(err.message));
-      Deferred.doneUnsafe(exited, Exit.void);
-    });
+        const child = NodeChildProcess.spawn(execSpec.command, [...execSpec.args], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        input.onChildSpawned?.(child);
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdioTail = appendBoundedTail(stdioTail, redactPassword(chunk.toString("utf8")));
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          stdioTail = appendBoundedTail(stdioTail, redactPassword(chunk.toString("utf8")));
+        });
+        child.stdin?.on("error", (err: Error) => {
+          stdinError = redactPassword(err.message);
+          stdioTail = appendBoundedTail(stdioTail, stdinError);
+        });
+        child.once("exit", (code) => {
+          childExited = true;
+          exitCode = code;
+          Deferred.doneUnsafe(exited, Exit.void);
+        });
+        child.once("error", (err) => {
+          childExited = true;
+          stdioTail = appendBoundedTail(stdioTail, redactPassword(err.message));
+          Deferred.doneUnsafe(exited, Exit.void);
+        });
 
-    // Deliver the secret-bearing JSON spec over stdin immediately, then close stdin.
-    if (execSpec.stdinSpecLine !== undefined) {
-      child.stdin?.write(execSpec.stdinSpecLine);
-    }
-    child.stdin?.end();
+        // Deliver the secret-bearing JSON spec over stdin immediately (guarded against EPIPE), then close.
+        const immediateWriteError = writeSpecStdinSafely(
+          child,
+          execSpec.stdinSpecLine,
+          redactPassword,
+        );
+        if (immediateWriteError !== null) {
+          stdinError = immediateWriteError;
+        }
 
-    let retired = false;
-    const isActive = () => !retired && !childExited && !input.isSuperseded();
+        let retired = false;
+        let publishedProc: RunningContainerOpenCodeProcess | null = null;
+        const isAlive = () => !retired && !childExited && isChildProcessAlive(child);
+        const isActive = () =>
+          isAlive() &&
+          (publishedProc !== null
+            ? input.isPublishedActive(publishedProc)
+            : input.isStartupActive());
 
-    const { client: loopbackHttp, closeAll } = yield* makeContainerLoopbackHttpClient({
-      expectedOrigin: CONTAINER_OPENCODE_ORIGIN,
-      isActive,
-      dialSocket: () =>
-        runPromise(
-          broker.dialLocal({
-            threadId: input.owner.threadId,
-            port: CONTAINER_OPENCODE_PORT,
+        const { client: loopbackHttp, closeAll } = yield* makeContainerLoopbackHttpClient({
+          expectedOrigin: CONTAINER_OPENCODE_ORIGIN,
+          isActive,
+          dialSocket: () =>
+            runPromise(
+              broker.dialLocal({
+                threadId: input.owner.threadId,
+                port: CONTAINER_OPENCODE_PORT,
+                generation: input.owner.generation,
+              }),
+            ),
+        });
+
+        const cleanupStartup = Effect.gen(function* () {
+          retired = true;
+          closeAll();
+          yield* terminateProcess(child);
+          yield* Deferred.succeed(exited, undefined).pipe(Effect.ignore);
+        });
+
+        return yield* restore(
+          Effect.gen(function* () {
+            const opencodeClient = yield* OpenCode2Client.make.pipe(
+              Effect.provideService(HttpClient.HttpClient, loopbackHttp),
+            );
+            const api = yield* opencodeClient.connect({
+              baseUrl: CONTAINER_OPENCODE_ORIGIN,
+              password,
+            });
+
+            // Poll server.info() outside any lock until ready, superseded, or child exits.
+            const deadlineMs = (yield* Clock.currentTimeMillis) + STARTUP_TIMEOUT_MS;
+            let verifiedVersion: string | null = null;
+            while ((yield* Clock.currentTimeMillis) < deadlineMs) {
+              if (!input.isStartupActive()) {
+                return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+                  operation: "container.verify",
+                  detail: "Container OpenCode startup was superseded before readiness.",
+                });
+              }
+              if (childExited || stdinError !== null) break;
+              const probed = yield* api.client.server.info().pipe(
+                Effect.timeoutOption(Duration.millis(2_000)),
+                Effect.orElseSucceed((): Option.Option<{ readonly version: string }> =>
+                  Option.none(),
+                ),
+              );
+              if (Option.isSome(probed)) {
+                verifiedVersion = probed.value.version;
+                break;
+              }
+              yield* Effect.sleep(Duration.millis(STARTUP_POLL_MS));
+            }
+
+            if (verifiedVersion === null) {
+              if (isPortOccupiedError(stdioTail)) {
+                return yield* new ContainerConfinementError({
+                  code: "container_tainted",
+                  reason:
+                    "An unexpected process already owns port 4096 inside the thread container. Rebuild the container to start OpenCode safely.",
+                });
+              }
+              return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+                operation: "container.verify",
+                detail:
+                  stdinError !== null
+                    ? `Failed to deliver container OpenCode exec spec: ${stdinError}`
+                    : childExited
+                      ? `Container OpenCode server exited (${String(exitCode ?? "unknown")}) before readiness.`
+                      : "Timed out waiting for the container OpenCode server.",
+              });
+            }
+
+            // Keep secret password out of the exposed connection environment snapshot.
+            const { OPENCODE_PASSWORD: _secret, ...safeEnv } = envMap;
+            const proc: RunningContainerOpenCodeProcess = {
+              owner: input.owner,
+              connection: {
+                ...api,
+                url: CONTAINER_OPENCODE_ORIGIN,
+                version: verifiedVersion,
+                external: false,
+                environment: safeEnv,
+                processExit: Deferred.await(exited),
+              },
+              child,
+              exited,
+              closeHttp: closeAll,
+              markPublished: () => {
+                publishedProc = proc;
+              },
+              isAlive,
+              retired: false,
+            };
+            return proc;
           }),
-        ),
-    });
-
-    const opencodeClient = yield* OpenCode2Client.make.pipe(
-      Effect.provideService(HttpClient.HttpClient, loopbackHttp),
+        ).pipe(Effect.onError(() => cleanupStartup));
+      }),
     );
-    const api = yield* opencodeClient.connect({
-      baseUrl: CONTAINER_OPENCODE_ORIGIN,
-      password,
-    });
-
-    // Poll server.info() outside any lock until ready, superseded, or child exits.
-    const deadlineMs = (yield* Clock.currentTimeMillis) + STARTUP_TIMEOUT_MS;
-    let verifiedVersion: string | null = null;
-    while ((yield* Clock.currentTimeMillis) < deadlineMs) {
-      if (input.isSuperseded()) {
-        retired = true;
-        closeAll();
-        yield* terminateProcess(child);
-        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
-          operation: "container.verify",
-          detail: "Container OpenCode startup was superseded before readiness.",
-        });
-      }
-      if (childExited) break;
-      const probed = yield* api.client.server.info().pipe(
-        Effect.timeoutOption(Duration.millis(2_000)),
-        Effect.orElseSucceed((): Option.Option<{ readonly version: string }> => Option.none()),
-      );
-      if (Option.isSome(probed)) {
-        verifiedVersion = probed.value.version;
-        break;
-      }
-      yield* Effect.sleep(Duration.millis(STARTUP_POLL_MS));
-    }
-
-    if (verifiedVersion === null) {
-      retired = true;
-      closeAll();
-      yield* terminateProcess(child);
-      if (isPortOccupiedError(stdioTail)) {
-        return yield* new ContainerConfinementError({
-          code: "container_tainted",
-          reason:
-            "An unexpected process already owns port 4096 inside the thread container. Rebuild the container to start OpenCode safely.",
-        });
-      }
-      return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
-        operation: "container.verify",
-        detail: childExited
-          ? `Container OpenCode server exited (${String(exitCode ?? "unknown")}) before readiness.`
-          : "Timed out waiting for the container OpenCode server.",
-      });
-    }
-
-    // Keep secret password out of the exposed connection environment snapshot.
-    const { OPENCODE_PASSWORD: _secret, ...safeEnv } = envMap;
-    const proc: RunningContainerOpenCodeProcess = {
-      owner: input.owner,
-      connection: {
-        ...api,
-        url: CONTAINER_OPENCODE_ORIGIN,
-        version: verifiedVersion,
-        external: false,
-        environment: safeEnv,
-        processExit: Deferred.await(exited),
-      },
-      child,
-      exited,
-      closeHttp: closeAll,
-      retired: false,
-    };
-    return proc;
   });
 
   const prepare = Effect.fn("ContainerOpenCodeLaunch.prepare")(function* (
@@ -734,16 +823,39 @@ const make = Effect.gen(function* () {
 
     const verifiedPubSub = yield* PubSub.unbounded<OpenCode2Server.OpenCode2Connection>();
     const connections = Stream.fromPubSub(verifiedPubSub);
+    let sessionRetired = false;
+
+    const verifyCurrentBinding = Effect.fnUntraced(function* () {
+      if (sessionRetired) {
+        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+          operation: "container.retired",
+          detail: "Container OpenCode session was retired and cannot be restarted.",
+        });
+      }
+      const liveBinding = yield* modelGateway.getBinding(owner.threadId);
+      if (
+        liveBinding === null ||
+        liveBinding.bindingRevision !== owner.bindingRevision ||
+        liveBinding.generation !== owner.generation
+      ) {
+        sessionRetired = true;
+        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+          operation: "container.retired",
+          detail: "Container OpenCode session binding was revoked or superseded by a newer owner.",
+        });
+      }
+    });
 
     const ensureOwnedProcess = Effect.fn("ContainerOpenCodeLaunch.ensureOwnedProcess")(
       function* (): Effect.fn.Return<
         RunningContainerOpenCodeProcess,
         OpenCodeRuntime.OpenCodeRuntimeError
       > {
-        const key = slotKey(owner.threadId, owner.generation);
+        yield* verifyCurrentBinding();
+
         // 1. Check active runtime cache; independently verify ALL owner fields before reuse.
         const existing = activeByThread.get(owner.threadId);
-        if (existing !== undefined && !existing.retired && existing.child.exitCode === null) {
+        if (existing !== undefined && !existing.retired && existing.isAlive()) {
           if (sameOwner(existing.owner, owner)) {
             return existing;
           }
@@ -752,6 +864,7 @@ const make = Effect.gen(function* () {
           yield* withThreadTransition(
             owner.threadId,
             Effect.gen(function* () {
+              yield* verifyCurrentBinding();
               const current = activeByThread.get(owner.threadId);
               if (current !== undefined && !sameOwner(current.owner, owner)) {
                 activeByThread.delete(owner.threadId);
@@ -761,91 +874,168 @@ const make = Effect.gen(function* () {
           );
         }
 
-        // 2. Coalesce concurrent opens for the same `(threadId, generation)` via Deferred.
-        const existingFlight = flightsByKey.get(key);
-        if (existingFlight !== undefined && sameOwner(existingFlight.owner, owner)) {
-          return yield* Deferred.await(existingFlight.ready).pipe(
-            Effect.mapError((err) =>
-              OpenCodeRuntime.isOpenCodeRuntimeError(err)
+        // 2. Coalesce concurrent opens for the same owner OR wait for any superseded flight to exit
+        // before spawning a replacement on port 4096.
+        let flight: ThreadFlight | null = null;
+        while (flight === null) {
+          yield* verifyCurrentBinding();
+          const existingFlight = flightsByThread.get(owner.threadId);
+          if (existingFlight !== undefined) {
+            if (!existingFlight.superseded && sameOwner(existingFlight.owner, owner)) {
+              return yield* Deferred.await(existingFlight.ready).pipe(
+                Effect.mapError((err) =>
+                  OpenCodeRuntime.isOpenCodeRuntimeError(err)
+                    ? err
+                    : new OpenCodeRuntime.OpenCodeRuntimeError({
+                        operation: "container.start",
+                        detail: err.message,
+                        cause: err,
+                      }),
+                ),
+              );
+            }
+            yield* supersedeFlight(existingFlight);
+            continue;
+          }
+          // Re-check active cache in case a previous owner finished while we waited.
+          const afterWait = activeByThread.get(owner.threadId);
+          if (afterWait !== undefined && !afterWait.retired && afterWait.isAlive()) {
+            if (sameOwner(afterWait.owner, owner)) {
+              return afterWait;
+            }
+            yield* withThreadTransition(
+              owner.threadId,
+              Effect.gen(function* () {
+                yield* verifyCurrentBinding();
+                const current = activeByThread.get(owner.threadId);
+                if (current !== undefined && !sameOwner(current.owner, owner)) {
+                  activeByThread.delete(owner.threadId);
+                  yield* stopRunningProcess(current);
+                }
+              }),
+            );
+          }
+          const createdFlight: ThreadFlight = {
+            owner,
+            ready: yield* Deferred.make<
+              RunningContainerOpenCodeProcess,
+              OpenCodeRuntime.OpenCodeRuntimeError | ContainerConfinementError
+            >(),
+            done: yield* Deferred.make<void>(),
+            superseded: false,
+            child: null,
+          };
+          flightsByThread.set(owner.threadId, createdFlight);
+          flight = createdFlight;
+        }
+
+        const activeFlight = flight;
+        // 3. Perform startup and readiness check OUTSIDE the state lock (Rule #3), guaranteeing
+        // cleanup & Deferred settlement even when this fiber is interrupted mid-startup.
+        return yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const startedExit = yield* Effect.exit(
+              restore(
+                startContainerOpenCodeProcess({
+                  owner,
+                  harnessUser: handle.harnessUser,
+                  containerGatewayBaseUrl: bound.containerBaseUrl,
+                  label: input.label,
+                  endpoint: input.endpoint,
+                  isStartupActive: () =>
+                    !sessionRetired &&
+                    !activeFlight.superseded &&
+                    flightsByThread.get(owner.threadId) === activeFlight,
+                  isPublishedActive: (proc) =>
+                    !sessionRetired && !proc.retired && activeByThread.get(owner.threadId) === proc,
+                  onChildSpawned: (child) => {
+                    activeFlight.child = child;
+                  },
+                }),
+              ),
+            );
+
+            if (Exit.isFailure(startedExit)) {
+              if (flightsByThread.get(owner.threadId) === activeFlight) {
+                flightsByThread.delete(owner.threadId);
+              }
+              const failure = startedExit.cause.reasons[0];
+              const err =
+                failure !== undefined && failure._tag === "Fail"
+                  ? failure.error
+                  : new OpenCodeRuntime.OpenCodeRuntimeError({
+                      operation: "container.start",
+                      detail: "Container OpenCode startup was aborted or interrupted.",
+                    });
+              yield* Deferred.fail(activeFlight.ready, err).pipe(Effect.ignore);
+              yield* Deferred.succeed(activeFlight.done, undefined).pipe(Effect.ignore);
+              if (failure !== undefined && failure._tag === "Interrupt") {
+                return yield* Effect.interrupt;
+              }
+              return yield* OpenCodeRuntime.isOpenCodeRuntimeError(err)
                 ? err
                 : new OpenCodeRuntime.OpenCodeRuntimeError({
                     operation: "container.start",
                     detail: err.message,
                     cause: err,
-                  }),
-            ),
-          );
-        }
+                  });
+            }
 
-        const flight: ThreadGenerationFlight = {
-          owner,
-          ready: yield* Deferred.make<
-            RunningContainerOpenCodeProcess,
-            OpenCodeRuntime.OpenCodeRuntimeError | ContainerConfinementError
-          >(),
-          superseded: false,
-        };
-        if (existingFlight !== undefined) {
-          existingFlight.superseded = true;
-        }
-        flightsByKey.set(key, flight);
+            const proc = startedExit.value;
+            // 4. Re-verify active binding & supersession before publishing.
+            const liveBinding = yield* modelGateway.getBinding(owner.threadId);
+            const bindingStillValid =
+              !sessionRetired &&
+              liveBinding !== null &&
+              liveBinding.bindingRevision === owner.bindingRevision &&
+              liveBinding.generation === owner.generation;
+            if (
+              !bindingStillValid ||
+              activeFlight.superseded ||
+              flightsByThread.get(owner.threadId) !== activeFlight
+            ) {
+              if (flightsByThread.get(owner.threadId) === activeFlight) {
+                flightsByThread.delete(owner.threadId);
+              }
+              yield* stopRunningProcess(proc);
+              const supersededErr = new OpenCodeRuntime.OpenCodeRuntimeError({
+                operation: bindingStillValid ? "container.start" : "container.retired",
+                detail: bindingStillValid
+                  ? "Container OpenCode startup was superseded before publication."
+                  : "Container OpenCode session binding expired before publication.",
+              });
+              yield* Deferred.fail(activeFlight.ready, supersededErr).pipe(Effect.ignore);
+              yield* Deferred.succeed(activeFlight.done, undefined).pipe(Effect.ignore);
+              return yield* supersededErr;
+            }
 
-        // 3. Perform startup and readiness check OUTSIDE the state lock (Rule #3).
-        const startedExit = yield* Effect.exit(
-          startContainerOpenCodeProcess({
-            owner,
-            harnessUser: handle.harnessUser,
-            containerGatewayBaseUrl: bound.containerBaseUrl,
-            label: input.label,
-            endpoint: input.endpoint,
-            isSuperseded: () => flight.superseded || flightsByKey.get(key) !== flight,
+            // Publish to activeByThread AND switch liveness to published-phase BEFORE deleting flight.
+            activeByThread.set(owner.threadId, proc);
+            proc.markPublished();
+            flightsByThread.delete(owner.threadId);
+            yield* Deferred.succeed(activeFlight.ready, proc).pipe(Effect.ignore);
+            yield* Deferred.succeed(activeFlight.done, undefined).pipe(Effect.ignore);
+            yield* PubSub.publish(verifiedPubSub, proc.connection).pipe(Effect.ignore);
+            return proc;
           }),
         );
-
-        if (Exit.isFailure(startedExit)) {
-          if (flightsByKey.get(key) === flight) flightsByKey.delete(key);
-          const failure = startedExit.cause.reasons[0];
-          const err =
-            failure !== undefined && failure._tag === "Fail"
-              ? failure.error
-              : new OpenCodeRuntime.OpenCodeRuntimeError({
-                  operation: "container.start",
-                  detail: "Failed to start container OpenCode server.",
-                });
-          yield* Deferred.fail(flight.ready, err).pipe(Effect.ignore);
-          return yield* OpenCodeRuntime.isOpenCodeRuntimeError(err)
-            ? err
-            : new OpenCodeRuntime.OpenCodeRuntimeError({
-                operation: "container.start",
-                detail: err.message,
-                cause: err,
-              });
-        }
-
-        const proc = startedExit.value;
-        // 4. Superseded startups cannot publish themselves.
-        if (flight.superseded || flightsByKey.get(key) !== flight) {
-          yield* stopRunningProcess(proc);
-          const supersededErr = new OpenCodeRuntime.OpenCodeRuntimeError({
-            operation: "container.start",
-            detail: "Container OpenCode startup was superseded before publication.",
-          });
-          yield* Deferred.fail(flight.ready, supersededErr).pipe(Effect.ignore);
-          return yield* supersededErr;
-        }
-
-        flightsByKey.delete(key);
-        activeByThread.set(owner.threadId, proc);
-        yield* Deferred.succeed(flight.ready, proc).pipe(Effect.ignore);
-        yield* PubSub.publish(verifiedPubSub, proc.connection).pipe(Effect.ignore);
-        return proc;
       },
     );
 
-    const retireOwned = Effect.fn("ContainerOpenCodeLaunch.retireOwned")(function* () {
+    const stopOwnedProcess = Effect.fn("ContainerOpenCodeLaunch.stopOwnedProcess")(function* () {
+      let flightToAwait: ThreadFlight | undefined;
       yield* withThreadTransition(
         owner.threadId,
         Effect.gen(function* () {
+          const flight = flightsByThread.get(owner.threadId);
+          if (flight !== undefined && sameOwner(flight.owner, owner)) {
+            flight.superseded = true;
+            flightsByThread.delete(owner.threadId);
+            flightToAwait = flight;
+            if (flight.child !== null) {
+              yield* terminateProcess(flight.child);
+            }
+          }
           const current = activeByThread.get(owner.threadId);
           if (current !== undefined && sameOwner(current.owner, owner)) {
             activeByThread.delete(owner.threadId);
@@ -853,6 +1043,15 @@ const make = Effect.gen(function* () {
           }
         }),
       );
+      if (flightToAwait !== undefined) {
+        yield* Deferred.await(flightToAwait.done);
+      }
+    });
+
+    const retireSession = Effect.fn("ContainerOpenCodeLaunch.retireSession")(function* () {
+      sessionRetired = true;
+      yield* stopOwnedProcess();
+      yield* modelGateway.unbindThread(owner.threadId, owner.bindingRevision);
     });
 
     const server = OpenCode2Server.OpenCode2Server.of({
@@ -860,17 +1059,18 @@ const make = Effect.gen(function* () {
         const proc = yield* ensureOwnedProcess();
         return yield* use({
           ...proc.connection,
-          retire: retireOwned(),
+          retire: stopOwnedProcess(),
         });
       }),
-      forget: retireOwned(),
-      closeIdle: retireOwned(),
+      forget: stopOwnedProcess(),
+      closeIdle: stopOwnedProcess(),
       isRunning: Effect.sync(() => {
         const current = activeByThread.get(owner.threadId);
         return (
+          !sessionRetired &&
           current !== undefined &&
           !current.retired &&
-          current.child.exitCode === null &&
+          current.isAlive() &&
           sameOwner(current.owner, owner)
         );
       }),
@@ -909,7 +1109,7 @@ const make = Effect.gen(function* () {
       mcpEndpoint: CONTAINER_MCP_SERVER_URL,
       stageAttachmentPath,
       classifyExitFailure,
-      retire: retireOwned(),
+      retire: retireSession(),
     } satisfies PreparedContainerOpenCodeLaunch;
   });
 
@@ -918,7 +1118,7 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ContainerOpenCodeOwnerKey | null> =>
     Effect.sync(() => {
       const active = activeByThread.get(threadId);
-      if (active === undefined || active.retired || active.child.exitCode !== null) return null;
+      if (active === undefined || active.retired || !active.isAlive()) return null;
       return active.owner;
     });
 

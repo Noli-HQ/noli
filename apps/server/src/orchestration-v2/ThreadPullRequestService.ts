@@ -364,7 +364,8 @@ export const make = Effect.gen(function* () {
               refresh: request.refresh,
             });
           if (first.branch !== null && repository === null) return finishBackfill(group);
-          const cwd = lookupCwds.get(first.id) ?? project.workspaceRoot;
+          const cwd = lookupCwds.get(first.id);
+          if (cwd == null) return finishBackfill(group);
           // A detected PR is confirmed against fresh git state before it is saved.
           const detected =
             first.branch === null

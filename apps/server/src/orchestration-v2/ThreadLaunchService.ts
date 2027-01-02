@@ -1962,33 +1962,64 @@ const make = Effect.gen(function* () {
             }),
           );
         }
-        if (selectedProvider.driver === "opencode" && Option.isSome(accountStore)) {
+        if (selectedProvider.driver === "opencode") {
+          if (Option.isNone(accountStore)) {
+            return yield* mapError(
+              input,
+              "create-thread",
+            )(
+              new ContainerConfinementError({
+                code: "unsupported_model_endpoint",
+                reason:
+                  "AccountStore is unavailable; cannot verify OpenCode model endpoint for container confinement.",
+              }),
+            );
+          }
           const accountId = accountIdOfInstance(input.modelSelection.instanceId);
           const allAccounts = yield* accountStore.value.list;
           const matchedAccount =
             accountId === undefined ? undefined : allAccounts.find((a) => a.id === accountId);
           const baseUrl = matchedAccount?.endpoint?.baseUrl;
-          if (accountId !== undefined && baseUrl !== undefined) {
-            const currentSettings = yield* serverSettings.getSettings.pipe(
-              Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+          if (accountId === undefined || matchedAccount === undefined || baseUrl === undefined) {
+            return yield* mapError(
+              input,
+              "create-thread",
+            )(
+              new ContainerConfinementError({
+                code: "unsupported_model_endpoint",
+                reason: `OpenCode provider ${input.modelSelection.instanceId} is missing a configured model endpoint.`,
+              }),
             );
-            const approved = isModelAccountApprovedForProject({
-              policy: currentSettings.containerPolicy,
-              projectId: input.projectId,
-              accountId,
-              baseUrl,
-            });
-            if (!approved.allowed) {
-              return yield* mapError(
+          }
+          const currentSettings = yield* serverSettings.getSettings.pipe(
+            Effect.mapError((cause) =>
+              mapError(
                 input,
                 "create-thread",
               )(
                 new ContainerConfinementError({
-                  code: approved.code,
-                  reason: approved.reason,
+                  code: "unsupported_model_endpoint",
+                  reason: `Could not read container policy to authorize OpenCode model endpoint: ${String(cause)}`,
                 }),
-              );
-            }
+              ),
+            ),
+          );
+          const approved = isModelAccountApprovedForProject({
+            policy: currentSettings.containerPolicy,
+            projectId: input.projectId,
+            accountId,
+            baseUrl,
+          });
+          if (!approved.allowed) {
+            return yield* mapError(
+              input,
+              "create-thread",
+            )(
+              new ContainerConfinementError({
+                code: approved.code,
+                reason: approved.reason,
+              }),
+            );
           }
         }
       }

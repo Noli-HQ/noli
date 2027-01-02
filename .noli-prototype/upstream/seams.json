@@ -713,7 +713,27 @@
   },
   {
     "file": "packages/provider-opencode/src/server/v2/adapter.ts",
-    "symbol": "OpenCode2AdapterOptions",
-    "purpose": "Allow per-thread confined OpenCode 2 instances with isolated sessions, container workspace defaultCwd, MCP endpoint/filter injection, and container attachment staging"
+    "symbol": "OpenCode2AdapterOptions, readImageReportPreview",
+    "purpose": "Allow per-thread confined OpenCode 2 instances with isolated sessions, container workspace defaultCwd, MCP endpoint/filter injection, container attachment staging, and disabled host FS image preview reads"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/CheckpointService.ts",
+    "symbol": "ContainerTarget.ContainerTarget, isContainerWorkspaceRef",
+    "purpose": "Gate W1: skip host WorkspaceFolders and host git checkpoint repository scans for confined container threads and volume-mode workspace refs"
+  },
+  {
+    "file": "apps/server/src/friends/assets.ts",
+    "symbol": "ContainerTarget.ContainerTarget",
+    "purpose": "Gate W1: resolve friend-shared thread workspace via ContainerTarget.resolveThreadWorkspace and fail closed for confined or unknown threads"
+  },
+  {
+    "file": "apps/server/src/vcs/VcsStatusBroadcaster.ts",
+    "symbol": "ContainerStore.ContainerStore, parseContainerWorkspaceRef",
+    "purpose": "Map container workspace refs to bound worktree status keys for bind_worktree threads without calling host realPath"
+  },
+  {
+    "file": "apps/server/src/git/GitManager.ts",
+    "symbol": "isContainerWorkspaceRef",
+    "purpose": "Short-circuit host realPath checks in worktreeOfBranch when cwd is a container workspace ref"
   }
 ]

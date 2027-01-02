@@ -577,12 +577,12 @@ export const layer = (() => {
     ContainerApprovals.layer,
     ContainerHostFork.layer.pipe(Layer.provide(layerHostForkPorts)),
   ).pipe(Layer.provideMerge(stage2));
-  const stage3b = Layer.mergeAll(ContainerEngineWatch.layer, ContainerExit.layer).pipe(
-    Layer.provideMerge(stage3),
-  );
-  const stage4 = Layer.mergeAll(ContainerReconciler.layer, ContainerModelGateway.layer).pipe(
-    Layer.provideMerge(stage3b),
-  );
+  const stage3b = Layer.mergeAll(
+    ContainerEngineWatch.layer,
+    ContainerExit.layer,
+    ContainerModelGateway.layer,
+  ).pipe(Layer.provideMerge(stage3));
+  const stage4 = ContainerReconciler.layer.pipe(Layer.provideMerge(stage3b));
   const stage5 = Layer.mergeAll(
     ContainerInspector.layer,
     ContainerPtyAdapter.layer,

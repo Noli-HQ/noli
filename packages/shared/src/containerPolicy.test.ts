@@ -226,16 +226,24 @@ describe("containerPolicy helpers", () => {
       pathPrefix: "/v1",
     });
 
-    // Reject insecure non-loopback HTTP, DNS localhost, embedded creds, queries, traversal, and private LAN IPs.
+    // Reject insecure non-loopback HTTP, DNS localhost, embedded creds, queries, raw/encoded traversal,
+    // non-canonical IPv4 literals (octal/hex/integer), and private LAN IPs.
     for (const bad of [
       "http://api.example.com/v1",
       "http://localhost:11434/v1",
       "https://user:pass@api.example.com/v1",
       "https://api.example.com/v1?key=secret",
       "https://api.example.com/v1#frag",
+      "https://api.example.com/v1/../admin",
+      "https://api.example.com/v1/./admin",
+      "https://api.example.com/v1//admin",
       "https://api.example.com/v1/%2e%2e/admin",
+      "http://0177.0.0.1:11434/v1",
+      "http://2130706433:11434/v1",
+      "http://0x7f000001:11434/v1",
+      "http://127.1:11434/v1",
       "http://10.0.0.5:11434/v1",
-      "https://192.168.1.50:8080/v1",
+      "https://172.16.0.50:8080/v1",
     ]) {
       expect(classifyOpenCodeContainerEndpoint(bad).kind).toBe("unsupported");
       expect(computeModelEndpointFingerprint(bad)).toBeNull();

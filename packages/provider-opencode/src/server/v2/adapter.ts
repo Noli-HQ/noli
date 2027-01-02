@@ -1056,6 +1056,44 @@ export interface OpenCode2AdapterOptions {
   ) => Effect.Effect<string | null>;
 }
 
+export const readImageReportPreview = Effect.fn("OpenCode2Adapter.readImageReportPreview")(
+  function* (input: {
+    readonly confined: boolean;
+    readonly external: boolean;
+    readonly previewPath: string;
+    readonly directory: string;
+    readonly readImage: OpenCode2Server.OpenCode2Connection["readImage"];
+  }) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const paths = yield* Path.Path;
+    if (input.external) {
+      return yield* input.readImage(input.previewPath, input.directory);
+    }
+    if (input.confined) {
+      return yield* new OpenCode2Client.OpenCode2ImageError({
+        cause: "Host filesystem image reads are disabled in container mode",
+      });
+    }
+    const mime = OpenCode2Client.imagePreviewMime(paths.extname(input.previewPath));
+    const info = yield* fileSystem.stat(input.previewPath);
+    if (mime === undefined || info.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+      return yield* new OpenCode2Client.OpenCode2ImageError({
+        cause: "Unsupported image preview",
+      });
+    }
+    const bytes = yield* fileSystem.readFile(input.previewPath);
+    if (bytes.byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+      return yield* new OpenCode2Client.OpenCode2ImageError({
+        cause: "Image exceeds preview limit",
+      });
+    }
+    return {
+      uri: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
+      mime,
+    };
+  },
+);
+
 export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   instanceId: ProviderInstanceId,
   options?: OpenCode2AdapterOptions,
@@ -3994,27 +4032,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const files: Array<{ uri: string; mime: string }> = [];
       yield* Effect.gen(function* () {
         if (outcome !== "completed" || previewPath === undefined) return;
-        const image = yield* (
-          connection.external
-            ? connection.readImage(previewPath, state.directory)
-            : Effect.gen(function* () {
-                const mime = OpenCode2Client.imagePreviewMime(paths.extname(previewPath));
-                const info = yield* fileSystem.stat(previewPath);
-                if (mime === undefined || info.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
-                  return yield* new OpenCode2Client.OpenCode2ImageError({
-                    cause: "Unsupported image preview",
-                  });
-                const bytes = yield* fileSystem.readFile(previewPath);
-                if (bytes.byteLength > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES)
-                  return yield* new OpenCode2Client.OpenCode2ImageError({
-                    cause: "Image exceeds preview limit",
-                  });
-                return {
-                  uri: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
-                  mime,
-                };
-              })
-        ).pipe(Effect.timeout(INVENTORY_TIMEOUT), Effect.option);
+        const image = yield* readImageReportPreview({
+          confined,
+          external: connection.external,
+          previewPath,
+          directory: state.directory,
+          readImage: connection.readImage,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, paths),
+          Effect.timeout(INVENTORY_TIMEOUT),
+          Effect.option,
+        );
         if (Option.isSome(image)) files.push(image.value);
       }).pipe(
         Effect.ensuring(
@@ -5784,7 +5813,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           const stagedContainerPath = yield* options.stageAttachmentPath(threadId, path);
           if (stagedContainerPath !== null) {
             files.push({
-              uri: `file://${encodeURI(stagedContainerPath)}`,
+              uri: NodeURL.pathToFileURL(stagedContainerPath).href,
               name: attachment.name,
             });
           }

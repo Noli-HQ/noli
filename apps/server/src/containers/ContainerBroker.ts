@@ -702,6 +702,7 @@ export class ContainerBroker extends Context.Service<
     readonly dialLocal: (input: {
       readonly threadId: ThreadId;
       readonly port: number;
+      readonly generation?: number | undefined;
     }) => Effect.Effect<NodeNet.Socket, ContainerOperationError>;
     readonly previewBind: (input: {
       readonly threadId: ThreadId;
@@ -1395,11 +1396,13 @@ const make = Effect.gen(function* () {
   const dialLocal = Effect.fn("ContainerBroker.dialLocal")(function* (input: {
     readonly threadId: ThreadId;
     readonly port: number;
+    readonly generation?: number | undefined;
   }) {
     const { header, socket } = yield* openStream<BrokerControlResponse>({
       op: "dial_local",
       thread_id: input.threadId,
       port: input.port,
+      ...(input.generation === undefined ? {} : { generation: input.generation }),
     });
     if (!header.ok) {
       socket.destroy();

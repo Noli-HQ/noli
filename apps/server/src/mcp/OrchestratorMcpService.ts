@@ -3689,12 +3689,30 @@ const make = Effect.gen(function* () {
           ? { repositories, discoveredOptional: true }
           : { repositories };
       });
+      let isConfinedParent = parent.thread.executionTarget === "container";
+      let resolvedParentBaseCwd: string | null = null;
+      if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+        if (Option.isSome(containerTarget)) {
+          const resolvedParent = yield* containerTarget.value
+            .resolveThreadWorkspace({ threadId: parent.thread.id, allowPending: true })
+            .pipe(Effect.mapError((cause) => failure("invalid_request", cause.message)));
+          if (resolvedParent.kind === "container") {
+            isConfinedParent = true;
+            resolvedParentBaseCwd = ContainerTarget.containerWorkspaceRef(resolvedParent.threadId);
+          } else {
+            isConfinedParent = false;
+            resolvedParentBaseCwd = resolvedParent.path;
+          }
+        } else if (isConfinedParent) {
+          resolvedParentBaseCwd = ContainerTarget.containerWorkspaceRef(parent.thread.id);
+        }
+      }
       if (
         input.isolation === "worktree" &&
         !isRetryOfAcceptedDelegation &&
         (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
       ) {
-        const repositories = yield* childRepositories();
+        const repositories = isConfinedParent ? {} : yield* childRepositories();
         // A plain project folder has no commit of its own: each repository starts from the
         // parent's branch where it has it, and `HEAD` leaves it on its default branch.
         workspaceStrategy = {
@@ -3704,24 +3722,8 @@ const make = Effect.gen(function* () {
         };
       } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
         const project = yield* requireProject(parent.thread.projectId);
-        let baseCwd: string;
-        let isConfinedParent = parent.thread.executionTarget === "container";
-        if (Option.isSome(containerTarget)) {
-          const resolvedParent = yield* containerTarget.value
-            .resolveThreadWorkspace({ threadId: parent.thread.id, allowPending: true })
-            .pipe(Effect.mapError((cause) => failure("invalid_request", cause.message)));
-          if (resolvedParent.kind === "container") {
-            isConfinedParent = true;
-            baseCwd = ContainerTarget.containerWorkspaceRef(resolvedParent.threadId);
-          } else {
-            isConfinedParent = false;
-            baseCwd = resolvedParent.path;
-          }
-        } else if (isConfinedParent) {
-          baseCwd = ContainerTarget.containerWorkspaceRef(parent.thread.id);
-        } else {
-          baseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
-        }
+        const baseCwd =
+          resolvedParentBaseCwd ?? parent.thread.worktreePath ?? project.workspaceRoot;
         const base = yield* gitDriver
           .resolveCommit({
             cwd: baseCwd,
@@ -3764,7 +3766,10 @@ const make = Effect.gen(function* () {
           startFromOrigin: false,
           // Past its cap the launch's default selection takes no nested repository. A parent in a
           // worktree keeps the launch default: its saved selection may name untracked folders.
-          ...(parent.thread.worktreePath === null ? yield* childRepositories() : {}),
+          // Confined parents never scan host child repositories.
+          ...(!isConfinedParent && parent.thread.worktreePath === null
+            ? yield* childRepositories()
+            : {}),
         };
       }
       const parentNodeId = parentRun.rootNodeId;

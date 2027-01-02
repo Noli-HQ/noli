@@ -65,9 +65,45 @@ export const CONTAINER_PRESET_SITES: Readonly<Record<ContainerSitesPreset, Reado
   };
 
 const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const CANONICAL_IPV4_OCTET = /^(?:0|[1-9]\d{0,2})$/;
+const RAW_URL_PARTS = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(.*)$/i;
+const RAW_NUMERIC_HOST = /^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}\.?$/i;
 const VALID_HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DISALLOWED_TLDS = new Set(["local", "localhost", "internal"]);
 const UNSAFE_ENDPOINT_PATH_TOKEN = /(?:\\|%2f|%5c|%2e|;|[\x00-\x1f\x7f])/i;
+
+const isCanonicalIpv4Literal = (host: string): boolean => {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => {
+    if (!CANONICAL_IPV4_OCTET.test(part)) return false;
+    const value = Number.parseInt(part, 10);
+    return value >= 0 && value <= 255;
+  });
+};
+
+const extractRawHostFromAuthority = (rawAuthority: string): string | null => {
+  if (rawAuthority.length === 0 || rawAuthority.includes("@")) return null;
+  if (rawAuthority.startsWith("[")) {
+    const closeBracket = rawAuthority.indexOf("]");
+    if (closeBracket < 0) return null;
+    const rest = rawAuthority.slice(closeBracket + 1);
+    if (rest !== "" && !/^:\d+$/.test(rest)) return null;
+    return rawAuthority.slice(0, closeBracket + 1);
+  }
+  const colonIdx = rawAuthority.indexOf(":");
+  if (colonIdx >= 0) {
+    const portPart = rawAuthority.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portPart)) return null;
+    return rawAuthority.slice(0, colonIdx);
+  }
+  return rawAuthority;
+};
+
+const hasUnsafeRawPathSegments = (rawPath: string): boolean => {
+  if (rawPath.includes("//")) return true;
+  return rawPath.split("/").some((segment) => segment === "." || segment === "..");
+};
 
 const isValidIpv4Octets = (host: string): ReadonlyArray<number> | null => {
   if (!IPV4_PATTERN.test(host)) return null;
@@ -127,6 +163,32 @@ export function classifyOpenCodeContainerEndpoint(
   const trimmed = baseUrl.trim();
   if (trimmed.length === 0 || UNSAFE_ENDPOINT_PATH_TOKEN.test(trimmed)) {
     return { kind: "unsupported", reason: "Model endpoint URL contains disallowed characters." };
+  }
+  const rawMatch = RAW_URL_PARTS.exec(trimmed);
+  if (rawMatch === null) {
+    return { kind: "unsupported", reason: "Model endpoint URL is invalid." };
+  }
+  const rawAuthority = rawMatch[2] ?? "";
+  const rawPath = rawMatch[3] ?? "";
+  const rawHost = extractRawHostFromAuthority(rawAuthority);
+  if (rawHost === null || rawHost.length === 0) {
+    return { kind: "unsupported", reason: "Model endpoint URL has an invalid host or authority." };
+  }
+  if (hasUnsafeRawPathSegments(rawPath)) {
+    return { kind: "unsupported", reason: "Model endpoint path contains disallowed segments." };
+  }
+  if (rawHost.startsWith("[")) {
+    if (rawHost.toLowerCase() !== "[::1]") {
+      return {
+        kind: "unsupported",
+        reason: "IPv6 literal container model endpoints must use canonical [::1].",
+      };
+    }
+  } else if (RAW_NUMERIC_HOST.test(rawHost) && !isCanonicalIpv4Literal(rawHost)) {
+    return {
+      kind: "unsupported",
+      reason: "Model endpoint host must use a canonical IPv4 address or hostname.",
+    };
   }
   let parsed: URL;
   try {

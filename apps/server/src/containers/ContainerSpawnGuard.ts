@@ -177,23 +177,27 @@ const looksPathShaped = (value: string): boolean =>
 
 const extractCandidatePaths = (spec: HostSpawnInspection): ReadonlyArray<string> => {
   const candidates: Array<string> = [];
-  // Do NOT lexically collapse `..` via NodePath.resolve here so `symlink/..` is expanded left-to-right.
+  // Preserve raw noli-container-workspace:// refs before any path joining; do NOT lexically
+  // collapse `..` via NodePath.resolve here so `symlink/..` is expanded left-to-right.
+  const cwdIsContainerRef = spec.cwd !== undefined && isContainerWorkspaceRef(spec.cwd);
   const baseDir =
-    spec.cwd !== undefined
+    spec.cwd !== undefined && !cwdIsContainerRef
       ? NodePath.isAbsolute(spec.cwd)
         ? spec.cwd
         : `${process.cwd()}${NodePath.sep}${spec.cwd}`
       : process.cwd();
   const pushPath = (raw: string | undefined) => {
     if (raw === undefined || raw.length === 0) return;
-    if (NodePath.isAbsolute(raw)) {
+    if (isContainerWorkspaceRef(raw) || NodePath.isAbsolute(raw)) {
       candidates.push(raw);
     } else {
       candidates.push(`${baseDir}${NodePath.sep}${raw}`);
     }
   };
 
-  if (spec.cwd !== undefined) candidates.push(baseDir);
+  if (spec.cwd !== undefined) {
+    candidates.push(cwdIsContainerRef ? spec.cwd : baseDir);
+  }
 
   if (spec.env !== undefined) {
     for (const key of [
@@ -214,8 +218,8 @@ const extractCandidatePaths = (spec: HostSpawnInspection): ReadonlyArray<string>
     }
   }
 
-  // Executable path targeting a confined worktree (absolute or relative).
-  if (looksPathShaped(spec.command)) {
+  // Executable path targeting a confined worktree or container workspace ref.
+  if (isContainerWorkspaceRef(spec.command) || looksPathShaped(spec.command)) {
     pushPath(spec.command);
   }
 
@@ -234,10 +238,10 @@ const extractCandidatePaths = (spec: HostSpawnInspection): ReadonlyArray<string>
     const eqIndex = arg.indexOf("=");
     if (arg.startsWith("-") && eqIndex > 0) {
       const value = arg.slice(eqIndex + 1);
-      if (looksPathShaped(value)) pushPath(value);
+      if (isContainerWorkspaceRef(value) || looksPathShaped(value)) pushPath(value);
       continue;
     }
-    if (NodePath.isAbsolute(arg) || looksPathShaped(arg)) {
+    if (isContainerWorkspaceRef(arg) || NodePath.isAbsolute(arg) || looksPathShaped(arg)) {
       pushPath(arg);
     }
   }
@@ -364,8 +368,13 @@ const makeWithRoots = (getRoots: () => ReadonlySet<string>, caseInsensitive: boo
   const assertHostSpawnAllowed = Effect.fn("ContainerSpawnGuard.assertHostSpawnAllowed")(function* (
     spec: HostSpawnInspection,
   ) {
-    if (getRoots().size === 0) return;
     const candidates = extractCandidatePaths(spec);
+    for (const candidate of candidates) {
+      if (isContainerWorkspaceRef(candidate)) {
+        return yield* deniedError(spec.command, candidate);
+      }
+    }
+    if (getRoots().size === 0) return;
     for (const candidate of candidates) {
       const matched = yield* findMatchedWorktree(candidate);
       if (matched !== null) {

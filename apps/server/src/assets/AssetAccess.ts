@@ -48,6 +48,11 @@ import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
 import * as ConfinedWorkspaces from "../containers/ConfinedWorkspaces.ts";
 import * as ContainerFiles from "../containers/ContainerFiles.ts";
+import {
+  containerWorkspaceRef,
+  isContainerWorkspaceRef,
+  parseContainerWorkspaceRef,
+} from "../containers/confinedWorktreeRegistry.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@noli/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
@@ -442,6 +447,19 @@ const readContainerImageDimensions = Effect.fnUntraced(function* (
   return chunk ? readImageDimensions(chunk.data) : null;
 });
 
+const joinWorkspaceRootAndRelative = (
+  path: Path.Path,
+  workspaceRoot: string,
+  relativePath: string,
+): string => {
+  const parsed = parseContainerWorkspaceRef(workspaceRoot);
+  if (parsed !== null) {
+    const cleanRel = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+    return containerWorkspaceRef(parsed.threadId, cleanRel);
+  }
+  return path.join(workspaceRoot, relativePath);
+};
+
 const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMediaFileAsset")(
   function* (input: {
     readonly requestedPath: string;
@@ -451,7 +469,9 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
     readonly expiresAt: number;
   }) {
     const path = yield* Path.Path;
-    const requestedPath = path.resolve(input.requestedPath);
+    const requestedPath = isContainerWorkspaceRef(input.requestedPath)
+      ? input.requestedPath
+      : path.resolve(input.requestedPath);
     const confined = yield* resolveConfinedContext(requestedPath);
     if (confined.kind === "unknown") {
       return yield* new AssetWorkspaceAssetNotFoundError({
@@ -492,7 +512,11 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
         relativePath,
         path.extname(relativePath),
       );
-      const canonicalFile = path.join(confined.resolved.worktreeRoot, relativePath);
+      const canonicalFile = joinWorkspaceRootAndRelative(
+        path,
+        confined.resolved.worktreeRoot,
+        relativePath,
+      );
       return {
         claims: {
           version: 1 as const,
@@ -596,11 +620,20 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
   }) {
     const path = yield* Path.Path;
     const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
-    const relativePath = path.isAbsolute(input.requestedPath)
-      ? path.relative(input.workspaceRoot, input.requestedPath)
-      : input.requestedPath;
+    const parsedRootRef = parseContainerWorkspaceRef(input.workspaceRoot);
+    const relativePath =
+      parsedRootRef !== null
+        ? isContainerWorkspaceRef(input.requestedPath)
+          ? (parseContainerWorkspaceRef(input.requestedPath)?.relativePath ?? input.requestedPath)
+          : input.requestedPath
+        : path.isAbsolute(input.requestedPath)
+          ? path.relative(input.workspaceRoot, input.requestedPath)
+          : input.requestedPath;
     const resolved = yield* workspacePaths
-      .resolveRelativePathWithinRoot({ workspaceRoot: input.workspaceRoot, relativePath })
+      .resolveRelativePathWithinRoot({
+        workspaceRoot: parsedRootRef !== null ? "/workspace" : input.workspaceRoot,
+        relativePath,
+      })
       .pipe(
         Effect.mapError(
           (cause) =>
@@ -819,7 +852,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         yield* toHostDrivePath(input.resource.path),
         yield* HostProcess.HomeDirectory,
       );
-      if (!path.isAbsolute(requestedPath)) {
+      if (!path.isAbsolute(requestedPath) && !isContainerWorkspaceRef(requestedPath)) {
         if (!input.workspaceRoot) {
           return yield* new AssetWorkspaceContextNotFoundError({ resource: input.resource });
         }
@@ -827,7 +860,29 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           input.workspaceRoot,
           input.resource,
         );
-        requestedPath = path.resolve(workspaceRoot, requestedPath);
+        if (isContainerWorkspaceRef(workspaceRoot)) {
+          const resolvedRel = yield* workspacePaths
+            .resolveRelativePathWithinRoot({
+              workspaceRoot: "/workspace",
+              relativePath: requestedPath,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AssetWorkspacePathValidationError({
+                    resource: input.resource,
+                    cause,
+                  }),
+              ),
+            );
+          requestedPath = joinWorkspaceRootAndRelative(
+            path,
+            workspaceRoot,
+            resolvedRel.relativePath,
+          );
+        } else {
+          requestedPath = path.resolve(workspaceRoot, requestedPath);
+        }
       }
       const finalized = yield* finalizeAbsoluteMediaFileAsset({
         requestedPath,

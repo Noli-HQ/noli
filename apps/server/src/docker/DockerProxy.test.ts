@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -330,7 +331,6 @@ const buildProxy = (
   Layer.build(
     layerAgentThreadEnvironment.pipe(
       Layer.provideMerge(layerDockerProxy),
-      Layer.provideMerge(options.containerStoreLayer ?? ContainerStore.layerEmpty),
       Layer.provide(
         Layer.succeed(EventSink.EventSinkV2, {
           latestSequence: () => Effect.succeed(0),
@@ -358,6 +358,7 @@ const buildProxy = (
       ),
       Layer.provideMerge(DockerVolumeFiles.layer),
       Layer.provideMerge(DockerInventory.layer),
+      Layer.provideMerge(options.containerStoreLayer ?? ContainerStore.layerEmpty),
       Layer.provideMerge(
         DockerResources.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
       ),
@@ -3868,6 +3869,35 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         yield* inventory.acquire;
         yield* inventory.ready;
 
+        // 0. DockerInventory view hides unlabelled runtime container & volume using ContainerStore.
+        const view = yield* inventory.view;
+        const listedEntries = [...view.entries.values()];
+        expect(listedEntries.some((entry) => entry.id === unlabelledRuntimeCtrId)).toBe(false);
+        expect(listedEntries.some((entry) => entry.id === runtimeVolName)).toBe(false);
+
+        // 0b. Direct DockerProxy mutations refuse runtime resources even for non-agent (user) actors.
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              proxy.containerAction("stop", unlabelledRuntimeCtrId, { kind: "user" }),
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              proxy.remove({ kind: "container", id: unlabelledRuntimeCtrId }, { kind: "user" }),
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              proxy.remove({ kind: "volume", id: runtimeVolName }, { kind: "user" }),
+            ),
+          ),
+        ).toBe(true);
+
         const binding = yield* proxy.hold(threadA, "session:e1");
 
         // 1. Unlabelled registered runtime container & volume are hidden from agent inventory.
@@ -3899,6 +3929,15 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         });
         expect(claimVol.status).toBe(403);
 
+        // 3b. Agent POST /containers/create with registered runtime container name is refused (403).
+        const claimCtr = yield* sendUnixHttp(
+          binding!.socketPath,
+          "POST",
+          "/v1.47/containers/create?name=unlabelled-runtime-ctr",
+          { Image: "alpine:3.20" },
+        );
+        expect(claimCtr.status).toBe(403);
+
         // 4. Agent container create mounting a registered runtime volume is refused (403).
         const mountVol = yield* sendUnixHttp(
           binding!.socketPath,
@@ -3913,7 +3952,7 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         );
         expect(mountVol.status).toBe(403);
 
-        // 5. Spoofed noli.managed and codes.noli.* labels are stripped before forwarding create.
+        // 5. Spoofed noli.managed and codes.noli.* labels are stripped/overwritten before forwarding create.
         const spoofCreate = yield* sendUnixHttp(
           binding!.socketPath,
           "POST",
@@ -3933,7 +3972,7 @@ it.layer(NodeServices.layer)("DockerProxy delegated child access", (it) => {
         const forwardedLabels = (forwardedCreates[0]!.Labels ?? {}) as Record<string, string>;
         expect(forwardedLabels["noli.managed"]).toBeUndefined();
         expect(forwardedLabels["noli.role"]).toBeUndefined();
-        expect(forwardedLabels["codes.noli.owner"]).toBeUndefined();
+        expect(forwardedLabels["codes.noli.owner"]).toBe("thread");
         expect(forwardedLabels["app.custom"]).toBe("kept");
       }).pipe(Effect.scoped),
   );

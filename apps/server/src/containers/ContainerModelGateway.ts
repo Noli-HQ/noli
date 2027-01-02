@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -43,8 +44,7 @@ const DISALLOWED_RAW_TARGET_CHARS = /(?:\\|\?|#|;|\/\/|%2f|%5c|%2e|%00|[\x00-\x1
 export type AllowedModelGatewayOperation =
   | { readonly method: "GET"; readonly operationPath: "/models" }
   | { readonly method: "POST"; readonly operationPath: "/chat/completions" }
-  | { readonly method: "POST"; readonly operationPath: "/responses" }
-  | { readonly method: "POST"; readonly operationPath: "/embeddings" };
+  | { readonly method: "POST"; readonly operationPath: "/responses" };
 
 export type ModelGatewayRequestValidation =
   | {
@@ -63,7 +63,6 @@ const ALLOWED_OPERATIONS: ReadonlyMap<string, AllowedModelGatewayOperation> = ne
   ["GET:/models", { method: "GET", operationPath: "/models" }],
   ["POST:/chat/completions", { method: "POST", operationPath: "/chat/completions" }],
   ["POST:/responses", { method: "POST", operationPath: "/responses" }],
-  ["POST:/embeddings", { method: "POST", operationPath: "/embeddings" }],
 ]);
 
 /**
@@ -155,10 +154,8 @@ export function validateModelGatewayRequest(input: {
 }
 
 /**
- * Constructs the sanitized upstream inference URL by appending ONLY an allowlisted OpenAI
- * operation suffix onto the account's validated base URL prefix (never raw request paths).
- * Example: `https://proxy.example/openai/v1` + `/chat/completions` -> `https://proxy.example/openai/v1/chat/completions`;
- * `http://127.0.0.1:11434` + `/models` -> `http://127.0.0.1:11434/v1/models`.
+ * Appends only an allowlisted OpenAI operation suffix onto the account's validated base URL
+ * prefix (never raw request paths), preserving custom prefixes like `/v1beta/openai`.
  */
 export function buildModelUpstreamUrl(
   upstreamBaseUrl: string,
@@ -168,11 +165,7 @@ export function buildModelUpstreamUrl(
   if (classified.kind === "unsupported") return null;
   const parsed = new URL(classified.upstreamBaseUrl);
   const trimmedPrefix = classified.pathPrefix.replace(/\/+$/, "");
-  const suffix =
-    trimmedPrefix === "/v1" || trimmedPrefix.endsWith("/v1")
-      ? operationPath
-      : `/v1${operationPath}`;
-  const next = new URL(`${parsed.origin}${trimmedPrefix}${suffix}`);
+  const next = new URL(`${parsed.origin}${trimmedPrefix}${operationPath}`);
   if (next.origin !== parsed.origin) return null;
   return next.toString();
 }
@@ -218,8 +211,13 @@ export function dialApprovedLocalModelServer(input: {
       host: input.dialIp,
       port: input.port,
       family,
+      autoSelectFamily: false,
       // Explicitly forbid DNS resolution: return the pre-validated literal loopback IP directly.
-      lookup: (_hostname, _options, callback) => {
+      lookup: (_hostname, options, callback) => {
+        if (typeof options === "object" && options !== null && options.all === true) {
+          callback(null, [{ address: input.dialIp, family }]);
+          return;
+        }
         callback(null, input.dialIp, family);
       },
     });
@@ -289,8 +287,10 @@ export class ContainerModelGateway extends Context.Service<
     readonly bindThreadAccount: (
       input: BindThreadModelAccountInput,
     ) => Effect.Effect<BoundThreadModelAccount, ContainerConfinementError>;
-    readonly unbindThread: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly unbindThread: (threadId: ThreadId, expectedRevision?: number) => Effect.Effect<void>;
     readonly getBinding: (threadId: ThreadId) => Effect.Effect<BoundThreadModelAccount | null>;
+    /** Emits thread IDs whenever a model gateway binding is added, updated, or removed. */
+    readonly changes?: Stream.Stream<ThreadId>;
   }
 >()("noli/containers/ContainerModelGateway") {}
 
@@ -307,6 +307,7 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Scope.close(bgScope, Exit.void));
 
   const bindings = new Map<string, ActiveThreadModelBinding>();
+  const bindingChanges = yield* PubSub.unbounded<ThreadId>();
   let nextRevision = 1;
 
   const verifyLiveAccountAndPolicy = Effect.fnUntraced(function* (input: {
@@ -406,18 +407,29 @@ const make = Effect.gen(function* () {
     return { ok: true, account, endpoint: approved.endpoint };
   });
 
-  const revokeBinding = Effect.fnUntraced(function* (threadId: ThreadId, reason: string) {
+  const revokeBindingDeferred = Effect.fnUntraced(function* (threadId: ThreadId, reason: string) {
     const existing = bindings.get(threadId);
-    if (existing === undefined) return;
+    if (existing === undefined) return undefined;
+    // Remove binding synchronously so zero subsequent /authorize-model requests can pass.
     bindings.delete(threadId);
     if (ingress.unregisterModelBinding !== undefined) {
       yield* ingress.unregisterModelBinding(threadId);
     }
-    if (ingress.closeModelStreamsForThread !== undefined) {
-      yield* ingress.closeModelStreamsForThread(threadId);
-    }
-    if (existing.onRevoked !== undefined) {
-      yield* existing.onRevoked(reason).pipe(Effect.ignoreCause);
+    yield* PubSub.publish(bindingChanges, threadId).pipe(Effect.ignore);
+    return Effect.gen(function* () {
+      if (ingress.closeModelStreamsForThread !== undefined) {
+        yield* ingress.closeModelStreamsForThread(threadId);
+      }
+      if (existing.onRevoked !== undefined) {
+        yield* existing.onRevoked(reason).pipe(Effect.ignoreCause);
+      }
+    });
+  });
+
+  const revokeBinding = Effect.fnUntraced(function* (threadId: ThreadId, reason: string) {
+    const teardown = yield* revokeBindingDeferred(threadId, reason);
+    if (teardown !== undefined) {
+      yield* teardown;
     }
   });
 
@@ -498,11 +510,12 @@ const make = Effect.gen(function* () {
         expectedFingerprint: active.endpointFingerprint,
       });
       if (!beforeCheck.ok) {
-        yield* revokeBinding(active.threadId, beforeCheck.reason);
+        const afterReply = yield* revokeBindingDeferred(active.threadId, beforeCheck.reason);
         return {
           allowed: false,
           denyStatus: beforeCheck.status,
           denyReason: beforeCheck.reason,
+          ...(afterReply === undefined ? {} : { afterReply }),
         };
       }
 
@@ -531,15 +544,16 @@ const make = Effect.gen(function* () {
       } else {
         const isDisabledOrGone =
           keyResult.error.reason === "disabled" || keyResult.error.reason === "not_found";
-        if (isDisabledOrGone) {
-          yield* revokeBinding(active.threadId, keyResult.error.message);
-        }
+        const afterReply = isDisabledOrGone
+          ? yield* revokeBindingDeferred(active.threadId, keyResult.error.message)
+          : undefined;
         return {
           allowed: false,
           denyStatus: isDisabledOrGone ? 403 : 401,
           denyReason: isDisabledOrGone
             ? `${CONTAINER_POLICY_REFUSAL}: model_account_not_approved (${keyResult.error.message})`
             : keyResult.error.message,
+          ...(afterReply === undefined ? {} : { afterReply }),
         };
       }
 
@@ -563,11 +577,12 @@ const make = Effect.gen(function* () {
         expectedFingerprint: active.endpointFingerprint,
       });
       if (!afterCheck.ok) {
-        yield* revokeBinding(active.threadId, afterCheck.reason);
+        const afterReply = yield* revokeBindingDeferred(active.threadId, afterCheck.reason);
         return {
           allowed: false,
           denyStatus: afterCheck.status,
           denyReason: afterCheck.reason,
+          ...(afterReply === undefined ? {} : { afterReply }),
         };
       }
 
@@ -642,6 +657,7 @@ const make = Effect.gen(function* () {
         authorizeModel: authorizeModelForBinding(active),
       });
     }
+    yield* PubSub.publish(bindingChanges, input.threadId).pipe(Effect.ignore);
 
     return {
       threadId: active.threadId,
@@ -658,13 +674,21 @@ const make = Effect.gen(function* () {
 
   const unbindThread = Effect.fn("ContainerModelGateway.unbindThread")(function* (
     threadId: ThreadId,
+    expectedRevision?: number,
   ) {
+    const existing = bindings.get(threadId);
+    if (expectedRevision !== undefined && existing?.bindingRevision !== expectedRevision) {
+      return;
+    }
     bindings.delete(threadId);
     if (ingress.unregisterModelBinding !== undefined) {
       yield* ingress.unregisterModelBinding(threadId);
     }
     if (ingress.closeModelStreamsForThread !== undefined) {
       yield* ingress.closeModelStreamsForThread(threadId);
+    }
+    if (existing !== undefined) {
+      yield* PubSub.publish(bindingChanges, threadId).pipe(Effect.ignore);
     }
   });
 
@@ -689,6 +713,7 @@ const make = Effect.gen(function* () {
     bindThreadAccount,
     unbindThread,
     getBinding,
+    changes: Stream.fromPubSub(bindingChanges),
   });
 });
 

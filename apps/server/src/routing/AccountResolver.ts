@@ -234,7 +234,10 @@ export const make = Effect.gen(function* () {
     // place, unless they allowed that: then a key must be picked by name.
     const keysWithheld =
       !current.accountRouting.apiKeyFallback &&
-      all.some((account) => account.enabled && cannotRunThere(account));
+      all.some(
+        (account) =>
+          account.enabled && !isApiKeyAccountKind(account.kind) && cannotRunThere(account),
+      );
     const routable = all.filter(
       (account) => !cannotRunThere(account) && !(keysWithheld && isApiKeyAccountKind(account.kind)),
     );
@@ -242,7 +245,13 @@ export const make = Effect.gen(function* () {
       all.some(cannotRunThere) &&
       !routable.some((account) => accountDriverKind(account.kind) === driver)
     ) {
-      return yield* new AccountTargetUnsupportedError({ driver, chatGpt: true });
+      const blockedByChatGpt = all.some(
+        (account) => cannotRunThere(account) && isChatGpt(account, providerList),
+      );
+      return yield* new AccountTargetUnsupportedError({
+        driver,
+        ...(blockedByChatGpt ? { chatGpt: true } : {}),
+      });
     }
     const decision = routeAccount(
       {

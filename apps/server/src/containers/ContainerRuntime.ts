@@ -24,6 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as DockerEngine from "../docker/DockerEngine.ts";
@@ -432,6 +433,10 @@ export class ContainerRuntime extends Context.Service<
     readonly assertEngineSwitchAllowed?: (
       nextDockerEngineSetting: string,
     ) => Effect.Effect<void, ContainerConfinementError>;
+    readonly withEngineSwitchGuard?: <A, E, R>(
+      nextDockerEngineSetting: string,
+      persist: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | ContainerConfinementError, R>;
     readonly probeEngineStatus: (retainedDeletes?: number) => Effect.Effect<ContainerEngineStatus>;
     readonly writeCABundle: (
       threadId: ThreadId,
@@ -725,11 +730,16 @@ const make = Effect.gen(function* () {
     };
   };
 
+  const engineSwitchSemaphore = yield* Semaphore.make(1);
   let activeEngineOps = 0;
   const trackEngineOperation = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        activeEngineOps += 1;
+        yield* engineSwitchSemaphore.withPermits(1)(
+          Effect.sync(() => {
+            activeEngineOps += 1;
+          }),
+        );
         return yield* restore(effect).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -758,26 +768,51 @@ const make = Effect.gen(function* () {
         });
       }
       if (Option.isSome(containerStore)) {
-        const records = yield* containerStore.value
-          .listAllActiveContainers()
-          .pipe(Effect.orElseSucceed(() => []));
+        const records = yield* containerStore.value.listAllActiveContainers().pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Failed to inspect active containers before switching engine.", {
+              cause,
+            }),
+          ),
+          Effect.mapError(
+            () =>
+              new ContainerConfinementError({
+                code: "engine_switch_blocked",
+                reason:
+                  "Could not verify container thread states before switching the configured container engine.",
+              }),
+          ),
+        );
         const hasLiveContainer = records.some(
           (row) =>
             row.executionTarget === "container" &&
             (row.actualState === "running" ||
               row.actualState === "creating" ||
-              row.desiredState === "running"),
+              row.actualState === "stopping" ||
+              row.desiredState === "running" ||
+              (row.desiredState === "deleted" && row.actualState !== "deleted")),
         );
         if (hasLiveContainer) {
           return yield* new ContainerConfinementError({
             code: "engine_switch_blocked",
             reason:
-              "Stop all running container threads before switching the configured container engine.",
+              "Stop all running or pending-cleanup container threads before switching the configured container engine.",
           });
         }
       }
     },
   );
+
+  const withEngineSwitchGuard = <A, E, R>(
+    nextDockerEngineSetting: string,
+    persist: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E | ContainerConfinementError, R> =>
+    engineSwitchSemaphore.withPermits(1)(
+      Effect.gen(function* () {
+        yield* assertEngineSwitchAllowed(nextDockerEngineSetting);
+        return yield* persist;
+      }),
+    );
 
   /** Connects directly to the local Docker engine (never through agent-facing DockerProxy). */
   const connectEngine = Effect.fn("ContainerRuntime.connectEngine")(function* (
@@ -1779,9 +1814,13 @@ const make = Effect.gen(function* () {
   const currentToolsVolumeName = Effect.fn("ContainerRuntime.currentToolsVolumeName")(function* (
     expectedEngineId?: ExpectedContainerEngine,
   ) {
-    const { connection } = yield* connectEngine(expectedEngineId);
-    const { volumeName } = yield* tools.ensureToolsVolume(connection);
-    return volumeName;
+    return yield* trackEngineOperation(
+      Effect.gen(function* () {
+        const { connection } = yield* connectEngine(expectedEngineId);
+        const { volumeName } = yield* tools.ensureToolsVolume(connection);
+        return volumeName;
+      }),
+    );
   });
 
   const removeWorkspaceInspectOrphan = Effect.fn("ContainerRuntime.removeWorkspaceInspectOrphan")(
@@ -1992,25 +2031,29 @@ const make = Effect.gen(function* () {
       containerId: string,
       expectedEngineId?: ExpectedContainerEngine,
     ): Effect.fn.Return<ContainerInspectMetadata> {
-      const connected = yield* connectEngine(expectedEngineId, { requireExpected: true }).pipe(
-        Effect.orElseSucceed(() => null),
+      return yield* trackEngineOperation(
+        Effect.gen(function* () {
+          const connected = yield* connectEngine(expectedEngineId, { requireExpected: true }).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (connected === null) return { startedAt: null, imageDigest: null };
+          const resp = yield* connected.connection
+            .send(
+              "inspectContainerMetadata",
+              "GET",
+              `/containers/${encodeURIComponent(containerId)}/json`,
+            )
+            .pipe(Effect.orElseSucceed(() => null));
+          if (resp === null || resp.status !== 200) return { startedAt: null, imageDigest: null };
+          const body = record(resp.body);
+          const state = record(body.State);
+          const rawStartedAt = typeof state.StartedAt === "string" ? state.StartedAt : null;
+          const startedAt =
+            rawStartedAt !== null && !rawStartedAt.startsWith("0001-01-01") ? rawStartedAt : null;
+          const imageDigest = typeof body.Image === "string" ? body.Image : null;
+          return { startedAt, imageDigest };
+        }),
       );
-      if (connected === null) return { startedAt: null, imageDigest: null };
-      const resp = yield* connected.connection
-        .send(
-          "inspectContainerMetadata",
-          "GET",
-          `/containers/${encodeURIComponent(containerId)}/json`,
-        )
-        .pipe(Effect.orElseSucceed(() => null));
-      if (resp === null || resp.status !== 200) return { startedAt: null, imageDigest: null };
-      const body = record(resp.body);
-      const state = record(body.State);
-      const rawStartedAt = typeof state.StartedAt === "string" ? state.StartedAt : null;
-      const startedAt =
-        rawStartedAt !== null && !rawStartedAt.startsWith("0001-01-01") ? rawStartedAt : null;
-      const imageDigest = typeof body.Image === "string" ? body.Image : null;
-      return { startedAt, imageDigest };
     },
   );
 
@@ -2018,6 +2061,7 @@ const make = Effect.gen(function* () {
     connectEngine,
     hasActiveEngineOperations,
     assertEngineSwitchAllowed,
+    withEngineSwitchGuard,
     probeEngineStatus,
     writeCABundle,
     createAndStartContainer,

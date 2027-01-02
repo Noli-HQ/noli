@@ -392,6 +392,9 @@ export const OpenCodeDriver: ProviderDriver<
         const subscribeEvents = runtime.subscribeEvents;
         return {
           ...runtime,
+          get providerSession() {
+            return runtime.providerSession;
+          },
           events: Stream.mapEffect(runtime.events, transformEvent),
           ...(subscribeEvents === undefined
             ? {}

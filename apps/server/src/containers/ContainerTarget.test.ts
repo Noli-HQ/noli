@@ -448,7 +448,7 @@ describe("ContainerTarget", () => {
             Layer.mergeAll(
               Layer.succeed(ContainerTarget.ContainerTarget, target),
               Layer.succeed(ProjectStore.ProjectStoreV2, {
-                getById: () => {
+                get: () => {
                   sentinelProjectLookups += 1;
                   return Effect.succeedSome({
                     id: projectId,
@@ -549,6 +549,108 @@ describe("ContainerTarget", () => {
         expect(sentinelProjectLookups).toBe(0);
         expect(workspaceFolderReads).toBe(0);
         expect(agentEnvReads).toBe(0);
+
+        // 6. Uncommitted Host thread.create + isolated Host subagent worktrees + volume pending +
+        // malformed container ref fail-closed + zero-roots ContainerSpawnGuard check.
+        const hostParentId = ThreadId.make("thread:host-parent");
+        const hostIsolatedChildId = ThreadId.make("thread:host-isolated-child");
+        const uncommittedHostId = ThreadId.make("thread:host-uncommitted");
+        const volumePendingId = ThreadId.make("thread:volume-pending");
+        const parentHostWt = NodePath.join(sentinelRoot, "host-parent-wt");
+        const childHostWt = NodePath.join(sentinelRoot, "host-child-wt");
+        yield* Effect.promise(() => NodeFSP.mkdir(parentHostWt, { recursive: true }));
+        yield* Effect.promise(() => NodeFSP.mkdir(childHostWt, { recursive: true }));
+
+        snapshots.set(hostParentId, {
+          id: hostParentId,
+          projectId,
+          worktreePath: parentHostWt,
+          deletedAt: null,
+          executionTarget: "host",
+          lineage: { parentThreadId: null, relationshipToParent: null },
+        });
+        snapshots.set(hostIsolatedChildId, {
+          id: hostIsolatedChildId,
+          projectId,
+          worktreePath: childHostWt,
+          deletedAt: null,
+          executionTarget: "host",
+          lineage: { parentThreadId: hostParentId, relationshipToParent: "subagent" },
+        });
+        snapshots.set(volumePendingId, {
+          id: volumePendingId,
+          projectId,
+          worktreePath: null,
+          deletedAt: null,
+          executionTarget: "container",
+          lineage: { parentThreadId: null, relationshipToParent: null },
+        });
+        records.set(volumePendingId, {
+          ...makeRecord(volumePendingId),
+          workspaceMode: "volume",
+          worktreePath: null,
+          containerId: null,
+          actualState: "absent",
+        });
+
+        // Isolated Host subagent resolves to its OWN worktreePath, never its parent's worktreePath.
+        expect(yield* target.resolveThreadWorkspace(hostIsolatedChildId)).toEqual({
+          kind: "host",
+          path: childHostWt,
+        });
+
+        // Uncommitted Host thread (not yet in ProjectionStore) succeeds when initialThread is supplied.
+        const uncommittedSnapshot: ThreadTargetSnapshot = {
+          id: uncommittedHostId,
+          projectId,
+          worktreePath: null,
+          deletedAt: null,
+          executionTarget: "host",
+          lineage: { parentThreadId: hostParentId, relationshipToParent: "subagent" },
+        };
+        expect(
+          yield* target.resolveThread({
+            threadId: uncommittedHostId,
+            initialThread: uncommittedSnapshot,
+          }),
+        ).toEqual({ target: "host" });
+        expect(
+          yield* target.resolveThreadWorkspace({
+            threadId: uncommittedHostId,
+            initialThread: uncommittedSnapshot,
+          }),
+        ).toEqual({ kind: "host", path: sentinelRoot });
+
+        // Unprovisioned volume-mode container fails closed as workspace_pending unless allowPending.
+        yield* expectFailCode({ threadId: volumePendingId }, "workspace_pending");
+        expect(
+          yield* target.resolveThreadWorkspace({ threadId: volumePendingId, allowPending: true }),
+        ).toEqual({
+          kind: "container",
+          threadId: volumePendingId,
+          generation: 1,
+        });
+
+        // ConfinedWorkspaces & ContainerSpawnGuard refuse container refs (including malformed ones)
+        // even when zero bind-mounted roots are registered (volume-only mode).
+        setConfinedWorktreeRoots(confinedNullWtId, []);
+        expect(ConfinedWorkspaces.matchConfinedPathSync(wsRef)).not.toBeNull();
+        expect(
+          yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedPathAsync(wsRef)),
+        ).not.toBeNull();
+        expect(
+          yield* Effect.promise(() => ConfinedWorkspaces.matchConfinedOverlapAsync(`${wsRef}/src`)),
+        ).not.toBeNull();
+        const malformedRef = `${ContainerTarget.CONTAINER_WORKSPACE_REF_PREFIX}%ZZ`;
+        expect(ConfinedWorkspaces.matchConfinedPathSync(malformedRef)).not.toBeNull();
+        const resolvedMalformed = yield* Effect.gen(function* () {
+          const cw = yield* ConfinedWorkspaces.ConfinedWorkspaces;
+          return yield* cw.resolvePath(malformedRef);
+        }).pipe(Effect.provide(confinedWsLayer));
+        expect(resolvedMalformed.kind).toBe("unknown");
+        expect(() =>
+          assertHostSpawnAllowedSync({ cwd: wsRef, command: "git", args: ["status"] }),
+        ).toThrow();
       }).pipe(Effect.scoped),
   );
 });

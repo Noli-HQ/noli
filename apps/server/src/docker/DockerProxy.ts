@@ -2789,6 +2789,9 @@ const make = Effect.gen(function* () {
     request: Request,
   ) {
     const name = request.query.get("name") ?? "";
+    if (name !== "" && isRuntimeResource(session.engineId, "container", name, name)) {
+      return yield* refuse(conn, request, notOwned(`container ${name}`, null));
+    }
     // Before anything is read: a revoke from here on can't leave a rebuild standing on it, and a
     // create that began as a rebuild stays one or is refused.
     const start = yield* bookkept(
@@ -2826,6 +2829,9 @@ const make = Effect.gen(function* () {
     );
     if ("refused" in settled) return settled.refused;
     if (settled.waited) current = yield* refreshStandpoint(current);
+    if (name !== "" && isRuntimeResource(current.engineId, "container", name, name)) {
+      return yield* refuse(conn, request, notOwned(`container ${name}`, null));
+    }
     let verdict = settled.verdict;
     const rebuildChanged = `Noli: access to what ${label} rebuilds changed while it was checked; run it again.`;
     /** A rebuild stays one of the same original, with nothing it rests on revoked since. */
@@ -3231,6 +3237,9 @@ const make = Effect.gen(function* () {
     );
     if ("refused" in settled) return settled.refused;
     const current = settled.waited ? yield* refreshStandpoint(session) : session;
+    if (name !== "" && isRuntimeResource(current.engineId, "volume", name, name)) {
+      return yield* refuse(conn, request, notOwned(`volume ${name}`, null));
+    }
     const { answer, existing } = yield* createVolumeWithNonce(
       current,
       read.body,
@@ -4229,6 +4238,13 @@ const make = Effect.gen(function* () {
     request: Request,
     ref: string,
   ) {
+    const renamedTo = request.query.get("name") ?? "";
+    if (
+      renamedTo !== "" &&
+      isRuntimeResource(session.engineId, "container", renamedTo, renamedTo)
+    ) {
+      return yield* refuse(conn, request, notOwned(`container ${renamedTo}`, null));
+    }
     const own = yield* ownContainer(session, conn, request, ref, "renaming", { composeHint: true });
     if ("missing" in own) return yield* noSuchContainer(conn, request, ref);
     if ("refused" in own) return own.refused;
@@ -4239,7 +4255,6 @@ const make = Effect.gen(function* () {
       path: pathTo(request, "containers", own.found.id),
     });
     if (result.status === 204 && own.standing.kind === "access") {
-      const renamedTo = request.query.get("name") ?? "";
       yield* openSlot(session, own.found, own.standing.grant, renamedTo, revokes);
     }
     return outcomeOf(result);
@@ -5030,8 +5045,18 @@ const make = Effect.gen(function* () {
             ? Buffer.from(
                 toJsonText(
                   parsed.filter((item) => {
-                    const id = text(record(item).Id);
-                    return id !== helperImage && !isRuntimeResource(session.engineId, "image", id);
+                    const json = record(item);
+                    const id = text(json.Id);
+                    if (id === helperImage || isRuntimeResource(session.engineId, "image", id)) {
+                      return false;
+                    }
+                    const tags = Array.isArray(json.RepoTags) ? json.RepoTags.map(text) : [];
+                    return !tags.some(
+                      (tag) =>
+                        tag !== "" &&
+                        tag !== "<none>:<none>" &&
+                        isRuntimeResource(session.engineId, "image", id, tag),
+                    );
                   }),
                 ),
               )
@@ -6517,13 +6542,32 @@ const make = Effect.gen(function* () {
     lineage: actor.lineage ?? NO_DELEGATION,
   });
 
+  const isRuntimeTarget = (
+    engineId: string,
+    kind: DockerResourceKind,
+    found: Resolved,
+  ): boolean => {
+    if (kind === "network") return false;
+    if (isRuntimeResource(engineId, kind, found.id, found.name)) return true;
+    if (kind === "image") {
+      const tags = Array.isArray(found.json.RepoTags) ? found.json.RepoTags.map(text) : [];
+      return tags.some(
+        (tag) =>
+          tag !== "" &&
+          tag !== "<none>:<none>" &&
+          isRuntimeResource(engineId, "image", found.id, tag),
+      );
+    }
+    return false;
+  };
+
   const resolveTarget = Effect.fnUntraced(function* (
     state: EngineState,
     kind: DockerResourceKind,
     ref: string,
   ) {
     const found = yield* resolve(state, kind, ref);
-    if (found === null) {
+    if (found === null || isRuntimeTarget(state.engineId, kind, found)) {
       return yield* new DockerActionRefused({ reason: `Noli: there is no ${kind} ${ref}.` });
     }
     return found;

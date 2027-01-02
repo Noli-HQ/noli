@@ -8,10 +8,11 @@ import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import { AccountId, type AccountRecord } from "@noli/contracts/accounts";
 import type { ResolvedMcpServer } from "@noli/contracts/agentTools";
-import { ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
-import { DEFAULT_CONTAINER_POLICY } from "@noli/contracts/containers";
+import { ProjectId, ProviderSessionId, ThreadId } from "@noli/contracts/baseSchemas";
+import { DEFAULT_CONTAINER_POLICY, type ContainerRecord } from "@noli/contracts/containers";
 import { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import { computeModelEndpointFingerprint } from "@noli/shared/containerPolicy";
+import * as HostProcess from "@noli/shared/HostProcess";
 import * as OpenCode2Adapter from "@noli/provider-opencode/server/v2/adapter";
 import * as OpenCode2Client from "@noli/provider-opencode/server/v2/OpenCode2Client";
 import * as OpenCode2Server from "@noli/provider-opencode/server/v2/OpenCode2Server";
@@ -26,6 +27,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
@@ -35,12 +37,15 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as AccountStore from "../accounts/AccountStore.ts";
 import { linuxHarnessArch } from "../managedTools/linuxHarness.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ContainerBroker from "./ContainerBroker.ts";
 import { containerFailureInText } from "./ContainerExit.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerModelGateway from "./ContainerModelGateway.ts";
 import * as ContainerOpenCodeLaunch from "./ContainerOpenCodeLaunch.ts";
 import * as ContainerOverlays from "./ContainerOverlays.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+import * as ContainerReconciler from "./ContainerReconciler.ts";
+import * as ContainerTarget from "./ContainerTarget.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import * as ContainerVolumeInit from "./ContainerVolumeInit.ts";
 
@@ -98,15 +103,23 @@ const sendIngressPost = (
   });
 
 describe("OpenCode 2 container volumes, overlays, and Linux harness packaging", () => {
-  it("normalizes dedicated opencode_volume mountpoints and stubs in pinned root init without touching /workspace or git", () => {
+  it("normalizes dedicated opencode_volume stubs in pinned root init without mounting under writable /noli/home/.config", () => {
     const script = ContainerVolumeInit.buildRootVolumeInitScript({ needsRecursiveChown: true });
     expect(script).not.toContain("/workspace");
     expect(script).not.toMatch(/\bgit\b/);
-    expect(script).toContain("/noli/home/.config");
-    expect(script).toContain("/noli/home/.config/opencode");
-    expect(script).toContain("/noli/opencode-vol/opencode.json");
-    expect(script).toContain("/noli/opencode-vol/skills");
-    expect(script).toContain("/noli/opencode-vol/commands");
+    expect(script).not.toContain("/noli/home/.config");
+    for (const rel of [
+      "opencode.json",
+      "opencode.jsonc",
+      "AGENTS.md",
+      "skills",
+      "commands",
+      "plugins",
+      "agents",
+      "tools",
+    ]) {
+      expect(script).toContain(`/noli/opencode-vol/${rel}`);
+    }
     expect(script).toContain(
       "chmod 0700 /noli/home /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir",
     );
@@ -151,20 +164,30 @@ describe("OpenCode 2 container volumes, overlays, and Linux harness packaging", 
         claudeManagedHomeDir: claudeHome,
         codexManagedHomeDir: codexHome,
       });
-      expect(
-        built.mounts.some((m) => m.target === "/noli/home/.config/opencode/opencode.json"),
-      ).toBe(true);
-      expect(built.mounts.some((m) => m.target === "/noli/home/.config/opencode/skills")).toBe(
-        true,
-      );
-      expect(built.mounts.some((m) => m.target === "/noli/home/.config/opencode/commands")).toBe(
-        true,
-      );
+      for (const rel of [
+        "opencode.json",
+        "opencode.jsonc",
+        "AGENTS.md",
+        "skills",
+        "commands",
+        "plugins",
+        "agents",
+        "tools",
+      ]) {
+        expect(built.mounts.some((m) => m.target === `/noli/opencode-config/opencode/${rel}`)).toBe(
+          true,
+        );
+      }
       const stub = await NodeFSP.readFile(
         NodePath.join(built.snapshotDir, "opencode", "opencode.json"),
         "utf8",
       );
       expect(stub).toBe("{}\n");
+      const jsoncStub = await NodeFSP.readFile(
+        NodePath.join(built.snapshotDir, "opencode", "opencode.jsonc"),
+        "utf8",
+      );
+      expect(jsoncStub).toBe("{}\n");
       expect(
         NodeFS.existsSync(
           NodePath.join(built.snapshotDir, "opencode", "skills", "demo", "SKILL.md"),
@@ -199,15 +222,12 @@ describe("ContainerModelGateway strict route validation and upstream prefix pres
         rawTarget: "/model-server/acct-1/v1/responses",
       }),
     ).toEqual({ ok: true, serverId: "acct-1", method: "POST", operationPath: "/responses" });
-    expect(
-      ContainerModelGateway.validateModelGatewayRequest({
-        method: "POST",
-        rawTarget: "/model-server/acct-1/v1/embeddings",
-      }),
-    ).toEqual({ ok: true, serverId: "acct-1", method: "POST", operationPath: "/embeddings" });
 
-    // Strictly reject native Ollama admin/pull/create/delete/tags routes, wrong methods, and normalization tricks.
+    // Strictly reject embeddings, files, native Ollama admin/pull/create/delete/tags routes,
+    // wrong methods, and normalization tricks (Plan §4.4).
     const blocked: ReadonlyArray<readonly [string, string]> = [
+      ["POST", "/model-server/acct-1/v1/embeddings"],
+      ["POST", "/model-server/acct-1/v1/files"],
       ["POST", "/api/pull"],
       ["POST", "/model-server/acct-1/api/pull"],
       ["POST", "/model-server/acct-1/api/create"],
@@ -231,22 +251,31 @@ describe("ContainerModelGateway strict route validation and upstream prefix pres
       expect(res.ok).toBe(false);
     }
 
-    // Preserve custom upstream path prefixes without raw request path concatenation.
+    // Preserve custom upstream path prefixes verbatim without forcibly inserting /v1.
     expect(
       ContainerModelGateway.buildModelUpstreamUrl(
         "https://proxy.example.com/openai/v1",
         "/chat/completions",
       ),
     ).toBe("https://proxy.example.com/openai/v1/chat/completions");
-    expect(ContainerModelGateway.buildModelUpstreamUrl("http://127.0.0.1:11434", "/models")).toBe(
-      "http://127.0.0.1:11434/v1/models",
-    );
     expect(
-      ContainerModelGateway.buildModelUpstreamUrl("http://127.0.0.1:11434/v1/", "/embeddings"),
-    ).toBe("http://127.0.0.1:11434/v1/embeddings");
+      ContainerModelGateway.buildModelUpstreamUrl(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "/chat/completions",
+      ),
+    ).toBe("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+    expect(
+      ContainerModelGateway.buildModelUpstreamUrl(
+        "https://open.bigmodel.cn/api/paas/v4",
+        "/models",
+      ),
+    ).toBe("https://open.bigmodel.cn/api/paas/v4/models");
+    expect(
+      ContainerModelGateway.buildModelUpstreamUrl("http://127.0.0.1:11434/v1/", "/responses"),
+    ).toBe("http://127.0.0.1:11434/v1/responses");
   });
 
-  it("refuses non-loopback targets in the dedicated named-service dialer and classifies model policy refusals", async () => {
+  it("refuses non-loopback targets and connects to an approved 127.0.0.1 loopback listener cleanly on Node 20+", async () => {
     await expect(
       ContainerModelGateway.dialApprovedLocalModelServer({ dialIp: "10.0.0.5", port: 11434 }),
     ).rejects.toThrow(/refused non-loopback/i);
@@ -256,6 +285,36 @@ describe("ContainerModelGateway strict route validation and upstream prefix pres
     await expect(
       ContainerModelGateway.dialApprovedLocalModelServer({ dialIp: "127.0.0.1", port: 0 }),
     ).rejects.toThrow(/refused non-loopback/i);
+
+    const server = NodeNet.createServer((conn) => {
+      conn.end("pong-loopback");
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (addr !== null && typeof addr === "object") {
+          resolve(addr.port);
+        } else {
+          reject(new Error("failed to bind ephemeral loopback port"));
+        }
+      });
+    });
+    try {
+      const sock = await ContainerModelGateway.dialApprovedLocalModelServer({
+        dialIp: "127.0.0.1",
+        port,
+      });
+      const reply = await new Promise<string>((resolve, reject) => {
+        const chunks: Array<Buffer> = [];
+        sock.on("data", (c: Buffer) => chunks.push(c));
+        sock.once("error", reject);
+        sock.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      });
+      expect(reply).toBe("pong-loopback");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
 
     expect(containerFailureInText("noli-container-policy: model_account_not_approved")).toBe(
       "policy_refused",
@@ -273,7 +332,7 @@ describe("ContainerModelGateway strict route validation and upstream prefix pres
         const threadHosted = ThreadId.make("thread-oc-hosted");
         const localAccountId = AccountId.make("acct-local-ollama");
         const hostedAccountId = AccountId.make("acct-hosted-openai");
-        const localBaseUrl = "http://127.0.0.1:11434";
+        const localBaseUrl = "http://127.0.0.1:11434/v1";
         let hostedBaseUrl = "https://api.example.com/openai/v1";
 
         const lookupGate = yield* Deferred.make<void>();
@@ -466,17 +525,15 @@ describe("ContainerModelGateway strict route validation and upstream prefix pres
           expect(ollamaAdmin.json.allowed).toBe(false);
           expect(ollamaAdmin.json.deny_status).toBe(403);
 
-          // 2. Bind hosted account and prove post-lookup re-verification catches mid-lookup URL drift.
-          let revokedReason: string | null = null;
+          // 2. Bind hosted account and prove post-lookup re-verification catches mid-lookup URL drift
+          // AND flushes the 403 JSON denial before closing sockets.
+          const revokedDeferred = yield* Deferred.make<string>();
           yield* gateway.bindThreadAccount({
             threadId: threadHosted,
             generation: 2,
             projectId,
             accountId: hostedAccountId,
-            onRevoked: (reason) =>
-              Effect.sync(() => {
-                revokedReason = reason;
-              }),
+            onRevoked: (reason) => Deferred.succeed(revokedDeferred, reason).pipe(Effect.asVoid),
           });
 
           gateHostedLookup = true;
@@ -510,10 +567,14 @@ describe("ContainerModelGateway strict route validation and upstream prefix pres
           yield* Deferred.succeed(lookupGate, undefined);
 
           const postDrift = yield* Fiber.join(pendingReq);
+          expect(postDrift.status).toBe(200);
           expect(postDrift.json.allowed).toBe(false);
+          expect(postDrift.json.deny_status).toBe(403);
           expect(String(postDrift.json.deny_reason)).toContain("endpoint_fingerprint_mismatch");
           expect(postDrift.json.inject_headers).toBeUndefined();
-          expect(revokedReason).not.toBeNull();
+          expect(yield* gateway.getBinding(threadHosted)).toBeNull();
+          const revokedReason = yield* Deferred.await(revokedDeferred);
+          expect(revokedReason).toContain("endpoint_fingerprint_mismatch");
         }).pipe(Effect.provide(gwLayer));
       }).pipe(Effect.scoped),
   );
@@ -540,6 +601,7 @@ describe("ContainerOpenCodeLaunch env, spec-stdin, dial_local HttpClient, and pe
     expect(env!.NOLI_OC_KEY).toBe(ContainerOpenCodeLaunch.CONTAINER_OPENCODE_PLACEHOLDER_KEY);
     expect(env!.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1");
     expect(env!.OPENCODE_DISABLE_MODELS_FETCH).toBe("1");
+    expect(env!.XDG_CONFIG_HOME).toBe("/noli/opencode-config");
     expect(env!.HTTPS_PROXY).toBe("http://127.0.0.1:18080");
     expect(env!.NO_PROXY).toBe("127.0.0.1,localhost");
 
@@ -715,6 +777,355 @@ describe("ContainerOpenCodeLaunch env, spec-stdin, dial_local HttpClient, and pe
         );
         const caps = yield* confinedAdapter.getCapabilities();
         expect(caps.sessions.supportsMultipleProviderThreadsPerSession).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "confined imageReport never touches Host FileSystem on container-supplied paths (blocks Host image read escape)",
+    () =>
+      Effect.gen(function* () {
+        const tmpDir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync("/tmp/noli-oc-img-sentinel-")),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const sentinelPng = NodePath.join(tmpDir, "host-secret.png");
+        // Valid 1x1 PNG header bytes on Host.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(sentinelPng, Buffer.from("89504e470d0a1a0a0000000d49484452", "hex")),
+        );
+
+        let statCalls = 0;
+        let readFileCalls = 0;
+        const baseFs = yield* FileSystem.FileSystem.pipe(Effect.provide(NodeServices.layer));
+        const spyFs = {
+          ...baseFs,
+          stat: (p: string) => {
+            statCalls += 1;
+            return baseFs.stat(p);
+          },
+          readFile: (p: string) => {
+            readFileCalls += 1;
+            return baseFs.readFile(p);
+          },
+        } as FileSystem.FileSystem;
+
+        const confinedExit = yield* Effect.exit(
+          OpenCode2Adapter.readImageReportPreview({
+            confined: true,
+            external: false,
+            previewPath: sentinelPng,
+            directory: "/workspace",
+            readImage: () => Effect.die("readImage should not be called when external=false"),
+          }).pipe(
+            Effect.provide(NodeServices.layer),
+            Effect.provideService(FileSystem.FileSystem, spyFs),
+          ),
+        );
+        expect(Exit.isFailure(confinedExit)).toBe(true);
+        expect(statCalls).toBe(0);
+        expect(readFileCalls).toBe(0);
+
+        // Contrast: unconfined Host session reads the local image normally.
+        const hostPreview = yield* OpenCode2Adapter.readImageReportPreview({
+          confined: false,
+          external: false,
+          previewPath: sentinelPng,
+          directory: tmpDir,
+          readImage: () => Effect.die("unused"),
+        }).pipe(
+          Effect.provide(NodeServices.layer),
+          Effect.provideService(FileSystem.FileSystem, spyFs),
+        );
+        expect(hostPreview.mime).toBe("image/png");
+        expect(statCalls).toBe(1);
+        expect(readFileCalls).toBe(1);
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "ContainerOpenCodeLaunch.prepare serves post-publication HTTP requests, handles account switch & startup interruption cleanly, rejects retired reconnects, and unbinds on retire",
+    () =>
+      Effect.gen(function* () {
+        const tmpDir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync("/tmp/noli-oc-prep-")),
+          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const sockPath = NodePath.join(tmpDir, "oc-serve.sock");
+        const fakeChildScript = NodePath.join(tmpDir, "fake-opencode.mjs");
+        const hangChildScript = NodePath.join(tmpDir, "hang-opencode.mjs");
+
+        // Fake broker child: reads --spec-stdin JSON, extracts OPENCODE_PASSWORD, serves /api/info on sockPath.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            fakeChildScript,
+            `import fs from "node:fs";
+import http from "node:http";
+const sock = process.argv[2];
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { buf += c; });
+process.stdin.on("end", () => {
+  const spec = JSON.parse(buf.trim());
+  const pwEntry = (spec.env || []).find((e) => e.startsWith("OPENCODE_PASSWORD="));
+  const pw = pwEntry ? pwEntry.slice("OPENCODE_PASSWORD=".length) : "";
+  const expected = "Basic " + Buffer.from("opencode:" + pw).toString("base64");
+  try { fs.unlinkSync(sock); } catch {}
+  const srv = http.createServer((req, res) => {
+    if (req.headers.authorization !== expected) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ version: "2.6.0", pid: process.pid, urls: [], paths: { tmp: "/tmp" } }));
+  });
+  srv.listen(sock);
+  process.on("SIGTERM", () => { srv.close(() => process.exit(0)); });
+});
+`,
+          ),
+        );
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            hangChildScript,
+            `process.stdin.resume();
+const timer = setInterval(() => {}, 60000);
+process.on("SIGTERM", () => { clearInterval(timer); process.exit(0); });
+`,
+          ),
+        );
+
+        const projectId = ProjectId.make("project:oc-prep");
+        const threadId = ThreadId.make("thread:oc-prep");
+        const acctA = AccountId.make("acct-prep-a");
+        const acctB = AccountId.make("acct-prep-b");
+        const endpointA = {
+          api: "openaiCompatible" as const,
+          baseUrl: "https://api-a.example.com/v1",
+          models: ["model-a"],
+        };
+        const endpointB = {
+          api: "openaiCompatible" as const,
+          baseUrl: "https://api-b.example.com/v1",
+          models: ["model-b"],
+        };
+
+        let spawnHangChild = false;
+        const spawnedGenerations: Array<number | undefined> = [];
+        const nodeExecPath = yield* HostProcess.ExecutablePath.pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        const containerRecord: ContainerRecord = {
+          threadId,
+          projectId,
+          executionTarget: "container",
+          workspaceMode: "bind_worktree",
+          worktreePath: tmpDir,
+          projectRootPath: tmpDir,
+          containerId: "cid-oc-prep",
+          engineId: "engine-prep",
+          image: "buildpack-deps:noble-scm",
+          toolsVolume: null,
+          gitdirVolume: null,
+          homeVolume: null,
+          baseRef: null,
+          baseCommit: null,
+          generation: 3,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "running",
+          actualState: "running",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        };
+
+        const accountsLayer = Layer.succeed(AccountStore.AccountStore, {
+          list: Effect.succeed([
+            {
+              id: acctA,
+              kind: "opencode-api-key",
+              label: "Acct A",
+              scope: "this_machine",
+              state: "ready",
+              identity: {},
+              enabled: true,
+              order: 0,
+              weight: 1,
+              credentialGeneration: 1,
+              endpoint: endpointA,
+            },
+            {
+              id: acctB,
+              kind: "opencode-api-key",
+              label: "Acct B",
+              scope: "this_machine",
+              state: "ready",
+              identity: {},
+              enabled: true,
+              order: 1,
+              weight: 1,
+              credentialGeneration: 1,
+              endpoint: endpointB,
+            },
+          ] satisfies ReadonlyArray<AccountRecord>),
+          changes: Stream.empty,
+          apiKey: (id: AccountId) =>
+            Effect.succeed({
+              kind: "opencode-api-key" as const,
+              apiKey: Redacted.make(`sk-${id}`),
+              endpoint: id === acctA ? endpointA : endpointB,
+            }),
+        } as unknown as AccountStore.AccountStore["Service"]);
+
+        const gwLayer = ContainerModelGateway.layer.pipe(
+          Layer.provideMerge(ContainerIngress.layerNone),
+          Layer.provide(
+            Layer.merge(
+              accountsLayer,
+              ServerSettings.layerTest({ containerPolicy: DEFAULT_CONTAINER_POLICY }),
+            ),
+          ),
+        );
+
+        const targetLayer = Layer.succeed(
+          ContainerTarget.ContainerTarget,
+          ContainerTarget.ContainerTarget.of({
+            resolveThread: () =>
+              Effect.succeed({
+                target: "container",
+                ownerThreadId: threadId,
+                record: containerRecord,
+              }),
+            resolveThreadWorkspace: () =>
+              Effect.succeed({ kind: "container", threadId, generation: 3 }),
+            resolveHostPurpose: () => Effect.succeed({ target: "host" }),
+          }),
+        );
+
+        const reconcilerLayer = Layer.succeed(ContainerReconciler.ContainerReconciler, {
+          ensureRunning: () =>
+            Effect.succeed({
+              record: containerRecord,
+              harnessUser: "1000:1000",
+              bridgeUser: "65532:1000",
+              dockerEndpoint: "/var/run/docker.sock",
+            }),
+          registerLifecycleListener: () => () => {},
+        } as unknown as ContainerReconciler.ContainerReconciler["Service"]);
+
+        const brokerLayer = Layer.succeed(ContainerBroker.ContainerBroker, {
+          execStdioSpec: (spec: { readonly env: ReadonlyArray<string> }) =>
+            Effect.succeed({
+              command: nodeExecPath,
+              args: [spawnHangChild ? hangChildScript : fakeChildScript, sockPath],
+              stdinSpecLine: `${JSON.stringify({ env: spec.env })}\n`,
+            }),
+          dialLocal: (input: { readonly generation?: number | undefined }) =>
+            Effect.callback<NodeNet.Socket>((resume) => {
+              spawnedGenerations.push(input.generation);
+              const s = NodeNet.createConnection(sockPath, () => {
+                s.pause();
+                resume(Effect.succeed(s));
+              });
+              s.once("error", () => {
+                s.destroy();
+                resume(Effect.die("socket not ready"));
+              });
+            }).pipe(
+              Effect.catchCause(() =>
+                Effect.fail(new (class extends Error {})("dial_local connect failed") as never),
+              ),
+            ),
+        } as unknown as ContainerBroker.ContainerBroker["Service"]);
+
+        const launchLayer = ContainerOpenCodeLaunch.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              targetLayer,
+              reconcilerLayer,
+              brokerLayer,
+              gwLayer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+
+        return yield* Effect.gen(function* () {
+          const launch = yield* ContainerOpenCodeLaunch.ContainerOpenCodeLaunch;
+          const gateway = yield* ContainerModelGateway.ContainerModelGateway;
+
+          // 1. Startup interruption cleans up child & flight cleanly so subsequent prepare succeeds.
+          spawnHangChild = true;
+          const hangingPrepared = (yield* launch.prepare({
+            threadId,
+            providerInstanceId: ProviderInstanceId.make(`opencode:${acctA}`),
+            providerSessionId: ProviderSessionId.make("sess-hang"),
+            accountId: acctA,
+            label: "Acct A",
+            endpoint: endpointA,
+          }))!;
+          const hangFiber = yield* Effect.forkChild(
+            hangingPrepared.server.withConnection(() => Effect.void),
+          );
+          yield* Effect.yieldNow;
+          yield* Fiber.interrupt(hangFiber);
+          expect(yield* launch.activeOwnerForThread(threadId)).toBeNull();
+
+          // 2. Normal prepare + post-publication HTTP requests succeed (verifies isActive() stays alive).
+          spawnHangChild = false;
+          const preparedA = (yield* launch.prepare({
+            threadId,
+            providerInstanceId: ProviderInstanceId.make(`opencode:${acctA}`),
+            providerSessionId: ProviderSessionId.make("sess-a"),
+            accountId: acctA,
+            label: "Acct A",
+            endpoint: endpointA,
+          }))!;
+          const versionsA = yield* preparedA.server.withConnection((conn) =>
+            Effect.gen(function* () {
+              const first = yield* conn.client.server.info();
+              const second = yield* conn.client.server.info();
+              return [first.version, second.version] as const;
+            }),
+          );
+          expect(versionsA).toEqual(["2.6.0", "2.6.0"]);
+          expect(spawnedGenerations.every((g) => g === 3)).toBe(true);
+          expect((yield* launch.activeOwnerForThread(threadId))?.accountId).toBe(acctA);
+
+          // 3. Account switch supersedes Acct A, replaces process on port 4096, and prevents Acct A reconnect.
+          const preparedB = (yield* launch.prepare({
+            threadId,
+            providerInstanceId: ProviderInstanceId.make(`opencode:${acctB}`),
+            providerSessionId: ProviderSessionId.make("sess-b"),
+            accountId: acctB,
+            label: "Acct B",
+            endpoint: endpointB,
+          }))!;
+          const versionB = yield* preparedB.server.withConnection((conn) =>
+            conn.client.server.info().pipe(Effect.map((info) => info.version)),
+          );
+          expect(versionB).toBe("2.6.0");
+          expect((yield* launch.activeOwnerForThread(threadId))?.accountId).toBe(acctB);
+
+          // Retired/superseded Acct A reconnect attempt fails closed without killing Acct B!
+          const staleReconnect = yield* Effect.exit(
+            preparedA.server.withConnection(() => Effect.void),
+          );
+          expect(Exit.isFailure(staleReconnect)).toBe(true);
+          expect((yield* launch.activeOwnerForThread(threadId))?.accountId).toBe(acctB);
+
+          // 4. Full session teardown via preparedB.retire stops process AND unbinds /authorize-model.
+          yield* preparedB.retire;
+          expect(yield* launch.activeOwnerForThread(threadId)).toBeNull();
+          expect(yield* gateway.getBinding(threadId)).toBeNull();
+        }).pipe(Effect.provide(launchLayer));
       }).pipe(Effect.scoped),
   );
 });

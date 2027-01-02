@@ -208,7 +208,14 @@ const makeHarness = <TExtra = never>(options?: {
         );
       }),
       listPendingReconcile: Effect.fn("TestStore.listPendingReconcile")(() =>
-        Effect.succeed([...state.records.values()].filter((r) => r.desiredState !== r.actualState)),
+        Effect.succeed(
+          [...state.records.values()].filter(
+            (r) =>
+              r.desiredState !== r.actualState ||
+              (state.clearHomePendingByThread.get(r.threadId) === true &&
+                r.actualState !== "deleted"),
+          ),
+        ),
       ),
       listAllActiveContainers: Effect.fn("TestStore.listAllActiveContainers")(() =>
         Effect.succeed(
@@ -1201,7 +1208,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         state.postImportRemainingCommits = 0;
         yield* reconciler.reconcilePending();
         expect(state.prunedCutoffs.length).toBe(1);
-        expect(state.removedVolumes.length).toBe(4);
+        expect(state.removedVolumes.length).toBe(5);
         const finalRow = yield* store.get(threadId);
         expect(finalRow?.actualState).toBe("deleted");
       }).pipe(Effect.provide(layer));
@@ -1254,7 +1261,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         state.importFails = false;
         yield* reconciler.deleteThread(threadId);
         expect(state.imported).toEqual([threadId]);
-        expect(state.removedVolumes.length).toBe(4);
+        expect(state.removedVolumes.length).toBe(5);
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
         expect(yield* fs.exists(wtDir)).toBe(true);
       }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
@@ -1419,7 +1426,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         yield* reconciler.reconcilePending();
         expect(state.inspectContainersCreated.length).toBe(1);
         expect(state.imported).toEqual([threadId]);
-        expect(state.removedVolumes.length).toBe(4);
+        expect(state.removedVolumes.length).toBe(5);
         expect((yield* store.get(threadId))?.actualState).toBe("deleted");
       }).pipe(Effect.provide(layer));
     },
@@ -3603,6 +3610,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const bridgeBin = path.join(execDir, "noli-bridge-linux-arm64");
           const claudeBin = path.join(leasedDir, "claude");
           const codexBin = path.join(leasedDir, "codex");
+          const opencodeBin = path.join(leasedDir, "opencode");
           const overrideCodexBin = path.join(leasedDir, "codex-override");
           yield* fs.writeFileString(bridgeBin, "bridge-bytes");
           yield* fs.chmod(bridgeBin, 0o755);
@@ -3610,6 +3618,8 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           yield* fs.chmod(claudeBin, 0o755);
           yield* fs.writeFileString(codexBin, "codex-bytes");
           yield* fs.chmod(codexBin, 0o755);
+          yield* fs.writeFileString(opencodeBin, "opencode-bytes");
+          yield* fs.chmod(opencodeBin, 0o755);
           yield* fs.writeFileString(overrideCodexBin, "codex-override-bytes");
           yield* fs.chmod(overrideCodexBin, 0o755);
 
@@ -3693,7 +3703,12 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
                           Effect.sync(() => {
                             leasedHarnesses.push(`${harness}:${arch}`);
                             activeLeases += 1;
-                            const executablePath = harness === "claude-code" ? claudeBin : codexBin;
+                            const executablePath =
+                              harness === "claude-code"
+                                ? claudeBin
+                                : harness === "codex"
+                                  ? codexBin
+                                  : opencodeBin;
                             return {
                               release: {
                                 tool: `${harness}-linux-${arch}`,
@@ -3703,7 +3718,12 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
                                 url: "https://downloads.example/harness.tar.gz",
                                 digest: `sha256:${"0".repeat(64)}`,
                                 offerId: "offer-test",
-                                executable: harness === "claude-code" ? "claude" : "codex",
+                                executable:
+                                  harness === "claude-code"
+                                    ? "claude"
+                                    : harness === "codex"
+                                      ? "codex"
+                                      : "opencode",
                                 sha256: "0".repeat(64),
                               },
                               directory: leasedDir,
@@ -3729,7 +3749,11 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           }).pipe(Effect.provide(makeToolsLayer({})));
 
           expect(result.arch).toBe("arm64");
-          expect(leasedHarnesses.toSorted()).toEqual(["claude-code:arm64", "codex:arm64"]);
+          expect(leasedHarnesses.toSorted()).toEqual([
+            "claude-code:arm64",
+            "codex:arm64",
+            "opencode:arm64",
+          ]);
           // Scoped leases must be released once ensureToolsVolume finishes.
           expect(activeLeases).toBe(0);
           expect(uploadedTar).not.toBeNull();
@@ -3752,6 +3776,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             { name: "noli-bridge", mode: ContainerToolsVolume.CONTAINER_BRIDGE_MODE_OCTAL },
             { name: "claude", mode: ContainerToolsVolume.CONTAINER_CLAUDE_MODE_OCTAL },
             { name: "codex", mode: ContainerToolsVolume.CONTAINER_CODEX_MODE_OCTAL },
+            { name: "opencode", mode: ContainerToolsVolume.CONTAINER_OPENCODE_MODE_OCTAL },
             { name: ".noli-tools-ready", mode: ContainerToolsVolume.CONTAINER_READY_MODE_OCTAL },
           ]);
 
@@ -3763,7 +3788,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           }).pipe(
             Effect.provide(makeToolsLayer({ NOLI_CONTAINER_CODEX_BIN_ARM64: overrideCodexBin })),
           );
-          expect(leasedHarnesses).toEqual(["claude-code:arm64"]);
+          expect(leasedHarnesses.toSorted()).toEqual(["claude-code:arm64", "opencode:arm64"]);
           expect(overridden.volumeName).not.toBe(result.volumeName);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
@@ -4252,45 +4277,53 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
       const { state, layer } = makeHarness();
       const threadId = ThreadId.make("t-opencode-vol-lifecycle");
       const cmdRebuild = CommandId.make("cmd-opencode-clear-home");
-      return Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const pathSvc = yield* Path.Path;
-        const tmpRoot = yield* fs.realPath(
-          yield* fs.makeTempDirectoryScoped({ prefix: "noli-oc-vol-" }),
-        );
-        const repoDir = pathSvc.join(tmpRoot, "repo");
-        const wtDir = pathSvc.join(tmpRoot, "wt");
-        yield* fs.makeDirectory(repoDir, { recursive: true });
-        yield* fs.makeDirectory(wtDir, { recursive: true });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const pathSvc = yield* Path.Path;
+          const tmpRoot = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "noli-oc-vol-" }),
+          );
+          const repoDir = pathSvc.join(tmpRoot, "repo");
+          const wtDir = pathSvc.join(tmpRoot, "wt");
+          yield* fs.makeDirectory(repoDir, { recursive: true });
+          yield* fs.makeDirectory(wtDir, { recursive: true });
 
-        const reconciler = yield* ContainerReconciler.ContainerReconciler;
-        yield* reconciler.registerContainerThread({
-          threadId,
-          projectId: ProjectId.make("p-oc-vol"),
-          projectRootPath: repoDir,
-          worktreePath: wtDir,
-        });
-        yield* reconciler.ensureRunning(threadId);
+          const reconciler = yield* ContainerReconciler.ContainerReconciler;
+          yield* reconciler.registerContainerThread({
+            threadId,
+            projectId: ProjectId.make("p-oc-vol"),
+            projectRootPath: repoDir,
+            worktreePath: wtDir,
+          });
+          yield* reconciler.ensureRunning(threadId);
 
-        const opencodeVol = ContainerRuntime.opencodeVolumeName(threadId);
-        const gitdirVol = ContainerRuntime.gitdirVolumeName(threadId);
+          const opencodeVol = ContainerRuntime.opencodeVolumeName(threadId);
+          const gitdirVol = ContainerRuntime.gitdirVolumeName(threadId);
 
-        // clearHome MUST remove home/claude/codex/opencode volumes and RETAIN gitdir_volume.
-        yield* reconciler.requestRebuild({
-          commandId: cmdRebuild,
-          threadId,
-          clearHome: true,
-        });
-        yield* reconciler.reconcilePending();
-        expect(state.removedVolumes).toContain(opencodeVol);
-        expect(state.removedVolumes).not.toContain(gitdirVol);
+          // clearHome MUST remove home/claude/codex/opencode volumes and RETAIN gitdir_volume.
+          const settled = yield* Deferred.make<void>();
+          state.onOperationSettled = (op) => {
+            if (op === cmdRebuild) {
+              Deferred.doneUnsafe(settled, Exit.void);
+            }
+          };
+          yield* reconciler.requestRebuild({
+            commandId: cmdRebuild,
+            threadId,
+            clearHome: true,
+          });
+          yield* Deferred.await(settled);
+          expect(state.removedVolumes).toContain(opencodeVol);
+          expect(state.removedVolumes).not.toContain(gitdirVol);
 
-        // Delete MUST purge opencode_volume alongside home/claude/codex/gitdir volumes.
-        state.removedVolumes.length = 0;
-        yield* reconciler.deleteThread(threadId, { force: true });
-        expect(state.removedVolumes).toContain(opencodeVol);
-        expect(state.removedVolumes).toContain(gitdirVol);
-      }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
+          // Delete MUST purge opencode_volume alongside home/claude/codex/gitdir volumes.
+          state.removedVolumes.length = 0;
+          yield* reconciler.deleteThread(threadId, { force: true });
+          expect(state.removedVolumes).toContain(opencodeVol);
+          expect(state.removedVolumes).toContain(gitdirVol);
+        }),
+      ).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
     },
   );
 });

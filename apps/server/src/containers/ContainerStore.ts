@@ -723,11 +723,12 @@ const make = Effect.gen(function* () {
       SELECT *
       FROM thread_containers
       WHERE execution_target = 'container'
-        AND engine_id IS NOT NULL
         AND actual_state != 'deleted'
     `.pipe(Effect.orDie);
     const missing: Array<ContainerRuntimeResourceRow> = [];
+    const seenKeys = new Set<string>();
     const nowIso = DateTime.formatIso(yield* DateTime.now);
+    let missingEngineIdCount = 0;
     const enqueue = (
       engineId: string,
       kind: ContainerRuntimeResourceKind,
@@ -737,10 +738,13 @@ const make = Effect.gen(function* () {
       dockerId: string | null,
     ) => {
       if (name === undefined || name === null || name.length === 0) return;
+      const dedupeKey = `${engineId}\u0000${kind}\u0000${name}`;
+      if (seenKeys.has(dedupeKey)) return;
       const mirror = mirrorForEngine(engineId);
       const key = resourceKey(kind, name);
       const existing = mirror.byKey.get(key);
-      if (existing !== undefined && (dockerId === null || existing.dockerId === dockerId)) return;
+      if (existing !== undefined && (dockerId === null || existing.dockerId !== null)) return;
+      seenKeys.add(dedupeKey);
       missing.push({
         engineId,
         kind,
@@ -754,7 +758,12 @@ const make = Effect.gen(function* () {
 
     for (const row of rows) {
       const engineId = row.engine_id;
-      if (engineId === null || engineId.length === 0) continue;
+      if (engineId === null || engineId.length === 0) {
+        if (row.container_id !== null || row.home_volume !== null || row.gitdir_volume !== null) {
+          missingEngineIdCount += 1;
+        }
+        continue;
+      }
       const threadId = row.thread_id as ThreadId;
       if (row.container_id !== null) {
         const containerName = `noli-thread-${containerThreadSlug(threadId)}-g${row.generation}`;
@@ -819,6 +828,12 @@ const make = Effect.gen(function* () {
       enqueue(engineId, "volume", row.tools_volume, "tools-volume", null, row.tools_volume);
     }
 
+    if (missingEngineIdCount > 0) {
+      yield* Effect.logWarning(
+        "Skipped runtime-resource backfill for legacy container rows missing engine_id.",
+        { count: missingEngineIdCount },
+      );
+    }
     if (missing.length === 0) return 0;
     const touchedEngines = new Set<string>();
     yield* sql

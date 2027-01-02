@@ -15,7 +15,7 @@ import {
   isContainerWorkspaceRef,
   parseContainerWorkspaceRef,
 } from "./confinedWorktreeRegistry.ts";
-import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
+import { isInsideConfinedWorktreeAsync } from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 
 export {
@@ -57,10 +57,18 @@ export type ResolvedThreadWorkspace =
       readonly generation: number;
     };
 
+export interface ResolveThreadInput {
+  readonly threadId: ThreadId;
+  /** Caller-supplied in-memory snapshot for uncommitted threads (e.g. during thread.create / delegate_task). */
+  readonly initialThread?: ThreadTargetSnapshot | undefined;
+}
+
 export interface ResolveThreadWorkspaceInput {
   readonly threadId: ThreadId;
   readonly expectedGeneration?: number | undefined;
   readonly allowPending?: boolean | undefined;
+  /** Caller-supplied in-memory snapshot for uncommitted threads; ancestors still resolve from store. */
+  readonly initialThread?: ThreadTargetSnapshot | undefined;
 }
 
 export type ContainerTargetUnknownReason =
@@ -128,7 +136,9 @@ export class ContainerTarget extends Context.Service<
      * Authoritative target resolver replacing `isConfinedThread`.
      * Follows native subagent lineage to the owning thread and returns `"host" | "container" | "unknown"`.
      */
-    readonly resolveThread: (threadId: ThreadId) => Effect.Effect<ResolvedContainerTarget>;
+    readonly resolveThread: (
+      input: ThreadId | ResolveThreadInput,
+    ) => Effect.Effect<ResolvedContainerTarget>;
     /**
      * Gate W1 authoritative workspace resolver. Owns the ONLY permitted Host fallback from a
      * thread worktree to its project root, exclusively inside the confirmed Host branch.
@@ -142,7 +152,7 @@ export class ContainerTarget extends Context.Service<
      * host purpose and check only whether `folderPath` lies inside a confined worktree.
      */
     readonly resolveHostPurpose: (input: {
-      readonly purpose: "title" | "branch_name" | "probe" | "project_root";
+      readonly purpose: "title" | "branch_name" | "probe" | "project_root" | "terminal_setup";
       readonly folderPath: string;
     }) => Effect.Effect<ResolvedContainerTarget>;
   }
@@ -163,20 +173,30 @@ export const makeFromLookup = (
   store: Pick<ContainerStore.ContainerStore["Service"], "get">,
   readProjectRoot?: (projectId: ProjectId) => Effect.Effect<ProjectRootLookupResult>,
 ): ContainerTarget["Service"] => {
-  const resolveOwnerThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const resolveOwnerThread = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    initialThread?: ThreadTargetSnapshot,
+  ) {
     let currentId = threadId;
     const visited = new Set<string>();
+    let requested: ThreadTargetSnapshot | undefined;
     for (let hop = 0; hop < MAX_LINEAGE_HOPS; hop += 1) {
       if (visited.has(currentId)) {
         return { kind: "unknown" as const, reason: "inconsistent" as const };
       }
       visited.add(currentId);
-      const lookedUp = yield* readThread(currentId);
+      const lookedUp: ThreadTargetLookupResult =
+        hop === 0 && initialThread !== undefined && initialThread.id === currentId
+          ? { kind: "found", thread: initialThread }
+          : yield* readThread(currentId);
       if (lookedUp.kind === "read_failed") {
         return { kind: "unknown" as const, reason: "read_failed" as const };
       }
       if (lookedUp.kind === "missing") {
         return { kind: "unknown" as const, reason: "thread_missing" as const };
+      }
+      if (hop === 0) {
+        requested = lookedUp.thread;
       }
       if (
         lookedUp.thread.lineage.relationshipToParent === "subagent" &&
@@ -185,20 +205,31 @@ export const makeFromLookup = (
         currentId = lookedUp.thread.lineage.parentThreadId;
         continue;
       }
-      return { kind: "found" as const, thread: lookedUp.thread };
+      return {
+        kind: "found" as const,
+        requested: requested ?? lookedUp.thread,
+        owner: lookedUp.thread,
+      };
     }
     return { kind: "unknown" as const, reason: "inconsistent" as const };
   });
 
-  const resolveThread = Effect.fn("ContainerTarget.resolveThread")(function* (threadId: ThreadId) {
-    const owner = yield* resolveOwnerThread(threadId);
-    if (owner.kind === "unknown") {
-      return { target: "unknown", reason: owner.reason } satisfies ResolvedContainerTarget;
+  const resolveThread = Effect.fn("ContainerTarget.resolveThread")(function* (
+    rawInput: ThreadId | ResolveThreadInput,
+  ) {
+    const threadId = typeof rawInput === "string" ? rawInput : rawInput.threadId;
+    const initialThread = typeof rawInput === "string" ? undefined : rawInput.initialThread;
+    const resolvedLineage = yield* resolveOwnerThread(threadId, initialThread);
+    if (resolvedLineage.kind === "unknown") {
+      return {
+        target: "unknown",
+        reason: resolvedLineage.reason,
+      } satisfies ResolvedContainerTarget;
     }
-    const record = yield* store.get(owner.thread.id);
+    const record = yield* store.get(resolvedLineage.owner.id);
     return resolveTargetFromState({
-      ownerThreadId: owner.thread.id,
-      executionTarget: owner.thread.executionTarget,
+      ownerThreadId: resolvedLineage.owner.id,
+      executionTarget: resolvedLineage.owner.executionTarget,
       record,
     });
   });
@@ -208,18 +239,19 @@ export const makeFromLookup = (
   ) {
     const input: ResolveThreadWorkspaceInput =
       typeof rawInput === "string" ? { threadId: rawInput } : rawInput;
-    const owner = yield* resolveOwnerThread(input.threadId);
-    if (owner.kind === "unknown") {
+    const resolvedLineage = yield* resolveOwnerThread(input.threadId, input.initialThread);
+    if (resolvedLineage.kind === "unknown") {
       return yield* new ThreadWorkspaceResolutionError({
         threadId: input.threadId,
         reason: "workspace_unavailable",
-        detail: `Cannot resolve workspace for thread ${input.threadId}: ${owner.reason}.`,
+        detail: `Cannot resolve workspace for thread ${input.threadId}: ${resolvedLineage.reason}.`,
       });
     }
-    const record = yield* store.get(owner.thread.id);
+    const { requested, owner } = resolvedLineage;
+    const record = yield* store.get(owner.id);
     const resolved = resolveTargetFromState({
-      ownerThreadId: owner.thread.id,
-      executionTarget: owner.thread.executionTarget,
+      ownerThreadId: owner.id,
+      executionTarget: owner.executionTarget,
       record,
     });
     if (resolved.target === "unknown") {
@@ -232,7 +264,8 @@ export const makeFromLookup = (
     if (resolved.target === "container") {
       const containerRecord = resolved.record;
       if (
-        owner.thread.deletedAt != null ||
+        owner.deletedAt != null ||
+        requested.deletedAt != null ||
         containerRecord.desiredState === "deleted" ||
         containerRecord.actualState === "deleted" ||
         containerRecord.deleteBlockedReason !== null
@@ -253,13 +286,16 @@ export const makeFromLookup = (
           detail: `Container workspace for thread ${resolved.ownerThreadId} expected generation ${input.expectedGeneration}, found ${containerRecord.generation}.`,
         });
       }
-      if (
+      const isPendingBind =
         containerRecord.workspaceMode === "bind_worktree" &&
         containerRecord.worktreePath === null &&
         containerRecord.containerId === null &&
-        containerRecord.actualState === "absent" &&
-        input.allowPending !== true
-      ) {
+        (containerRecord.actualState === "absent" || containerRecord.actualState === "creating");
+      const isPendingVolume =
+        containerRecord.workspaceMode === "volume" &&
+        containerRecord.containerId === null &&
+        (containerRecord.actualState === "absent" || containerRecord.actualState === "creating");
+      if ((isPendingBind || isPendingVolume) && input.allowPending !== true) {
         return yield* new ThreadWorkspaceResolutionError({
           threadId: input.threadId,
           reason: "workspace_pending",
@@ -273,58 +309,62 @@ export const makeFromLookup = (
       } satisfies ResolvedThreadWorkspace;
     }
 
-    // Confirmed Host branch: the ONLY permitted fallback from thread worktree to project root.
-    if (owner.thread.deletedAt != null) {
+    // Confirmed Host branch: resolves the REQUESTED thread's own checkout (preserving isolated
+    // Host subagent worktrees) and owns the sole fallback from null worktree to project root.
+    if (requested.deletedAt != null) {
       return yield* new ThreadWorkspaceResolutionError({
         threadId: input.threadId,
         reason: "workspace_closed",
-        detail: `Host workspace for thread ${owner.thread.id} is closed.`,
+        detail: `Host workspace for thread ${requested.id} is closed.`,
       });
     }
-    if (owner.thread.worktreePath != null) {
-      if (isInsideConfinedWorktree(owner.thread.worktreePath)) {
+    if (requested.worktreePath != null) {
+      if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(requested.worktreePath!))) {
         return yield* new ThreadWorkspaceResolutionError({
           threadId: input.threadId,
           reason: "workspace_unavailable",
-          detail: `Host thread ${owner.thread.id} points inside a confined container worktree.`,
+          detail: `Host thread ${requested.id} points inside a confined container worktree.`,
         });
       }
-      return { kind: "host", path: owner.thread.worktreePath } satisfies ResolvedThreadWorkspace;
+      return { kind: "host", path: requested.worktreePath } satisfies ResolvedThreadWorkspace;
     }
-    if (owner.thread.projectId === undefined || readProjectRoot === undefined) {
+    if (requested.projectId === undefined || readProjectRoot === undefined) {
       return yield* new ThreadWorkspaceResolutionError({
         threadId: input.threadId,
         reason: "workspace_unavailable",
-        detail: `Host thread ${owner.thread.id} has no worktreePath and project root lookup is unavailable.`,
+        detail: `Host thread ${requested.id} has no worktreePath and project root lookup is unavailable.`,
       });
     }
-    const project = yield* readProjectRoot(owner.thread.projectId);
+    const project = yield* readProjectRoot(requested.projectId);
     if (project.kind !== "found") {
       return yield* new ThreadWorkspaceResolutionError({
         threadId: input.threadId,
         reason: "workspace_unavailable",
-        detail: `Host thread ${owner.thread.id} project root could not be resolved (${project.kind}).`,
+        detail: `Host thread ${requested.id} project root could not be resolved (${project.kind}).`,
       });
     }
-    if (isInsideConfinedWorktree(project.workspaceRoot)) {
+    if (yield* Effect.promise(() => isInsideConfinedWorktreeAsync(project.workspaceRoot))) {
       return yield* new ThreadWorkspaceResolutionError({
         threadId: input.threadId,
         reason: "workspace_unavailable",
-        detail: `Host thread ${owner.thread.id} project root lies inside a confined container worktree.`,
+        detail: `Host thread ${requested.id} project root lies inside a confined container worktree.`,
       });
     }
     return { kind: "host", path: project.workspaceRoot } satisfies ResolvedThreadWorkspace;
   });
 
-  const resolveHostPurpose = (input: {
-    readonly purpose: "title" | "branch_name" | "probe" | "project_root";
+  const resolveHostPurpose = Effect.fn("ContainerTarget.resolveHostPurpose")(function* (input: {
+    readonly purpose: "title" | "branch_name" | "probe" | "project_root" | "terminal_setup";
     readonly folderPath: string;
-  }): Effect.Effect<ResolvedContainerTarget> =>
-    Effect.sync(() =>
-      isContainerWorkspaceRef(input.folderPath) || isInsideConfinedWorktree(input.folderPath)
-        ? ({ target: "unknown", reason: "inconsistent" } satisfies ResolvedContainerTarget)
-        : ({ target: "host" } satisfies ResolvedContainerTarget),
-    );
+  }): Effect.fn.Return<ResolvedContainerTarget> {
+    if (isContainerWorkspaceRef(input.folderPath)) {
+      return { target: "unknown", reason: "inconsistent" } satisfies ResolvedContainerTarget;
+    }
+    const confined = yield* Effect.promise(() => isInsideConfinedWorktreeAsync(input.folderPath));
+    return confined
+      ? ({ target: "unknown", reason: "inconsistent" } satisfies ResolvedContainerTarget)
+      : ({ target: "host" } satisfies ResolvedContainerTarget);
+  });
 
   return ContainerTarget.of({
     resolveThread,
