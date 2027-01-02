@@ -696,6 +696,7 @@ const make = Effect.gen(function* () {
           if (event.ok === false) return;
           if (event.generation !== undefined && event.generation !== generation) return;
           const isDbReconciledSnapshot = event.type === "snapshot" && needsDbReconcileOnSnapshot;
+          let persistedCounts: Map<string, number> | null = null;
           if (isDbReconciledSnapshot) {
             needsDbReconcileOnSnapshot = false;
             const persisted = yield* store
@@ -703,20 +704,22 @@ const make = Effect.gen(function* () {
               .pipe(
                 Effect.orElseSucceed(() => ({ rows: [], total: 0, overflow: 0, nextCursor: null })),
               );
+            persistedCounts = new Map<string, number>();
             for (const row of persisted.rows) {
               const key = `${row.host.toLowerCase()}:${row.port}:${row.reason || "policy_denied"}`;
-              hw.counts.set(key, Math.max(hw.counts.get(key) ?? 0, row.count));
+              persistedCounts.set(key, Math.max(persistedCounts.get(key) ?? 0, row.count));
             }
             hw.overflow = Math.max(hw.overflow, persisted.overflow);
           }
 
+          const nextSnapshotCounts = isDbReconciledSnapshot ? new Map<string, number>() : null;
           const deltas: Array<ContainerStore.ContainerBlockedHitInput> = [];
           for (const entry of event.entries ?? []) {
             const host = entry.host.trim().toLowerCase();
             if (host.length === 0) continue;
             const reason = entry.reason || "policy_denied";
             const key = `${host}:${entry.port}:${reason}`;
-            const prev = hw.counts.get(key);
+            const prev = isDbReconciledSnapshot ? persistedCounts?.get(key) : hw.counts.get(key);
             // On a DB-reconciled re-attach snapshot, persisted counts span prior generations, so
             // entry.count < prev is NOT an eviction reset. For live updates, a drop means eviction.
             const delta = isDbReconciledSnapshot
@@ -730,7 +733,11 @@ const make = Effect.gen(function* () {
                   : entry.count < prev
                     ? entry.count
                     : 0;
-            hw.counts.set(key, entry.count);
+            if (nextSnapshotCounts !== null) {
+              nextSnapshotCounts.set(key, entry.count);
+            } else {
+              hw.counts.set(key, entry.count);
+            }
             if (delta <= 0) continue;
             deltas.push({
               host,
@@ -739,6 +746,14 @@ const make = Effect.gen(function* () {
               countDelta: delta,
               lastSeenAt: entry.last_at || (yield* nowIso),
             });
+          }
+          if (nextSnapshotCounts !== null) {
+            // Retain only current-generation broker entries so prior-generation DB rows absent
+            // from the snapshot cannot suppress future live hits.
+            hw.counts.clear();
+            for (const [key, count] of nextSnapshotCounts) {
+              hw.counts.set(key, count);
+            }
           }
           const nextOverflow = event.overflow ?? 0;
           const overflowDelta = isDbReconciledSnapshot
@@ -1132,6 +1147,7 @@ const make = Effect.gen(function* () {
 
     // Never tear down a running container mid-turn for non-forced config/overlay/tools drift;
     // mark pendingRestart and reuse the running container until idle (folder revocations pass forceRecreate=true).
+    let driftSuppressedForActiveThread = false;
     if (
       mustRecreate &&
       !forceRecreate &&
@@ -1143,6 +1159,7 @@ const make = Effect.gen(function* () {
       pendingRestartByThread.add(record.threadId);
       yield* publishThreadUpdate(record.threadId, { type: "update", pendingRestart: true });
       mustRecreate = false;
+      driftSuppressedForActiveThread = true;
     }
 
     if (!mustRecreate && record.actualState === "running" && record.containerId !== null) {
@@ -1191,6 +1208,12 @@ const make = Effect.gen(function* () {
           record.engineId,
           reused,
         );
+      }
+      // No live container left to protect: restore mustRecreate so we never stamp the new
+      // configDigest onto a stale stopped container.
+      if (driftSuppressedForActiveThread) {
+        mustRecreate = true;
+        pendingRestartByThread.delete(record.threadId);
       }
     }
 
@@ -1403,13 +1426,14 @@ const make = Effect.gen(function* () {
     yield* store.updateState(record.threadId, {
       containerId,
       generation,
-      configDigest: desiredConfigDigest,
+      configDigest: createdFreshContainer ? desiredConfigDigest : record.configDigest,
       actualState: "running",
       taintReason: null,
       lastError: null,
       updatedAt: yield* nowIso,
     });
-    yield* startBlockedWatcher(record.threadId, generation, !createdFreshContainer);
+    // Both fresh containers and stop->start existing containers open a fresh broker attachment.
+    yield* startBlockedWatcher(record.threadId, generation, false);
     const updated = (yield* store.get(record.threadId)) ?? current;
     yield* publishThreadUpdate(record.threadId, {
       type: "update",

@@ -108,6 +108,7 @@ interface HarnessState {
       }) => Stream.Stream<ContainerBroker.BrokerBlockedWatchFrame, ContainerOperationError>)
     | null;
   attachTaint: "port_squat" | null;
+  failNextAttachCount: number;
   unimportedCommits: number;
   postImportRemainingCommits: number;
   countFails: boolean;
@@ -156,6 +157,7 @@ const makeHarness = <TExtra = never>(options?: {
     validateFolderOverride: null,
     blockedWatchStreamFactory: null,
     attachTaint: null,
+    failNextAttachCount: 0,
     unimportedCommits: 0,
     postImportRemainingCommits: 0,
     countFails: false,
@@ -907,6 +909,14 @@ const makeHarness = <TExtra = never>(options?: {
               tainted: true,
               taintReason: state.attachTaint,
               error: "port 18080 already in use",
+            };
+          }
+          if (state.failNextAttachCount > 0 && !input.threadId.endsWith(":git-inspect")) {
+            state.failNextAttachCount -= 1;
+            return {
+              ok: false,
+              tainted: false,
+              error: "container is not running",
             };
           }
           return {
@@ -3257,6 +3267,17 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             if (Option.isSome(firstEvent) && firstEvent.value.type === "snapshot") {
               expect(firstEvent.value.snapshot.pendingRestart).toBe(true);
             }
+
+            // If reuse attach fails (e.g. Docker restarted and stopped the container), suppressed
+            // drift must recreate instead of starting the stale container with the new configDigest.
+            state.failNextAttachCount = 1;
+            yield* reconciler.ensureRunning(threadId);
+            expect(state.createCalls).toBe(2);
+            const afterRecreate = yield* Stream.runHead(reconciler.subscribeState(threadId));
+            expect(Option.isSome(afterRecreate)).toBe(true);
+            if (Option.isSome(afterRecreate) && afterRecreate.value.type === "snapshot") {
+              expect(afterRecreate.value.snapshot.pendingRestart).toBe(false);
+            }
           } finally {
             unregisterActiveContainerTerminal(threadId);
           }
@@ -3347,6 +3368,14 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           count: 7,
           lastSeenAt: "2026-12-01T00:00:00.000Z",
         });
+        state.blockedHits.set(`${threadId}|prior-only.example|443|host_not_allowed`, {
+          threadId,
+          host: "prior-only.example",
+          port: 443,
+          reason: "host_not_allowed",
+          count: 4,
+          lastSeenAt: "2026-12-01T00:00:00.000Z",
+        });
         state.blockedOverflowByThread.set(threadId, 3);
 
         const streamDrained = yield* Deferred.make<void>();
@@ -3396,13 +3425,20 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             ],
             overflow: 1,
           },
-          // Live eviction reset: evil drops 5->1 (+1 => 6), overflow rises 1->2 (+1 => 4).
+          // Live eviction reset: evil drops 5->1 (+1 => 6), prior-only reappears 0->1 (+1 => 5), overflow rises 1->2 (+1 => 4).
           {
             type: "update",
             generation: seededRunning.generation,
             entries: [
               {
                 host: "evil.example",
+                port: 443,
+                reason: "host_not_allowed",
+                count: 1,
+                last_at: "2026-12-01T00:02:00.000Z",
+              },
+              {
+                host: "prior-only.example",
                 port: 443,
                 reason: "host_not_allowed",
                 count: 1,
@@ -3433,6 +3469,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const byHost = new Map(page.entries.map((entry) => [entry.hostPort, entry.count]));
           expect(byHost.get("evil.example:443")).toBe(6);
           expect(byHost.get("legacy.example:443")).toBe(9);
+          expect(byHost.get("prior-only.example:443")).toBe(5);
           expect(state.blockedOverflowByThread.get(threadId)).toBe(4);
         }).pipe(Effect.provide(layer));
       }),

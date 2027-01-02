@@ -656,77 +656,75 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
       }).pipe(Effect.scoped),
   );
 
-  it.effect(
-    "does not duplicate mirrored transcript lines across server restarts and rotates file on inode reset",
-    () =>
-      Effect.gen(function* () {
-        const tmp = NodeFS.mkdtempSync("/tmp/noli-tr-");
-        const threadId = ThreadId.make("t-tr-restart");
-        const homeRel = ".claude/projects/demo/session.jsonl";
-        const content = Buffer.from('{"line":1}\n{"line":2}\n', "utf8");
-        try {
-          const mockPathsLayer = Layer.succeed(
-            ContainerPaths.ContainerPaths,
-            ContainerPaths.ContainerPaths.of({
-              stateDir: tmp,
-              controlSocketPath: NodePath.join(tmp, "b.sock"),
-              ingressSocketPath: NodePath.join(tmp, "i.sock"),
-              caRootDir: NodePath.join(tmp, "ca"),
-              gitPointersDir: NodePath.join(tmp, "gp"),
-              identitiesDir: NodePath.join(tmp, "id"),
-              caDirFor: (id) => NodePath.join(tmp, "ca", id),
-              gitPointerPathFor: (id) => NodePath.join(tmp, "gp", `${id}.gitfile`),
-              passwdPathFor: (id) => NodePath.join(tmp, "id", `${id}.passwd`),
-              groupPathFor: (id) => NodePath.join(tmp, "id", `${id}.group`),
-            }),
-          );
-          const mockFilesLayer = Layer.succeed(ContainerFiles.ContainerFiles, {
-            workspace: {} as never,
-            taskOutput: {} as never,
-            attachments: {} as never,
-            transcripts: {
-              readChunk: () => Effect.die("unused"),
-              tailStream: () => Stream.empty,
-              tailOneShot: (req) => {
-                const start = req.offset ?? 0;
-                const slice = content.subarray(start);
-                return Effect.succeed({
-                  ok: true,
-                  event: "chunk" as const,
-                  data_base64: slice.toString("base64"),
-                  bytes_read: slice.length,
-                  offset: start,
-                  next_offset: content.length,
-                  size: content.length,
-                  eof: true,
-                  ino: 42,
-                });
-              },
+  it.effect("does not duplicate mirrored transcript lines across server restarts", () =>
+    Effect.gen(function* () {
+      const tmp = NodeFS.mkdtempSync("/tmp/noli-tr-");
+      const threadId = ThreadId.make("t-tr-restart");
+      const homeRel = ".claude/projects/demo/session.jsonl";
+      const content = Buffer.from('{"line":1}\n{"line":2}\n', "utf8");
+      try {
+        const mockPathsLayer = Layer.succeed(
+          ContainerPaths.ContainerPaths,
+          ContainerPaths.ContainerPaths.of({
+            stateDir: tmp,
+            controlSocketPath: NodePath.join(tmp, "b.sock"),
+            ingressSocketPath: NodePath.join(tmp, "i.sock"),
+            caRootDir: NodePath.join(tmp, "ca"),
+            gitPointersDir: NodePath.join(tmp, "gp"),
+            identitiesDir: NodePath.join(tmp, "id"),
+            caDirFor: (id) => NodePath.join(tmp, "ca", id),
+            gitPointerPathFor: (id) => NodePath.join(tmp, "gp", `${id}.gitfile`),
+            passwdPathFor: (id) => NodePath.join(tmp, "id", `${id}.passwd`),
+            groupPathFor: (id) => NodePath.join(tmp, "id", `${id}.group`),
+          }),
+        );
+        const mockFilesLayer = Layer.succeed(ContainerFiles.ContainerFiles, {
+          workspace: {} as never,
+          taskOutput: {} as never,
+          attachments: {} as never,
+          transcripts: {
+            readChunk: () => Effect.die("unused"),
+            tailStream: () => Stream.empty,
+            tailOneShot: (req) => {
+              const start = req.offset ?? 0;
+              const slice = content.subarray(start);
+              return Effect.succeed({
+                ok: true,
+                event: "chunk" as const,
+                data_base64: slice.toString("base64"),
+                bytes_read: slice.length,
+                offset: start,
+                next_offset: content.length,
+                size: content.length,
+                eof: true,
+                ino: 42,
+              });
             },
-          });
-          const makeInstance = () =>
-            ContainerTranscripts.layer.pipe(
-              Layer.provide(Layer.merge(mockPathsLayer, mockFilesLayer)),
-            );
+          },
+        });
+        const makeInstance = () =>
+          ContainerTranscripts.layer.pipe(
+            Layer.provide(Layer.merge(mockPathsLayer, mockFilesLayer)),
+          );
 
-          // First server run writes mirror.
-          const first = yield* Effect.gen(function* () {
-            const tr = yield* ContainerTranscripts.ContainerTranscripts;
-            return yield* tr.syncMirror({ threadId, homeRelativePath: homeRel });
-          }).pipe(Effect.provide(makeInstance()));
-          expect(NodeFS.readFileSync(first.mirrorFilePath, "utf8")).toBe(content.toString("utf8"));
+        // First server run writes mirror.
+        const first = yield* Effect.gen(function* () {
+          const tr = yield* ContainerTranscripts.ContainerTranscripts;
+          return yield* tr.syncMirror({ threadId, homeRelativePath: homeRel });
+        }).pipe(Effect.provide(makeInstance()));
+        expect(NodeFS.readFileSync(first.mirrorFilePath, "utf8")).toBe(content.toString("utf8"));
 
-          // Simulated restart (brand-new ContainerTranscripts instance with empty in-memory cursor map):
-          // must overwrite instead of duplicating lines.
-          const second = yield* Effect.gen(function* () {
-            const tr = yield* ContainerTranscripts.ContainerTranscripts;
-            return yield* tr.syncMirror({ threadId, homeRelativePath: homeRel });
-          }).pipe(Effect.provide(makeInstance()));
-          expect(NodeFS.readFileSync(second.mirrorFilePath, "utf8")).toBe(content.toString("utf8"));
-        } finally {
-          NodeFS.rmSync(tmp, { recursive: true, force: true });
-        }
-      }),
+        // Simulated restart (brand-new ContainerTranscripts instance with empty in-memory cursor map):
+        // must overwrite instead of duplicating lines.
+        const second = yield* Effect.gen(function* () {
+          const tr = yield* ContainerTranscripts.ContainerTranscripts;
+          return yield* tr.syncMirror({ threadId, homeRelativePath: homeRel });
+        }).pipe(Effect.provide(makeInstance()));
+        expect(NodeFS.readFileSync(second.mirrorFilePath, "utf8")).toBe(content.toString("utf8"));
+      } finally {
+        NodeFS.rmSync(tmp, { recursive: true, force: true });
+      }
+    }),
   );
 
   it.effect("cleans up idle pooled ContainerInspector containers without self-interrupting", () =>
@@ -1040,8 +1038,24 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
         } as unknown as ContainerStore.ContainerStore["Service"]);
         const mockRuntimeLayer = Layer.succeed(ContainerRuntime.ContainerRuntime, {} as never);
 
+        const spawnedCommands: Array<ReadonlyArray<string>> = [];
         const mockSpawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, {
-          spawn: () => Effect.die("unexpected host git spawn in mock ContainerGitAuthz test"),
+          spawn: (cmd: { readonly _tag?: string; readonly args?: ReadonlyArray<string> }) => {
+            const args = cmd.args ?? [];
+            spawnedCommands.push(args);
+            if (cmd._tag === "StandardCommand" && args.includes("config")) {
+              return Effect.succeed({
+                pid: 1,
+                stdout: Stream.empty,
+                stderr: Stream.empty,
+                exitCode: Effect.succeed(1),
+                kill: () => Effect.void,
+              });
+            }
+            return Effect.die(
+              `unexpected host git spawn in mock ContainerGitAuthz test: ${args.join(" ")}`,
+            );
+          },
         } as unknown as ChildProcessSpawner.ChildProcessSpawner["Service"]);
 
         const authzLayer = ContainerGitAuthz.layer.pipe(
@@ -1101,6 +1115,7 @@ describe("ConfinedFileSystem backstop, ContainerFiles capabilities, PTY & Approv
           expect(emptyPost.denyStatus).toBe(403);
           expect(emptyPost.denyReason).toContain("1 and 200");
         }).pipe(Effect.provide(authzLayer));
+        expect(spawnedCommands.every((args) => !args.includes("ls-remote"))).toBe(true);
 
         // Pre-push hook check fails closed on non-ENOENT error (e.g. NUL byte / EINVAL) and allows clean ENOENT.
         const missingHook = yield* Effect.promise(() =>

@@ -41,8 +41,10 @@ const isWithinRoot = (candidate: string, root: string, caseInsensitive: boolean)
 
 const MAX_SYMLINK_HOPS = 40;
 
+const PATH_SPLIT_RE = NodePath.sep === "\\" ? /[\\/]+/ : /\/+/;
+
 const hasDotDotSegment = (value: string): boolean =>
-  value.split(/[\\/]/).some((segment) => segment === "..");
+  value.split(PATH_SPLIT_RE).some((segment) => segment === "..");
 
 const splitPathForWalk = (
   rawPath: string,
@@ -52,7 +54,7 @@ const splitPathForWalk = (
     : `${process.cwd()}${NodePath.sep}${rawPath}`;
   const { root } = NodePath.parse(absRaw);
   const rest = absRaw.slice(root.length);
-  const segments = rest.split(/[\\/]+/).filter((seg) => seg.length > 0 && seg !== ".");
+  const segments = rest.split(PATH_SPLIT_RE).filter((seg) => seg.length > 0 && seg !== ".");
   return { root, segments };
 };
 
@@ -95,7 +97,9 @@ export async function resolveNearestRealpathAsync(targetPath: string): Promise<s
               pending.push(parsed.segments[i]!);
             }
           } else {
-            const linkSegs = linkTarget.split(/[\\/]+/).filter((s) => s.length > 0 && s !== ".");
+            const linkSegs = linkTarget
+              .split(PATH_SPLIT_RE)
+              .filter((s) => s.length > 0 && s !== ".");
             for (let i = linkSegs.length - 1; i >= 0; i -= 1) {
               pending.push(linkSegs[i]!);
             }
@@ -145,7 +149,9 @@ export function resolveNearestRealpathSync(targetPath: string): string {
               pending.push(parsed.segments[i]!);
             }
           } else {
-            const linkSegs = linkTarget.split(/[\\/]+/).filter((s) => s.length > 0 && s !== ".");
+            const linkSegs = linkTarget
+              .split(PATH_SPLIT_RE)
+              .filter((s) => s.length > 0 && s !== ".");
             for (let i = linkSegs.length - 1; i >= 0; i -= 1) {
               pending.push(linkSegs[i]!);
             }

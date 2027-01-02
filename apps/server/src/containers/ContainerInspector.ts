@@ -29,7 +29,7 @@ const INSPECT_CONCURRENCY_LIMIT = 6;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
-/** Centralized hardened Git `-c` flags neutralizing repository hooks, fsmonitor, ext-diff, and pager. */
+/** Centralized hardened Git `-c` flags neutralizing repository hooks, fsmonitor, and pager (ext-diff/textconv disabled per command). */
 export const HARDENED_CONTAINER_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
   "-c",
   "safe.directory=/workspace",

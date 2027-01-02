@@ -142,6 +142,37 @@ export const VCS_DRIVER_EXECUTION_CLASSES: Readonly<
   checkpoints: "Special",
 };
 
+const DIFF_HARDENED_SUBCOMMANDS = new Set([
+  "diff",
+  "show",
+  "log",
+  "diff-files",
+  "diff-index",
+  "diff-tree",
+]);
+
+function hardenContainerGitExecuteArgs(
+  args: ReadonlyArray<string>,
+  checked: { readonly subcommand: string; readonly subcommandIndex: number },
+): ReadonlyArray<string> {
+  if (DIFF_HARDENED_SUBCOMMANDS.has(checked.subcommand)) {
+    return [
+      ...args.slice(0, checked.subcommandIndex + 1),
+      "--no-ext-diff",
+      "--no-textconv",
+      ...args.slice(checked.subcommandIndex + 1),
+    ];
+  }
+  if (checked.subcommand === "grep") {
+    return [
+      ...args.slice(0, checked.subcommandIndex + 1),
+      "--no-textconv",
+      ...args.slice(checked.subcommandIndex + 1),
+    ];
+  }
+  return args;
+}
+
 /** Pinned subcommand execution class table for `execute` (Server v2 §6.2). */
 const ALLOWED_EXECUTE_SUBCOMMANDS: ReadonlyMap<string, "W" | "R"> = new Map([
   // Read-only (Class W)
@@ -708,7 +739,7 @@ export function wrapGitVcsDriver(
         threadId: target.threadId,
         projectRootPath: target.record.projectRootPath,
         executionClass: checked.executionClass,
-        args: input.args,
+        args: hardenContainerGitExecuteArgs(input.args, checked),
         env: filterContainerGitEnv(input.env),
         stdin: input.stdin,
         timeoutMs: input.timeoutMs,
@@ -2239,21 +2270,7 @@ export function wrapVcsDriver(
           ];
         }
       }
-      const hardenedArgs =
-        checked.subcommand === "diff" || checked.subcommand === "show"
-          ? [
-              ...input.args.slice(0, checked.subcommandIndex + 1),
-              "--no-ext-diff",
-              "--no-textconv",
-              ...input.args.slice(checked.subcommandIndex + 1),
-            ]
-          : checked.subcommand === "grep"
-            ? [
-                ...input.args.slice(0, checked.subcommandIndex + 1),
-                "--no-textconv",
-                ...input.args.slice(checked.subcommandIndex + 1),
-              ]
-            : input.args;
+      const hardenedArgs = hardenContainerGitExecuteArgs(input.args, checked);
       const res = yield* deps.inspector
         .execCommand({
           threadId: t.threadId,
