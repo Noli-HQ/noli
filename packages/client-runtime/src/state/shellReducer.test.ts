@@ -121,6 +121,61 @@ describe("applyShellStreamEvent", () => {
     expect(next.threads[0]?.title).toBe("Newest title");
     expect(next.projects[0]?.repositoryIdentity).toEqual(repositoryIdentity);
   });
+
+  it("merges live containerStatus enrichment without advancing snapshotSequence or dropping subsequent unrelated events", () => {
+    const otherThread = {
+      ...v2ThreadShell,
+      id: ThreadId.make("thread-unrelated"),
+      title: "Unrelated",
+    };
+    const previous = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 10,
+      threads: [
+        {
+          ...v2ThreadShell,
+          containerStatus: {
+            actualState: "running" as const,
+            engineIssue: null,
+            taintReason: null,
+          },
+        },
+        otherThread,
+      ],
+    };
+    const nextStatus = {
+      actualState: "needs_rebuild" as const,
+      engineIssue: null,
+      taintReason: "bridge_error" as const,
+    };
+    const afterEnrichment = mergeShellSnapshotProjects(
+      previous,
+      {
+        ...v2ShellSnapshot,
+        snapshotSequence: 0,
+        projects: [],
+        threads: [{ ...v2ThreadShell, title: "Stale title", containerStatus: nextStatus }],
+        archivedThreads: [],
+      },
+      { resolvedRepositoryIdentityRoots: [] },
+    );
+
+    expect(afterEnrichment.snapshotSequence).toBe(10);
+    expect(afterEnrichment.threads[0]?.containerStatus).toEqual(nextStatus);
+    expect(afterEnrichment.threads[0]?.title).toBe(v2ThreadShell.title);
+    expect(afterEnrichment.threads[1]).toBe(otherThread);
+
+    // A subsequent orchestration event at sequence 11 on an unrelated thread is never dropped.
+    const afterUnrelated = applyShellStreamEvent(afterEnrichment, {
+      kind: "thread.updated",
+      sequence: 11,
+      location: "active",
+      thread: { ...otherThread, title: "Updated unrelated" },
+    });
+    expect(afterUnrelated.snapshotSequence).toBe(11);
+    expect(afterUnrelated.threads[0]?.containerStatus).toEqual(nextStatus);
+    expect(afterUnrelated.threads[1]?.title).toBe("Updated unrelated");
+  });
 });
 
 describe("reuseUnchangedThreadShells", () => {

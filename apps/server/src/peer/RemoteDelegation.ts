@@ -9,6 +9,7 @@ import {
   type ThreadId,
 } from "@noli/contracts/baseSchemas";
 import { canonicalJsonDigest } from "@noli/contracts/canonicalDigest";
+import type { ContainerConfinement, ExecutionTarget } from "@noli/contracts/containers";
 import type {
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
@@ -202,6 +203,13 @@ const make = Effect.gen(function* () {
     requested: ProjectId | undefined,
   ) {
     if (requested !== undefined) return requested;
+    if (scope.confinement === "container") {
+      return yield* new OrchestratorMcpFailure({
+        code: "target_required",
+        message:
+          "Pass target.projectId explicitly when delegating from a confined container thread.",
+      });
+    }
     const here = yield* projects.getById(parentProjectId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),
@@ -312,6 +320,14 @@ const make = Effect.gen(function* () {
         });
       }
       const parentNodeId = parentRun.rootNodeId;
+      const effectiveConfinement: ContainerConfinement | undefined =
+        scope.confinement === "container" || parent.thread.executionTarget === "container"
+          ? "container"
+          : undefined;
+      const callScope: ThreadScope =
+        effectiveConfinement === undefined
+          ? scope
+          : { ...scope, confinement: effectiveConfinement };
       const { target } = input;
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
@@ -319,7 +335,7 @@ const make = Effect.gen(function* () {
       const instanceId =
         target.driverKind === undefined
           ? (target.providerInstanceId ?? inherited.instanceId)
-          : yield* resolveRemoteInstance(scope, target.environmentId, {
+          : yield* resolveRemoteInstance(callScope, target.environmentId, {
               driverKind: target.driverKind,
               providerInstanceId: target.providerInstanceId,
               inheritedInstanceId: inherited.instanceId,
@@ -368,7 +384,7 @@ const make = Effect.gen(function* () {
           ? undefined
           : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       const projectId = yield* resolveRemoteProject(
-        scope,
+        callScope,
         target.environmentId,
         parent.thread.projectId,
         target.projectId,
@@ -380,16 +396,17 @@ const make = Effect.gen(function* () {
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
       const launched = yield* forwarding
-        .call(scope, ProjectToolkit.tools.noli_thread_launch, target.environmentId, {
+        .call(callScope, ProjectToolkit.tools.noli_thread_launch, target.environmentId, {
           projectId,
           title,
           modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
           // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
-          // Shared is explicit so the peer's own new-thread default (possibly worktree) does not apply.
+          // Confined delegations always allocate an isolated worktree/container workspace (§7.6).
+          // Shared is explicit for unconfined tasks so the peer's own new-thread default does not apply.
           workspaceStrategy:
-            input.isolation === "worktree"
+            effectiveConfinement === "container" || input.isolation === "worktree"
               ? { type: "worktree" as const, startFromOrigin: true }
               : { type: "root" as const },
           message: task,
@@ -463,9 +480,17 @@ const make = Effect.gen(function* () {
           // A crash between the launch and this record still leaves it running there
           // until a retry with the same clientRequestId records it.
           Effect.tapError(() =>
-            stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop").pipe(
-              Effect.ignoreCause({ log: true }),
-            ),
+            stopThere(
+              followScope(
+                {
+                  ...scope.thread,
+                  executionTarget: effectiveConfinement ?? parent.thread.executionTarget,
+                },
+                remoteChild,
+              ),
+              remoteChild,
+              "stop",
+            ).pipe(Effect.ignoreCause({ log: true })),
           ),
         );
       const taskEvent = recorded.storedEvents.find(
@@ -625,10 +650,15 @@ const make = Effect.gen(function* () {
   /**
    * How this environment reaches a task's thread there: as the parent
    * thread, under one namespace per parent, so a stop sent again after a
-   * restart or a dropped route is recorded there once.
+   * restart or a dropped route is recorded there once. Preserves monotonic
+   * confinement from persisted parent execution state across restarts (§7.6).
    */
   const followScope = (
-    parent: { readonly threadId: ThreadId; readonly providerInstanceId: ProviderInstanceId },
+    parent: {
+      readonly threadId: ThreadId;
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly executionTarget?: ExecutionTarget | undefined;
+    },
     remote: OrchestrationV2RemoteTaskChild,
   ): ThreadScope => ({
     environmentId: hereId,
@@ -641,6 +671,7 @@ const make = Effect.gen(function* () {
     client: undefined,
     capabilities: new Set(["orchestration"]),
     issuedAt: 0,
+    ...(parent.executionTarget === "container" ? { confinement: "container" as const } : {}),
   });
 
   /**
@@ -957,7 +988,11 @@ const make = Effect.gen(function* () {
     if (task?.remoteChild === undefined) return true;
     const remote = task.remoteChild;
     const scope = followScope(
-      { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId },
+      {
+        threadId: parentThreadId,
+        providerInstanceId: thread.providerInstanceId,
+        executionTarget: thread.executionTarget,
+      },
       remote,
     );
     // Ended here, maybe while this follower backed off from an unreachable
@@ -1094,7 +1129,10 @@ const make = Effect.gen(function* () {
       )) &&
       // A lookup that fails is retried with the wait rather than read as an older peer.
       !(yield* links
-        .resolve(remote.environmentId)
+        .resolve(
+          remote.environmentId,
+          scope.confinement === "container" ? { requireMesh: true } : undefined,
+        )
         .pipe(Effect.map((peer) => peer.capabilities.runScopedThreadWait === true)));
     const resultRun =
       waited.resultRun !== undefined && !sharedThread
@@ -1195,7 +1233,31 @@ const make = Effect.gen(function* () {
         });
       }
       const { reason } = input;
-      const there = followScope(scope.thread, remote);
+      const parentExecutionTarget: ExecutionTarget | undefined =
+        scope.confinement === "container"
+          ? "container"
+          : (yield* threads.getThreadShell(scope.thread.threadId).pipe(
+              Effect.mapError(
+                () =>
+                  // oxlint-disable-next-line noli/require-error-cause -- MCP wire failure with no cause field; fail closed when confinement state cannot be read
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Unable to verify calling thread confinement state.",
+                  }),
+              ),
+              Effect.filterOrFail(
+                (shell) => shell !== null,
+                () =>
+                  new OrchestratorMcpFailure({
+                    code: "thread_not_found",
+                    message: "The calling thread was not found.",
+                  }),
+              ),
+            )).executionTarget;
+      const there = followScope(
+        { ...scope.thread, executionTarget: parentExecutionTarget },
+        remote,
+      );
       // A later cancel stops what started there since; a retry of this one, nothing new.
       const key = `cancel:${encodeURIComponent(scope.requestNamespace)}:${
         input.clientRequestId ?? (yield* random.uuidV4())
@@ -1262,8 +1324,17 @@ const make = Effect.gen(function* () {
     function* (scope: ThreadScope, task: OrchestrationV2Subagent) {
       const remote = task.remoteChild;
       if (remote?.runId === undefined) return null;
+      let parentExecutionTarget: ExecutionTarget | undefined;
+      if (scope.confinement === "container") {
+        parentExecutionTarget = "container";
+      } else {
+        // Fail closed on read error or missing parent shell so a confined thread is never polled unconfined.
+        const shell = yield* threads.getThreadShell(scope.thread.threadId);
+        if (shell === null) return null;
+        parentExecutionTarget = shell.executionTarget;
+      }
       const read = yield* forwarding.readThread(
-        followScope(scope.thread, remote),
+        followScope({ ...scope.thread, executionTarget: parentExecutionTarget }, remote),
         remote.environmentId,
         { threadId: remote.threadId, limit: 1, runLimit: 50 },
       );

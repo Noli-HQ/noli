@@ -13,10 +13,10 @@ import * as Effect from "effect/Effect";
 import type * as DockerEngine from "../docker/DockerEngine.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import type * as ContainerStore from "./ContainerStore.ts";
-import { CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
+import { antigravityVolumeInitLines, CONTAINER_OVERLAY_TARGETS } from "./overlayTargets.ts";
 
-/** Volume layout version tracking separate `.claude`, `.codex`, `opencode` volumes plus `.noli-tmp`. */
-export const CURRENT_VOLUME_LAYOUT = 3;
+/** Volume layout version tracking separate `.claude`, `.codex`, `opencode`, `antigravity` volumes plus `.noli-tmp`. */
+export const CURRENT_VOLUME_LAYOUT = 4;
 
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -65,6 +65,7 @@ export function buildRootVolumeInitScript(input: {
   readonly needsRecursiveChown: boolean;
   readonly hasWorkspaceVolume?: boolean | undefined;
   readonly chownWorkspaceRecursive?: boolean | undefined;
+  readonly hasAntigravityVolume?: boolean | undefined;
 }): string {
   const lines: Array<string> = [
     "set -eu",
@@ -131,6 +132,9 @@ export function buildRootVolumeInitScript(input: {
   lines.push(
     "chmod 0700 /noli/home /noli/home/.noli-tmp /noli/claude-vol /noli/codex-vol /noli/opencode-vol /noli/gitdir",
   );
+  if (input.hasAntigravityVolume === true) {
+    lines.push(...antigravityVolumeInitLines("/noli/antigravity-vol"));
+  }
   return lines.join("\n");
 }
 
@@ -467,6 +471,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
     readonly claudeVolume: string;
     readonly codexVolume: string;
     readonly opencodeVolume: string;
+    readonly antigravityVolume?: string | null | undefined;
     readonly gitdirVolume: string;
     readonly hostObjectsDir: string | null;
     readonly passwdPath: string;
@@ -496,11 +501,14 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
         detail: `Inside Docker workspace for thread ${input.threadId} is not seeded yet; refusing to mount unseeded volumes.`,
       });
     }
+    const hasAntigravityVolume =
+      typeof input.antigravityVolume === "string" && input.antigravityVolume.trim().length > 0;
     const volumeSpecs: ReadonlyArray<readonly [string, string]> = [
       [input.homeVolume, "home"],
       [input.claudeVolume, "claude"],
       [input.codexVolume, "codex"],
       [input.opencodeVolume, "opencode"],
+      ...(hasAntigravityVolume ? [[input.antigravityVolume!, "antigravity"] as const] : []),
       [input.gitdirVolume, "gitdir"],
       ...(isVolumeMode && input.workspaceVolume
         ? [[input.workspaceVolume, "workspace"] as const]
@@ -583,6 +591,7 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
         needsRecursiveChown,
         hasWorkspaceVolume: isVolumeMode,
         chownWorkspaceRecursive: createdWorkspaceFresh,
+        hasAntigravityVolume,
       }),
       capAdd: ["CHOWN", "FOWNER", "DAC_OVERRIDE"],
       mounts: [
@@ -610,6 +619,16 @@ export const prepareThreadVolumes = Effect.fn("ContainerVolumeInit.prepareThread
           Target: "/noli/opencode-vol",
           VolumeOptions: { NoCopy: true },
         },
+        ...(hasAntigravityVolume
+          ? [
+              {
+                Type: "volume",
+                Source: input.antigravityVolume!,
+                Target: "/noli/antigravity-vol",
+                VolumeOptions: { NoCopy: true },
+              },
+            ]
+          : []),
         {
           Type: "volume",
           Source: input.gitdirVolume,

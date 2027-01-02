@@ -32,6 +32,7 @@ import {
   loadSubscriberShellSnapshot,
   omitIdleSubagentShells,
   omitOlderSettledShells,
+  shellStreamItemFromContainerStatusRefresh,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
@@ -1378,6 +1379,63 @@ describe("diffThreadShell and applyShellStreamWireOptions", () => {
             patch: { title: "Leaf progress", updatedAt: at(2_000) },
           },
         ]);
+      }),
+  );
+
+  it.effect(
+    "delivers live containerStatus enrichment refreshes to idle caught-up clients without dropping subsequent unrelated events",
+    () =>
+      Effect.gen(function* () {
+        const containerThread = fullShell("thread-container", {
+          title: "Container thread",
+          updatedAt: at(1_000),
+          executionTarget: "container",
+          containerStatus: {
+            actualState: "running",
+            engineIssue: null,
+            taintReason: null,
+          },
+        });
+        const unrelatedThread = fullShell("thread-other", {
+          title: "Unrelated thread",
+          updatedAt: at(1_000),
+        });
+        const initial: OrchestrationV2ShellStreamItem = {
+          kind: "snapshot",
+          snapshot: {
+            ...emptyShellSnapshot,
+            snapshotSequence: 10,
+            threads: [containerThread, unrelatedThread],
+          },
+        };
+        const containerRefresh = shellStreamItemFromContainerStatusRefresh([
+          {
+            ...containerThread,
+            containerStatus: {
+              actualState: "needs_rebuild",
+              engineIssue: null,
+              taintReason: "bridge_error",
+            },
+          },
+        ]);
+        const nextUnrelatedEvent: OrchestrationV2ShellStreamItem = {
+          kind: "thread.updated",
+          sequence: 11,
+          location: "active",
+          thread: {
+            ...unrelatedThread,
+            title: "Updated after container status",
+            updatedAt: at(2_000),
+          },
+        };
+
+        const items = yield* Stream.make(initial, containerRefresh, nextUnrelatedEvent).pipe(
+          guardShellChains(Effect.succeed(initial.snapshot)),
+          dedupeShellEnrichment,
+          Stream.runCollect,
+        );
+
+        expect(items).toEqual([initial, containerRefresh, nextUnrelatedEvent]);
       }),
   );
 });

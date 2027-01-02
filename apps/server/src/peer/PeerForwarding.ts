@@ -22,7 +22,6 @@ import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
-import { assertPeerSupportsConfinement } from "../containers/ContainerConfinementPolicy.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import {
@@ -176,10 +175,6 @@ const make = Effect.gen(function* () {
     params: unknown,
     questionCursor?: string,
   ) {
-    // Confined calls fail closed on peers that do not advertise container confinement support.
-    if (scope.confinement === "container") {
-      yield* assertPeerSupportsConfinement(scope.confinement, false);
-    }
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
       params,

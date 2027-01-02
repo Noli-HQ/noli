@@ -5,16 +5,20 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
+import { AccountId, type AccountRecord } from "@noli/contracts/accounts";
 import { CheckpointRef, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import {
   ContainerConfinementError,
   ContainerEngineUnavailable,
   ContainerOperationError,
+  DEFAULT_CONTAINER_POLICY,
   type ContainerRecord,
 } from "@noli/contracts/containers";
 import { DockerEngineId } from "@noli/contracts/docker";
+import { computeModelEndpointFingerprint } from "@noli/shared/containerPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -22,6 +26,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -29,7 +34,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
+import * as AccountStore from "../accounts/AccountStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as DockerEngine from "../docker/DockerEngine.ts";
+import * as MeshPaths from "../mesh/MeshPaths.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
@@ -40,7 +48,9 @@ import * as ContainerFiles from "./ContainerFiles.ts";
 import * as ContainerGit from "./ContainerGit.ts";
 import * as ContainerGitAuthz from "./ContainerGitAuthz.ts";
 import * as ContainerGitCredentials from "./ContainerGitCredentials.ts";
+import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerInspector from "./ContainerInspector.ts";
+import * as ContainerModelGateway from "./ContainerModelGateway.ts";
 import * as ContainerOverlays from "./ContainerOverlays.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerPtyAdapter from "./ContainerPtyAdapter.ts";
@@ -1465,30 +1475,97 @@ describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resou
         });
 
         // Revoked grant IDs cannot be resurrected via insertGrant.
-        yield* store.insertGrant({
-          id: "grant-no-resurrect",
-          scope: "thread",
-          threadId,
-          projectId,
-          kind: "site",
-          target: "docs.rs",
-          mode: null,
-          createdAt: now,
-          revokedAt: null,
-        });
+        expect(
+          yield* store.insertGrant({
+            id: "grant-no-resurrect",
+            scope: "thread",
+            threadId,
+            projectId,
+            kind: "site",
+            target: "docs.rs",
+            mode: null,
+            createdAt: now,
+            revokedAt: null,
+          }),
+        ).toEqual({ status: "inserted", id: "grant-no-resurrect" });
         yield* store.revokeGrant("grant-no-resurrect", "2027-01-01T00:01:00.000Z");
-        yield* store.insertGrant({
-          id: "grant-no-resurrect",
-          scope: "thread",
-          threadId,
-          projectId,
-          kind: "site",
-          target: "docs.rs",
-          mode: null,
-          createdAt: now,
-          revokedAt: null,
-        });
+        expect(
+          yield* store.insertGrant({
+            id: "grant-no-resurrect",
+            scope: "thread",
+            threadId,
+            projectId,
+            kind: "site",
+            target: "docs.rs",
+            mode: null,
+            createdAt: now,
+            revokedAt: null,
+          }),
+        ).toEqual({ status: "revoked", id: "grant-no-resurrect" });
         expect(yield* store.listActiveThreadGrants(threadId)).toEqual([]);
+
+        // Conflicting payload for an active grant ID returns conflict and leaves existing untouched.
+        expect(
+          yield* store.insertGrant({
+            id: "grant-immutable",
+            scope: "thread",
+            threadId,
+            projectId,
+            kind: "site",
+            target: "crates.io",
+            mode: null,
+            createdAt: now,
+            revokedAt: null,
+          }),
+        ).toEqual({ status: "inserted", id: "grant-immutable" });
+        expect(
+          yield* store.insertGrant({
+            id: "grant-immutable",
+            scope: "thread",
+            threadId,
+            projectId,
+            kind: "site",
+            target: "evil.example",
+            mode: null,
+            createdAt: now,
+            revokedAt: null,
+          }),
+        ).toEqual({ status: "conflict", id: "grant-immutable" });
+        expect((yield* store.listActiveThreadGrants(threadId)).map((g) => g.target)).toEqual([
+          "crates.io",
+        ]);
+
+        // Duplicate folder insert never downgrades an active "rw" grant to "ro".
+        expect(
+          yield* store.insertGrant({
+            id: "grant-folder-rw",
+            scope: "thread",
+            threadId,
+            projectId,
+            kind: "folder",
+            target: "/srv/shared",
+            mode: "rw",
+            createdAt: now,
+            revokedAt: null,
+          }),
+        ).toEqual({ status: "inserted", id: "grant-folder-rw" });
+        expect(
+          yield* store.insertGrant({
+            id: "grant-folder-ro-dup",
+            scope: "thread",
+            threadId,
+            projectId,
+            kind: "folder",
+            target: "/srv/shared",
+            mode: "ro",
+            createdAt: now,
+            revokedAt: null,
+          }),
+        ).toEqual({ status: "duplicate", id: "grant-folder-rw" });
+        expect(
+          (yield* store.listActiveThreadGrants(threadId)).find((g) => g.id === "grant-folder-rw")
+            ?.mode,
+        ).toBe("rw");
       }).pipe(
         Effect.provide(
           ContainerStore.layer.pipe(
@@ -1496,6 +1573,424 @@ describe("Gate E1: Engine Identity Enforcement, Migration 013 & M1 Runtime Resou
             Layer.provide(NodeServices.layer),
           ),
         ),
+      ),
+  );
+
+  it("validates restricted_env Git allowlist matching container-broker PR #3", () => {
+    const env = ContainerBroker.buildRestrictedGitEnv({
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "user.name",
+      GIT_CONFIG_VALUE_0: "Noli Agent",
+      GIT_CONFIG_KEY_1: "user.email",
+      GIT_CONFIG_VALUE_1: "agent@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_PARAMETERS: "'core.sshCommand=evil'",
+      GIT_CONFIG_GLOBAL: "/tmp/evil.gitconfig",
+      GIT_CONFIG_SYSTEM: "/tmp/evil-sys.gitconfig",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_KEY_2: "orphaned.key",
+      GIT_CONFIG_VALUE_2: "orphaned.val",
+      LD_PRELOAD: "/evil.so",
+      ANTHROPIC_API_KEY: "secret",
+    });
+    expect(env).toContain("GIT_CONFIG_COUNT=2");
+    expect(env).toContain("GIT_CONFIG_KEY_0=user.name");
+    expect(env).toContain("GIT_CONFIG_VALUE_0=Noli Agent");
+    expect(env).toContain("GIT_TERMINAL_PROMPT=0");
+    for (const forbidden of [
+      "GIT_CONFIG_PARAMETERS=",
+      "GIT_CONFIG_GLOBAL=",
+      "GIT_CONFIG_SYSTEM=",
+      "GIT_CONFIG_NOSYSTEM=",
+      "GIT_CONFIG_KEY_2=",
+      "LD_PRELOAD=",
+      "ANTHROPIC_API_KEY=",
+    ]) {
+      expect(env.some((entry) => entry.startsWith(forbidden))).toBe(false);
+    }
+
+    // Non-"0" GIT_TERMINAL_PROMPT, mismatched GIT_CONFIG_COUNT, over-cap count, empty key, and oversized values are dropped.
+    expect(
+      ContainerBroker.buildRestrictedGitEnv({
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: "user.name",
+        GIT_CONFIG_VALUE_0: "Noli Agent",
+        GIT_TERMINAL_PROMPT: "0",
+      }),
+    ).toEqual(["GIT_TERMINAL_PROMPT=0"]);
+    expect(
+      ContainerBroker.buildRestrictedGitEnv({
+        GIT_TERMINAL_PROMPT: "1",
+        GIT_CONFIG_COUNT: "257",
+      }),
+    ).toEqual([]);
+    expect(
+      ContainerBroker.buildRestrictedGitEnv({
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "",
+        GIT_CONFIG_VALUE_0: "x",
+      }),
+    ).toEqual([]);
+    expect(
+      ContainerBroker.buildRestrictedGitEnv({
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "user.name",
+        GIT_CONFIG_VALUE_0: "a".repeat(4097),
+      }),
+    ).toEqual([]);
+  });
+
+  it.live(
+    "drives ContainerBroker PR #3 C2C bind/list/watch bulk_epoch and restricted socket probe over Unix sockets",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const dir = yield* Effect.acquireRelease(
+            Effect.sync(() => NodeFS.mkdtempSync("/tmp/noli-cb-m4a-")),
+            (p) => Effect.sync(() => NodeFS.rmSync(p, { recursive: true, force: true })),
+          );
+          const controlSock = NodePath.join(dir, "b.sock");
+          const restrictedSock = MeshPaths.restrictedBrokerSocketPath(controlSock);
+          const receivedOps: Array<string> = [];
+          const restrictedReqs: Array<Record<string, unknown>> = [];
+
+          yield* Effect.acquireRelease(
+            Effect.callback<NodeNet.Server>((resume) => {
+              const server = NodeNet.createServer((conn) => {
+                let buf = "";
+                conn.on("data", (chunk) => {
+                  buf += chunk.toString("utf8");
+                  const nl = buf.indexOf("\n");
+                  if (nl < 0) return;
+                  const req = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+                  receivedOps.push(String(req.op));
+                  if (req.op === "c2c_bind") {
+                    conn.end(
+                      `${JSON.stringify({ ok: true, listen_port: 45_321, bulk_epoch: 3 })}\n`,
+                    );
+                  } else if (req.op === "c2c_list") {
+                    conn.end(
+                      `${JSON.stringify({
+                        ok: true,
+                        bulk_epoch: 3,
+                        c2c_bindings: [{ grant_id: "g-1", listen_port: 45_321 }],
+                      })}\n`,
+                    );
+                  } else if (req.op === "c2c_watch") {
+                    conn.write(
+                      `${JSON.stringify({
+                        ok: true,
+                        type: "snapshot",
+                        bulk_epoch: 3,
+                        bindings: [{ grant_id: "g-1", listen_port: 45_321 }],
+                      })}\n` +
+                        `${JSON.stringify({
+                          ok: true,
+                          type: "update",
+                          bulk_epoch: 4,
+                          bindings: [{ grant_id: "g-1", listen_port: 45_322 }],
+                        })}\n`,
+                    );
+                    conn.end();
+                  } else {
+                    conn.end(`${JSON.stringify({ ok: true })}\n`);
+                  }
+                });
+              });
+              server.listen(controlSock, () => resume(Effect.succeed(server)));
+            }),
+            (server) => Effect.sync(() => server.close()),
+          );
+
+          yield* Effect.acquireRelease(
+            Effect.callback<NodeNet.Server>((resume) => {
+              const server = NodeNet.createServer((conn) => {
+                let buf = "";
+                conn.on("data", (chunk) => {
+                  buf += chunk.toString("utf8");
+                  const nl = buf.indexOf("\n");
+                  if (nl < 0) return;
+                  const req = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+                  restrictedReqs.push(req);
+                  if (req.version === 1 && req.op === "capabilities") {
+                    conn.end(
+                      `${JSON.stringify({
+                        ok: true,
+                        mesh_broker_api: 1,
+                        ops: ["dial_local", "exec_stdio", "sftp_stdio"],
+                      })}\n`,
+                    );
+                  } else {
+                    conn.end(`${JSON.stringify({ ok: false, error_code: "invalid_request" })}\n`);
+                  }
+                });
+              });
+              server.listen(restrictedSock, () => resume(Effect.succeed(server)));
+            }),
+            (server) => Effect.sync(() => server.close()),
+          );
+
+          const pathsLayer = Layer.succeed(
+            ContainerPaths.ContainerPaths,
+            ContainerPaths.ContainerPaths.of({
+              stateDir: dir,
+              controlSocketPath: controlSock,
+              ingressSocketPath: NodePath.join(dir, "i.sock"),
+              caRootDir: NodePath.join(dir, "ca"),
+              gitPointersDir: NodePath.join(dir, "gp"),
+              identitiesDir: NodePath.join(dir, "id"),
+              caDirFor: (id) => NodePath.join(dir, "ca", id),
+              gitPointerPathFor: (id) => NodePath.join(dir, "gp", `${id}.gitfile`),
+              passwdPathFor: (id) => NodePath.join(dir, "id", `${id}.passwd`),
+              groupPathFor: (id) => NodePath.join(dir, "id", `${id}.group`),
+            }),
+          );
+          const brokerLayer = ContainerBroker.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerConfig.layerTest(process.cwd(), { prefix: "noli-cb-cfg-" }),
+                pathsLayer,
+              ).pipe(Layer.provide(NodeServices.layer)),
+            ),
+          );
+
+          const builtBroker = yield* Layer.build(brokerLayer);
+          const broker = Context.get(builtBroker, ContainerBroker.ContainerBroker);
+          expect(broker.restrictedSocketPath).toBe(restrictedSock);
+
+          const probed = yield* broker.probeRestrictedSocket!();
+          expect(restrictedReqs).toEqual([{ version: 1, op: "capabilities" }]);
+          expect(probed).toMatchObject({
+            ok: true,
+            meshBrokerApi: 1,
+            ops: ["dial_local", "exec_stdio", "sftp_stdio"],
+          });
+
+          // Rejects reserved ports, malformed mesh grant IDs, and overlong mesh endpoints before hitting socket.
+          expect(
+            Exit.isFailure(
+              yield* Effect.exit(
+                broker.c2cBind!({
+                  grantId: "g-reserved",
+                  mode: "local",
+                  sourceThreadId: ThreadId.make("t-src"),
+                  sourceGeneration: 1,
+                  targetThreadId: ThreadId.make("t-dst"),
+                  targetGeneration: 1,
+                  targetPort: 18080,
+                }),
+              ),
+            ),
+          ).toBe(true);
+          expect(
+            Exit.isFailure(
+              yield* Effect.exit(
+                broker.c2cBind!({
+                  grantId: "not-64-hex",
+                  mode: "mesh",
+                  sourceThreadId: ThreadId.make("t-src"),
+                  sourceGeneration: 1,
+                  meshC2cEndpoint: "/tmp/mesh.sock.c2c",
+                }),
+              ),
+            ),
+          ).toBe(true);
+          expect(
+            Exit.isFailure(
+              yield* Effect.exit(
+                broker.c2cBind!({
+                  grantId: "a".repeat(64),
+                  mode: "mesh",
+                  sourceThreadId: ThreadId.make("t-src"),
+                  sourceGeneration: 1,
+                  meshC2cEndpoint: `/${"x".repeat(105)}`,
+                }),
+              ),
+            ),
+          ).toBe(true);
+
+          const bound = yield* broker.c2cBind!({
+            grantId: "g-1",
+            mode: "local",
+            sourceThreadId: ThreadId.make("t-src"),
+            sourceGeneration: 1,
+            targetThreadId: ThreadId.make("t-dst"),
+            targetGeneration: 1,
+            targetPort: 8080,
+          });
+          expect(bound).toEqual({ listenPort: 45_321, bulkEpoch: 3 });
+
+          const listed = yield* broker.c2cList!({
+            threadId: ThreadId.make("t-src"),
+            generation: 1,
+          });
+          expect(listed.bulk_epoch).toBe(3);
+          expect(listed.bindings).toEqual([{ grant_id: "g-1", listen_port: 45_321 }]);
+
+          const frames = yield* broker.c2cWatch!({
+            threadId: ThreadId.make("t-src"),
+            generation: 1,
+          }).pipe(Stream.take(2), Stream.runCollect);
+          expect([...frames].map((f) => f.bulk_epoch)).toEqual([3, 4]);
+          expect([...frames].map((f) => f.bindings)).toEqual([
+            [{ grant_id: "g-1", listen_port: 45_321 }],
+            [{ grant_id: "g-1", listen_port: 45_322 }],
+          ]);
+
+          yield* broker.c2cUnbind!({ grantId: "g-1" });
+          yield* broker.modelRevoke!({ threadId: ThreadId.make("t-src"), generation: 1 });
+          expect(receivedOps).toEqual([
+            "c2c_bind",
+            "c2c_list",
+            "c2c_watch",
+            "c2c_unbind",
+            "model_revoke",
+          ]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "ContainerModelGateway invokes ContainerBroker.modelRevoke when a thread binding is unbound",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const revokes: Array<{
+            readonly threadId: ThreadId;
+            readonly generation?: number | undefined;
+            readonly serverId?: string | undefined;
+          }> = [];
+          const accountId = AccountId.make("acc-openai-1");
+          const projectId = ProjectId.make("proj-mgw");
+          const threadId = ThreadId.make("thread-mgw");
+          const baseUrl = "http://127.0.0.1:11434/v1";
+          const fingerprint = computeModelEndpointFingerprint(baseUrl);
+          const dir = yield* Effect.acquireRelease(
+            Effect.sync(() => NodeFS.mkdtempSync("/tmp/noli-mgw-m4a-")),
+            (p) => Effect.sync(() => NodeFS.rmSync(p, { recursive: true, force: true })),
+          );
+          const pathsLayer = Layer.succeed(
+            ContainerPaths.ContainerPaths,
+            ContainerPaths.ContainerPaths.of({
+              stateDir: dir,
+              controlSocketPath: NodePath.join(dir, "b.sock"),
+              ingressSocketPath: NodePath.join(dir, "i.sock"),
+              caRootDir: NodePath.join(dir, "ca"),
+              gitPointersDir: NodePath.join(dir, "gp"),
+              identitiesDir: NodePath.join(dir, "id"),
+              caDirFor: (id) => NodePath.join(dir, "ca", id),
+              gitPointerPathFor: (id) => NodePath.join(dir, "gp", `${id}.gitfile`),
+              passwdPathFor: (id) => NodePath.join(dir, "id", `${id}.passwd`),
+              groupPathFor: (id) => NodePath.join(dir, "id", `${id}.group`),
+            }),
+          );
+          const account: AccountRecord = {
+            id: accountId,
+            label: "Local Ollama",
+            kind: "opencode-api-key",
+            scope: "this_machine",
+            state: "ready",
+            identity: {},
+            enabled: true,
+            order: 0,
+            weight: 1,
+            credentialGeneration: 1,
+            endpoint: {
+              api: "openaiCompatible",
+              baseUrl,
+              models: ["qwen2.5-coder:32b"],
+            },
+          };
+          const notUsedBroker = (op: string) =>
+            Effect.fail(new ContainerOperationError({ operation: op, detail: "not used" }));
+
+          const brokerLayer = Layer.succeed(
+            ContainerBroker.ContainerBroker,
+            ContainerBroker.ContainerBroker.of({
+              ensureRunning: () => notUsedBroker("ensureRunning"),
+              ping: () => notUsedBroker("ping"),
+              status: () => notUsedBroker("status"),
+              prepareCA: () => notUsedBroker("prepareCA"),
+              attach: () => notUsedBroker("attach"),
+              detach: () => Effect.void,
+              updatePolicy: () => Effect.void,
+              execStdioSpec: () => notUsedBroker("execStdioSpec"),
+              openExecStream: () => notUsedBroker("openExecStream"),
+              openPty: () => notUsedBroker("openPty"),
+              fsStat: () => notUsedBroker("fsStat"),
+              fsExists: () => Effect.succeed(false),
+              fsReaddir: () => notUsedBroker("fsReaddir"),
+              fsRead: () => notUsedBroker("fsRead"),
+              fsTailOneShot: () => notUsedBroker("fsTailOneShot"),
+              fsTailStream: () => Stream.empty,
+              dialLocal: () => notUsedBroker("dialLocal"),
+              previewBind: () => notUsedBroker("previewBind"),
+              previewUnbind: () => Effect.void,
+              previewList: () => Effect.succeed([]),
+              blockedSnapshot: () => notUsedBroker("blockedSnapshot"),
+              watchBlocked: () => Stream.empty,
+              modelRevoke: (input) =>
+                Effect.sync(() => {
+                  revokes.push(input);
+                }),
+            }),
+          );
+
+          const accountStoreLayer = Layer.succeed(AccountStore.AccountStore, {
+            list: Effect.succeed([account]),
+            apiKey: () =>
+              Effect.succeed({
+                kind: "opencode-api-key" as const,
+                apiKey: Redacted.make("sk-test"),
+                endpoint: {
+                  api: "openaiCompatible" as const,
+                  baseUrl,
+                  models: ["qwen2.5-coder:32b"],
+                },
+              }),
+            changes: Stream.empty,
+          } as unknown as AccountStore.AccountStore["Service"]);
+
+          const ingressLayer = ContainerIngress.layer.pipe(Layer.provide(pathsLayer));
+
+          const settingsLayer = ServerSettings.layerTest({
+            containerPolicy: {
+              ...DEFAULT_CONTAINER_POLICY,
+              projects: {
+                [projectId]: {
+                  allowedSites: [],
+                  sharedFolders: [],
+                  modelAccounts: [
+                    {
+                      accountId,
+                      approvedAt: "2027-01-01T00:00:00.000Z",
+                      endpointFingerprint: fingerprint!,
+                    },
+                  ],
+                },
+              },
+            },
+          });
+
+          const gateway = yield* ContainerModelGateway.ContainerModelGateway.pipe(
+            Effect.provide(
+              ContainerModelGateway.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(accountStoreLayer, settingsLayer, ingressLayer, brokerLayer),
+                ),
+              ),
+            ),
+          );
+
+          yield* gateway.bindThreadAccount({
+            threadId,
+            generation: 5,
+            projectId,
+            accountId,
+          });
+          yield* gateway.unbindThread(threadId);
+          expect(revokes).toEqual([{ threadId, generation: 5, serverId: accountId }]);
+        }),
       ),
   );
 });

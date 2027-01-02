@@ -203,6 +203,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.containerPrepareHostFork]: AuthOrchestrationOperateScope,
   [WS_METHODS.containerForkToHost]: AuthOrchestrationOperateScope,
   [WS_METHODS.containerReleaseHeldFiles]: AuthTerminalOperateScope,
+  [WS_METHODS.containerRequestConnection]: AuthTerminalOperateScope,
+  [WS_METHODS.containerRenewConnection]: AuthTerminalOperateScope,
+  [WS_METHODS.containerRevokeConnection]: AuthTerminalOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

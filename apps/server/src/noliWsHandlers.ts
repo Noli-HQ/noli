@@ -1,6 +1,7 @@
 import { failure as friendsFailure } from "./friends/FriendStore.ts";
 import * as Friends from "./friends/Friends.ts";
 import { AccountsRpcError } from "@noli/contracts/accounts";
+import { ContainerOperationError } from "@noli/contracts/containers";
 import { FleetRpcError } from "@noli/contracts/fleet";
 import {
   isOnDemandTool,
@@ -10,12 +11,14 @@ import {
 import { MeshError } from "@noli/contracts/mesh";
 import { WS_METHODS, type WsRpcGroup } from "@noli/contracts/rpc";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 
 import * as AccountStore from "./accounts/AccountStore.ts";
 import { accountsViewChanges } from "./accounts/accountsView.ts";
 import type * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as ContainerConnections from "./containers/ContainerConnections.ts";
 import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as DockerService from "./docker/DockerService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
@@ -71,6 +74,19 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
   const hostMetrics = yield* HostMetrics.HostMetrics;
   const docker = yield* DockerService.DockerService;
   const containers = yield* ContainerReconciler.ContainerReconciler;
+  const containerConnections = yield* Effect.serviceOption(
+    ContainerConnections.ContainerConnections,
+  );
+  const requireContainerConnections = Effect.fnUntraced(function* (operation: string) {
+    const svc = Option.getOrUndefined(containerConnections);
+    if (svc === undefined) {
+      return yield* new ContainerOperationError({
+        operation,
+        detail: "ContainerConnections service is unavailable.",
+      });
+    }
+    return svc;
+  });
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
   const machineLabel = serverEnvironment.getDescriptor.pipe(
     Effect.map((descriptor) => descriptor.label),
@@ -261,6 +277,22 @@ export const makeNoliWsHandlers = Effect.fn("makeNoliWsHandlers")(function* (
     [WS_METHODS.containerPrepareHostFork]: (input) => containers.prepareHostFork(input),
     [WS_METHODS.containerForkToHost]: (input) => containers.forkToHost(input),
     [WS_METHODS.containerReleaseHeldFiles]: (input) => containers.releaseHeldFiles(input),
+    [WS_METHODS.containerRequestConnection]: (input) =>
+      requireContainerConnections("requestConnection").pipe(
+        Effect.flatMap((svc) => svc.requestConnection(input)),
+      ),
+    [WS_METHODS.containerRenewConnection]: (input) =>
+      requireContainerConnections("renewConnection").pipe(
+        Effect.flatMap((svc) => svc.renewConnection(input)),
+      ),
+    [WS_METHODS.containerRevokeConnection]: (input) =>
+      requireContainerConnections("revokeConnection").pipe(
+        Effect.flatMap((svc) => svc.revokeConnection(input)),
+      ),
+    [WS_METHODS.containerListConnections]: (input) =>
+      Option.isSome(containerConnections)
+        ? containerConnections.value.listConnections(input)
+        : Effect.succeed({ connections: [] }),
     [WS_METHODS.subscribeMeshStatus]: (_input) => mesh.statusChanges,
     [WS_METHODS.subscribeMeshPresence]: (_input) =>
       MeshPresence.snapshots(meshPresence, mesh.statusChanges),

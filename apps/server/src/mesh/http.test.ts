@@ -9,12 +9,14 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import * as ContainerConnections from "../containers/ContainerConnections.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as UserService from "../service/UserService.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
@@ -24,6 +26,7 @@ import * as MeshHttp from "./http.ts";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshControlTestkit from "./MeshControl.testkit.ts";
 import * as MeshHelper from "./MeshHelper.ts";
+import * as MeshIngress from "./MeshIngress.ts";
 import * as MeshIngressTestkit from "./MeshIngress.testkit.ts";
 import * as MeshPresence from "./MeshPresence.ts";
 import * as MeshPresenceTestkit from "./MeshPresence.testkit.ts";
@@ -612,5 +615,201 @@ describe("/api/mesh/editor and /api/mesh/terminal", () => {
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ reason: "rejected" });
     }),
+  );
+});
+
+describe("paired Mesh C2C peer RPC route", () => {
+  const GEN_HEADER = `${PEER_HEADER}-generation`;
+  const ROLE_HEADER = `${PEER_HEADER}-role`;
+  const validRevokeBody = JSON.stringify({
+    op: "revoke",
+    grantId: "a".repeat(64),
+    reason: "user_revoked",
+  });
+
+  const makeC2CHandler = (options?: {
+    readonly withService?: boolean;
+    readonly onInbound?: (input: {
+      readonly caller: ContainerConnections.VerifiedMeshC2CPeer;
+      readonly request: ContainerConnections.ContainerC2CPeerRequest;
+    }) => void;
+  }) => {
+    const ingressLayer = Layer.succeed(
+      MeshIngress.MeshIngress,
+      MeshIngress.MeshIngress.of({
+        peerOf: (request) => {
+          const controllerId = request.headers[PEER_HEADER];
+          if (!controllerId) return Option.none();
+          const role =
+            (request.headers[ROLE_HEADER] as
+              | "control"
+              | "control_fleet_sync"
+              | "chat"
+              | undefined) ?? "control";
+          const generation = request.headers[GEN_HEADER];
+          return Option.some({
+            controllerId,
+            role,
+            ...(generation === undefined ? {} : { generation }),
+            ...(request.headers[`${PEER_HEADER}-forwarded`] === "1" ? { forwarded: true } : {}),
+          });
+        },
+        attach: () => {},
+        disconnects: Stream.empty,
+        closeController: () => Effect.void,
+      }),
+    );
+    const controlLayer = MeshControlTestkit.layer(Effect.succeed(helperStatus));
+    const baseLayer = Layer.mergeAll(ingressLayer, controlLayer);
+    const routeLayer =
+      options?.withService === false
+        ? MeshHttp.layerContainerC2CRoute.pipe(Layer.provideMerge(baseLayer))
+        : MeshHttp.layerContainerC2CRoute.pipe(
+            Layer.provideMerge(
+              Layer.merge(
+                baseLayer,
+                Layer.succeed(ContainerConnections.ContainerConnections, {
+                  handleInboundPeerRpc: (input: {
+                    readonly caller: ContainerConnections.VerifiedMeshC2CPeer;
+                    readonly request: ContainerConnections.ContainerC2CPeerRequest;
+                  }) => {
+                    options?.onInbound?.(input);
+                    return Effect.succeed({ ok: true as const, status: "revoked" as const });
+                  },
+                } as unknown as ContainerConnections.ContainerConnections["Service"]),
+              ),
+            ),
+          );
+    const web = HttpRouter.toWebHandler(routeLayer, { disableLogger: true });
+    return {
+      handler: (request: Request) => web.handler(request),
+      dispose: web.dispose,
+    };
+  };
+
+  it.live(
+    "rejects non-Mesh, forwarded, chat-only, unpaired, missing/stale generation, missing service, invalid JSON, and oversized bodies, and derives caller strictly from verified Mesh peer",
+    () =>
+      Effect.gen(function* () {
+        const observed: Array<{
+          readonly caller: ContainerConnections.VerifiedMeshC2CPeer;
+          readonly request: ContainerConnections.ContainerC2CPeerRequest;
+        }> = [];
+        const withRoute = makeC2CHandler({ onInbound: (entry) => observed.push(entry) });
+        const withoutService = makeC2CHandler({ withService: false });
+        try {
+          const post = (
+            handler: (req: Request) => Promise<Response>,
+            headers: Record<string, string>,
+            body: string = validRevokeBody,
+          ) =>
+            handler(
+              new Request(`http://mesh.invalid${ContainerConnections.MESH_CONTAINER_C2C_PATH}`, {
+                method: "POST",
+                headers: { "content-type": "application/json", ...headers },
+                body,
+              }),
+            );
+
+          // Non-Mesh and forwarded requests get 404.
+          expect((yield* Effect.promise(() => post(withRoute.handler, {}))).status).toBe(404);
+          expect(
+            (yield* Effect.promise(() =>
+              post(withRoute.handler, {
+                [PEER_HEADER]: GRANTED,
+                [GEN_HEADER]: "c".repeat(64),
+                [`${PEER_HEADER}-forwarded`]: "1",
+              }),
+            )).status,
+          ).toBe(404);
+
+          // Chat-only, unpaired, missing generation, and stale generation all get 403.
+          expect(
+            (yield* Effect.promise(() =>
+              post(withRoute.handler, {
+                [PEER_HEADER]: GRANTED,
+                [ROLE_HEADER]: "chat",
+                [GEN_HEADER]: "c".repeat(64),
+              }),
+            )).status,
+          ).toBe(403);
+          expect(
+            (yield* Effect.promise(() =>
+              post(withRoute.handler, {
+                [PEER_HEADER]: STRANGER,
+                [GEN_HEADER]: "c".repeat(64),
+              }),
+            )).status,
+          ).toBe(403);
+          expect(
+            (yield* Effect.promise(() =>
+              post(withRoute.handler, {
+                [PEER_HEADER]: GRANTED,
+              }),
+            )).status,
+          ).toBe(403);
+          expect(
+            (yield* Effect.promise(() =>
+              post(withRoute.handler, {
+                [PEER_HEADER]: GRANTED,
+                [GEN_HEADER]: "0".repeat(64),
+              }),
+            )).status,
+          ).toBe(403);
+
+          // Missing ContainerConnections service gets 503.
+          expect(
+            (yield* Effect.promise(() =>
+              post(withoutService.handler, {
+                [PEER_HEADER]: GRANTED,
+                [GEN_HEADER]: "c".repeat(64),
+              }),
+            )).status,
+          ).toBe(503);
+
+          // Invalid JSON gets 400; oversized body gets 413.
+          expect(
+            (yield* Effect.promise(() =>
+              post(
+                withRoute.handler,
+                { [PEER_HEADER]: GRANTED, [GEN_HEADER]: "c".repeat(64) },
+                "{not json",
+              ),
+            )).status,
+          ).toBe(400);
+          expect(
+            (yield* Effect.promise(() =>
+              post(
+                withRoute.handler,
+                { [PEER_HEADER]: GRANTED, [GEN_HEADER]: "c".repeat(64) },
+                JSON.stringify({
+                  op: "revoke",
+                  grantId: "a".repeat(64),
+                  reason: "x".repeat(70_000),
+                }),
+              ),
+            )).status,
+          ).toBe(413);
+
+          // Valid verified Mesh controller succeeds and derives canonical caller identity.
+          const okResp = yield* Effect.promise(() =>
+            post(withRoute.handler, {
+              [PEER_HEADER]: GRANTED,
+              [GEN_HEADER]: "c".repeat(64),
+            }),
+          );
+          expect(okResp.status).toBe(200);
+          expect(observed).toHaveLength(1);
+          expect(observed[0]?.caller).toEqual({
+            controllerId: GRANTED,
+            pairingGeneration: "c".repeat(64),
+            pairingIdentity: `${GRANTED}:${"c".repeat(64)}`,
+            sourceInstanceId: GRANTED,
+          });
+        } finally {
+          yield* Effect.promise(withRoute.dispose);
+          yield* Effect.promise(withoutService.dispose);
+        }
+      }),
   );
 });

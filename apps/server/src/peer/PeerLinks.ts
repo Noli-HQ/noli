@@ -93,6 +93,12 @@ export interface ResolvedPeerLink {
   readonly link: PeerLink;
   /** The origin to call now: the first address that answered as this peer, resolved. */
   readonly url: string;
+  /** True only when `url` was resolved from a `mesh://` peer address (never plain loopback). */
+  readonly mesh?: boolean | undefined;
+  /** Verified Mesh instance ID when `mesh === true`. */
+  readonly meshInstanceId?: string | undefined;
+  /** Opaque link-session identifier rotated whenever the link credential rotates. */
+  readonly linkSessionId?: string | undefined;
   readonly token: string;
   /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
@@ -121,6 +127,8 @@ export class PeerLinks extends Context.Service<
       input: PeerLinkCreateInput,
     ) => Effect.Effect<{ readonly link: PeerLink; readonly alreadyLinked: boolean }, PeerLinkError>;
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
+    /** Stored links from SQLite only, with zero network probes. */
+    readonly listStored?: Effect.Effect<ReadonlyArray<PeerLink>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
@@ -134,6 +142,7 @@ export class PeerLinks extends Context.Service<
     /** An address that answers as the linked peer, with its token, ready to call. */
     readonly resolve: (
       environmentId: EnvironmentId,
+      options?: { readonly requireMesh?: boolean | undefined },
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
     /** Records the outcome of a call, so listing shows whether the peer answered last time. */
     readonly recordOutcome: (
@@ -382,11 +391,21 @@ const make = Effect.gen(function* () {
     const instanceId = meshPeerLinkInstanceId(url);
     if (instanceId === null) {
       return peerOrigin(url).pipe(
-        Effect.map((origin) => ({ address: origin, origin, mesh: false })),
+        Effect.map((origin) => ({
+          address: origin,
+          origin,
+          mesh: false,
+          meshInstanceId: undefined as string | undefined,
+        })),
       );
     }
     return forward.portFor(instanceId).pipe(
-      Effect.map((port) => ({ address: url, origin: `http://127.0.0.1:${port}`, mesh: true })),
+      Effect.map((port) => ({
+        address: url,
+        origin: `http://127.0.0.1:${port}`,
+        mesh: true,
+        meshInstanceId: instanceId,
+      })),
       Effect.mapError(
         (error) => new PeerLinkError({ reason: "unreachable", message: error.message }),
       ),
@@ -399,8 +418,10 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
   ) {
     const found = yield* peerAddress(url).pipe(
-      Effect.flatMap(({ origin }) =>
-        probe(origin).pipe(Effect.map((descriptor) => ({ origin, descriptor }))),
+      Effect.flatMap(({ origin, mesh, meshInstanceId }) =>
+        probe(origin).pipe(
+          Effect.map((descriptor) => ({ origin, mesh, meshInstanceId, descriptor })),
+        ),
       ),
       Effect.option,
     );
@@ -833,6 +854,11 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const listStored: NonNullable<PeerLinks["Service"]["listStored"]> = Effect.flatMap(
+    readRows,
+    (rows) => Effect.forEach(rows, toLink),
+  );
+
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
     const now = yield* DateTime.now;
@@ -938,7 +964,7 @@ const make = Effect.gen(function* () {
   );
 
   const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
-    function* (environmentId) {
+    function* (environmentId, options) {
       if (disabled !== undefined) {
         return yield* new PeerLinkError({ reason: "disabled", message: disabled });
       }
@@ -982,21 +1008,31 @@ const make = Effect.gen(function* () {
       // The token goes only to an address that still answers as this peer,
       // so one that now answers as another machine never receives it. The
       // addresses race, so a silent one never delays one that answers.
+      const candidateUrls =
+        options?.requireMesh === true
+          ? link.urls.filter((url) => meshPeerLinkInstanceId(url) !== null)
+          : link.urls;
+      if (options?.requireMesh === true && candidateUrls.length === 0) {
+        return yield* new PeerLinkError({
+          reason: "incompatible",
+          message: `${link.label} has no Noli Mesh route; confined container operations require a Noli Mesh peer link.`,
+        });
+      }
       const answered =
-        link.urls.length === 0
+        candidateUrls.length === 0
           ? Option.none()
           : yield* Effect.raceAll(
-              link.urls.map((url) =>
+              candidateUrls.map((url) =>
                 answersAs(url, environmentId).pipe(Effect.flatMap(Effect.fromOption)),
               ),
             ).pipe(Effect.option);
       if (Option.isNone(answered)) {
         return yield* new PeerLinkError({
           reason: "unreachable",
-          message: `${link.label} did not answer at ${link.urls.join(", ")}.`,
+          message: `${link.label} did not answer at ${candidateUrls.join(", ")}.`,
         });
       }
-      const { origin: url, descriptor: peer } = answered.value;
+      const { origin: url, mesh, meshInstanceId, descriptor: peer } = answered.value;
       // A link made before the peer had to fence linked work, or a peer moved
       // back to such a version, would carry work past those limits.
       if (!linkLimitsHold(peer)) {
@@ -1008,6 +1044,9 @@ const make = Effect.gen(function* () {
       return {
         link: yield* withLabel(link, peer.label),
         url,
+        mesh,
+        ...(meshInstanceId === undefined ? {} : { meshInstanceId }),
+        linkSessionId: row.value.secret_name,
         token: new TextDecoder().decode(stored.value),
         capabilities: peer.capabilities,
       };
@@ -1043,6 +1082,7 @@ const make = Effect.gen(function* () {
     link,
     linkUnlessLinked,
     list,
+    listStored,
     names,
     get,
     unlink,

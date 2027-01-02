@@ -462,6 +462,15 @@ const NOLI_MCP_TOOL_DEFINITIONS = {
     ["Update", "Updating", "Updated", "environment preferences"],
     "environment-update",
   ),
+  container_status: tool(["Read", "Reading", "Read", "container status"], "environment-read"),
+  container_request_connection: tool(
+    ["Ask for", "Asking for", "Asked for", "a container connection"],
+    "environment-link",
+  ),
+  container_connection_status: tool(
+    ["Read", "Reading", "Read", "container connection status"],
+    "environment-read",
+  ),
   noli_theme_read: tool(["Read", "Reading", "Read", "themes"], "theme-read"),
   noli_theme_set: tool(["Set", "Setting", "Set", "the theme"], "theme-set"),
   noli_mcp_servers_read: tool(["List", "Listing", "Listed", "MCP servers"], "mcp-server-list"),

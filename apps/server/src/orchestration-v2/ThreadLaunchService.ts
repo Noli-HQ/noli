@@ -8,6 +8,7 @@ import {
   CommandId,
   ProjectId,
   ThreadId,
+  type EnvironmentId,
   type MessageId,
   type RunId,
   type ScheduledTaskId,
@@ -1881,12 +1882,28 @@ const make = Effect.gen(function* () {
   const resolveLaunchExecutionTarget = Effect.fn(
     "ThreadLaunchService.resolveLaunchExecutionTarget",
   )(function* (request: ThreadLaunchInput): Effect.fn.Return<ExecutionTarget, ThreadLaunchError> {
+    const localEnvironmentId = Option.isSome(serverEnvironment)
+      ? yield* serverEnvironment.value.getEnvironmentId.pipe(Effect.orElseSucceed(() => null))
+      : null;
+    const isLocalRef = (
+      ref:
+        | { readonly threadId: ThreadId; readonly environmentId?: EnvironmentId | undefined }
+        | undefined,
+    ): ThreadId | undefined => {
+      if (ref === undefined) return undefined;
+      if (ref.environmentId === undefined) return ref.threadId;
+      return localEnvironmentId !== null && ref.environmentId === localEnvironmentId
+        ? ref.threadId
+        : undefined;
+    };
+    // Only resolve local-environment caller IDs against local ContainerTarget; foreign-environment
+    // delegatedFrom/launchedFrom IDs are enforced via request.executionTarget === "container".
     const callerIds = Array.from(
       new Set(
         [
           request.initialMessage?.senderThreadId,
-          request.launchedFrom?.threadId,
-          request.delegatedFrom?.threadId,
+          isLocalRef(request.launchedFrom),
+          isLocalRef(request.delegatedFrom),
         ].filter((id): id is ThreadId => id !== undefined),
       ),
     );

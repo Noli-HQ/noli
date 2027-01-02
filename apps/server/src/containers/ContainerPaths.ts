@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
+import { restrictedBrokerSocketPath } from "../mesh/MeshPaths.ts";
 
 // sockaddr_un holds 108 bytes on Linux and 104 on macOS, terminator included.
 const MAX_SOCKET_PATH_BYTES = 100;
@@ -134,7 +135,10 @@ export function deriveContainerPaths(input: {
 
   const socketDir =
     candidates.find(
-      (dir) => Buffer.byteLength(NodePath.join(dir, "ingress.sock")) <= MAX_SOCKET_PATH_BYTES,
+      (dir) =>
+        Buffer.byteLength(NodePath.join(dir, "ingress.sock")) <= MAX_SOCKET_PATH_BYTES &&
+        Buffer.byteLength(restrictedBrokerSocketPath(NodePath.join(dir, "broker.sock"))) <=
+          MAX_SOCKET_PATH_BYTES,
     ) ?? candidates.at(-1)!;
 
   return makeService(socketDir);

@@ -731,6 +731,12 @@ export const layerMcpClientAuthenticator = Layer.effect(
                   access: client.access,
                   linked: client.peerLink,
                   linkExpiresAt: client.linkExpiresAt,
+                  ...(client.meshControllerId === undefined
+                    ? {}
+                    : { meshControllerId: client.meshControllerId }),
+                  ...(client.meshGeneration === undefined
+                    ? {}
+                    : { meshGeneration: client.meshGeneration }),
                 },
                 capabilities: new Set<McpInvocationContext.McpCapability>([
                   "orchestration",

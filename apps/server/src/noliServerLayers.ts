@@ -8,9 +8,11 @@ import * as AccountRefresher from "./accounts/AccountRefresher.ts";
 import * as AccountSignIn from "./accounts/AccountSignIn.ts";
 import * as AccountStore from "./accounts/AccountStore.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import * as ContainerConnections from "./containers/ContainerConnections.ts";
 import * as ContainerHostFork from "./containers/ContainerHostFork.ts";
 import * as ContainerLayers from "./containers/ContainerLayers.ts";
 import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
+import * as ContainerSystemRuntime from "./containers/ContainerSystemRuntime.ts";
 import * as FleetAccounts from "./fleet/FleetAccounts.ts";
 import * as FleetDatabase from "./fleet/FleetDatabase.ts";
 import * as FleetHttp from "./fleet/http.ts";
@@ -114,6 +116,10 @@ export const layerContainers = ContainerLayers.layer;
 export const layerContainerReconcilerStartup = Layer.effectDiscard(
   Effect.gen(function* () {
     const reconciler = yield* ContainerReconciler.ContainerReconciler;
+    const systemRuntime = yield* Effect.serviceOption(
+      ContainerSystemRuntime.ContainerSystemRuntime,
+    );
+    const connections = yield* Effect.serviceOption(ContainerConnections.ContainerConnections);
     const orchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
     const hostForkDispatcher = yield* Effect.serviceOption(
       ContainerHostFork.ContainerHostForkDispatcher,
@@ -151,6 +157,12 @@ export const layerContainerReconcilerStartup = Layer.effectDiscard(
             },
       )
       .pipe(Effect.forkScoped);
+    if (Option.isSome(systemRuntime)) {
+      yield* systemRuntime.value.reconcileOrphans.pipe(Effect.ignoreCause, Effect.forkScoped);
+    }
+    if (Option.isSome(connections)) {
+      yield* connections.value.reconcileStartup.pipe(Effect.ignoreCause, Effect.forkScoped);
+    }
   }),
 );
 

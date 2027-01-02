@@ -273,6 +273,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.dockerListAccess]: AuthOrchestrationReadScope,
   [WS_METHODS.containerGetEngineStatus]: AuthOrchestrationReadScope,
   [WS_METHODS.containerListPendingCleanups]: AuthOrchestrationReadScope,
+  [WS_METHODS.containerListConnections]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerConfig]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeServerLifecycle]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeAuthAccess]: AuthAccessReadScope,

@@ -2,9 +2,11 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import type { CommandId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
+import type { CommandId, EnvironmentId, ProjectId, ThreadId } from "@noli/contracts/baseSchemas";
 import type {
   ContainerActualState,
+  ContainerC2CDesiredState,
+  ContainerC2CDirection,
   ContainerDesiredState,
   ContainerEngineIssueKind,
   ContainerGrant,
@@ -51,7 +53,14 @@ export interface ContainerRuntimeMeta {
   readonly overlayMounted: string | null;
   readonly clearHomePending: boolean;
   readonly blockedOverflow: number;
+  readonly waitReason?: ContainerEngineIssueKind | null | undefined;
 }
+
+export type InsertContainerGrantResult =
+  | { readonly status: "inserted"; readonly id: string }
+  | { readonly status: "duplicate"; readonly id: string }
+  | { readonly status: "conflict"; readonly id: string }
+  | { readonly status: "revoked"; readonly id: string };
 
 /** True when a container row is only the undecided `thread.created` placeholder before launch binds a workspace mode. */
 export function isUnboundContainerPlaceholder(
@@ -95,11 +104,12 @@ export interface ContainerBlockedHitsPage {
 }
 
 export type ContainerApprovalStatus = "pending" | "approved" | "declined" | "cancelled" | "expired";
+export type ContainerApprovalKind = "site" | "folder" | "connection";
 
 export interface ContainerApprovalRow {
   readonly requestId: string;
   readonly threadId: ThreadId;
-  readonly kind: "site" | "folder";
+  readonly kind: ContainerApprovalKind;
   readonly target: string;
   readonly requestedMode: ContainerGrantMode | null;
   readonly detailJson: string;
@@ -109,6 +119,52 @@ export interface ContainerApprovalRow {
   readonly expiresAt: string;
   readonly settledAt: string | null;
 }
+
+export const CONTAINER_C2C_TERMINAL_RETENTION_MAX = 2048;
+
+export interface ContainerC2CGrantRow {
+  readonly id: string;
+  readonly direction: ContainerC2CDirection;
+  readonly sourceEnvironmentId: EnvironmentId;
+  readonly sourceInstanceId: string;
+  readonly sourceThreadId: ThreadId;
+  readonly sourceGeneration: number;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly targetInstanceId: string;
+  readonly targetThreadId: ThreadId;
+  readonly targetGeneration: number;
+  readonly targetPort: number;
+  readonly localPort: number | null;
+  readonly pairingIdentity: string | null;
+  readonly desiredState: ContainerC2CDesiredState;
+  readonly revision: number;
+  readonly approvedAt: string;
+  readonly expiresAt: string;
+  readonly approvedTtlMs: number;
+  readonly peerAckRevision: number | null;
+  readonly peerNotificationPending: boolean;
+  readonly revokedAt: string | null;
+  readonly revocationReason: string | null;
+  readonly updatedAt: string;
+}
+
+export type InsertC2CGrantResult =
+  | { readonly status: "inserted"; readonly row: ContainerC2CGrantRow }
+  | { readonly status: "duplicate"; readonly existing: ContainerC2CGrantRow }
+  | { readonly status: "conflict"; readonly existing: ContainerC2CGrantRow }
+  | { readonly status: "terminal"; readonly existing: ContainerC2CGrantRow }
+  | { readonly status: "capacity_exceeded" };
+
+export type RenewC2CGrantResult =
+  | { readonly status: "renewed"; readonly row: ContainerC2CGrantRow }
+  | { readonly status: "not_found" }
+  | { readonly status: "terminal"; readonly row: ContainerC2CGrantRow }
+  | { readonly status: "stale"; readonly row: ContainerC2CGrantRow };
+
+export type RevokeC2CGrantResult =
+  | { readonly status: "revoked"; readonly row: ContainerC2CGrantRow }
+  | { readonly status: "already_terminal"; readonly row: ContainerC2CGrantRow }
+  | { readonly status: "not_found" };
 
 export interface ContainerRuntimeResourceRow {
   readonly engineId: string;
@@ -226,6 +282,32 @@ interface ContainerApprovalSqlRow {
   readonly settled_at: string | null;
 }
 
+interface ContainerC2CGrantSqlRow {
+  readonly id: string;
+  readonly direction: string;
+  readonly source_environment_id: string;
+  readonly source_instance_id: string;
+  readonly source_thread_id: string;
+  readonly source_generation: number;
+  readonly target_environment_id: string;
+  readonly target_instance_id: string;
+  readonly target_thread_id: string;
+  readonly target_generation: number;
+  readonly target_port: number;
+  readonly local_port: number | null;
+  readonly pairing_identity: string | null;
+  readonly desired_state: string;
+  readonly revision: number;
+  readonly approved_at: string;
+  readonly expires_at: string;
+  readonly approved_ttl_ms: number;
+  readonly peer_ack_revision: number | null;
+  readonly peer_notification_pending: number;
+  readonly revoked_at: string | null;
+  readonly revocation_reason: string | null;
+  readonly updated_at: string;
+}
+
 const decodeRuntimeMeta = (row: ThreadContainerRow): ContainerRuntimeMeta => ({
   threadId: row.thread_id as ThreadId,
   claudeVolume: row.claude_volume ?? null,
@@ -245,6 +327,7 @@ const decodeRuntimeMeta = (row: ThreadContainerRow): ContainerRuntimeMeta => ({
   overlayMounted: row.overlay_mounted ?? null,
   clearHomePending: (row.clear_home_pending ?? 0) === 1,
   blockedOverflow: row.blocked_overflow ?? 0,
+  waitReason: (row.wait_reason ?? null) as ContainerEngineIssueKind | null,
 });
 
 const decodeBlockedHit = (row: ContainerBlockedHitSqlRow): ContainerBlockedHitRow => ({
@@ -259,7 +342,7 @@ const decodeBlockedHit = (row: ContainerBlockedHitSqlRow): ContainerBlockedHitRo
 const decodeApproval = (row: ContainerApprovalSqlRow): ContainerApprovalRow => ({
   requestId: row.request_id,
   threadId: row.thread_id as ThreadId,
-  kind: row.kind as "site" | "folder",
+  kind: row.kind as ContainerApprovalKind,
   target: row.target,
   requestedMode: row.requested_mode as ContainerGrantMode | null,
   detailJson: row.detail_json,
@@ -269,6 +352,45 @@ const decodeApproval = (row: ContainerApprovalSqlRow): ContainerApprovalRow => (
   expiresAt: row.expires_at,
   settledAt: row.settled_at,
 });
+
+const decodeC2CGrant = (row: ContainerC2CGrantSqlRow): ContainerC2CGrantRow => ({
+  id: row.id,
+  direction: row.direction as ContainerC2CDirection,
+  sourceEnvironmentId: row.source_environment_id as EnvironmentId,
+  sourceInstanceId: row.source_instance_id,
+  sourceThreadId: row.source_thread_id as ThreadId,
+  sourceGeneration: row.source_generation,
+  targetEnvironmentId: row.target_environment_id as EnvironmentId,
+  targetInstanceId: row.target_instance_id,
+  targetThreadId: row.target_thread_id as ThreadId,
+  targetGeneration: row.target_generation,
+  targetPort: row.target_port,
+  localPort: row.local_port,
+  pairingIdentity: row.pairing_identity,
+  desiredState: row.desired_state as ContainerC2CDesiredState,
+  revision: row.revision,
+  approvedAt: row.approved_at,
+  expiresAt: row.expires_at,
+  approvedTtlMs: row.approved_ttl_ms,
+  peerAckRevision: row.peer_ack_revision,
+  peerNotificationPending: row.peer_notification_pending === 1,
+  revokedAt: row.revoked_at,
+  revocationReason: row.revocation_reason,
+  updatedAt: row.updated_at,
+});
+
+const sameC2CGrantIdentity = (a: ContainerC2CGrantRow, b: ContainerC2CGrantRow): boolean =>
+  a.direction === b.direction &&
+  a.sourceEnvironmentId === b.sourceEnvironmentId &&
+  a.sourceInstanceId === b.sourceInstanceId &&
+  a.sourceThreadId === b.sourceThreadId &&
+  a.sourceGeneration === b.sourceGeneration &&
+  a.targetEnvironmentId === b.targetEnvironmentId &&
+  a.targetInstanceId === b.targetInstanceId &&
+  a.targetThreadId === b.targetThreadId &&
+  a.targetGeneration === b.targetGeneration &&
+  a.targetPort === b.targetPort &&
+  a.pairingIdentity === b.pairingIdentity;
 
 const encodeBlockedCursor = (row: ContainerBlockedHitRow): string =>
   Buffer.from(JSON.stringify({ t: row.lastSeenAt, h: row.host, p: row.port }), "utf8").toString(
@@ -499,7 +621,7 @@ export class ContainerStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ContainerGrant>>;
     readonly listActiveLegacyProjectGrants: () => Effect.Effect<ReadonlyArray<ContainerGrant>>;
     /** Inserts or upserts an active grant and returns the persisted grant ID. */
-    readonly insertGrant: (grant: ContainerGrant) => Effect.Effect<string>;
+    readonly insertGrant: (grant: ContainerGrant) => Effect.Effect<InsertContainerGrantResult>;
     readonly revokeGrant: (grantId: string, revokedAt: string) => Effect.Effect<void>;
     /** Retention cleanup: removes deleted rows only after `worktree_removed_at` is confirmed (F5). */
     readonly pruneOldDeleted: (cutoffIso: string) => Effect.Effect<void>;
@@ -601,12 +723,12 @@ export class ContainerStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ContainerApprovalRow>>;
     readonly findPendingApprovalByTarget: (
       threadId: ThreadId,
-      kind: "site" | "folder",
+      kind: ContainerApprovalKind,
       target: string,
     ) => Effect.Effect<ContainerApprovalRow | null>;
     readonly findRecentDeclinedApproval: (
       threadId: ThreadId,
-      kind: "site" | "folder",
+      kind: ContainerApprovalKind,
       target: string,
       sinceIso: string,
     ) => Effect.Effect<ContainerApprovalRow | null>;
@@ -623,6 +745,89 @@ export class ContainerStore extends Context.Service<
     readonly expirePendingApprovals: (
       nowIso: string,
     ) => Effect.Effect<ReadonlyArray<ContainerApprovalRow>>;
+    /** Durable M4-A C2C grant persistence with conditional/CAS updates and bounded denial evidence. */
+    readonly insertC2CGrant?: (input: {
+      readonly row: ContainerC2CGrantRow;
+      readonly denialWindowCutoffIso: string;
+      readonly maxTerminalEvidence?: number | undefined;
+    }) => Effect.Effect<InsertC2CGrantResult>;
+    readonly getC2CGrant?: (grantId: string) => Effect.Effect<ContainerC2CGrantRow | null>;
+    readonly findActiveC2CGrantByTuple?: (input: {
+      readonly direction: ContainerC2CDirection;
+      readonly sourceEnvironmentId: EnvironmentId;
+      readonly sourceThreadId: ThreadId;
+      readonly sourceGeneration: number;
+      readonly targetEnvironmentId: EnvironmentId;
+      readonly targetThreadId: ThreadId;
+      readonly targetGeneration: number;
+      readonly targetPort: number;
+      readonly nowIso?: string | undefined;
+    }) => Effect.Effect<ContainerC2CGrantRow | null>;
+    readonly listC2CGrants?: (options?: {
+      readonly threadId?: ThreadId | undefined;
+      readonly includeTerminal?: boolean | undefined;
+    }) => Effect.Effect<ReadonlyArray<ContainerC2CGrantRow>>;
+    readonly listPendingReconcileC2CGrants?: () => Effect.Effect<
+      ReadonlyArray<ContainerC2CGrantRow>
+    >;
+    readonly nextDueC2CExpiry?: () => Effect.Effect<{
+      readonly id: string;
+      readonly expiresAt: string;
+    } | null>;
+    readonly markC2CGrantActive?: (input: {
+      readonly id: string;
+      readonly expectedRevision: number;
+      readonly peerAckRevision?: number | null | undefined;
+      readonly localPort?: number | null | undefined;
+      readonly targetGeneration?: number | undefined;
+      readonly updatedAt: string;
+    }) => Effect.Effect<ContainerC2CGrantRow | null>;
+    readonly updateC2CGrantLocalPort?: (input: {
+      readonly id: string;
+      readonly expectedRevision: number;
+      readonly localPort: number | null;
+      readonly updatedAt: string;
+    }) => Effect.Effect<boolean>;
+    readonly renewC2CGrant?: (input: {
+      readonly id: string;
+      readonly expectedRevision?: number | undefined;
+      readonly nextRevision?: number | undefined;
+      readonly expiresAt: string;
+      readonly approvedTtlMs: number;
+      readonly peerAckRevision?: number | null | undefined;
+      readonly updatedAt: string;
+    }) => Effect.Effect<RenewC2CGrantResult>;
+    readonly revokeC2CGrant?: (input: {
+      readonly id: string;
+      readonly reason: string;
+      readonly revokedAt: string;
+      readonly peerNotificationPending: boolean;
+    }) => Effect.Effect<RevokeC2CGrantResult>;
+    readonly expireDueC2CGrants?: (
+      nowIso: string,
+    ) => Effect.Effect<ReadonlyArray<ContainerC2CGrantRow>>;
+    readonly revokeC2CGrantsForThread?: (input: {
+      readonly threadId: ThreadId;
+      readonly exceptGeneration?: number | undefined;
+      readonly reason: string;
+      readonly revokedAt: string;
+    }) => Effect.Effect<ReadonlyArray<ContainerC2CGrantRow>>;
+    readonly revokeC2CGrantsForPairing?: (input: {
+      readonly pairingIdentity?: string | undefined;
+      readonly peerInstanceId?: string | undefined;
+      readonly reason: string;
+      readonly revokedAt: string;
+    }) => Effect.Effect<ReadonlyArray<ContainerC2CGrantRow>>;
+    readonly markC2CPeerNotified?: (input: {
+      readonly id: string;
+      readonly peerAckRevision?: number | null | undefined;
+      readonly updatedAt: string;
+    }) => Effect.Effect<void>;
+    readonly markC2CPeerNotificationPending?: (input: {
+      readonly id: string;
+      readonly updatedAt: string;
+    }) => Effect.Effect<void>;
+    readonly pruneTerminalC2CGrants?: (cutoffIso: string) => Effect.Effect<number>;
   }
 >()("noli/containers/ContainerStore") {}
 
@@ -1622,11 +1827,53 @@ const make = Effect.gen(function* () {
     },
   );
 
-  // F14: non-replacing upsert preserves existing active grant rows instead of DELETE+INSERT.
-  const insertGrant = Effect.fn("ContainerStore.insertGrant")(function* (grant: ContainerGrant) {
+  // F14: conditional insert + CAS update so revoked IDs never revive and conflicting payloads never overwrite.
+  const insertGrant = Effect.fn("ContainerStore.insertGrant")(function* (
+    grant: ContainerGrant,
+  ): Effect.fn.Return<InsertContainerGrantResult> {
+    const mergeGrantMode = (
+      existingMode: string | null,
+      incomingMode: ContainerGrantMode | null,
+    ): string | null => {
+      if (existingMode === "rw" || incomingMode === "rw") return "rw";
+      return incomingMode ?? existingMode;
+    };
     return yield* sql
       .withTransaction(
         Effect.gen(function* () {
+          const existingById = yield* sql<ContainerGrantRow>`
+            SELECT * FROM container_grants WHERE id = ${grant.id} LIMIT 1
+          `;
+          if (existingById[0] !== undefined) {
+            const row = existingById[0];
+            if (row.revoked_at !== null) {
+              return { status: "revoked" as const, id: row.id };
+            }
+            const sameIdentity =
+              row.scope === grant.scope &&
+              row.thread_id === grant.threadId &&
+              row.project_id === grant.projectId &&
+              row.kind === grant.kind &&
+              row.target === grant.target;
+            if (!sameIdentity) {
+              return { status: "conflict" as const, id: row.id };
+            }
+            const nextMode = mergeGrantMode(row.mode, grant.mode);
+            if (nextMode !== row.mode || grant.revokedAt !== row.revoked_at) {
+              yield* sql`
+                UPDATE container_grants
+                SET mode = ${nextMode},
+                    revoked_at = ${grant.revokedAt}
+                WHERE id = ${row.id}
+                  AND revoked_at IS NULL
+                  AND scope = ${grant.scope}
+                  AND project_id = ${grant.projectId}
+                  AND kind = ${grant.kind}
+                  AND target = ${grant.target}
+              `;
+            }
+            return { status: "duplicate" as const, id: row.id };
+          }
           if (grant.scope === "thread" && grant.revokedAt === null && grant.threadId !== null) {
             const existing = yield* sql<{ readonly id: string; readonly mode: string | null }>`
               SELECT id, mode FROM container_grants
@@ -1638,13 +1885,16 @@ const make = Effect.gen(function* () {
               LIMIT 1
             `;
             if (existing[0] !== undefined) {
-              const nextMode = grant.mode ?? existing[0].mode;
-              yield* sql`
-                UPDATE container_grants
-                SET mode = ${nextMode}
-                WHERE id = ${existing[0].id}
-              `;
-              return existing[0].id;
+              const nextMode = mergeGrantMode(existing[0].mode, grant.mode);
+              if (nextMode !== existing[0].mode) {
+                yield* sql`
+                  UPDATE container_grants
+                  SET mode = ${nextMode}
+                  WHERE id = ${existing[0].id}
+                    AND revoked_at IS NULL
+                `;
+              }
+              return { status: "duplicate" as const, id: existing[0].id };
             }
           }
           yield* sql`
@@ -1654,12 +1904,8 @@ const make = Effect.gen(function* () {
               ${grant.id}, ${grant.scope}, ${grant.threadId}, ${grant.projectId},
               ${grant.kind}, ${grant.target}, ${grant.mode}, ${grant.createdAt}, ${grant.revokedAt}
             )
-            ON CONFLICT(id) DO UPDATE SET
-              mode = excluded.mode,
-              revoked_at = excluded.revoked_at
-            WHERE container_grants.revoked_at IS NULL
           `;
-          return grant.id;
+          return { status: "inserted" as const, id: grant.id };
         }),
       )
       .pipe(Effect.orDie);
@@ -1702,6 +1948,13 @@ const make = Effect.gen(function* () {
     yield* sql`
       DELETE FROM container_pushed_refs
       WHERE thread_id NOT IN (SELECT thread_id FROM thread_containers)
+    `;
+    yield* sql`
+      DELETE FROM container_c2c_grants
+      WHERE desired_state IN ('revoked', 'expired')
+        AND peer_notification_pending = 0
+        AND updated_at < ${cutoffIso}
+        AND expires_at < ${cutoffIso}
     `;
   }, Effect.orDie);
 
@@ -2221,7 +2474,7 @@ const make = Effect.gen(function* () {
   });
 
   const findPendingApprovalByTarget = Effect.fn("ContainerStore.findPendingApprovalByTarget")(
-    function* (threadId: ThreadId, kind: "site" | "folder", target: string) {
+    function* (threadId: ThreadId, kind: ContainerApprovalKind, target: string) {
       const rows = yield* sql<ContainerApprovalSqlRow>`
         SELECT * FROM container_approvals
         WHERE thread_id = ${threadId}
@@ -2235,7 +2488,7 @@ const make = Effect.gen(function* () {
   );
 
   const findRecentDeclinedApproval = Effect.fn("ContainerStore.findRecentDeclinedApproval")(
-    function* (threadId: ThreadId, kind: "site" | "folder", target: string, sinceIso: string) {
+    function* (threadId: ThreadId, kind: ContainerApprovalKind, target: string, sinceIso: string) {
       const rows = yield* sql<ContainerApprovalSqlRow>`
         SELECT * FROM container_approvals
         WHERE thread_id = ${threadId}
@@ -2295,6 +2548,562 @@ const make = Effect.gen(function* () {
     return rows.map(decodeApproval);
   });
 
+  const insertC2CGrant = Effect.fn("ContainerStore.insertC2CGrant")(function* (input: {
+    readonly row: ContainerC2CGrantRow;
+    readonly denialWindowCutoffIso: string;
+    readonly maxTerminalEvidence?: number | undefined;
+  }): Effect.fn.Return<InsertC2CGrantResult> {
+    const { row, denialWindowCutoffIso } = input;
+    const maxTerminal = Math.max(
+      1,
+      input.maxTerminalEvidence ?? CONTAINER_C2C_TERMINAL_RETENTION_MAX,
+    );
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existingRows = yield* sql<ContainerC2CGrantSqlRow>`
+            SELECT * FROM container_c2c_grants WHERE id = ${row.id} LIMIT 1
+          `;
+          if (existingRows[0] !== undefined) {
+            const existing = decodeC2CGrant(existingRows[0]);
+            if (!sameC2CGrantIdentity(existing, row)) {
+              return { status: "conflict" as const, existing };
+            }
+            if (existing.desiredState === "revoked" || existing.desiredState === "expired") {
+              return { status: "terminal" as const, existing };
+            }
+            return { status: "duplicate" as const, existing };
+          }
+
+          const terminalCountRows = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count
+            FROM container_c2c_grants
+            WHERE desired_state IN ('revoked', 'expired')
+          `;
+          let terminalCount = Number(terminalCountRows[0]?.count ?? 0);
+          if (terminalCount >= maxTerminal) {
+            yield* sql`
+              DELETE FROM container_c2c_grants
+              WHERE desired_state IN ('revoked', 'expired')
+                AND peer_notification_pending = 0
+                AND updated_at < ${denialWindowCutoffIso}
+                AND expires_at < ${denialWindowCutoffIso}
+            `;
+            const afterPrune = yield* sql<{ readonly count: number }>`
+              SELECT COUNT(*) AS count
+              FROM container_c2c_grants
+              WHERE desired_state IN ('revoked', 'expired')
+            `;
+            terminalCount = Number(afterPrune[0]?.count ?? 0);
+            if (terminalCount >= maxTerminal) {
+              return { status: "capacity_exceeded" as const };
+            }
+          }
+
+          yield* sql`
+            INSERT INTO container_c2c_grants (
+              id, direction, source_environment_id, source_instance_id,
+              source_thread_id, source_generation, target_environment_id,
+              target_instance_id, target_thread_id, target_generation,
+              target_port, local_port, pairing_identity, desired_state,
+              revision, approved_at, expires_at, approved_ttl_ms,
+              peer_ack_revision, peer_notification_pending, revoked_at,
+              revocation_reason, updated_at
+            ) VALUES (
+              ${row.id}, ${row.direction}, ${row.sourceEnvironmentId}, ${row.sourceInstanceId},
+              ${row.sourceThreadId}, ${row.sourceGeneration}, ${row.targetEnvironmentId},
+              ${row.targetInstanceId}, ${row.targetThreadId}, ${row.targetGeneration},
+              ${row.targetPort}, ${row.localPort}, ${row.pairingIdentity}, ${row.desiredState},
+              ${row.revision}, ${row.approvedAt}, ${row.expiresAt}, ${row.approvedTtlMs},
+              ${row.peerAckRevision}, ${row.peerNotificationPending ? 1 : 0}, ${row.revokedAt},
+              ${row.revocationReason}, ${row.updatedAt}
+            )
+          `;
+          return { status: "inserted" as const, row };
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
+
+  const getC2CGrant = Effect.fn("ContainerStore.getC2CGrant")(function* (grantId: string) {
+    const rows = yield* sql<ContainerC2CGrantSqlRow>`
+      SELECT * FROM container_c2c_grants WHERE id = ${grantId} LIMIT 1
+    `.pipe(Effect.orDie);
+    return rows[0] === undefined ? null : decodeC2CGrant(rows[0]);
+  });
+
+  const findActiveC2CGrantByTuple = Effect.fn("ContainerStore.findActiveC2CGrantByTuple")(
+    function* (input: {
+      readonly direction: ContainerC2CDirection;
+      readonly sourceEnvironmentId: EnvironmentId;
+      readonly sourceThreadId: ThreadId;
+      readonly sourceGeneration: number;
+      readonly targetEnvironmentId: EnvironmentId;
+      readonly targetThreadId: ThreadId;
+      readonly targetGeneration: number;
+      readonly targetPort: number;
+      readonly nowIso?: string | undefined;
+    }) {
+      const cutoffIso = input.nowIso ?? DateTime.formatIso(yield* DateTime.now);
+      const ignoreTargetGen = input.direction === "outbound" && input.targetGeneration === 0;
+      const rows = ignoreTargetGen
+        ? yield* sql<ContainerC2CGrantSqlRow>`
+            SELECT * FROM container_c2c_grants
+            WHERE direction = ${input.direction}
+              AND source_environment_id = ${input.sourceEnvironmentId}
+              AND source_thread_id = ${input.sourceThreadId}
+              AND source_generation = ${input.sourceGeneration}
+              AND target_environment_id = ${input.targetEnvironmentId}
+              AND target_thread_id = ${input.targetThreadId}
+              AND target_port = ${input.targetPort}
+              AND desired_state IN ('pending', 'active')
+              AND expires_at > ${cutoffIso}
+            ORDER BY approved_at DESC
+            LIMIT 1
+          `.pipe(Effect.orDie)
+        : yield* sql<ContainerC2CGrantSqlRow>`
+            SELECT * FROM container_c2c_grants
+            WHERE direction = ${input.direction}
+              AND source_environment_id = ${input.sourceEnvironmentId}
+              AND source_thread_id = ${input.sourceThreadId}
+              AND source_generation = ${input.sourceGeneration}
+              AND target_environment_id = ${input.targetEnvironmentId}
+              AND target_thread_id = ${input.targetThreadId}
+              AND target_generation = ${input.targetGeneration}
+              AND target_port = ${input.targetPort}
+              AND desired_state IN ('pending', 'active')
+              AND expires_at > ${cutoffIso}
+            ORDER BY approved_at DESC
+            LIMIT 1
+          `.pipe(Effect.orDie);
+      return rows[0] === undefined ? null : decodeC2CGrant(rows[0]);
+    },
+  );
+
+  const listC2CGrants = Effect.fn("ContainerStore.listC2CGrants")(function* (options?: {
+    readonly threadId?: ThreadId | undefined;
+    readonly includeTerminal?: boolean | undefined;
+  }) {
+    const includeTerminal = options?.includeTerminal === true;
+    const threadId = options?.threadId;
+    const rows =
+      threadId === undefined
+        ? includeTerminal
+          ? yield* sql<ContainerC2CGrantSqlRow>`
+              SELECT * FROM container_c2c_grants ORDER BY updated_at DESC, id ASC
+            `
+          : yield* sql<ContainerC2CGrantSqlRow>`
+              SELECT * FROM container_c2c_grants
+              WHERE desired_state IN ('pending', 'active')
+              ORDER BY updated_at DESC, id ASC
+            `
+        : includeTerminal
+          ? yield* sql<ContainerC2CGrantSqlRow>`
+              SELECT * FROM container_c2c_grants
+              WHERE source_thread_id = ${threadId} OR target_thread_id = ${threadId}
+              ORDER BY updated_at DESC, id ASC
+            `
+          : yield* sql<ContainerC2CGrantSqlRow>`
+              SELECT * FROM container_c2c_grants
+              WHERE desired_state IN ('pending', 'active')
+                AND (source_thread_id = ${threadId} OR target_thread_id = ${threadId})
+              ORDER BY updated_at DESC, id ASC
+            `;
+    return rows.map(decodeC2CGrant);
+  }, Effect.orDie);
+
+  const listPendingReconcileC2CGrants = Effect.fn("ContainerStore.listPendingReconcileC2CGrants")(
+    function* () {
+      const rows = yield* sql<ContainerC2CGrantSqlRow>`
+        SELECT * FROM container_c2c_grants
+        WHERE desired_state IN ('pending', 'active')
+           OR peer_notification_pending = 1
+        ORDER BY updated_at ASC, id ASC
+      `.pipe(Effect.orDie);
+      return rows.map(decodeC2CGrant);
+    },
+  );
+
+  const nextDueC2CExpiry = Effect.fn("ContainerStore.nextDueC2CExpiry")(function* () {
+    const rows = yield* sql<{ readonly id: string; readonly expires_at: string }>`
+      SELECT id, expires_at
+      FROM container_c2c_grants
+      WHERE desired_state IN ('pending', 'active')
+      ORDER BY expires_at ASC, id ASC
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    return rows[0] === undefined ? null : { id: rows[0].id, expiresAt: rows[0].expires_at };
+  });
+
+  const markC2CGrantActive = Effect.fn("ContainerStore.markC2CGrantActive")(function* (input: {
+    readonly id: string;
+    readonly expectedRevision: number;
+    readonly peerAckRevision?: number | null | undefined;
+    readonly localPort?: number | null | undefined;
+    readonly targetGeneration?: number | undefined;
+    readonly updatedAt: string;
+  }) {
+    const rows = yield* sql<ContainerC2CGrantSqlRow>`
+      UPDATE container_c2c_grants
+      SET desired_state = 'active',
+          peer_ack_revision = COALESCE(${input.peerAckRevision ?? null}, peer_ack_revision),
+          local_port = COALESCE(${input.localPort ?? null}, local_port),
+          target_generation = CASE
+            WHEN target_generation = 0 AND ${input.targetGeneration ?? null} IS NOT NULL
+            THEN ${input.targetGeneration ?? null}
+            ELSE target_generation
+          END,
+          updated_at = ${input.updatedAt}
+      WHERE id = ${input.id}
+        AND desired_state IN ('pending', 'active')
+        AND revision = ${input.expectedRevision}
+      RETURNING *
+    `.pipe(Effect.orDie);
+    return rows[0] === undefined ? null : decodeC2CGrant(rows[0]);
+  });
+
+  const updateC2CGrantLocalPort = Effect.fn("ContainerStore.updateC2CGrantLocalPort")(
+    function* (input: {
+      readonly id: string;
+      readonly expectedRevision: number;
+      readonly localPort: number | null;
+      readonly updatedAt: string;
+    }) {
+      const rows = yield* sql<{ readonly id: string }>`
+        UPDATE container_c2c_grants
+        SET local_port = ${input.localPort},
+            updated_at = ${input.updatedAt}
+        WHERE id = ${input.id}
+          AND desired_state IN ('pending', 'active')
+          AND revision = ${input.expectedRevision}
+        RETURNING id
+      `.pipe(Effect.orDie);
+      return rows.length > 0;
+    },
+  );
+
+  const renewC2CGrant = Effect.fn("ContainerStore.renewC2CGrant")(function* (input: {
+    readonly id: string;
+    readonly expectedRevision?: number | undefined;
+    readonly nextRevision?: number | undefined;
+    readonly expiresAt: string;
+    readonly approvedTtlMs: number;
+    readonly peerAckRevision?: number | null | undefined;
+    readonly updatedAt: string;
+  }): Effect.fn.Return<RenewC2CGrantResult> {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existingRows = yield* sql<ContainerC2CGrantSqlRow>`
+            SELECT * FROM container_c2c_grants WHERE id = ${input.id} LIMIT 1
+          `;
+          if (existingRows[0] === undefined) {
+            return { status: "not_found" as const };
+          }
+          const existing = decodeC2CGrant(existingRows[0]);
+          if (existing.desiredState === "revoked" || existing.desiredState === "expired") {
+            return { status: "terminal" as const, row: existing };
+          }
+          if (existing.expiresAt <= input.updatedAt) {
+            const expired = yield* sql<ContainerC2CGrantSqlRow>`
+              UPDATE container_c2c_grants
+              SET desired_state = 'expired',
+                  local_port = NULL,
+                  revision = revision + 1,
+                  updated_at = ${input.updatedAt}
+              WHERE id = ${input.id}
+                AND desired_state IN ('pending', 'active')
+              RETURNING *
+            `;
+            return {
+              status: "terminal" as const,
+              row: expired[0] === undefined ? existing : decodeC2CGrant(expired[0]),
+            };
+          }
+          if (
+            input.expectedRevision !== undefined &&
+            existing.revision !== input.expectedRevision
+          ) {
+            return { status: "stale" as const, row: existing };
+          }
+          const targetRevision = input.nextRevision ?? existing.revision + 1;
+          if (targetRevision <= existing.revision) {
+            return { status: "stale" as const, row: existing };
+          }
+          const updated = yield* sql<ContainerC2CGrantSqlRow>`
+            UPDATE container_c2c_grants
+            SET revision = ${targetRevision},
+                expires_at = ${input.expiresAt},
+                approved_ttl_ms = ${input.approvedTtlMs},
+                peer_ack_revision = COALESCE(${input.peerAckRevision ?? null}, peer_ack_revision),
+                updated_at = ${input.updatedAt}
+            WHERE id = ${input.id}
+              AND desired_state IN ('pending', 'active')
+              AND revision = ${existing.revision}
+            RETURNING *
+          `;
+          if (updated[0] === undefined) {
+            return { status: "stale" as const, row: existing };
+          }
+          return { status: "renewed" as const, row: decodeC2CGrant(updated[0]) };
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
+
+  const revokeC2CGrant = Effect.fn("ContainerStore.revokeC2CGrant")(function* (input: {
+    readonly id: string;
+    readonly reason: string;
+    readonly revokedAt: string;
+    readonly peerNotificationPending: boolean;
+  }): Effect.fn.Return<RevokeC2CGrantResult> {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existingRows = yield* sql<ContainerC2CGrantSqlRow>`
+            SELECT * FROM container_c2c_grants WHERE id = ${input.id} LIMIT 1
+          `;
+          if (existingRows[0] === undefined) {
+            return { status: "not_found" as const };
+          }
+          const existing = decodeC2CGrant(existingRows[0]);
+          if (existing.desiredState === "revoked" || existing.desiredState === "expired") {
+            return { status: "already_terminal" as const, row: existing };
+          }
+          const updated = yield* sql<ContainerC2CGrantSqlRow>`
+            UPDATE container_c2c_grants
+            SET desired_state = 'revoked',
+                local_port = NULL,
+                revision = revision + 1,
+                revoked_at = ${input.revokedAt},
+                revocation_reason = ${input.reason},
+                peer_notification_pending = ${input.peerNotificationPending ? 1 : 0},
+                updated_at = ${input.revokedAt}
+            WHERE id = ${input.id}
+              AND desired_state IN ('pending', 'active')
+            RETURNING *
+          `;
+          if (updated[0] === undefined) {
+            const refreshed = yield* sql<ContainerC2CGrantSqlRow>`
+              SELECT * FROM container_c2c_grants WHERE id = ${input.id} LIMIT 1
+            `;
+            return {
+              status: "already_terminal" as const,
+              row: refreshed[0] === undefined ? existing : decodeC2CGrant(refreshed[0]),
+            };
+          }
+          return { status: "revoked" as const, row: decodeC2CGrant(updated[0]) };
+        }),
+      )
+      .pipe(Effect.orDie);
+  });
+
+  const expireDueC2CGrants = Effect.fn("ContainerStore.expireDueC2CGrants")(function* (
+    nowIso: string,
+  ) {
+    const rows = yield* sql<ContainerC2CGrantSqlRow>`
+      UPDATE container_c2c_grants
+      SET desired_state = 'expired',
+          local_port = NULL,
+          revision = revision + 1,
+          updated_at = ${nowIso}
+      WHERE desired_state IN ('pending', 'active')
+        AND expires_at <= ${nowIso}
+      RETURNING *
+    `.pipe(Effect.orDie);
+    return rows.map(decodeC2CGrant);
+  });
+
+  const revokeC2CGrantsForThread = Effect.fn("ContainerStore.revokeC2CGrantsForThread")(
+    function* (input: {
+      readonly threadId: ThreadId;
+      readonly exceptGeneration?: number | undefined;
+      readonly reason: string;
+      readonly revokedAt: string;
+    }) {
+      const rows =
+        input.exceptGeneration === undefined
+          ? yield* sql<ContainerC2CGrantSqlRow>`
+              UPDATE container_c2c_grants
+              SET desired_state = 'revoked',
+                  local_port = NULL,
+                  revision = revision + 1,
+                  revoked_at = ${input.revokedAt},
+                  revocation_reason = ${input.reason},
+                  peer_notification_pending = CASE WHEN direction = 'local' THEN 0 ELSE 1 END,
+                  updated_at = ${input.revokedAt}
+              WHERE desired_state IN ('pending', 'active')
+                AND (source_thread_id = ${input.threadId} OR target_thread_id = ${input.threadId})
+              RETURNING *
+            `
+          : yield* sql<ContainerC2CGrantSqlRow>`
+              UPDATE container_c2c_grants
+              SET desired_state = 'revoked',
+                  local_port = NULL,
+                  revision = revision + 1,
+                  revoked_at = ${input.revokedAt},
+                  revocation_reason = ${input.reason},
+                  peer_notification_pending = CASE WHEN direction = 'local' THEN 0 ELSE 1 END,
+                  updated_at = ${input.revokedAt}
+              WHERE desired_state IN ('pending', 'active')
+                AND (
+                  (source_thread_id = ${input.threadId} AND source_generation != ${input.exceptGeneration})
+                  OR (target_thread_id = ${input.threadId} AND target_generation != ${input.exceptGeneration})
+                )
+              RETURNING *
+            `;
+      return rows.map(decodeC2CGrant);
+    },
+    Effect.orDie,
+  );
+
+  const revokeC2CGrantsForPairing = Effect.fn("ContainerStore.revokeC2CGrantsForPairing")(
+    function* (input: {
+      readonly pairingIdentity?: string | undefined;
+      readonly peerInstanceId?: string | undefined;
+      readonly reason: string;
+      readonly revokedAt: string;
+    }) {
+      if (input.pairingIdentity === undefined && input.peerInstanceId === undefined) {
+        return [] as ReadonlyArray<ContainerC2CGrantRow>;
+      }
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows =
+              input.pairingIdentity !== undefined && input.peerInstanceId !== undefined
+                ? yield* sql<ContainerC2CGrantSqlRow>`
+                    UPDATE container_c2c_grants
+                    SET desired_state = 'revoked',
+                        local_port = NULL,
+                        revision = revision + 1,
+                        revoked_at = ${input.revokedAt},
+                        revocation_reason = ${input.reason},
+                        peer_notification_pending = 0,
+                        updated_at = ${input.revokedAt}
+                    WHERE desired_state IN ('pending', 'active')
+                      AND direction != 'local'
+                      AND (
+                        pairing_identity = ${input.pairingIdentity}
+                        OR source_instance_id = ${input.peerInstanceId}
+                        OR target_instance_id = ${input.peerInstanceId}
+                      )
+                    RETURNING *
+                  `
+                : input.pairingIdentity !== undefined
+                  ? yield* sql<ContainerC2CGrantSqlRow>`
+                      UPDATE container_c2c_grants
+                      SET desired_state = 'revoked',
+                          local_port = NULL,
+                          revision = revision + 1,
+                          revoked_at = ${input.revokedAt},
+                          revocation_reason = ${input.reason},
+                          peer_notification_pending = 0,
+                          updated_at = ${input.revokedAt}
+                      WHERE desired_state IN ('pending', 'active')
+                        AND direction != 'local'
+                        AND pairing_identity = ${input.pairingIdentity}
+                      RETURNING *
+                    `
+                  : yield* sql<ContainerC2CGrantSqlRow>`
+                      UPDATE container_c2c_grants
+                      SET desired_state = 'revoked',
+                          local_port = NULL,
+                          revision = revision + 1,
+                          revoked_at = ${input.revokedAt},
+                          revocation_reason = ${input.reason},
+                          peer_notification_pending = 0,
+                          updated_at = ${input.revokedAt}
+                      WHERE desired_state IN ('pending', 'active')
+                        AND direction != 'local'
+                        AND (source_instance_id = ${input.peerInstanceId!} OR target_instance_id = ${input.peerInstanceId!})
+                      RETURNING *
+                    `;
+            // Also clear pending notifications on already-terminal cross-machine rows for this
+            // unpaired peer so they remain eligible for bounded denial-evidence pruning.
+            if (input.pairingIdentity !== undefined && input.peerInstanceId !== undefined) {
+              yield* sql`
+                UPDATE container_c2c_grants
+                SET peer_notification_pending = 0,
+                    updated_at = ${input.revokedAt}
+                WHERE desired_state IN ('revoked', 'expired')
+                  AND peer_notification_pending = 1
+                  AND direction != 'local'
+                  AND (
+                    pairing_identity = ${input.pairingIdentity}
+                    OR source_instance_id = ${input.peerInstanceId}
+                    OR target_instance_id = ${input.peerInstanceId}
+                  )
+              `;
+            } else if (input.pairingIdentity !== undefined) {
+              yield* sql`
+                UPDATE container_c2c_grants
+                SET peer_notification_pending = 0,
+                    updated_at = ${input.revokedAt}
+                WHERE desired_state IN ('revoked', 'expired')
+                  AND peer_notification_pending = 1
+                  AND direction != 'local'
+                  AND pairing_identity = ${input.pairingIdentity}
+              `;
+            } else {
+              yield* sql`
+                UPDATE container_c2c_grants
+                SET peer_notification_pending = 0,
+                    updated_at = ${input.revokedAt}
+                WHERE desired_state IN ('revoked', 'expired')
+                  AND peer_notification_pending = 1
+                  AND direction != 'local'
+                  AND (source_instance_id = ${input.peerInstanceId!} OR target_instance_id = ${input.peerInstanceId!})
+              `;
+            }
+            return rows.map(decodeC2CGrant);
+          }),
+        )
+        .pipe(Effect.orDie);
+    },
+  );
+
+  const markC2CPeerNotified = Effect.fn("ContainerStore.markC2CPeerNotified")(function* (input: {
+    readonly id: string;
+    readonly peerAckRevision?: number | null | undefined;
+    readonly updatedAt: string;
+  }) {
+    yield* sql`
+      UPDATE container_c2c_grants
+      SET peer_notification_pending = 0,
+          peer_ack_revision = COALESCE(${input.peerAckRevision ?? null}, peer_ack_revision),
+          updated_at = ${input.updatedAt}
+      WHERE id = ${input.id}
+    `.pipe(Effect.orDie);
+  });
+
+  const markC2CPeerNotificationPending = Effect.fn("ContainerStore.markC2CPeerNotificationPending")(
+    function* (input: { readonly id: string; readonly updatedAt: string }) {
+      yield* sql`
+        UPDATE container_c2c_grants
+        SET peer_notification_pending = 1,
+            updated_at = ${input.updatedAt}
+        WHERE id = ${input.id}
+          AND direction != 'local'
+          AND desired_state IN ('revoked', 'expired')
+      `.pipe(Effect.orDie);
+    },
+  );
+
+  const pruneTerminalC2CGrants = Effect.fn("ContainerStore.pruneTerminalC2CGrants")(function* (
+    cutoffIso: string,
+  ) {
+    const deleted = yield* sql<{ readonly id: string }>`
+      DELETE FROM container_c2c_grants
+      WHERE desired_state IN ('revoked', 'expired')
+        AND peer_notification_pending = 0
+        AND updated_at < ${cutoffIso}
+        AND expires_at < ${cutoffIso}
+      RETURNING id
+    `.pipe(Effect.orDie);
+    return deleted.length;
+  });
+
   return ContainerStore.of({
     get,
     isConfinedThread,
@@ -2350,6 +3159,22 @@ const make = Effect.gen(function* () {
     settleApproval,
     cancelPendingApprovalsForThread,
     expirePendingApprovals,
+    insertC2CGrant,
+    getC2CGrant,
+    findActiveC2CGrantByTuple,
+    listC2CGrants,
+    listPendingReconcileC2CGrants,
+    nextDueC2CExpiry,
+    markC2CGrantActive,
+    updateC2CGrantLocalPort,
+    renewC2CGrant,
+    revokeC2CGrant,
+    expireDueC2CGrants,
+    revokeC2CGrantsForThread,
+    revokeC2CGrantsForPairing,
+    markC2CPeerNotified,
+    markC2CPeerNotificationPending,
+    pruneTerminalC2CGrants,
   });
 });
 
@@ -2398,7 +3223,9 @@ export const layerEmpty = Layer.succeed(
     listActiveLegacyProjectGrants: Effect.fn("ContainerStore.listActiveLegacyProjectGrants")(() =>
       Effect.succeed([]),
     ),
-    insertGrant: Effect.fn("ContainerStore.insertGrant")((grant) => Effect.succeed(grant.id)),
+    insertGrant: Effect.fn("ContainerStore.insertGrant")((grant) =>
+      Effect.succeed({ status: "inserted" as const, id: grant.id }),
+    ),
     revokeGrant: Effect.fn("ContainerStore.revokeGrant")(() => Effect.void),
     pruneOldDeleted: Effect.fn("ContainerStore.pruneOldDeleted")(() => Effect.void),
     confinedWorktreeRoots: () => new Set(),
@@ -2468,6 +3295,39 @@ export const layerEmpty = Layer.succeed(
     ),
     expirePendingApprovals: Effect.fn("ContainerStore.expirePendingApprovals")(() =>
       Effect.succeed([]),
+    ),
+    insertC2CGrant: Effect.fn("ContainerStore.insertC2CGrant")((input) =>
+      Effect.succeed({ status: "inserted" as const, row: input.row }),
+    ),
+    getC2CGrant: Effect.fn("ContainerStore.getC2CGrant")(() => Effect.succeed(null)),
+    findActiveC2CGrantByTuple: Effect.fn("ContainerStore.findActiveC2CGrantByTuple")(() =>
+      Effect.succeed(null),
+    ),
+    listC2CGrants: Effect.fn("ContainerStore.listC2CGrants")(() => Effect.succeed([])),
+    listPendingReconcileC2CGrants: Effect.fn("ContainerStore.listPendingReconcileC2CGrants")(() =>
+      Effect.succeed([]),
+    ),
+    nextDueC2CExpiry: Effect.fn("ContainerStore.nextDueC2CExpiry")(() => Effect.succeed(null)),
+    markC2CGrantActive: Effect.fn("ContainerStore.markC2CGrantActive")(() => Effect.succeed(null)),
+    updateC2CGrantLocalPort: Effect.fn("ContainerStore.updateC2CGrantLocalPort")(() =>
+      Effect.succeed(false),
+    ),
+    renewC2CGrant: Effect.fn("ContainerStore.renewC2CGrant")(() =>
+      Effect.succeed({ status: "not_found" as const }),
+    ),
+    revokeC2CGrant: Effect.fn("ContainerStore.revokeC2CGrant")(() =>
+      Effect.succeed({ status: "not_found" as const }),
+    ),
+    expireDueC2CGrants: Effect.fn("ContainerStore.expireDueC2CGrants")(() => Effect.succeed([])),
+    revokeC2CGrantsForThread: Effect.fn("ContainerStore.revokeC2CGrantsForThread")(() =>
+      Effect.succeed([]),
+    ),
+    revokeC2CGrantsForPairing: Effect.fn("ContainerStore.revokeC2CGrantsForPairing")(() =>
+      Effect.succeed([]),
+    ),
+    markC2CPeerNotified: Effect.fn("ContainerStore.markC2CPeerNotified")(() => Effect.void),
+    pruneTerminalC2CGrants: Effect.fn("ContainerStore.pruneTerminalC2CGrants")(() =>
+      Effect.succeed(0),
     ),
   }),
 );

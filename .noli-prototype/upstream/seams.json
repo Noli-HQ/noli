@@ -26,8 +26,8 @@
   },
   {
     "file": "apps/server/src/auth/EnvironmentAuth.ts",
-    "symbol": "MeshIngress.MeshIngress, MeshIngress.sessionAdmitted, MeshIngress.layerNone",
-    "purpose": "Admit on a Mesh-handed connection only its own controller's session; CLI runtime has no ingress"
+    "symbol": "MeshIngress.MeshIngress, MeshIngress.sessionAdmitted, MeshIngress.layerNone, meshControllerId, meshGeneration",
+    "purpose": "Admit on a Mesh-handed connection only its own controller's session, propagate verified Mesh controller identity on McpClientSession for remote confinement; CLI runtime has no ingress"
   },
   {
     "file": "apps/server/src/ws.ts",
@@ -289,13 +289,13 @@
   },
   {
     "file": "apps/server/src/mcp/McpInvocationContext.ts",
-    "symbol": "CONFINEMENT_HEADER, confinement, confinedThreadsOnly",
-    "purpose": "Carry unspoofable container confinement on McpInvocationScope and gate container-only request tools"
+    "symbol": "CONFINEMENT_HEADER, CONFINEMENT_ENFORCED_HEADER, confinement, remoteConfinedPrincipal, confinedThreadsOnly",
+    "purpose": "Carry unspoofable container confinement and verified Mesh remote confined principal on McpInvocationScope and gate container-only tools"
   },
   {
     "file": "apps/server/src/mcp/McpToolAccess.ts",
-    "symbol": "assertMcpToolAllowedForConfinement, assertConfinedMcpParams",
-    "purpose": "Default-deny MCP tools outside the M1 container allowlist and enforce self-thread scoping across every toolkit"
+    "symbol": "assertMcpToolAllowedForScope, assertConfinedMcpParams, assertRemoteConfinedChildAccess",
+    "purpose": "Default-deny MCP tools outside container and remote-confined allowlists and enforce self-thread and remote child ownership across every toolkit"
   },
   {
     "file": "apps/server/src/mcp/McpGatewayHttp.ts",
@@ -304,8 +304,8 @@
   },
   {
     "file": "apps/server/src/mcp/McpHttpServer.ts",
-    "symbol": "ContainerIngress.ContainerIngress, isMcpToolAllowedForConfinement, layerContainersToolkit",
-    "purpose": "Stamp container confinement from ContainerIngress/Mesh header, verify thread token binding, register container_request_* tools, and hide disallowed tools"
+    "symbol": "ContainerIngress.ContainerIngress, isMcpToolAllowedForScope, CONFINEMENT_ENFORCED_HEADER, remoteConfinedPrincipal, layerContainersToolkit",
+    "purpose": "Stamp container confinement from ContainerIngress or verified Mesh peer link, echo Noli-Confinement-Enforced, register container_* tools, and hide disallowed tools"
   },
   {
     "file": "apps/server/src/mcp/toolkits/toolSearch/handlers.ts",
@@ -314,13 +314,13 @@
   },
   {
     "file": "apps/server/src/peer/PeerForwarding.ts",
-    "symbol": "assertPeerSupportsConfinement, confinement",
-    "purpose": "Fail closed when a confined thread calls a peer without container support and propagate confinement"
+    "symbol": "confinement",
+    "purpose": "Propagate container confinement into PeerMcpClient calls (which enforce the paired Mesh + containerConfinement gate)"
   },
   {
     "file": "apps/server/src/peer/PeerMcpClient.ts",
-    "symbol": "CONFINEMENT_HEADER, confinement",
-    "purpose": "Send Noli-Confinement header on forwarded Mesh MCP calls"
+    "symbol": "CONFINEMENT_HEADER, CONFINEMENT_ENFORCED_HEADER, assertPeerSupportsConfinement, confinement",
+    "purpose": "Partition confined MCP sessions, enforce Mesh + containerConfinement gate, send Noli-Confinement, and require Noli-Confinement-Enforced echo on initialize and every tools/call"
   },
   {
     "file": "apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts",
@@ -474,8 +474,8 @@
   },
   {
     "file": "apps/server/src/mcp/toolkits/project/handlers.ts",
-    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces",
-    "purpose": "Read project noli.json only from the host project root for confined container paths"
+    "symbol": "ConfinedWorkspaces.ConfinedWorkspaces, remoteConfinedPrincipal, isContainerConfinementError",
+    "purpose": "Read project noli.json from host project root for confined paths and enforce monotonic container execution, isolated workspace, and server-established delegatedFrom on confined launches"
   },
   {
     "file": "apps/server/src/orchestration-v2/Adapters/ClaudeTaskOutputTail.ts",
@@ -704,8 +704,8 @@
   },
   {
     "file": "apps/server/src/mcp/OrchestratorMcpService.ts",
-    "symbol": "ContainerTarget.ContainerTarget",
-    "purpose": "Gate W1: route confined parent workspace and worktree isolation queries through ContainerTarget.resolveThreadWorkspace"
+    "symbol": "ContainerTarget.ContainerTarget, assertRemoteConfinedChildAccess",
+    "purpose": "Gate W1: route confined parent workspace and worktree isolation queries through ContainerTarget.resolveThreadWorkspace, and enforce remote confined child ownership on target reads/waits/writes"
   },
   {
     "file": "apps/server/src/mcp/toolkits/pullRequests/handlers.ts",
@@ -806,5 +806,30 @@
     "file": "apps/server/src/orchestration-v2/EffectWorker.ts",
     "symbol": "expectedContentDigest",
     "purpose": "Forward confirmed content digest to ContainerReconciler.deleteThread for post-stop drift verification"
+  },
+  {
+    "file": "apps/server/src/peer/PeerLinks.ts",
+    "symbol": "mesh",
+    "purpose": "Report whether a resolved peer link arrived over mesh:// so confined remote calls refuse plain loopback links"
+  },
+  {
+    "file": "apps/server/src/peer/RemoteDelegation.ts",
+    "symbol": "effectiveConfinement, executionTarget",
+    "purpose": "Propagate monotonic container confinement on remote delegation, force isolated worktree workspace, and reconstruct followScope confinement from persisted parent state across restarts"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/ProjectionStore.ts",
+    "symbol": "containerStatus",
+    "purpose": "Populate containerStatus on OrchestrationV2ThreadShell from thread_containers without extra queries on host-only workloads"
+  },
+  {
+    "file": "apps/server/src/ws.ts",
+    "symbol": "subscribeShellStatusUpdates, CONTAINER_CONNECTION_APPROVALS_CAPABILITY",
+    "purpose": "Merge live container fault transitions into the shell stream and capability-gate connection approval rows"
+  },
+  {
+    "file": "apps/server/src/environment/ServerEnvironment.ts",
+    "symbol": "setContainerCapabilities, containerConfinement",
+    "purpose": "Advertise containerConfinement and let ContainerConnections dynamically gate containerC2c on IPC 10 and broker readiness"
   }
 ]

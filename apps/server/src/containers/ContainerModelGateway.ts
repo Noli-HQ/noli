@@ -21,6 +21,7 @@ import * as Stream from "effect/Stream";
 
 import * as AccountStore from "../accounts/AccountStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ContainerBroker from "./ContainerBroker.ts";
 import { CONTAINER_POLICY_REFUSAL } from "./ContainerExit.ts";
 import * as ContainerIngress from "./ContainerIngress.ts";
 
@@ -306,6 +307,7 @@ const make = Effect.gen(function* () {
   const accounts = yield* Effect.serviceOption(AccountStore.AccountStore);
   const settings = yield* ServerSettings.ServerSettingsService;
   const ingress = yield* ContainerIngress.ContainerIngress;
+  const broker = yield* Effect.serviceOption(ContainerBroker.ContainerBroker);
 
   const bgScope = yield* Scope.make();
   yield* Effect.addFinalizer(() => Scope.close(bgScope, Exit.void));
@@ -421,6 +423,15 @@ const make = Effect.gen(function* () {
     }
     yield* PubSub.publish(bindingChanges, threadId).pipe(Effect.ignore);
     return Effect.gen(function* () {
+      if (Option.isSome(broker) && broker.value.modelRevoke !== undefined) {
+        yield* broker.value
+          .modelRevoke({
+            threadId,
+            generation: existing.generation,
+            serverId: existing.accountId,
+          })
+          .pipe(Effect.ignore);
+      }
       if (ingress.closeModelStreamsForThread !== undefined) {
         yield* ingress.closeModelStreamsForThread(threadId);
       }
@@ -428,13 +439,6 @@ const make = Effect.gen(function* () {
         yield* existing.onRevoked(reason, existing.bindingRevision).pipe(Effect.ignoreCause);
       }
     });
-  });
-
-  const revokeBinding = Effect.fnUntraced(function* (threadId: ThreadId, reason: string) {
-    const teardown = yield* revokeBindingDeferred(threadId, reason);
-    if (teardown !== undefined) {
-      yield* teardown;
-    }
   });
 
   const revalidateActiveBindings = Effect.fnUntraced(function* () {
@@ -450,8 +454,17 @@ const make = Effect.gen(function* () {
         toRevoke.push({ threadId: active.threadId, reason: check.reason });
       }
     }
+    // Synchronously remove ALL invalidated bindings and unregister from ingress FIRST so zero
+    // concurrent /authorize-model requests can slip through while awaiting broker.modelRevoke.
+    const teardowns: Array<Effect.Effect<void>> = [];
     for (const entry of toRevoke) {
-      yield* revokeBinding(entry.threadId, entry.reason);
+      const teardown = yield* revokeBindingDeferred(entry.threadId, entry.reason);
+      if (teardown !== undefined) {
+        teardowns.push(teardown);
+      }
+    }
+    for (const teardown of teardowns) {
+      yield* teardown;
     }
   });
 
@@ -635,10 +648,6 @@ const make = Effect.gen(function* () {
     }
 
     const previous = bindings.get(input.threadId);
-    if (previous !== undefined && ingress.closeModelStreamsForThread !== undefined) {
-      yield* ingress.closeModelStreamsForThread(input.threadId);
-    }
-
     const bindingRevision = nextRevision++;
     const active: ActiveThreadModelBinding = {
       threadId: input.threadId,
@@ -652,14 +661,33 @@ const make = Effect.gen(function* () {
       bindingRevision,
       ...(input.onRevoked === undefined ? {} : { onRevoked: input.onRevoked }),
     };
+    // Tear down previous binding and close its streams BEFORE registering the replacement so
+    // rebinding never closes a stream opened for the new binding during async broker revocation.
+    if (previous !== undefined) {
+      bindings.delete(input.threadId);
+      if (ingress.unregisterModelBinding !== undefined) {
+        yield* ingress.unregisterModelBinding(input.threadId);
+      }
+      if (ingress.closeModelStreamsForThread !== undefined) {
+        yield* ingress.closeModelStreamsForThread(input.threadId);
+      }
+    }
     bindings.set(input.threadId, active);
-
     if (ingress.registerModelBinding !== undefined) {
       yield* ingress.registerModelBinding(input.threadId, {
         generation: input.generation,
         serverId: input.accountId,
         authorizeModel: authorizeModelForBinding(active),
       });
+    }
+    if (previous !== undefined && Option.isSome(broker) && broker.value.modelRevoke !== undefined) {
+      yield* broker.value
+        .modelRevoke({
+          threadId: input.threadId,
+          generation: previous.generation,
+          serverId: previous.accountId,
+        })
+        .pipe(Effect.ignore);
     }
     yield* PubSub.publish(bindingChanges, input.threadId).pipe(Effect.ignore);
 
@@ -687,6 +715,15 @@ const make = Effect.gen(function* () {
     bindings.delete(threadId);
     if (ingress.unregisterModelBinding !== undefined) {
       yield* ingress.unregisterModelBinding(threadId);
+    }
+    if (existing !== undefined && Option.isSome(broker) && broker.value.modelRevoke !== undefined) {
+      yield* broker.value
+        .modelRevoke({
+          threadId,
+          generation: existing.generation,
+          serverId: existing.accountId,
+        })
+        .pipe(Effect.ignore);
     }
     if (ingress.closeModelStreamsForThread !== undefined) {
       yield* ingress.closeModelStreamsForThread(threadId);

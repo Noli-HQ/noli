@@ -21,6 +21,7 @@ import {
   AssetWorkspaceContextResolutionError,
   SOURCE_CONTROL_MEDIA_ASSET,
 } from "@noli/contracts/assets";
+import type { ContainerShellStatus } from "@noli/contracts/containers";
 import {
   authScopeResponse,
   AuthAccessStreamError,
@@ -55,6 +56,7 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   CONTAINER_APPROVALS_CAPABILITY,
+  CONTAINER_CONNECTION_APPROVALS_CAPABILITY,
   DOCKER_APPROVAL_ASKS_CAPABILITY,
   DOCKER_APPROVALS_CAPABILITY,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
@@ -81,6 +83,7 @@ import {
   OrchestrationV2ThreadLaunchError,
   type OrchestrationV2SearchThreadInput,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2GetArchivedShellSnapshotInput,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
@@ -203,6 +206,7 @@ import {
   loadOlderSettledThreadsPage,
   loadShellSnapshotParts,
   guardShellChains,
+  shellStreamItemFromContainerStatusRefresh,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
@@ -246,6 +250,7 @@ import {
   threadStreamEventItem,
 } from "./orchestration-v2/WireProjection.ts";
 import { dedupeSnapshotBodies } from "@noli/shared/orchestrationV2DedupedBodies";
+import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as ContainerApprovalsWire from "./orchestration-v2/containerApprovalsWire.ts";
 import * as DockerApprovalsWire from "./orchestration-v2/dockerApprovalsWire.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -420,9 +425,18 @@ const withLateConfigDiscovery = <E, R>(
   environmentLabel: Effect.Effect<string>,
   scratchRoot: Effect.Effect<Option.Option<string>>,
   detectedMachine: Effect.Effect<ServerMachine.DetectedMachine>,
-  options?: { readonly discoveryDeltas?: boolean },
+  options?: {
+    readonly discoveryDeltas?: boolean;
+    readonly containerCapabilities?: Stream.Stream<ServerEnvironment.ContainerCapabilitySnapshot>;
+  },
 ) => {
   const discoveryDeltas = options?.discoveryDeltas === true;
+  const containerCapabilityUpdates = (options?.containerCapabilities ?? Stream.empty).pipe(
+    Stream.map((capabilities) => ({
+      type: "containerCapabilitiesUpdated" as const,
+      capabilities,
+    })),
+  );
   // A settings change can rename the environment; its label rides along to the accumulator.
   const labelledUpdates = liveUpdates.pipe(
     Stream.mapEffect(
@@ -482,7 +496,10 @@ const withLateConfigDiscovery = <E, R>(
         )
       : Stream.empty;
 
-  const lateDiscovery = Stream.merge(lateEditorConfig, Stream.merge(lateScratchRoot, lateMachine));
+  const lateDiscovery = Stream.merge(
+    lateEditorConfig,
+    Stream.merge(lateScratchRoot, Stream.merge(lateMachine, containerCapabilityUpdates)),
+  );
   return Stream.merge(labelledUpdates, lateDiscovery).pipe(
     Stream.mapAccum(
       (): ClientServerConfig => config,
@@ -521,6 +538,30 @@ const withLateConfigDiscovery = <E, R>(
                 },
               },
               detectedMachine: look,
+            };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
+          }
+          case "containerCapabilitiesUpdated": {
+            const prevCaps = current.environment.capabilities;
+            const prevC2c = prevCaps.containerC2c === true;
+            const prevSsh = prevCaps.containerEditorSsh === true;
+            if (
+              prevC2c === event.capabilities.containerC2c &&
+              prevSsh === event.capabilities.containerEditorSsh
+            ) {
+              return [current, []];
+            }
+            const { containerC2c: _prevC2c, containerEditorSsh: _prevSsh, ...restCaps } = prevCaps;
+            const next: ClientServerConfig = {
+              ...current,
+              environment: {
+                ...current.environment,
+                capabilities: {
+                  ...restCaps,
+                  ...(event.capabilities.containerC2c ? { containerC2c: true } : {}),
+                  ...(event.capabilities.containerEditorSsh ? { containerEditorSsh: true } : {}),
+                },
+              },
             };
             return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
@@ -1353,6 +1394,7 @@ function readSettingsClient(url: URL) {
     dockerApprovals: capabilities.includes(DOCKER_APPROVALS_CAPABILITY),
     dockerApprovalAsks: capabilities.includes(DOCKER_APPROVAL_ASKS_CAPABILITY),
     containerApprovals: capabilities.includes(CONTAINER_APPROVALS_CAPABILITY),
+    containerConnectionApprovals: capabilities.includes(CONTAINER_CONNECTION_APPROVALS_CAPABILITY),
   };
 }
 
@@ -1688,11 +1730,19 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projects = yield* ProjectStore.ProjectStoreV2;
     const projectService = yield* ProjectService.ProjectService;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const containerReconciler = yield* Effect.serviceOption(
+      ContainerReconciler.ContainerReconciler,
+    );
     let subagentThreadIds = new Set<string>();
     const filterSubagentTranscript = (stored: ApplicationStoredEvent) =>
       shouldPublishShellApplicationEvent(stored, subagentThreadIds);
 
     const enrichmentChanges = yield* projectEnrichment.subscribeChanges;
+    const containerStatusChanges =
+      Option.isSome(containerReconciler) &&
+      containerReconciler.value.subscribeShellStatusChanges !== undefined
+        ? yield* containerReconciler.value.subscribeShellStatusChanges
+        : null;
     const loadProjectMetadataSnapshot = Effect.fn("ws.orchestrationV2.loadProjectMetadataSnapshot")(
       function* (snapshotSequence: number) {
         const enriched = yield* enrichProjectShells(yield* projects.listShells());
@@ -1832,7 +1882,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         ),
       );
 
-    const enrichmentRefreshes = Stream.fromSubscription(enrichmentChanges).pipe(
+    const projectEnrichmentRefreshes = Stream.fromSubscription(enrichmentChanges).pipe(
       Stream.filter((change) => change.repositoryIdentityResolved),
       Stream.groupedWithin(64, Duration.millis(25)),
       Stream.mapEffect((changes) =>
@@ -1863,6 +1913,42 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         }),
       ),
     );
+    const containerStatusSource =
+      containerStatusChanges !== null
+        ? Stream.fromSubscription(containerStatusChanges)
+        : Option.isSome(containerReconciler) &&
+            containerReconciler.value.subscribeShellStatusUpdates !== undefined
+          ? containerReconciler.value.subscribeShellStatusUpdates()
+          : null;
+    const containerStatusRefreshes: Stream.Stream<OrchestrationV2ShellStreamItem> =
+      containerStatusSource !== null
+        ? containerStatusSource.pipe(
+            Stream.groupedWithin(64, Duration.millis(25)),
+            Stream.mapEffect((updates) =>
+              Effect.gen(function* () {
+                const latestByThread = new Map<ThreadId, ContainerShellStatus>();
+                for (const update of updates) {
+                  latestByThread.set(update.threadId, update.containerStatus);
+                }
+                const threads: Array<OrchestrationV2ThreadShell> = [];
+                for (const [threadId, containerStatus] of latestByThread) {
+                  const shell = yield* threadManagement
+                    .getThreadShell(threadId)
+                    .pipe(Effect.orElseSucceed(() => null));
+                  if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
+                    continue;
+                  }
+                  threads.push({ ...shell, containerStatus });
+                }
+                return threads.length === 0
+                  ? null
+                  : shellStreamItemFromContainerStatusRefresh(threads);
+              }),
+            ),
+            Stream.filter((item): item is NonNullable<typeof item> => item !== null),
+          )
+        : Stream.empty;
+    const enrichmentRefreshes = Stream.merge(projectEnrichmentRefreshes, containerStatusRefreshes);
 
     // Subscribe before loading for racing enrichments; initial refresh covers pre-subscription completions and cold HTTP snapshots.
     const completionMarker = (throughSequence?: number) =>
@@ -2031,12 +2117,13 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             DockerApprovalsWire.hideDockerApprovalsInShellStreamItem(item),
           )
         : deduped;
+    const containerSupport = input.containerApprovals ?? "notices";
     const visible =
-      input.containerApprovals === undefined || input.containerApprovals === "notices"
-        ? Stream.map(dockerVisible, (item) =>
-            ContainerApprovalsWire.hideContainerApprovalsInShellStreamItem(item),
-          )
-        : dockerVisible;
+      containerSupport === "rows_with_connections"
+        ? dockerVisible
+        : Stream.map(dockerVisible, (item) =>
+            ContainerApprovalsWire.hideContainerApprovalsInShellStreamItem(item, containerSupport),
+          );
     return applyShellStreamWireOptions(visible, {
       compactShell: input.compactShell === true,
       compactIds: input.compactIds === true,
@@ -2172,7 +2259,11 @@ const dockerApprovalsForClient = (settingsClient: ServerSettings.SettingsClient)
 /** What this socket's client reads of Container approvals, and the filter for every value sent to it. */
 const containerApprovalsForClient = (settingsClient: ServerSettings.SettingsClient) => {
   const containerApprovals: ContainerApprovalsWire.ContainerApprovalsSupport =
-    settingsClient.containerApprovals === true ? "rows" : "notices";
+    settingsClient.containerApprovals !== true
+      ? "notices"
+      : settingsClient.containerConnectionApprovals === true
+        ? "rows_with_connections"
+        : "rows";
   const shownContainersToClient = <A>(
     value: A,
     hide: (value: A, support: ContainerApprovalsWire.ContainerApprovalsSupport) => A,
@@ -2624,6 +2715,10 @@ export const layerServerConfigWsRpc = (options: {
                 ? Stream.empty
                 : yield* keybindings.subscribeChanges;
               const settingsChanges = yield* serverSettings.subscribeChanges;
+              const containerCapabilityChanges =
+                serverEnvironment.subscribeContainerCapabilities === undefined
+                  ? Stream.empty
+                  : yield* serverEnvironment.subscribeContainerCapabilities;
               const editorResult = yield* externalLauncher.resolveAvailableEditors().pipe(
                 Effect.flatMap((editors) =>
                   resolveEditorConfig(editors, externalLauncher.resolveFileManagerRevealKind()),
@@ -2768,6 +2863,7 @@ export const layerServerConfigWsRpc = (options: {
                 serverEnvironment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
                 managedFolders.settledScratchRoot,
                 serverMachine.detected,
+                { containerCapabilities: containerCapabilityChanges },
               );
               const knownConfigMatched =
                 input.knownConfigDigest !== undefined &&

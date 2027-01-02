@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import {
   CommandId,
+  EnvironmentId,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -351,8 +352,70 @@ export const ContainerApprovalDetail = Schema.Union([
     requestedMode: ContainerGrantMode,
     answers: Schema.Array(ContainerApprovalAnswer),
   }),
+  Schema.TaggedStruct("connection", {
+    direction: Schema.Literals(["local", "outbound"]),
+    targetEnvironmentId: EnvironmentId,
+    targetEnvironmentLabel: Schema.optionalKey(TrimmedNonEmptyString),
+    targetThreadId: ThreadId,
+    targetThreadTitle: Schema.optionalKey(Schema.String),
+    targetPort: PositiveInt,
+    ttlMs: PositiveInt,
+    expiresAt: IsoDateTime,
+    answers: Schema.Array(ContainerApprovalAnswer),
+  }),
 ]);
 export type ContainerApprovalDetail = typeof ContainerApprovalDetail.Type;
+
+export const CONTAINER_C2C_DEFAULT_TTL_MS = 60 * 60 * 1000;
+export const CONTAINER_C2C_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+export const CONTAINER_RESERVED_PORTS: ReadonlySet<number> = new Set([4096, 18080, 18081, 18082]);
+
+export const ContainerC2CDirection = Schema.Literals(["local", "outbound", "inbound"]);
+export type ContainerC2CDirection = typeof ContainerC2CDirection.Type;
+
+export const ContainerC2CDesiredState = Schema.Literals([
+  "pending",
+  "active",
+  "revoked",
+  "expired",
+]);
+export type ContainerC2CDesiredState = typeof ContainerC2CDesiredState.Type;
+
+export const ContainerC2CInstalledState = Schema.Literals([
+  "absent",
+  "installing",
+  "installed",
+  "failed",
+]);
+export type ContainerC2CInstalledState = typeof ContainerC2CInstalledState.Type;
+
+export const ContainerC2CConnection = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  direction: ContainerC2CDirection,
+  sourceEnvironmentId: EnvironmentId,
+  sourceInstanceId: TrimmedNonEmptyString,
+  sourceThreadId: ThreadId,
+  sourceGeneration: NonNegativeInt,
+  targetEnvironmentId: EnvironmentId,
+  targetInstanceId: TrimmedNonEmptyString,
+  targetThreadId: ThreadId,
+  targetGeneration: NonNegativeInt,
+  targetPort: PositiveInt,
+  localPort: Schema.NullOr(PositiveInt),
+  desiredState: ContainerC2CDesiredState,
+  installedState: ContainerC2CInstalledState,
+  revision: PositiveInt,
+  approvedAt: IsoDateTime,
+  expiresAt: IsoDateTime,
+  approvedTtlMs: PositiveInt,
+  peerAckRevision: Schema.NullOr(PositiveInt),
+  peerNotificationPending: Schema.Boolean,
+  revokedAt: Schema.NullOr(IsoDateTime),
+  revocationReason: Schema.NullOr(Schema.String),
+  installError: Schema.NullOr(Schema.String),
+  updatedAt: IsoDateTime,
+});
+export type ContainerC2CConnection = typeof ContainerC2CConnection.Type;
 
 export const ContainerPendingApproval = Schema.Struct({
   requestId: RuntimeRequestId,
@@ -679,6 +742,57 @@ export const ContainerReleaseHeldFilesInput = Schema.Struct({
 });
 export type ContainerReleaseHeldFilesInput = typeof ContainerReleaseHeldFilesInput.Type;
 
+export const ContainerRequestConnectionInput = Schema.Struct({
+  commandId: CommandId,
+  sourceThreadId: ThreadId,
+  targetEnvironmentId: Schema.optionalKey(EnvironmentId),
+  targetThreadId: ThreadId,
+  targetPort: PositiveInt,
+  ttlMs: Schema.optionalKey(PositiveInt),
+  reason: Schema.optionalKey(Schema.String),
+});
+export type ContainerRequestConnectionInput = typeof ContainerRequestConnectionInput.Type;
+
+export const ContainerRenewConnectionInput = Schema.Struct({
+  commandId: CommandId,
+  grantId: TrimmedNonEmptyString,
+  ttlMs: Schema.optionalKey(PositiveInt),
+});
+export type ContainerRenewConnectionInput = typeof ContainerRenewConnectionInput.Type;
+
+export const ContainerRevokeConnectionInput = Schema.Struct({
+  commandId: CommandId,
+  grantId: TrimmedNonEmptyString,
+  reason: Schema.optionalKey(Schema.String),
+});
+export type ContainerRevokeConnectionInput = typeof ContainerRevokeConnectionInput.Type;
+
+export const ContainerListConnectionsInput = Schema.Struct({
+  threadId: Schema.optionalKey(ThreadId),
+  includeTerminal: Schema.optionalKey(Schema.Boolean),
+});
+export type ContainerListConnectionsInput = typeof ContainerListConnectionsInput.Type;
+
+export const ContainerListConnectionsResult = Schema.Struct({
+  connections: Schema.Array(ContainerC2CConnection),
+});
+export type ContainerListConnectionsResult = typeof ContainerListConnectionsResult.Type;
+
+export const ContainerConnectionRequestResult = Schema.Struct({
+  commandId: CommandId,
+  status: Schema.Literals(["pending_approval", "active", "pending", "declined", "refused"]),
+  requestId: Schema.optionalKey(RuntimeRequestId),
+  connection: Schema.optionalKey(ContainerC2CConnection),
+  message: Schema.optionalKey(Schema.String),
+});
+export type ContainerConnectionRequestResult = typeof ContainerConnectionRequestResult.Type;
+
+export const ContainerConnectionMutationResult = Schema.Struct({
+  commandId: CommandId,
+  connection: ContainerC2CConnection,
+});
+export type ContainerConnectionMutationResult = typeof ContainerConnectionMutationResult.Type;
+
 /**
  * The Docker engine or container broker is unavailable for a confined thread.
  * Always classified non-fallback: a container thread waits with this notice and never runs on host.
@@ -719,6 +833,13 @@ export const ContainerConfinementErrorCode = Schema.Literals([
   "model_account_not_approved",
   "endpoint_fingerprint_mismatch",
   "unsupported_model_endpoint",
+  "reserved_port",
+  "lease_exceeds_maximum",
+  "connection_revoked",
+  "connection_expired",
+  "connection_conflict",
+  "mesh_unavailable",
+  "remote_confinement_required",
 ]);
 export type ContainerConfinementErrorCode = typeof ContainerConfinementErrorCode.Type;
 

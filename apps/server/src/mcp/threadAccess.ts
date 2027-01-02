@@ -101,6 +101,12 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
   threadId: ThreadId,
   message: string,
 ) {
+  if (scope.remoteConfinedPrincipal !== undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_found",
+      message,
+    });
+  }
   if ((threadId as string) === (scope.environmentId as string)) {
     return yield* new OrchestratorMcpFailure({
       code: "thread_not_found",

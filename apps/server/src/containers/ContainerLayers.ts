@@ -17,10 +17,12 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ConfinedWorkspaces from "./ConfinedWorkspaces.ts";
+import * as ContainerAntigravityLaunch from "./ContainerAntigravityLaunch.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerClaudeLaunch from "./ContainerClaudeLaunch.ts";
 import * as ContainerCodexLaunch from "./ContainerCodexLaunch.ts";
+import * as ContainerConnections from "./ContainerConnections.ts";
 import * as ContainerEngineWatch from "./ContainerEngineWatch.ts";
 import * as ContainerExit from "./ContainerExit.ts";
 import * as ContainerFiles from "./ContainerFiles.ts";
@@ -41,6 +43,7 @@ import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerSpawnGuard from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerSystemRuntime from "./ContainerSystemRuntime.ts";
 import * as ContainerTarget from "./ContainerTarget.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import * as ContainerTranscripts from "./ContainerTranscripts.ts";
@@ -608,6 +611,7 @@ export const layer = (() => {
   const stage2b = Layer.mergeAll(
     ContainerWorkspaceSeed.layer,
     ContainerWorkspaceInspection.layer,
+    ContainerSystemRuntime.layer,
   ).pipe(Layer.provideMerge(stage2));
   const stage3 = Layer.mergeAll(
     layerEngineProbe,
@@ -626,7 +630,10 @@ export const layer = (() => {
     ContainerClaudeLaunch.layer,
     ContainerCodexLaunch.layer,
     ContainerOpenCodeLaunch.layer,
+    ContainerConnections.layer,
   ).pipe(Layer.provideMerge(stage4));
   const stage6 = ContainerFiles.layer.pipe(Layer.provideMerge(stage5));
-  return ContainerTranscripts.layer.pipe(Layer.provideMerge(stage6));
+  return Layer.mergeAll(ContainerTranscripts.layer, ContainerAntigravityLaunch.layer).pipe(
+    Layer.provideMerge(stage6),
+  );
 })();

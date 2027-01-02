@@ -32,6 +32,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import packageJson from "../../package.json" with { type: "json" };
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ContainerConnections from "../containers/ContainerConnections.ts";
 import * as ServerMachine from "../environment/ServerEnvironmentMachine.ts";
 import * as HeadlessUpdate from "../update/HeadlessUpdate.ts";
 import * as Mesh from "./Mesh.ts";
@@ -82,6 +83,7 @@ const IDENTITY_ONLY_PATHS: ReadonlySet<string> = new Set([
   MESH_LOOK_PATH,
   Mesh.MESH_UPDATE_PATH,
   FLEET_REPLICA_PATH,
+  ContainerConnections.MESH_CONTAINER_C2C_PATH,
   "/oauth/mcp/decision",
   "/oauth/mcp/token",
 ]);
@@ -124,6 +126,10 @@ export const layerIngressGate = HttpRouter.middleware(
 const decodeUpdateRequest = Schema.decodeUnknownOption(Schema.fromJsonString(MeshUpdateRequest));
 const decodeSessionRequest = Schema.decodeUnknownEffect(MeshSessionRequest);
 const decodeLook = Schema.decodeUnknownEffect(MachineLook);
+const MAX_CONTAINER_C2C_BODY_BYTES = 64 * 1024;
+const decodeContainerC2CRequestJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ContainerConnections.ContainerC2CPeerRequest),
+);
 
 /**
  * The paired controller's side of "no second code": its helper-authenticated stream asks for the
@@ -423,10 +429,90 @@ export const layerOpenRoutes = Layer.mergeAll(
   ),
 );
 
+/**
+ * Authenticated paired Mesh RPC for cross-machine C2C coordination (§7.5).
+ * Requires an unforwarded Mesh ingress peer holding current `control` or `control_fleet_sync`,
+ * derives caller identity strictly from `MeshIngress.peerOf` + `MeshControl.status`, and rejects
+ * unpaired, chat-only, or forwarded callers.
+ */
+export const layerContainerC2CRoute = HttpRouter.add(
+  "POST",
+  ContainerConnections.MESH_CONTAINER_C2C_PATH,
+  Effect.gen(function* () {
+    const ingress = yield* MeshIngress.MeshIngress;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const peer = ingress.peerOf(request);
+    if (Option.isNone(peer) || peer.value.forwarded === true) return notFound;
+    if (!MeshIngress.meshRoleMayLink(peer.value.role)) {
+      return HttpServerResponse.empty({ status: 403 });
+    }
+    const peerGeneration = peer.value.generation?.trim() ?? "";
+    if (peerGeneration.length === 0) {
+      return HttpServerResponse.empty({ status: 403 });
+    }
+    const status = yield* (yield* MeshControl.MeshControl).status.pipe(Effect.option);
+    const controllerGrant = Option.flatMap(status, (helper) =>
+      Option.fromNullishOr(
+        helper.controllers.find(
+          (entry) =>
+            entry.controller_id === peer.value.controllerId &&
+            MeshIngress.meshRoleMayLink(entry.role) &&
+            entry.generation === peerGeneration,
+        ),
+      ),
+    );
+    if (Option.isNone(controllerGrant)) {
+      return HttpServerResponse.empty({ status: 403 });
+    }
+    const connections = yield* Effect.serviceOption(ContainerConnections.ContainerConnections);
+    if (Option.isNone(connections)) {
+      return HttpServerResponse.jsonUnsafe(
+        {
+          ok: false,
+          status: "unavailable",
+          reason: "Container connections service is not enabled on this server.",
+        } satisfies ContainerConnections.ContainerC2CPeerResponse,
+        { status: 503, headers: NO_STORE },
+      );
+    }
+    const contentLengthHeader = request.headers["content-length"];
+    if (contentLengthHeader !== undefined) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_CONTAINER_C2C_BODY_BYTES) {
+        return HttpServerResponse.empty({ status: 413 });
+      }
+    }
+    const rawBytes = yield* request.arrayBuffer.pipe(Effect.option);
+    if (Option.isNone(rawBytes)) return badRequest;
+    if (rawBytes.value.byteLength > MAX_CONTAINER_C2C_BODY_BYTES) {
+      return HttpServerResponse.empty({ status: 413 });
+    }
+    const rawText = yield* Effect.try({
+      try: () => new TextDecoder("utf-8", { fatal: true }).decode(rawBytes.value),
+      catch: () => undefined,
+    }).pipe(Effect.option);
+    if (Option.isNone(rawText)) return badRequest;
+    const payload = yield* decodeContainerC2CRequestJson(rawText.value).pipe(Effect.option);
+    if (Option.isNone(payload)) return badRequest;
+    const caller: ContainerConnections.VerifiedMeshC2CPeer = {
+      controllerId: peer.value.controllerId,
+      pairingGeneration: controllerGrant.value.generation,
+      pairingIdentity: `${peer.value.controllerId}:${controllerGrant.value.generation}`,
+      sourceInstanceId: peer.value.controllerId,
+    };
+    const response = yield* connections.value.handleInboundPeerRpc({
+      caller,
+      request: payload.value,
+    });
+    return HttpServerResponse.jsonUnsafe(response, { headers: NO_STORE });
+  }),
+);
+
 export const layerRoutes = Layer.mergeAll(
   layerSessionRoute,
   layerLookRoute,
   layerUpdateRoutes,
+  layerContainerC2CRoute,
   layerStatusRoute,
   layerStatusWaitRoute,
   layerCommandRoute,

@@ -15,7 +15,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
@@ -44,11 +47,25 @@ export class ServerEnvironmentIdPersistenceError extends Schema.TaggedError<Serv
   }
 }
 
+export interface ContainerCapabilitySnapshot {
+  readonly containerC2c: boolean;
+  readonly containerEditorSsh: boolean;
+}
+
 export class ServerEnvironment extends Context.Service<
   ServerEnvironment,
   {
     readonly getEnvironmentId: Effect.Effect<EnvironmentId>;
     readonly getDescriptor: Effect.Effect<ExecutionEnvironmentDescriptor>;
+    readonly setContainerCapabilities?: (patch: {
+      readonly containerC2c?: boolean | undefined;
+      readonly containerEditorSsh?: boolean | undefined;
+    }) => Effect.Effect<void>;
+    readonly subscribeContainerCapabilities?: Effect.Effect<
+      Stream.Stream<ContainerCapabilitySnapshot>,
+      never,
+      Scope.Scope
+    >;
   }
 >()("noli/environment/ServerEnvironment") {}
 
@@ -267,6 +284,7 @@ export const make = Effect.gen(function* () {
       dockerAccessDigest: true,
       containers: true,
       containerStats: true,
+      containerConfinement: true,
       // No engine on Windows is proven to keep the reads inside the volume.
       ...(hostPlatform === "win32" ? {} : { dockerVolumeFiles: true }),
       threadProjectFromScratch: true,
@@ -340,8 +358,30 @@ export const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => lastEnvironmentName),
   );
 
+  let containerC2cReady = false;
+  let containerEditorSshReady = false;
+  const containerCapabilityChanges = yield* PubSub.unbounded<ContainerCapabilitySnapshot>();
+
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
+    setContainerCapabilities: Effect.fn("ServerEnvironment.setContainerCapabilities")(
+      function* (patch) {
+        const nextC2c = patch.containerC2c ?? containerC2cReady;
+        const nextEditorSsh = patch.containerEditorSsh ?? containerEditorSshReady;
+        if (nextC2c === containerC2cReady && nextEditorSsh === containerEditorSshReady) {
+          return;
+        }
+        containerC2cReady = nextC2c;
+        containerEditorSshReady = nextEditorSsh;
+        yield* PubSub.publish(containerCapabilityChanges, {
+          containerC2c: containerC2cReady,
+          containerEditorSsh: containerEditorSshReady,
+        });
+      },
+    ),
+    subscribeContainerCapabilities: PubSub.subscribe(containerCapabilityChanges).pipe(
+      Effect.map((subscription) => Stream.fromSubscription(subscription)),
+    ),
     getDescriptor: Effect.gen(function* () {
       const [machineLabel, detected, name] = yield* Effect.all(
         [Fiber.join(labelFiber), serverMachine.detectedNow, environmentName],
@@ -349,6 +389,11 @@ export const make = Effect.gen(function* () {
       );
       return {
         ...baseDescriptor,
+        capabilities: {
+          ...baseDescriptor.capabilities,
+          ...(containerC2cReady ? { containerC2c: true } : {}),
+          ...(containerEditorSshReady ? { containerEditorSsh: true } : {}),
+        },
         label: name || machineLabel,
         platform: {
           os: platformOs(hostPlatform),

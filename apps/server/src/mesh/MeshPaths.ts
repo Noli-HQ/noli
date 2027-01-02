@@ -13,7 +13,7 @@ import * as ServerConfig from "../config.ts";
 import { makeOwnerOnly } from "@noli/shared/ownerOnlyDirectory";
 
 // sockaddr_un holds 108 bytes on Linux and 104 on macOS, terminator included.
-const MAX_SOCKET_PATH_BYTES = 100;
+export const MAX_SOCKET_PATH_BYTES = 100;
 
 export class MeshPaths extends Context.Service<
   MeshPaths,
@@ -29,6 +29,49 @@ export class MeshPaths extends Context.Service<
 
 /** Where the helper hands in scoped context requests: Mesh Core derives it from the ingress. */
 export const contextIngressPath = (ingressPath: string) => `${ingressPath}.context`;
+
+/** Where the helper accepts broker-originated outbound C2C streams (Mesh IPC 10). */
+export const c2cControlPath = (controlPath: string) => `${controlPath}.c2c`;
+
+/** Restricted broker endpoint paired with Mesh Core for C2C and container SSH operations. */
+export const restrictedBrokerSocketPath = (controlSocketPath: string) =>
+  NodePath.join(NodePath.dirname(controlSocketPath), "broker-r.sock");
+
+/**
+ * Validates Unix socket path length against the 100-byte sockaddr_un ceiling.
+ * Windows uses named-pipe key files and has no Unix socket length limit.
+ */
+export function validateUnixSocketPath(
+  socketPath: string,
+  platform: NodeJS.Platform,
+):
+  | { readonly ok: true; readonly bytes: number }
+  | {
+      readonly ok: false;
+      readonly bytes: number;
+      readonly maxBytes: number;
+      readonly reason: string;
+    } {
+  if (socketPath.length === 0 || socketPath.includes("\0")) {
+    return {
+      ok: false,
+      bytes: Buffer.byteLength(socketPath, "utf8"),
+      maxBytes: MAX_SOCKET_PATH_BYTES,
+      reason: "Socket path must be non-empty and contain no NUL bytes.",
+    };
+  }
+  const bytes = Buffer.byteLength(socketPath, "utf8");
+  if (platform === "win32") return { ok: true, bytes };
+  if (bytes > MAX_SOCKET_PATH_BYTES) {
+    return {
+      ok: false,
+      bytes,
+      maxBytes: MAX_SOCKET_PATH_BYTES,
+      reason: `Unix socket path (${bytes} bytes) exceeds ${MAX_SOCKET_PATH_BYTES}-byte limit: ${socketPath}`,
+    };
+  }
+  return { ok: true, bytes };
+}
 
 /**
  * Sockets live outside the home, whose path can exceed a socket address, in a folder named after it.
@@ -54,7 +97,8 @@ export function deriveMeshPaths(input: {
     candidates.find(
       (dir) =>
         Buffer.byteLength(contextIngressPath(NodePath.join(dir, "mesh-ingress.sock"))) <=
-        MAX_SOCKET_PATH_BYTES,
+          MAX_SOCKET_PATH_BYTES &&
+        Buffer.byteLength(c2cControlPath(NodePath.join(dir, "mesh.sock"))) <= MAX_SOCKET_PATH_BYTES,
     ) ?? candidates.at(-1)!;
   return at(socketDir);
 }

@@ -26,14 +26,16 @@ import * as McpServer from "effect/ai/McpServer";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
 import * as HttpBody from "effect/http/HttpBody";
+import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import { AuthSessionId, ThreadId } from "@noli/contracts/baseSchemas";
+import { AuthSessionId, type EnvironmentId, ThreadId } from "@noli/contracts/baseSchemas";
 import { DeviceToolError } from "@noli/contracts/device";
 import { managedCapabilityDenial } from "@noli/contracts/managedPolicy";
 import { OrchestrationV2LinkedSender } from "@noli/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@noli/contracts/orchestratorMcp";
+import { meshPeerLinkInstanceId } from "@noli/contracts/peerLink";
 import { PreviewAutomationError } from "@noli/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@noli/contracts/providerPolicy";
 
@@ -42,7 +44,7 @@ import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
-import { isMcpToolAllowedForConfinement } from "../containers/ContainerConfinementPolicy.ts";
+import { isMcpToolAllowedForScope } from "../containers/ContainerConfinementPolicy.ts";
 import * as ContainerIngress from "../containers/ContainerIngress.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
@@ -51,6 +53,7 @@ import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
@@ -344,6 +347,58 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+  interface McpSessionBinding {
+    readonly confinement: "container" | undefined;
+    readonly clientSessionId: string | undefined;
+    readonly parentEnvironmentId: EnvironmentId | undefined;
+    readonly parentThreadId: ThreadId | undefined;
+    readonly narrowedRuntimeMode: RuntimeMode | undefined;
+    readonly narrowedInteractionMode: ProviderInteractionMode | undefined;
+  }
+  const MAX_BOUND_MCP_SESSIONS = 10_000;
+  const sessionBindings = new Map<string, McpSessionBinding>();
+  const sessionBindingOf = (
+    admitted: McpInvocationContext.McpInvocationScope,
+  ): McpSessionBinding => ({
+    confinement: admitted.confinement,
+    clientSessionId: admitted.remoteConfinedPrincipal?.sessionId ?? admitted.client?.sessionId,
+    parentEnvironmentId: admitted.remoteConfinedPrincipal?.parentEnvironmentId,
+    parentThreadId: admitted.remoteConfinedPrincipal?.parentThreadId,
+    narrowedRuntimeMode: admitted.client?.narrowedTo?.runtimeMode,
+    narrowedInteractionMode: admitted.client?.narrowedTo?.interactionMode,
+  });
+  const sessionBindingMatches = (a: McpSessionBinding, b: McpSessionBinding): boolean => {
+    if (a.confinement !== b.confinement) return false;
+    if (a.clientSessionId !== b.clientSessionId) return false;
+    if (a.confinement !== "container") return true;
+    return (
+      a.parentEnvironmentId === b.parentEnvironmentId &&
+      a.parentThreadId === b.parentThreadId &&
+      a.narrowedRuntimeMode === b.narrowedRuntimeMode &&
+      a.narrowedInteractionMode === b.narrowedInteractionMode
+    );
+  };
+  const recordSessionBinding = (sessionId: string, binding: McpSessionBinding) => {
+    sessionBindings.delete(sessionId);
+    if (sessionBindings.size >= MAX_BOUND_MCP_SESSIONS) {
+      const oldest = sessionBindings.keys().next().value;
+      if (oldest !== undefined) sessionBindings.delete(oldest);
+    }
+    sessionBindings.set(sessionId, binding);
+  };
+  const isEventsMethodRequest = Effect.fnUntraced(function* (
+    request: HttpServerRequest.HttpServerRequest,
+  ) {
+    if (request.headers["mcp-method"]?.startsWith("events/") === true) return true;
+    if (request.method !== "POST") return false;
+    const body = yield* Effect.orElseSucceed(request.json, () => undefined);
+    const hasEventsMethod = (entry: unknown) =>
+      Predicate.isReadonlyObject(entry) &&
+      typeof entry.method === "string" &&
+      entry.method.startsWith("events/");
+    return Array.isArray(body) ? body.some(hasEventsMethod) : hasEventsMethod(body);
+  });
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -467,7 +522,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (limited.client?.linked === true && linksDisabled !== undefined) {
       return linkedEnvironmentsOff;
     }
-    // Unspoofable confinement: stamped by ContainerIngress (host broker preface) or propagated over Mesh.
+    // Unspoofable confinement: stamped by ContainerIngress (host broker preface) or verified Mesh peer link (§7.6).
     const containerIdentity = Option.isSome(containerIngress)
       ? containerIngress.value.identityOf(request)
       : Option.none();
@@ -483,12 +538,99 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         { status: 403, headers: { "cache-control": "no-store" } },
       );
     }
-    const confinement = Option.isSome(containerIdentity)
-      ? ("container" as const)
-      : limited.client?.linked === true &&
-          request.headers[McpInvocationContext.CONFINEMENT_HEADER] === "container"
-        ? ("container" as const)
-        : undefined;
+    const requestedConfinement = request.headers[McpInvocationContext.CONFINEMENT_HEADER];
+    let confinement: "container" | undefined;
+    let remoteConfinedPrincipal: McpInvocationContext.McpRemoteConfinedPrincipal | undefined;
+    if (Option.isSome(containerIdentity)) {
+      confinement = "container";
+    } else if (requestedConfinement !== undefined) {
+      if (requestedConfinement !== "container") {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: "invalid_confinement_header",
+            message: "Unsupported Noli-Confinement header value.",
+          },
+          { status: 403, headers: { "cache-control": "no-store" } },
+        );
+      }
+      if (
+        limited.client?.linked !== true ||
+        limited.client.meshControllerId === undefined ||
+        limited.client.meshGeneration === undefined
+      ) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: "remote_confinement_denied",
+            message:
+              "Remote container confinement requires a verified Noli Mesh peer-link session.",
+          },
+          { status: 403, headers: { "cache-control": "no-store" } },
+        );
+      }
+      if (limited.client.senderThread === undefined) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: "remote_confinement_parent_required",
+            message:
+              "Remote container confinement requires an authenticated parent thread context.",
+          },
+          { status: 403, headers: { "cache-control": "no-store" } },
+        );
+      }
+      const parentEnvId = limited.client.senderThread.environmentId;
+      const envMismatchResponse = HttpServerResponse.jsonUnsafe(
+        {
+          error: "remote_confinement_environment_mismatch",
+          message:
+            "Remote container confinement parent environmentId does not match the authenticated peer link.",
+        },
+        { status: 403, headers: { "cache-control": "no-store" } },
+      );
+      if (
+        parentEnvId === limited.environmentId ||
+        (limited.client.peerEnvironmentId !== undefined &&
+          parentEnvId !== limited.client.peerEnvironmentId)
+      ) {
+        return envMismatchResponse;
+      }
+      if (Option.isSome(peerLinks)) {
+        // Pure SQLite lookups only: never trigger PeerLinks.list network probes on hot /mcp calls.
+        const meshControllerId = limited.client.meshControllerId;
+        if (peerLinks.value.listStored !== undefined) {
+          const storedLinks = yield* peerLinks.value.listStored.pipe(
+            Effect.orElseSucceed(() => []),
+          );
+          const linkByController = storedLinks.find((entry) =>
+            entry.urls.some((url) => meshPeerLinkInstanceId(url) === meshControllerId),
+          );
+          if (linkByController !== undefined && linkByController.environmentId !== parentEnvId) {
+            return envMismatchResponse;
+          }
+        }
+        const linkByEnv = yield* peerLinks.value
+          .get(parentEnvId)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(linkByEnv)) {
+          const meshIds = linkByEnv.value.urls
+            .map((url) => meshPeerLinkInstanceId(url))
+            .filter((id): id is string => id !== null);
+          if (meshIds.length > 0 && !meshIds.includes(meshControllerId)) {
+            return envMismatchResponse;
+          }
+        }
+      }
+      confinement = "container";
+      remoteConfinedPrincipal = {
+        sessionId: limited.client.sessionId,
+        meshControllerId: limited.client.meshControllerId,
+        meshGeneration: limited.client.meshGeneration,
+        parentEnvironmentId: parentEnvId,
+        parentThreadId: limited.client.senderThread.threadId,
+        ...(limited.client.senderThread.title.length === 0
+          ? {}
+          : { parentTitle: limited.client.senderThread.title }),
+      };
+    }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       confinement === "container"
@@ -499,6 +641,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
+      requestNamespace:
+        remoteConfinedPrincipal !== undefined
+          ? `remote-confined:${remoteConfinedPrincipal.sessionId}:${remoteConfinedPrincipal.parentEnvironmentId}:${remoteConfinedPrincipal.parentThreadId}`
+          : limited.requestNamespace,
+      capabilities:
+        remoteConfinedPrincipal !== undefined
+          ? new Set<McpInvocationContext.McpCapability>(["orchestration"])
+          : limited.capabilities,
       questionCursor:
         limited.client?.linked === true
           ? request.headers[McpInvocationContext.QUESTION_CURSOR_HEADER]
@@ -510,6 +660,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ...(forge === undefined ? {} : { forge }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
       ...(confinement === undefined ? {} : { confinement }),
+      ...(remoteConfinedPrincipal === undefined ? {} : { remoteConfinedPrincipal }),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
@@ -519,12 +670,80 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
-    if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+    const withConfinementHeader = (response: HttpServerResponse.HttpServerResponse) =>
+      admitted.confinement === "container"
+        ? HttpServerResponse.setHeader(
+            response,
+            McpInvocationContext.CONFINEMENT_ENFORCED_HEADER,
+            "container",
+          )
+        : response;
+    if (admitted.confinement === "container" && (yield* isEventsMethodRequest(request))) {
+      return withConfinementHeader(
+        HttpServerResponse.jsonUnsafe(
+          {
+            error: "events_denied",
+            message: "MCP event subscriptions are not permitted for confined callers.",
+          },
+          { status: 403, headers: { "cache-control": "no-store" } },
+        ),
+      );
+    }
+    const incomingSessionId = request.headers["mcp-session-id"];
+    const currentBinding = sessionBindingOf(admitted);
+    if (incomingSessionId !== undefined) {
+      const existingBinding = sessionBindings.get(incomingSessionId);
+      if (existingBinding !== undefined) {
+        if (!sessionBindingMatches(existingBinding, currentBinding)) {
+          return withConfinementHeader(
+            HttpServerResponse.jsonUnsafe(
+              {
+                error: "session_confinement_mismatch",
+                message: "MCP session confinement or principal does not match this request.",
+              },
+              { status: 403, headers: { "cache-control": "no-store" } },
+            ),
+          );
+        }
+        // Refresh LRU recency on active session hit so live sessions stay bound.
+        sessionBindings.delete(incomingSessionId);
+        sessionBindings.set(incomingSessionId, existingBinding);
+      }
+    }
+    if (yield* isUndefinedNotification(request)) {
+      return withConfinementHeader(HttpServerResponse.empty({ status: 202 }));
+    }
     const linkExpiresAt = admitted.client?.linkExpiresAt;
+    const isStatelessProtocol = mcpProtocols.some(
+      (protocol) =>
+        protocol.runtime._tag === "Stateless" &&
+        protocol.protocolVersion === request.headers["mcp-protocol-version"],
+    );
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+      Effect.tap(() =>
+        // Append AFTER McpServer's own pre-response handler so we see the final `mcp-session-id` header and status.
+        HttpEffect.appendPreResponseHandler((_req, finalResponse) =>
+          Effect.sync(() => {
+            if (incomingSessionId === undefined && finalResponse.status === 200) {
+              const createdSessionId = finalResponse.headers["mcp-session-id"];
+              if (createdSessionId !== undefined && createdSessionId.length > 0) {
+                recordSessionBinding(createdSessionId, currentBinding);
+              }
+            } else if (
+              incomingSessionId !== undefined &&
+              ((request.method === "DELETE" && finalResponse.status === 204) ||
+                (finalResponse.status === 404 && !isStatelessProtocol))
+            ) {
+              sessionBindings.delete(incomingSessionId);
+            }
+            return withConfinementHeader(finalResponse);
+          }),
+        ),
+      ),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
+      Effect.map(withConfinementHeader),
       Effect.map((response) =>
         linkExpiresAt === undefined
           ? response
@@ -1702,7 +1921,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             new McpSchema.InvalidParams({ message: `Cannot invoke '${name}' via tool_call.` }),
           );
         }
-        if (!isMcpToolAllowedForConfinement(invocation.confinement, name)) {
+        if (!isMcpToolAllowedForScope(invocation, name)) {
           return Effect.fail(
             new McpSchema.InvalidParams({
               message: `Tool '${name}' is not permitted for confined container threads.`,
@@ -1796,7 +2015,7 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      if (!isMcpToolAllowedForConfinement(Option.getOrUndefined(scope)?.confinement, target)) {
+      if (!isMcpToolAllowedForScope(Option.getOrUndefined(scope), target)) {
         return false;
       }
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
@@ -1831,7 +2050,15 @@ export const layerToolSearch = Layer.mergeAll(
  */
 const webhookPrincipal = Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
   Effect.flatMap((scope) => {
-    const client = Option.getOrUndefined(scope)?.client;
+    const current = Option.getOrUndefined(scope);
+    if (current?.confinement === "container" || current?.remoteConfinedPrincipal !== undefined) {
+      return Effect.fail(
+        new McpSchema.Forbidden({
+          message: "Webhook delivery is not permitted for confined container callers.",
+        }),
+      );
+    }
+    const client = current?.client;
     return client === undefined
       ? Effect.fail(
           new McpSchema.Forbidden({

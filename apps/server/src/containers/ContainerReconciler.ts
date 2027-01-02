@@ -10,11 +10,14 @@ import {
   ContainerOperationError,
   ContainerPolicy,
   type ContainerAnswerApprovalInput,
+  type ContainerApprovalAnswer,
+  type ContainerApprovalDetail,
   type ContainerArchivedRetention,
   type ContainerBlockedEntry,
   type ContainerDeleteConfirmation,
   type ContainerDeleteConfirmationEntry,
   type ContainerDesiredState,
+  type ContainerEngineIssueKind,
   type ContainerEngineStatus,
   type ContainerError,
   type ContainerForkAccepted,
@@ -40,6 +43,7 @@ import {
   type ContainerRestartInput,
   type ContainerRevokeGrantInput,
   type ContainerSharedFolderRule,
+  type ContainerShellStatus,
   type ContainerStateEvent,
   type ContainerStatsEvent,
   type ContainerSubscribeLogsInput,
@@ -84,6 +88,10 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ContainerApprovals from "./ContainerApprovals.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
+import {
+  CONTAINER_ANTIGRAVITY_FS_ROOT,
+  CONTAINER_ANTIGRAVITY_MOUNT_ROOT,
+} from "./overlayTargets.ts";
 import {
   clearOmittedMcpServersForThread,
   getOmittedMcpServersForThread,
@@ -421,6 +429,38 @@ interface IssuedDeleteConfirmation {
   readonly expiresAtMs: number;
 }
 
+export interface PreparedConnectionApproval {
+  readonly requestId: RuntimeRequestId;
+  readonly threadId: ThreadId;
+  readonly answer: ContainerApprovalAnswer;
+  readonly grantRow: ContainerStore.ContainerC2CGrantRow | null;
+  readonly denialWindowCutoffIso: string | null;
+}
+
+export interface ConnectionApprovalHandler {
+  /** Validates port/TTL/endpoints and resolves peer metadata BEFORE taking the project approval lock (Rule #3). */
+  readonly prepare: (input: {
+    readonly requestId: RuntimeRequestId;
+    readonly threadId: ThreadId;
+    readonly detail: Extract<ContainerApprovalDetail, { readonly _tag: "connection" }>;
+    readonly answer: ContainerApprovalAnswer;
+  }) => Effect.Effect<PreparedConnectionApproval, ContainerError>;
+  /** Persists the approved grant BEFORE EventSink settlement; returns the persisted grantId if created. */
+  readonly commit: (
+    prepared: PreparedConnectionApproval,
+  ) => Effect.Effect<{ readonly grantId: string | null }, ContainerError>;
+  /** Compensates/revokes a persisted grant if EventSink settlement subsequently fails. */
+  readonly compensate: (input: {
+    readonly requestId: RuntimeRequestId;
+    readonly grantId: string;
+  }) => Effect.Effect<void>;
+  /** Invoked strictly AFTER EventSink settlement succeeds so reconciliation never races settlement. */
+  readonly onSettled?: (input: {
+    readonly requestId: RuntimeRequestId;
+    readonly grantId: string | null;
+  }) => Effect.Effect<void>;
+}
+
 export class ContainerReconciler extends Context.Service<
   ContainerReconciler,
   {
@@ -593,6 +633,22 @@ export class ContainerReconciler extends Context.Service<
         reason: "stop" | "rebuild" | "import" | "delete",
       ) => Effect.Effect<void>,
     ) => () => void;
+    /** Registers the handler invoked when a `"connection"` container approval is answered. */
+    readonly registerConnectionApprovalHandler?: (handler: ConnectionApprovalHandler) => () => void;
+    /** Emits shell container status updates only on actualState / engineIssue / taintReason transitions. */
+    readonly subscribeShellStatusUpdates?: () => Stream.Stream<{
+      readonly threadId: ThreadId;
+      readonly containerStatus: ContainerShellStatus;
+    }>;
+    /** Scoped PubSub subscription for shell container status updates (subscribe before loading snapshots). */
+    readonly subscribeShellStatusChanges?: Effect.Effect<
+      PubSub.Subscription<{
+        readonly threadId: ThreadId;
+        readonly containerStatus: ContainerShellStatus;
+      }>,
+      never,
+      Scope.Scope
+    >;
     /** Snapshot of bounded recent operations for a thread. */
     readonly recentOperations: (threadId: ThreadId) => ReadonlyArray<ContainerOperationRecord>;
   }
@@ -686,6 +742,37 @@ const make = Effect.gen(function* () {
   const lifecycleListeners = new Set<
     (threadId: ThreadId, reason: "stop" | "rebuild" | "import" | "delete") => Effect.Effect<void>
   >();
+  let connectionApprovalHandler: ConnectionApprovalHandler | null = null;
+  const registerConnectionApprovalHandler = (handler: ConnectionApprovalHandler): (() => void) => {
+    connectionApprovalHandler = handler;
+    return () => {
+      if (connectionApprovalHandler === handler) connectionApprovalHandler = null;
+    };
+  };
+  const shellStatusPubSub = yield* PubSub.unbounded<{
+    readonly threadId: ThreadId;
+    readonly containerStatus: ContainerShellStatus;
+  }>();
+  const lastShellStatusByThread = new Map<string, string>();
+  let lastKnownEngineIssue: ContainerEngineIssueKind | null = null;
+  const emitShellStatusIfChanged = (
+    threadId: ThreadId,
+    containerStatus: ContainerShellStatus,
+  ): Effect.Effect<void> => {
+    const key = `${containerStatus.actualState}|${containerStatus.engineIssue ?? ""}|${containerStatus.taintReason ?? ""}`;
+    if (lastShellStatusByThread.get(threadId) === key) {
+      if (containerStatus.actualState === "deleted") {
+        lastShellStatusByThread.delete(threadId);
+      }
+      return Effect.void;
+    }
+    if (containerStatus.actualState === "deleted") {
+      lastShellStatusByThread.delete(threadId);
+    } else {
+      lastShellStatusByThread.set(threadId, key);
+    }
+    return PubSub.publish(shellStatusPubSub, { threadId, containerStatus }).pipe(Effect.asVoid);
+  };
   const registerLifecycleListener = (
     listener: (
       threadId: ThreadId,
@@ -951,6 +1038,7 @@ const make = Effect.gen(function* () {
       return {
         gitHosts: [] as ReadonlyArray<string>,
         remotes: [] as ReadonlyArray<ContainerGit.HostGitRemoteDescriptor>,
+        gitConfigEnv: {} as Readonly<Record<string, string>>,
       };
     }
     const prepared = yield* gitAuthz.value
@@ -964,11 +1052,16 @@ const make = Effect.gen(function* () {
       return {
         gitHosts: [] as ReadonlyArray<string>,
         remotes: [] as ReadonlyArray<ContainerGit.HostGitRemoteDescriptor>,
+        gitConfigEnv: {} as Readonly<Record<string, string>>,
       };
     }
     threadGitHosts.set(record.threadId, new Set(prepared.gitHosts));
     yield* ingress.registerGitBinding(record.threadId, prepared.binding);
-    return { gitHosts: prepared.gitHosts, remotes: prepared.remotes };
+    return {
+      gitHosts: prepared.gitHosts,
+      remotes: prepared.remotes,
+      gitConfigEnv: prepared.gitConfigEnv,
+    };
   });
 
   const gatewayHostsForThread = Effect.fnUntraced(function* (
@@ -993,6 +1086,42 @@ const make = Effect.gen(function* () {
   ): ReadonlyArray<string> => {
     const blocked = new Set<string>([...gatewayHosts, ...gitHosts]);
     return allowedHosts.filter((host) => !blocked.has(host.toLowerCase()));
+  };
+
+  const buildBrokerAttachInput = (input: {
+    readonly dockerEndpoint: string;
+    readonly threadId: ThreadId;
+    readonly containerId: string;
+    readonly generation: number;
+    readonly bridgeUser: string;
+    readonly harnessUser: string;
+    readonly antigravityVolume: string | null;
+    readonly allowedHosts: ReadonlyArray<string>;
+    readonly gatewayHosts: ReadonlyArray<string>;
+    readonly gitHosts: ReadonlyArray<string>;
+    readonly gitConfigEnv: Readonly<Record<string, string>>;
+  }): ContainerBroker.BrokerAttachInput => {
+    const restrictedEnv = ContainerBroker.buildRestrictedGitEnv(input.gitConfigEnv);
+    const fsRoots =
+      input.antigravityVolume !== null
+        ? {
+            ...ContainerBroker.DEFAULT_FS_ROOTS,
+            [CONTAINER_ANTIGRAVITY_FS_ROOT]: CONTAINER_ANTIGRAVITY_MOUNT_ROOT,
+          }
+        : undefined;
+    return {
+      dockerEndpoint: input.dockerEndpoint,
+      threadId: input.threadId,
+      containerId: input.containerId,
+      generation: input.generation,
+      bridgeUser: input.bridgeUser,
+      harnessUser: input.harnessUser,
+      ...(fsRoots === undefined ? {} : { fsRoots }),
+      allowedHosts: input.allowedHosts,
+      gatewayHosts: input.gatewayHosts,
+      gitHosts: input.gitHosts,
+      ...(restrictedEnv.length === 0 ? {} : { restrictedEnv }),
+    };
   };
 
   const clearHomeVolumesSafe = Effect.fnUntraced(function* (
@@ -1032,7 +1161,8 @@ const make = Effect.gen(function* () {
       meta?.claudeVolume ?? ContainerRuntime.claudeVolumeName(threadId),
       meta?.codexVolume ?? ContainerRuntime.codexVolumeName(threadId),
       meta?.opencodeVolume ?? ContainerRuntime.opencodeVolumeName(threadId),
-      meta?.antigravityVolume ?? null,
+      meta?.antigravityVolume ??
+        ((meta?.volumeLayout ?? 0) >= 4 ? ContainerRuntime.antigravityVolumeName(threadId) : null),
     ]);
     if (latest.engineId !== null) {
       yield* runtime.removeVolumes(volumes, latest.engineId);
@@ -1098,12 +1228,55 @@ const make = Effect.gen(function* () {
   const publishThreadUpdate = (
     threadId: ThreadId,
     event: Extract<ContainerStateEvent, { readonly type: "update" }>,
-  ) => PubSub.publish(statePubSub, { threadId, event }).pipe(Effect.asVoid);
+  ) =>
+    PubSub.publish(statePubSub, { threadId, event }).pipe(
+      Effect.andThen(
+        event.record !== undefined
+          ? Effect.gen(function* () {
+              const rec = event.record!;
+              const engineIssue: ContainerEngineIssueKind | null =
+                rec.actualState === "running" || rec.actualState === "deleted"
+                  ? null
+                  : ((yield* store.getRuntimeMeta(threadId).pipe(Effect.orElseSucceed(() => null)))
+                      ?.waitReason ?? null);
+              yield* emitShellStatusIfChanged(threadId, {
+                actualState: rec.actualState,
+                engineIssue,
+                taintReason: rec.taintReason,
+              });
+            })
+          : Effect.void,
+      ),
+      Effect.asVoid,
+    );
 
   const publishEngineStatusNow = Effect.fnUntraced(function* () {
     const retained = yield* store.countRetainedDeletes();
     const status = yield* runtime.probeEngineStatus(retained);
     yield* PubSub.publish(engineStatusPubSub, status);
+    const nextIssue: ContainerEngineIssueKind | null =
+      status.status === "ready" ? null : status.status;
+    if (nextIssue !== lastKnownEngineIssue) {
+      lastKnownEngineIssue = nextIssue;
+      const activeContainers = yield* store
+        .listAllActiveContainers()
+        .pipe(Effect.orElseSucceed(() => []));
+      for (const rec of activeContainers) {
+        if (rec.actualState === "running" || rec.actualState === "deleted") continue;
+        const meta = yield* store
+          .getRuntimeMeta(rec.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        // Align with ProjectionStore snapshots: only parked waiting threads carry engineIssue;
+        // idle stopped containers never display a phantom fault.
+        const engineIssue: ContainerEngineIssueKind | null =
+          meta?.waitReason != null ? (nextIssue ?? meta.waitReason) : null;
+        yield* emitShellStatusIfChanged(rec.threadId, {
+          actualState: rec.actualState,
+          engineIssue,
+          taintReason: rec.taintReason,
+        });
+      }
+    }
     return status;
   });
 
@@ -1395,7 +1568,9 @@ const make = Effect.gen(function* () {
       record.actualState !== "running" &&
       !forceRecreate
     ) {
-      prebuiltOverlay = yield* overlays.value.buildForThread(record.threadId);
+      prebuiltOverlay = yield* overlays.value.buildForThread(record.threadId, {
+        antigravity: true,
+      });
       overlayOmittedByThread.set(record.threadId, prebuiltOverlay.omitted);
       if (runtimeMeta?.overlayDesired !== prebuiltOverlay.digest) {
         yield* store.updateState(record.threadId, {
@@ -1449,17 +1624,21 @@ const make = Effect.gen(function* () {
         reusedGatewayHosts,
       );
       const reused = yield* broker
-        .attach({
-          dockerEndpoint,
-          threadId: record.threadId,
-          containerId: record.containerId,
-          generation: record.generation,
-          bridgeUser: identity.bridgeUser,
-          harnessUser: identity.harnessUser,
-          allowedHosts: reusedAllowedHosts,
-          gatewayHosts: reusedGatewayHosts,
-          gitHosts: reusedGitCtx.gitHosts,
-        })
+        .attach(
+          buildBrokerAttachInput({
+            dockerEndpoint,
+            threadId: record.threadId,
+            containerId: record.containerId,
+            generation: record.generation,
+            bridgeUser: identity.bridgeUser,
+            harnessUser: identity.harnessUser,
+            antigravityVolume: runtimeMeta?.antigravityVolume ?? null,
+            allowedHosts: reusedAllowedHosts,
+            gatewayHosts: reusedGatewayHosts,
+            gitHosts: reusedGitCtx.gitHosts,
+            gitConfigEnv: reusedGitCtx.gitConfigEnv,
+          }),
+        )
         .pipe(Effect.orElseSucceed(() => null));
       if (reused !== null && reused.ok) {
         if (reused.caPem !== undefined) {
@@ -1544,6 +1723,7 @@ const make = Effect.gen(function* () {
       yield* runtime.writeCABundle(record.threadId, caPem);
       const started = yield* runtime.startExistingContainer(containerId, record.engineId);
       if (started.status === "not_found") {
+        yield* notifyLifecycleListeners(record.threadId, "rebuild");
         containerId = null;
         generation += 1;
       }
@@ -1551,6 +1731,7 @@ const make = Effect.gen(function* () {
 
     // Prepare Git authorization + remotes ONCE with the final generation (avoiding 3x fan-out).
     const activeGitCtx = yield* prepareGitContextForThread(record, generation);
+    let mountedAntigravityVolume: string | null = runtimeMeta?.antigravityVolume ?? null;
 
     if (containerId === null) {
       createdFreshContainer = true;
@@ -1571,7 +1752,9 @@ const make = Effect.gen(function* () {
       });
       const builtOverlay =
         prebuiltOverlay ??
-        (Option.isSome(overlays) ? yield* overlays.value.buildForThread(record.threadId) : null);
+        (Option.isSome(overlays)
+          ? yield* overlays.value.buildForThread(record.threadId, { antigravity: true })
+          : null);
       if (builtOverlay !== null) {
         overlayOmittedByThread.set(record.threadId, builtOverlay.omitted);
       }
@@ -1675,6 +1858,7 @@ const make = Effect.gen(function* () {
         resolvedThreadBranch = runtimeMeta?.threadBranch ?? preparedGit.threadBranch;
       }
       containerId = created.containerId;
+      mountedAntigravityVolume = created.antigravityVolume ?? null;
       yield* store.updateState(record.threadId, {
         image: effectiveImage,
         containerId: created.containerId,
@@ -1684,6 +1868,7 @@ const make = Effect.gen(function* () {
         claudeVolume: created.claudeVolume,
         codexVolume: created.codexVolume,
         opencodeVolume: created.opencodeVolume,
+        antigravityVolume: mountedAntigravityVolume,
         workspaceVolume: isVolumeMode
           ? (created.workspaceVolume ?? runtimeMeta?.workspaceVolume ?? null)
           : null,
@@ -1721,17 +1906,21 @@ const make = Effect.gen(function* () {
       finalGatewayHosts,
     );
 
-    const attached = yield* broker.attach({
-      dockerEndpoint,
-      threadId: record.threadId,
-      containerId,
-      generation,
-      bridgeUser: identity.bridgeUser,
-      harnessUser: identity.harnessUser,
-      allowedHosts: finalAllowedHosts,
-      gatewayHosts: finalGatewayHosts,
-      gitHosts: activeGitCtx.gitHosts,
-    });
+    const attached = yield* broker.attach(
+      buildBrokerAttachInput({
+        dockerEndpoint,
+        threadId: record.threadId,
+        containerId,
+        generation,
+        bridgeUser: identity.bridgeUser,
+        harnessUser: identity.harnessUser,
+        antigravityVolume: mountedAntigravityVolume,
+        allowedHosts: finalAllowedHosts,
+        gatewayHosts: finalGatewayHosts,
+        gitHosts: activeGitCtx.gitHosts,
+        gitConfigEnv: activeGitCtx.gitConfigEnv,
+      }),
+    );
 
     if (!attached.ok) {
       if (attached.tainted) {
@@ -2269,7 +2458,11 @@ const make = Effect.gen(function* () {
         (record.engineId !== null || record.containerId !== null
           ? ContainerRuntime.opencodeVolumeName(threadId)
           : null),
-      deleteMeta?.antigravityVolume ?? null,
+      deleteMeta?.antigravityVolume ??
+        ((deleteMeta?.volumeLayout ?? 0) >= 4 &&
+        (record.engineId !== null || record.containerId !== null)
+          ? ContainerRuntime.antigravityVolumeName(threadId)
+          : null),
       deleteMeta?.workspaceVolume ?? null,
       record.gitdirVolume,
     ]);
@@ -2304,6 +2497,7 @@ const make = Effect.gen(function* () {
     overlayOmittedByThread.delete(threadId);
     threadGitHosts.delete(threadId);
     blockedHighWaterByThread.delete(threadId);
+    lastShellStatusByThread.delete(threadId);
     clearOmittedMcpServersForThread(threadId);
   });
 
@@ -3298,13 +3492,25 @@ const make = Effect.gen(function* () {
     const { effective, gatewayHosts } = yield* resolveEffectiveForRecord(record);
     const gitHosts = [...(yield* resolveGitHostsForRecord(record))];
     const allowedHosts = subtractGatewayHosts(effective.allowedHosts, gitHosts, gatewayHosts);
+    const restrictedEnv =
+      Option.isSome(gitAuthz) && record.projectRootPath !== null
+        ? ContainerBroker.buildRestrictedGitEnv(
+            (yield* gitAuthz.value
+              .getActiveGitContext({
+                threadId,
+                projectRootPath: record.projectRootPath,
+              })
+              .pipe(Effect.orElseSucceed(() => null)))?.gitConfigEnv ?? {},
+          )
+        : [];
     if (record.actualState === "running") {
-      // Never swallow broker update failures: failed revocation must surface honestly as failed.
+      // Always send restrictedEnv (including []) so cleared git config removes stale broker overrides.
       yield* broker.updatePolicy({
         threadId,
         allowedHosts,
         gatewayHosts,
         gitHosts,
+        restrictedEnv,
       });
     }
     yield* publishThreadUpdate(threadId, {
@@ -3408,7 +3614,7 @@ const make = Effect.gen(function* () {
                 const meta = yield* store.getRuntimeMeta(rec.threadId);
                 if (meta?.overlayMounted === null || meta?.overlayMounted === undefined) return;
                 const built = yield* overlays.value
-                  .buildForThread(rec.threadId)
+                  .buildForThread(rec.threadId, { antigravity: true })
                   .pipe(Effect.orElseSucceed(() => null));
                 if (built === null) return;
                 overlayOmittedByThread.set(rec.threadId, built.omitted);
@@ -3996,7 +4202,7 @@ const make = Effect.gen(function* () {
           ),
         );
     } else {
-      persistedGrantId = yield* store.insertGrant({
+      persistedGrantId = (yield* store.insertGrant({
         id: `grant_${NodeCrypto.randomUUID()}`,
         scope: "thread",
         threadId: input.threadId,
@@ -4006,7 +4212,7 @@ const make = Effect.gen(function* () {
         mode: null,
         createdAt: yield* nowIso,
         revokedAt: null,
-      });
+      })).id;
     }
     return yield* runBackgroundOperation({
       threadId: input.threadId,
@@ -4275,7 +4481,7 @@ const make = Effect.gen(function* () {
 
   const notifyApprovalWaiter = Effect.fnUntraced(function* (
     requestId: RuntimeRequestId,
-    answer: ContainerAnswerApprovalInput["answer"],
+    answer: ContainerAnswerApprovalInput["answer"] | "cancelled",
   ) {
     if (Option.isSome(approvals)) {
       yield* approvals.value.notifySettled(requestId, answer);
@@ -4321,6 +4527,80 @@ const make = Effect.gen(function* () {
   ) {
     const initial = yield* readPendingApproval(input);
     const settingsService = Option.isSome(serverSettings) ? serverSettings.value : null;
+
+    if (initial.detail._tag === "connection") {
+      const connectionDetail = initial.detail;
+      if (input.answer !== "decline" && input.answer !== "allowThread") {
+        return yield* new ContainerOperationError({
+          operation: "answerApproval",
+          detail: `Answer ${input.answer} is not valid for container connection approval ${input.requestId}.`,
+        });
+      }
+      if (input.answer === "allowThread" && connectionApprovalHandler === null) {
+        return yield* new ContainerOperationError({
+          operation: "answerApproval",
+          detail: "ContainerConnections service is unavailable to approve container connections.",
+        });
+      }
+      // Validate endpoints, port/TTL, and peer target resolution OUTSIDE locks & uninterruptible (Rule #3).
+      const prepared =
+        connectionApprovalHandler !== null
+          ? yield* connectionApprovalHandler.prepare({
+              requestId: input.requestId,
+              threadId: input.threadId,
+              detail: connectionDetail,
+              answer: input.answer,
+            })
+          : null;
+
+      return yield* withProjectApprovalLock(
+        initial.record.projectId,
+        Effect.gen(function* () {
+          const latest = yield* readPendingApproval(input);
+          if (latest.detail._tag !== "connection") {
+            return yield* new ContainerOperationError({
+              operation: "answerApproval",
+              detail: `Container approval ${input.requestId} is no longer a connection request.`,
+            });
+          }
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const committed =
+                prepared !== null && connectionApprovalHandler !== null
+                  ? yield* connectionApprovalHandler.commit(prepared)
+                  : { grantId: null };
+              yield* settleContainerApproval(
+                input.threadId,
+                latest.request,
+                latest.context,
+                input.answer,
+              ).pipe(
+                Effect.andThen(settleApprovalRow(input.requestId, input.answer)),
+                Effect.onError(() =>
+                  committed.grantId !== null && connectionApprovalHandler !== null
+                    ? connectionApprovalHandler
+                        .compensate({
+                          requestId: input.requestId,
+                          grantId: committed.grantId,
+                        })
+                        .pipe(Effect.ignoreCause)
+                    : Effect.void,
+                ),
+              );
+              if (connectionApprovalHandler?.onSettled !== undefined) {
+                yield* connectionApprovalHandler
+                  .onSettled({
+                    requestId: input.requestId,
+                    grantId: committed.grantId,
+                  })
+                  .pipe(Effect.ignoreCause);
+              }
+              yield* notifyApprovalWaiter(input.requestId, input.answer);
+            }),
+          );
+        }),
+      );
+    }
 
     // 1. Validate candidate target, Docker engine socket discovery, and filesystem realpaths
     // BEFORE taking the per-project lock so slow endpoint/FS checks never block other approvals.
@@ -4542,7 +4822,7 @@ const make = Effect.gen(function* () {
 
                 const opCommandId = CommandId.make(`container-approval-op:${input.requestId}`);
                 if (validatedSiteHost !== null) {
-                  const persistedGrantId = yield* store.insertGrant({
+                  const persistedGrantId = (yield* store.insertGrant({
                     id: `grant_${NodeCrypto.randomUUID()}`,
                     scope: "thread",
                     threadId: input.threadId,
@@ -4552,7 +4832,7 @@ const make = Effect.gen(function* () {
                     mode: null,
                     createdAt: yield* nowIso,
                     revokedAt: null,
-                  });
+                  })).id;
                   yield* settleApprovalRow(input.requestId, input.answer);
                   yield* runBackgroundOperation({
                     threadId: input.threadId,
@@ -4567,7 +4847,7 @@ const make = Effect.gen(function* () {
                 }
 
                 if (validatedFolder !== null) {
-                  const persistedGrantId = yield* store.insertGrant({
+                  const persistedGrantId = (yield* store.insertGrant({
                     id: `grant_${NodeCrypto.randomUUID()}`,
                     scope: "thread",
                     threadId: input.threadId,
@@ -4577,7 +4857,7 @@ const make = Effect.gen(function* () {
                     mode: validatedFolder.mode,
                     createdAt: yield* nowIso,
                     revokedAt: null,
-                  });
+                  })).id;
                   yield* applyApprovedFolderMount(input.threadId, opCommandId, persistedGrantId);
                   yield* mirrorApprovalSettled(input.requestId, input.answer);
                 }
@@ -5503,6 +5783,9 @@ const make = Effect.gen(function* () {
     forkToHost,
     releaseHeldFiles,
     registerLifecycleListener,
+    registerConnectionApprovalHandler,
+    subscribeShellStatusUpdates: () => Stream.fromPubSub(shellStatusPubSub),
+    subscribeShellStatusChanges: PubSub.subscribe(shellStatusPubSub),
     recentOperations: (threadId) => recentOps.list(threadId),
   });
 });

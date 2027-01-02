@@ -25,7 +25,8 @@ import {
 import * as ProviderContinuationRequests from "@noli/provider-core/server/ProviderContinuationRequests";
 import {
   assertConfinedMcpParams,
-  assertMcpToolAllowedForConfinement,
+  assertMcpToolAllowedForScope,
+  assertRemoteConfinedChildAccess,
 } from "../containers/ContainerConfinementPolicy.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -274,6 +275,21 @@ export const writesThreads = <P, A, E, R>(
           const target = yield* caller.threads
             .getThreadShell(threadId)
             .pipe(Effect.mapError(unavailable));
+          if (caller.scope.remoteConfinedPrincipal !== undefined) {
+            // Check remote confined ownership BEFORE mode/link checks and answer uniformly so
+            // unrelated Host or peer threads never leak existence or mode via error oracles (§7.6).
+            const uniformNotFound = new OrchestratorMcpFailure({
+              code: "thread_not_found",
+              message: `Thread ${threadId} was not found.`,
+            });
+            if (target === null || target.deletedAt !== null) {
+              return yield* uniformNotFound;
+            }
+            yield* assertRemoteConfinedChildAccess(
+              caller.scope.remoteConfinedPrincipal,
+              target,
+            ).pipe(Effect.mapError(() => uniformNotFound));
+          }
           if (target !== null && target.deletedAt === null) {
             yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
             yield* assertSameLink(caller, target);
@@ -539,7 +555,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     handlers[name] = (params: unknown) =>
       McpInvocationContext.McpInvocationContext.pipe(
         Effect.flatMap((scope) =>
-          assertMcpToolAllowedForConfinement(scope.confinement, name).pipe(
+          assertMcpToolAllowedForScope(scope, name).pipe(
             Effect.andThen(assertConfinedMcpParams(scope, name, params)),
           ),
         ),

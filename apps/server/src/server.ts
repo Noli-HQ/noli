@@ -52,6 +52,7 @@ import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
 import * as ManagedLimits from "./policy/managedLimits.ts";
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
+import * as MeshForward from "./mesh/MeshForward.ts";
 import * as MeshHttp from "./mesh/http.ts";
 import * as MeshIngress from "./mesh/MeshIngress.ts";
 import * as ContainerIngress from "./containers/ContainerIngress.ts";
@@ -595,12 +596,25 @@ const layerServerEnvironment = ServerEnvironment.layer.pipe(
   Layer.provide(layerServerSettings),
 );
 
+// Single memoized PeerLinks layer shared by ContainerConnections (C2C target resolution)
+// and HTTP/WS/MCP routes (PeerForwarding, PeerThreadRelay, McpHttpServer).
+const layerPeerLinks = PeerLinks.layer.pipe(
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(layerServerEnvironment),
+  Layer.provide(layerServerSettings),
+  Layer.provide(layerPersistence),
+  Layer.provide(MeshForward.layer),
+  Layer.provide(NoliServerLayers.layerMeshTransport),
+);
+
 // Container services receive DockerEngine, ServerEnvironmentIdentity (for codes.noli.environment
-// labels), and the memoized store/orchestration/settings layers.
+// labels), memoized Mesh transport & PeerLinks (for C2C IPC 10), and store/orchestration/settings layers.
 const layerContainers = NoliServerLayers.layerContainers.pipe(
   Layer.provide(layerDocker),
   Layer.provide(layerContainerStore),
   Layer.provide(layerServerEnvironment),
+  Layer.provide(layerPeerLinks),
+  Layer.provide(NoliServerLayers.layerMeshTransport),
   Layer.provide(
     Layer.mergeAll(
       RuntimeLayer.layerEventSink,
@@ -976,11 +990,11 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(PreviewBrowser.layer),
-  // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
+  // Links to other environments, shared by clients (WebSocket), agents (/mcp), and ContainerConnections.
   Layer.provide(
     Layer.merge(PeerForwarding.layer, PeerThreadRelay.layer).pipe(
       Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerLinks.layer),
+      Layer.provideMerge(layerPeerLinks),
     ),
   ),
   // Grouped because `.pipe` is only typed up to 20 steps.
