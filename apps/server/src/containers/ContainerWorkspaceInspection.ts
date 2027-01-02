@@ -108,6 +108,31 @@ const WORKSPACE_STAT_WALK_SCRIPT = [
   "fi",
 ].join("\n");
 
+/**
+ * Runs the same POSIX stat walk and hashes the entire stream inside the container so truncated
+ * walks over huge ignored trees (e.g. `node_modules`) still change `contentDigest` on any edit.
+ */
+const WORKSPACE_STAT_STREAM_HASH_SCRIPT = [
+  "set -eu",
+  "LC_ALL=C",
+  "export LC_ALL",
+  `walk_stream() {\n${WORKSPACE_STAT_WALK_SCRIPT}\n}`,
+  "hash_stream() {",
+  "  if command -v sha256sum >/dev/null 2>&1; then",
+  "    sha256sum",
+  "  elif command -v shasum >/dev/null 2>&1; then",
+  "    shasum -a 256",
+  "  else",
+  "    git -c safe.directory=/noli/gitdir --git-dir=/noli/gitdir hash-object --stdin",
+  "  fi",
+  "}",
+  'out=$(walk_stream "$@" | hash_stream)',
+  'IFS=" " read -r digest _ <<EOF',
+  "$out",
+  "EOF",
+  'printf "%s\\n" "$digest"',
+].join("\n");
+
 /** Batched POSIX symlink target reader used only when symlinks are discovered during the walk. */
 const WORKSPACE_READLINK_SCRIPT = [
   "set -eu",
@@ -210,8 +235,9 @@ export interface ParsedRefsInventory {
 }
 
 /**
- * Parses `git status --porcelain=v1 -z --untracked-files=all --ignored=traditional` output.
- * Counts staged/unstaged/untracked/conflicts independently from ignored entries and fails closed
+ * Parses `git status --porcelain=v1 -z --untracked-files=all --ignored=matching` output.
+ * Counts staged/unstaged/untracked/conflicts independently from ignored entries (with ignored
+ * directories collapsed so large trees like `node_modules` stay within budget) and fails closed
  * when the enumeration budget is exceeded.
  */
 export function parsePorcelainZInventory(
@@ -555,7 +581,10 @@ export class ContainerWorkspaceInspection extends Context.Service<
      */
     readonly inspectWorkspace: (
       record: ContainerRecord,
-      options?: { readonly maxContentHashBytes?: number | undefined },
+      options?: {
+        readonly maxContentHashBytes?: number | undefined;
+        readonly maxWalkOutputBytes?: number | undefined;
+      },
     ) => Effect.Effect<WorkspaceInspectionResult>;
   }
 >()("noli/containers/ContainerWorkspaceInspection") {}
@@ -587,9 +616,13 @@ const make = Effect.gen(function* () {
 
   const inspectWorkspace = Effect.fn("ContainerWorkspaceInspection.inspectWorkspace")(function* (
     record: ContainerRecord,
-    options?: { readonly maxContentHashBytes?: number | undefined },
+    options?: {
+      readonly maxContentHashBytes?: number | undefined;
+      readonly maxWalkOutputBytes?: number | undefined;
+    },
   ): Effect.fn.Return<WorkspaceInspectionResult> {
     const maxContentHashBytes = options?.maxContentHashBytes ?? WORKSPACE_CONTENT_HASH_MAX_BYTES;
+    const maxWalkOutputBytes = options?.maxWalkOutputBytes ?? INSPECTION_MAX_OUTPUT_BYTES;
     const unknown = (
       reason: WorkspaceInspectionUnknownReason,
       detail: string,
@@ -740,6 +773,7 @@ const make = Effect.gen(function* () {
             cmd: ReadonlyArray<string>,
             workingDir: string,
             stdin?: string,
+            maxOutputBytes = INSPECTION_MAX_OUTPUT_BYTES,
           ) {
             const socket = yield* broker.openExecStream({
               threadId: inspectExecThreadId,
@@ -752,7 +786,7 @@ const make = Effect.gen(function* () {
               socket,
               stdin,
               timeoutMs: INSPECTION_TIMEOUT_MS,
-              maxOutputBytes: INSPECTION_MAX_OUTPUT_BYTES,
+              maxOutputBytes,
             });
           });
 
@@ -1005,7 +1039,7 @@ const make = Effect.gen(function* () {
                 "--porcelain=v1",
                 "-z",
                 "--untracked-files=all",
-                "--ignored=traditional",
+                "--ignored=matching",
                 "--ignore-submodules=none",
               ],
               "/workspace",
@@ -1161,8 +1195,11 @@ const make = Effect.gen(function* () {
                 readonly ctime: string;
               }> = [];
               let walkTruncated = false;
+              let batchIndex = 0;
 
               for (let start = 0; start < filesToHash.length;) {
+                const currentBatchIndex = batchIndex;
+                batchIndex += 1;
                 const batch: Array<string> = [];
                 let argvBytes = 0;
                 while (start < filesToHash.length && batch.length < 200) {
@@ -1176,6 +1213,8 @@ const make = Effect.gen(function* () {
                 const walkExec = yield* runInHelper(
                   ["/bin/sh", "-c", WORKSPACE_STAT_WALK_SCRIPT, "--", ...batch],
                   "/workspace",
+                  undefined,
+                  maxWalkOutputBytes,
                 ).pipe(
                   Effect.map((res) => ({ ok: true as const, res })),
                   Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
@@ -1194,6 +1233,27 @@ const make = Effect.gen(function* () {
                 const truncatedBatch = walkExec.res.stdoutTruncated;
                 if (truncatedBatch) {
                   walkTruncated = true;
+                  const streamHashExec = yield* runInHelper(
+                    ["/bin/sh", "-c", WORKSPACE_STAT_STREAM_HASH_SCRIPT, "--", ...batch],
+                    "/workspace",
+                  ).pipe(
+                    Effect.map((res) => ({ ok: true as const, res })),
+                    Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+                  );
+                  if (!streamHashExec.ok) return unknownFromError(streamHashExec.err);
+                  const streamDigest = streamHashExec.res.stdout.trim();
+                  if (
+                    streamHashExec.res.exitCode !== 0 ||
+                    streamHashExec.res.stdoutTruncated ||
+                    streamHashExec.res.stderrTruncated ||
+                    !ANY_SHA_PATTERN.test(streamDigest)
+                  ) {
+                    return unknown(
+                      "inspect_failed",
+                      "Failed to hash truncated workspace stat stream cleanly.",
+                    );
+                  }
+                  hashedEntries.push(`H\0truncated-stream\0${currentBatchIndex}\0${streamDigest}`);
                 }
                 // Discard any trailing incomplete record when stdout hit the 4 MiB cap.
                 const rawStdout = truncatedBatch

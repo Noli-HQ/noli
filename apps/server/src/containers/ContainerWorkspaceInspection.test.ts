@@ -999,6 +999,38 @@ describe("ContainerWorkspaceInspection service", () => {
               expect(fifoRes.contentDigest).not.toBe(big2.contentDigest);
             }
             yield* fs.remove(ignoredDir, { recursive: true });
+
+            // 8. Large ignored directory collapsing (`--ignored=matching`) + truncated stat walk
+            // hashes the full stream in-container so edits past the walk cap still shift contentDigest.
+            const hugeNested = path.join(ignoredDir, "pkg", "nested");
+            yield* fs.makeDirectory(hugeNested, { recursive: true });
+            for (let i = 0; i < 40; i += 1) {
+              const name = `entry-${String(i).padStart(2, "0")}.dat`;
+              yield* fs.writeFileString(path.join(hugeNested, name), `payload-${i}\n`);
+            }
+            const trunc1 = yield* inspector.inspectWorkspace(record, {
+              maxContentHashBytes: 64,
+              maxWalkOutputBytes: 256,
+            });
+            expect(trunc1.status).toBe("inspected");
+            if (trunc1.status === "inspected") {
+              expect(trunc1.counts.ignored).toBe(1);
+              expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge(trunc1.counts)).toBe(
+                false,
+              );
+            }
+            const tailFile = path.join(hugeNested, "entry-39.dat");
+            yield* fs.writeFileString(tailFile, "payload-39-edited-after-truncation\n");
+            yield* Effect.promise(() => NodeFSP.utimes(tailFile, 1_800_000_020, 1_800_000_020));
+            const trunc2 = yield* inspector.inspectWorkspace(record, {
+              maxContentHashBytes: 64,
+              maxWalkOutputBytes: 256,
+            });
+            expect(trunc2.status).toBe("inspected");
+            if (trunc1.status === "inspected" && trunc2.status === "inspected") {
+              expect(trunc2.contentDigest).not.toBe(trunc1.contentDigest);
+            }
+            yield* fs.remove(ignoredDir, { recursive: true });
           }).pipe(Effect.provide(layer));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),

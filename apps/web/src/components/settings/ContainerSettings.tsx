@@ -859,7 +859,7 @@ function ContainerDefaultsSection({
               : gt`Files stored inside Docker stay in a Docker volume instead of on the host.`
         }
         control={
-          <span className="flex items-center gap-1.5">
+          <span className="flex max-w-full items-center gap-1.5">
             {project !== null && project.workspaceMode !== undefined && canWrite ? (
               <SettingResetButton
                 ariaLabel={gt`Reset Workspace storage to this machine's default`}
@@ -868,6 +868,7 @@ function ContainerDefaultsSection({
               />
             ) : null}
             <ToggleGroup
+              className="max-w-full flex-wrap"
               variant="latch"
               aria-label={gt`Workspace storage`}
               disabled={!canWrite}
@@ -899,6 +900,7 @@ function ContainerDefaultsSection({
                 return (
                   <Toggle
                     key={mode}
+                    className="h-auto min-h-6 max-w-full whitespace-normal text-left"
                     value={mode}
                     data-inherited={isInherited ? "" : undefined}
                     aria-label={
