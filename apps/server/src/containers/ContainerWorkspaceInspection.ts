@@ -11,7 +11,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
-import * as ContainerInspector from "./ContainerInspector.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
@@ -47,7 +46,7 @@ const IN_PROGRESS_GIT_MARKERS: ReadonlySet<string> = new Set([
 
 /** Untrusted-config hardened Git flags for read-only container inspection (Plan §6.3). */
 export const HARDENED_INSPECTION_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
-  ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
+  ...ContainerGit.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
   "-c",
   "safe.directory=/noli/gitdir",
   "-c",
@@ -70,46 +69,83 @@ export const HARDENED_HOST_INSPECTION_GIT_ARGS: ReadonlyArray<string> =
 export const HARDENED_HOST_INSPECTION_GIT_ENV: Readonly<Record<string, string>> =
   ContainerGit.HARDENED_HOST_GIT_ENV;
 
-/** POSIX sh script run as non-root harness_user to hash untracked/ignored/masked files with strict byte & file ceilings. */
-const WORKSPACE_CONTENT_HASH_SCRIPT = [
+/**
+ * Bulk POSIX walk + stat script run as non-root harness_user.
+ * Uses `find -exec stat +` (GNU `--printf` or BSD `-f` with `ls -land` fallback) to avoid
+ * per-file forks while staying NUL-safe for arbitrary filenames and special files.
+ */
+const WORKSPACE_STAT_WALK_SCRIPT = [
   "set -eu",
-  'max_bytes="$1"',
-  'max_files="$2"',
-  "shift 2",
-  "total_bytes=0",
-  "total_files=0",
-  "walk() {",
-  '  local p="$1" child base sz oid target',
-  "  total_files=$((total_files + 1))",
-  '  if [ "$total_files" -gt "$max_files" ]; then exit 42; fi',
-  '  if [ -L "$p" ]; then',
-  '    target=$(readlink "$p")',
-  `    printf 'L\\0%s\\0%s\\0' "$p" "$target"`,
-  '  elif [ -d "$p" ]; then',
-  `    printf 'D\\0%s\\0' "$p"`,
-  '    for child in "$p"/* "$p"/.*; do',
-  "      base=${child##*/}",
-  '      if [ "$base" = "." ] || [ "$base" = ".." ]; then continue; fi',
-  '      if [ ! -e "$child" ] && [ ! -L "$child" ]; then continue; fi',
-  '      walk "$child"',
-  "    done",
-  '  elif [ -f "$p" ]; then',
-  "    sz=$(wc -c < \"$p\" | tr -d '[:space:]')",
-  "    total_bytes=$((total_bytes + sz))",
-  '    if [ "$total_bytes" -gt "$max_bytes" ]; then exit 42; fi',
-  '    oid=$(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null --git-dir=/noli/gitdir hash-object --no-filters -- "$p")',
-  `    printf 'F\\0%s\\0%s\\0%s\\0' "$p" "$sz" "$oid"`,
-  '  elif [ ! -e "$p" ]; then',
-  `    printf 'X\\0%s\\0' "$p"`,
-  "  else",
-  "    exit 43",
-  "  fi",
-  "}",
+  "existing_count=0",
   'for raw in "$@"; do',
   '  clean="${raw%/}"',
-  '  walk "./$clean"',
+  '  p="./$clean"',
+  '  if [ ! -e "$p" ] && [ ! -L "$p" ]; then',
+  `    printf 'X\\0%s\\0' "$p"`,
+  "  else",
+  "    existing_count=$((existing_count + 1))",
+  "  fi",
+  "done",
+  'if [ "$existing_count" -eq 0 ]; then exit 0; fi',
+  "n=$#",
+  "i=0",
+  'while [ "$i" -lt "$n" ]; do',
+  '  raw="$1"',
+  "  shift",
+  '  clean="${raw%/}"',
+  '  p="./$clean"',
+  '  if [ -e "$p" ] || [ -L "$p" ]; then',
+  '    set -- "$@" "$p"',
+  "  fi",
+  "  i=$((i + 1))",
+  "done",
+  'if stat --printf="%f" . >/dev/null 2>&1; then',
+  `  find "$@" -exec stat --printf='S\\0%f\\0%i\\0%s\\0%y\\0%z\\0%n\\0' -- {} +`,
+  'elif stat -f "%Xp" . >/dev/null 2>&1; then',
+  `  find "$@" -exec sh -c 'stat -f "%Xp %i %z %Fm %Fc" -- "$@" | { for p do IFS=" " read -r m i s mt ct || exit 1; printf "S\\0%s\\0%s\\0%s\\0%s\\0%s\\0%s\\0" "$m" "$i" "$s" "$mt" "$ct" "$p"; done; }' _ {} +`,
+  "else",
+  `  find "$@" -exec sh -c 'for p do meta=$(ls -land -- "$p" | head -n 1); printf "M\\0%s\\0%s\\0" "$p" "$meta"; done' _ {} +`,
+  "fi",
+].join("\n");
+
+/** Batched POSIX symlink target reader used only when symlinks are discovered during the walk. */
+const WORKSPACE_READLINK_SCRIPT = [
+  "set -eu",
+  'for p in "$@"; do',
+  '  target=$(readlink "$p")',
+  `  printf 'L\\0%s\\0%s\\0' "$p" "$target"`,
   "done",
 ].join("\n");
+
+const fileTypeCharFromHexMode = (hexMode: string): string | null => {
+  const mode = Number.parseInt(hexMode, 16);
+  if (!Number.isFinite(mode) || mode < 0) return null;
+  switch (mode & 0o170000) {
+    case 0o100000:
+      return "f";
+    case 0o040000:
+      return "d";
+    case 0o120000:
+      return "l";
+    case 0o010000:
+      return "p";
+    case 0o140000:
+      return "s";
+    case 0o060000:
+      return "b";
+    case 0o020000:
+      return "c";
+    default:
+      return "o";
+  }
+};
+
+const isStdinPathSafe = (filePath: string): boolean =>
+  filePath.length > 0 &&
+  !filePath.includes("\n") &&
+  !filePath.includes("\r") &&
+  !filePath.includes('"') &&
+  !filePath.includes("\\");
 
 export interface WorkspacePreservationCounts {
   readonly unimportedCommits: number;
@@ -304,8 +340,13 @@ export function parseLsFilesVFlagsZ(
   return { paths, entries, overBudget: false };
 }
 
-/** Builds `-c` overrides neutralizing every repo-configured filter, hook, or diff textconv/external driver. */
-export function buildUntrustedRepoConfigDisables(configKeysStdout: string): ReadonlyArray<string> {
+/**
+ * Builds `-c` overrides neutralizing every repo-configured filter, hook, or diff textconv/external/command driver.
+ * Returns `null` (fail closed) if any untrusted subsection contains `=`, `\n`, or `\r`.
+ */
+export function buildUntrustedRepoConfigDisables(
+  configKeysStdout: string,
+): ReadonlyArray<string> | null {
   const disables = new Map<string, string>();
   for (const key of configKeysStdout.split("\0")) {
     if (key.length === 0) continue;
@@ -314,6 +355,9 @@ export function buildUntrustedRepoConfigDisables(configKeysStdout: string): Read
     const section = match[1];
     const subsection = match[2];
     if (section === undefined || subsection === undefined) continue;
+    if (subsection.includes("=") || subsection.includes("\n") || subsection.includes("\r")) {
+      return null;
+    }
     if (section === "hook") {
       disables.set(`hook.${subsection}.enabled`, "false");
     } else if (section === "filter") {
@@ -324,6 +368,7 @@ export function buildUntrustedRepoConfigDisables(configKeysStdout: string): Read
     } else if (section === "diff") {
       disables.set(`diff.${subsection}.textconv`, "");
       disables.set(`diff.${subsection}.external`, "");
+      disables.set(`diff.${subsection}.command`, "");
     }
   }
   const args: Array<string> = [];
@@ -510,6 +555,7 @@ export class ContainerWorkspaceInspection extends Context.Service<
      */
     readonly inspectWorkspace: (
       record: ContainerRecord,
+      options?: { readonly maxContentHashBytes?: number | undefined },
     ) => Effect.Effect<WorkspaceInspectionResult>;
   }
 >()("noli/containers/ContainerWorkspaceInspection") {}
@@ -541,7 +587,9 @@ const make = Effect.gen(function* () {
 
   const inspectWorkspace = Effect.fn("ContainerWorkspaceInspection.inspectWorkspace")(function* (
     record: ContainerRecord,
+    options?: { readonly maxContentHashBytes?: number | undefined },
   ): Effect.fn.Return<WorkspaceInspectionResult> {
+    const maxContentHashBytes = options?.maxContentHashBytes ?? WORKSPACE_CONTENT_HASH_MAX_BYTES;
     const unknown = (
       reason: WorkspaceInspectionUnknownReason,
       detail: string,
@@ -691,16 +739,18 @@ const make = Effect.gen(function* () {
           const runInHelper = Effect.fnUntraced(function* (
             cmd: ReadonlyArray<string>,
             workingDir: string,
+            stdin?: string,
           ) {
             const socket = yield* broker.openExecStream({
               threadId: inspectExecThreadId,
               user: harnessUser,
               workingDir,
-              env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
+              env: [...ContainerGit.HARDENED_CONTAINER_GIT_ENV, "GIT_OPTIONAL_LOCKS=0"],
               cmd,
             });
-            return yield* ContainerInspector.runFramedExecOnSocket({
+            return yield* ContainerBroker.runFramedExecOnSocket({
               socket,
+              stdin,
               timeoutMs: INSPECTION_TIMEOUT_MS,
               maxOutputBytes: INSPECTION_MAX_OUTPUT_BYTES,
             });
@@ -811,13 +861,20 @@ const make = Effect.gen(function* () {
               "Could not enumerate container Git filter/hook config safely.",
             );
           }
+          const repoConfigDisables = buildUntrustedRepoConfigDisables(
+            configListExec.res.exitCode === 0 ? configListExec.res.stdout : "",
+          );
+          if (repoConfigDisables === null) {
+            return unknown(
+              "inspect_failed",
+              "Container Git repository config contains an unsafe subsection name.",
+            );
+          }
           const hardenedGitArgs: ReadonlyArray<string> = [
             ...HARDENED_INSPECTION_GIT_CONFIG_ARGS,
             "-c",
             `attr.tree=${emptyTreeOid}`,
-            ...buildUntrustedRepoConfigDisables(
-              configListExec.res.exitCode === 0 ? configListExec.res.stdout : "",
-            ),
+            ...repoConfigDisables,
           ];
 
           // b) Enumerate ALL refs (branches, tags incl. annotated, stash, additional private refs).
@@ -1082,15 +1139,28 @@ const make = Effect.gen(function* () {
               .update(stagedDiff.res.stdout, "utf8")
               .digest("hex");
 
-            // Hash actual content of untracked, ignored (recursing into ignored directories), and
-            // masked index files with strict cumulative byte and file-count budgets.
+            // Hash up to maxContentHashBytes via batched `git hash-object --stdin-paths`, and fall
+            // back to full stat metadata past the cap, on special files, or on truncated walks so
+            // large ignored trees (e.g. `node_modules`) remain inspected and deletable.
             const filesToHash = Array.from(
               new Set([...parsedStatus.untrackedOrIgnoredPaths, ...maskedIndex.paths]),
             ).toSorted();
             if (filesToHash.length > 0) {
               const hashedEntries: Array<string> = [];
-              let remainingBytes = WORKSPACE_CONTENT_HASH_MAX_BYTES;
-              let remainingFiles = INSPECTION_MAX_ITEMS;
+              const discoveredRegularFiles: Array<{
+                readonly path: string;
+                readonly size: number;
+                readonly inode: string;
+                readonly mtime: string;
+                readonly ctime: string;
+              }> = [];
+              const discoveredSymlinks: Array<{
+                readonly path: string;
+                readonly inode: string;
+                readonly mtime: string;
+                readonly ctime: string;
+              }> = [];
+              let walkTruncated = false;
 
               for (let start = 0; start < filesToHash.length;) {
                 const batch: Array<string> = [];
@@ -1103,36 +1173,33 @@ const make = Effect.gen(function* () {
                   argvBytes += candidateBytes;
                   start += 1;
                 }
-                const hashExec = yield* runInHelper(
-                  [
-                    "/bin/sh",
-                    "-c",
-                    WORKSPACE_CONTENT_HASH_SCRIPT,
-                    "--",
-                    String(remainingBytes),
-                    String(remainingFiles),
-                    ...batch,
-                  ],
+                const walkExec = yield* runInHelper(
+                  ["/bin/sh", "-c", WORKSPACE_STAT_WALK_SCRIPT, "--", ...batch],
                   "/workspace",
                 ).pipe(
                   Effect.map((res) => ({ ok: true as const, res })),
                   Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
                 );
-                if (!hashExec.ok) return unknownFromError(hashExec.err);
+                if (!walkExec.ok) return unknownFromError(walkExec.err);
                 if (
-                  hashExec.res.exitCode !== 0 ||
-                  hashExec.res.stdoutTruncated ||
-                  hashExec.res.stderrTruncated ||
-                  hashExec.res.stdout.length === 0
+                  walkExec.res.exitCode !== 0 ||
+                  walkExec.res.stderrTruncated ||
+                  walkExec.res.stdout.length === 0
                 ) {
                   return unknown(
                     "inspect_failed",
-                    hashExec.res.exitCode === 42
-                      ? "Workspace untracked/ignored files exceeded content hashing budget."
-                      : "Failed to hash untracked or ignored workspace files cleanly.",
+                    "Failed to inspect untracked or ignored workspace files cleanly.",
                   );
                 }
-                const tokens = hashExec.res.stdout.split("\0");
+                const truncatedBatch = walkExec.res.stdoutTruncated;
+                if (truncatedBatch) {
+                  walkTruncated = true;
+                }
+                // Discard any trailing incomplete record when stdout hit the 4 MiB cap.
+                const rawStdout = truncatedBatch
+                  ? walkExec.res.stdout.slice(0, walkExec.res.stdout.lastIndexOf("\0") + 1)
+                  : walkExec.res.stdout;
+                const tokens = rawStdout.split("\0");
                 while (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
                 let idx = 0;
                 while (idx < tokens.length) {
@@ -1140,19 +1207,19 @@ const make = Effect.gen(function* () {
                   if (kind === "D" || kind === "X") {
                     const entryPath = tokens[idx + 1];
                     if (entryPath === undefined) {
+                      if (truncatedBatch) break;
                       return unknown("inspect_failed", "Malformed workspace content hash entry.");
                     }
                     hashedEntries.push(`${kind}\0${entryPath}`);
-                    remainingFiles -= 1;
                     idx += 2;
-                  } else if (kind === "L") {
+                  } else if (kind === "L" || kind === "M") {
                     const entryPath = tokens[idx + 1];
-                    const target = tokens[idx + 2];
-                    if (entryPath === undefined || target === undefined) {
-                      return unknown("inspect_failed", "Malformed symlink content hash entry.");
+                    const detail = tokens[idx + 2];
+                    if (entryPath === undefined || detail === undefined) {
+                      if (truncatedBatch) break;
+                      return unknown("inspect_failed", "Malformed workspace metadata entry.");
                     }
-                    hashedEntries.push(`L\0${entryPath}\0${target}`);
-                    remainingFiles -= 1;
+                    hashedEntries.push(`${kind}\0${entryPath}\0${detail}`);
                     idx += 3;
                   } else if (kind === "F") {
                     const entryPath = tokens[idx + 1];
@@ -1166,22 +1233,236 @@ const make = Effect.gen(function* () {
                       oid === undefined ||
                       !ANY_SHA_PATTERN.test(oid)
                     ) {
+                      if (truncatedBatch) break;
                       return unknown("inspect_failed", "Malformed file content hash entry.");
-                    }
-                    remainingBytes -= sz;
-                    remainingFiles -= 1;
-                    if (remainingBytes < 0 || remainingFiles < 0) {
-                      return unknown(
-                        "inspect_failed",
-                        "Workspace untracked/ignored files exceeded content hashing budget.",
-                      );
                     }
                     hashedEntries.push(`F\0${entryPath}\0${sz}\0${oid}`);
                     idx += 4;
+                  } else if (kind === "S") {
+                    const hexMode = tokens[idx + 1];
+                    const inode = tokens[idx + 2];
+                    const sizeStr = tokens[idx + 3];
+                    const mtime = tokens[idx + 4];
+                    const ctime = tokens[idx + 5];
+                    const entryPath = tokens[idx + 6];
+                    if (
+                      hexMode === undefined ||
+                      inode === undefined ||
+                      sizeStr === undefined ||
+                      mtime === undefined ||
+                      ctime === undefined ||
+                      entryPath === undefined
+                    ) {
+                      if (truncatedBatch) break;
+                      return unknown("inspect_failed", "Malformed workspace stat entry.");
+                    }
+                    const fileType = fileTypeCharFromHexMode(hexMode);
+                    const sz = Number.parseInt(sizeStr, 10);
+                    if (fileType === null || !Number.isFinite(sz) || sz < 0) {
+                      if (truncatedBatch) break;
+                      return unknown("inspect_failed", "Malformed workspace stat mode or size.");
+                    }
+                    if (fileType === "f") {
+                      discoveredRegularFiles.push({
+                        path: entryPath,
+                        size: sz,
+                        inode,
+                        mtime,
+                        ctime,
+                      });
+                    } else if (fileType === "d") {
+                      hashedEntries.push(`D\0${entryPath}\0${inode}\0${mtime}\0${ctime}`);
+                    } else if (fileType === "l") {
+                      discoveredSymlinks.push({ path: entryPath, inode, mtime, ctime });
+                    } else {
+                      hashedEntries.push(
+                        `M\0${fileType}\0${entryPath}\0${sz}\0${inode}\0${mtime}\0${ctime}`,
+                      );
+                    }
+                    idx += 7;
                   } else {
+                    if (truncatedBatch) break;
                     return unknown("inspect_failed", "Malformed workspace content hash output.");
                   }
                 }
+              }
+
+              // Read symlink targets in batched invocations only when symlinks were encountered.
+              if (discoveredSymlinks.length > 0) {
+                discoveredSymlinks.sort((a, b) => a.path.localeCompare(b.path));
+                const symlinkMetaByPath = new Map(discoveredSymlinks.map((s) => [s.path, s]));
+                for (let start = 0; start < discoveredSymlinks.length;) {
+                  const batch: Array<string> = [];
+                  let argvBytes = 0;
+                  while (start < discoveredSymlinks.length && batch.length < 200) {
+                    const candidate = discoveredSymlinks[start]!.path;
+                    const candidateBytes = Buffer.byteLength(candidate, "utf8") + 1;
+                    if (batch.length > 0 && argvBytes + candidateBytes > 32 * 1024) break;
+                    batch.push(candidate);
+                    argvBytes += candidateBytes;
+                    start += 1;
+                  }
+                  const linkExec = yield* runInHelper(
+                    ["/bin/sh", "-c", WORKSPACE_READLINK_SCRIPT, "--", ...batch],
+                    "/workspace",
+                  ).pipe(
+                    Effect.map((res) => ({ ok: true as const, res })),
+                    Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+                  );
+                  if (
+                    !linkExec.ok ||
+                    linkExec.res.exitCode !== 0 ||
+                    linkExec.res.stdoutTruncated ||
+                    linkExec.res.stderrTruncated
+                  ) {
+                    for (const linkPath of batch) {
+                      const meta = symlinkMetaByPath.get(linkPath)!;
+                      hashedEntries.push(
+                        `M\0l\0${meta.path}\0${meta.inode}\0${meta.mtime}\0${meta.ctime}`,
+                      );
+                    }
+                    continue;
+                  }
+                  const linkTokens = linkExec.res.stdout.split("\0");
+                  while (linkTokens.length > 0 && linkTokens[linkTokens.length - 1] === "") {
+                    linkTokens.pop();
+                  }
+                  for (let i = 0; i + 2 < linkTokens.length; i += 3) {
+                    if (linkTokens[i] !== "L") continue;
+                    const linkPath = linkTokens[i + 1]!;
+                    const target = linkTokens[i + 2]!;
+                    const meta = symlinkMetaByPath.get(linkPath);
+                    hashedEntries.push(
+                      meta === undefined
+                        ? `L\0${linkPath}\0${target}`
+                        : `L\0${linkPath}\0${target}\0${meta.inode}\0${meta.mtime}\0${meta.ctime}`,
+                    );
+                  }
+                }
+              }
+
+              // Batch-hash regular files up to maxContentHashBytes; emit stat metadata beyond cap.
+              discoveredRegularFiles.sort((a, b) => a.path.localeCompare(b.path));
+              let remainingBytes = Math.max(0, maxContentHashBytes);
+              const filesForStdinHash: Array<(typeof discoveredRegularFiles)[number]> = [];
+              const filesForArgvHash: Array<(typeof discoveredRegularFiles)[number]> = [];
+              for (const file of discoveredRegularFiles) {
+                if (file.size <= remainingBytes) {
+                  remainingBytes -= file.size;
+                  if (isStdinPathSafe(file.path)) {
+                    filesForStdinHash.push(file);
+                  } else {
+                    filesForArgvHash.push(file);
+                  }
+                } else {
+                  hashedEntries.push(
+                    `M\0f\0${file.path}\0${file.size}\0${file.inode}\0${file.mtime}\0${file.ctime}`,
+                  );
+                }
+              }
+
+              for (let start = 0; start < filesForStdinHash.length; start += 4_000) {
+                const chunk = filesForStdinHash.slice(start, start + 4_000);
+                const stdinPayload = `${chunk.map((f) => f.path).join("\n")}\n`;
+                const hashExec = yield* runInHelper(
+                  [
+                    "git",
+                    ...hardenedGitArgs,
+                    "--git-dir=/noli/gitdir",
+                    "hash-object",
+                    "--no-filters",
+                    "--stdin-paths",
+                  ],
+                  "/workspace",
+                  stdinPayload,
+                ).pipe(
+                  Effect.map((res) => ({ ok: true as const, res })),
+                  Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+                );
+                if (!hashExec.ok) return unknownFromError(hashExec.err);
+                if (
+                  hashExec.res.exitCode !== 0 ||
+                  hashExec.res.stdoutTruncated ||
+                  hashExec.res.stderrTruncated
+                ) {
+                  return unknown(
+                    "inspect_failed",
+                    "Failed to hash untracked or ignored workspace files cleanly.",
+                  );
+                }
+                const oids = hashExec.res.stdout
+                  .split("\n")
+                  .map((line) => line.trim())
+                  .filter((line) => line.length > 0);
+                if (oids.length !== chunk.length) {
+                  return unknown("inspect_failed", "Mismatched file hash count during inspection.");
+                }
+                for (let i = 0; i < chunk.length; i += 1) {
+                  const file = chunk[i]!;
+                  const oid = oids[i]!;
+                  if (!shaRegex.test(oid)) {
+                    return unknown("inspect_failed", "Malformed file hash during inspection.");
+                  }
+                  hashedEntries.push(`F\0${file.path}\0${file.size}\0${oid}`);
+                }
+              }
+
+              for (let start = 0; start < filesForArgvHash.length;) {
+                const chunk: Array<(typeof discoveredRegularFiles)[number]> = [];
+                let argvBytes = 0;
+                while (start < filesForArgvHash.length && chunk.length < 200) {
+                  const candidate = filesForArgvHash[start]!;
+                  const candidateBytes = Buffer.byteLength(candidate.path, "utf8") + 1;
+                  if (chunk.length > 0 && argvBytes + candidateBytes > 32 * 1024) break;
+                  chunk.push(candidate);
+                  argvBytes += candidateBytes;
+                  start += 1;
+                }
+                const hashExec = yield* runInHelper(
+                  [
+                    "git",
+                    ...hardenedGitArgs,
+                    "--git-dir=/noli/gitdir",
+                    "hash-object",
+                    "--no-filters",
+                    "--",
+                    ...chunk.map((f) => f.path),
+                  ],
+                  "/workspace",
+                ).pipe(
+                  Effect.map((res) => ({ ok: true as const, res })),
+                  Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+                );
+                if (!hashExec.ok) return unknownFromError(hashExec.err);
+                if (
+                  hashExec.res.exitCode !== 0 ||
+                  hashExec.res.stdoutTruncated ||
+                  hashExec.res.stderrTruncated
+                ) {
+                  return unknown(
+                    "inspect_failed",
+                    "Failed to hash special-named workspace files cleanly.",
+                  );
+                }
+                const oids = hashExec.res.stdout
+                  .split("\n")
+                  .map((line) => line.trim())
+                  .filter((line) => line.length > 0);
+                if (oids.length !== chunk.length) {
+                  return unknown("inspect_failed", "Mismatched file hash count during inspection.");
+                }
+                for (let i = 0; i < chunk.length; i += 1) {
+                  const file = chunk[i]!;
+                  const oid = oids[i]!;
+                  if (!shaRegex.test(oid)) {
+                    return unknown("inspect_failed", "Malformed file hash during inspection.");
+                  }
+                  hashedEntries.push(`F\0${file.path}\0${file.size}\0${oid}`);
+                }
+              }
+
+              if (walkTruncated) {
+                hashedEntries.push(`C\0truncated\0${filesToHash.length}`);
               }
               hashedEntries.sort();
               workspaceFilesHash = NodeCrypto.createHash("sha256")

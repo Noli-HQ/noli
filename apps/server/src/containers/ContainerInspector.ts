@@ -27,30 +27,10 @@ export { type ContainerExecCommandOutput, runFramedExecOnSocket };
 const INSPECT_IDLE_TTL_MS = 60_000;
 const INSPECT_CONCURRENCY_LIMIT = 6;
 
-/** Centralized hardened Git `-c` flags neutralizing repository hooks, fsmonitor, and pager (ext-diff/textconv disabled per command). */
-export const HARDENED_CONTAINER_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
-  "-c",
-  "safe.directory=/workspace",
-  "-c",
-  "core.hooksPath=/dev/null",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.untrackedCache=false",
-  "-c",
-  "core.pager=cat",
-  "-c",
-  "protocol.ext.allow=never",
-  "-c",
-  "diff.relative=false",
-];
-
-/** Centralized hardened Git env disabling system/global config and interactive prompts. */
-export const HARDENED_CONTAINER_GIT_ENV: ReadonlyArray<string> = [
-  "GIT_CONFIG_NOSYSTEM=1",
-  "GIT_CONFIG_GLOBAL=/dev/null",
-  "GIT_TERMINAL_PROMPT=0",
-];
+export const HARDENED_CONTAINER_GIT_CONFIG_ARGS = ContainerGit.HARDENED_CONTAINER_GIT_CONFIG_ARGS;
+export const HARDENED_CONTAINER_GIT_ENV = ContainerGit.HARDENED_CONTAINER_GIT_ENV;
+export type ContainerExecCommandOutput = ContainerBroker.ContainerExecCommandOutput;
+export const runFramedExecOnSocket = ContainerBroker.runFramedExecOnSocket;
 
 export type InspectClass = "C" | "W";
 export type ContainerExecClass = "C" | "W" | "R";

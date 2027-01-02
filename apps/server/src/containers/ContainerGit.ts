@@ -115,6 +115,31 @@ export const HARDENED_HOST_GIT_ENV: Readonly<Record<string, string>> = {
   GIT_TERMINAL_PROMPT: "0",
 };
 
+/** Centralized hardened Git `-c` flags neutralizing repository hooks, fsmonitor, and pager inside containers. */
+export const HARDENED_CONTAINER_GIT_CONFIG_ARGS: ReadonlyArray<string> = [
+  "-c",
+  "safe.directory=/workspace",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "protocol.ext.allow=never",
+  "-c",
+  "diff.relative=false",
+];
+
+/** Centralized hardened Git env disabling system/global config and interactive prompts inside containers. */
+export const HARDENED_CONTAINER_GIT_ENV: ReadonlyArray<string> = [
+  "GIT_CONFIG_NOSYSTEM=1",
+  "GIT_CONFIG_GLOBAL=/dev/null",
+  "GIT_TERMINAL_PROMPT=0",
+];
+
 /** Forges whose repository paths are case-insensitive for identity matching (Server v2 §6.4). */
 const CASE_FOLDING_GIT_HOSTS: ReadonlySet<string> = new Set([
   "github.com",

@@ -162,20 +162,22 @@ export function ContainerSurface({
   const activeThreadKeyRef = useRef(currentThreadKey);
   const mountedRef = useRef(true);
   const suppressedToastCleanupsRef = useRef<Set<() => void>>(new Set());
-  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- tracks latest rendered threadKey so post-await retention updates abort after thread switches
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- tracks latest rendered threadKey and releases inline toast suppressions on thread switch or unmount
   useEffect(() => {
     activeThreadKeyRef.current = currentThreadKey;
-  }, [currentThreadKey]);
-  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- guards post-await retention writes and releases inline toast suppressions when unmounting
-  useEffect(() => {
-    mountedRef.current = true;
     const cleanups = suppressedToastCleanupsRef.current;
     return () => {
-      mountedRef.current = false;
       for (const release of cleanups) {
         release();
       }
       cleanups.clear();
+    };
+  }, [currentThreadKey]);
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- guards post-await retention writes when unmounting
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
   }, []);
 
@@ -495,6 +497,16 @@ export function ContainerSurface({
         activeOp: null,
         discardPreview: null,
         error: gt`Can't inspect container volumes while Docker is unavailable. Try again once Docker is running.`,
+      });
+      return;
+    }
+    if (confirmation.entries.length !== 1 || confirmation.entries[0]?.threadId !== threadId) {
+      setRetentionState({
+        threadKey: targetKey,
+        previewing: false,
+        activeOp: null,
+        discardPreview: null,
+        error: gt`Child container threads still depend on this thread. Remove or clean up those child threads first.`,
       });
       return;
     }

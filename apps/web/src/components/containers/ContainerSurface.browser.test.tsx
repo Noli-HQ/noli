@@ -1,6 +1,7 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
 } from "@noli/contracts/auth";
@@ -167,6 +168,7 @@ function makeSnapshot(input: {
 
 function setupSession() {
   mocks.session = grantedSession([
+    AuthOrchestrationReadScope,
     AuthOrchestrationOperateScope,
     AuthSourceControlWriteScope,
     AuthTerminalOperateScope,

@@ -96,6 +96,9 @@ interface HarnessState {
   readonly workspaceVolumeByThread: Map<string, string | null>;
   readonly workspaceSeededAtByThread: Map<string, string | null>;
   readonly workContainerAdmittedByThread: Map<string, boolean>;
+  readonly claudeVolumeByThread: Map<string, string | null>;
+  readonly codexVolumeByThread: Map<string, string | null>;
+  readonly opencodeVolumeByThread: Map<string, string | null>;
   readonly antigravityVolumeByThread: Map<string, string | null>;
   readonly uncommittedFilesByThread: Map<string, number | null>;
   readonly purgeAfterByThread: Map<string, string | null>;
@@ -173,6 +176,9 @@ const makeHarness = <TExtra = never>(options?: {
     workspaceVolumeByThread: new Map(),
     workspaceSeededAtByThread: new Map(),
     workContainerAdmittedByThread: new Map(),
+    claudeVolumeByThread: new Map(),
+    codexVolumeByThread: new Map(),
+    opencodeVolumeByThread: new Map(),
     antigravityVolumeByThread: new Map(),
     uncommittedFilesByThread: new Map(),
     purgeAfterByThread: new Map(),
@@ -662,9 +668,15 @@ const makeHarness = <TExtra = never>(options?: {
       getRuntimeMeta: Effect.fn("TestStore.getRuntimeMeta")((threadId) =>
         Effect.succeed({
           threadId,
-          claudeVolume: ContainerRuntime.claudeVolumeName(threadId),
-          codexVolume: ContainerRuntime.codexVolumeName(threadId),
-          opencodeVolume: ContainerRuntime.opencodeVolumeName(threadId),
+          claudeVolume: state.claudeVolumeByThread.has(threadId)
+            ? (state.claudeVolumeByThread.get(threadId) ?? null)
+            : ContainerRuntime.claudeVolumeName(threadId),
+          codexVolume: state.codexVolumeByThread.has(threadId)
+            ? (state.codexVolumeByThread.get(threadId) ?? null)
+            : ContainerRuntime.codexVolumeName(threadId),
+          opencodeVolume: state.opencodeVolumeByThread.has(threadId)
+            ? (state.opencodeVolumeByThread.get(threadId) ?? null)
+            : ContainerRuntime.opencodeVolumeName(threadId),
           antigravityVolume: state.antigravityVolumeByThread.get(threadId) ?? null,
           workspaceVolume: state.workspaceVolumeByThread.get(threadId) ?? null,
           workspaceSeededAt: state.workspaceSeededAtByThread.get(threadId) ?? null,
@@ -4940,7 +4952,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             const historyPrefix = ContainerGit.hostImportedHistoryPrefix(threadId);
             expect(yield* runGit(hostRepo, ["rev-parse", `${branchPrefix}/foo`])).toBe(c1);
 
-            yield* runGit(containerWork, ["checkout", "-b", "foo/bar"]);
+            yield* runGit(containerWork, ["branch", "-m", "foo", "foo/bar"]);
             yield* fs.writeFileString(path.join(containerWork, "f2.txt"), "two\n");
             yield* runGit(containerWork, ["add", "f2.txt"]);
             yield* runGit(containerWork, ["commit", "-m", "c2"]);
@@ -4955,9 +4967,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             expect(yield* runGit(hostRepo, ["rev-parse", `${historyPrefix}/${c1}`])).toBe(c1);
 
             // 3. Reverse D/F rename `foo/bar` -> `foo` (c3) also succeeds and preserves c2 in history.
-            yield* runGit(containerWork, ["checkout", "-B", "tmp-rename"]);
-            yield* runGit(containerWork, ["branch", "-D", "foo/bar"]);
-            yield* runGit(containerWork, ["checkout", "-b", "foo"]);
+            yield* runGit(containerWork, ["branch", "-m", "foo/bar", "foo"]);
             yield* fs.writeFileString(path.join(containerWork, "f3.txt"), "three\n");
             yield* runGit(containerWork, ["add", "f3.txt"]);
             yield* runGit(containerWork, ["commit", "-m", "c3"]);
@@ -5057,7 +5067,8 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         });
         expect(state.records.get(failedSeedId)?.actualState).toBe("deleted");
 
-        // 2. Retention-purged archived volume thread (all owned volumes NULL, containerId=null).
+        // 2. Retention-purged archived volume thread (all owned volumes NULL, containerId=null),
+        // even with workContainerAdmitted=true to prove hasNoOwnedVolumes governs purged deletion.
         state.records.set(
           purgedId,
           makeVolRec(purgedId, {
@@ -5067,9 +5078,13 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
             gitdirVolume: null,
           }),
         );
+        state.claudeVolumeByThread.set(purgedId, null);
+        state.codexVolumeByThread.set(purgedId, null);
+        state.opencodeVolumeByThread.set(purgedId, null);
+        state.antigravityVolumeByThread.set(purgedId, null);
         state.workspaceVolumeByThread.set(purgedId, null);
         state.workspaceSeededAtByThread.set(purgedId, null);
-        state.workContainerAdmittedByThread.set(purgedId, false);
+        state.workContainerAdmittedByThread.set(purgedId, true);
 
         const purgedPreview = yield* reconciler.previewThreadDeletion({
           threadId: purgedId,

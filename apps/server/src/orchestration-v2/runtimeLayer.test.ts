@@ -8602,6 +8602,7 @@ it.effect(
           new Map([[parentId, { contentDigest: digest, requiresForce: false }]]),
         );
       },
+      deleteThread: () => Effect.void,
     } as unknown as ContainerReconciler.ContainerReconciler["Service"];
 
     const layerContainerDelete = Layer.mergeAll(
@@ -8652,6 +8653,7 @@ it.effect(
         branch: "main",
         worktreePath: null,
         executionTarget: "container",
+        containerLaunchAuthorized: true,
       });
       // Transition placeholder container row to workspace_mode = 'volume'.
       yield* containerStore.upsert({

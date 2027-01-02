@@ -25,7 +25,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
-import * as ContainerInspector from "./ContainerInspector.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerVolumeInit from "./ContainerVolumeInit.ts";
@@ -63,7 +62,7 @@ export const HARDENED_HOST_SEED_GIT_ARGS: ReadonlyArray<string> = [
 ];
 
 const HARDENED_CONTAINER_SEED_GIT_ARGS: ReadonlyArray<string> = [
-  ...ContainerInspector.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
+  ...ContainerGit.HARDENED_CONTAINER_GIT_CONFIG_ARGS,
   "-c",
   "safe.directory=/noli/gitdir",
   "-c",
@@ -605,10 +604,10 @@ const make = Effect.gen(function* () {
       threadId: input.execThreadId,
       user: input.harnessUser,
       workingDir: input.workingDir,
-      env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, ...(input.env ?? [])],
+      env: [...ContainerGit.HARDENED_CONTAINER_GIT_ENV, ...(input.env ?? [])],
       cmd: input.cmd,
     });
-    const res = yield* ContainerInspector.runFramedExecOnSocket({
+    const res = yield* ContainerBroker.runFramedExecOnSocket({
       socket,
       stdin: input.stdin,
       timeoutMs: input.timeoutMs,
@@ -884,7 +883,7 @@ const make = Effect.gen(function* () {
                 threadId: seedExecThreadId,
                 user: harnessUser,
                 workingDir: "/noli/gitdir",
-                env: [...ContainerInspector.HARDENED_CONTAINER_GIT_ENV, "GIT_DIR=/noli/gitdir"],
+                env: [...ContainerGit.HARDENED_CONTAINER_GIT_ENV, "GIT_DIR=/noli/gitdir"],
                 cmd: [
                   "git",
                   ...HARDENED_CONTAINER_SEED_GIT_ARGS,

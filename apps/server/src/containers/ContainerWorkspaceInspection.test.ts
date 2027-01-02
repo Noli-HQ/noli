@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- drives loopback test sockets, real local exec stdin forwarding, and deterministic utimes checks.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -9,7 +12,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -695,47 +697,82 @@ describe("ContainerWorkspaceInspection service", () => {
             cmd: ReadonlyArray<string>,
             workingDir: string,
           ): Effect.Effect<NodeNet.Socket> =>
-            Effect.gen(function* () {
-              const mappedCmd = cmd.map(rewriteArg);
-              const mappedCwd = workingDir === "/workspace" ? workspaceDir : root;
-              const result = yield* Effect.scoped(
-                Effect.gen(function* () {
-                  const handle = yield* spawner.spawn(
-                    ChildProcess.make(mappedCmd[0]!, mappedCmd.slice(1), {
+            Effect.promise(
+              () =>
+                new Promise<NodeNet.Socket>((resolve, reject) => {
+                  const mappedCmd = cmd.map(rewriteArg);
+                  const mappedCwd = workingDir === "/workspace" ? workspaceDir : root;
+                  const server = NodeNet.createServer((serverSock) => {
+                    server.close();
+                    serverSock.on("error", () => {});
+                    const child = NodeChildProcess.spawn(mappedCmd[0]!, mappedCmd.slice(1), {
                       cwd: mappedCwd,
-                      extendEnv: true,
                       env: {
+                        ...process.env,
                         GIT_CONFIG_NOSYSTEM: "1",
                         GIT_CONFIG_GLOBAL: "/dev/null",
                         GIT_ATTR_NOSYSTEM: "1",
                         GIT_TERMINAL_PROMPT: "0",
                         GIT_OPTIONAL_LOCKS: "0",
                       },
-                      stdin: "ignore",
-                      stdout: "pipe",
-                      stderr: "pipe",
-                    }),
-                  );
-                  const stdoutChunks: Array<Uint8Array> = [];
-                  const [code] = yield* Effect.all(
-                    [
-                      handle.exitCode,
-                      handle.stdout.pipe(
-                        Stream.runForEach((c) =>
-                          Effect.sync(() => {
-                            stdoutChunks.push(c);
-                          }),
-                        ),
-                      ),
-                      handle.stderr.pipe(Stream.runDrain),
-                    ],
-                    { concurrency: "unbounded" },
-                  );
-                  return { stdout: Buffer.concat(stdoutChunks).toString("utf8"), exitCode: code };
+                      stdio: ["pipe", "pipe", "pipe"],
+                    });
+                    const dec = new ContainerBroker.ExecFrameDecoder();
+                    serverSock.on("data", (chunk: Buffer) => {
+                      for (const frame of dec.push(chunk)) {
+                        if (frame.kind === ContainerBroker.EXEC_FRAME_STDIN) {
+                          child.stdin.write(frame.payload);
+                        } else if (frame.kind === ContainerBroker.EXEC_FRAME_EOF) {
+                          child.stdin.end();
+                        }
+                      }
+                    });
+                    child.stdout.on("data", (chunk: Buffer) => {
+                      if (!serverSock.destroyed) {
+                        serverSock.write(
+                          ContainerBroker.encodeExecFrame(ContainerBroker.EXEC_FRAME_STDOUT, chunk),
+                        );
+                      }
+                    });
+                    child.stderr.on("data", (chunk: Buffer) => {
+                      if (!serverSock.destroyed) {
+                        serverSock.write(
+                          ContainerBroker.encodeExecFrame(ContainerBroker.EXEC_FRAME_STDERR, chunk),
+                        );
+                      }
+                    });
+                    child.on("close", (code) => {
+                      if (!serverSock.destroyed) {
+                        serverSock.write(encodeExitFrame(code ?? 1));
+                        serverSock.end();
+                      }
+                    });
+                    child.on("error", () => {
+                      if (!serverSock.destroyed) {
+                        serverSock.write(encodeExitFrame(127));
+                        serverSock.end();
+                      }
+                    });
+                  });
+                  server.once("error", reject);
+                  server.listen(0, "127.0.0.1", () => {
+                    const addr = server.address();
+                    if (addr === null || typeof addr === "string") {
+                      server.close();
+                      reject(new Error("Could not bind real exec test socket"));
+                      return;
+                    }
+                    const client = NodeNet.createConnection(
+                      { host: "127.0.0.1", port: addr.port },
+                      () => resolve(client),
+                    );
+                    client.once("error", (err) => {
+                      server.close();
+                      reject(err);
+                    });
+                  });
                 }),
-              );
-              return yield* openScriptedSocket(result.stdout, result.exitCode);
-            }).pipe(Effect.orDie);
+            );
 
           const storeLayer = Layer.effect(
             ContainerStore.ContainerStore,
@@ -925,8 +962,64 @@ describe("ContainerWorkspaceInspection service", () => {
               expect(seqRes.counts.inProgressOperation).toBe(true);
             }
             yield* fs.remove(path.join(gitdirPath, "sequencer"), { recursive: true });
+
+            // 7. Large ignored files past the content-hash byte cap AND special files (FIFO) stay
+            // `status: "inspected"` (deletable!) while still reporting unclean and detecting in-place drift.
+            yield* fs.makeDirectory(ignoredDir, { recursive: true });
+            const bigPath = path.join(ignoredDir, "large-artifact.bin");
+            const payloadV1 = Buffer.alloc(4096, 0x61);
+            yield* fs.writeFile(bigPath, payloadV1);
+            const big1 = yield* inspector.inspectWorkspace(record, { maxContentHashBytes: 512 });
+            expect(big1.status).toBe("inspected");
+            if (big1.status === "inspected") {
+              expect(big1.counts.ignored).toBe(1);
+              expect(ContainerWorkspaceInspection.isWorkspaceCleanForPurge(big1.counts)).toBe(
+                false,
+              );
+            }
+
+            // Same-size in-place edit to the over-cap file shifts metadata mtime/ctime and contentDigest.
+            const payloadV2 = Buffer.alloc(4096, 0x62);
+            yield* fs.writeFile(bigPath, payloadV2);
+            yield* Effect.promise(() => NodeFSP.utimes(bigPath, 1_800_000_010, 1_800_000_010));
+            const big2 = yield* inspector.inspectWorkspace(record, { maxContentHashBytes: 512 });
+            expect(big2.status).toBe("inspected");
+            if (big1.status === "inspected" && big2.status === "inspected") {
+              expect(big2.contentDigest).not.toBe(big1.contentDigest);
+            }
+
+            // Special file (FIFO) inside ignored directory stays inspected and shifts contentDigest.
+            const fifoPath = path.join(ignoredDir, "dev.fifo");
+            yield* Effect.scoped(spawner.string(ChildProcess.make("mkfifo", [fifoPath])));
+            const fifoRes = yield* inspector.inspectWorkspace(record, {
+              maxContentHashBytes: 512,
+            });
+            expect(fifoRes.status).toBe("inspected");
+            if (big2.status === "inspected" && fifoRes.status === "inspected") {
+              expect(fifoRes.contentDigest).not.toBe(big2.contentDigest);
+            }
+            yield* fs.remove(ignoredDir, { recursive: true });
           }).pipe(Effect.provide(layer));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it("buildUntrustedRepoConfigDisables neutralizes diff.*.command and fails closed on unsafe subsections", () => {
+    const safe = ContainerWorkspaceInspection.buildUntrustedRepoConfigDisables(
+      "diff.custom.command\0filter.lfs.smudge\0hook.post-checkout.enabled\0",
+    );
+    expect(safe).not.toBeNull();
+    expect(safe).toContain("diff.custom.command=");
+    expect(safe).toContain("diff.custom.textconv=");
+    expect(safe).toContain("diff.custom.external=");
+    expect(safe).toContain("filter.lfs.smudge=");
+    expect(safe).toContain("hook.post-checkout.enabled=false");
+
+    expect(
+      ContainerWorkspaceInspection.buildUntrustedRepoConfigDisables("diff.evil=x.textconv\0"),
+    ).toBeNull();
+    expect(
+      ContainerWorkspaceInspection.buildUntrustedRepoConfigDisables("filter.evil\nline.clean\0"),
+    ).toBeNull();
+  });
 });

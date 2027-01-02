@@ -166,6 +166,8 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
           kind: "environment" as const,
           environmentId: ENV_ID,
           environmentIds: [ENV_ID],
+          label: "Studio",
+          members: [],
         };
     const resolvedTarget = {
       environmentId: ENV_ID,
@@ -254,8 +256,9 @@ function renderSettingsPanel() {
   const router = createRouter({
     routeTree: rootRoute.addChildren([settingsRoute]),
     history: createMemoryHistory({ initialEntries: ["/settings/containers"] }),
+    disableGlobalCatchBoundary: true,
   });
-  return render(<RouterProvider router={router} />);
+  return render(<RouterProvider router={router} />, { router: false });
 }
 
 function initDefaults(overrides?: {
@@ -321,7 +324,7 @@ it("renders macOS workspace storage labels on darwin and neutral host labels on 
     await expect
       .element(page.getByRole("button", { name: "Inside Docker", exact: true }))
       .toBeVisible();
-    await expect.element(page.getByText(/this Mac/i)).not.toBeInTheDocument();
+    await expect.element(page.getByText(/\bthis Mac\b/)).not.toBeInTheDocument();
   }
 });
 
