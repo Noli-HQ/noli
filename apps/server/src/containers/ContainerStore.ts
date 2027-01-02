@@ -52,6 +52,8 @@ interface ThreadContainerRow {
   readonly base_commit: string | null;
   readonly generation: number;
   readonly revision?: number | null;
+  readonly desired_revision?: number | null;
+  readonly config_digest?: string | null;
   readonly force_delete?: number | null;
   readonly delete_blocked_reason?: string | null;
   readonly worktree_removed_at?: string | null;
@@ -124,6 +126,8 @@ const decodeRecord = (row: ThreadContainerRow): ContainerRecord => ({
   baseCommit: row.base_commit,
   generation: row.generation,
   revision: row.revision ?? 1,
+  desiredRevision: row.desired_revision ?? 1,
+  configDigest: row.config_digest ?? null,
   forceDelete: (row.force_delete ?? 0) === 1,
   deleteBlockedReason: row.delete_blocked_reason ?? null,
   worktreeRemovedAt: row.worktree_removed_at ?? null,
@@ -169,6 +173,7 @@ export interface ContainerStatePatch {
   readonly baseRef?: string | null | undefined;
   readonly baseCommit?: string | null | undefined;
   readonly generation?: number | undefined;
+  readonly configDigest?: string | null | undefined;
   readonly forceDelete?: boolean | undefined;
   readonly deleteBlockedReason?: string | null | undefined;
   readonly worktreeRemovedAt?: string | null | undefined;
@@ -184,7 +189,7 @@ export interface ContainerStatePatch {
 
 export interface SetDesiredStateOptions {
   readonly forceDelete?: boolean | undefined;
-  readonly expectedRevision?: number | undefined;
+  readonly expectedDesiredRevision?: number | undefined;
 }
 
 export class ContainerStore extends Context.Service<
@@ -193,11 +198,16 @@ export class ContainerStore extends Context.Service<
     readonly get: (threadId: ThreadId) => Effect.Effect<ContainerRecord | null>;
     readonly isConfinedThread: (threadId: ThreadId) => Effect.Effect<boolean>;
     readonly listPendingReconcile: () => Effect.Effect<ReadonlyArray<ContainerRecord>>;
-    readonly listByProject: (projectId: ProjectId) => Effect.Effect<ReadonlyArray<ContainerRecord>>;
+    readonly listByProject: (
+      projectId: ProjectId,
+      options?: { readonly includeDeletedIntent?: boolean },
+    ) => Effect.Effect<ReadonlyArray<ContainerRecord>>;
     readonly listRunning: (projectId?: ProjectId) => Effect.Effect<ReadonlyArray<ContainerRecord>>;
+    readonly listAllActiveContainers: () => Effect.Effect<ReadonlyArray<ContainerRecord>>;
     readonly listPendingCleanups: () => Effect.Effect<ReadonlyArray<ContainerRecord>>;
     readonly countRetainedDeletes: () => Effect.Effect<number>;
-    readonly upsert: (record: ContainerRecord) => Effect.Effect<void>;
+    /** Returns false when conditional upsert matched a terminal deleted row (0 rows written). */
+    readonly upsert: (record: ContainerRecord) => Effect.Effect<boolean>;
     readonly setDesiredState: (
       threadId: ThreadId,
       desiredState: ContainerDesiredState,
@@ -207,6 +217,8 @@ export class ContainerStore extends Context.Service<
     /** Directly persists `force_delete = 1` even when `desired_state` is already `'deleted'`. */
     readonly markForceDelete: (threadId: ThreadId, updatedAt: string) => Effect.Effect<boolean>;
     readonly markWorktreeRemoved: (threadId: ThreadId, removedAt: string) => Effect.Effect<void>;
+    /** Resets placeholder binding after an aborted launch without tombstoning desired_state. */
+    readonly resetWorktreeBinding: (threadId: ThreadId, updatedAt: string) => Effect.Effect<void>;
     readonly updateState: (threadId: ThreadId, patch: ContainerStatePatch) => Effect.Effect<void>;
     readonly getGrant: (grantId: string) => Effect.Effect<ContainerGrant | null>;
     readonly listActiveGrants: (
@@ -218,7 +230,9 @@ export class ContainerStore extends Context.Service<
       threadId: ThreadId,
       kind?: ContainerGrantKind,
     ) => Effect.Effect<ReadonlyArray<ContainerGrant>>;
-    readonly insertGrant: (grant: ContainerGrant) => Effect.Effect<void>;
+    readonly listActiveLegacyProjectGrants: () => Effect.Effect<ReadonlyArray<ContainerGrant>>;
+    /** Inserts or upserts an active grant and returns the persisted grant ID. */
+    readonly insertGrant: (grant: ContainerGrant) => Effect.Effect<string>;
     readonly revokeGrant: (grantId: string, revokedAt: string) => Effect.Effect<void>;
     /** Retention cleanup: removes deleted rows only after `worktree_removed_at` is confirmed (F5). */
     readonly pruneOldDeleted: (cutoffIso: string) => Effect.Effect<void>;
@@ -236,6 +250,11 @@ export class ContainerStore extends Context.Service<
       readonly engineId: string;
       readonly kind: ContainerRuntimeResourceKind;
       readonly name: string;
+    }) => Effect.Effect<void>;
+    readonly removeRuntimeResourceByDockerId: (input: {
+      readonly engineId: string;
+      readonly kind: ContainerRuntimeResourceKind;
+      readonly dockerIdOrName: string;
     }) => Effect.Effect<void>;
     readonly listRuntimeResources: (
       engineId: string,
@@ -391,11 +410,34 @@ const make = Effect.gen(function* () {
     return rows.map(decodeRecord);
   });
 
-  const listByProject = Effect.fn("ContainerStore.listByProject")(function* (projectId: ProjectId) {
+  const listByProject = Effect.fn("ContainerStore.listByProject")(function* (
+    projectId: ProjectId,
+    options?: { readonly includeDeletedIntent?: boolean },
+  ) {
+    const rows =
+      options?.includeDeletedIntent === true
+        ? yield* sql<ThreadContainerRow>`
+            SELECT * FROM thread_containers
+            WHERE project_id = ${projectId}
+              AND execution_target = 'container'
+              AND actual_state != 'deleted'
+            ORDER BY created_at ASC
+          `
+        : yield* sql<ThreadContainerRow>`
+            SELECT * FROM thread_containers
+            WHERE project_id = ${projectId}
+              AND execution_target = 'container'
+              AND desired_state != 'deleted'
+              AND actual_state != 'deleted'
+            ORDER BY created_at ASC
+          `;
+    return rows.map(decodeRecord);
+  }, Effect.orDie);
+
+  const listAllActiveContainers = Effect.fn("ContainerStore.listAllActiveContainers")(function* () {
     const rows = yield* sql<ThreadContainerRow>`
       SELECT * FROM thread_containers
-      WHERE project_id = ${projectId}
-        AND execution_target = 'container'
+      WHERE execution_target = 'container'
         AND actual_state != 'deleted'
       ORDER BY created_at ASC
     `.pipe(Effect.orDie);
@@ -453,14 +495,16 @@ const make = Effect.gen(function* () {
         thread_id, project_id, execution_target, workspace_mode,
         worktree_path, project_root_path, container_id, engine_id, image,
         tools_volume, gitdir_volume, home_volume, base_ref, base_commit,
-        generation, revision, force_delete, delete_blocked_reason, worktree_removed_at,
+        generation, revision, desired_revision, config_digest,
+        force_delete, delete_blocked_reason, worktree_removed_at,
         desired_state, actual_state, taint_reason, last_error,
         created_at, updated_at
       ) VALUES (
         ${record.threadId}, ${record.projectId}, ${record.executionTarget}, ${record.workspaceMode},
         ${record.worktreePath}, ${record.projectRootPath}, ${record.containerId}, ${record.engineId}, ${record.image},
         ${record.toolsVolume}, ${record.gitdirVolume}, ${record.homeVolume}, ${record.baseRef}, ${record.baseCommit},
-        ${record.generation}, ${record.revision}, ${forceDeleteInt}, ${record.deleteBlockedReason}, ${record.worktreeRemovedAt},
+        ${record.generation}, ${record.revision}, ${record.desiredRevision}, ${record.configDigest},
+        ${forceDeleteInt}, ${record.deleteBlockedReason}, ${record.worktreeRemovedAt},
         ${record.desiredState}, ${sqlActualState}, ${record.taintReason}, ${record.lastError},
         ${record.createdAt}, ${record.updatedAt}
       )
@@ -480,6 +524,11 @@ const make = Effect.gen(function* () {
         base_commit = COALESCE(thread_containers.base_commit, excluded.base_commit),
         generation = excluded.generation,
         revision = thread_containers.revision + 1,
+        desired_revision = CASE
+          WHEN thread_containers.desired_state != excluded.desired_state THEN thread_containers.desired_revision + 1
+          ELSE thread_containers.desired_revision
+        END,
+        config_digest = COALESCE(excluded.config_digest, thread_containers.config_digest),
         force_delete = CASE WHEN thread_containers.force_delete = 1 OR excluded.force_delete = 1 THEN 1 ELSE 0 END,
         delete_blocked_reason = excluded.delete_blocked_reason,
         worktree_removed_at = COALESCE(thread_containers.worktree_removed_at, excluded.worktree_removed_at),
@@ -500,7 +549,9 @@ const make = Effect.gen(function* () {
         row.worktree_path,
         row.worktree_removed_at,
       );
+      return true;
     }
+    return false;
   });
 
   // Terminal deletion is enforced atomically in SQL so a concurrent stale caller cannot
@@ -521,16 +572,19 @@ const make = Effect.gen(function* () {
             readonly actual_state: string;
             readonly force_delete: number;
             readonly delete_blocked_reason: string | null;
-            readonly revision: number;
+            readonly desired_revision: number;
           }>`
-            SELECT desired_state, actual_state, force_delete, delete_blocked_reason, revision
+            SELECT desired_state, actual_state, force_delete, delete_blocked_reason, desired_revision
             FROM thread_containers
             WHERE thread_id = ${threadId}
             LIMIT 1
           `;
           const row = rows[0];
           if (row === undefined) return false;
-          if (options?.expectedRevision !== undefined && row.revision > options.expectedRevision) {
+          if (
+            options?.expectedDesiredRevision !== undefined &&
+            row.desired_revision > options.expectedDesiredRevision
+          ) {
             return false;
           }
           if (
@@ -552,6 +606,7 @@ const make = Effect.gen(function* () {
                   force_delete = CASE WHEN force_delete = 1 OR ${forceDeleteInt} = 1 THEN 1 ELSE 0 END,
                   delete_blocked_reason = CASE WHEN ${forceDeleteInt} = 1 THEN NULL ELSE delete_blocked_reason END,
                   revision = revision + 1,
+                  desired_revision = desired_revision + 1,
                   updated_at = ${updatedAt}
               WHERE thread_id = ${threadId}
                 AND actual_state != 'deleted'
@@ -563,6 +618,7 @@ const make = Effect.gen(function* () {
             UPDATE thread_containers
             SET desired_state = ${desiredState},
                 revision = revision + 1,
+                desired_revision = desired_revision + 1,
                 updated_at = ${updatedAt}
             WHERE thread_id = ${threadId}
               AND desired_state != ${desiredState}
@@ -585,12 +641,36 @@ const make = Effect.gen(function* () {
           force_delete = 1,
           delete_blocked_reason = NULL,
           revision = revision + 1,
+          desired_revision = desired_revision + 1,
           updated_at = ${updatedAt}
       WHERE thread_id = ${threadId}
         AND actual_state != 'deleted'
       RETURNING thread_id
     `.pipe(Effect.orDie);
     return written.length > 0;
+  });
+
+  const resetWorktreeBinding = Effect.fn("ContainerStore.resetWorktreeBinding")(function* (
+    threadId: ThreadId,
+    updatedAt: string,
+  ) {
+    const written = yield* sql<{ readonly execution_target: string }>`
+      UPDATE thread_containers
+      SET worktree_path = NULL,
+          container_id = NULL,
+          config_digest = NULL,
+          actual_state = 'absent',
+          worktree_removed_at = NULL,
+          revision = revision + 1,
+          updated_at = ${updatedAt}
+      WHERE thread_id = ${threadId}
+        AND desired_state != 'deleted'
+        AND actual_state != 'deleted'
+      RETURNING execution_target
+    `.pipe(Effect.orDie);
+    if (written[0] !== undefined) {
+      yield* trackWorktree(threadId, written[0].execution_target as ExecutionTarget, null, null);
+    }
   });
 
   const markWorktreeRemoved = Effect.fn("ContainerStore.markWorktreeRemoved")(function* (
@@ -654,6 +734,8 @@ const make = Effect.gen(function* () {
                 ? patch.baseCommit
                 : null;
           const generation = patch.generation !== undefined ? patch.generation : row.generation;
+          const configDigest =
+            patch.configDigest !== undefined ? patch.configDigest : (row.config_digest ?? null);
           const currentSqlActual = row.actual_state as Exclude<
             ContainerActualState,
             "delete_pending_import"
@@ -699,6 +781,7 @@ const make = Effect.gen(function* () {
                 base_ref = ${baseRef},
                 base_commit = ${baseCommit},
                 generation = ${generation},
+                config_digest = ${configDigest},
                 revision = revision + 1,
                 force_delete = ${forceDeleteInt},
                 delete_blocked_reason = ${deleteBlockedReason},
@@ -788,9 +871,20 @@ const make = Effect.gen(function* () {
     return rows.map(decodeGrant);
   }, Effect.orDie);
 
+  const listActiveLegacyProjectGrants = Effect.fn("ContainerStore.listActiveLegacyProjectGrants")(
+    function* () {
+      const rows = yield* sql<ContainerGrantRow>`
+        SELECT * FROM container_grants
+        WHERE scope = 'project' AND revoked_at IS NULL
+        ORDER BY created_at ASC
+      `.pipe(Effect.orDie);
+      return rows.map(decodeGrant);
+    },
+  );
+
   // F14: non-replacing upsert preserves existing active grant rows instead of DELETE+INSERT.
   const insertGrant = Effect.fn("ContainerStore.insertGrant")(function* (grant: ContainerGrant) {
-    yield* sql
+    return yield* sql
       .withTransaction(
         Effect.gen(function* () {
           if (grant.scope === "thread" && grant.revokedAt === null && grant.threadId !== null) {
@@ -810,7 +904,7 @@ const make = Effect.gen(function* () {
                 SET mode = ${nextMode}
                 WHERE id = ${existing[0].id}
               `;
-              return;
+              return existing[0].id;
             }
           }
           yield* sql`
@@ -824,6 +918,7 @@ const make = Effect.gen(function* () {
               mode = excluded.mode,
               revoked_at = excluded.revoked_at
           `;
+          return grant.id;
         }),
       )
       .pipe(Effect.orDie);
@@ -928,6 +1023,31 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const removeRuntimeResourceByDockerId = Effect.fn(
+    "ContainerStore.removeRuntimeResourceByDockerId",
+  )(function* (input: {
+    readonly engineId: string;
+    readonly kind: ContainerRuntimeResourceKind;
+    readonly dockerIdOrName: string;
+  }) {
+    const trimmed = input.dockerIdOrName.replace(/^\//, "");
+    const deleted = yield* sql<{ readonly name: string }>`
+      DELETE FROM container_runtime_resources
+      WHERE engine_id = ${input.engineId}
+        AND kind = ${input.kind}
+        AND (name = ${trimmed} OR docker_id = ${trimmed})
+      RETURNING name
+    `.pipe(Effect.orDie);
+    const mirror = runtimeResourcesByEngine.get(input.engineId);
+    if (mirror !== undefined && deleted.length > 0) {
+      let changed = false;
+      for (const row of deleted) {
+        if (mirror.byKey.delete(resourceKey(input.kind, row.name))) changed = true;
+      }
+      if (changed) rebuildMirrorSets(mirror);
+    }
+  });
+
   const listRuntimeResources = Effect.fn("ContainerStore.listRuntimeResources")(function* (
     engineId: string,
   ) {
@@ -956,16 +1076,19 @@ const make = Effect.gen(function* () {
     listPendingReconcile,
     listByProject,
     listRunning,
+    listAllActiveContainers,
     listPendingCleanups,
     countRetainedDeletes,
     upsert,
     setDesiredState,
     markForceDelete,
     markWorktreeRemoved,
+    resetWorktreeBinding,
     updateState,
     getGrant,
     listActiveGrants,
     listActiveThreadGrants,
+    listActiveLegacyProjectGrants,
     insertGrant,
     revokeGrant,
     pruneOldDeleted,
@@ -973,6 +1096,7 @@ const make = Effect.gen(function* () {
     registerRuntimeResource,
     setRuntimeResourceDockerId,
     removeRuntimeResource,
+    removeRuntimeResourceByDockerId,
     listRuntimeResources,
     isRuntimeResource,
   });
@@ -990,19 +1114,26 @@ export const layerEmpty = Layer.succeed(
     ),
     listByProject: Effect.fn("ContainerStore.listByProject")(() => Effect.succeed([])),
     listRunning: Effect.fn("ContainerStore.listRunning")(() => Effect.succeed([])),
+    listAllActiveContainers: Effect.fn("ContainerStore.listAllActiveContainers")(() =>
+      Effect.succeed([]),
+    ),
     listPendingCleanups: Effect.fn("ContainerStore.listPendingCleanups")(() => Effect.succeed([])),
     countRetainedDeletes: Effect.fn("ContainerStore.countRetainedDeletes")(() => Effect.succeed(0)),
-    upsert: Effect.fn("ContainerStore.upsert")(() => Effect.void),
+    upsert: Effect.fn("ContainerStore.upsert")(() => Effect.succeed(true)),
     setDesiredState: Effect.fn("ContainerStore.setDesiredState")(() => Effect.succeed(false)),
     markForceDelete: Effect.fn("ContainerStore.markForceDelete")(() => Effect.succeed(false)),
     markWorktreeRemoved: Effect.fn("ContainerStore.markWorktreeRemoved")(() => Effect.void),
+    resetWorktreeBinding: Effect.fn("ContainerStore.resetWorktreeBinding")(() => Effect.void),
     updateState: Effect.fn("ContainerStore.updateState")(() => Effect.void),
     getGrant: Effect.fn("ContainerStore.getGrant")(() => Effect.succeed(null)),
     listActiveGrants: Effect.fn("ContainerStore.listActiveGrants")(() => Effect.succeed([])),
     listActiveThreadGrants: Effect.fn("ContainerStore.listActiveThreadGrants")(() =>
       Effect.succeed([]),
     ),
-    insertGrant: Effect.fn("ContainerStore.insertGrant")(() => Effect.void),
+    listActiveLegacyProjectGrants: Effect.fn("ContainerStore.listActiveLegacyProjectGrants")(() =>
+      Effect.succeed([]),
+    ),
+    insertGrant: Effect.fn("ContainerStore.insertGrant")((grant) => Effect.succeed(grant.id)),
     revokeGrant: Effect.fn("ContainerStore.revokeGrant")(() => Effect.void),
     pruneOldDeleted: Effect.fn("ContainerStore.pruneOldDeleted")(() => Effect.void),
     confinedWorktreeRoots: () => new Set(),
@@ -1011,6 +1142,9 @@ export const layerEmpty = Layer.succeed(
       () => Effect.void,
     ),
     removeRuntimeResource: Effect.fn("ContainerStore.removeRuntimeResource")(() => Effect.void),
+    removeRuntimeResourceByDockerId: Effect.fn("ContainerStore.removeRuntimeResourceByDockerId")(
+      () => Effect.void,
+    ),
     listRuntimeResources: Effect.fn("ContainerStore.listRuntimeResources")(() =>
       Effect.succeed([]),
     ),

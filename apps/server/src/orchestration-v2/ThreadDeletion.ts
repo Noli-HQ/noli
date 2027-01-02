@@ -32,6 +32,10 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   readonly attachmentIds: ReadonlyArray<string>;
   /** The Docker rules resolved for this deletion; null when project removal cleans up instead. */
   readonly dockerCleanup: DockerCleanupRules | null;
+  /** True when the thread is a container thread (including legacy M1 rows before executionTarget backfill). */
+  readonly isContainerThread?: boolean | undefined;
+  /** Monotonic container desired_revision committed for this delete intent, if known. */
+  readonly containerDesiredRevision?: number | undefined;
   readonly now: DateTime.Utc;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
 }): Effect.fn.Return<ThreadDeletionPlan, IdAllocator.IdAllocatorV2Error> {
@@ -284,12 +288,18 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     });
   }
   // Container cleanup runs on its own lane regardless of dockerCleanup rules (F12).
-  if (projection.thread.executionTarget === "container") {
+  if (input.isContainerThread ?? projection.thread.executionTarget === "container") {
     effects.push({
       id: `effect:${command.commandId}:container.cleanup`,
       commandId: command.commandId,
       threadId: command.threadId,
-      request: { type: "container.cleanup", force: command.forceContainerDelete === true },
+      request: {
+        type: "container.cleanup",
+        force: command.forceContainerDelete === true,
+        ...(input.containerDesiredRevision === undefined
+          ? {}
+          : { desiredRevision: input.containerDesiredRevision }),
+      },
     });
   }
   effects.push({

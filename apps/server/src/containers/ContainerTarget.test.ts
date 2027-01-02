@@ -29,6 +29,8 @@ const makeRecord = (threadId: ThreadId): ContainerRecord => ({
   baseCommit: null,
   generation: 1,
   revision: 1,
+  desiredRevision: 1,
+  configDigest: null,
   forceDelete: false,
   deleteBlockedReason: null,
   worktreeRemovedAt: null,

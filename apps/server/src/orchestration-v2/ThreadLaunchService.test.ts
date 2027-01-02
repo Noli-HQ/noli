@@ -31,6 +31,7 @@ import {
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import { setConfinedWorktreeRoots } from "../containers/confinedWorktreeRegistry.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -1245,6 +1246,8 @@ it.live(
           baseCommit: null,
           generation: 1,
           revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
           forceDelete: false,
           deleteBlockedReason: null,
           worktreeRemovedAt: null,
@@ -1295,6 +1298,8 @@ it.live(
         });
         yield* Effect.gen(function* () {
           const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const threadId = ThreadId.make("thread:ctr-claude");
           const launched = yield* launches.launch({
             ...launchInput({
               command: "launch:ctr-claude",
@@ -1306,6 +1311,11 @@ it.live(
           });
           assert.equal(launched.projection.thread.executionTarget, "container");
           yield* Deferred.await(bindSignal);
+          // Wait until preparation finishes (persisting worktreePath and releasing its reservation).
+          yield* tracker.stream({ threadId }).pipe(
+            Stream.filter((snapshot) => snapshot !== null && snapshot.phase === "done"),
+            Stream.runHead,
+          );
           assert.lengthOf(boundWorktrees, 1);
           assert.lengthOf(fixture.setupCalls, 0);
 
@@ -1325,5 +1335,66 @@ it.live(
           assert.lengthOf(boundWorktrees, 2);
         }).pipe(Effect.provide(fixture.layer));
       }),
+    ),
+);
+
+it.live(
+  "refuses Host launches into a confined container worktree path (project root and existing_worktree)",
+  () =>
+    withGitRepo("launch-confined-refusal-", ({ repo }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const confinedWt = pathSvc.join(repo, "confined-wt");
+        yield* fs.makeDirectory(confinedWt, { recursive: true });
+        setConfinedWorktreeRoots("thread:confined-owner", [confinedWt]);
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          adapters: [codexAdapter, claudeAdapter],
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const existingExit = yield* Effect.exit(
+            launches.launch({
+              ...launchInput({
+                command: "launch:host-in-confined-wt",
+                thread: "thread:host-in-confined-wt",
+                workspace: { type: "existing_worktree", worktreePath: confinedWt },
+              }),
+              executionTarget: "host",
+            }),
+          );
+          assert.isTrue(Exit.isFailure(existingExit));
+          if (Exit.isFailure(existingExit)) {
+            assert.include(String(Cause.squash(existingExit.cause)), "confined");
+          }
+        }).pipe(Effect.provide(fixture.layer));
+
+        setConfinedWorktreeRoots("thread:confined-owner", [repo]);
+        const confinedRootFixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          adapters: [codexAdapter, claudeAdapter],
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const rootExit = yield* Effect.exit(
+            launches.launch({
+              ...launchInput({
+                command: "launch:host-in-confined-root",
+                thread: "thread:host-in-confined-root",
+                workspace: { type: "root" },
+              }),
+              executionTarget: "host",
+            }),
+          );
+          assert.isTrue(Exit.isFailure(rootExit));
+          if (Exit.isFailure(rootExit)) {
+            assert.include(String(Cause.squash(rootExit.cause)), "confined");
+          }
+        }).pipe(Effect.provide(confinedRootFixture.layer));
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => setConfinedWorktreeRoots("thread:confined-owner", []))),
+      ),
     ),
 );

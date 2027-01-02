@@ -62,9 +62,15 @@ import {
   isTemporaryWorktreeBranch,
 } from "@noli/shared/git";
 
+import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
+import { resolveProjectContainerPolicy } from "@noli/shared/containerPolicy";
+import * as HostProcess from "@noli/shared/HostProcess";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { evaluateProviderContainerSupport } from "./ProviderAdapterRegistry.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -383,6 +389,9 @@ const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const containerReconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+  const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const hostEnv = yield* Effect.serviceOption(HostProcess.Environment);
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -516,7 +525,26 @@ const make = Effect.gen(function* () {
         threadId,
       )("Only an empty active thread in the target project can change workspace during launch.");
     }
-    const existingTarget: ExecutionTarget = projection.thread.executionTarget ?? "host";
+    const existingTarget: ExecutionTarget = Option.isSome(containerTarget)
+      ? yield* containerTarget.value.resolveThread(threadId).pipe(
+          Effect.flatMap((resolved) =>
+            resolved.target === "unknown"
+              ? Effect.fail(
+                  mapError(
+                    input,
+                    "update-thread",
+                    threadId,
+                  )(
+                    new ContainerConfinementError({
+                      code: "execution_target_immutable",
+                      reason: `Cannot reuse thread ${threadId}: container target state is unknown (${resolved.reason}).`,
+                    }),
+                  ),
+                )
+              : Effect.succeed(resolved.target),
+          ),
+        )
+      : (projection.thread.executionTarget ?? "host");
     if (existingTarget !== resolvedExecutionTarget) {
       return yield* mapError(
         input,
@@ -727,6 +755,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
     releaseWorkspace: Effect.Effect<void>,
+    releaseReservation: Effect.Effect<void> = Effect.void,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
@@ -749,7 +778,6 @@ const make = Effect.gen(function* () {
     let workspaceRecorded = false;
     let workspaceReleased = false;
     let isContainerTarget = false;
-    let containerBound = false;
     // Stop background renames before forgetting worktrees; completed renames record them again.
     let branchRename: Fiber.Fiber<unknown> | null = null;
     let stopBranchName: Effect.Effect<void> = Effect.void;
@@ -1049,7 +1077,11 @@ const make = Effect.gen(function* () {
                     baseRefName,
                     path: null,
                   },
-                  { progress, preparedCheckout },
+                  {
+                    progress,
+                    preparedCheckout,
+                    ...(isContainerTarget ? { confined: true, submodules: "none" as const } : {}),
+                  },
                 )
                 .pipe(
                   Effect.catchIf(
@@ -1152,7 +1184,6 @@ const make = Effect.gen(function* () {
             worktreePath,
           })
           .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
-        containerBound = true;
       }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.
@@ -1422,6 +1453,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.uninterruptible);
       yield* setupTracker.stageStatus(threadId, "agent", "done");
       yield* awaitAsyncSetup;
+      yield* releaseReservation;
       yield* setupTracker.finish(threadId, "done");
     }).pipe(
       Effect.scoped,
@@ -1495,21 +1527,34 @@ const make = Effect.gen(function* () {
             yield* Effect.gen(function* () {
               // An explicit launch can bind a repository inside a task folder during setup.
               if (yield* worktreeIsShared(removedTaskFolder ?? removedPath, threadId)) return;
-              // Container cancel cleanup removes any started container BEFORE removing the worktree.
-              if (isContainerTarget && containerBound) {
-                if (Option.isSome(containerReconciler)) {
-                  yield* containerReconciler.value
-                    .deleteThread(threadId, { force: true })
-                    .pipe(Effect.ignore);
+              if (isContainerTarget || isInsideConfinedWorktree(removedPath)) {
+                // F5: never run raw host `git worktree remove` on a confined worktree, never
+                // swallow container removal errors, and never tombstone a retryable thread to
+                // `desired_state = 'deleted'`.
+                if (Option.isNone(containerReconciler)) {
+                  return yield* new ContainerConfinementError({
+                    code: "container_still_present",
+                    reason: `ContainerReconciler is unavailable to safely remove confined worktree ${removedPath}.`,
+                  });
                 }
-                if (Option.isSome(containerStore)) {
-                  yield* containerStore.value
-                    .markWorktreeRemoved(threadId, DateTime.formatIso(yield* DateTime.now))
-                    .pipe(Effect.ignore);
+                yield* containerReconciler.value.abortLaunchWorktree({
+                  threadId,
+                  worktreePath: removedPath,
+                  projectRootPath: project.workspaceRoot,
+                });
+                if (removedBranch !== null) {
+                  yield* git
+                    .deleteLocalBranch({
+                      cwd: project.workspaceRoot,
+                      refName: removedBranch,
+                      force: true,
+                    })
+                    .pipe(Effect.ignoreCause({ log: true }));
                 }
+              } else {
+                // Keep the binding if removal fails so a retry can find the checkout.
+                yield* remove;
               }
-              // Keep the binding if removal fails so a retry can find the checkout.
-              yield* remove;
               yield* threads
                 .dispatch({
                   type: "thread.metadata.update",
@@ -1648,7 +1693,13 @@ const make = Effect.gen(function* () {
       ? yield* setupTracker.holdWorkspace(threadId)
       : Effect.void;
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
+      const prepare = prepareInBackground(
+        input,
+        threadId,
+        runId,
+        releaseWorkspace,
+        releasePreparation(reservation),
+      );
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -1700,9 +1751,91 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const areContainersEnabled = Effect.fnUntraced(function* () {
+    if (Option.isNone(serverEnvironment)) return true;
+    const descriptor = yield* serverEnvironment.value.getDescriptor.pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (descriptor?.capabilities?.containers === true) return true;
+    return Option.isSome(hostEnv) && hostEnv.value.NOLI_CONTAINERS_DEV === "1";
+  });
+
+  const resolveLaunchExecutionTarget = Effect.fn(
+    "ThreadLaunchService.resolveLaunchExecutionTarget",
+  )(function* (request: ThreadLaunchInput): Effect.fn.Return<ExecutionTarget, ThreadLaunchError> {
+    const callerIds = Array.from(
+      new Set(
+        [
+          request.initialMessage?.senderThreadId,
+          request.launchedFrom?.threadId,
+          request.delegatedFrom?.threadId,
+        ].filter((id): id is ThreadId => id !== undefined),
+      ),
+    );
+    let callerIsContainer = false;
+    for (const callerId of callerIds) {
+      if (Option.isSome(containerTarget)) {
+        const resolved = yield* containerTarget.value.resolveThread(callerId);
+        if (resolved.target === "unknown") {
+          return yield* mapError(
+            request,
+            "create-thread",
+          )(
+            new ContainerConfinementError({
+              code: "confinement_escalation",
+              reason: `Cannot launch thread for caller ${callerId}: container target state is unknown (${resolved.reason}).`,
+            }),
+          );
+        }
+        if (resolved.target === "container") callerIsContainer = true;
+      } else if (
+        Option.isSome(containerStore) &&
+        (yield* containerStore.value.isConfinedThread(callerId))
+      ) {
+        callerIsContainer = true;
+      }
+    }
+    if (callerIsContainer) {
+      if (request.executionTarget === "host") {
+        return yield* mapError(
+          request,
+          "create-thread",
+        )(
+          new ContainerConfinementError({
+            code: "confinement_escalation",
+            reason: "A confined container thread cannot launch a Host thread.",
+          }),
+        );
+      }
+      return "container";
+    }
+    const containersEnabled = yield* areContainersEnabled();
+    if (request.executionTarget !== undefined) {
+      if (request.executionTarget === "container" && !containersEnabled) {
+        return yield* mapError(
+          request,
+          "create-thread",
+        )(
+          new ContainerConfinementError({
+            code: "peer_unsupported",
+            reason:
+              "Noli Containers is not enabled on this server (capabilities.containers is off; set NOLI_CONTAINERS_DEV=1 for development).",
+          }),
+        );
+      }
+      return request.executionTarget;
+    }
+    if (!containersEnabled) return "host";
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+    );
+    return resolveProjectContainerPolicy(settings.containerPolicy, request.projectId)
+      .defaultExecutionTarget;
+  });
+
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
-      const resolvedExecutionTarget: ExecutionTarget = request.executionTarget ?? "host";
+      const resolvedExecutionTarget = yield* resolveLaunchExecutionTarget(request);
       const isContainerTarget = resolvedExecutionTarget === "container";
       const isScratch = yield* managedFolders.isScratchProject(request.projectId);
       // Scratch has no Git repository. Normalize Host launches before folder allocation,
@@ -1735,7 +1868,18 @@ const make = Effect.gen(function* () {
             }),
           );
         }
-        if ((input.workspaceStrategy.repositories?.length ?? 0) > 0) {
+        const implicitTaskPlan =
+          (input.workspaceStrategy.repositories?.length ?? 0) > 0
+            ? "explicit"
+            : yield* taskFolders
+                .plan({
+                  projectId: input.projectId,
+                  repositories: input.workspaceStrategy.repositories,
+                  uncapped: input.initialMessage?.scheduledTaskId !== undefined,
+                  discoveredOptional: input.workspaceStrategy.discoveredOptional,
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+        if (implicitTaskPlan !== null) {
           return yield* mapError(
             input,
             "provision-worktree",
@@ -1778,6 +1922,34 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      if (!isContainerTarget) {
+        if (isInsideConfinedWorktree(project.workspaceRoot)) {
+          return yield* mapError(
+            input,
+            "provision-worktree",
+          )(
+            new ContainerConfinementError({
+              code: "confined_path",
+              reason: "Host threads cannot launch inside a confined container worktree path.",
+            }),
+          );
+        }
+        if (
+          input.workspaceStrategy.type === "existing_worktree" &&
+          isInsideConfinedWorktree(input.workspaceStrategy.worktreePath)
+        ) {
+          return yield* mapError(
+            input,
+            "provision-worktree",
+          )(
+            new ContainerConfinementError({
+              code: "confined_path",
+              reason:
+                "Host threads cannot bind an existing worktree inside a confined container worktree path.",
+            }),
+          );
+        }
+      }
       if (input.reuseExistingThread === true && input.threadId === undefined) {
         return yield* mapError(
           input,
@@ -2249,7 +2421,17 @@ const make = Effect.gen(function* () {
       const hasSelectedRepositories = (worktree.repositories?.length ?? 0) > 0;
       if (baseRef !== undefined && hasSelectedRepositories) return { ...worktree, baseRef };
       if (yield* isNonGitProject(input.projectId)) {
-        if (input.executionTarget === "container") {
+        const effectiveTarget =
+          input.executionTarget ??
+          ((yield* areContainersEnabled())
+            ? resolveProjectContainerPolicy(
+                (yield* serverSettings.getSettings.pipe(
+                  Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+                )).containerPolicy,
+                input.projectId,
+              ).defaultExecutionTarget
+            : "host");
+        if (effectiveTarget === "container") {
           return { ...worktree, baseRef: baseRef ?? plainProjectBaseRef ?? "HEAD" };
         }
         if (!hasSelectedRepositories) {

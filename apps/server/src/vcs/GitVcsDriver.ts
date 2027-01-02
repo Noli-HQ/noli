@@ -213,6 +213,11 @@ export interface CreateWorktreeOptions {
    * of swapping it in later under index.lock.
    */
   readonly refreshIndexBeforeReturning?: boolean;
+  /**
+   * Confined container worktree: disables Git hooks, fsmonitor, early/cached checkout, submodule
+   * checkout, and post-checkout host Git invocations inside the new worktree.
+   */
+  readonly confined?: boolean;
 }
 
 export interface GitCommitProgress {

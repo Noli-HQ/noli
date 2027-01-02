@@ -1043,7 +1043,7 @@ describe("container RPC and policy authorization", () => {
       AuthAccessWriteScope,
     ]);
     expect(
-      clientRpcRequiredScopes(WS_METHODS.containerAnswerApproval, { answer: "allowOnce" }),
+      clientRpcRequiredScopes(WS_METHODS.containerAnswerApproval, { answer: "allowThread" }),
     ).toEqual([AuthTerminalOperateScope]);
     expect(
       clientRpcRequiredScopes(WS_METHODS.containerAnswerApproval, { answer: "allowProject" }),

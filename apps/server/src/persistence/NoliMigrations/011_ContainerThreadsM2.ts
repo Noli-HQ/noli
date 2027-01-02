@@ -13,6 +13,8 @@ export default Effect.gen(function* () {
   yield* sql`ALTER TABLE thread_containers ADD COLUMN force_delete INTEGER NOT NULL DEFAULT 0`;
   yield* sql`ALTER TABLE thread_containers ADD COLUMN delete_blocked_reason TEXT`;
   yield* sql`ALTER TABLE thread_containers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`;
+  yield* sql`ALTER TABLE thread_containers ADD COLUMN desired_revision INTEGER NOT NULL DEFAULT 1`;
+  yield* sql`ALTER TABLE thread_containers ADD COLUMN config_digest TEXT`;
   yield* sql`ALTER TABLE thread_containers ADD COLUMN worktree_removed_at TEXT`;
   yield* sql`ALTER TABLE thread_containers ADD COLUMN wait_reason TEXT`;
   yield* sql`ALTER TABLE thread_containers ADD COLUMN wait_stage TEXT`;
@@ -25,7 +27,7 @@ export default Effect.gen(function* () {
     WHERE worktree_path IS NOT NULL AND execution_target = 'container' AND worktree_removed_at IS NULL
   `;
 
-  // F14: deduplicate any pre-existing active thread grants before enforcing uniqueness.
+  // F14: deduplicate pre-existing active thread grants preferring least-privilege ('ro' over 'rw').
   yield* sql`
     UPDATE container_grants
     SET revoked_at = created_at
@@ -33,10 +35,18 @@ export default Effect.gen(function* () {
       AND revoked_at IS NULL
       AND thread_id IS NOT NULL
       AND id NOT IN (
-        SELECT MIN(id)
-        FROM container_grants
-        WHERE scope = 'thread' AND revoked_at IS NULL AND thread_id IS NOT NULL
-        GROUP BY thread_id, kind, target
+        SELECT id FROM (
+          SELECT id,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY thread_id, kind, target
+                   ORDER BY CASE WHEN mode = 'ro' THEN 0 WHEN mode IS NULL THEN 1 ELSE 2 END ASC,
+                            created_at ASC,
+                            id ASC
+                 ) AS rn
+          FROM container_grants
+          WHERE scope = 'thread' AND revoked_at IS NULL AND thread_id IS NOT NULL
+        )
+        WHERE rn = 1
       )
   `;
   yield* sql`
@@ -87,7 +97,7 @@ export default Effect.gen(function* () {
       digest TEXT NOT NULL,
       held_json TEXT NOT NULL,
       held_count INTEGER NOT NULL DEFAULT 0,
-      status TEXT NOT NULL CHECK (status IN ('prepared', 'forked', 'released', 'cancelled')),
+      status TEXT NOT NULL CHECK (status IN ('importing', 'ready', 'confirmed', 'creating', 'done', 'failed', 'cancelled')),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       released_at TEXT

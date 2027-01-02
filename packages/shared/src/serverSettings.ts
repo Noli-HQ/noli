@@ -804,7 +804,7 @@ export function applyServerSettingsPatch(
       ? {
           containerPolicy: {
             ...containerPolicyPatch,
-            revision: Math.max(containerPolicyPatch.revision, current.containerPolicy.revision + 1),
+            revision: current.containerPolicy.revision + 1,
           },
         }
       : {}),

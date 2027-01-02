@@ -399,18 +399,32 @@ const layerPlatformServices = DocumentText.layer.pipe(
 
 const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
 
-const layerProjectionStoreV2 = ProjectionStoreV2.layer.pipe(Layer.provideMerge(layerPersistence));
-
-// Memoized container services share the same persistence, settings, and projection layers with
-// Docker (which hides container runtime resources via ContainerStore) and provider hydration.
-const layerContainers = NoliServerLayers.layerContainers.pipe(
-  Layer.provide(Layer.merge(layerProjectionStoreV2, layerServerSettings)),
+// Memoized ContainerStore layer shared between Docker (F7 runtime hiding) and ContainerLayers
+// without cycling through DockerEngine (which DockerService.layer provides).
+const layerContainerStore = NoliServerLayers.layerContainerStore.pipe(
+  Layer.provide(layerPersistence),
 );
 
 // Below the terminals and provider hydration: their agents and terminals reach a thread's Docker
 // socket through it. What it reads from above them comes from the same, memoized, layers.
 const layerDocker = DockerService.layer.pipe(
-  Layer.provide(layerContainers),
+  Layer.provide(layerContainerStore),
+  Layer.provide(
+    Layer.mergeAll(
+      RuntimeLayer.layerEventSink,
+      IdAllocator.layer,
+      ProjectionStoreV2.layer,
+      ProjectStore.layer,
+    ),
+  ),
+  Layer.provide(Layer.merge(layerServerSettings, layerPersistence)),
+);
+
+// Container services receive DockerEngine from layerDocker plus the same memoized ContainerStore,
+// EventSinkV2, IdAllocator, ProjectionStoreV2, ProjectStore, and ServerSettingsService layers.
+const layerContainers = NoliServerLayers.layerContainers.pipe(
+  Layer.provide(layerDocker),
+  Layer.provide(layerContainerStore),
   Layer.provide(
     Layer.mergeAll(
       RuntimeLayer.layerEventSink,

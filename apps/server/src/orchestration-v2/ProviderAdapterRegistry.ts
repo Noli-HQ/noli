@@ -12,6 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as ContainerStore from "../containers/ContainerStore.ts";
+import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import { brokenRuntimeError } from "../provider/providerCompatibility.ts";
@@ -108,35 +109,62 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
               openSession: (input) => {
                 const open = Effect.gen(function* () {
                   // Driver-neutral confinement gate: fail closed on both confined and unknown
-                  // targets when a driver is not supported inside Noli Containers.
+                  // targets when a driver is not supported inside Noli Containers, and refuse
+                  // Host provider sessions targeting paths inside a confined container worktree.
                   const isSupportedForContainers =
                     evaluateProviderContainerSupport(adapter.driver) === "supported";
-                  if (!isSupportedForContainers) {
-                    if (Option.isSome(containerTarget)) {
-                      const resolved = yield* containerTarget.value.resolveThread(input.threadId);
-                      if (resolved.target !== "host") {
-                        return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
-                          driver: adapter.driver,
-                          providerSessionId: input.providerSessionId,
-                          cause: new ContainerConfinementError({
-                            code: "unsupported_driver",
-                            reason:
-                              resolved.target === "unknown"
-                                ? `Cannot open session on thread ${input.threadId}: container target state is unknown (${resolved.reason}).`
-                                : `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
-                          }),
-                        });
-                      }
-                    } else if (
-                      Option.isSome(containerStore) &&
-                      (yield* containerStore.value.isConfinedThread(input.threadId))
-                    ) {
+                  let resolvedTarget: "host" | "container" | "unknown" = "host";
+                  let unknownReason = "unknown target";
+                  if (Option.isSome(containerTarget)) {
+                    const resolved = yield* containerTarget.value.resolveThread(input.threadId);
+                    resolvedTarget = resolved.target;
+                    if (resolved.target === "unknown") unknownReason = resolved.reason;
+                  } else if (
+                    Option.isSome(containerStore) &&
+                    (yield* containerStore.value.isConfinedThread(input.threadId))
+                  ) {
+                    resolvedTarget = "container";
+                  }
+                  if (!isSupportedForContainers && resolvedTarget !== "host") {
+                    return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                      driver: adapter.driver,
+                      providerSessionId: input.providerSessionId,
+                      cause: new ContainerConfinementError({
+                        code: "unsupported_driver",
+                        reason:
+                          resolvedTarget === "unknown"
+                            ? `Cannot open session on thread ${input.threadId}: container target state is unknown (${unknownReason}).`
+                            : `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
+                      }),
+                    });
+                  }
+                  if (resolvedTarget === "unknown") {
+                    return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+                      driver: adapter.driver,
+                      providerSessionId: input.providerSessionId,
+                      cause: new ContainerConfinementError({
+                        code: "confinement_escalation",
+                        reason: `Cannot open session on thread ${input.threadId}: container target state is unknown (${unknownReason}).`,
+                      }),
+                    });
+                  }
+                  if (resolvedTarget === "host") {
+                    const candidatePaths = [
+                      input.runtimePolicy.cwd,
+                      ...(input.runtimePolicy.workspace?.folders.map((folder) => folder.path) ??
+                        []),
+                      ...(input.runtimePolicy.workspace?.extraRoots ?? []),
+                    ].filter((candidate): candidate is string => candidate !== null);
+                    const confinedPath = candidatePaths.find((candidate) =>
+                      isInsideConfinedWorktree(candidate),
+                    );
+                    if (confinedPath !== undefined) {
                       return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
                         driver: adapter.driver,
                         providerSessionId: input.providerSessionId,
                         cause: new ContainerConfinementError({
-                          code: "unsupported_driver",
-                          reason: `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
+                          code: "confined_path",
+                          reason: `Host provider session cannot open inside confined container worktree path: ${confinedPath}`,
                         }),
                       });
                     }

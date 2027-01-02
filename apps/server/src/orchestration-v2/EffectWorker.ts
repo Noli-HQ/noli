@@ -744,22 +744,26 @@ export const layerExecutor: Layer.Layer<
           case "docker.cleanup":
             return resourceCleanup.cleanupDocker(effect.threadId, effect.request.rules);
           case "container.reconcile": {
-            const { desired, revision } = effect.request;
+            const { desired, desiredRevision } = effect.request;
             return Option.isSome(containers)
               ? containers.value.reconcileDesiredState(
                   effect.threadId,
                   desired,
-                  revision === undefined ? undefined : { expectedRevision: revision },
+                  desiredRevision === undefined
+                    ? undefined
+                    : { expectedDesiredRevision: desiredRevision },
                 )
               : Effect.void;
           }
           case "container.cleanup": {
-            const { force, revision } = effect.request;
+            const { force, desiredRevision } = effect.request;
             return Option.isSome(containers)
               ? containers.value
                   .deleteThread(
                     effect.threadId,
-                    revision === undefined ? { force } : { force, expectedRevision: revision },
+                    desiredRevision === undefined
+                      ? { force }
+                      : { force, expectedDesiredRevision: desiredRevision },
                   )
                   .pipe(
                     Effect.catch((error) =>

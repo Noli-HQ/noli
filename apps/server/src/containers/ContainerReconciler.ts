@@ -45,11 +45,18 @@ import {
 } from "@noli/contracts/containers";
 import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import {
+  CONTAINER_DEFAULT_GATEWAY_HOSTS,
   normalizeContainerSiteHost,
   resolveEffectiveContainerPolicy,
 } from "@noli/shared/containerPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { resolveProjectSettings } from "@noli/shared/projectSettings";
+import * as IdAllocator from "@noli/provider-core/server/IdAllocator";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2RuntimeRequest,
+} from "@noli/contracts/orchestrationV2";
+import type { ProviderApprovalDecision } from "@noli/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -64,6 +71,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerGit from "./ContainerGit.ts";
@@ -71,14 +79,39 @@ import * as ContainerIngress from "./ContainerIngress.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
+import * as ContainerWorktreeRemoval from "./ContainerWorktreeRemoval.ts";
 
-/** M1 provider gateway hosts (scoped TLS in broker; never reachable via generic CONNECT). */
-export const M1_GATEWAY_HOSTS: ReadonlyArray<string> = ["api.anthropic.com"];
+/** Provider gateway hosts routed via host TLS broker (never reachable via generic CONNECT). */
+export const M1_GATEWAY_HOSTS: ReadonlyArray<string> = CONTAINER_DEFAULT_GATEWAY_HOSTS;
 const DELETED_ROW_RETENTION = Duration.days(30);
 export const RECENT_OPERATIONS_MAX = 32;
 export const RECENT_OPERATIONS_TTL_MS = 5 * 60_000;
+const RECENT_OPERATIONS_MAX_THREADS = 256;
 const DELETE_CONFIRMATION_TTL_MS = 15 * 60_000;
 const DELETE_CONFIRMATION_MAX = 256;
+
+export const computeContainerConfigDigest = (input: {
+  readonly image: string;
+  readonly limits: {
+    readonly cpuCores: number;
+    readonly memoryGb: number;
+    readonly pidsLimit: number;
+  };
+  readonly sharedFolders: ReadonlyArray<{ readonly path: string; readonly mode: string }>;
+}): string => {
+  const folders = [...input.sharedFolders]
+    .map((folder) => `${folder.path}\u0000${folder.mode}`)
+    .toSorted();
+  const payload = [
+    "v1",
+    `image=${input.image}`,
+    `cpuCores=${input.limits.cpuCores}`,
+    `memoryGb=${input.limits.memoryGb}`,
+    `pidsLimit=${input.limits.pidsLimit}`,
+    ...folders.map((entry) => `folder=${entry}`),
+  ].join("\n");
+  return NodeCrypto.createHash("sha256").update(payload).digest("hex");
+};
 
 export interface RegisterContainerThreadInput {
   readonly threadId: ThreadId;
@@ -123,6 +156,37 @@ export class RecentOperationsBuffer {
     return kept;
   }
 
+  private evictStaleThreads(nowMs: number): void {
+    if (this.entriesByThread.size < RECENT_OPERATIONS_MAX_THREADS) return;
+    for (const [key, list] of this.entriesByThread) {
+      const pruned = this.prune(list, nowMs);
+      if (pruned.length === 0) {
+        this.entriesByThread.delete(key);
+      } else {
+        this.entriesByThread.set(key, pruned);
+      }
+    }
+    while (this.entriesByThread.size >= RECENT_OPERATIONS_MAX_THREADS) {
+      const oldestKey = this.entriesByThread.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entriesByThread.delete(oldestKey);
+    }
+  }
+
+  find(threadId: string, commandId: CommandId, nowMs?: number): ContainerOperationRecord | null {
+    const current = this.entriesByThread.get(threadId);
+    if (current === undefined) return null;
+    const list = nowMs === undefined ? current : this.prune(current, nowMs);
+    if (nowMs !== undefined) {
+      if (list.length === 0) {
+        this.entriesByThread.delete(threadId);
+        return null;
+      }
+      this.entriesByThread.set(threadId, list);
+    }
+    return list.find((entry) => entry.commandId === commandId) ?? null;
+  }
+
   recordPending(
     threadId: string,
     input: {
@@ -133,6 +197,7 @@ export class RecentOperationsBuffer {
     },
     nowMs: number,
   ): ContainerOperationRecord {
+    this.evictStaleThreads(nowMs);
     const record: ContainerOperationRecord = {
       commandId: input.commandId,
       kind: input.kind,
@@ -251,7 +316,7 @@ export class ContainerReconciler extends Context.Service<
     readonly reconcileDesiredState: (
       threadId: ThreadId,
       desiredState: ContainerDesiredState,
-      options?: { readonly expectedRevision?: number },
+      options?: { readonly expectedDesiredRevision?: number },
     ) => Effect.Effect<void>;
     /** Settle: records desired_state=stopped immediately, detaches broker, and stops container. */
     readonly stopForSettle: (threadId: ThreadId) => Effect.Effect<void>;
@@ -274,15 +339,30 @@ export class ContainerReconciler extends Context.Service<
      */
     readonly deleteThread: (
       threadId: ThreadId,
-      options?: { readonly force?: boolean; readonly expectedRevision?: number },
+      options?: { readonly force?: boolean; readonly expectedDesiredRevision?: number },
     ) => Effect.Effect<
       void,
       ContainerEngineUnavailable | ContainerConfinementError | ContainerOperationError
     >;
+    /**
+     * Launch-abort cleanup before release (F5): removes any started container (failing loudly on
+     * error), removes the confined worktree via permit-scoped `ContainerWorktreeRemoval`, and
+     * resets placeholder binding WITHOUT tombstoning `desired_state = 'deleted'`.
+     */
+    readonly abortLaunchWorktree: (input: {
+      readonly threadId: ThreadId;
+      readonly worktreePath: string;
+      readonly projectRootPath: string;
+    }) => Effect.Effect<
+      void,
+      ContainerEngineUnavailable | ContainerConfinementError | ContainerOperationError
+    >;
     /** Reconciles rows left with `desired_state != actual_state` against their latest persisted intent. */
-    readonly reconcilePending: () => Effect.Effect<void>;
+    readonly reconcilePending: (options?: {
+      readonly recordLegacyExecutionTarget?: (threadId: ThreadId) => Effect.Effect<void>;
+    }) => Effect.Effect<void>;
     /** Pushes updated effective egress policy live to the broker so revoked connections close immediately. */
-    readonly syncEgressPolicy: (threadId: ThreadId) => Effect.Effect<void>;
+    readonly syncEgressPolicy: (threadId: ThreadId) => Effect.Effect<void, ContainerError>;
     /** Machine-level container engine readiness with retained delete count. */
     readonly getEngineStatus: () => Effect.Effect<ContainerEngineStatus>;
     /** User-triggered engine re-probe and pending reconciliation kick. */
@@ -341,6 +421,7 @@ export class ContainerReconciler extends Context.Service<
     }) => Effect.Effect<void, ContainerDeleteConfirmationStaleError>;
     /** Per-child revalidation under a thread deletion lock during project deletion. */
     readonly revalidateChildForceDelete: (input: {
+      readonly projectId: ProjectId;
       readonly threadId: ThreadId;
       readonly confirmation: ContainerDeleteConfirmation | undefined;
       readonly hasActiveRun: boolean;
@@ -385,31 +466,37 @@ const make = Effect.gen(function* () {
   const env = yield* HostProcess.Environment;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
+  const idAllocator = yield* Effect.serviceOption(IdAllocator.IdAllocatorV2);
 
   // Single-flight coordinator per thread: never holds an Effect Semaphore across slow Docker calls
-  // (Rule #3). Concurrent callers await the active worker's completion Deferred before running their
-  // own pass, while desired_state writes always commit immediately outside single-flight.
+  // (Rule #3). Acquisition and cleanup are uninterruptible so an interrupted waiter can never leak
+  // a stuck Deferred in `activeFlights`.
   const activeFlights = new Map<string, ActiveSingleFlight>();
   const runSingleFlight = Effect.fnUntraced(function* <A, E, R>(
     threadId: string,
     effect: Effect.Effect<A, E, R>,
   ) {
-    while (true) {
-      const existing = activeFlights.get(threadId);
-      if (existing === undefined) break;
-      yield* Deferred.await(existing.done);
-    }
-    const done = yield* Deferred.make<void>();
-    activeFlights.set(threadId, { done });
-    return yield* effect.pipe(
-      Effect.ensuring(
-        Effect.gen(function* () {
-          if (activeFlights.get(threadId)?.done === done) {
-            activeFlights.delete(threadId);
-          }
-          yield* Deferred.succeed(done, undefined);
-        }),
-      ),
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        while (true) {
+          const existing = activeFlights.get(threadId);
+          if (existing === undefined) break;
+          yield* restore(Deferred.await(existing.done));
+        }
+        const done = yield* Deferred.make<void>();
+        activeFlights.set(threadId, { done });
+        return yield* restore(effect).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (activeFlights.get(threadId)?.done === done) {
+                activeFlights.delete(threadId);
+              }
+              yield* Deferred.succeed(done, undefined);
+            }),
+          ),
+        );
+      }),
     );
   });
 
@@ -439,7 +526,7 @@ const make = Effect.gen(function* () {
       policy: settings.containerPolicy,
       projectId: record.projectId,
       threadGrants,
-      gatewayHosts: M1_GATEWAY_HOSTS,
+      gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
     });
     const resolvedPrefs = resolveProjectSettings(settings, record.projectId).settings
       .containerPreferences;
@@ -509,9 +596,9 @@ const make = Effect.gen(function* () {
         policy: settings.containerPolicy,
         projectId: input.projectId,
         threadGrants: [],
-        gatewayHosts: M1_GATEWAY_HOSTS,
+        gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
       });
-      const image = input.image ?? effectivePolicy.image ?? existing?.image ?? defaultImage;
+      const image = input.image ?? effectivePolicy.image ?? defaultImage;
       const record: ContainerRecord = {
         threadId: input.threadId,
         projectId: input.projectId,
@@ -529,6 +616,8 @@ const make = Effect.gen(function* () {
         baseCommit: existing?.baseCommit ?? null,
         generation: existing?.generation ?? 1,
         revision: (existing?.revision ?? 0) + 1,
+        desiredRevision: existing?.desiredRevision ?? 1,
+        configDigest: existing?.configDigest ?? null,
         forceDelete: existing?.forceDelete ?? false,
         deleteBlockedReason: existing?.deleteBlockedReason ?? null,
         worktreeRemovedAt: null,
@@ -539,7 +628,13 @@ const make = Effect.gen(function* () {
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
-      yield* store.upsert(record);
+      const written = yield* store.upsert(record);
+      if (!written) {
+        return yield* new ContainerConfinementError({
+          code: "container_still_present",
+          reason: `Could not bind confined worktree for thread ${input.threadId} because its container row is already deleted.`,
+        });
+      }
       return (yield* store.get(input.threadId)) ?? record;
     },
   );
@@ -547,12 +642,13 @@ const make = Effect.gen(function* () {
   const handleTaintedAttachment = Effect.fnUntraced(function* (
     threadId: ThreadId,
     containerId: string,
+    engineId: string | null,
     attached: ContainerBroker.BrokerAttachResult,
   ) {
     const reason = attached.taintReason ?? "bridge_error";
     yield* broker.detach(threadId);
     yield* ingress.closeThread(threadId);
-    yield* runtime.stopContainer(containerId).pipe(Effect.ignore);
+    yield* runtime.stopContainer(containerId, engineId).pipe(Effect.ignore);
     yield* store.updateState(threadId, {
       actualState: "needs_rebuild",
       taintReason: reason,
@@ -596,21 +692,26 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const { connection, identity } = yield* runtime.connectEngine();
-    // Server v2 §4.5: refuse to create empty volumes on a different Docker engine.
-    if (record.engineId !== null && record.engineId !== connection.info.id) {
-      return yield* new ContainerEngineUnavailable({
-        engineKind: "docker_stopped",
-        reason: `Thread ${record.threadId} belongs to Docker engine ${record.engineId}, not connected engine ${connection.info.id}.`,
-      });
-    }
+    // Server v2 §4.5: refuse to create empty volumes or start on a different Docker engine.
+    const { connection, identity } = yield* runtime.connectEngine(record.engineId);
     const dockerEndpoint = connection.endpoint.socketPath;
     const brokerBin = yield* broker.ensureRunning(dockerEndpoint);
     const { effective, preferences } = yield* resolveEffectiveForRecord(record);
     const allowedHosts = effective.allowedHosts;
-    const effectiveImage = effective.image ?? record.image;
+    // Dynamic image resolution: project/machine policy -> NOLI_CONTAINER_IMAGE -> DEFAULT_CONTAINER_IMAGE.
+    const effectiveImage = effective.image ?? defaultImage;
+    const desiredConfigDigest = computeContainerConfigDigest({
+      image: effectiveImage,
+      limits: preferences.limits,
+      sharedFolders: effective.effectiveSharedFolders,
+    });
+    const configDrifted =
+      record.containerId !== null &&
+      record.configDigest !== null &&
+      record.configDigest !== desiredConfigDigest;
+    const mustRecreate = forceRecreate || configDrifted;
 
-    if (!forceRecreate && record.actualState === "running" && record.containerId !== null) {
+    if (!mustRecreate && record.actualState === "running" && record.containerId !== null) {
       const reused = yield* broker
         .attach({
           dockerEndpoint,
@@ -619,7 +720,7 @@ const make = Effect.gen(function* () {
           generation: record.generation,
           bridgeUser: identity.bridgeUser,
           allowedHosts,
-          gatewayHosts: M1_GATEWAY_HOSTS,
+          gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
         })
         .pipe(Effect.orElseSucceed(() => null));
       if (reused !== null && reused.ok) {
@@ -642,29 +743,46 @@ const make = Effect.gen(function* () {
         };
       }
       if (reused !== null && reused.tainted) {
-        return yield* handleTaintedAttachment(record.threadId, record.containerId, reused);
+        return yield* handleTaintedAttachment(
+          record.threadId,
+          record.containerId,
+          record.engineId,
+          reused,
+        );
       }
     }
 
     let current = record;
-    let containerId = forceRecreate ? null : record.containerId;
-    let generation = forceRecreate ? record.generation + 1 : record.generation;
+    let containerId = mustRecreate ? null : record.containerId;
+    let generation = mustRecreate ? record.generation + 1 : record.generation;
 
-    if (forceRecreate && record.containerId !== null) {
+    if (mustRecreate && record.containerId !== null) {
       yield* broker.detach(record.threadId);
       yield* ingress.closeThread(record.threadId);
-      yield* runtime.stopContainer(record.containerId);
-      yield* runtime.removeContainer(record.containerId);
+      yield* runtime.stopContainer(record.containerId, record.engineId);
+      yield* runtime.removeContainer(record.containerId, record.engineId);
+      const afterTearDown = yield* store.get(record.threadId);
+      if (afterTearDown !== null && afterTearDown.desiredState !== "running") {
+        yield* store.updateState(record.threadId, {
+          containerId: null,
+          configDigest: null,
+          actualState: "absent",
+          updatedAt: yield* nowIso,
+        });
+        return yield* new ContainerOperationError({
+          operation: "ensureRunning",
+          detail: `Container start superseded by desired state ${afterTearDown.desiredState}.`,
+        });
+      }
     }
     if (forceRecreate && clearHome && record.homeVolume !== null) {
-      yield* runtime.removeVolumes([record.homeVolume]);
+      yield* runtime.removeVolumes([record.homeVolume], record.engineId);
     }
 
-    const caPem = yield* broker.prepareCA(dockerEndpoint, record.threadId, generation);
-
     if (containerId !== null) {
+      const caPem = yield* broker.prepareCA(dockerEndpoint, record.threadId, generation);
       yield* runtime.writeCABundle(record.threadId, caPem);
-      const started = yield* runtime.startExistingContainer(containerId);
+      const started = yield* runtime.startExistingContainer(containerId, record.engineId);
       if (started.status === "not_found") {
         containerId = null;
         generation += 1;
@@ -672,6 +790,13 @@ const make = Effect.gen(function* () {
     }
 
     if (containerId === null) {
+      const beforeCreate = yield* store.get(record.threadId);
+      if (beforeCreate !== null && beforeCreate.desiredState !== "running") {
+        return yield* new ContainerOperationError({
+          operation: "ensureRunning",
+          detail: `Container start superseded by desired state ${beforeCreate.desiredState}.`,
+        });
+      }
       yield* store.updateState(record.threadId, {
         actualState: "creating",
         generation,
@@ -684,10 +809,7 @@ const make = Effect.gen(function* () {
         projectRootPath: record.projectRootPath,
         worktreePath: record.worktreePath,
       });
-      const freshCaPem =
-        generation === record.generation
-          ? caPem
-          : yield* broker.prepareCA(dockerEndpoint, record.threadId, generation);
+      const caPem = yield* broker.prepareCA(dockerEndpoint, record.threadId, generation);
       const created = yield* runtime.createAndStartContainer({
         threadId: record.threadId,
         projectId: record.projectId,
@@ -698,7 +820,7 @@ const make = Effect.gen(function* () {
         hostGitPointerFile: preparedGit.hostGitPointerFile,
         hostObjectsDir: preparedGit.hostObjectsDir,
         baseCommit: record.baseCommit ?? preparedGit.baseCommit,
-        caPem: freshCaPem,
+        caPem,
         limits: preferences.limits,
         sharedFolders: effective.effectiveSharedFolders.map((folder) => ({
           path: folder.path,
@@ -716,6 +838,7 @@ const make = Effect.gen(function* () {
         baseRef: preparedGit.baseRef,
         baseCommit: record.baseCommit ?? preparedGit.baseCommit,
         generation,
+        configDigest: desiredConfigDigest,
         actualState: "creating",
         taintReason: null,
         lastError: null,
@@ -732,12 +855,17 @@ const make = Effect.gen(function* () {
       generation,
       bridgeUser: identity.bridgeUser,
       allowedHosts,
-      gatewayHosts: M1_GATEWAY_HOSTS,
+      gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
     });
 
     if (!attached.ok) {
       if (attached.tainted) {
-        return yield* handleTaintedAttachment(record.threadId, containerId, attached);
+        return yield* handleTaintedAttachment(
+          record.threadId,
+          containerId,
+          current.engineId,
+          attached,
+        );
       }
       yield* store.updateState(record.threadId, {
         actualState: "failed",
@@ -759,7 +887,7 @@ const make = Effect.gen(function* () {
     if (latestBeforePublish !== null && latestBeforePublish.desiredState !== "running") {
       yield* broker.detach(record.threadId);
       yield* ingress.closeThread(record.threadId);
-      const stopErr = yield* runtime.stopContainer(containerId).pipe(
+      const stopErr = yield* runtime.stopContainer(containerId, current.engineId).pipe(
         Effect.as(null),
         Effect.catch((err) => Effect.succeed(err)),
       );
@@ -783,6 +911,7 @@ const make = Effect.gen(function* () {
     yield* store.updateState(record.threadId, {
       containerId,
       generation,
+      configDigest: desiredConfigDigest,
       actualState: "running",
       taintReason: null,
       lastError: null,
@@ -833,7 +962,7 @@ const make = Effect.gen(function* () {
     yield* ingress.closeThread(threadId);
     if (record.containerId !== null) {
       yield* store.updateState(threadId, { actualState: "stopping", updatedAt: yield* nowIso });
-      const stopErr = yield* runtime.stopContainer(record.containerId).pipe(
+      const stopErr = yield* runtime.stopContainer(record.containerId, record.engineId).pipe(
         Effect.as(null),
         Effect.catch((err) => Effect.succeed(err)),
       );
@@ -863,8 +992,8 @@ const make = Effect.gen(function* () {
     yield* broker.detach(threadId);
     yield* ingress.closeThread(threadId);
     if (record.containerId !== null) {
-      const cleanupErr = yield* runtime.stopContainer(record.containerId).pipe(
-        Effect.andThen(runtime.removeContainer(record.containerId)),
+      const cleanupErr = yield* runtime.stopContainer(record.containerId, record.engineId).pipe(
+        Effect.andThen(runtime.removeContainer(record.containerId, record.engineId)),
         Effect.as(null),
         Effect.catch((err) => Effect.succeed(err)),
       );
@@ -878,6 +1007,7 @@ const make = Effect.gen(function* () {
     }
     yield* store.updateState(threadId, {
       containerId: null,
+      configDigest: null,
       actualState: "absent",
       lastError: null,
       updatedAt: yield* nowIso,
@@ -890,15 +1020,18 @@ const make = Effect.gen(function* () {
 
   /**
    * Inspects (and optionally imports) commits from `record.gitdirVolume` using an ephemeral
-   * read-only inspection container, always tearing down the inspect container via `Effect.ensuring`.
+   * read-only inspection container, always enforcing `record.engineId` and tearing down the
+   * inspect container via `Effect.ensuring`.
    */
   const inspectGitdirCommits = Effect.fnUntraced(function* (
     record: ContainerRecord,
     mode: "count_only" | "import_and_verify",
+    options?: { readonly recordDeleteBlocked?: boolean },
   ): Effect.fn.Return<
     number,
     ContainerEngineUnavailable | ContainerConfinementError | ContainerOperationError
   > {
+    const shouldRecordDeleteBlocked = options?.recordDeleteBlocked ?? mode === "import_and_verify";
     if (
       record.gitdirVolume === null ||
       record.projectRootPath === null ||
@@ -906,12 +1039,30 @@ const make = Effect.gen(function* () {
     ) {
       return 0;
     }
+
+    // Verify owning Docker engine BEFORE any inspection or commit counting (Item #4).
+    yield* runtime.connectEngine(record.engineId).pipe(
+      Effect.catch((err) =>
+        Effect.gen(function* () {
+          const detail = errorDetail(err);
+          if (shouldRecordDeleteBlocked) {
+            yield* store.updateState(record.threadId, {
+              deleteBlockedReason: detail,
+              lastError: detail,
+              updatedAt: yield* nowIso,
+            });
+          }
+          return yield* err;
+        }),
+      ),
+    );
+
     const inspectThreadId = ThreadId.make(`${record.threadId}:git-inspect`);
 
     const hostObjectsDir = yield* git.resolveHostObjectsDir(record.projectRootPath).pipe(
       Effect.catch((err) =>
         Effect.gen(function* () {
-          if (mode === "import_and_verify") {
+          if (shouldRecordDeleteBlocked) {
             yield* store.updateState(record.threadId, {
               deleteBlockedReason: err.message,
               lastError: err.message,
@@ -932,12 +1083,13 @@ const make = Effect.gen(function* () {
         image: record.image,
         gitdirVolume: record.gitdirVolume,
         hostObjectsDir,
+        expectedEngineId: record.engineId,
       })
       .pipe(
         Effect.catch((err) =>
           Effect.gen(function* () {
             const detail = errorDetail(err);
-            if (mode === "import_and_verify") {
+            if (shouldRecordDeleteBlocked) {
               yield* store.updateState(record.threadId, {
                 deleteBlockedReason: detail,
                 lastError: detail,
@@ -962,7 +1114,7 @@ const make = Effect.gen(function* () {
           Effect.catch((err) =>
             Effect.gen(function* () {
               const detail = errorDetail(err);
-              if (mode === "import_and_verify") {
+              if (shouldRecordDeleteBlocked) {
                 yield* store.updateState(record.threadId, {
                   deleteBlockedReason: detail,
                   lastError: detail,
@@ -995,7 +1147,7 @@ const make = Effect.gen(function* () {
             Effect.catch((err) =>
               Effect.gen(function* () {
                 const detail = errorDetail(err);
-                if (mode === "import_and_verify") {
+                if (shouldRecordDeleteBlocked) {
                   yield* store.updateState(record.threadId, {
                     deleteBlockedReason: detail,
                     lastError: detail,
@@ -1015,7 +1167,7 @@ const make = Effect.gen(function* () {
           );
         if (!attached.ok) {
           const detail = attached.error ?? "bridge attach failed";
-          if (mode === "import_and_verify") {
+          if (shouldRecordDeleteBlocked) {
             yield* store.updateState(record.threadId, {
               deleteBlockedReason: detail,
               lastError: detail,
@@ -1046,7 +1198,7 @@ const make = Effect.gen(function* () {
             .pipe(
               Effect.catch((err) =>
                 Effect.gen(function* () {
-                  if (mode === "import_and_verify") {
+                  if (shouldRecordDeleteBlocked) {
                     yield* store.updateState(record.threadId, {
                       deleteBlockedReason: err.message,
                       lastError: err.message,
@@ -1068,11 +1220,13 @@ const make = Effect.gen(function* () {
           yield* git.importCommits(gitInput).pipe(
             Effect.catch((err) =>
               Effect.gen(function* () {
-                yield* store.updateState(record.threadId, {
-                  deleteBlockedReason: err.message,
-                  lastError: err.message,
-                  updatedAt: yield* nowIso,
-                });
+                if (shouldRecordDeleteBlocked) {
+                  yield* store.updateState(record.threadId, {
+                    deleteBlockedReason: err.message,
+                    lastError: err.message,
+                    updatedAt: yield* nowIso,
+                  });
+                }
                 return yield* new ContainerConfinementError({
                   code: "unimported_commits",
                   reason: `Container thread has ${unimported} unimported commit(s) that could not be imported before deletion (${err.message}). Import them or pass force=true.`,
@@ -1084,11 +1238,13 @@ const make = Effect.gen(function* () {
           const remaining = yield* countCommits();
           if (remaining > 0) {
             const detail = `${remaining} commit(s) remain unimported after import`;
-            yield* store.updateState(record.threadId, {
-              deleteBlockedReason: detail,
-              lastError: detail,
-              updatedAt: yield* nowIso,
-            });
+            if (shouldRecordDeleteBlocked) {
+              yield* store.updateState(record.threadId, {
+                deleteBlockedReason: detail,
+                lastError: detail,
+                updatedAt: yield* nowIso,
+              });
+            }
             return yield* new ContainerConfinementError({
               code: "unimported_commits",
               reason: `Container thread still has ${remaining} unimported commit(s) after import. Preserving volumes unless deletion is forced.`,
@@ -1100,8 +1256,16 @@ const make = Effect.gen(function* () {
       broker
         .detach(inspectThreadId)
         .pipe(
-          Effect.andThen(runtime.stopContainer(inspectContainer.containerId).pipe(Effect.ignore)),
-          Effect.andThen(runtime.removeContainer(inspectContainer.containerId).pipe(Effect.ignore)),
+          Effect.andThen(
+            runtime
+              .stopContainer(inspectContainer.containerId, record.engineId)
+              .pipe(Effect.ignore),
+          ),
+          Effect.andThen(
+            runtime
+              .removeContainer(inspectContainer.containerId, record.engineId)
+              .pipe(Effect.ignore),
+          ),
         ),
     );
   });
@@ -1115,10 +1279,28 @@ const make = Effect.gen(function* () {
     if (record.actualState === "deleted" || record.desiredState !== "deleted") return;
     const force = forceArg || record.forceDelete;
 
+    // Verify owning Docker engine BEFORE any destructive action so a 404 on a different engine
+    // can never be misread as deleted (Item #4).
+    if (record.containerId !== null || record.homeVolume !== null || record.gitdirVolume !== null) {
+      const engineErr = yield* runtime.connectEngine(record.engineId).pipe(
+        Effect.as(null),
+        Effect.catch((err) => Effect.succeed(err)),
+      );
+      if (engineErr !== null) {
+        yield* store.updateState(threadId, {
+          deleteBlockedReason: force ? null : errorDetail(engineErr),
+          lastError: errorDetail(engineErr),
+          updatedAt: yield* nowIso,
+        });
+        yield* publishEngineStatusNow().pipe(Effect.ignore);
+        return yield* engineErr;
+      }
+    }
+
     yield* broker.detach(threadId);
     yield* ingress.closeThread(threadId);
     if (record.containerId !== null) {
-      const stopErr = yield* runtime.stopContainer(record.containerId).pipe(
+      const stopErr = yield* runtime.stopContainer(record.containerId, record.engineId).pipe(
         Effect.as(null),
         Effect.catch((err) => Effect.succeed(err)),
       );
@@ -1153,18 +1335,18 @@ const make = Effect.gen(function* () {
     }
 
     const cleanupErr = yield* Effect.gen(function* () {
-      yield* runtime.removeGitInspectOrphan(threadId);
+      yield* runtime.removeGitInspectOrphan(threadId, record.engineId);
       if (record.containerId !== null) {
         if (!force) {
-          yield* runtime.stopContainer(record.containerId);
+          yield* runtime.stopContainer(record.containerId, record.engineId);
         }
-        yield* runtime.removeContainer(record.containerId);
+        yield* runtime.removeContainer(record.containerId, record.engineId);
       }
       const volumesToRemove = [record.homeVolume, record.gitdirVolume].filter(
         (v): v is string => v !== null,
       );
       if (volumesToRemove.length > 0) {
-        yield* runtime.removeVolumes(volumesToRemove);
+        yield* runtime.removeVolumes(volumesToRemove, record.engineId);
       }
     }).pipe(
       Effect.as(null),
@@ -1187,12 +1369,36 @@ const make = Effect.gen(function* () {
     });
     yield* store.updateState(threadId, {
       containerId: null,
+      configDigest: null,
       actualState: "deleted",
       deleteBlockedReason: null,
       taintReason: null,
       lastError: null,
       updatedAt: yield* nowIso,
     });
+
+    // F5: remove confined worktree safely and release spawn guard ONLY after directory removal succeeds.
+    if (record.worktreePath !== null && record.worktreeRemovedAt === null) {
+      yield* ContainerWorktreeRemoval.removeConfinedWorktree(
+        {
+          threadId,
+          worktreePath: record.worktreePath,
+          projectRootPath: record.projectRootPath,
+          containerId: record.containerId,
+          engineId: record.engineId,
+          mode: "delete",
+        },
+        { runtime, store },
+      ).pipe(
+        Effect.catch((err) =>
+          Effect.logWarning("Confined worktree removal deferred; keeping spawn guard armed.", {
+            threadId,
+            error: err.message,
+          }),
+        ),
+      );
+    }
+
     pendingRestartByThread.delete(threadId);
     const deleted = yield* store.get(threadId);
     if (deleted !== null) {
@@ -1200,6 +1406,44 @@ const make = Effect.gen(function* () {
     }
     yield* publishEngineStatusNow().pipe(Effect.ignore);
   });
+
+  const abortLaunchWorktree = Effect.fn("ContainerReconciler.abortLaunchWorktree")(
+    function* (input: {
+      readonly threadId: ThreadId;
+      readonly worktreePath: string;
+      readonly projectRootPath: string;
+    }) {
+      yield* runSingleFlight(
+        input.threadId,
+        Effect.gen(function* () {
+          const current = yield* store.get(input.threadId);
+          if (current !== null && current.containerId !== null) {
+            yield* broker.detach(input.threadId);
+            yield* ingress.closeThread(input.threadId);
+            yield* runtime.stopContainer(current.containerId, current.engineId);
+            yield* runtime.removeContainer(current.containerId, current.engineId);
+            yield* store.updateState(input.threadId, {
+              containerId: null,
+              configDigest: null,
+              actualState: "absent",
+              updatedAt: yield* nowIso,
+            });
+          }
+          yield* ContainerWorktreeRemoval.removeConfinedWorktree(
+            {
+              threadId: input.threadId,
+              worktreePath: input.worktreePath,
+              projectRootPath: input.projectRootPath,
+              containerId: current?.containerId ?? null,
+              engineId: current?.engineId ?? null,
+              mode: "abort_launch",
+            },
+            { runtime, store },
+          );
+        }),
+      );
+    },
+  );
 
   const ensureRunning = Effect.fn("ContainerReconciler.ensureRunning")(function* (
     threadId: ThreadId,
@@ -1279,29 +1523,54 @@ const make = Effect.gen(function* () {
 
   const deleteThread = Effect.fn("ContainerReconciler.deleteThread")(function* (
     threadId: ThreadId,
-    options?: { readonly force?: boolean; readonly expectedRevision?: number },
+    options?: { readonly force?: boolean; readonly expectedDesiredRevision?: number },
   ) {
     const existing = yield* store.get(threadId);
     if (existing === null || existing.executionTarget !== "container") return;
     const force = options?.force === true;
-    yield* store.setDesiredState(threadId, "deleted", yield* nowIso, {
+    const accepted = yield* store.setDesiredState(threadId, "deleted", yield* nowIso, {
       forceDelete: force,
-      expectedRevision: options?.expectedRevision,
+      expectedDesiredRevision: options?.expectedDesiredRevision,
     });
+    if (!accepted) {
+      const latest = yield* store.get(threadId);
+      if (
+        latest === null ||
+        latest.actualState === "deleted" ||
+        latest.desiredState !== "deleted"
+      ) {
+        return;
+      }
+      if (
+        options?.expectedDesiredRevision !== undefined &&
+        latest.desiredRevision > options.expectedDesiredRevision
+      ) {
+        return;
+      }
+    }
     yield* runSingleFlight(threadId, reconcileDeletedSingleFlight(threadId, force));
   });
 
   const reconcileDesiredState = Effect.fn("ContainerReconciler.reconcileDesiredState")(function* (
     threadId: ThreadId,
     desiredState: ContainerDesiredState,
-    options?: { readonly expectedRevision?: number },
+    options?: { readonly expectedDesiredRevision?: number },
   ) {
     const existing = yield* store.get(threadId);
     if (existing === null || existing.executionTarget !== "container") return;
     const accepted = yield* store.setDesiredState(threadId, desiredState, yield* nowIso, {
-      expectedRevision: options?.expectedRevision,
+      expectedDesiredRevision: options?.expectedDesiredRevision,
     });
-    if (!accepted && existing.desiredState !== desiredState) return;
+    if (!accepted) {
+      const latest = yield* store.get(threadId);
+      if (latest === null || latest.desiredState !== desiredState) return;
+      if (
+        options?.expectedDesiredRevision !== undefined &&
+        latest.desiredRevision > options.expectedDesiredRevision
+      ) {
+        return;
+      }
+    }
     yield* reconcileLatestForThread(threadId);
   });
 
@@ -1332,7 +1601,84 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const reconcilePending = Effect.fn("ContainerReconciler.reconcilePending")(function* () {
+  const reconcilePending = Effect.fn("ContainerReconciler.reconcilePending")(function* (options?: {
+    readonly recordLegacyExecutionTarget?: (threadId: ThreadId) => Effect.Effect<void>;
+  }) {
+    // M1 -> M2 startup migration: fold legacy active `scope = 'project'` grants into containerPolicy.
+    const legacyProjectGrants = yield* store.listActiveLegacyProjectGrants();
+    if (legacyProjectGrants.length > 0 && Option.isSome(serverSettings)) {
+      const migratedNow = yield* nowIso;
+      const migrated = yield* serverSettings.value
+        .updateContainerPolicy((policy) => {
+          const nextProjects = { ...policy.projects };
+          for (const grant of legacyProjectGrants) {
+            const existing = nextProjects[grant.projectId] ?? {
+              allowedSites: [],
+              sharedFolders: [],
+            };
+            if (grant.kind === "site") {
+              const normalized = normalizeContainerSiteHost(grant.target);
+              if (
+                normalized !== null &&
+                !CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized) &&
+                !existing.allowedSites.includes(normalized)
+              ) {
+                nextProjects[grant.projectId] = {
+                  ...existing,
+                  allowedSites: [...existing.allowedSites, normalized],
+                };
+              }
+            } else if (grant.kind === "folder") {
+              const mode = grant.mode ?? "ro";
+              const idx = existing.sharedFolders.findIndex((f) => f.path === grant.target);
+              if (idx < 0) {
+                nextProjects[grant.projectId] = {
+                  ...existing,
+                  sharedFolders: [...existing.sharedFolders, { path: grant.target, mode }],
+                };
+              } else if (existing.sharedFolders[idx]?.mode === "rw" && mode === "ro") {
+                // Keep stricter mode or preserve existing; here do not widen ro -> rw.
+              }
+            }
+          }
+          return { ...policy, projects: nextProjects };
+        })
+        .pipe(
+          Effect.as(true),
+          Effect.catchCause((cause) =>
+            Effect.logWarning(
+              "Failed to fold legacy project container grants into policy.",
+              cause,
+            ).pipe(Effect.as(false)),
+          ),
+        );
+      if (migrated) {
+        for (const grant of legacyProjectGrants) {
+          yield* store.revokeGrant(grant.id, migratedNow);
+        }
+      }
+    }
+
+    // M1 -> M2 startup backfill: emit immutable executionTarget for legacy container threads.
+    if (options?.recordLegacyExecutionTarget !== undefined && Option.isSome(projectionStore)) {
+      const activeContainers = yield* store.listAllActiveContainers();
+      for (const rec of activeContainers) {
+        const thread = yield* projectionStore.value
+          .findThread(rec.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (thread !== null && thread.executionTarget === undefined) {
+          yield* options.recordLegacyExecutionTarget(rec.threadId).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to backfill executionTarget for M1 container thread.", {
+                threadId: rec.threadId,
+                cause,
+              }),
+            ),
+          );
+        }
+      }
+    }
+
     const pending = yield* store.listPendingReconcile();
     for (const record of pending) {
       yield* reconcileLatestForThread(record.threadId);
@@ -1350,13 +1696,12 @@ const make = Effect.gen(function* () {
     if (record === null || record.executionTarget !== "container") return;
     const { effective } = yield* resolveEffectiveForRecord(record);
     if (record.actualState === "running") {
-      yield* broker
-        .updatePolicy({
-          threadId,
-          allowedHosts: effective.allowedHosts,
-          gatewayHosts: M1_GATEWAY_HOSTS,
-        })
-        .pipe(Effect.ignore);
+      // Never swallow broker update failures: failed revocation must surface honestly as failed.
+      yield* broker.updatePolicy({
+        threadId,
+        allowedHosts: effective.allowedHosts,
+        gatewayHosts: CONTAINER_DEFAULT_GATEWAY_HOSTS,
+      });
     }
     yield* publishThreadUpdate(threadId, {
       type: "update",
@@ -1364,7 +1709,8 @@ const make = Effect.gen(function* () {
     });
   });
 
-  // Event-driven live settings push (Rule #6: zero idle polling).
+  // Event-driven live settings push (Rule #6: zero idle polling). Per-event catchCause keeps the
+  // stream alive even if a single policy push fails or hits a defect.
   if (Option.isSome(serverSettings)) {
     let previousPolicy: ContainerPolicy = (yield* readServerSettings()).containerPolicy;
     const changes = yield* serverSettings.value.subscribeChanges.pipe(Scope.provide(bgScope));
@@ -1407,12 +1753,23 @@ const make = Effect.gen(function* () {
                   pendingRestart: true,
                 });
               }
-              yield* syncEgressPolicy(rec.threadId);
+              yield* syncEgressPolicy(rec.threadId).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Failed to push updated container egress policy.", {
+                    threadId: rec.threadId,
+                    cause,
+                  }),
+                ),
+              );
             }),
           { concurrency: 4, discard: true },
         );
-      }),
-    ).pipe(Effect.ignoreCause, Effect.forkIn(bgScope));
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to process containerPolicy settings change event.", cause),
+        ),
+      ),
+    ).pipe(Effect.forkIn(bgScope));
   }
 
   const getEngineStatus = Effect.fn("ContainerReconciler.getEngineStatus")(function* () {
@@ -1425,11 +1782,13 @@ const make = Effect.gen(function* () {
     return yield* publishEngineStatusNow();
   });
 
+  // Subscribe to PubSub BEFORE taking initial snapshot so no transition is dropped.
   const subscribeEngineStatus = (): Stream.Stream<ContainerEngineStatus> =>
     Stream.unwrap(
       Effect.gen(function* () {
+        const subscription = yield* PubSub.subscribe(engineStatusPubSub);
         const initial = yield* getEngineStatus();
-        return Stream.concat(Stream.make(initial), Stream.fromPubSub(engineStatusPubSub));
+        return Stream.concat(Stream.make(initial), Stream.fromSubscription(subscription));
       }),
     );
 
@@ -1447,7 +1806,7 @@ const make = Effect.gen(function* () {
       getEngineStatus(),
       resolveEffectiveForRecord(record),
       record.containerId !== null && record.actualState === "running"
-        ? runtime.inspectContainerMetadata(record.containerId)
+        ? runtime.inspectContainerMetadata(record.containerId, record.engineId)
         : Effect.succeed({ startedAt: null, imageDigest: null }),
     ]);
     return {
@@ -1473,11 +1832,12 @@ const make = Effect.gen(function* () {
   const subscribeState = (threadId: ThreadId): Stream.Stream<ContainerStateEvent, ContainerError> =>
     Stream.unwrap(
       Effect.gen(function* () {
+        const subscription = yield* PubSub.subscribe(statePubSub);
         const snapshot = yield* buildSnapshot(threadId);
         const initial: ContainerStateEvent = { type: "snapshot", snapshot };
         return Stream.concat(
           Stream.make(initial),
-          Stream.fromPubSub(statePubSub).pipe(
+          Stream.fromSubscription(subscription).pipe(
             Stream.filter((entry) => entry.threadId === threadId),
             Stream.map((entry) => entry.event),
           ),
@@ -1498,6 +1858,16 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ContainerListBlockedResult, ContainerError> =>
     Effect.succeed({ entries: [], total: 0, nextCursor: null });
 
+  const findDuplicateOperation = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    commandId: CommandId,
+  ) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const existing = recentOps.find(threadId, commandId, nowMs);
+    if (existing === null) return null;
+    return { commandId: existing.commandId } satisfies ContainerOperationAccepted;
+  });
+
   const runBackgroundOperation = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
@@ -1506,6 +1876,11 @@ const make = Effect.gen(function* () {
     readonly work: Effect.Effect<void, ContainerError>;
   }) {
     const startedNow = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(startedNow);
+    const duplicate = recentOps.find(input.threadId, input.commandId, nowMs);
+    if (duplicate !== null) {
+      return { commandId: duplicate.commandId } satisfies ContainerOperationAccepted;
+    }
     recentOps.recordPending(
       input.threadId,
       {
@@ -1514,7 +1889,7 @@ const make = Effect.gen(function* () {
         updatedAt: DateTime.formatIso(startedNow),
         grantId: input.grantId,
       },
-      DateTime.toEpochMillis(startedNow),
+      nowMs,
     );
     const onSuccess = Effect.fn("ContainerReconciler.operationSucceeded")(function* () {
       const doneNow = yield* DateTime.now;
@@ -1562,6 +1937,8 @@ const make = Effect.gen(function* () {
   const requestRestart = Effect.fn("ContainerReconciler.requestRestart")(function* (
     input: ContainerRestartInput,
   ) {
+    const duplicate = yield* findDuplicateOperation(input.threadId, input.commandId);
+    if (duplicate !== null) return duplicate;
     const existing = yield* store.get(input.threadId);
     if (existing === null || existing.executionTarget !== "container") {
       return yield* new ContainerOperationError({
@@ -1580,6 +1957,8 @@ const make = Effect.gen(function* () {
   const requestRebuild = Effect.fn("ContainerReconciler.requestRebuild")(function* (
     input: ContainerRebuildInput,
   ) {
+    const duplicate = yield* findDuplicateOperation(input.threadId, input.commandId);
+    if (duplicate !== null) return duplicate;
     const existing = yield* store.get(input.threadId);
     if (existing === null || existing.executionTarget !== "container") {
       return yield* new ContainerOperationError({
@@ -1598,6 +1977,8 @@ const make = Effect.gen(function* () {
   const requestImportCommits = Effect.fn("ContainerReconciler.requestImportCommits")(function* (
     input: ContainerImportCommitsInput,
   ) {
+    const duplicate = yield* findDuplicateOperation(input.threadId, input.commandId);
+    if (duplicate !== null) return duplicate;
     const existing = yield* store.get(input.threadId);
     if (existing === null || existing.executionTarget !== "container") {
       return yield* new ContainerOperationError({
@@ -1614,7 +1995,10 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const current = yield* store.get(input.threadId);
           if (current === null) return;
-          yield* inspectGitdirCommits(current, "import_and_verify");
+          // Manual commit import never pollutes delete_blocked_reason.
+          yield* inspectGitdirCommits(current, "import_and_verify", {
+            recordDeleteBlocked: false,
+          });
         }),
       ),
     });
@@ -1623,6 +2007,8 @@ const make = Effect.gen(function* () {
   const requestGrantSite = Effect.fn("ContainerReconciler.requestGrantSite")(function* (
     input: ContainerGrantSiteInput,
   ) {
+    const duplicate = yield* findDuplicateOperation(input.threadId, input.commandId);
+    if (duplicate !== null) return duplicate;
     const existing = yield* store.get(input.threadId);
     if (existing === null || existing.executionTarget !== "container") {
       return yield* new ContainerOperationError({
@@ -1631,29 +2017,300 @@ const make = Effect.gen(function* () {
       });
     }
     const normalized = normalizeContainerSiteHost(input.host);
-    if (normalized === null || M1_GATEWAY_HOSTS.includes(normalized)) {
+    if (normalized === null || CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized)) {
       return yield* new ContainerOperationError({
         operation: "grantSite",
         detail: `Site ${input.host} cannot be granted for generic container egress.`,
       });
     }
-    const grantId = input.scope === "thread" ? `grant_${NodeCrypto.randomUUID()}` : undefined;
+    // Rule #1: persist durable grant/policy intent BEFORE acknowledging acceptance.
+    let persistedGrantId: string | undefined;
+    if (input.scope === "project") {
+      if (Option.isNone(serverSettings)) {
+        return yield* new ContainerOperationError({
+          operation: "grantSite",
+          detail: "ServerSettingsService is unavailable for project policy updates.",
+        });
+      }
+      yield* serverSettings.value
+        .updateContainerPolicy((policy) => {
+          const currentProject = policy.projects[existing.projectId] ?? {
+            allowedSites: [],
+            sharedFolders: [],
+          };
+          const nextSites = currentProject.allowedSites.includes(normalized)
+            ? currentProject.allowedSites
+            : [...currentProject.allowedSites, normalized];
+          return {
+            ...policy,
+            projects: {
+              ...policy.projects,
+              [existing.projectId]: {
+                ...currentProject,
+                allowedSites: nextSites,
+              },
+            },
+          };
+        })
+        .pipe(
+          Effect.mapError(
+            (err) => new ContainerOperationError({ operation: "grantSite", detail: err.message }),
+          ),
+        );
+    } else {
+      persistedGrantId = yield* store.insertGrant({
+        id: `grant_${NodeCrypto.randomUUID()}`,
+        scope: "thread",
+        threadId: input.threadId,
+        projectId: existing.projectId,
+        kind: "site",
+        target: normalized,
+        mode: null,
+        createdAt: yield* nowIso,
+        revokedAt: null,
+      });
+    }
     return yield* runBackgroundOperation({
       threadId: input.threadId,
       commandId: input.commandId,
       kind: "grant_site",
-      grantId,
+      grantId: persistedGrantId,
+      work: syncEgressPolicy(input.threadId),
+    });
+  });
+
+  const removeStoppedContainerAfterMountChange = Effect.fnUntraced(function* (threadId: ThreadId) {
+    yield* runSingleFlight(
+      threadId,
+      Effect.gen(function* () {
+        const current = yield* store.get(threadId);
+        if (
+          current === null ||
+          isTerminalDeleted(current) ||
+          current.desiredState === "running" ||
+          current.containerId === null
+        ) {
+          return;
+        }
+        yield* broker.detach(threadId);
+        yield* ingress.closeThread(threadId);
+        yield* runtime.stopContainer(current.containerId, current.engineId);
+        yield* runtime.removeContainer(current.containerId, current.engineId);
+        yield* store.updateState(threadId, {
+          containerId: null,
+          configDigest: null,
+          actualState: "absent",
+          updatedAt: yield* nowIso,
+        });
+        const updated = yield* store.get(threadId);
+        if (updated !== null) {
+          yield* publishThreadUpdate(threadId, { type: "update", record: updated });
+        }
+      }),
+    );
+  });
+
+  // Server Addendum #1 & #5: container_grants is thread-only; thread folder revocation immediately
+  // stops and recreates a running container (or removes a stopped container without booting it)
+  // so the host bind mount is removed right away.
+  const requestRevokeGrant = Effect.fn("ContainerReconciler.requestRevokeGrant")(function* (
+    input: ContainerRevokeGrantInput,
+  ) {
+    const duplicate = yield* findDuplicateOperation(input.threadId, input.commandId);
+    if (duplicate !== null) return duplicate;
+    const grant = yield* store.getGrant(input.grantId);
+    if (
+      grant === null ||
+      grant.revokedAt !== null ||
+      grant.scope !== "thread" ||
+      grant.threadId !== input.threadId
+    ) {
+      return yield* new ContainerOperationError({
+        operation: "revokeGrant",
+        detail: `Grant ${input.grantId} is not an active thread-scoped grant on thread ${input.threadId}.`,
+      });
+    }
+    // Rule #1: persist durable revocation BEFORE acknowledging acceptance.
+    yield* store.revokeGrant(input.grantId, yield* nowIso);
+    return yield* runBackgroundOperation({
+      threadId: input.threadId,
+      commandId: input.commandId,
+      kind: "revoke_grant",
+      grantId: input.grantId,
       work: Effect.gen(function* () {
-        if (input.scope === "project") {
+        if (grant.kind === "folder") {
+          const current = yield* store.get(input.threadId);
+          if (current !== null && !isTerminalDeleted(current)) {
+            if (current.desiredState === "running" || current.actualState === "running") {
+              yield* rebuildThread(input.threadId, { clearHome: false });
+            } else if (current.containerId !== null) {
+              // Stopped container: remove container while preserving desired_state = stopped.
+              yield* removeStoppedContainerAfterMountChange(input.threadId);
+            }
+          }
+        }
+        yield* syncEgressPolicy(input.threadId);
+      }),
+    });
+  });
+
+  const CONTAINER_APPROVAL_DECISIONS: Record<
+    ContainerAnswerApprovalInput["answer"],
+    ProviderApprovalDecision
+  > = {
+    decline: "decline",
+    allowThread: "acceptForSession",
+    allowProject: "acceptAlways",
+    allowRo: "acceptForSession",
+    allowRw: "acceptForSession",
+  };
+
+  const settleContainerApproval = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    request: OrchestrationV2RuntimeRequest,
+    context: Awaited<
+      ReturnType<ProjectionStore.ProjectionStoreV2["Service"]["getRuntimeResponseContext"]>
+    > extends Effect.Effect<infer A, infer _E, infer _R>
+      ? A
+      : never,
+    answer: ContainerAnswerApprovalInput["answer"],
+  ) {
+    if (Option.isNone(eventSink) || Option.isNone(idAllocator) || Option.isNone(projectionStore)) {
+      return;
+    }
+    const now = yield* DateTime.now;
+    const status = answer === "decline" ? "cancelled" : "completed";
+    const nodeRun = context.node?.runId == null ? {} : { runId: context.node.runId };
+    const rawEvents: Array<Omit<OrchestrationV2DomainEvent, "id">> = [
+      {
+        type: "runtime-request.updated",
+        threadId,
+        ...nodeRun,
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload: {
+          ...request,
+          status: "resolved",
+          resolvedAt: now,
+          decision: CONTAINER_APPROVAL_DECISIONS[answer],
+        },
+      },
+    ];
+    if (context.node !== undefined) {
+      rawEvents.push({
+        type: "node.updated",
+        threadId,
+        ...nodeRun,
+        nodeId: context.node.id,
+        occurredAt: now,
+        payload: { ...context.node, status, completedAt: now },
+      });
+    }
+    if (context.item !== undefined) {
+      rawEvents.push({
+        type: "turn-item.updated",
+        threadId,
+        ...(context.item.runId === null ? {} : { runId: context.item.runId }),
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload: { ...context.item, status, completedAt: now, updatedAt: now },
+      });
+    }
+    const commandId = CommandId.make(`command:container-approval-settle:${request.id}`);
+    const events = yield* Effect.forEach(rawEvents, (event) =>
+      idAllocator.value.allocate
+        .event({ threadId, commandId })
+        .pipe(Effect.map((id) => ({ ...event, id }) as OrchestrationV2DomainEvent)),
+    ).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to allocate container approval settle events.", cause).pipe(
+          Effect.as(null),
+        ),
+      ),
+    );
+    if (events === null) return;
+    const stillPending = projectionStore.value.getRuntimeRequest(threadId, request.id).pipe(
+      Effect.map((current) => current?.status === "pending"),
+      Effect.orElseSucceed(() => false),
+    );
+    yield* eventSink.value
+      .write({ commandId, events, onlyIf: stillPending })
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to settle container approval event.", cause),
+        ),
+      );
+  });
+
+  const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
+    input: ContainerAnswerApprovalInput,
+  ) {
+    if (Option.isNone(projectionStore)) {
+      return yield* new ContainerOperationError({
+        operation: "answerApproval",
+        detail: "ProjectionStoreV2 is unavailable to resolve container approvals.",
+      });
+    }
+    const context = yield* projectionStore.value
+      .getRuntimeResponseContext(input.threadId, input.requestId)
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ContainerOperationError({
+              operation: "answerApproval",
+              detail: `Could not read approval request ${input.requestId}: ${String(cause)}`,
+            }),
+        ),
+      );
+    const request = context.request;
+    const item = context.item;
+    if (
+      request === undefined ||
+      request.kind !== "container" ||
+      request.status !== "pending" ||
+      item === undefined ||
+      item.type !== "approval_request" ||
+      item.container === undefined
+    ) {
+      return yield* new ContainerOperationError({
+        operation: "answerApproval",
+        detail: `Container approval ${input.requestId} is not pending on thread ${input.threadId}.`,
+      });
+    }
+    const detail = item.container;
+    if (!detail.answers.includes(input.answer)) {
+      return yield* new ContainerOperationError({
+        operation: "answerApproval",
+        detail: `Answer ${input.answer} is not allowed for container approval ${input.requestId}.`,
+      });
+    }
+    const record = yield* store.get(input.threadId);
+    if (record === null || record.executionTarget !== "container" || isTerminalDeleted(record)) {
+      return yield* new ContainerOperationError({
+        operation: "answerApproval",
+        detail: `Thread ${input.threadId} is not an active container thread.`,
+      });
+    }
+
+    if (input.answer !== "decline") {
+      if (detail._tag === "site") {
+        const normalized = normalizeContainerSiteHost(detail.host);
+        if (normalized === null || CONTAINER_DEFAULT_GATEWAY_HOSTS.includes(normalized)) {
+          return yield* new ContainerOperationError({
+            operation: "answerApproval",
+            detail: `Site ${detail.host} cannot be granted for generic container egress.`,
+          });
+        }
+        if (input.answer === "allowProject") {
           if (Option.isNone(serverSettings)) {
             return yield* new ContainerOperationError({
-              operation: "grantSite",
+              operation: "answerApproval",
               detail: "ServerSettingsService is unavailable for project policy updates.",
             });
           }
           yield* serverSettings.value
             .updateContainerPolicy((policy) => {
-              const currentProject = policy.projects[existing.projectId] ?? {
+              const currentProject = policy.projects[record.projectId] ?? {
                 allowedSites: [],
                 sharedFolders: [],
               };
@@ -1664,7 +2321,7 @@ const make = Effect.gen(function* () {
                 ...policy,
                 projects: {
                   ...policy.projects,
-                  [existing.projectId]: {
+                  [record.projectId]: {
                     ...currentProject,
                     allowedSites: nextSites,
                   },
@@ -1674,15 +2331,18 @@ const make = Effect.gen(function* () {
             .pipe(
               Effect.mapError(
                 (err) =>
-                  new ContainerOperationError({ operation: "grantSite", detail: err.message }),
+                  new ContainerOperationError({
+                    operation: "answerApproval",
+                    detail: err.message,
+                  }),
               ),
             );
         } else {
           yield* store.insertGrant({
-            id: grantId!,
+            id: `grant_${NodeCrypto.randomUUID()}`,
             scope: "thread",
             threadId: input.threadId,
-            projectId: existing.projectId,
+            projectId: record.projectId,
             kind: "site",
             target: normalized,
             mode: null,
@@ -1691,51 +2351,73 @@ const make = Effect.gen(function* () {
           });
         }
         yield* syncEgressPolicy(input.threadId);
-      }),
-    });
-  });
-
-  // Server Addendum #1 & #5: container_grants is thread-only; thread folder revocation immediately
-  // stops and recreates the container before settling so the host bind mount is removed right away.
-  const requestRevokeGrant = Effect.fn("ContainerReconciler.requestRevokeGrant")(function* (
-    input: ContainerRevokeGrantInput,
-  ) {
-    const grant = yield* store.getGrant(input.grantId);
-    if (grant === null || grant.scope !== "thread" || grant.threadId !== input.threadId) {
-      return yield* new ContainerOperationError({
-        operation: "revokeGrant",
-        detail: `Grant ${input.grantId} is not an active thread-scoped grant on thread ${input.threadId}.`,
-      });
-    }
-    return yield* runBackgroundOperation({
-      threadId: input.threadId,
-      commandId: input.commandId,
-      kind: "revoke_grant",
-      grantId: input.grantId,
-      work: Effect.gen(function* () {
-        yield* store.revokeGrant(input.grantId, yield* nowIso);
-        if (grant.kind === "folder") {
-          const current = yield* store.get(input.threadId);
-          if (
-            current !== null &&
-            !isTerminalDeleted(current) &&
-            (current.actualState === "running" || current.containerId !== null)
-          ) {
-            yield* rebuildThread(input.threadId, { clearHome: false });
+      } else {
+        const folderPath = (detail.resolvedPath ?? detail.path).trim();
+        const mode =
+          input.answer === "allowRw"
+            ? "rw"
+            : input.answer === "allowRo"
+              ? "ro"
+              : detail.requestedMode;
+        if (input.answer === "allowProject") {
+          if (Option.isNone(serverSettings)) {
+            return yield* new ContainerOperationError({
+              operation: "answerApproval",
+              detail: "ServerSettingsService is unavailable for project policy updates.",
+            });
           }
+          yield* serverSettings.value
+            .updateContainerPolicy((policy) => {
+              const currentProject = policy.projects[record.projectId] ?? {
+                allowedSites: [],
+                sharedFolders: [],
+              };
+              const nextFolders = currentProject.sharedFolders.filter(
+                (entry) => entry.path !== folderPath,
+              );
+              nextFolders.push({ path: folderPath, mode });
+              return {
+                ...policy,
+                projects: {
+                  ...policy.projects,
+                  [record.projectId]: {
+                    ...currentProject,
+                    sharedFolders: nextFolders,
+                  },
+                },
+              };
+            })
+            .pipe(
+              Effect.mapError(
+                (err) =>
+                  new ContainerOperationError({
+                    operation: "answerApproval",
+                    detail: err.message,
+                  }),
+              ),
+            );
+        } else {
+          yield* store.insertGrant({
+            id: `grant_${NodeCrypto.randomUUID()}`,
+            scope: "thread",
+            threadId: input.threadId,
+            projectId: record.projectId,
+            kind: "folder",
+            target: folderPath,
+            mode,
+            createdAt: yield* nowIso,
+            revokedAt: null,
+          });
         }
-        yield* syncEgressPolicy(input.threadId);
-      }),
-    });
-  });
+        if (record.desiredState === "running" || record.actualState === "running") {
+          yield* rebuildThread(input.threadId, { clearHome: false });
+        } else if (record.containerId !== null) {
+          yield* removeStoppedContainerAfterMountChange(input.threadId);
+        }
+      }
+    }
 
-  const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
-    input: ContainerAnswerApprovalInput,
-  ) {
-    return yield* new ContainerOperationError({
-      operation: "answerApproval",
-      detail: `Container approval ${input.requestId} is not pending on this server yet.`,
-    });
+    yield* settleContainerApproval(input.threadId, request, context, input.answer);
   });
 
   const buildDeletionPreviewEntries = Effect.fnUntraced(function* (input: {
@@ -1764,7 +2446,7 @@ const make = Effect.gen(function* () {
           threadId: rec.threadId,
           title,
           unimportedCommits: counted.count,
-          uncommittedFilesInVolume: 0,
+          uncommittedFilesInVolume: null,
           workspaceMode: rec.workspaceMode,
           machineLabel: input.machineLabel,
           checkedAt: yield* nowIso,
@@ -1982,6 +2664,7 @@ const make = Effect.gen(function* () {
 
   const revalidateChildForceDelete = Effect.fn("ContainerReconciler.revalidateChildForceDelete")(
     function* (input: {
+      readonly projectId: ProjectId;
       readonly threadId: ThreadId;
       readonly confirmation: ContainerDeleteConfirmation | undefined;
       readonly hasActiveRun: boolean;
@@ -2001,6 +2684,11 @@ const make = Effect.gen(function* () {
       if (issued === undefined || issued.expiresAtMs <= nowMs) {
         return yield* new ContainerDeleteConfirmationStaleError({
           reason: "Container deletion confirmation token expired during project deletion.",
+        });
+      }
+      if (issued.scope !== "project" || issued.targetId !== input.projectId) {
+        return yield* new ContainerDeleteConfirmationStaleError({
+          reason: "Container deletion confirmation token does not match this project deletion.",
         });
       }
       const expected = issued.confirmation.entries.find(
@@ -2040,6 +2728,8 @@ const make = Effect.gen(function* () {
   const importAndPurgeDeleted = Effect.fn("ContainerReconciler.importAndPurgeDeleted")(function* (
     input: ContainerImportAndPurgeDeletedInput,
   ) {
+    const duplicate = yield* findDuplicateOperation(input.threadId, input.commandId);
+    if (duplicate !== null) return duplicate;
     const current = yield* store.get(input.threadId);
     if (
       current === null ||
@@ -2130,6 +2820,7 @@ const make = Effect.gen(function* () {
     unarchiveThread,
     rebuildThread,
     deleteThread,
+    abortLaunchWorktree,
     reconcilePending,
     syncEgressPolicy,
     getEngineStatus,

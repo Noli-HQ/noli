@@ -27,8 +27,10 @@ import * as ServerConfig from "../config.ts";
 import * as DockerEngine from "../docker/DockerEngine.ts";
 import * as DockerPolicy from "../docker/DockerPolicy.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
+import { isInsideConfinedWorktree } from "./ContainerSpawnGuard.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 
@@ -44,6 +46,8 @@ const CREDENTIAL_HOME_RELATIVE_PATHS = [
   ".gnupg",
   ".kube",
   ".docker",
+  ".claude",
+  ".codex",
   ".config/gh",
   ".config/glab",
   ".config/gcloud",
@@ -128,6 +132,7 @@ export interface CreateGitInspectContainerInput {
   readonly image: string;
   readonly gitdirVolume: string;
   readonly hostObjectsDir: string;
+  readonly expectedEngineId?: string | null | undefined;
 }
 
 export interface CreatedGitInspectContainer {
@@ -181,6 +186,7 @@ export const validateSharedFoldersForContainer = Effect.fn(
   readonly engineSockets: ReadonlySet<string>;
   readonly projectRootPath?: string | undefined;
   readonly worktreePath?: string | undefined;
+  readonly additionalProjectRoots?: ReadonlyArray<string> | undefined;
 }): Effect.fn.Return<ReadonlyArray<ValidatedSharedFolderMount>, ContainerOperationError> {
   if (input.folders.length === 0) return [];
   const caseInsensitive = input.platform === "darwin" || input.platform === "win32";
@@ -196,6 +202,11 @@ export const validateSharedFoldersForContainer = Effect.fn(
   const homes = new Set([NodePath.resolve(input.homeDir), homeReal]);
   const stateReal = yield* Effect.promise(() => resolveReal(input.stateDir));
   const baseReal = yield* Effect.promise(() => resolveReal(input.baseDir));
+  const normalizedEngineSockets = new Set<string>();
+  for (const sock of input.engineSockets) {
+    normalizedEngineSockets.add(sock);
+    if (caseInsensitive) normalizedEngineSockets.add(sock.toLowerCase());
+  }
   const blockedOverlapRoots: Array<{ readonly label: string; readonly path: string }> = [
     { label: "Noli state directory", path: stateReal },
     { label: "Noli base directory", path: baseReal },
@@ -211,6 +222,11 @@ export const validateSharedFoldersForContainer = Effect.fn(
   if (input.worktreePath) {
     const worktreeReal = yield* Effect.promise(() => resolveReal(input.worktreePath!));
     blockedOverlapRoots.push({ label: "thread worktree", path: worktreeReal });
+  }
+  for (const extraRoot of input.additionalProjectRoots ?? []) {
+    if (!extraRoot) continue;
+    const extraReal = yield* Effect.promise(() => resolveReal(extraRoot));
+    blockedOverlapRoots.push({ label: "registered project root", path: extraReal });
   }
 
   const validated: Array<ValidatedSharedFolderMount> = [];
@@ -253,10 +269,22 @@ export const validateSharedFoldersForContainer = Effect.fn(
         detail: `Shared folder ${raw} is too broad and cannot be mounted into a container.`,
       });
     }
-    if (DockerPolicy.isEngineSocket(input.engineSockets, raw, resolved)) {
+    if (
+      DockerPolicy.isEngineSocket(
+        normalizedEngineSockets,
+        caseInsensitive ? raw.toLowerCase() : raw,
+        caseInsensitive ? resolved.toLowerCase() : resolved,
+      )
+    ) {
       return yield* new ContainerOperationError({
         operation: "validateSharedFolder",
         detail: `Shared folder ${raw} exposes a Docker engine socket and is refused.`,
+      });
+    }
+    if (isInsideConfinedWorktree(resolved)) {
+      return yield* new ContainerOperationError({
+        operation: "validateSharedFolder",
+        detail: `Shared folder ${raw} lies inside another confined container worktree and is refused.`,
       });
     }
     for (const forbidden of blockedOverlapRoots) {
@@ -298,10 +326,9 @@ export const canLaunchDockerEngineProduct = (
 export class ContainerRuntime extends Context.Service<
   ContainerRuntime,
   {
-    readonly connectEngine: () => Effect.Effect<
-      ConnectedContainerEngine,
-      ContainerEngineUnavailable
-    >;
+    readonly connectEngine: (
+      expectedEngineId?: string | null,
+    ) => Effect.Effect<ConnectedContainerEngine, ContainerEngineUnavailable>;
     readonly probeEngineStatus: (retainedDeletes?: number) => Effect.Effect<ContainerEngineStatus>;
     readonly writeCABundle: (
       threadId: ThreadId,
@@ -328,24 +355,35 @@ export class ContainerRuntime extends Context.Service<
     /** Removes any leftover read-only git-inspect container left by a server crash during Delete. */
     readonly removeGitInspectOrphan: (
       threadId: ThreadId,
+      expectedEngineId?: string | null,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly startExistingContainer: (
       containerId: string,
+      expectedEngineId?: string | null,
     ) => Effect.Effect<
       StartExistingContainerResult,
       ContainerEngineUnavailable | ContainerOperationError
     >;
     readonly stopContainer: (
       containerId: string,
+      expectedEngineId?: string | null,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly removeContainer: (
       containerId: string,
+      expectedEngineId?: string | null,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly removeVolumes: (
       volumeNames: ReadonlyArray<string>,
+      expectedEngineId?: string | null,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
+    /** Confirms a container is absent on its owning Docker engine before worktree removal (F5). */
+    readonly verifyContainerAbsent: (
+      containerId: string,
+      expectedEngineId?: string | null,
+    ) => Effect.Effect<boolean, ContainerEngineUnavailable>;
     readonly inspectContainerMetadata: (
       containerId: string,
+      expectedEngineId?: string | null,
     ) => Effect.Effect<ContainerInspectMetadata>;
   }
 >()("noli/containers/ContainerRuntime") {}
@@ -476,6 +514,7 @@ const make = Effect.gen(function* () {
   const homeDir = yield* HostProcess.HomeDirectory;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const environmentIdentity = yield* Effect.serviceOption(
     ServerEnvironment.ServerEnvironmentIdentity,
   );
@@ -553,7 +592,9 @@ const make = Effect.gen(function* () {
   };
 
   /** Connects directly to the local Docker engine (never through agent-facing DockerProxy). */
-  const connectEngine = Effect.fn("ContainerRuntime.connectEngine")(function* () {
+  const connectEngine = Effect.fn("ContainerRuntime.connectEngine")(function* (
+    expectedEngineId?: string | null,
+  ) {
     const dockerEngineSetting =
       (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null)))?.dockerEngine ?? "";
     const discovery = yield* engine.discover(dockerEngineSetting);
@@ -583,6 +624,17 @@ const make = Effect.gen(function* () {
       return yield* new ContainerEngineUnavailable({
         engineKind: "windows_containers",
         reason: "Switch Docker to Linux containers to run Noli Container threads.",
+      });
+    }
+    if (
+      expectedEngineId !== undefined &&
+      expectedEngineId !== null &&
+      expectedEngineId.length > 0 &&
+      connection.info.id !== expectedEngineId
+    ) {
+      return yield* new ContainerEngineUnavailable({
+        engineKind: "docker_stopped",
+        reason: `Connected Docker engine ${connection.info.id} does not match container's owning engine ${expectedEngineId}.`,
       });
     }
     return { connection, identity: resolveIdentity() };
@@ -949,15 +1001,33 @@ const make = Effect.gen(function* () {
     const effectiveLimits = input.limits ?? DEFAULT_CONTAINER_LIMITS;
     const stateDir = Option.isSome(serverConfig) ? serverConfig.value.stateDir : paths.stateDir;
     const baseDir = Option.isSome(serverConfig) ? serverConfig.value.baseDir : paths.stateDir;
+    const dockerEngineSetting =
+      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null)))?.dockerEngine ?? "";
+    const discovered = yield* engine
+      .discover(dockerEngineSetting)
+      .pipe(Effect.orElseSucceed(() => ({ selected: null, candidates: [] })));
+    const engineSockets = new Set(
+      DockerPolicy.dockerEngineSocketPaths({
+        home: homeDir,
+        endpointSocket: connection.endpoint.socketPath,
+        discovered: discovered.candidates.map((candidate) => candidate.socketPath),
+      }),
+    );
+    const additionalProjectRoots = Option.isSome(projectStore)
+      ? (yield* projectStore.value.list().pipe(Effect.orElseSucceed(() => []))).map(
+          (project) => project.workspaceRoot,
+        )
+      : [];
     const validatedFolders = yield* validateSharedFoldersForContainer({
       folders: input.sharedFolders ?? [],
       platform,
       homeDir,
       stateDir,
       baseDir,
-      engineSockets: new Set([connection.endpoint.socketPath]),
+      engineSockets,
       projectRootPath: input.projectRootPath,
       worktreePath: input.worktreePath,
+      additionalProjectRoots,
     });
 
     yield* ensureImage(connection, input.image);
@@ -1170,7 +1240,7 @@ const make = Effect.gen(function* () {
   const createAndStartGitInspectContainer = Effect.fn(
     "ContainerRuntime.createAndStartGitInspectContainer",
   )(function* (input: CreateGitInspectContainerInput) {
-    const { connection, identity } = yield* connectEngine();
+    const { connection, identity } = yield* connectEngine(input.expectedEngineId);
     yield* ensureImage(connection, input.image);
     const { volumeName: toolsVolume } = yield* tools.ensureToolsVolume(connection);
     const { passwdPath, groupPath } = yield* ContainerToolsVolume.ensureIdentityFiles(
@@ -1306,8 +1376,9 @@ const make = Effect.gen(function* () {
 
   const removeGitInspectOrphan = Effect.fn("ContainerRuntime.removeGitInspectOrphan")(function* (
     threadId: ThreadId,
+    expectedEngineId?: string | null,
   ) {
-    const { connection } = yield* connectEngine();
+    const { connection } = yield* connectEngine(expectedEngineId);
     const inspectName = gitInspectContainerName(threadId);
     const ok = yield* removeConflictingOrphan(connection, inspectName, threadId, "git-inspect");
     if (!ok) {
@@ -1325,11 +1396,12 @@ const make = Effect.gen(function* () {
 
   const startExistingContainer = Effect.fn("ContainerRuntime.startExistingContainer")(function* (
     containerId: string,
+    expectedEngineId?: string | null,
   ): Effect.fn.Return<
     StartExistingContainerResult,
     ContainerEngineUnavailable | ContainerOperationError
   > {
-    const { connection, identity } = yield* connectEngine();
+    const { connection, identity } = yield* connectEngine(expectedEngineId);
     const startResp = yield* connection
       .send("startThreadContainer", "POST", `/containers/${encodeURIComponent(containerId)}/start`)
       .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
@@ -1347,8 +1419,9 @@ const make = Effect.gen(function* () {
 
   const stopContainer = Effect.fn("ContainerRuntime.stopContainer")(function* (
     containerId: string,
+    expectedEngineId?: string | null,
   ) {
-    const { connection } = yield* connectEngine();
+    const { connection } = yield* connectEngine(expectedEngineId);
     const resp = yield* connection
       .send(
         "stopThreadContainer",
@@ -1366,8 +1439,9 @@ const make = Effect.gen(function* () {
 
   const removeContainer = Effect.fn("ContainerRuntime.removeContainer")(function* (
     containerId: string,
+    expectedEngineId?: string | null,
   ) {
-    const { connection } = yield* connectEngine();
+    const { connection } = yield* connectEngine(expectedEngineId);
     const resp = yield* connection
       .send(
         "removeThreadContainer",
@@ -1381,13 +1455,21 @@ const make = Effect.gen(function* () {
         detail: `Docker returned HTTP ${resp.status} removing container ${containerId}.`,
       });
     }
+    if (Option.isSome(containerStore)) {
+      yield* containerStore.value.removeRuntimeResourceByDockerId({
+        engineId: connection.info.id,
+        kind: "container",
+        dockerIdOrName: containerId,
+      });
+    }
   });
 
   const removeVolumes = Effect.fn("ContainerRuntime.removeVolumes")(function* (
     volumeNames: ReadonlyArray<string>,
+    expectedEngineId?: string | null,
   ) {
     if (volumeNames.length === 0) return;
-    const { connection } = yield* connectEngine();
+    const { connection } = yield* connectEngine(expectedEngineId);
     for (const name of volumeNames) {
       const resp = yield* connection
         .send("removeThreadVolume", "DELETE", `/volumes/${encodeURIComponent(name)}?force=true`)
@@ -1406,9 +1488,25 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const verifyContainerAbsent = Effect.fn("ContainerRuntime.verifyContainerAbsent")(function* (
+    containerId: string,
+    expectedEngineId?: string | null,
+  ) {
+    const { connection } = yield* connectEngine(expectedEngineId);
+    const resp = yield* connection
+      .send("verifyContainerAbsent", "GET", `/containers/${encodeURIComponent(containerId)}/json`)
+      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+    return resp.status === 404;
+  });
+
   const inspectContainerMetadata = Effect.fn("ContainerRuntime.inspectContainerMetadata")(
-    function* (containerId: string): Effect.fn.Return<ContainerInspectMetadata> {
-      const connected = yield* connectEngine().pipe(Effect.orElseSucceed(() => null));
+    function* (
+      containerId: string,
+      expectedEngineId?: string | null,
+    ): Effect.fn.Return<ContainerInspectMetadata> {
+      const connected = yield* connectEngine(expectedEngineId).pipe(
+        Effect.orElseSucceed(() => null),
+      );
       if (connected === null) return { startedAt: null, imageDigest: null };
       const resp = yield* connected.connection
         .send(
@@ -1439,6 +1537,7 @@ const make = Effect.gen(function* () {
     stopContainer,
     removeContainer,
     removeVolumes,
+    verifyContainerAbsent,
     inspectContainerMetadata,
   });
 });

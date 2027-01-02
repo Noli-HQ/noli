@@ -80,6 +80,15 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
     plan: Effect.fn("ThreadForkService.plan")(function* (input) {
       const { sourceRun } = input;
       const sourceLineage = input.sourceProjection.thread.lineage;
+      if (input.sourceProjection.thread.executionTarget === "container") {
+        return yield* new ThreadForkPlanError({
+          sourceThreadId: input.sourceProjection.thread.id,
+          targetThreadId: input.targetThreadId,
+          cause: input.sideChat
+            ? "Container threads cannot start a side chat in M2."
+            : "Container threads cannot be forked directly in M2; use Continue on Host instead.",
+        });
+      }
       // A task a linked environment delegated here is a subagent of a remote thread.
       if (
         input.sideChat &&

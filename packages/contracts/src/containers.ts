@@ -202,6 +202,8 @@ export const ContainerRecord = Schema.Struct({
   baseCommit: Schema.NullOr(Schema.String),
   generation: NonNegativeInt,
   revision: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
+  desiredRevision: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
+  configDigest: Schema.NullOr(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   forceDelete: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   deleteBlockedReason: Schema.NullOr(Schema.String).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
@@ -387,7 +389,7 @@ export const ContainerThreadDeletionPreviewEntry = Schema.Union([
     threadId: ThreadId,
     title: Schema.String,
     unimportedCommits: NonNegativeInt,
-    uncommittedFilesInVolume: NonNegativeInt,
+    uncommittedFilesInVolume: Schema.NullOr(NonNegativeInt),
     workspaceMode: ContainerWorkspaceMode,
     machineLabel: TrimmedNonEmptyString,
     checkedAt: IsoDateTime,

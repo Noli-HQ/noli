@@ -1022,6 +1022,7 @@ const make = Effect.gen(function* () {
     const owners = { thread: 0, project: 0, user: 0 };
     const imageBytes = { thread: 0, project: 0, user: 0 };
     let imageTotal = 0;
+    let threadContainerBytes = 0;
     const next = new Map<string, number>();
     const add = (kind: DockerResourceKind, id: string, bytes: unknown, into = owners) => {
       if (typeof bytes !== "number" || bytes < 0 || id === "") return;
@@ -1029,15 +1030,49 @@ const make = Effect.gen(function* () {
       next.set(key, Math.round(bytes));
       into[entries.get(key)?.owner.kind ?? "user"] += Math.round(bytes);
     };
+    const isHiddenOnEngine = (
+      kind: ContainerStore.ContainerRuntimeResourceKind,
+      id: string,
+      names: ReadonlyArray<string> = [],
+    ) =>
+      Option.isSome(containerStore) &&
+      (containerStore.value.isRuntimeResource(docker.info.id, kind, id) ||
+        names.some((name) => containerStore.value.isRuntimeResource(docker.info.id, kind, name)));
     for (const image of Array.isArray(df.Images) ? df.Images.map(record) : []) {
-      add("image", text(image.Id), image.Size, imageBytes);
+      const id = text(image.Id);
+      const tags = Array.isArray(image.RepoTags) ? image.RepoTags.map(text) : [];
+      if (isHiddenOnEngine("image", id, tags)) {
+        if (typeof image.Size === "number" && image.Size > 0) {
+          threadContainerBytes += Math.round(image.Size);
+        }
+        continue;
+      }
+      add("image", id, image.Size, imageBytes);
       if (typeof image.Size === "number" && image.Size > 0) imageTotal += image.Size;
     }
     for (const container of Array.isArray(df.Containers) ? df.Containers.map(record) : []) {
-      add("container", text(container.Id), container.SizeRw);
+      const id = text(container.Id);
+      const names = Array.isArray(container.Names)
+        ? container.Names.map((name) => text(name).replace(/^\//, ""))
+        : [];
+      if (isHiddenOnEngine("container", id, names)) {
+        if (typeof container.SizeRw === "number" && container.SizeRw > 0) {
+          threadContainerBytes += Math.round(container.SizeRw);
+        }
+        continue;
+      }
+      add("container", id, container.SizeRw);
     }
     for (const volume of Array.isArray(df.Volumes) ? df.Volumes.map(record) : []) {
-      add("volume", text(volume.Name), record(volume.UsageData).Size);
+      const name = text(volume.Name);
+      const size = record(volume.UsageData).Size;
+      if (isHiddenOnEngine("volume", name, [name])) {
+        if (typeof size === "number" && size > 0) {
+          threadContainerBytes += Math.round(size);
+        }
+        continue;
+      }
+      add("volume", name, size);
     }
     // Layers shared between images count once: each owner gets its share of the layer total.
     const layers = typeof df.LayersSize === "number" ? df.LayersSize : imageTotal;
@@ -1056,6 +1091,7 @@ const make = Effect.gen(function* () {
       projectBytes: owners.project,
       userBytes: owners.user,
       buildCacheBytes: Math.round(buildCacheBytes),
+      ...(threadContainerBytes > 0 ? { threadContainerBytes } : {}),
     };
     // Watching another engine (or none) since the count started: it must not land there.
     if (engineId !== docker.info.id) {

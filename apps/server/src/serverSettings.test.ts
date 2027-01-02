@@ -2970,3 +2970,45 @@ it.effect("publishes edits made before the restored settings watch is registered
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect("enforces CAS revision on containerPolicy patches in updateSettings", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    const initial = yield* service.getSettings;
+
+    // Missing expected revision must fail closed.
+    const missingErr = yield* service
+      .updateSettings({
+        containerPolicy: {
+          ...initial.containerPolicy,
+          allowedSites: ["docs.rs"],
+        },
+      })
+      .pipe(Effect.flip);
+    assert.equal(missingErr.operation, "container-policy-changed");
+
+    // Wrong expected revision must fail closed.
+    const staleErr = yield* service
+      .updateSettings({
+        containerPolicy: {
+          ...initial.containerPolicy,
+          allowedSites: ["docs.rs"],
+        },
+        containerPolicyExpectedRevision: initial.containerPolicy.revision + 5,
+      })
+      .pipe(Effect.flip);
+    assert.equal(staleErr.operation, "container-policy-changed");
+
+    // Matching expected revision succeeds and increments revision by exactly +1.
+    const updated = yield* service.updateSettings({
+      containerPolicy: {
+        ...initial.containerPolicy,
+        allowedSites: ["docs.rs"],
+        revision: 999,
+      },
+      containerPolicyExpectedRevision: initial.containerPolicy.revision,
+    });
+    assert.deepEqual(updated.containerPolicy.allowedSites, ["docs.rs"]);
+    assert.equal(updated.containerPolicy.revision, initial.containerPolicy.revision + 1);
+  }).pipe(Effect.provide(ServerSettingsModule.layerTest())),
+);

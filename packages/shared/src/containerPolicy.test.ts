@@ -190,12 +190,12 @@ describe("containerPolicy helpers", () => {
     });
   });
 
-  it("whole-replaces containerPolicy and bumps revision on server settings patch", () => {
+  it("whole-replaces containerPolicy and always increments revision by +1 on server settings patch", () => {
     const nextPolicy: ContainerPolicy = {
       ...DEFAULT_CONTAINER_POLICY,
       defaultExecutionTarget: "container",
       allowedSites: ["docs.rs"],
-      revision: 0,
+      revision: 99,
     };
     const patched = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       containerPolicy: nextPolicy,

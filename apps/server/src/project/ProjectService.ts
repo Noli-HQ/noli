@@ -1,5 +1,5 @@
 import { CommandId, ProjectId, type ThreadId } from "@noli/contracts/baseSchemas";
-import type { ContainerDeleteConfirmation } from "@noli/contracts/containers";
+import type { ContainerDeleteConfirmation, ExecutionTarget } from "@noli/contracts/containers";
 import type { DockerProjectVolumesRemoval } from "@noli/contracts/docker";
 import type { OrchestrationProjectShell } from "@noli/contracts/orchestrationProject";
 import { isListedThreadLineage } from "@noli/contracts/orchestrationV2";
@@ -42,6 +42,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
+import * as ContainerStore from "../containers/ContainerStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DockerService from "../docker/DockerService.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
@@ -127,6 +128,8 @@ export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>
     return this.detail;
   }
 }
+
+const isProjectInvalidError = Schema.is(ProjectInvalidError);
 
 export class ProjectOperationError extends Schema.TaggedError<ProjectOperationError>()(
   "ProjectOperationError",
@@ -225,6 +228,8 @@ export const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
+  const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
@@ -882,9 +887,21 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const isContainerChild = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    executionTarget: ExecutionTarget | undefined,
+  ) {
+    if (executionTarget === "container") return true;
+    if (executionTarget === undefined && Option.isSome(containerStore)) {
+      return yield* containerStore.value.isConfinedThread(threadId);
+    }
+    return false;
+  });
+
   const deleteChildThread = Effect.fn("ProjectService.deleteChildThread")(function* (
     input: ProjectDeleteInput,
     threadId: ThreadId,
+    options?: { readonly skipRevalidation?: boolean },
   ) {
     yield* legacyImporter.ensureTranscript(threadId);
     const projection = yield* threadProjections.getThreadRecords(
@@ -905,20 +922,33 @@ export const make = Effect.gen(function* () {
     if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
       return;
     }
-    const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
+    const containerChild = yield* isContainerChild(threadId, projection.thread.executionTarget);
     if (
       input.forceContainerDelete === true &&
-      projection.thread.executionTarget === "container" &&
-      Option.isSome(containers)
+      containerChild &&
+      options?.skipRevalidation !== true
     ) {
+      if (Option.isNone(containers)) {
+        return yield* new ProjectInvalidError({
+          projectId: input.projectId,
+          detail: "Container reconciler is unavailable; cannot force-delete project containers.",
+        });
+      }
       const hasActiveRun = projection.runs.some((run) =>
         ["preparing", "queued", "starting", "running", "waiting"].includes(run.status),
       );
-      yield* containers.value.revalidateChildForceDelete({
-        threadId,
-        confirmation: input.containerDeleteConfirmation,
-        hasActiveRun,
-      });
+      yield* containers.value
+        .revalidateChildForceDelete({
+          projectId: input.projectId,
+          threadId,
+          confirmation: input.containerDeleteConfirmation,
+          hasActiveRun,
+        })
+        .pipe(
+          Effect.mapError(
+            (err) => new ProjectInvalidError({ projectId: input.projectId, detail: err.message }),
+          ),
+        );
     }
     const command = {
       type: "thread.delete" as const,
@@ -934,11 +964,20 @@ export const make = Effect.gen(function* () {
         : {}),
     };
     const now = yield* DateTime.now;
+    let containerDesiredRevision: number | undefined;
+    if (containerChild && Option.isSome(containerStore)) {
+      yield* containerStore.value.setDesiredState(threadId, "deleted", DateTime.formatIso(now), {
+        forceDelete: input.forceContainerDelete === true,
+      });
+      containerDesiredRevision = (yield* containerStore.value.get(threadId))?.desiredRevision;
+    }
     const plan = yield* planThreadDeletion({
       command,
       projection,
       // Project removal cleans up the threads' and the project's Docker resources at once.
       dockerCleanup: null,
+      isContainerThread: containerChild,
+      containerDesiredRevision,
       attachmentIds: yield* threadProjections.getThreadAttachmentIds(threadId),
       now,
       idAllocator,
@@ -1004,29 +1043,96 @@ export const make = Effect.gen(function* () {
         }
       }
     }
-    const containers = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
-    if (input.forceContainerDelete === true && Option.isSome(containers)) {
-      const containerChildren = projectThreads.filter(
-        (thread) => thread.executionTarget === "container",
-      );
-      if (containerChildren.length > 0) {
-        const activeRunThreadIds = new Set(
-          containerChildren
-            .filter((thread) => thread.activeRunId !== null)
-            .map((thread) => thread.id),
-        );
-        yield* containers.value
-          .validateDeleteConfirmation({
-            scope: "project",
-            targetId: projectId,
-            affectedThreadIds: containerChildren.map((thread) => thread.id),
-            confirmation: input.containerDeleteConfirmation,
-            activeRunThreadIds,
-          })
-          .pipe(
-            Effect.mapError((err) => new ProjectInvalidError({ projectId, detail: err.message })),
-          );
+    if (input.forceContainerDelete === true) {
+      if (Option.isNone(containers)) {
+        return yield* new ProjectInvalidError({
+          projectId,
+          detail: "Container reconciler is unavailable; cannot force-delete project containers.",
+        });
       }
+      // Acquire deletion lock and every child thread lock in sorted threadId order before
+      // validating and committing ANY child thread.delete, so a stale child aborts atomically.
+      const sortedIds = [...projectThreads].map((thread) => thread.id).toSorted();
+      const withAllThreadLocks = <A, E, R>(
+        ids: ReadonlyArray<ThreadId>,
+        effect: Effect.Effect<A, E, R>,
+      ): Effect.Effect<A, E, R> =>
+        ids.reduceRight((acc, id) => threadCommands.withLock(id, acc), effect);
+
+      yield* threadCommands.withDeletionLock(
+        withAllThreadLocks(
+          sortedIds,
+          Effect.gen(function* () {
+            const lockedContainerIds: Array<ThreadId> = [];
+            const activeRunThreadIds = new Set<ThreadId>();
+            for (const thread of projectThreads) {
+              const projection = yield* threadProjections
+                .getThreadRecords(thread.id, ["runs"], {
+                  runStatuses: ["preparing", "queued", "starting", "running", "waiting"],
+                })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
+                  ),
+                );
+              if (
+                projection.thread.deletedAt !== null ||
+                projection.thread.projectId !== projectId
+              ) {
+                continue;
+              }
+              if (yield* isContainerChild(thread.id, projection.thread.executionTarget)) {
+                lockedContainerIds.push(thread.id);
+                if (projection.runs.length > 0) activeRunThreadIds.add(thread.id);
+              }
+            }
+            if (lockedContainerIds.length > 0) {
+              yield* containers.value
+                .validateDeleteConfirmation({
+                  scope: "project",
+                  targetId: projectId,
+                  affectedThreadIds: lockedContainerIds,
+                  confirmation: input.containerDeleteConfirmation,
+                  activeRunThreadIds,
+                })
+                .pipe(
+                  Effect.mapError(
+                    (err) => new ProjectInvalidError({ projectId, detail: err.message }),
+                  ),
+                );
+              for (const threadId of lockedContainerIds) {
+                yield* containers.value
+                  .revalidateChildForceDelete({
+                    projectId,
+                    threadId,
+                    confirmation: input.containerDeleteConfirmation,
+                    hasActiveRun: activeRunThreadIds.has(threadId),
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (err) => new ProjectInvalidError({ projectId, detail: err.message }),
+                    ),
+                  );
+              }
+            }
+            // All children validated under lock; commit each deletion newest-first.
+            yield* Effect.forEach(
+              projectThreads,
+              (thread) =>
+                deleteChildThread(input, thread.id, { skipRevalidation: true }).pipe(
+                  Effect.mapError((cause) =>
+                    isProjectInvalidError(cause)
+                      ? cause
+                      : new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
+                  ),
+                ),
+              { concurrency: 1, discard: true },
+            );
+          }),
+        ),
+      );
+      return;
     }
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(
@@ -1035,9 +1141,10 @@ export const make = Effect.gen(function* () {
         threadCommands
           .withDeletionLock(threadCommands.withLock(thread.id, deleteChildThread(input, thread.id)))
           .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
+            Effect.mapError((cause) =>
+              isProjectInvalidError(cause)
+                ? cause
+                : new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
             ),
           ),
       { concurrency: 1, discard: true },

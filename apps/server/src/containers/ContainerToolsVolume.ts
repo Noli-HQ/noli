@@ -8,10 +8,10 @@ import { ContainerEngineUnavailable, ContainerOperationError } from "@noli/contr
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import type { DockerConnection } from "../docker/DockerEngine.ts";
@@ -195,19 +195,38 @@ const make = Effect.gen(function* () {
 
   // Cache per-file streaming SHA-256 by (path, mtimeMs, size) so repeated launches skip re-hashing.
   const digestCache = new Map<string, CachedFileDigest>();
-  // Coordinate concurrent initialization per volumeName so two launches never race on upload.
-  const volumeLocks = new Map<string, Semaphore.Semaphore>();
+  // Coordinate concurrent initialization per volumeName with single-flight Deferreds so no
+  // lock/semaphore is ever held across slow Docker calls (Rule #3).
+  const volumeFlights = new Map<string, Deferred.Deferred<void>>();
   // Track volumes verified complete in this server lifetime to avoid helper container round-trips.
   const verifiedVolumes = new Set<string>();
 
-  const withVolumeLock = <A, E, R>(volumeName: string, effect: Effect.Effect<A, E, R>) => {
-    let lock = volumeLocks.get(volumeName);
-    if (lock === undefined) {
-      lock = Semaphore.makeUnsafe(1);
-      volumeLocks.set(volumeName, lock);
-    }
-    return lock.withPermits(1)(effect);
-  };
+  const withVolumeLock = Effect.fnUntraced(function* <A, E, R>(
+    volumeName: string,
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        while (true) {
+          const active = volumeFlights.get(volumeName);
+          if (active === undefined) break;
+          yield* restore(Deferred.await(active));
+        }
+        const done = yield* Deferred.make<void>();
+        volumeFlights.set(volumeName, done);
+        return yield* restore(effect).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (volumeFlights.get(volumeName) === done) {
+                volumeFlights.delete(volumeName);
+              }
+              yield* Deferred.succeed(done, undefined);
+            }),
+          ),
+        );
+      }),
+    );
+  });
 
   const fileDigest = Effect.fnUntraced(function* (filePath: string) {
     return yield* Effect.tryPromise({

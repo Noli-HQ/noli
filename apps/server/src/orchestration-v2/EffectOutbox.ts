@@ -159,12 +159,12 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("container.reconcile"),
     desired: ContainerDesiredState,
-    revision: Schema.optional(NonNegativeInt),
+    desiredRevision: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     type: Schema.Literal("container.cleanup"),
     force: Schema.Boolean,
-    revision: Schema.optional(NonNegativeInt),
+    desiredRevision: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
     type: Schema.Literal("attachment.cleanup"),
@@ -602,6 +602,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             AND NOT (
               candidate.effect_type = 'provider-turn.interrupt'
               AND active.effect_type = 'provider-turn.steer'
+            )
+            -- Stop preempts container reconciliation on the same thread while container effects
+            -- stay serialized among themselves.
+            AND NOT (
+              candidate.effect_type IN ('provider-turn.interrupt', 'provider-session.detach')
+              AND active.effect_type = 'container.reconcile'
             )
         )
       `;

@@ -465,11 +465,12 @@ function routingStillExpected(current: ServerSettings, patch: ServerSettingsPatc
 }
 
 /**
- * Refuses a `containerPolicy` patch whose `containerPolicyExpectedRevision` no longer matches
- * the current revision. Run under the write lock, before anything of it is applied.
+ * Refuses a `containerPolicy` patch unless `containerPolicyExpectedRevision` is provided and
+ * matches the current revision. Run under the write lock, before anything of it is applied.
  */
 function containerPolicyStillExpected(current: ServerSettings, patch: ServerSettingsPatch) {
-  return patch.containerPolicyExpectedRevision === undefined ||
+  if (patch.containerPolicy === undefined) return Effect.void;
+  return patch.containerPolicyExpectedRevision !== undefined &&
     current.containerPolicy.revision === patch.containerPolicyExpectedRevision
     ? Effect.void
     : Effect.fail(

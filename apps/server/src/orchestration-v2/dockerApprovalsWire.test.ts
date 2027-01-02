@@ -229,10 +229,10 @@ describe("Container approvals wire filtering and Docker isolation", () => {
     requestKind: "container",
     fullAccessOverride: "container_boundary",
     container: {
-      kind: "site",
-      target: "api.stripe.com",
-      answers: ["allowOnce", "allowProject", "decline"],
-      fullAccessOverride: "container_boundary",
+      _tag: "site",
+      host: "api.stripe.com",
+      port: 443,
+      answers: ["allowThread", "allowProject", "decline"],
     },
   });
   const containerRequest = {

@@ -52,20 +52,31 @@ export const sweep = Effect.gen(function* () {
     containerProjects.length !== Object.keys(settings.containerPolicy.projects).length;
   if (overrides.length === 0 && !dockerSwept && !containerSwept) return;
 
-  yield* serverSettings.updateSettings({
-    ...(overrides.length === 0 ? {} : { projectSettingsOverrides: Object.fromEntries(overrides) }),
-    ...(dockerSwept
-      ? { dockerPolicy: { ...settings.dockerPolicy, projects: Object.fromEntries(dockerProjects) } }
-      : {}),
-    ...(containerSwept
-      ? {
-          containerPolicy: {
-            ...settings.containerPolicy,
-            projects: Object.fromEntries(containerProjects),
-          },
-        }
-      : {}),
-  });
+  if (overrides.length > 0 || dockerSwept) {
+    yield* serverSettings.updateSettings({
+      ...(overrides.length === 0
+        ? {}
+        : { projectSettingsOverrides: Object.fromEntries(overrides) }),
+      ...(dockerSwept
+        ? {
+            dockerPolicy: {
+              ...settings.dockerPolicy,
+              projects: Object.fromEntries(dockerProjects),
+            },
+          }
+        : {}),
+    });
+  }
+  if (containerSwept) {
+    yield* serverSettings.updateContainerPolicy((current) => ({
+      ...current,
+      projects: Object.fromEntries(
+        Object.entries(current.projects).filter(
+          ([projectId]) => projectsById.get(projectId)?.deletedAt === null,
+        ),
+      ),
+    }));
+  }
 }).pipe(
   Effect.asVoid,
   Effect.catchCause((cause) =>

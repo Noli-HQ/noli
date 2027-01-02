@@ -20,9 +20,12 @@ export const layerGuardedSpawner = ContainerSpawnGuard.guardChildProcessSpawnerL
   Layer.provideMerge(ContainerSpawnGuard.layerGlobal),
 );
 
+/** Single memoized ContainerStore layer shared by ContainerLayers and Docker hiding (F7). */
+export const layerStore = ContainerStore.layer;
+
 /** Composes all container services so `noliServerLayers.ts` wires them in one seam. */
 export const layer = (() => {
-  const store = ContainerStore.layer;
+  const store = layerStore;
   const target = ContainerTarget.layer.pipe(Layer.provide(store));
   const git = ContainerGit.layer.pipe(Layer.provide(layerTransport));
   const tools = ContainerToolsVolume.layer.pipe(Layer.provide(store));
