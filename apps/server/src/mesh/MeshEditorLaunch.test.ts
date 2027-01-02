@@ -3,13 +3,21 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { SpawnExecutableResolution } from "@noli/shared/shell";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { launchOnDesktop, remoteEditorArgs } from "./MeshEditorLaunch.ts";
+import {
+  type ContainerEditor,
+  launchOnDesktop,
+  openContainerEditor,
+  remoteEditorArgs,
+} from "./MeshEditorLaunch.ts";
 
 it("opens a paired machine's folder over its SSH alias in each remote-SSH editor", () => {
   const remote = (editor: EditorId) =>
@@ -120,4 +128,71 @@ it.effect(
       assert.strictEqual(refused.detail, "Could not start VS Code.");
       assert.lengthOf(started, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("opens a trusted container's workspace, and only through its managed alias", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const bin = yield* fs.makeTempDirectoryScoped({ prefix: "noli-container-editor-" });
+    yield* fs.writeFileString(path.join(bin, "code"), "#!/bin/sh\n");
+    yield* fs.chmod(path.join(bin, "code"), 0o755);
+    const started: Array<ChildProcess.StandardCommand> = [];
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        if (ChildProcess.isStandardCommand(command)) started.push(command);
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.drain,
+          stdout: Stream.empty,
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        });
+      }),
+    );
+    const host = `noli-container-build-box-${"a".repeat(24)}`;
+    const openIn = (editor: ContainerEditor, options: { host?: string; trusted?: boolean } = {}) =>
+      openContainerEditor({
+        editor,
+        host: options.host ?? host,
+        containerTrusted: options.trusted ?? true,
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnv({ env: { PATH: bin, DISPLAY: ":0" } }),
+        ),
+      );
+
+    assert.deepEqual(yield* openIn("vscode"), { kind: "opened" });
+    assert.strictEqual(started[0]?.command, "code");
+    assert.deepEqual(started[0]?.args, [
+      "--new-window",
+      "--remote",
+      `ssh-remote+${host}`,
+      "/workspace",
+    ]);
+    // The alias asks for no terminal, which a shell needs.
+    assert.deepEqual(yield* openIn("ssh"), { kind: "command", command: `ssh -t ${host}` });
+
+    assert.include(
+      (yield* openIn("vscode", { trusted: false }).pipe(Effect.flip)).detail,
+      "Trust this container",
+    );
+    for (const other of ["noli-build-box", "-oProxyCommand=sh", `${host};sh`]) {
+      assert.strictEqual(
+        (yield* openIn("ssh", { host: other }).pipe(Effect.flip)).reason,
+        "rejected",
+      );
+    }
+    assert.lengthOf(started, 1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

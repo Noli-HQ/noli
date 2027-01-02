@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as NodeCrypto from "node:crypto";
@@ -20,10 +21,21 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
+import {
+  type ContainerEngineDetection,
+  containerWorkspaceModes,
+  detectContainerEngine,
+  engineFamilyHint,
+  parseLibpodInfo,
+} from "../containers/ContainerEnginePolicy.ts";
+
 /** The newest API whose shapes Noli reads; an older daemon is spoken to in its own version. */
 const DOCKER_CLIENT_API_VERSION = "1.47";
 const REQUEST_TIMEOUT_MS = 30_000;
 const PIPE_PROBE_TIMEOUT_MS = 2_000;
+/** Podman serves its own API only under a version, and answers this one in every later release. */
+const LIBPOD_INFO_PATH = "/v4.0.0/libpod/info";
+const SELINUX_ENFORCE_PATH = "/sys/fs/selinux/enforce";
 /**
  * Bodies are parsed on the event loop, at about 4 ms per MiB. A heavy daemon's largest (disk use,
  * ~1,000 resources) is 1.5 MiB; past this one (~3,000 containers) the engine shows unavailable.
@@ -43,8 +55,10 @@ export interface DockerConnection {
   readonly info: DockerEngineInfo;
   /** The engine machine's CPUs and memory from `/info` (the VM's under Docker Desktop and the like). */
   readonly machine: { readonly cpus: number; readonly memoryBytes: number };
-  /** `/info` lists the rootless security option. */
+  /** Runs without root, whether it is Docker or Podman. */
   readonly rootless: boolean;
+  /** Which engine this is for container threads; `qualifyContainerEngine` decides if it can run one. */
+  readonly containerEngine?: ContainerEngineDetection;
   /** `/info` says it runs Windows containers. */
   readonly windowsContainers: boolean;
   /** A JSON read; a status of 300 or more fails with `DockerRequestError`. */
@@ -130,13 +144,15 @@ const unixSocketPath = (host: string | undefined): string | null => {
 
 /**
  * Where to look, in order: `DOCKER_HOST`, the current context's endpoint, then the sockets that
- * Docker, rootless Docker, Docker Desktop, Colima and OrbStack create. Only Unix sockets count.
+ * Docker, rootless Docker, Docker Desktop, Colima and OrbStack create, and on Linux rootless Podman
+ * last, so it never takes over from a Docker that is there. Only Unix sockets count.
  */
 export function dockerEndpointCandidates(input: {
   readonly dockerHost: string | undefined;
   readonly contextHost: string | undefined;
   readonly home: string;
   readonly xdgRuntimeDir: string | undefined;
+  readonly platform: NodeJS.Platform;
 }): ReadonlyArray<DockerEndpoint> {
   const env = unixSocketPath(input.dockerHost);
   const context = unixSocketPath(input.contextHost);
@@ -146,6 +162,9 @@ export function dockerEndpointCandidates(input: {
     NodePath.join(input.home, ".docker/run/docker.sock"),
     NodePath.join(input.home, ".colima/default/docker.sock"),
     NodePath.join(input.home, ".orbstack/run/docker.sock"),
+    ...(input.platform === "linux" && input.xdgRuntimeDir
+      ? [NodePath.join(input.xdgRuntimeDir, "podman/podman.sock")]
+      : []),
   ];
   const all: Array<DockerEndpoint> = [
     ...(env === null ? [] : [{ socketPath: env, source: "env" as const }]),
@@ -334,7 +353,12 @@ const make = Effect.gen(function* () {
     const named = { dockerHost: env.DOCKER_HOST, contextHost: yield* contextHost(env, home) };
     const all = windows
       ? dockerPipeCandidates(named)
-      : dockerEndpointCandidates({ ...named, home, xdgRuntimeDir: env.XDG_RUNTIME_DIR });
+      : dockerEndpointCandidates({
+          ...named,
+          home,
+          xdgRuntimeDir: env.XDG_RUNTIME_DIR,
+          platform: yield* HostProcess.Platform,
+        });
     const present = yield* Effect.forEach(
       all,
       ({ socketPath }) => (windows ? isPipe(socketPath) : isSocket(socketPath)),
@@ -522,6 +546,52 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  /**
+   * The store's folder on this machine, when the engine runs here. An engine in a VM names a folder
+   * that is not here, or that someone else has here.
+   */
+  const storageStat = (path: string) =>
+    fileSystem.stat(path).pipe(
+      Effect.map((info) =>
+        info.type === "Directory" && Option.isSome(info.ino) && Option.isSome(info.uid)
+          ? { inode: info.ino.value, ownerUid: info.uid.value }
+          : null,
+      ),
+      Effect.orElseSucceed(() => null),
+    );
+
+  /** Settles the family before `/info`'s options are read: Podman lists `name=rootless` too. */
+  const detectEngine = Effect.fnUntraced(function* (
+    socketPath: string,
+    version: unknown,
+    info: unknown,
+  ) {
+    // Docker names itself, so the engines nearly everyone runs cost no request more than before.
+    const libpod =
+      engineFamilyHint(version) === "docker"
+        ? null
+        : parseLibpodInfo(
+            yield* request(socketPath, "libpod info", LIBPOD_INFO_PATH).pipe(
+              Effect.catchTags({ DockerRequestError: () => Effect.succeed(null) }),
+            ),
+          );
+    return {
+      libpod,
+      detection: detectContainerEngine({
+        version,
+        info,
+        libpod,
+        storage: libpod === null ? null : yield* storageStat(libpod.graphRoot),
+        selinuxEnforce:
+          libpod?.selinuxEnabled === true
+            ? yield* fileSystem
+                .readFileString(SELINUX_ENFORCE_PATH)
+                .pipe(Effect.orElseSucceed(() => null))
+            : null,
+      }),
+    };
+  });
+
   const connect = Effect.fn("DockerEngine.connect")(function* (endpoint: DockerEndpoint) {
     const { socketPath } = endpoint;
     if ((yield* HostProcess.isWindows) && !isLocalPipe(socketPath)) {
@@ -534,12 +604,20 @@ const make = Effect.gen(function* () {
     });
     const prefix = `/v${apiVersion}`;
     const info = record(yield* request(socketPath, "info", `${prefix}/info`));
-    const id = text(info.ID).trim();
-    if (id === "") return yield* new DockerRequestError({ operation: "info", status: 0 });
+    const reportedId = text(info.ID).trim();
+    if (reportedId === "") return yield* new DockerRequestError({ operation: "info", status: 0 });
+    const { detection, libpod } = yield* detectEngine(socketPath, version, info);
+    const profile = detection.kind === "profile" ? detection.profile : null;
+    const rootless =
+      libpod?.rootless ??
+      (Array.isArray(info.SecurityOptions) ? info.SecurityOptions : []).some((option) =>
+        text(option).includes("name=rootless"),
+      );
     const name = text(info.Name);
     const operatingSystem = text(info.OperatingSystem);
     const engine: DockerEngineInfo = {
-      id: DockerEngineId.make(id),
+      // Podman reports a new ID for every request; only its profile names the same engine twice.
+      id: profile?.engineId ?? DockerEngineId.make(reportedId),
       name,
       product: dockerEngineProduct(
         { operatingSystem, name, osType: text(info.OSType) },
@@ -549,6 +627,14 @@ const make = Effect.gen(function* () {
       architecture: text(info.Architecture),
       serverVersion: text(info.ServerVersion) || text(version.Version),
       apiVersion,
+      ...(profile === null
+        ? libpod === null
+          ? {}
+          : { family: "podman" as const }
+        : { family: profile.family }),
+      rootless,
+      ...(profile?.family === "podman" ? { selinux: profile.selinux } : {}),
+      workspaceModes: text(info.OSType) === "windows" ? [] : containerWorkspaceModes(detection),
     };
     const count = (value: unknown) =>
       typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
@@ -556,9 +642,8 @@ const make = Effect.gen(function* () {
       endpoint,
       info: engine,
       machine: { cpus: count(info.NCPU), memoryBytes: count(info.MemTotal) },
-      rootless: (Array.isArray(info.SecurityOptions) ? info.SecurityOptions : []).some((option) =>
-        text(option).includes("name=rootless"),
-      ),
+      rootless,
+      containerEngine: detection,
       windowsContainers: text(info.OSType) === "windows",
       get: (operation, path) => request(socketPath, operation, `${prefix}${path}`),
       send: (operation, method, path, body) =>

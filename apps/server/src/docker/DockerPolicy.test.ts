@@ -40,6 +40,11 @@ describe("DockerPolicy.evaluateContainerCreate", () => {
       "allow",
     ],
     ["a bind that resolves outside", { Binds: ["/work/tree/link:/x"] }, "ask"],
+    // Compose files carry it for every engine; on one without SELinux it does nothing.
+    ["a worktree bind relabelled for SELinux", { Binds: ["/work/tree/src:/src:ro,z"] }, "allow"],
+    ["a worktree bind given to the container", { Binds: ["/work/tree/src:/src:rw,U"] }, "ask"],
+    ["a volume given to the container", { Binds: ["data:/data:U"] }, "allow"],
+    ["a relabelled engine socket", { Binds: ["/var/run/docker.sock:/d.sock:z"] }, "refuse"],
     ["the engine's socket", { Binds: ["/var/run/docker.sock:/var/run/docker.sock"] }, "refuse"],
     ["the thread's own socket", { Binds: ["/run/user/1000/noli-ab/d/thread.sock:/s"] }, "allow"],
     ["a non-local volume driver", { VolumeDriver: "nfs" }, "ask"],
@@ -66,6 +71,19 @@ describe("DockerPolicy.evaluateContainerCreate", () => {
       context(),
     );
     expect(verdict).toMatchObject({ kind: "refuse", findings: [{ rule: "engineSocket" }] });
+  });
+
+  it("says what a bind outside the project would do to its files", () => {
+    const detail = (options: string) => {
+      const verdict = DockerPolicy.evaluateContainerCreate(
+        create({ Binds: [`/home/me:/x${options}`] }),
+        context(),
+      );
+      return verdict.kind === "allow" ? null : verdict.findings[0]?.detail;
+    };
+    expect(detail(":ro")).toBe("mount /home/me from outside the project");
+    expect(detail(":Z")).toContain("relabel its files for SELinux");
+    expect(detail(":z,U")).toContain("give its files to the container's user");
   });
 
   it("refuses an engine socket named through /var/run or /private/var/run", () => {

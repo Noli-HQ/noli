@@ -8,10 +8,11 @@ import * as NodeURL from "node:url";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { parseSshProxyArgs, sshProxyArgs } from "./sshProxy.ts";
+import { parseSshProxyArgs, sshProxyArgs, sshStdioArgs } from "./sshProxy.ts";
 
 const binPath = NodeURL.fileURLToPath(new URL("../bin.ts", import.meta.url));
 const SERVER = "a".repeat(64);
+const THREAD_SLUG = "0123456789abcdef01234567";
 const TIMEOUT = 60_000;
 
 const cleanups: Array<() => void> = [];
@@ -19,7 +20,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-/** A helper that answers one `ssh_dial` per connection, then hands the stream to `stream`. */
+/** A helper that answers one dial per connection, then hands the stream to `stream`. */
 const fakeHelper = (reply: object, stream: (socket: NodeNet.Socket) => void = () => {}) => {
   const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "noli-ssh-proxy-"));
   const controlPath = NodePath.join(directory, "mesh.sock");
@@ -54,7 +55,11 @@ const fakeHelper = (reply: object, stream: (socket: NodeNet.Socket) => void = ()
 };
 
 /** The real CLI, as OpenSSH's ProxyCommand starts it. */
-const runProxy = (controlPath: string, input: (stdin: NodeJS.WritableStream) => void) => {
+const runProxy = (
+  controlPath: string,
+  input: (stdin: NodeJS.WritableStream) => void,
+  threadSlug?: string,
+) => {
   const { promise, resolve, reject } = Promise.withResolvers<{
     code: number | null;
     stdout: Buffer;
@@ -62,7 +67,7 @@ const runProxy = (controlPath: string, input: (stdin: NodeJS.WritableStream) => 
   }>();
   const child = NodeChildProcess.spawn(
     process.execPath,
-    [binPath, ...sshProxyArgs(controlPath, SERVER)],
+    [binPath, ...sshProxyArgs(controlPath, SERVER, threadSlug)],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   const stdout: Array<Buffer> = [];
@@ -86,7 +91,82 @@ describe("mesh ssh-proxy", () => {
     expect(parseSshProxyArgs(["--control", "relative.sock", SERVER])).toBeUndefined();
     expect(parseSshProxyArgs(["--control", control, "build-box.example"])).toBeUndefined();
     expect(parseSshProxyArgs(["--control", control, SERVER, "-v"])).toBeUndefined();
+
+    const [, , ...inContainer] = sshProxyArgs(control, SERVER, THREAD_SLUG);
+    expect(inContainer).toEqual(["--control", control, "--container", THREAD_SLUG, SERVER]);
+    expect(parseSshProxyArgs(inContainer)).toEqual({
+      controlPath: control,
+      instanceId: SERVER,
+      threadSlug: THREAD_SLUG,
+    });
+    expect(sshStdioArgs(control, SERVER, THREAD_SLUG)).toEqual(["ssh-stdio", ...inContainer]);
   });
+
+  it.each([
+    ["empty", ["--container", "", SERVER]],
+    ["missing", ["--container", SERVER]],
+    ["repeated", ["--container", THREAD_SLUG, "--container", THREAD_SLUG, SERVER]],
+    ["written with =", [`--container=${THREAD_SLUG}`, SERVER]],
+    ["after the machine", [SERVER, "--container", THREAD_SLUG]],
+    ["too short", ["--container", THREAD_SLUG.slice(1), SERVER]],
+    ["in capitals", ["--container", THREAD_SLUG.toUpperCase(), SERVER]],
+    ["a thread id", ["--container", "delegated:child%3A1", SERVER]],
+  ])("never takes a container that is %s for its machine", (_name, target) => {
+    expect(parseSshProxyArgs(["--control", "/run/mesh.sock", ...target])).toBeUndefined();
+  });
+
+  it(
+    "relays to a container once the helper names the one it bound",
+    async () => {
+      const helper = await fakeHelper(
+        {
+          ok: true,
+          value: { container_ssh_api: 1, instance_id: SERVER, target_slug: THREAD_SLUG },
+        },
+        (socket) => socket.end("SSH-2.0-container\r\n"),
+      );
+      const result = await runProxy(helper.controlPath, () => {}, THREAD_SLUG);
+      expect(helper.requests).toEqual([
+        {
+          op: "ssh_container_dial",
+          instance_id: SERVER,
+          payload: { target_slug: THREAD_SLUG },
+        },
+      ]);
+      expect(result).toMatchObject({ code: 0, stderr: "" });
+      expect(result.stdout.toString("utf8")).toBe("SSH-2.0-container\r\n");
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "relays nothing when the helper bound another container, or can't reach one at all",
+    async () => {
+      const replies = [
+        // What `ssh_dial` answers: the machine itself.
+        { ok: true, value: null },
+        {
+          ok: true,
+          value: { container_ssh_api: 1, instance_id: SERVER, target_slug: "f".repeat(24) },
+        },
+        { ok: false, error: "unknown control operation" },
+      ];
+      const results = await Promise.all(
+        replies.map(async (reply) => {
+          const helper = await fakeHelper(reply, (socket) => socket.end("SSH-2.0-machine\r\n"));
+          const result = await runProxy(helper.controlPath, (stdin) => stdin.end(), THREAD_SLUG);
+          return { ...result, requests: helper.requests.length };
+        }),
+      );
+      for (const result of results) {
+        // One request each: no second one for the machine.
+        expect(result).toMatchObject({ code: 1, requests: 1 });
+        expect(result.stdout.length).toBe(0);
+      }
+      expect(results[2]!.stderr).toContain("too old to reach containers");
+    },
+    TIMEOUT,
+  );
 
   it(
     "relays 300 KB both ways, and half-closes so the server still sends what it owes",

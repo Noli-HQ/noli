@@ -37,6 +37,25 @@ export const transcriptMirrorsRootDir = (stateDir: string): string =>
 export const transcriptMirrorsDirFor = (stateDir: string, threadId: string): string =>
   NodePath.join(transcriptMirrorsRootDir(stateDir), containerThreadSlug(threadId));
 
+const threadMetadataRootDir = (stateDir: string): string => NodePath.join(stateDir, "threads");
+
+/**
+ * The files Noli generates for one thread's container, all in a folder of that thread's own. Where
+ * SELinux enforces, sharing one relabels it for a single container, and replacing a CA swaps a
+ * whole folder; neither may reach another thread's.
+ */
+export const threadMetadataPaths = (stateDir: string, threadId: string) => {
+  const slug = containerThreadSlug(threadId);
+  const directory = NodePath.join(threadMetadataRootDir(stateDir), slug);
+  return {
+    directory,
+    gitPointerPath: NodePath.join(directory, "git-pointers", `${slug}.gitfile`),
+    passwdPath: NodePath.join(directory, "passwd"),
+    groupPath: NodePath.join(directory, "group"),
+    caDir: NodePath.join(directory, "ca"),
+  };
+};
+
 export class ContainerPaths extends Context.Service<
   ContainerPaths,
   {
@@ -113,6 +132,7 @@ const make = Effect.gen(function* () {
     overlaysRootDir(paths.stateDir),
     inputsRootDir(paths.stateDir),
     transcriptMirrorsRootDir(paths.stateDir),
+    threadMetadataRootDir(paths.stateDir),
     NodePath.dirname(paths.controlSocketPath),
   ]) {
     yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });

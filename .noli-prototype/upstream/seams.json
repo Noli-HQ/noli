@@ -165,6 +165,12 @@
     "purpose": "Take the history check, the pending gate and the run from NoliMigrations.ts: rows earlier builds left on upstream's numbers are set aside, one copy is taken and kept through an interrupted upgrade, and Noli's migrations follow upstream's. Gating on upstream's head alone would skip them"
   },
   {
+    "file": "apps/server/src/policy/ManagedPolicy.ts",
+    "symbol": "containerEditors",
+    "uses": 3,
+    "purpose": "Carry the containerEditors limit into what the server enforces: MeshHelper reads the summary, so dropping it here would compile and let editors open containers that policy forbids"
+  },
+  {
     "file": "apps/server/src/persistence/DatabaseMaintenance.ts",
     "symbol": "checkDatabaseFile, checkMigrations, NoliMigrations.ts",
     "purpose": "The same history check before offline maintenance"

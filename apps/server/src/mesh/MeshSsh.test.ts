@@ -18,6 +18,7 @@ import * as ServerConfig from "../config.ts";
 import { WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshControlTestkit from "./MeshControl.testkit.ts";
+import { containerThreadSlug } from "../containers/ContainerPaths.ts";
 import * as MeshPaths from "./MeshPaths.ts";
 import * as MeshSsh from "./MeshSsh.ts";
 
@@ -42,6 +43,8 @@ interface Fixture {
   helperDown: boolean;
   /** What the helper says of a server that serves no key. */
   refusal: string;
+  /** This machine's own instance id. */
+  self?: string;
 }
 
 const newFixture = (): Fixture => ({
@@ -63,7 +66,7 @@ const helperStatus = (fixture: Fixture): MeshControl.HelperStatus => ({
   state: "online",
   auth_url: null,
   error: null,
-  instance_id: "this-machine",
+  instance_id: fixture.self ?? "this-machine",
   name: "this-machine",
   peers: [],
   servers: fixture.servers,
@@ -71,7 +74,7 @@ const helperStatus = (fixture: Fixture): MeshControl.HelperStatus => ({
   pairings: [],
 });
 
-/** One Noli home's alias manager over the temporary `home`, never the real `~/.ssh`. */
+/** One Noli home's alias managers over the temporary `home`, never the real `~/.ssh`. */
 const sshFor = (
   home: string,
   fixture: Fixture,
@@ -148,7 +151,8 @@ const sshFor = (
           Layer.provide(NodeServices.layer),
           Layer.orDie,
         );
-  return MeshSsh.MeshSsh.pipe(
+  return Effect.all([MeshSsh.MeshSsh, MeshSsh.MeshContainerSsh]).pipe(
+    Effect.map(([ssh, containers]) => ({ ...ssh, containers })),
     Effect.provide(
       MeshSsh.layer.pipe(
         Layer.provide(
@@ -1020,5 +1024,210 @@ describe("direct noli-mesh ssh-stdio ProxyCommand", () => {
           expect(line).toContain(`'${bundledHelper}' 'ssh-stdio' '--control'`);
         }),
       ),
+  );
+});
+
+describe("container aliases", () => {
+  const SELF = "e".repeat(64);
+  // Both characters are legal in a thread id, and neither survives a command line everywhere.
+  const SLUG = containerThreadSlug("delegated:child%3A1");
+  const LOCAL = { instanceId: SELF, threadSlug: SLUG };
+  const LOCAL_HOST = `noli-container-this-machine-${SLUG}`;
+
+  const withSelf = (): Fixture => {
+    const fixture = newFixture();
+    fixture.self = SELF;
+    fixture.keys.set(SELF, hostKey(5));
+    return fixture;
+  };
+
+  it.effect("gives this machine's container an alias with no pairing, and keeps it", () =>
+    withHome((home) =>
+      Effect.gen(function* () {
+        writeUserConfig(home);
+        const fixture = withSelf();
+        fixture.servers = [];
+        const ssh = yield* sshFor(home, fixture);
+        // The same consent as for a machine: nothing is written before it.
+        expect((yield* ssh.containers.aliasFor(LOCAL).pipe(Effect.flip)).reason).toBe(
+          "ssh_config_consent",
+        );
+        expect(read(home, "config")).toBe(USER_CONFIG);
+        yield* ssh.refresh;
+
+        expect(yield* ssh.containers.aliasFor(LOCAL)).toBe(LOCAL_HOST);
+        const hosts = managed(home, "hosts.conf");
+        expect(hosts).toContain(`Host ${LOCAL_HOST}\n    HostName noli-${SELF}\n    User noli\n`);
+        expect(hosts).toContain(`'--container' '${SLUG}' '${SELF}'\n`);
+        for (const option of [
+          "StrictHostKeyChecking yes",
+          "IdentityAgent none",
+          "ForwardAgent no",
+          "ForwardX11 no",
+          "ControlMaster no",
+          "ControlPersist no",
+        ]) {
+          expect(hosts).toContain(`    ${option}\n`);
+        }
+        const pin = `# noli-container-pin ${SELF}\nnoli-${SELF} ${hostKey(5)}\n`;
+        expect(managed(home, "known_hosts")).toBe(pin);
+        // It is no machine: nothing offers it as one, and it never gets a machine's alias.
+        expect((yield* ssh.status).aliases).toEqual([]);
+
+        // This machine is never in the list of paired ones, which is all a prune goes by.
+        yield* ssh.prune;
+        yield* ssh.refresh;
+        fixture.helperDown = true;
+        yield* (yield* sshFor(home, fixture)).rewrite;
+        expect(managed(home, "hosts.conf")).toBe(hosts);
+        expect(managed(home, "known_hosts")).toBe(pin);
+
+        yield* ssh.containers.drop(LOCAL);
+        expect(managed(home, "hosts.conf")).not.toContain("Host ");
+        expect(managed(home, "known_hosts")).toBe("");
+      }),
+    ),
+  );
+
+  it.effect("drops a paired machine's containers with its pairing, and no one else's", () =>
+    withHome((home) =>
+      Effect.gen(function* () {
+        writeUserConfig(home);
+        const fixture = withSelf();
+        const ssh = yield* sshFor(home, fixture);
+        yield* ssh.refresh;
+        const machines = managed(home, "hosts.conf");
+        const other = containerThreadSlug("thread-2");
+        const remote = { instanceId: BUILD_BOX, threadSlug: SLUG };
+        yield* ssh.containers.aliasFor(LOCAL);
+        expect(yield* ssh.containers.aliasFor(remote)).toBe(`noli-container-build-box-${SLUG}`);
+        yield* ssh.containers.aliasFor({ instanceId: BUILD_BOX, threadSlug: other });
+        // The machine's pin serves its containers too.
+        expect(managed(home, "known_hosts").split(hostKey(1))).toHaveLength(2);
+
+        yield* ssh.containers.retain([LOCAL, remote]);
+        expect(managed(home, "hosts.conf")).not.toContain(other);
+        expect(managed(home, "hosts.conf")).toContain(`Host noli-container-build-box-${SLUG}\n`);
+        expect(managed(home, "hosts.conf").startsWith(machines)).toBe(true);
+
+        fixture.servers = fixture.servers.filter((server) => server.instance_id !== BUILD_BOX);
+        yield* ssh.prune;
+        expect(managed(home, "hosts.conf")).not.toContain(BUILD_BOX);
+        expect(managed(home, "hosts.conf")).toContain(`Host ${LOCAL_HOST}\n`);
+        expect(managed(home, "hosts.conf")).toContain("Host noli-laptop\n");
+        expect((yield* ssh.containers.aliasFor(remote).pipe(Effect.flip)).reason).toBe("rejected");
+
+        // A key that changed is never pinned again.
+        fixture.keys.set(SELF, hostKey(9));
+        expect((yield* ssh.containers.aliasFor(LOCAL).pipe(Effect.flip)).detail).toContain(
+          "host key changed",
+        );
+      }),
+    ),
+  );
+
+  it.effect("keeps noli-container- for containers without renaming a machine that has it", () =>
+    withHome((home) =>
+      Effect.gen(function* () {
+        const choose = (name: string, taken: ReadonlyArray<string> = []) =>
+          MeshSsh.chooseMeshSshHost(
+            { instanceId: BUILD_BOX, name },
+            new Set(taken),
+            "0".repeat(16),
+          );
+        expect(choose("Container")).toBe("noli-machine-container");
+        expect(choose("container this-machine")).toBe("noli-machine-container-this-machine");
+        expect(choose("Containership")).toBe("noli-containership");
+
+        writeUserConfig(home);
+        const fixture = withSelf();
+        const ssh = yield* sshFor(home, fixture);
+        yield* ssh.refresh;
+        // An earlier build gave a machine exactly the name this container would get.
+        const [folder] = homeFolders(home);
+        const pins = sshPath(home, "noli", folder!, "known_hosts");
+        NodeFS.writeFileSync(
+          pins,
+          managed(home, "known_hosts").replace("noli-laptop", LOCAL_HOST),
+          { mode: 0o600 },
+        );
+        const host = `noli-container-this-machine-${SELF.slice(0, 8)}-${SLUG}`;
+        expect(yield* ssh.containers.aliasFor(LOCAL)).toBe(host);
+        expect(yield* ssh.aliasFor(LAPTOP)).toBe(LOCAL_HOST);
+        expect(yield* ssh.containers.aliasFor(LOCAL)).toBe(host);
+      }),
+    ),
+  );
+
+  it.effect.skipIf(!HAS_SSH)(
+    "names the container to the proxy as OpenSSH and the shell read it",
+    () =>
+      withHome((home) =>
+        Effect.gen(function* () {
+          writeUserConfig(home);
+          const ssh = yield* sshFor(home, withSelf());
+          yield* ssh.refresh;
+          yield* ssh.containers.aliasFor(LOCAL);
+          const alias = sshG(home, LOCAL_HOST);
+          expect(alias.get("requesttty")).toBe("false");
+          expect(alias.get("hostkeyalias")).toBe(`noli-${SELF}`);
+          const argv = NodeChildProcess.execFileSync(
+            "/bin/sh",
+            ["-c", `printf '%s\\0' ${alias.get("proxycommand")!.replaceAll("%%", "%")}`],
+            { encoding: "utf8" },
+          ).split("\0");
+          expect(argv.slice(3, -1)).toEqual([
+            "mesh",
+            "ssh-proxy",
+            "--control",
+            CONTROL,
+            "--container",
+            SLUG,
+            SELF,
+          ]);
+          // The copied command's `-t` outranks the alias.
+          const interactive = NodeChildProcess.execFileSync(
+            "/usr/bin/ssh",
+            ["-G", "-t", "-F", sshPath(home, "config"), LOCAL_HOST],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+          );
+          expect(interactive).toMatch(/^requesttty (?:true|yes|force)$/m);
+        }),
+      ),
+  );
+
+  it.effect("runs a helper directly only when it can reach containers, on Windows too", () =>
+    withHome((home) =>
+      Effect.gen(function* () {
+        writeUserConfig(home);
+        const helper = "/opt/Noli/mesh/noli-mesh";
+        const proxiesWith = (helperVersion: string, windows?: Array<ReadonlyArray<string>>) =>
+          Effect.gen(function* () {
+            const ssh = yield* sshFor(home, withSelf(), {
+              environment: { NOLI_MESH_BINARY: helper },
+              virtualFiles: { [helper]: helper },
+              helperVersion,
+              ...(windows === undefined ? {} : { windows }),
+            });
+            yield* ssh.refresh;
+            yield* ssh.containers.aliasFor(LOCAL);
+            const proxies = [...managed(home, "hosts.conf").matchAll(/ProxyCommand (.*)/g)];
+            return { machine: proxies[0]![1]!, container: proxies.at(-1)![1]! };
+          });
+
+        const older = yield* proxiesWith("noli-mesh 0.2.6\n");
+        expect(older.machine).toContain("'ssh-stdio'");
+        expect(older.container).toContain("'mesh' 'ssh-proxy'");
+        expect(older.container).toContain(`'--container' '${SLUG}'`);
+
+        const current = yield* proxiesWith("noli-mesh 0.2.7\n");
+        expect(current.container).toContain(`'${helper}' 'ssh-stdio' '--control'`);
+        expect(current.container).toContain(`'--container' '${SLUG}' '${SELF}'`);
+
+        expect((yield* proxiesWith("noli-mesh 0.2.7\n", [])).container).toBe(
+          `"${helper}" "ssh-stdio" "--control" "${WINDOWS_CONTROL}" "--container" "${SLUG}" "${SELF}"`,
+        );
+      }),
+    ),
   );
 });

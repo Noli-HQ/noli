@@ -3,12 +3,16 @@ import {
   DOCKER_VOLUME_PREVIEW_BYTES_MAX,
 } from "@noli/contracts/docker";
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
+import type { DockerConnection } from "./DockerEngine.ts";
 import { isDockerHelperContainer } from "./DockerResources.ts";
 import {
   DockerFileReader,
   DockerListingReader,
   dockerVolumePathParts,
+  loadDockerHelperImage,
+  podmanLoadedImageId,
 } from "./DockerVolumeFiles.ts";
 
 type TarItem = readonly [name: string, type: "0" | "2" | "5", data?: string, link?: string];
@@ -151,5 +155,77 @@ describe("Docker volume files", () => {
         { Id: "c1", Names: ["/anything"] },
       ),
     ).toBe(true);
+  });
+});
+
+describe("loading the helper image", () => {
+  const ID = "c".repeat(64);
+  // The image's one layer is an empty archive: 1,024 zero bytes.
+  const LAYER = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+  const podmanImage = {
+    Id: `sha256:${ID}`,
+    Os: "linux",
+    Architecture: "arm64",
+    RootFS: { Type: "layers", Layers: [LAYER] },
+  };
+
+  const load = (family: "docker" | "podman" | undefined, answer: string, image: unknown = null) => {
+    const asked: Array<string> = [];
+    const connection: Pick<DockerConnection, "info" | "call" | "send"> = {
+      info: {
+        architecture: "aarch64",
+        ...(family === undefined ? {} : { family }),
+      } as DockerConnection["info"],
+      call: (_operation, _method, path) =>
+        Effect.sync(() => {
+          asked.push(path);
+          return { status: 200, headers: {}, bytes: Buffer.from(answer) };
+        }),
+      send: (_operation, _method, path) =>
+        Effect.sync(() => {
+          asked.push(path);
+          return { status: image === null ? 404 : 200, body: image };
+        }),
+    };
+    return Effect.map(loadDockerHelperImage(connection), ({ id }) => ({ id, asked }));
+  };
+
+  it.effect("takes Docker's own word for it, and asks nothing more", () =>
+    Effect.gen(function* () {
+      const answer = `{"stream":"Loaded image ID: sha256:${ID}\\n"}`;
+      const expected = { id: `sha256:${ID}`, asked: ["/images/load?quiet=1"] };
+      expect(yield* load("docker", answer)).toEqual(expected);
+      // A connection from before engines named their family is Docker's.
+      expect(yield* load(undefined, answer)).toEqual(expected);
+    }),
+  );
+
+  it.effect("reads back the image Podman names, and refuses any but the one it sent", () =>
+    Effect.gen(function* () {
+      const answer = `{"stream":"Loaded image: sha256:${ID}"}`;
+      const loaded = yield* load("podman", answer, podmanImage);
+      expect(loaded).toEqual({
+        id: `sha256:${ID}`,
+        asked: ["/images/load?quiet=1", `/images/sha256:${ID}/json`],
+      });
+      for (const other of [
+        null,
+        { ...podmanImage, Id: `sha256:${"d".repeat(64)}` },
+        { ...podmanImage, Architecture: "amd64" },
+        { ...podmanImage, RootFS: { Type: "layers", Layers: [LAYER, LAYER] } },
+        { ...podmanImage, RootFS: { Type: "layers", Layers: [`sha256:${"0".repeat(64)}`] } },
+      ]) {
+        expect((yield* load("podman", answer, other)).id).toBeNull();
+      }
+    }),
+  );
+
+  it.each([
+    ["an ID with no prefix", `{"stream":"Loaded image: ${ID}\\n"}`, `sha256:${ID}`],
+    ["a tag", '{"stream":"Loaded image: localhost/noli:latest"}', null],
+    ["several images", `{"stream":"Loaded image: sha256:${ID},sha256:${ID}"}`, null],
+    ["no JSON", `Loaded image: sha256:${ID}`, null],
+  ])("reads Podman's answer with %s", (_name, body, expected) => {
+    expect(podmanLoadedImageId(body)).toBe(expected);
   });
 });

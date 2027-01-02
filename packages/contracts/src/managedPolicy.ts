@@ -84,6 +84,8 @@ export const ManagedPolicyLimits = Schema.Struct({
   linkedEnvironments: Schema.optionalKey(Schema.Boolean),
   /** `false` leaves MCP sign-in and command server startup to the agents. */
   mcpGateway: Schema.optionalKey(Schema.Boolean),
+  /** `false` stops editors and SSH from opening this machine's containers, from this machine too. */
+  containerEditors: Schema.optionalKey(Schema.Boolean),
   providers: Schema.optionalKey(ManagedProviderLimits),
   updates: Schema.optionalKey(ManagedUpdatesPolicy),
 });
@@ -102,6 +104,7 @@ export const ManagedPolicySummaryLimits = Schema.Struct({
   worktreeLayoutCommands: Schema.optionalKey(Schema.Boolean),
   linkedEnvironments: Schema.optionalKey(Schema.Boolean),
   mcpGateway: Schema.optionalKey(Schema.Boolean),
+  containerEditors: Schema.optionalKey(Schema.Boolean),
   providers: Schema.optionalKey(
     Schema.Struct({
       /** Absent means every driver is allowed. */
@@ -243,6 +246,7 @@ const CAPABILITY_LABELS = {
   worktreeLayoutCommands: "project worktree layout commands",
   linkedEnvironments: "linked environments",
   mcpGateway: "the MCP gateway",
+  containerEditors: "opening containers in an editor",
 } as const;
 
 /** Why a capability is unavailable on an environment with `summary`, or undefined when allowed. */

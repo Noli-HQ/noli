@@ -1,9 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import type { ManagedPolicyLimits } from "@noli/contracts/managedPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Sink from "effect/Sink";
@@ -16,7 +18,12 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as MeshHelper from "./MeshHelper.ts";
-import { parseHelperVersion, reportsForwardedMark, reportsSshStdio } from "./MeshHelper.ts";
+import {
+  parseHelperVersion,
+  reportsContainerSsh,
+  reportsForwardedMark,
+  reportsSshStdio,
+} from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";
 
 describe("parseHelperVersion", () => {
@@ -76,24 +83,40 @@ describe("reportsSshStdio", () => {
   });
 });
 
+describe("reportsContainerSsh", () => {
+  it.each([
+    ["noli-mesh 0.2.7\n", true],
+    ["noli-mesh 0.2.7-nightly.20270101.7", true],
+    ["noli-mesh 0.3.0", true],
+    ["noli-mesh 0.2.6", false],
+    // A source build is never stamped.
+    ["noli-mesh 0.1.0", false],
+    ["", false],
+  ])("%j → %s", (output, expected) => {
+    expect(reportsContainerSsh(output)).toBe(expected);
+  });
+});
+
 /** Runs `use` over a helper that writes `stderr` and exits as soon as it is started. */
 const withHelperThatWrites = <A>(
   stderr: string,
   use: (helper: {
-    /** One entry per start. */
-    readonly starts: Queue.Queue<void>;
+    /** The arguments of each start. */
+    readonly starts: Queue.Queue<ReadonlyArray<string>>;
     /** One entry per run the supervisor has finished with. */
     readonly ended: Queue.Queue<void>;
     readonly reason: Effect.Effect<string | null>;
     readonly version: Effect.Effect<string | null>;
+    readonly local: MeshHelper.MeshLocalHelper["Service"];
   }) => Effect.Effect<A>,
   options?: {
     readonly versionStdout?: string;
     readonly holdExit?: Deferred.Deferred<void>;
+    readonly limits?: ManagedPolicyLimits;
   },
 ) =>
   Effect.gen(function* () {
-    const starts = yield* Queue.unbounded<void>();
+    const starts = yield* Queue.unbounded<ReadonlyArray<string>>();
     const ended = yield* Queue.unbounded<void>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
@@ -101,7 +124,7 @@ const withHelperThatWrites = <A>(
         const serves = args[0] === "serve";
         const probesVersion = args[0] === "--version";
         if (serves) {
-          yield* Queue.offer(starts, undefined);
+          yield* Queue.offer(starts, args);
           yield* Effect.addFinalizer(() => Queue.offer(ended, undefined));
         }
         const exitCode =
@@ -134,17 +157,20 @@ const withHelperThatWrites = <A>(
     return yield* Effect.gen(function* () {
       const stopped = yield* MeshHelper.MeshHelperStopped;
       const version = yield* MeshHelper.MeshHelperVersion;
+      const local = yield* MeshHelper.MeshLocalHelper;
       return yield* use({
         starts,
         ended,
         reason: Ref.get(stopped),
         version: SubscriptionRef.get(version),
+        local,
       });
     }).pipe(
       Effect.provide(
         MeshHelper.layer.pipe(
           Layer.provideMerge(MeshHelper.layerStopped),
           Layer.provideMerge(MeshHelper.layerVersion),
+          Layer.provideMerge(MeshHelper.layerLocal),
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(HostProcess.Environment, { NOLI_MESH_BINARY: process.execPath }),
@@ -158,7 +184,11 @@ const withHelperThatWrites = <A>(
                 getEnvironmentId: Effect.die("unused"),
                 getDescriptor: Effect.succeed({ label: "box" } as never),
               }),
-              ManagedPolicy.layerTest(),
+              ManagedPolicy.layerTest(
+                options?.limits === undefined
+                  ? undefined
+                  : { schemaVersion: 1, organization: "Example Corp", limits: options.limits },
+              ),
               ServerConfig.layerTest(process.cwd(), { prefix: "noli-mesh-helper-" }),
             ).pipe(Layer.provideMerge(NodeServices.layer)),
           ),
@@ -222,4 +252,93 @@ describe("a helper that stops", () => {
       );
     }),
   );
+});
+
+describe("a helper where policy allows no remote clients", () => {
+  const limits = { clients: ["desktop"] } as const;
+  const M4_HELPER = "noli-mesh 0.2.7\n";
+
+  it.effect("starts only once a container editor needs one, with no way in from a network", () =>
+    Effect.gen(function* () {
+      const holdExit = yield* Deferred.make<void>();
+      yield* withHelperThatWrites(
+        "",
+        ({ starts, ended, local }) =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust("1 minute");
+            expect(yield* Queue.size(starts)).toBe(0);
+
+            yield* local.request;
+            expect(yield* Queue.take(starts)).toEqual([
+              "serve",
+              "--state-dir",
+              "/state/mesh",
+              "--control",
+              "/state/mesh.sock",
+              "--local-only",
+              "--container-broker",
+              "/state/broker-mesh.sock",
+              "--name",
+              "box",
+              "--owner-stdin",
+            ]);
+            const running = yield* SubscriptionRef.changes(local.state).pipe(
+              Stream.filter((state) => state.mode !== null),
+              Stream.runHead,
+            );
+            expect(running).toEqual(
+              Option.some({ mode: "local_only", epoch: 1, unavailable: null }),
+            );
+            // Every connection went with it; whoever counts on them reads it here.
+            yield* Deferred.succeed(holdExit, undefined);
+            yield* Queue.take(ended);
+            expect((yield* SubscriptionRef.get(local.state)).mode).toBeNull();
+          }),
+        { versionStdout: M4_HELPER, holdExit, limits },
+      );
+    }).pipe(Effect.provideService(MeshHelper.MeshHelperContainerBroker, "/state/broker-mesh.sock")),
+  );
+
+  it.effect.each([
+    [
+      "policy forbids container editors",
+      { ...limits, containerEditors: false },
+      M4_HELPER,
+      "Example Corp's policy does not allow opening containers in an editor.",
+    ],
+    // Its only mode is the one with a network.
+    ["the helper is older", limits, "noli-mesh 0.2.6\n", "too old"],
+  ] as const)("starts none when %s, and says so", ([, limited, versionStdout, reason]) =>
+    withHelperThatWrites(
+      "",
+      ({ starts, local }) =>
+        Effect.gen(function* () {
+          yield* local.request;
+          const state = yield* SubscriptionRef.changes(local.state).pipe(
+            Stream.filter((current) => current.unavailable !== null),
+            Stream.runHead,
+            Effect.flatMap(Effect.fromOption),
+            Effect.orDie,
+          );
+          expect(state.unavailable).toContain(reason);
+          yield* TestClock.adjust("1 minute");
+          expect(yield* Queue.size(starts)).toBe(0);
+        }),
+      { versionStdout, limits: limited },
+    ),
+  );
+});
+
+describe("helperServeArgs", () => {
+  it("tells a helper with a network where to hand in streams", () => {
+    const args = MeshHelper.helperServeArgs({
+      mode: "remote",
+      paths: { stateDir: "/s", controlPath: "/c.sock", ingressPath: "/i.sock" },
+      name: "box",
+      containerBroker: undefined,
+    });
+    expect(args).toContain("--ingress");
+    expect(args).not.toContain("--local-only");
+    expect(args).not.toContain("--container-broker");
+  });
 });

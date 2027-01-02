@@ -109,13 +109,15 @@ function tarOf(entries: ReadonlyArray<readonly [string, Buffer | null]>): Buffer
   return Buffer.concat(parts);
 }
 
+const helperImageLayer = () => tarOf([]);
+
 /**
  * The helper's image as a `docker save` tar: one empty layer and a config with no volumes, no
  * command and no tag. The bytes depend only on the platform, so every environment on a daemon
  * loads the same image.
  */
 export function dockerHelperImageTar(architecture: "arm64" | "amd64" | null): Buffer {
-  const layer = tarOf([]);
+  const layer = helperImageLayer();
   const layerSha = sha256(layer);
   const config = Buffer.from(
     JSON.stringify({
@@ -145,6 +147,53 @@ export function dockerHelperImageTar(architecture: "arm64" | "amd64" | null): Bu
 export function dockerLoadedImageId(body: string): string | null {
   return /Loaded image ID: (sha256:[0-9a-f]{64})/.exec(body)?.[1] ?? null;
 }
+
+/**
+ * The ID in Podman's answer, which lists what it loaded by name: `Loaded image: sha256:…` for an
+ * image with no tag. Null when it names a tag or more than one image, which the helper never is.
+ */
+export function podmanLoadedImageId(body: string): string | null {
+  let stream: string;
+  try {
+    stream = text(record(JSON.parse(body)).stream);
+  } catch {
+    return null;
+  }
+  const id = /^Loaded image: (?:sha256:)?([0-9a-f]{64})$/.exec(stream.trim())?.[1];
+  return id === undefined ? null : `sha256:${id}`;
+}
+
+/**
+ * Loads the helper's image and answers its ID, null when the engine did not. Podman's answer is
+ * only a name, so there the image it names is read back and has to be the one that was sent.
+ */
+export const loadDockerHelperImage = Effect.fn("DockerVolumeFiles.loadHelperImage")(function* (
+  docker: Pick<DockerEngine.DockerConnection, "info" | "call" | "send">,
+) {
+  const architecture = dockerHelperArchitecture(docker.info.architecture);
+  const answer = yield* docker.call("loadHelperImage", "POST", "/images/load?quiet=1", {
+    bytes: dockerHelperImageTar(architecture),
+    contentType: "application/x-tar",
+  });
+  const { status } = answer;
+  if (status >= 300) return { status, id: null };
+  const body = answer.bytes.toString("utf8");
+  if (docker.info.family !== "podman") return { status, id: dockerLoadedImageId(body) };
+  const id = podmanLoadedImageId(body);
+  if (id === null) return { status, id };
+  const inspected = yield* docker.send("inspectHelperImage", "GET", `/images/${id}/json`);
+  const image = record(inspected.body);
+  const layers = record(image.RootFS).Layers;
+  const sent =
+    inspected.status === 200 &&
+    text(image.Id).replace(/^sha256:/, "") === id.slice("sha256:".length) &&
+    text(image.Os) === "linux" &&
+    (architecture === null || text(image.Architecture) === architecture) &&
+    Array.isArray(layers) &&
+    layers.length === 1 &&
+    layers[0] === `sha256:${sha256(helperImageLayer())}`;
+  return { status, id: sent ? id : null };
+});
 
 const MODE_DIR = 2 ** 31;
 const MODE_SYMLINK = 2 ** 27;
@@ -841,15 +890,9 @@ const make = Effect.gen(function* () {
   });
 
   const loadImage = Effect.fnUntraced(function* (docker: DockerEngine.DockerConnection) {
-    const answer = yield* docker.call("load helper image", "POST", "/images/load?quiet=1", {
-      bytes: dockerHelperImageTar(dockerHelperArchitecture(docker.info.architecture)),
-      contentType: "application/x-tar",
-    });
-    const id = answer.status === 200 ? dockerLoadedImageId(answer.bytes.toString("utf8")) : null;
+    const { id, status } = yield* loadDockerHelperImage(docker);
     if (id === null) {
-      yield* Effect.logWarning("Docker did not load the volume helper image.", {
-        status: answer.status,
-      });
+      yield* Effect.logWarning("Docker did not load the volume helper image.", { status });
       return yield* refused("Noli: Docker could not load the empty image volume files need.");
     }
     yield* resources

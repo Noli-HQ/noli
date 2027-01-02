@@ -7,6 +7,7 @@ import { compareSemverVersions } from "@noli/shared/semver";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -16,6 +17,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
+import type * as MeshControl from "./MeshControl.ts";
 import * as MeshPaths from "./MeshPaths.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -31,6 +33,13 @@ const VERSION_TIMEOUT = "5 seconds";
  */
 const FORWARDED_MARK_SINCE = "0.2.0-rc.8";
 const SSH_STDIO_SINCE = "0.2.3";
+/**
+ * The first helper with `serve --local-only`, `ssh-stdio --container` and `ssh_container_dial`. The
+ * lowest pre-release of the version after 0.2.6, the last without them, so its own candidates count.
+ */
+const CONTAINER_SSH_SINCE = "0.2.7-0";
+const CONTAINER_SSH_OUTDATED =
+  "Noli's Mesh helper is too old to open containers in an editor. Update Noli, then try again.";
 
 const PRERELEASE_IDENTIFIER = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
 // SemVer 2.0.0 exactly: the shared parser would also accept `0.2` or `0.2.0-` as a release.
@@ -57,6 +66,12 @@ export const reportsForwardedMark = (versionOutput: string): boolean => {
 export const reportsSshStdio = (versionOutput: string): boolean => {
   const version = parseHelperVersion(versionOutput);
   return version !== null && compareSemverVersions(version, SSH_STDIO_SINCE) >= 0;
+};
+
+/** Whether `<helper> --version` names a helper that reaches containers, by itself or for others. */
+export const reportsContainerSsh = (versionOutput: string): boolean => {
+  const version = parseHelperVersion(versionOutput);
+  return version !== null && compareSemverVersions(version, CONTAINER_SSH_SINCE) >= 0;
 };
 
 // Mesh Core's `errElevated`, told apart by its opening words.
@@ -100,6 +115,91 @@ export const layerVersion = Layer.effect(
   MeshHelperVersion,
   SubscriptionRef.make<string | null>(null),
 );
+
+/**
+ * `local_only`: the helper serves this machine's own containers to this machine, with no network,
+ * discovery, pairing or remote listener. It is all that runs where policy allows no remote clients.
+ */
+export type MeshHelperMode = "remote" | "local_only";
+
+export interface MeshLocalHelperState {
+  /** Null while no helper runs. */
+  readonly mode: MeshHelperMode | null;
+  /** Counts the helpers started. Each begins with no container grants and no connections. */
+  readonly epoch: number;
+  /** Why an editor can't open a container through the helper here, for the user. */
+  readonly unavailable: string | null;
+}
+
+/**
+ * The helper as container editors need it. Kept apart from `MeshHelper`, which starts after the
+ * services that read it.
+ */
+export class MeshLocalHelper extends Context.Service<
+  MeshLocalHelper,
+  {
+    readonly state: SubscriptionRef.SubscriptionRef<MeshLocalHelperState>;
+    /**
+     * Asks for a helper that serves local containers and returns at once. Where Mesh runs anyway
+     * it changes nothing; where policy keeps Mesh off, no helper runs until the first request.
+     */
+    readonly request: Effect.Effect<void>;
+    /** Resolves once someone asked. */
+    readonly requested: Effect.Effect<void>;
+  }
+>()("noli/mesh/MeshHelper/MeshLocalHelper") {}
+
+export const layerLocal = Layer.effect(
+  MeshLocalHelper,
+  Effect.gen(function* () {
+    const requested = yield* Latch.make(false);
+    return MeshLocalHelper.of({
+      state: yield* SubscriptionRef.make<MeshLocalHelperState>({
+        mode: null,
+        epoch: 0,
+        unavailable: null,
+      }),
+      request: Effect.asVoid(requested.open),
+      requested: requested.await,
+    });
+  }),
+);
+
+/**
+ * The container broker's restricted endpoint, which the helper runs editor sessions through. Unset
+ * until this server runs a broker that has one.
+ */
+export const MeshHelperContainerBroker = Context.Reference<string | undefined>(
+  "noli/mesh/MeshHelper/MeshHelperContainerBroker",
+  { defaultValue: () => undefined },
+);
+
+/** This machine's own instance id and SSH host key. The helper serves both with its network off. */
+export const localSshIdentity = Effect.fn("MeshHelper.localSshIdentity")(function* (
+  control: Pick<MeshControl.MeshControl["Service"], "status" | "sshInfo">,
+) {
+  const { instance_id: instanceId } = yield* control.status;
+  return { instanceId, hostKey: yield* control.sshInfo(instanceId) };
+});
+
+/** What the helper is started with. A local-only one is never told of an ingress to hand streams to. */
+export const helperServeArgs = (input: {
+  readonly mode: MeshHelperMode;
+  readonly paths: MeshPaths.MeshPaths["Service"];
+  readonly name: string;
+  readonly containerBroker: string | undefined;
+}): ReadonlyArray<string> => [
+  "serve",
+  "--state-dir",
+  input.paths.stateDir,
+  "--control",
+  input.paths.controlPath,
+  ...(input.mode === "local_only" ? ["--local-only"] : ["--ingress", input.paths.ingressPath]),
+  ...(input.containerBroker === undefined ? [] : ["--container-broker", input.containerBroker]),
+  "--name",
+  input.name,
+  "--owner-stdin",
+];
 
 export class MeshHelper extends Context.Service<
   MeshHelper,
@@ -201,24 +301,31 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
   const paths = yield* MeshPaths.MeshPaths;
   const stopped = yield* MeshHelperStopped;
   const version = yield* MeshHelperVersion;
+  const local = yield* MeshLocalHelper;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const editorsUnavailable = (unavailable: string) =>
+    SubscriptionRef.update(local.state, (state) => ({ ...state, unavailable }));
   const binary = yield* resolveHelperBinary();
   if (binary === undefined) {
+    yield* editorsUnavailable("The Noli Mesh helper is not packaged with this build.");
     yield* Effect.logWarning(
       "The Noli Mesh helper is not packaged with this build. Other machines are unreachable; local work is unaffected.",
     );
     return;
   }
+  const policy = (yield* ManagedPolicy.ManagedPolicy).summary;
+  const editorDenial = managedCapabilityDenial(policy, "containerEditors");
+  if (editorDenial !== undefined) yield* editorsUnavailable(editorDenial);
   // Mesh is the only way in from another machine, so the administrator's "no remote clients"
-  // is honoured by never starting it.
-  const denial = managedCapabilityDenial(
-    (yield* ManagedPolicy.ManagedPolicy).summary,
-    "remoteClients",
-  );
+  // is honoured by never starting one that has a network.
+  const denial = managedCapabilityDenial(policy, "remoteClients");
+  const mode: MeshHelperMode = denial === undefined ? "remote" : "local_only";
   if (denial !== undefined) {
     yield* Effect.logInfo("Noli Mesh stays off", { reason: denial });
-    return;
+    if (editorDenial !== undefined) return;
+    yield* local.requested;
   }
+  const broker = yield* MeshHelperContainerBroker;
   const environment = { ...(yield* HostProcess.Environment) };
   for (const key of TAILSCALE_ENVIRONMENT) delete environment[key];
   // Other devices see this environment under the name it already goes by in this app.
@@ -230,6 +337,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     Effect.map((output) => ({
       coreVersion: output === null ? null : parseHelperVersion(output),
       honoursForwardedMark: output !== null && reportsForwardedMark(output),
+      servesContainers: output !== null && reportsContainerSsh(output),
     })),
   );
 
@@ -237,21 +345,21 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     const info = yield* probeHelperInfo;
     // Publish the probed version before spawning so the first helper status frame already sees it.
     yield* SubscriptionRef.set(version, info.coreVersion);
+    const unavailable = editorDenial ?? (info.servesContainers ? null : CONTAINER_SSH_OUTDATED);
+    // An older helper has no local-only mode, and its only other one is what policy forbids.
+    if (mode === "local_only" && !info.servesContainers) {
+      yield* editorsUnavailable(CONTAINER_SSH_OUTDATED);
+      return true;
+    }
     const child = yield* spawner.spawn(
       ChildProcess.make(
         binary,
-        [
-          "serve",
-          "--state-dir",
-          paths.stateDir,
-          "--control",
-          paths.controlPath,
-          "--ingress",
-          paths.ingressPath,
-          "--name",
+        helperServeArgs({
+          mode,
+          paths,
           name,
-          "--owner-stdin",
-        ],
+          containerBroker: unavailable === null ? broker : undefined,
+        }),
         {
           detached: false,
           shell: false,
@@ -263,8 +371,14 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
       ),
     );
     yield* Ref.set(forwardedMark, info.honoursForwardedMark);
+    yield* SubscriptionRef.update(local.state, ({ epoch }) => ({
+      mode,
+      epoch: epoch + 1,
+      unavailable,
+    }));
     yield* Effect.logInfo("Noli Mesh helper started", {
       pid: Number(child.pid),
+      mode,
       coreVersion: info.coreVersion,
       honoursForwardedMark: info.honoursForwardedMark,
     });
@@ -273,6 +387,7 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     const reason = helperStopReason(stderr);
     yield* Ref.set(stopped, reason?.text ?? null);
     const permanent = reason?.permanent === true;
+    if (permanent) yield* editorsUnavailable(reason.text);
     yield* Effect.logWarning(
       permanent ? "Noli Mesh stays off" : "Noli Mesh helper exited; restarting",
       { exitCode: Number(exitCode), stderr: stderr.slice(-STDERR_TAIL_BYTES).trim() },
@@ -280,7 +395,10 @@ const supervise = Effect.fnUntraced(function* (forwardedMark: Ref.Ref<boolean>) 
     return permanent;
   }).pipe(
     Effect.ensuring(
-      Ref.set(forwardedMark, false).pipe(Effect.andThen(SubscriptionRef.set(version, null))),
+      Ref.set(forwardedMark, false).pipe(
+        Effect.andThen(SubscriptionRef.set(version, null)),
+        Effect.andThen(SubscriptionRef.update(local.state, (state) => ({ ...state, mode: null }))),
+      ),
     ),
     Effect.scoped,
     Effect.catch((cause) =>

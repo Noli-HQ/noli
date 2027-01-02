@@ -24,6 +24,7 @@ import { makeOwnerOnly, WindowsTool } from "@noli/shared/ownerOnlyDirectory";
 import * as MeshControl from "./MeshControl.ts";
 import * as MeshHelper from "./MeshHelper.ts";
 import * as MeshPaths from "./MeshPaths.ts";
+import { isContainerThreadSlug } from "./containerSshDial.ts";
 import { sshProxyArgs, sshStdioArgs } from "./sshProxy.ts";
 
 /** Starts the block this app keeps first in `~/.ssh/config`. */
@@ -34,6 +35,11 @@ const PIN_LINE = /^noli-([0-9a-f]{64}) (ssh-ed25519 [A-Za-z0-9+/]+=*)$/;
 // The alias chosen when the key was first pinned; `off` while the server refuses this device SSH.
 const ALIAS_LINE = /^# noli-alias ([0-9a-f]{64}) (noli-[a-z0-9-]+)( off)?$/;
 const HOST_LINE = /^Host (\S+)$/gm;
+// Marks a pin only containers use, so it is never taken for a paired machine's and given an alias.
+const CONTAINER_PIN_LINE = /^# noli-container-pin ([0-9a-f]{64})$/;
+/** `<whose machine> <instance id> <thread slug> <alias> <host key>` in `container_aliases`. */
+const CONTAINER_LINE =
+  /^(self|paired) ([0-9a-f]{64}) ([0-9a-f]{24}) (noli-container-[a-z0-9-]+) (ssh-ed25519 [A-Za-z0-9+/]+=*)$/;
 // SSH string "ssh-ed25519" then the length of exactly one 32-byte public key.
 const ED25519_BLOB_PREFIX = Buffer.from("\0\0\0\x0bssh-ed25519\0\0\0\x20", "latin1");
 const CONTROL_CHARACTER = /[\0-\x1f\x7f]/;
@@ -61,28 +67,56 @@ const isEd25519HostKey = (key: string) => {
   );
 };
 
+type NamedMachine = { readonly instanceId: string; readonly name: string };
+
+/** A machine's name in lowercase letters, digits and dashes. */
+const machineSlug = (machine: NamedMachine) =>
+  machine.name
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40) || machine.instanceId.slice(0, 12);
+
+const firstFree = (candidates: ReadonlyArray<string>, taken: ReadonlySet<string>) =>
+  candidates.find((candidate) => !taken.has(candidate)) ?? candidates.at(-1)!;
+
 /**
- * `noli-<name>` from the server's name in lowercase letters, digits and dashes, unless another
- * alias has it: then with the start of the instance id, and last with this home's key.
+ * `noli-<name>`, unless another alias has it: then with the start of the instance id, and last with
+ * this home's key. `noli-container-…` belongs to containers, so a machine named that way is
+ * `noli-machine-container-…`; one that was given the name by an earlier build keeps it.
  */
 export const chooseMeshSshHost = (
-  server: { readonly instanceId: string; readonly name: string },
+  server: NamedMachine,
   taken: ReadonlySet<string>,
   homeKey: string,
 ) => {
-  const slug =
-    server.name
-      .normalize("NFKD")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 40) || server.instanceId.slice(0, 12);
-  const candidates = [
-    `noli-${slug}`,
-    `noli-${slug}-${server.instanceId.slice(0, 8)}`,
-    `noli-${slug}-${server.instanceId.slice(0, 8)}-${homeKey.slice(0, 6)}`,
-  ];
-  return candidates.find((candidate) => !taken.has(candidate)) ?? candidates.at(-1)!;
+  const name = machineSlug(server);
+  const slug = /^container(?:-|$)/.test(name) ? `machine-${name}` : name;
+  const id = server.instanceId.slice(0, 8);
+  return firstFree(
+    [`noli-${slug}`, `noli-${slug}-${id}`, `noli-${slug}-${id}-${homeKey.slice(0, 6)}`],
+    taken,
+  );
+};
+
+/** `noli-container-<machine>-<thread slug>`, set apart from an alias that has it the same way. */
+export const chooseContainerSshHost = (
+  machine: NamedMachine,
+  threadSlug: string,
+  taken: ReadonlySet<string>,
+  homeKey: string,
+) => {
+  const slug = machineSlug(machine);
+  const id = machine.instanceId.slice(0, 8);
+  return firstFree(
+    [
+      `noli-container-${slug}-${threadSlug}`,
+      `noli-container-${slug}-${id}-${threadSlug}`,
+      `noli-container-${slug}-${id}-${homeKey.slice(0, 6)}-${threadSlug}`,
+    ],
+    taken,
+  );
 };
 
 // OpenSSH expands `%` tokens in ProxyCommand before the shell sees it, so a literal one doubles.
@@ -157,11 +191,50 @@ interface Entry {
 }
 type Pins = Map<string, Entry>;
 
+/** One thread's container an editor may open, on this machine (`self`) or a paired one. */
+interface ContainerEntry {
+  readonly self: boolean;
+  readonly instanceId: string;
+  readonly threadSlug: string;
+  readonly host: string;
+  /** Its machine's SSH host key: every container there is reached through that machine. */
+  readonly key: string;
+}
+type Containers = ReadonlyArray<ContainerEntry>;
+interface Stored {
+  readonly pins: Pins;
+  readonly containers: Containers;
+}
+
+const parseContainers = (text: string): Containers =>
+  text.split("\n").flatMap((line) => {
+    const match = CONTAINER_LINE.exec(line.trim());
+    return match === null
+      ? []
+      : [
+          {
+            self: match[1] === "self",
+            instanceId: match[2]!,
+            threadSlug: match[3]!,
+            host: match[4]!,
+            key: match[5]!,
+          },
+        ];
+  });
+
+const isContainer = (
+  entry: Pick<ContainerEntry, "instanceId" | "threadSlug">,
+  other: Pick<ContainerEntry, "instanceId" | "threadSlug">,
+) => entry.instanceId === other.instanceId && entry.threadSlug === other.threadSlug;
+
 const parsePins = (text: string): Pins => {
   const aliases = new Map<string, { host: string; enabled: boolean }>();
   const keys = new Map<string, string>();
+  const containerOnly = new Set<string>();
   for (const raw of text.split("\n")) {
     const line = raw.trim();
+    const containerPin = CONTAINER_PIN_LINE.exec(line);
+    if (containerPin !== null) containerOnly.add(containerPin[1]!);
     const alias = ALIAS_LINE.exec(line);
     if (alias !== null)
       aliases.set(alias[1]!, { host: alias[2]!, enabled: alias[3] === undefined });
@@ -169,10 +242,12 @@ const parsePins = (text: string): Pins => {
     if (pin !== null) keys.set(pin[1]!, pin[2]!);
   }
   return new Map(
-    [...keys].map(([instanceId, key]) => {
-      const alias = aliases.get(instanceId);
-      return [instanceId, { host: alias?.host, key, enabled: alias?.enabled ?? true }] as const;
-    }),
+    [...keys]
+      .filter(([instanceId]) => !containerOnly.has(instanceId))
+      .map(([instanceId, key]) => {
+        const alias = aliases.get(instanceId);
+        return [instanceId, { host: alias?.host, key, enabled: alias?.enabled ?? true }] as const;
+      }),
   );
 };
 
@@ -215,6 +290,29 @@ export class MeshSsh extends Context.Service<
   }
 >()("noli/mesh/MeshSsh") {}
 
+export interface ContainerSshTarget {
+  /** The machine the container runs on; this one's own instance id for a local container. */
+  readonly instanceId: string;
+  /** `containerThreadSlug` of its thread. */
+  readonly threadSlug: string;
+}
+
+/**
+ * The aliases of containers, kept beside the machines' but stored apart: they come and go with an
+ * editor's grant, and this machine's own containers have one without any pairing.
+ */
+export class MeshContainerSsh extends Context.Service<
+  MeshContainerSsh,
+  {
+    /** The container's OpenSSH alias, written first if needed, under `aliasFor`'s consent. */
+    readonly aliasFor: (target: ContainerSshTarget) => Effect.Effect<string, MeshError>;
+    /** Drops one container's alias. Never fails. */
+    readonly drop: (target: ContainerSshTarget) => Effect.Effect<void>;
+    /** Drops every container alias but these, as after a restart. Never fails. */
+    readonly retain: (targets: ReadonlyArray<ContainerSshTarget>) => Effect.Effect<void>;
+  }
+>()("noli/mesh/MeshSsh/MeshContainerSsh") {}
+
 type PairedServer = { readonly instance_id: string; readonly name: string };
 /** `add`: the user agreed. `require`: fail without the block. `keep`: never add one. */
 type IncludeMode = "add" | "require" | "keep";
@@ -244,6 +342,7 @@ const make = Effect.gen(function* () {
   const homeDirectory = path.join(managedRoot, homeKey);
   const hostsFile = path.join(homeDirectory, "hosts.conf");
   const knownHostsFile = path.join(homeDirectory, "known_hosts");
+  const containersFile = path.join(homeDirectory, "container_aliases");
   const userConfig = path.join(sshDirectory, "config");
   const blockLines = (included: string) => [
     MESH_SSH_INCLUDE_MARKER,
@@ -383,6 +482,10 @@ const make = Effect.gen(function* () {
   });
 
   const readPins = Effect.map(readText(knownHostsFile), parsePins);
+  const readStored = Effect.all({
+    pins: readPins,
+    containers: Effect.map(readText(containersFile), parseContainers),
+  });
 
   const readConfig = Effect.gen(function* () {
     const info = yield* lstat(userConfig);
@@ -500,15 +603,13 @@ const make = Effect.gen(function* () {
     );
   });
 
+  type ProxyWords = (instanceId: string, threadSlug?: string) => ReadonlyArray<string>;
   type ProxyStrategy = {
-    readonly command: (instanceId: string) => string;
+    readonly command: (instanceId: string, threadSlug?: string) => string;
     readonly unwritable: boolean;
   };
 
-  const strategyFromWords = (
-    wordsFor: (instanceId: string) => ReadonlyArray<string>,
-    needsElectronNode: boolean,
-  ): ProxyStrategy => {
+  const strategyFromWords = (wordsFor: ProxyWords, needsElectronNode: boolean): ProxyStrategy => {
     const sample = wordsFor("0".repeat(64));
     const unwritable =
       [...sample, homeDirectory].some((value) => CONTROL_CHARACTER.test(value)) ||
@@ -516,31 +617,30 @@ const make = Effect.gen(function* () {
         ? sample.some((word) => WINDOWS_COMMAND_UNSAFE.test(word))
         : CONFIG_PATH_UNSAFE.test(managedRoot));
     const command = windows
-      ? (instanceId: string) => {
-          const base = windowsCommand(wordsFor(instanceId));
+      ? (instanceId: string, threadSlug?: string) => {
+          const base = windowsCommand(wordsFor(instanceId, threadSlug));
           return needsElectronNode
             ? `${windowsCommand([windowsSystem32Path(environment, "cmd.exe")])} /d /s /c "set ELECTRON_RUN_AS_NODE=1&& ${base}"`
             : base;
         }
-      : (instanceId: string) =>
+      : (instanceId: string, threadSlug?: string) =>
           needsElectronNode
             ? [
                 "/usr/bin/env",
                 "ELECTRON_RUN_AS_NODE=1",
-                ...wordsFor(instanceId).map(proxyArgument),
+                ...wordsFor(instanceId, threadSlug).map(proxyArgument),
               ].join(" ")
-            : wordsFor(instanceId).map(proxyArgument).join(" ");
+            : wordsFor(instanceId, threadSlug).map(proxyArgument).join(" ");
     return { command, unwritable };
   };
 
   const fallbackStrategy: ProxyStrategy = strategyFromWords(
-    (instanceId) =>
-      stableLauncher === undefined
-        ? [
-            invocation.command,
-            ...selfInvocationArgs(invocation, sshProxyArgs(paths.controlPath, instanceId)),
-          ]
-        : [stableLauncher, ...sshProxyArgs(paths.controlPath, instanceId)],
+    (instanceId, threadSlug) => {
+      const args = sshProxyArgs(paths.controlPath, instanceId, threadSlug);
+      return stableLauncher === undefined
+        ? [invocation.command, ...selfInvocationArgs(invocation, args)]
+        : [stableLauncher, ...args];
+    },
     stableLauncher === undefined && (!windows || invocation.entrypoint !== undefined),
   );
 
@@ -557,10 +657,20 @@ const make = Effect.gen(function* () {
     if (versionOutput === null || !MeshHelper.reportsSshStdio(versionOutput)) {
       return fallbackStrategy;
     }
-    return strategyFromWords(
-      (instanceId) => [candidate, ...sshStdioArgs(paths.controlPath, instanceId)],
+    const direct = strategyFromWords(
+      (instanceId, threadSlug) => [
+        candidate,
+        ...sshStdioArgs(paths.controlPath, instanceId, threadSlug),
+      ],
       false,
     );
+    if (MeshHelper.reportsContainerSsh(versionOutput)) return direct;
+    // That helper would refuse `--container`; Noli's own proxy says what has to be updated.
+    return {
+      command: (instanceId: string, threadSlug?: string) =>
+        (threadSlug === undefined ? direct : fallbackStrategy).command(instanceId, threadSlug),
+      unwritable: direct.unwritable,
+    };
   }).pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -604,13 +714,14 @@ const make = Effect.gen(function* () {
       );
 
   /**
-   * Rewrites this home's managed files from `pins`, keeping only paired servers (all of them
-   * when `servers` is undefined). A server that is no longer paired loses its alias and pin.
+   * Rewrites this home's managed files from what is stored, keeping only paired servers (all of
+   * them when `servers` is undefined). A server that is no longer paired loses its alias and pin,
+   * and its containers theirs. This machine is never in that list, so its own containers stay.
    */
   const write = Effect.fnUntraced(function* (
     strategy: ProxyStrategy,
     servers: ReadonlyArray<PairedServer> | undefined,
-    pins: Pins,
+    stored: Stored,
     include: IncludeMode,
   ) {
     if (strategy.unwritable) {
@@ -623,10 +734,13 @@ const make = Effect.gen(function* () {
       servers === undefined
         ? undefined
         : new Map(servers.map((server) => [server.instance_id, server.name] as const));
-    const kept = [...pins]
+    const containers = stored.containers
+      .filter((entry) => entry.self || (paired?.has(entry.instanceId) ?? true))
+      .toSorted((a, b) => a.host.localeCompare(b.host));
+    const kept = [...stored.pins]
       .filter(([instanceId]) => INSTANCE_ID.test(instanceId) && (paired?.has(instanceId) ?? true))
       .toSorted(([a], [b]) => a.localeCompare(b));
-    const taken = new Set(yield* otherHomesHosts);
+    const taken = new Set([...(yield* otherHomesHosts), ...containers.map((entry) => entry.host)]);
     for (const [, entry] of kept) if (entry.host !== undefined) taken.add(entry.host);
     const next: Pins = new Map();
     for (const [instanceId, entry] of kept) {
@@ -652,19 +766,48 @@ const make = Effect.gen(function* () {
             windows,
           }),
         ),
+      ...containers.map((entry) =>
+        renderHost({
+          host: entry.host,
+          instanceId: entry.instanceId,
+          proxyCommand: strategy.command(entry.instanceId, entry.threadSlug),
+          knownHostsFile: configPath(homeKey, "known_hosts"),
+          windows,
+        }),
+      ),
     ].join("\n");
-    const knownHosts = [...next]
-      .map(
+    const containerPins = new Map(
+      containers
+        .filter((entry) => !next.has(entry.instanceId))
+        .map((entry) => [entry.instanceId, entry.key] as const),
+    );
+    const knownHosts = [
+      ...[...next].map(
         ([instanceId, entry]) =>
           `# noli-alias ${instanceId} ${entry.host!}${entry.enabled ? "" : " off"}\n` +
           `noli-${instanceId} ${entry.key}\n`,
-      )
-      .join("");
+      ),
+      ...[...containerPins].map(
+        ([instanceId, key]) => `# noli-container-pin ${instanceId}\nnoli-${instanceId} ${key}\n`,
+      ),
+    ].join("");
 
     yield* ensureDirectory(homeDirectory, true);
+    // First, so a container never has an alias this home would not know to drop.
+    if (containers.length > 0 || (yield* readText(containersFile)) !== "") {
+      yield* writeManaged(
+        containersFile,
+        containers
+          .map(
+            (entry) =>
+              `${entry.self ? "self" : "paired"} ${entry.instanceId} ${entry.threadSlug} ${entry.host} ${entry.key}\n`,
+          )
+          .join(""),
+      );
+    }
     yield* writeManaged(knownHostsFile, knownHosts);
     yield* writeManaged(hostsFile, hosts);
-    return next;
+    return { pins: next, containers };
   });
 
   const pairedServers = control.status.pipe(
@@ -745,19 +888,21 @@ const make = Effect.gen(function* () {
         Effect.tapError((error) =>
           refusesSsh(error)
             ? locked(
-                Effect.flatMap(readPins, (pins) =>
-                  disable(pins, instanceId) ? write(strategy, servers, pins, "keep") : Effect.void,
+                Effect.flatMap(readStored, (stored) =>
+                  disable(stored.pins, instanceId)
+                    ? write(strategy, servers, stored, "keep")
+                    : Effect.void,
                 ),
               ).pipe(Effect.ignore)
             : Effect.void,
         ),
         Effect.mapError(MeshControl.toMeshError),
       );
-      const pins = yield* locked(
+      const { pins } = yield* locked(
         Effect.gen(function* () {
-          const pins = new Map(yield* readPins);
-          yield* pinFresh(pins, instanceId, hostKey);
-          return yield* write(strategy, servers, pins, "require");
+          const stored = yield* readStored;
+          yield* pinFresh(stored.pins, instanceId, hostKey);
+          return yield* write(strategy, servers, stored, "require");
         }),
       );
       return pins.get(instanceId)!.host!;
@@ -778,7 +923,8 @@ const make = Effect.gen(function* () {
     );
     yield* locked(
       Effect.gen(function* () {
-        const pins = new Map(yield* readPins);
+        const stored = yield* readStored;
+        const { pins } = stored;
         for (const [instanceId, result] of served) {
           if (result._tag === "Success") {
             // One server's changed key must not keep the others unreachable; opening it says so.
@@ -791,7 +937,7 @@ const make = Effect.gen(function* () {
           // An offline server keeps the alias it had, or gets none.
           else if (refusesSsh(result.failure)) disable(pins, instanceId);
         }
-        yield* write(strategy, servers, pins, "add");
+        yield* write(strategy, servers, stored, "add");
       }),
     );
     return yield* status;
@@ -803,7 +949,7 @@ const make = Effect.gen(function* () {
     // Nothing to remove when no alias was ever written.
     if (!(yield* written)) return;
     const [servers, strategy] = yield* Effect.all([pairedServers, resolveProxyStrategy]);
-    yield* locked(Effect.flatMap(readPins, (pins) => write(strategy, servers, pins, "keep")));
+    yield* locked(Effect.flatMap(readStored, (stored) => write(strategy, servers, stored, "keep")));
   }).pipe(
     Effect.catch((cause) => Effect.logWarning("Could not remove a Mesh SSH alias", { cause })),
     Effect.withSpan("MeshSsh.prune"),
@@ -812,13 +958,116 @@ const make = Effect.gen(function* () {
   const rewrite: MeshSsh["Service"]["rewrite"] = Effect.gen(function* () {
     if (!(yield* written)) return;
     const strategy = yield* resolveProxyStrategy;
-    yield* locked(Effect.flatMap(readPins, (pins) => write(strategy, undefined, pins, "keep")));
+    yield* locked(
+      Effect.flatMap(readStored, (stored) => write(strategy, undefined, stored, "keep")),
+    );
   }).pipe(
     Effect.catch((cause) => Effect.logWarning("Could not rewrite the Mesh SSH aliases", { cause })),
     Effect.withSpan("MeshSsh.rewrite"),
   );
 
-  return MeshSsh.of({ status, refresh, aliasFor, prune, rewrite });
+  const containerAliasFor: MeshContainerSsh["Service"]["aliasFor"] = Effect.fn(
+    "MeshContainerSsh.aliasFor",
+  )(function* ({ instanceId, threadSlug }) {
+    if (!isContainerThreadSlug(threadSlug)) {
+      return yield* rejected("That is not a container's SSH name.");
+    }
+    const helper = yield* control.status.pipe(Effect.mapError(MeshControl.toMeshError));
+    const self = helper.instance_id === instanceId;
+    const machine = self
+      ? helper
+      : helper.servers.find((server) => server.instance_id === instanceId);
+    if (machine === undefined) {
+      return yield* rejected("This machine is not paired with that machine.");
+    }
+    const { state } = yield* readConfig.pipe(Effect.mapError(storageError));
+    if (state === "absent" || state === "moved" || state === "linked") {
+      return yield* configRefusal(state);
+    }
+    const strategy = yield* resolveProxyStrategy;
+    const key = yield* control.sshInfo(instanceId).pipe(Effect.mapError(MeshControl.toMeshError));
+    const { containers } = yield* locked(
+      Effect.gen(function* () {
+        const stored = yield* readStored;
+        const pinned =
+          stored.pins.get(instanceId)?.key ??
+          stored.containers.find((entry) => entry.instanceId === instanceId)?.key;
+        if (!isEd25519HostKey(key)) {
+          return yield* rejected("That machine served an SSH host key Noli cannot pin.");
+        }
+        if (pinned !== undefined && pinned !== key) {
+          return yield* rejected(
+            "That machine's SSH host key changed. Forget the machine and pair with it again.",
+          );
+        }
+        const known = stored.containers.find((entry) =>
+          isContainer(entry, { instanceId, threadSlug }),
+        );
+        const taken = new Set([
+          ...(yield* otherHomesHosts),
+          ...[...stored.pins.values()].flatMap((entry) => entry.host ?? []),
+          ...stored.containers.map((entry) => entry.host),
+        ]);
+        const entry: ContainerEntry = known ?? {
+          self,
+          instanceId,
+          threadSlug,
+          host: chooseContainerSshHost(
+            { instanceId, name: machine.name },
+            threadSlug,
+            taken,
+            homeKey,
+          ),
+          key,
+        };
+        return yield* write(
+          strategy,
+          helper.servers,
+          {
+            pins: stored.pins,
+            containers: known === undefined ? [...stored.containers, entry] : stored.containers,
+          },
+          "require",
+        );
+      }),
+    );
+    return containers.find((entry) => isContainer(entry, { instanceId, threadSlug }))!.host;
+  });
+
+  /** Keeps the container aliases `keep` accepts. Needs no helper, and writes only a change. */
+  const filterContainers = Effect.fnUntraced(
+    function* (keep: (entry: ContainerEntry) => boolean) {
+      const before = yield* readText(containersFile);
+      if (parseContainers(before).every(keep)) return;
+      const strategy = yield* resolveProxyStrategy;
+      yield* locked(
+        Effect.flatMap(readStored, (stored) =>
+          write(
+            strategy,
+            undefined,
+            { ...stored, containers: stored.containers.filter(keep) },
+            "keep",
+          ),
+        ),
+      );
+    },
+    Effect.catch((cause) => Effect.logWarning("Could not remove a container SSH alias", { cause })),
+  );
+
+  return Context.make(MeshSsh, MeshSsh.of({ status, refresh, aliasFor, prune, rewrite })).pipe(
+    Context.add(
+      MeshContainerSsh,
+      MeshContainerSsh.of({
+        aliasFor: containerAliasFor,
+        drop: Effect.fn("MeshContainerSsh.drop")((target) =>
+          filterContainers((entry) => !isContainer(entry, target)),
+        ),
+        retain: Effect.fn("MeshContainerSsh.retain")((targets) =>
+          filterContainers((entry) => targets.some((target) => isContainer(entry, target))),
+        ),
+      }),
+    ),
+  );
 });
 
-export const layer = Layer.effect(MeshSsh, make);
+export const layer = Layer.effectContext(make);

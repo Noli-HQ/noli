@@ -512,6 +512,28 @@ export function dockerNetworkModeTarget(
 }
 
 /**
+ * What a bind's options do to the files it shares, besides sharing them: `z` and `Z` relabel the
+ * whole folder for SELinux, and Podman's `U` gives it to the container's user. The same source can
+ * be bound twice, so the options are collected by source.
+ */
+function dockerBindChanges(
+  body: unknown,
+): ReadonlyMap<string, { readonly relabels: boolean; readonly chowns: boolean }> {
+  const changes = new Map<string, { relabels: boolean; chowns: boolean }>();
+  for (const bind of strings(record(record(body).HostConfig).Binds)) {
+    const [source = "", , ...rest] = bind.split(":");
+    if (!source.startsWith("/") || rest.length === 0) continue;
+    const options = rest.join(":").split(",");
+    const seen = changes.get(source) ?? { relabels: false, chowns: false };
+    changes.set(source, {
+      relabels: seen.relabels || options.includes("z") || options.includes("Z"),
+      chowns: seen.chowns || options.includes("U"),
+    });
+  }
+  return changes;
+}
+
+/**
  * On a Windows host an entry that can't be read one way only is a bind source as a whole, which
  * the rules then refuse, as is a mount type they don't know.
  */
@@ -716,10 +738,15 @@ function bindTarget(
   return { kind: "path", resolved };
 }
 
-/** Checks bind sources: engine sockets never, the thread's socket always, else the roots. */
+/**
+ * Checks bind sources: engine sockets never, the thread's socket always, else the roots. A bind
+ * that would change who owns its files is asked about wherever they are; one that would relabel
+ * them says so when it is asked about, since compose files carry `:z` for engines without SELinux.
+ */
 function bindFindings(
   sources: ReadonlyArray<string>,
   context: DockerPolicyContext,
+  changes: ReturnType<typeof dockerBindChanges>,
 ): {
   readonly findings: ReadonlyArray<DockerPolicyFinding>;
   readonly roots: ReadonlyArray<string>;
@@ -753,13 +780,35 @@ function bindFindings(
       continue;
     }
     if (context.ownSocketPath !== "" && resolved === context.ownSocketPath) continue;
+    const change = changes.get(source);
     const root = context.allowedRoots.find((candidate) => isWithin(candidate, resolved));
     if (root !== undefined) {
       roots.push(root);
+      if (change?.chowns === true) {
+        findings.push(
+          finding(
+            context.rules,
+            "bindMounts",
+            `mount ${source} and give its files to the container's user`,
+            source,
+          ),
+        );
+      }
       continue;
     }
+    const effect =
+      change?.chowns === true
+        ? " and give its files to the container's user"
+        : change?.relabels === true
+          ? " and relabel its files for SELinux"
+          : "";
     const item = {
-      ...finding(context.rules, "bindMounts", `mount ${source} from outside the project`, source),
+      ...finding(
+        context.rules,
+        "bindMounts",
+        `mount ${source} from outside the project${effect}`,
+        source,
+      ),
       ...(resolved === source ? {} : { resolved }),
     };
     findings.push(item);
@@ -937,7 +986,7 @@ function containerFindings(body: unknown, context: DockerPolicyContext) {
     findings.push(finding(rules, "hostNamespaces", `share the host's ${names} namespace`, names));
   }
   const facts = dockerCreateFacts(json, context.windowsHost);
-  const binds = bindFindings(facts.binds, context);
+  const binds = bindFindings(facts.binds, context, dockerBindChanges(json));
   findings.push(...binds.findings);
   const volumeDriver = text(host.VolumeDriver);
   const mountDrivers = (Array.isArray(host.Mounts) ? host.Mounts.map(record) : [])

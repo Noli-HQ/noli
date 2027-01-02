@@ -170,6 +170,7 @@
     "worktreeLayoutCommands": false,
     "linkedEnvironments": false,
     "mcpGateway": false,
+    "containerEditors": false,
     "providers": {
       "allowedDrivers": [
         "codex",

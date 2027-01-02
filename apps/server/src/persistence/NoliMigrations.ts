@@ -24,6 +24,7 @@ import Migration0011 from "./NoliMigrations/011_ContainerThreadsM2.ts";
 import Migration0012 from "./NoliMigrations/012_ContainerThreadsM2A.ts";
 import Migration0013 from "./NoliMigrations/013_ContainerThreadsM3.ts";
 import Migration0014 from "./NoliMigrations/014_ContainerWorkAdmitted.ts";
+import Migration0015 from "./NoliMigrations/015_ContainerEditorGrants.ts";
 import { backupBeforeMigrating, releaseBackup, reuseBackup } from "./PreMigrationBackup.ts";
 
 /**
@@ -46,6 +47,7 @@ const noliMigrationEntries = [
   [12, "ContainerThreadsM2A", Migration0012],
   [13, "ContainerThreadsM3", Migration0013],
   [14, "ContainerWorkAdmitted", Migration0014],
+  [15, "ContainerEditorGrants", Migration0015],
 ] as const;
 
 export const noliMigrationManifest = noliMigrationEntries.map(([id, name]) => [id, name] as const);
