@@ -69,6 +69,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -521,6 +522,7 @@ const make = Effect.gen(function* () {
   const engineStatusPubSub = yield* PubSub.unbounded<ContainerEngineStatus>();
   const bgScope = yield* Scope.make();
   yield* Effect.addFinalizer(() => Scope.close(bgScope, Exit.void));
+  const approvalLock = yield* Semaphore.make(1);
 
   const readServerSettings = Effect.fnUntraced(function* () {
     if (Option.isNone(serverSettings)) return DEFAULT_SERVER_SETTINGS;
@@ -1966,26 +1968,6 @@ const make = Effect.gen(function* () {
     const startedNow = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(startedNow);
     const updatedAt = DateTime.formatIso(startedNow);
-    const receipt = yield* store.recordOperationIfAbsent({
-      commandId: input.commandId,
-      threadId: input.threadId,
-      kind: input.kind,
-      updatedAt,
-      grantId: input.grantId,
-    });
-    if (!receipt.inserted) {
-      return { commandId: receipt.record.commandId } satisfies ContainerOperationAccepted;
-    }
-    recentOps.recordPending(
-      input.threadId,
-      {
-        commandId: input.commandId,
-        kind: input.kind,
-        updatedAt,
-        grantId: input.grantId,
-      },
-      nowMs,
-    );
     const settle = Effect.fn("ContainerReconciler.settleOperation")(function* (
       exit: Exit.Exit<void, ContainerError>,
     ) {
@@ -2032,12 +2014,38 @@ const make = Effect.gen(function* () {
         settledOperations: [settled],
       });
     });
-    yield* input.work.pipe(
-      Effect.onExit((exit) => settle(exit).pipe(Effect.ignoreCause)),
-      Effect.ignoreCause,
-      Effect.forkIn(bgScope),
+    // Protect receipt persistence -> background fiber fork from interruption so a caller cancel
+    // can never leave a durable 'pending' receipt without a fiber running its onExit settlement.
+    return yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const receipt = yield* store.recordOperationIfAbsent({
+          commandId: input.commandId,
+          threadId: input.threadId,
+          kind: input.kind,
+          updatedAt,
+          grantId: input.grantId,
+        });
+        if (!receipt.inserted) {
+          return { commandId: receipt.record.commandId } satisfies ContainerOperationAccepted;
+        }
+        recentOps.recordPending(
+          input.threadId,
+          {
+            commandId: input.commandId,
+            kind: input.kind,
+            updatedAt,
+            grantId: input.grantId,
+          },
+          nowMs,
+        );
+        yield* Effect.interruptible(input.work).pipe(
+          Effect.onExit((exit) => settle(exit).pipe(Effect.ignoreCause)),
+          Effect.ignoreCause,
+          Effect.forkIn(bgScope),
+        );
+        return { commandId: input.commandId } satisfies ContainerOperationAccepted;
+      }),
     );
-    return { commandId: input.commandId } satisfies ContainerOperationAccepted;
   });
 
   const requestRestart = Effect.fn("ContainerReconciler.requestRestart")(function* (
@@ -2351,9 +2359,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
-    input: ContainerAnswerApprovalInput,
-  ) {
+  const answerApprovalLocked = Effect.fnUntraced(function* (input: ContainerAnswerApprovalInput) {
     if (Option.isNone(projectionStore)) {
       return yield* new ContainerOperationError({
         operation: "answerApproval",
@@ -2588,6 +2594,14 @@ const make = Effect.gen(function* () {
         }),
       });
     }
+  });
+
+  // Serialize local approval validation, settlement, and policy/grant writes (zero Docker/broker
+  // I/O under the permit) so concurrent folder approvals always validate against latest policy.
+  const answerApproval = Effect.fn("ContainerReconciler.answerApproval")(function* (
+    input: ContainerAnswerApprovalInput,
+  ) {
+    return yield* approvalLock.withPermits(1)(answerApprovalLocked(input));
   });
 
   const buildDeletionPreviewEntries = Effect.fnUntraced(function* (input: {
