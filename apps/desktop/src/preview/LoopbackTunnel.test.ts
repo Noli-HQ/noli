@@ -6,6 +6,7 @@ import { EnvironmentId } from "@noli/contracts/baseSchemas";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as NetService from "@noli/shared/Net";
 import { expect, it } from "@effect/vitest";
+import * as NodeEvents from "node:events";
 import * as NodeNet from "node:net";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -17,6 +18,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as LoopbackTunnel from "./LoopbackTunnel.ts";
 
@@ -95,6 +97,7 @@ const makeTunnel = (
   /** A function answers each access request with its current value. */
   tunnelUrl: string | null | (() => string | null),
   host?: HostLayer,
+  appEvents = new NodeEvents.EventEmitter(),
 ) =>
   Effect.gen(function* () {
     const accessRequests = yield* Queue.unbounded<string>();
@@ -111,6 +114,10 @@ const makeTunnel = (
           Layer.mergeAll(
             Layer.mock(ElectronWindow.ElectronWindow, {
               currentMainOrFirst: Effect.succeedSome(window as unknown as Electron.BrowserWindow),
+            }),
+            Layer.mock(ElectronApp.ElectronApp, {
+              on: (event, listener) =>
+                Effect.sync(() => void appEvents.on(event, listener as () => void)),
             }),
             host ?? Layer.empty,
             NodeCrypto.layerSecureRandom,
@@ -141,12 +148,19 @@ const routeThroughTunnel = (tunnelUrl: string | null, host?: HostLayer) =>
 const routeSession = (
   tunnel: LoopbackTunnel.LoopbackTunnel["Service"],
   container?: LoopbackTunnel.TunnelledContainer,
+) => Effect.map(openPartition(tunnel, container), ({ proxyPort }) => proxyPort);
+
+const openPartition = (
+  tunnel: LoopbackTunnel.LoopbackTunnel["Service"],
+  container?: LoopbackTunnel.TunnelledContainer,
 ) =>
   Effect.gen(function* () {
     let proxyRules = "";
+    let proxyBypassRules: string | undefined;
     const session = {
       setProxy: async (config: Electron.ProxyConfig) => {
         proxyRules = config.proxyRules ?? "";
+        proxyBypassRules = config.proxyBypassRules;
       },
       closeAllConnections: async () => undefined,
       webRequest: { onBeforeRequest: () => undefined },
@@ -157,7 +171,11 @@ const routeSession = (
       tunnelled: true,
       container,
     });
-    return Number(/socks5:\/\/127\.0\.0\.1:(\d+)/.exec(proxyRules)![1]);
+    return {
+      session,
+      proxyBypassRules,
+      proxyPort: Number(/socks5:\/\/127\.0\.0\.1:(\d+)/.exec(proxyRules)![1]),
+    };
   });
 
 /**
@@ -269,9 +287,24 @@ it.effect("a container's partition reaches that container by its own name and no
       "/api/preview/tunnel?port=3000&threadId=thread%3A1",
       `/api/preview/tunnel?port=${endpointPort}&threadId=thread%3A1`,
     ]);
-    for (const host of ["localhost", "127.0.0.1", "other.localhost"]) {
+    for (const host of [
+      "localhost",
+      "127.0.0.1",
+      "other.localhost",
+      "0.0.0.0",
+      "::1",
+      "10.0.0.1",
+      "172.16.0.1",
+      "192.168.1.1",
+      "100.64.0.1",
+      "169.254.169.254",
+      "fe80::1",
+      // Names that resolve to this machine, as a page's own domain could.
+      "127.1",
+      "2130706433",
+    ]) {
       const { reply } = yield* socksConnect(proxyPort, host, addressPort(decoy.server));
-      expect(reply[1]).not.toBe(0);
+      expect([host, reply[1]]).toEqual([host, 2]);
     }
     expect(endpoint.requests).toHaveLength(2);
     expect(decoy.connections()).toBe(0);
@@ -291,6 +324,27 @@ it.effect("a container's partition reaches that container by its own name and no
     // The thread's next container gets a listener again.
     const reopened = yield* routeSession(tunnel, container);
     expect((yield* socksConnect(reopened, container.host, 3000)).reply[1]).toBe(0);
+  }),
+);
+
+it.effect("a container's partition sends nothing around its listener, WebRTC included", () =>
+  Effect.gen(function* () {
+    const appEvents = new NodeEvents.EventEmitter();
+    const tunnel = yield* makeTunnel(null, undefined, appEvents);
+    const container = { threadId: "thread:1", host: "0123456789abcdef01234567.localhost" };
+    const contained = yield* openPartition(tunnel, container);
+    const ordinary = yield* openPartition(tunnel);
+    expect(contained.proxyBypassRules).toBe("<-loopback>");
+    expect(ordinary.proxyBypassRules).toBe("*,<-loopback>,169.254.0.0/16,fe80::/10");
+
+    const policyOf = (session: unknown) => {
+      const policies: Array<string> = [];
+      const setWebRTCIPHandlingPolicy = (policy: string) => void policies.push(policy);
+      appEvents.emit("web-contents-created", {}, { session, setWebRTCIPHandlingPolicy });
+      return policies;
+    };
+    expect(policyOf(contained.session)).toEqual(["disable_non_proxied_udp"]);
+    expect(policyOf(ordinary.session)).toEqual([]);
   }),
 );
 

@@ -153,21 +153,48 @@ describe("ServerBrowserContexts", () => {
   });
 
   it("keeps a container's pages behind their own proxy until the container closes", async () => {
+    const ordinary = makeBrowser();
     const browser = makeBrowser();
-    launches.launch.mockResolvedValue(browser as unknown as Browser);
-    const contexts = new ServerBrowserContexts(options());
+    launches.launch
+      .mockResolvedValueOnce(ordinary as unknown as Browser)
+      .mockResolvedValueOnce(browser as unknown as Browser);
+    const contexts = new ServerBrowserContexts({
+      ...options(),
+      env: { KEPT: "1", PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK: "1" },
+    });
+    await contexts.contextFor("default", "agent");
     const target = (threadId: string) => ({ threadId, isOwnOrigin: () => false });
     const first = await contexts.containerContextFor(target("thread-1"));
     expect(await contexts.containerContextFor(target("thread-1"))).toBe(first);
     await contexts.containerContextFor(target("thread-2"));
-    const servers = browser.newContext.mock.calls.map(
-      ([given]: ReadonlyArray<Parameters<Browser["newContext"]>[0]>) => given?.proxy?.server,
+    const proxies = browser.newContext.mock.calls.map(
+      ([given]: ReadonlyArray<Parameters<Browser["newContext"]>[0]>) => given?.proxy,
     );
-    expect(servers).toEqual([
-      expect.stringMatching(/^socks5:\/\/127\.0\.0\.1:\d+$/),
-      expect.stringMatching(/^socks5:\/\/127\.0\.0\.1:\d+$/),
-    ]);
-    expect(new Set(servers).size).toBe(2);
+    const ownProxy = {
+      server: expect.stringMatching(/^socks5:\/\/127\.0\.0\.1:\d+$/),
+      bypass: "<-loopback>",
+    };
+    expect(proxies).toEqual([ownProxy, ownProxy]);
+    expect(new Set(proxies.map((proxy) => proxy?.server)).size).toBe(2);
+
+    // Their browser sends no UDP past the proxy. Ordinary previews keep WebRTC, in another one.
+    const webRtcPolicy = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+    const [[forOrdinary], [forContainers]] = launches.launch.mock.calls as [
+      [Parameters<BrowserType["launch"]>[0]],
+      [Parameters<BrowserType["launch"]>[0]],
+    ];
+    expect(launches.launch).toHaveBeenCalledTimes(2);
+    expect(forOrdinary?.proxy).toBeUndefined();
+    expect(forOrdinary?.args).not.toContain(webRtcPolicy);
+    expect(forContainers).toMatchObject({
+      proxy: { server: "per-context" },
+      args: expect.arrayContaining([webRtcPolicy]),
+      chromiumSandbox: true,
+    });
+    expect(forContainers?.env).toEqual({ KEPT: "1" });
+    expect(ordinary.newContext).toHaveBeenCalledExactlyOnceWith(
+      expect.not.objectContaining({ proxy: expect.anything() }),
+    );
     expect(launches.persistent).not.toHaveBeenCalled();
 
     await contexts.closeContainer("thread-1");

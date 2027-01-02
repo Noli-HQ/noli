@@ -2,6 +2,7 @@ import * as NodeDns from "node:dns";
 import * as NodeNet from "node:net";
 
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
+import { isGloballyRoutable } from "@noli/shared/publicAddress";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -21,49 +22,6 @@ export class WebhookAddressRejected extends Schema.TaggedError<WebhookAddressRej
   "WebhookAddressRejected",
   { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {}
-
-// The IANA special-purpose ranges that are not globally reachable. An IPv6 address must also be
-// in global unicast (2000::/3), which leaves out every form that embeds an IPv4 address. Two
-// lists, because a list checks an IPv4 address against its IPv4-mapped IPv6 rules too.
-const notGlobalV4 = new NodeNet.BlockList();
-for (const [network, prefix] of [
-  ["0.0.0.0", 8],
-  ["10.0.0.0", 8],
-  ["100.64.0.0", 10],
-  ["127.0.0.0", 8],
-  ["169.254.0.0", 16],
-  ["172.16.0.0", 12],
-  ["192.0.0.0", 24],
-  ["192.0.2.0", 24],
-  ["192.88.99.0", 24],
-  ["192.168.0.0", 16],
-  ["198.18.0.0", 15],
-  ["198.51.100.0", 24],
-  ["203.0.113.0", 24],
-  ["224.0.0.0", 4],
-  ["240.0.0.0", 4],
-] as const) {
-  notGlobalV4.addSubnet(network, prefix, "ipv4");
-}
-const globalUnicastV6 = new NodeNet.BlockList();
-globalUnicastV6.addSubnet("2000::", 3, "ipv6");
-const notGlobalV6 = new NodeNet.BlockList();
-for (const [network, prefix] of [
-  ["2001::", 23],
-  ["2001:db8::", 32],
-  ["2002::", 16],
-  ["3fff::", 20],
-] as const) {
-  notGlobalV6.addSubnet(network, prefix, "ipv6");
-}
-
-export const isGloballyRoutable = (address: string): boolean => {
-  const family = NodeNet.isIP(address);
-  if (family === 4) return !notGlobalV4.check(address, "ipv4");
-  return (
-    family === 6 && globalUnicastV6.check(address, "ipv6") && !notGlobalV6.check(address, "ipv6")
-  );
-};
 
 const hostOf = (url: URL) => url.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
 

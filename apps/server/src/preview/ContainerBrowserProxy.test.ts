@@ -71,6 +71,29 @@ it("connects a container's page to its own previews and to no other local addres
     expect([host, (await connect(proxy.server, host, victim.port)).code]).toEqual([host, 2]);
   }
 
+  // What a client sends along with its request, before the answer, still arrives.
+  const early = NodeNet.createConnection(Number(new URL(proxy.server).port), "127.0.0.1");
+  const ports = Buffer.alloc(2);
+  ports.writeUInt16BE(preview.port);
+  const answer = new Promise<Buffer>((resolve) => {
+    let received = Buffer.alloc(0);
+    early.on("data", (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      if (received.length >= 2 + 10 + 5) resolve(received);
+    });
+  });
+  early.write(
+    Buffer.concat([
+      Uint8Array.of(5, 1, 0),
+      Uint8Array.of(5, 1, 0),
+      literal(own),
+      ports,
+      Buffer.from("early"),
+    ]),
+  );
+  expect((await answer).subarray(12).toString("utf8")).toBe("early");
+  early.destroy();
+
   await proxy.close();
   await expect(connect(proxy.server, own, preview.port)).rejects.toThrow("ECONNREFUSED");
 });

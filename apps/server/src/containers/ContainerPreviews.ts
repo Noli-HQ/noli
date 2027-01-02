@@ -238,8 +238,8 @@ interface ThreadPreviews {
   readonly bound: Map<number, ContainerPreview>;
   readonly watchers: Set<Deferred.Deferred<void>>;
   tunnels: number;
-  /** Binds the broker has not answered yet. */
-  binding: number;
+  /** Ports the broker has not answered for yet, with how many asked. */
+  readonly pending: Map<number, number>;
   /** Set when the container closed, for work that began before. */
   closed: boolean;
 }
@@ -252,7 +252,13 @@ const make = Effect.gen(function* () {
   const previewsOf = (threadId: ThreadId) => {
     let previews = threads.get(threadId);
     if (previews === undefined) {
-      previews = { bound: new Map(), watchers: new Set(), tunnels: 0, binding: 0, closed: false };
+      previews = {
+        bound: new Map(),
+        watchers: new Set(),
+        tunnels: 0,
+        pending: new Map(),
+        closed: false,
+      };
       threads.set(threadId, previews);
     }
     return previews;
@@ -263,7 +269,7 @@ const make = Effect.gen(function* () {
       previews.bound.size === 0 &&
       previews.watchers.size === 0 &&
       previews.tunnels === 0 &&
-      previews.binding === 0
+      previews.pending.size === 0
     ) {
       threads.delete(threadId);
     }
@@ -307,7 +313,13 @@ const make = Effect.gen(function* () {
     const answersThis =
       bound?.thread_id === threadId && bound.host === host && bound.container_port === port;
     if (!answersThis || previews.closed) {
-      yield* release(threadId, port);
+      // The thread's next container may have bound the port by now, and then it is that one's.
+      const current = threads.get(threadId);
+      const taken =
+        current !== undefined &&
+        current !== previews &&
+        (current.bound.has(port) || current.pending.has(port));
+      if (!taken) yield* release(threadId, port);
       return yield* new ContainerPreviewError({
         code: answersThis ? "container_closed" : "broker_unavailable",
         port,
@@ -330,14 +342,17 @@ const make = Effect.gen(function* () {
       const previews = previewsOf(threadId);
       const existing = previews.bound.get(port);
       if (existing !== undefined) return existing;
-      if (previews.bound.size + previews.binding >= MAX_BINDINGS_PER_THREAD) {
+      const asked = [...previews.pending.values()].reduce((sum, count) => sum + count, 0);
+      if (previews.bound.size + asked >= MAX_BINDINGS_PER_THREAD) {
         return yield* new ContainerPreviewError({ code: "preview_limit_exceeded", port });
       }
-      previews.binding += 1;
+      previews.pending.set(port, (previews.pending.get(port) ?? 0) + 1);
       return yield* requestBind(previews, threadId, port).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            previews.binding -= 1;
+            const left = (previews.pending.get(port) ?? 1) - 1;
+            if (left === 0) previews.pending.delete(port);
+            else previews.pending.set(port, left);
             forgetEmpty(threadId, previews);
           }),
         ),
@@ -364,7 +379,7 @@ const make = Effect.gen(function* () {
     readonly port: number;
   }) {
     yield* checkPort(port);
-    yield* Effect.acquireRelease(
+    const opening = yield* Effect.acquireRelease(
       Effect.suspend(() => {
         const previews = previewsOf(threadId);
         if (tunnels >= MAX_TUNNELS || previews.tunnels >= MAX_TUNNELS_PER_THREAD) {
@@ -383,6 +398,8 @@ const make = Effect.gen(function* () {
     );
     const { reply, socket } = yield* broker.open({ op: "dial_local", thread_id: threadId, port });
     yield* requireOk(reply, port);
+    // Closed while the broker connected it: what is on the other end is gone or being replaced.
+    if (opening.closed) return yield* new ContainerPreviewError({ code: "container_closed", port });
     const duplex = yield* NodeSocket.fromDuplex(Effect.succeed(socket), {
       disableReconnects: true,
     });

@@ -9,6 +9,7 @@ import type { EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { DesktopPortForward, DesktopPreviewTunnelAccessRequest } from "@noli/contracts/ipc";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as NetService from "@noli/shared/Net";
+import { resolvePublicAddress } from "@noli/shared/publicAddress";
 import type * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -27,6 +28,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Socket from "effect/socket/Socket";
 
+import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL } from "../ipc/channels.ts";
 
@@ -80,8 +82,12 @@ const sendUnspecifiedToLocalhost = (
 
 type SocksRequest =
   | {
+      /** A lowercase name without its trailing dot, or an address. */
+      readonly host: string;
       readonly port: number;
-      /** The name asked for; null for an address. */ readonly name: string | null;
+      readonly loopback: boolean;
+      /** What the client sent along with the request instead of after the answer. */
+      readonly rest: Buffer;
     }
   | { readonly refusal: number };
 
@@ -100,19 +106,24 @@ const parseConnect = (data: Buffer): SocksRequest | undefined => {
   if (hostLength < 0) return { refusal: REPLY_ADDRESS_NOT_SUPPORTED };
   if (data.length < 4 + hostLength + 2) return undefined;
   if (data[0] !== 5 || data[1] !== 1) return { refusal: REPLY_COMMAND_NOT_SUPPORTED };
-  const host = data.subarray(4, 4 + hostLength);
-  const name = addressType === 3 ? host.subarray(1).toString("latin1").toLowerCase() : null;
-  const loopback =
-    name !== null
-      ? isLoopbackName(name)
-      : NetAddress.isLoopback(
-          addressType === 1
-            ? NetAddress.ipv4FromBytesUnsafe(host)
-            : NetAddress.ipv6FromBytesUnsafe(host),
-        );
-  return loopback
-    ? { port: data.readUInt16BE(4 + hostLength), name: name?.replace(/\.$/, "") ?? null }
-    : { refusal: REPLY_NOT_ALLOWED };
+  const bytes = data.subarray(4, 4 + hostLength);
+  const destination = {
+    port: data.readUInt16BE(4 + hostLength),
+    rest: data.subarray(4 + hostLength + 2),
+  };
+  if (addressType === 3) {
+    const host = bytes.subarray(1).toString("latin1").toLowerCase().replace(/\.$/, "");
+    return { ...destination, host, loopback: isLoopbackName(host) };
+  }
+  const address =
+    addressType === 1
+      ? NetAddress.ipv4FromBytesUnsafe(bytes)
+      : NetAddress.ipv6FromBytesUnsafe(bytes);
+  return {
+    ...destination,
+    host: NetAddress.formatIp(address),
+    loopback: NetAddress.isLoopback(address),
+  };
 };
 
 /** Answers the greeting and reads the CONNECT; undefined when the client offers no usable auth. */
@@ -325,8 +336,9 @@ export class LoopbackTunnel extends Context.Service<
       readonly session: Electron.Session;
       readonly tunnelled: boolean;
       /**
-       * Sends the session's loopback traffic to this container instead, and only what is asked of
-       * its own name. `tunnelled` must be true: on the container's own machine pages load directly.
+       * Confines the session to this container and the public web: nothing of this machine, its
+       * network or its environment answers. Give it before the partition has a page. `tunnelled`
+       * must be true: on the container's own machine pages load directly.
        */
       readonly container?: TunnelledContainer | undefined;
     }) => Effect.Effect<void, LoopbackTunnelRouteError>;
@@ -363,6 +375,7 @@ export class LoopbackTunnel extends Context.Service<
 >()("@noli/desktop/preview/LoopbackTunnel") {}
 
 const make = Effect.gen(function* () {
+  const electronApp = yield* ElectronApp.ElectronApp;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
   const fileSystem = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
@@ -385,7 +398,20 @@ const make = Effect.gen(function* () {
   const containerListeners = new Set<string>();
   /** The listener each session's loopback traffic goes to. */
   const routed = new WeakMap<Electron.Session, string>();
+  /** Sessions of a container's pages, which must not get around their proxy. */
+  const confined = new WeakSet<Electron.Session>();
   let requestCount = 0;
+
+  // WebRTC sends UDP, which no SOCKS listener here carries. The policy is each page's own, popups
+  // included, and a page gets its session before it loads anything.
+  yield* electronApp.on(
+    "web-contents-created",
+    (_event: Electron.Event, contents: Electron.WebContents) => {
+      if (confined.has(contents.session)) {
+        contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      }
+    },
+  );
 
   // The renderer owns environment credentials and the selected route, so it is asked per
   // connection; it decides how long a ticket is reused.
@@ -459,6 +485,45 @@ const make = Effect.gen(function* () {
       : yield* isOwnMacConnection(client, listener);
   });
 
+  /** A loopback port of the environment, or of one of its containers under that one's own name. */
+  const dialEnvironment = Effect.fn("LoopbackTunnel.dialEnvironment")(function* (
+    environmentId: string,
+    request: { readonly port: number; readonly loopback: boolean },
+    container: TunnelledContainer | undefined,
+  ) {
+    if (!request.loopback) return yield* Effect.fail("refused" as const);
+    const tunnelUrl = yield* requestAccess(environmentId);
+    if (tunnelUrl === null) return yield* Effect.fail("unreachable" as const);
+    return yield* dialDestination(
+      tunnelUrl,
+      request.port,
+      container === undefined ? {} : { containerThreadId: container.threadId },
+    ).pipe(Effect.mapError(() => "unreachable" as const));
+  });
+
+  /**
+   * The rest of the web, for a container's page: every address must be public, and the one that was
+   * checked is the one dialled. This machine's own ports, its network and its tailnet are not.
+   */
+  const dialPublic = Effect.fn("LoopbackTunnel.dialPublic")(function* (request: {
+    readonly host: string;
+    readonly port: number;
+  }) {
+    const address = yield* Effect.tryPromise({
+      try: () => resolvePublicAddress(request.host),
+      catch: () => "unreachable" as const,
+    });
+    if (address === null) return yield* Effect.fail("refused" as const);
+    return yield* Effect.gen(function* () {
+      const socket = yield* NodeSocket.makeNet({
+        host: address,
+        port: request.port,
+        openTimeout: CONNECT_TIMEOUT,
+      });
+      return { pull: yield* Socket.readerBytes(socket), writer: yield* socket.writer };
+    }).pipe(Effect.mapError(() => "unreachable" as const));
+  });
+
   /** Serves one SOCKS connection; never falls back to a direct local connection. */
   const serve = (environmentId: string, container: TunnelledContainer | undefined) =>
     Effect.fn("LoopbackTunnel.serve")(
@@ -470,23 +535,21 @@ const make = Effect.gen(function* () {
         const request = yield* readSocksRequest(pull, writer);
         if (request === undefined) return;
         if ("refusal" in request) return yield* writer.write(socksReply(request.refusal));
-        // Nor `localhost` or an address: a container's page has no business with this machine's
-        // ports, and its environment's would answer under the page's own origin.
-        if (container !== undefined && request.name !== container.host.toLowerCase()) {
-          return yield* writer.write(socksReply(REPLY_NOT_ALLOWED));
+        const destination = yield* (
+          container !== undefined && request.host !== container.host.toLowerCase()
+            ? dialPublic(request)
+            : dialEnvironment(environmentId, request, container)
+        ).pipe(Effect.result);
+        if (Result.isFailure(destination)) {
+          return yield* writer.write(
+            socksReply(destination.failure === "refused" ? REPLY_NOT_ALLOWED : REPLY_FAILURE),
+          );
         }
-        const tunnelUrl = yield* requestAccess(environmentId);
-        if (tunnelUrl === null) return yield* writer.write(socksReply(REPLY_FAILURE));
-        const destination = yield* dialDestination(
-          tunnelUrl,
-          request.port,
-          container === undefined ? {} : { containerThreadId: container.threadId },
-        ).pipe(Effect.option);
-        if (Option.isNone(destination)) return yield* writer.write(socksReply(REPLY_FAILURE));
         yield* writer.write(socksReply(REPLY_SUCCEEDED));
+        if (request.rest.length > 0) yield* destination.success.writer.write(request.rest);
         return yield* Effect.raceFirst(
-          pump(pull, destination.value.writer.writeAll),
-          pump(destination.value.pull, writer.writeAll),
+          pump(pull, destination.success.writer.writeAll),
+          pump(destination.success.pull, writer.writeAll),
         );
       },
       Effect.scoped,
@@ -732,6 +795,7 @@ const make = Effect.gen(function* () {
     // A listener that closed with its container is opened again for the next one.
     if (routed.get(session) === key && (key === undefined || listeners.has(key))) return;
     const port = tunnelled ? yield* listen(environmentId, container) : null;
+    if (port !== null && container !== undefined) confined.add(session);
     yield* Effect.tryPromise({
       try: async () => {
         await session.setProxy(
@@ -744,7 +808,11 @@ const make = Effect.gen(function* () {
                 // here: `*` sends everything direct, and the later `<-loopback>` takes loopback
                 // back out of that bypass, along with link-local, which the CIDRs return. The
                 // last matching rule wins. A fixed proxy has no direct retry.
-                proxyBypassRules: "*,<-loopback>,169.254.0.0/16,fe80::/10",
+                proxyBypassRules:
+                  container === undefined
+                    ? "*,<-loopback>,169.254.0.0/16,fe80::/10"
+                    : // A name can resolve to anywhere, so a container's page opens nothing direct.
+                      "<-loopback>",
               },
         );
         // The bypass rules don't cover the unspecified address, so it would reach this machine.

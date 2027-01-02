@@ -3,10 +3,9 @@
  * browser runs on the host, where every loopback and LAN address answers. Request interception
  * sees neither redirects nor service workers; a proxy for the whole context sees every connection.
  */
-import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
 
-import { isGloballyRoutable } from "../mcp/McpWebhookTransport.ts";
+import { resolvePublicAddress } from "@noli/shared/publicAddress";
 
 const MAX_CONNECTIONS = 256;
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -24,7 +23,9 @@ interface Destination {
 }
 
 /** Reads a SOCKS5 CONNECT. Undefined until it is whole, and null when it is not one. */
-const parseConnect = (data: Buffer): Destination | null | undefined => {
+const parseConnect = (
+  data: Buffer,
+): (Destination & { /** Whatever came after it. */ readonly rest: Buffer }) | null | undefined => {
   if (data.length < 5) return undefined;
   if (data[0] !== 5 || data[1] !== 1) return null;
   const type = data[3];
@@ -41,7 +42,7 @@ const parseConnect = (data: Buffer): Destination | null | undefined => {
         : Array.from({ length: 8 }, (_, index) =>
             address.readUInt16BE(index * 2).toString(16),
           ).join(":");
-  return { host, port: data.readUInt16BE(end) };
+  return { host, port: data.readUInt16BE(end), rest: data.subarray(end + 2) };
 };
 
 export interface ContainerBrowserProxy {
@@ -66,15 +67,8 @@ export const openContainerBrowserProxy = async (
     return socket;
   };
 
-  const addressOf = async ({ host, port }: Destination): Promise<string | null> => {
-    if (isOwnOrigin(host, port)) return "127.0.0.1";
-    if (NodeNet.isIP(host) !== 0) return isGloballyRoutable(host) ? host : null;
-    if (host === "localhost" || host.endsWith(".localhost")) return null;
-    const addresses = await NodeDnsPromises.lookup(host, { all: true });
-    return addresses.length > 0 && addresses.every(({ address }) => isGloballyRoutable(address))
-      ? addresses[0]!.address
-      : null;
-  };
+  const addressOf = async ({ host, port }: Destination) =>
+    isOwnOrigin(host, port) ? "127.0.0.1" : resolvePublicAddress(host);
 
   const connect = async (client: NodeNet.Socket, destination: Destination) => {
     const address = await addressOf(destination).catch(() => undefined);
@@ -121,8 +115,9 @@ export const openContainerBrowserProxy = async (
       }
       const destination = parseConnect(received);
       if (destination === undefined) return;
-      // The client sends nothing more until it is answered.
       client.pause().off("data", onData);
+      // Sent along with the request instead of after the answer, so it is the destination's.
+      if (destination !== null && destination.rest.length > 0) client.unshift(destination.rest);
       client.setTimeout(0);
       if (destination === null) return void client.end(reply(REPLY_FAILURE));
       void connect(client, destination);

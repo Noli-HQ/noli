@@ -7,10 +7,12 @@ import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
 import { ThreadId } from "@noli/contracts/baseSchemas";
 import * as HostProcess from "@noli/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 
 import * as ContainerPaths from "./ContainerPaths.ts";
@@ -191,6 +193,74 @@ it.live("a tunnel loses no byte, and its budget comes back when it closes", () =
       yield* previews.dial({ threadId: thread, port: 5173 }).pipe(Effect.scoped);
     }).pipe(Effect.provide(broker.layer));
   }).pipe(Effect.scoped),
+);
+
+it.effect("what an earlier container's preview was waiting for never touches the next one's", () =>
+  Effect.gen(function* () {
+    const asked = yield* Queue.unbounded<{
+      readonly op: string;
+      readonly answer: Deferred.Deferred<void>;
+    }>();
+    const unbound: Array<number> = [];
+    const broker = Layer.succeed(
+      ContainerPreviews.ContainerPreviewBroker,
+      ContainerPreviews.ContainerPreviewBroker.of({
+        open: ({ op, port }) =>
+          Effect.gen(function* () {
+            if (op === "preview_unbind") unbound.push(port);
+            else {
+              const answer = yield* Deferred.make<void>();
+              yield* Queue.offer(asked, { op, answer });
+              yield* Deferred.await(answer);
+            }
+            const preview = {
+              thread_id: thread,
+              container_port: port,
+              host: ContainerPreviews.containerPreviewHost(thread),
+              host_port: 40_000,
+            };
+            return { reply: { ok: true, preview }, socket: new NodeNet.Socket() };
+          }),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const previews = yield* ContainerPreviews.ContainerPreviews;
+      const fork = <A>(effect: Effect.Effect<A, ContainerPreviews.ContainerPreviewError>) =>
+        effect.pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+      const bind = previews.bind({ threadId: thread, port: 3000 });
+      const closed = { _tag: "Failure", failure: { code: "container_closed" } };
+
+      // The thread's next container asks for the port before the broker answers the first.
+      const first = yield* fork(bind);
+      const firstAsk = yield* Queue.take(asked);
+      yield* previews.closeThread(thread);
+      const second = yield* fork(bind);
+      const secondAsk = yield* Queue.take(asked);
+      yield* Deferred.succeed(firstAsk.answer, undefined);
+      expect(yield* Fiber.join(first)).toMatchObject(closed);
+      yield* Deferred.succeed(secondAsk.answer, undefined);
+      expect(yield* Fiber.join(second)).toMatchObject({ _tag: "Success" });
+      expect(unbound).toEqual([]);
+      expect(previews.list(thread)).toHaveLength(1);
+
+      // With no next container, a late listener is closed again.
+      yield* previews.closeThread(thread);
+      const alone = yield* fork(bind);
+      const aloneAsk = yield* Queue.take(asked);
+      yield* previews.closeThread(thread);
+      yield* Deferred.succeed(aloneAsk.answer, undefined);
+      expect(yield* Fiber.join(alone)).toMatchObject(closed);
+      expect(unbound).toEqual([3000, 3000]);
+
+      const dialled = yield* fork(
+        previews.dial({ threadId: thread, port: 3000 }).pipe(Effect.scoped),
+      );
+      const dialAsk = yield* Queue.take(asked);
+      yield* previews.closeThread(thread);
+      yield* Deferred.succeed(dialAsk.answer, undefined);
+      expect(yield* Fiber.join(dialled)).toMatchObject(closed);
+    }).pipe(Effect.provide(ContainerPreviews.layer.pipe(Layer.provide(broker))));
+  }),
 );
 
 it.live("closing a thread ends its previews and viewers at once, and no other thread's", () =>
