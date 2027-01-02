@@ -30,18 +30,21 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { canonicalWorkspacePath } from "../workspace/workspaceLease.ts";
 import {
   commandPathCandidates,
+  foldPath,
   heldReasonOf,
   type HeldPathReason,
   heldSparsePatterns,
-  isAtOrBelow,
+  pathPrefixes,
   symlinkTargetInRepository,
 } from "./hostForkHeldPaths.ts";
 
@@ -55,10 +58,12 @@ const CHECKOUT_TIMEOUT_MS = 10 * 60_000;
 const GIT_TIMEOUT_MS = 2 * 60_000;
 const SYMLINK_MODE = "120000";
 const MAX_SYMLINK_ROUNDS = 16;
-const PATH_ARGUMENT_BATCH = 500;
 const LSTAT_CONCURRENCY = 64;
 
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/u;
+
+/** The first Git with `attr.tree`. An older one ignores it, and a planted attribute would count. */
+const MINIMUM_GIT = [2, 43] as const;
 
 /** Git 2.55+ event switches, which also reach hooks from conditional includes Noli never listed. */
 const HOOK_EVENT_DISABLES: ReadonlyArray<readonly [string, string]> = [
@@ -179,6 +184,12 @@ export interface HostForkThread {
   readonly runtimeMode: "approval-required";
 }
 
+/** A thread as the hold sees it: by its own id, or by the folder it shares with a fork. */
+export interface HostForkThreadFolder {
+  readonly id: ThreadId;
+  readonly worktreePath: string | null;
+}
+
 /** What Continue on Host needs from the container runtime and the orchestrator. */
 export class ContainerHostForkPorts extends Context.Service<
   ContainerHostForkPorts,
@@ -230,14 +241,23 @@ export class ContainerHostFork extends Context.Service<
       input: ContainerReleaseHeldFilesInput,
     ) => Effect.Effect<ContainerOperationAccepted, ContainerError>;
     /**
-     * Runs before every harness start and before a missing worktree is recreated. Fails while the
-     * thread holds files and any of them is on disk.
+     * Runs before every harness start. Fails while the thread's folder holds files back and any of
+     * them is on disk. Every thread that shares the folder is held with the fork itself.
      */
     readonly readyForHarness: (
-      threadId: ThreadId,
-    ) => Effect.Effect<void, ContainerConfinementError | ContainerOperationError>;
-    /** Whether setup, settle and layout commands stay off for the thread. */
-    readonly holdsCommands: (threadId: ThreadId) => boolean;
+      thread: HostForkThreadFolder,
+    ) => Effect.Effect<void, ContainerConfinementError>;
+    /**
+     * Recreates the missing folder of a fork without the files it holds back, for whoever would
+     * otherwise check out all of them. False, doing nothing, for any other thread. The caller has
+     * the folder's workspace lease.
+     */
+    readonly recreateWorktree: (thread: {
+      readonly worktreePath: string;
+      readonly branch: string | null;
+    }) => Effect.Effect<boolean, ContainerConfinementError | ContainerOperationError>;
+    /** Whether setup, settle and layout commands stay off in the thread's folder. */
+    readonly holdsCommands: (thread: HostForkThreadFolder) => Effect.Effect<boolean>;
     readonly summary: (threadId: ThreadId) => Effect.Effect<ContainerHostForkSummary | null>;
   }
 >()("noli/containers/ContainerHostFork") {}
@@ -305,6 +325,22 @@ export const assertHeldFilesAbsent = Effect.fn("ContainerHostFork.assertHeldFile
   },
 );
 
+interface Hold {
+  readonly threadId: ThreadId;
+  readonly worktreePath: string;
+  readonly commitSha: string;
+  /** False until the fork is made. */
+  readonly ready: boolean;
+  readonly paths: ReadonlyArray<string>;
+}
+
+/** One side of the comparison: what its tree holds back, and every link a held path could cross. */
+interface InspectedTree {
+  readonly commit: string;
+  readonly held: Map<string, TreeEntry>;
+  readonly links: Map<string, Array<TreeEntry>>;
+}
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const processes = yield* VcsProcess.VcsProcess;
@@ -313,12 +349,10 @@ const make = Effect.gen(function* () {
   const hostEnvironment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
   const scope = yield* Effect.scope;
+  const worktreesRoot = yield* Effect.promise(() => canonicalWorkspacePath(config.worktreesDir));
 
   /** Forks whose files nobody released yet, by their own thread: read on every harness start. */
-  const unreleased = new Map<
-    ThreadId,
-    { readonly operationId: string; readonly ready: boolean; readonly paths: ReadonlyArray<string> }
-  >();
+  const unreleased = new Map<ThreadId, Hold>();
   const running = new Map<string, Deferred.Deferred<void>>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -363,11 +397,13 @@ const make = Effect.gen(function* () {
     step: string,
     cwd: string,
     args: ReadonlyArray<string>,
+    env: NodeJS.ProcessEnv,
     onRecord: (record: string) => void,
   ) {
     const decoder = new TextDecoder("utf-8");
     let partial = "";
     yield* git(step, cwd, args, {
+      env,
       onStdoutChunk: (chunk) => {
         const parts = (partial + decoder.decode(chunk, { stream: true })).split("\0");
         partial = parts.pop() ?? "";
@@ -387,44 +423,11 @@ const make = Effect.gen(function* () {
       : { path: record.slice(tab + 1), mode, oid };
   };
 
-  const listTree = Effect.fnUntraced(function* (
-    projectRoot: string,
-    commit: string,
-    keep: (path: string) => boolean,
-    options: { readonly paths?: ReadonlyArray<string>; readonly recurse: boolean },
-  ) {
-    const entries: Array<TreeEntry> = [];
-    const batches =
-      options.paths === undefined
-        ? [[]]
-        : Array.from(
-            { length: Math.ceil(options.paths.length / PATH_ARGUMENT_BATCH) },
-            (_, index) =>
-              options.paths!.slice(index * PATH_ARGUMENT_BATCH, (index + 1) * PATH_ARGUMENT_BATCH),
-          );
-    for (const batch of batches) {
-      yield* streamRecords(
-        "list files",
-        projectRoot,
-        [
-          "ls-tree",
-          "-z",
-          "--full-tree",
-          ...(options.recurse ? ["-r"] : []),
-          commit,
-          ...(batch.length === 0 ? [] : ["--", ...batch]),
-        ],
-        (record) => {
-          const entry = parseEntry(record, 2);
-          if (entry !== undefined && keep(entry.path)) entries.push(entry);
-        },
-      );
-    }
-    return entries;
-  });
-
-  /** The host's hooks folder when it lies in the repository, where a container could write it. */
-  const hooksFolder = Effect.fnUntraced(function* (projectRoot: string) {
+  /**
+   * The host's hooks folders that lie in the repository, where a container could write them. An
+   * absolute one counts under both its own spelling and the one its links resolve to.
+   */
+  const hooksFolders = Effect.fnUntraced(function* (projectRoot: string) {
     // The user's own Git config may set it, so this one read is not isolated from it.
     const configured = yield* git(
       "read the hooks folder",
@@ -433,33 +436,61 @@ const make = Effect.gen(function* () {
       { env: {}, allowNonZeroExit: true },
     );
     const value = configured.stdout.trim();
-    if (configured.exitCode !== 0 || value === "") return null;
-    const relative = NodePath.isAbsolute(value) ? NodePath.relative(projectRoot, value) : value;
-    const folder = symlinkTargetInRepository("", relative.split(NodePath.sep).join("/"));
-    return folder === "" ? null : folder;
+    if (configured.exitCode !== 0 || value === "") return [];
+    const relative = NodePath.isAbsolute(value)
+      ? [
+          NodePath.relative(projectRoot, value),
+          yield* Effect.promise(async () =>
+            NodePath.relative(
+              await canonicalWorkspacePath(projectRoot),
+              await canonicalWorkspacePath(value),
+            ),
+          ),
+        ]
+      : [value];
+    const folders = relative.flatMap(
+      (path) => symlinkTargetInRepository("", path.split(NodePath.sep).join("/")) ?? [],
+    );
+    if (folders.includes("")) {
+      return yield* new ContainerConfinementError({
+        code: "confinement_escalation",
+        reason:
+          "This repository's Git hooks folder (core.hooksPath) is the repository itself, so a container's hooks cannot be held back. Point it at a folder of its own, then try again.",
+      });
+    }
+    return folders;
   });
 
   /** Follows held symlinks, so what they point at is reviewed and held with them. */
   const symlinkTargets = Effect.fnUntraced(function* (
     projectRoot: string,
     entries: ReadonlyArray<TreeEntry>,
+    env: NodeJS.ProcessEnv,
   ) {
-    return yield* Effect.forEach(
-      entries.filter((entry) => entry.mode === SYMLINK_MODE),
+    const targets = yield* Effect.forEach(
+      entries,
       (entry) =>
         Effect.gen(function* () {
-          const blob = yield* git("read a link", projectRoot, ["cat-file", "blob", entry.oid]);
-          const target = symlinkTargetInRepository(entry.path, blob.stdout);
-          if (target === "") {
+          const blob = yield* git("read a link", projectRoot, ["cat-file", "blob", entry.oid], {
+            env,
+          });
+          // A backslash is part of a name here and a separator on Windows; either may be meant.
+          const found = [...new Set([blob.stdout, blob.stdout.replaceAll("\\", "/")])].flatMap(
+            (target) => symlinkTargetInRepository(entry.path, target) ?? [],
+          );
+          if (found.includes("") || blob.stdout.includes("\uFFFD")) {
             return yield* new ContainerConfinementError({
               code: "confinement_escalation",
-              reason: `${entry.path} links to the whole repository, so its files cannot be held back. Remove the link in the container, then try again.`,
+              reason: found.includes("")
+                ? `${entry.path} links to the whole repository, so its files cannot be held back. Remove the link in the container, then try again.`
+                : `${entry.path} links to a name that is not valid text, so Noli cannot hold back what it points at. Remove the link in the container, then try again.`,
             });
           }
-          return target;
+          return found;
         }),
       { concurrency: 4 },
-    ).pipe(Effect.map((targets) => targets.filter((target) => target !== null)));
+    );
+    return targets.flat();
   });
 
   /** Compares the commit with its trusted base from the project root, without a checkout. */
@@ -470,31 +501,63 @@ const make = Effect.gen(function* () {
   }) {
     const { source, commitSha } = input;
     const projectRoot = source.projectRootPath;
-    const commits = [source.baseCommit, commitSha];
-    const reasons = new Map<string, HeldPathReason>();
-    const trees = yield* Effect.forEach(commits, (commit) =>
-      listTree(projectRoot, commit, (path) => heldReasonOf(path) !== undefined, { recurse: true }),
-    );
+    const env = yield* hardenedEnvironment(projectRoot);
+    const eachEntry = (commit: string, onEntry: (entry: TreeEntry, folded: string) => void) =>
+      streamRecords(
+        "list files",
+        projectRoot,
+        ["ls-tree", "-r", "-z", "--full-tree", commit],
+        env,
+        (record) => {
+          const entry = parseEntry(record, 2);
+          if (entry !== undefined) onEntry(entry, foldPath(entry.path));
+        },
+      );
 
-    const hooks = yield* hooksFolder(projectRoot);
-    if (hooks !== null) reasons.set(hooks, "git_hooks");
+    // Held besides the names: compared folded, as the file system that opens them may.
+    const roots = new Map<string, { readonly path: string; readonly reason: HeldPathReason }>();
+    let added = new Set<string>();
+    const holdAt = (path: string, reason: HeldPathReason) => {
+      const folded = foldPath(path);
+      if (roots.has(folded)) return;
+      roots.set(folded, { path, reason });
+      added.add(folded);
+    };
+    for (const folder of yield* hooksFolders(projectRoot)) holdAt(folder, "git_hooks");
     const candidates = commandPathCandidates(source.projectCommands);
-    for (const commit of commits) {
-      // Not recursive, so a folder the command enters is one entry and is skipped.
-      const named =
-        candidates.length === 0
-          ? []
-          : yield* listTree(projectRoot, commit, () => true, { paths: candidates, recurse: false });
-      for (const entry of named) {
-        if (entry.mode.startsWith("10") || entry.mode === SYMLINK_MODE) {
-          reasons.set(entry.path, "project_command");
-        }
+    const named = new Set(candidates.map(foldPath));
+
+    const trees = yield* Effect.forEach([source.baseCommit, commitSha], (commit) =>
+      Effect.gen(function* () {
+        const tree: InspectedTree = { commit, held: new Map(), links: new Map() };
+        yield* eachEntry(commit, (entry, folded) => {
+          const isLink = entry.mode === SYMLINK_MODE;
+          if (isLink) tree.links.set(folded, [...(tree.links.get(folded) ?? []), entry]);
+          if (heldReasonOf(entry.path) !== undefined) tree.held.set(entry.path, entry);
+          // A folder the command enters is not an entry, and is not held.
+          if (named.has(folded) && (isLink || entry.mode.startsWith("10"))) {
+            holdAt(entry.path, "project_command");
+          }
+        });
+        return tree;
+      }),
+    );
+    /** Links among a path's parents. Git lists nothing behind a link, so they stand in for it. */
+    const crossed = (tree: InspectedTree, path: string) =>
+      pathPrefixes(foldPath(path))
+        .slice(0, -1)
+        .flatMap((prefix) => tree.links.get(prefix) ?? []);
+    for (const tree of trees) {
+      for (const candidate of candidates) {
+        for (const link of crossed(tree, candidate)) holdAt(link.path, "project_command");
       }
     }
 
-    const held = trees.map((entries) => new Map(entries.map((entry) => [entry.path, entry])));
-    let added = [...reasons.keys()];
-    let links = trees;
+    // Until nothing is added: a link on the way to a held path is held, and so is whatever a held
+    // link points at.
+    let links = trees.map((tree) =>
+      [...tree.held.values()].filter((entry) => entry.mode === SYMLINK_MODE),
+    );
     for (let round = 0; ; round++) {
       if (round === MAX_SYMLINK_ROUNDS) {
         return yield* new ContainerConfinementError({
@@ -503,24 +566,35 @@ const make = Effect.gen(function* () {
         });
       }
       for (const entries of links) {
-        for (const target of yield* symlinkTargets(projectRoot, entries)) {
-          if (reasons.has(target) || heldReasonOf(target) !== undefined) continue;
-          reasons.set(target, "symlink_target");
-          added.push(target);
+        for (const target of yield* symlinkTargets(projectRoot, entries, env)) {
+          holdAt(target, "symlink_target");
         }
       }
-      if (added.length === 0) break;
-      const paths = added;
-      added = [];
-      links = yield* Effect.forEach(commits, (commit, index) =>
-        listTree(projectRoot, commit, (path) => !held[index]!.has(path), { paths, recurse: true }),
+      // A link found here is looked through in the same round, as its own parents can be links.
+      for (const folded of added) {
+        const { path, reason } = roots.get(folded)!;
+        for (const tree of trees) {
+          for (const link of crossed(tree, path)) holdAt(link.path, reason);
+        }
+      }
+      if (added.size === 0) break;
+      const found = added;
+      added = new Set();
+      links = yield* Effect.forEach(trees, (tree) =>
+        Effect.gen(function* () {
+          const fresh: Array<TreeEntry> = [];
+          yield* eachEntry(tree.commit, (entry, folded) => {
+            if (tree.held.has(entry.path)) return;
+            if (!pathPrefixes(folded).some((prefix) => found.has(prefix))) return;
+            tree.held.set(entry.path, entry);
+            if (entry.mode === SYMLINK_MODE) fresh.push(entry);
+          });
+          return fresh;
+        }),
       );
-      links.forEach((entries, index) => {
-        for (const entry of entries) held[index]!.set(entry.path, entry);
-      });
     }
 
-    const [before, after] = [held[0]!, held[1]!];
+    const [before, after] = [trees[0]!.held, trees[1]!.held];
     if (after.size > HELD_FILES_MAX) {
       return yield* new ContainerConfinementError({
         code: "confinement_escalation",
@@ -535,10 +609,14 @@ const make = Effect.gen(function* () {
         reason: `${unnameable.path} has a name that is not valid text, so Noli cannot check that it stays away.`,
       });
     }
-    const reasonFor = (path: string): HeldPathReason =>
-      heldReasonOf(path) ??
-      [...reasons].find(([root]) => isAtOrBelow(path, root))?.[1] ??
-      "symlink_target";
+    const reasonFor = (path: string): HeldPathReason => {
+      const root = pathPrefixes(foldPath(path)).find((prefix) => roots.has(prefix));
+      return (
+        heldReasonOf(path) ??
+        (root === undefined ? undefined : roots.get(root)?.reason) ??
+        "symlink_target"
+      );
+    };
     const changes: Array<ContainerHostForkHeldEntry> = [];
     for (const entry of after.values()) {
       const base = before.get(entry.path);
@@ -554,18 +632,19 @@ const make = Effect.gen(function* () {
       changes.push({ path: entry.path, change: "deleted", reason: reasonFor(entry.path) });
     }
     changes.sort(byPath);
-    const counted = yield* git("count commits", projectRoot, [
-      "rev-list",
-      "--count",
-      `${source.baseCommit}..${commitSha}`,
-    ]);
+    const counted = yield* git(
+      "count commits",
+      projectRoot,
+      ["rev-list", "--count", `${source.baseCommit}..${commitSha}`],
+      { env },
+    );
     return {
       commits: Number.parseInt(counted.stdout, 10) || 0,
       uncommittedFiles: input.uncommittedFiles,
       held: changes.slice(0, REVIEW_HELD_MAX),
       heldMore: Math.max(0, changes.length - REVIEW_HELD_MAX),
       entries,
-      extraPaths: [...reasons.keys()].toSorted(),
+      extraPaths: [...roots.values()].map(({ path }) => path).toSorted(),
     } satisfies ReviewedChanges;
   });
 
@@ -608,14 +687,28 @@ const make = Effect.gen(function* () {
     } satisfies NodeJS.ProcessEnv;
   });
 
+  const requireGitVersion = Effect.fnUntraced(function* (cwd: string) {
+    const { stdout } = yield* git("read Git's version", cwd, ["version"]);
+    const found = /^git version (\d+)\.(\d+)/u.exec(stdout);
+    const [major, minor] = [Number(found?.[1]), Number(found?.[2])];
+    if (major > MINIMUM_GIT[0] || (major === MINIMUM_GIT[0] && minor >= MINIMUM_GIT[1])) return;
+    return yield* new ContainerOperationError({
+      operation: "continueOnHost",
+      detail: `Continue on Host needs Git ${MINIMUM_GIT.join(".")} or newer on this machine, which has ${stdout.trim()}.`,
+    });
+  });
+
   /** The patterns `noli.json` names, read from the trusted base and never from the fork's commit. */
-  const projectFilePatterns = Effect.fnUntraced(function* (source: HostForkSource) {
+  const projectFilePatterns = Effect.fnUntraced(function* (
+    source: HostForkSource,
+    env: NodeJS.ProcessEnv,
+  ) {
     const show = (path: string) =>
       git(
         "read the project's sparse patterns",
         source.projectRootPath,
         ["cat-file", "blob", `${source.baseCommit}:${path}`],
-        { allowNonZeroExit: true },
+        { env, allowNonZeroExit: true },
       );
     const file = yield* show(NOLI_PROJECT_FILE_NAME);
     const named =
@@ -629,20 +722,23 @@ const make = Effect.gen(function* () {
   });
 
   /** The repository's own sparse checkout, which `git worktree add` copied into the new worktree. */
-  const copiedPatterns = Effect.fnUntraced(function* (worktreePath: string) {
+  const copiedPatterns = Effect.fnUntraced(function* (
+    worktreePath: string,
+    env: NodeJS.ProcessEnv,
+  ) {
     const enabled = yield* git(
       "read sparse checkout",
       worktreePath,
       ["config", "--type=bool", "--get", "core.sparseCheckout"],
-      { allowNonZeroExit: true },
+      { env, allowNonZeroExit: true },
     );
     if (enabled.stdout.trim() !== "true") return null;
-    const file = yield* git("read sparse checkout", worktreePath, [
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-path",
-      "info/sparse-checkout",
-    ]);
+    const file = yield* git(
+      "read sparse checkout",
+      worktreePath,
+      ["rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"],
+      { env },
+    );
     return yield* Effect.promise(() =>
       NodeFSP.readFile(file.stdout.replace(/\r?\n$/u, ""), "utf8").catch((error: unknown) => {
         if (isMissing(error)) return null;
@@ -653,9 +749,12 @@ const make = Effect.gen(function* () {
 
   const slugOf = (operationId: string) => sha256(operationId).slice(0, 12);
   const branchOf = (operationId: string) => `continue-on-host-${slugOf(operationId)}`;
-  const worktreePathOf = (operation: Pick<Operation, "operationId" | "payload">) =>
+  const worktreePathOf = (
+    operation: Pick<Operation, "operationId" | "payload">,
+    worktreesDir = config.worktreesDir,
+  ) =>
     NodePath.join(
-      config.worktreesDir,
+      worktreesDir,
       NodePath.basename(operation.payload.projectRootPath),
       `host-${slugOf(operation.operationId)}`,
     );
@@ -663,12 +762,14 @@ const make = Effect.gen(function* () {
   /** Registers the worktree, excludes the held files, and only then writes the others. */
   const materialize = Effect.fn("ContainerHostFork.materialize")(function* (
     operation: Operation,
-    branch: "create" | "existing",
+    /** The fork's branch when it is there already, which the user may have renamed. */
+    existingBranch?: string,
   ) {
     const { payload } = operation;
     const projectRoot = payload.projectRootPath;
     const worktreePath = worktreePathOf(operation);
-    const name = branchOf(operation.operationId);
+    const name = existingBranch ?? branchOf(operation.operationId);
+    yield* requireGitVersion(projectRoot);
     yield* git(
       "add the worktree",
       projectRoot,
@@ -676,17 +777,18 @@ const make = Effect.gen(function* () {
         "worktree",
         "add",
         "--no-checkout",
-        ...(branch === "create" ? ["-b", name] : []),
+        ...(existingBranch === undefined ? ["-b", name] : []),
         "--",
         worktreePath,
-        branch === "create" ? operation.commitSha : name,
+        existingBranch ?? operation.commitSha,
       ],
       { env: yield* hardenedEnvironment(projectRoot) },
     );
     const env = yield* hardenedEnvironment(worktreePath);
     const projectPatterns =
-      (yield* copiedPatterns(worktreePath)) ??
-      (yield* projectFilePatterns({ ...payload, baseCommit: operation.baseCommit }));
+      (yield* copiedPatterns(worktreePath, env)) ??
+      (yield* projectFilePatterns({ ...payload, baseCommit: operation.baseCommit }, env));
+    const heldPaths = payload.reviewed.entries.map((entry) => entry.path);
     yield* git(
       "hold files back",
       worktreePath,
@@ -695,27 +797,40 @@ const make = Effect.gen(function* () {
         env,
         stdin: `${[
           (projectPatterns ?? "/*").trimEnd(),
-          ...heldSparsePatterns(payload.reviewed.extraPaths),
+          ...heldSparsePatterns(payload.reviewed.extraPaths, heldPaths),
         ].join("\n")}\n`,
       },
     );
     // Git reads attributes from the index when the file is absent, so a planted `.gitattributes`
     // would still choose filters. Until release, attributes come from the trusted base.
-    yield* git("pin attributes", worktreePath, [
-      "config",
-      "--worktree",
-      "attr.tree",
-      operation.baseCommit,
-    ]);
+    yield* git(
+      "pin attributes",
+      worktreePath,
+      ["config", "--worktree", "attr.tree", operation.baseCommit],
+      { env },
+    );
     yield* git("write the files", worktreePath, ["read-tree", "--reset", "-u", "HEAD"], {
       env,
       timeoutMs: CHECKOUT_TIMEOUT_MS,
     });
-    yield* assertHeldFilesAbsent(
-      worktreePath,
-      payload.reviewed.entries.map((entry) => entry.path),
-    );
+    yield* assertHeldFilesAbsent(worktreePath, heldPaths);
     return { worktreePath, branch: name, projectPatterns };
+  });
+
+  /** Removes the fork's folder and Git's record of it. */
+  const removeFolder = Effect.fnUntraced(function* (operation: Operation) {
+    const projectRoot = operation.payload.projectRootPath;
+    yield* Effect.tryPromise({
+      try: () => NodeFSP.rm(worktreePathOf(operation), { recursive: true, force: true }),
+      catch: () =>
+        new ContainerOperationError({
+          operation: "continueOnHost",
+          detail: "An earlier attempt's folder could not be removed.",
+        }),
+    });
+    yield* git("prune worktrees", projectRoot, ["worktree", "prune"], {
+      env: yield* hardenedEnvironment(projectRoot),
+    });
   });
 
   /** Removes what an earlier attempt at this fork made. Both names come from the operation id. */
@@ -723,17 +838,8 @@ const make = Effect.gen(function* () {
     operation: Operation,
   ) {
     const projectRoot = operation.payload.projectRootPath;
-    const worktreePath = worktreePathOf(operation);
-    yield* Effect.tryPromise({
-      try: () => NodeFSP.rm(worktreePath, { recursive: true, force: true }),
-      catch: () =>
-        new ContainerOperationError({
-          operation: "continueOnHost",
-          detail: "An earlier attempt's folder could not be removed.",
-        }),
-    });
+    yield* removeFolder(operation);
     const env = yield* hardenedEnvironment(projectRoot);
-    yield* git("prune worktrees", projectRoot, ["worktree", "prune"], { env });
     yield* git(
       "remove the branch",
       projectRoot,
@@ -775,12 +881,14 @@ const make = Effect.gen(function* () {
     return row === undefined ? null : yield* decodeOperation(row);
   });
 
-  const setStatus = Effect.fnUntraced(function* (operationId: string, status: OperationStatus) {
+  const writeStatus = Effect.fnUntraced(function* (operationId: string, status: OperationStatus) {
     yield* sql`
       UPDATE container_host_forks SET status = ${status}, updated_at = ${yield* nowIso}
       WHERE operation_id = ${operationId} AND status != ${status}
-    `.pipe(Effect.orDie);
+    `;
   });
+  const setStatus = (operationId: string, status: OperationStatus) =>
+    writeStatus(operationId, status).pipe(Effect.orDie);
 
   const writeReview = Effect.fnUntraced(function* (input: {
     readonly operationId: string;
@@ -802,11 +910,41 @@ const make = Effect.gen(function* () {
   const hold = (operation: Operation, ready: boolean) => {
     if (operation.targetThreadId === null) return;
     unreleased.set(operation.targetThreadId, {
-      operationId: operation.operationId,
+      threadId: operation.targetThreadId,
+      worktreePath: worktreePathOf(operation, worktreesRoot),
+      commitSha: operation.commitSha,
       ready,
       paths: operation.payload.reviewed.entries.map((entry) => entry.path),
     });
   };
+
+  /** The hold on a fork's folder, or on anything below it. */
+  const holdOnFolder = Effect.fnUntraced(function* (path: string | null) {
+    if (unreleased.size === 0 || path === null) return undefined;
+    const folder = yield* Effect.promise(() => canonicalWorkspacePath(path));
+    return [...unreleased.values()].find((held) => {
+      const inside = NodePath.relative(held.worktreePath.toLowerCase(), folder.toLowerCase());
+      return !NodePath.isAbsolute(inside) && inside.split(NodePath.sep)[0] !== "..";
+    });
+  });
+
+  /** The hold on a thread: that of the fork whose folder it works in, or its own. */
+  const holdOn = ({ id, worktreePath }: HostForkThreadFolder) =>
+    Effect.map(holdOnFolder(worktreePath), (held) => held ?? unreleased.get(id));
+
+  /** The top of another checkout that has the held commit in it, or null. */
+  const otherCheckoutOf = Effect.fnUntraced(function* (held: Hold, folder: string) {
+    const options = { allowNonZeroExit: true };
+    const top = yield* git("find the checkout", folder, ["rev-parse", "--show-toplevel"], options);
+    if (top.exitCode !== 0) return null;
+    const contains = yield* git(
+      "find the commit",
+      folder,
+      ["merge-base", "--is-ancestor", held.commitSha, "HEAD"],
+      options,
+    );
+    return contains.exitCode === 0 ? top.stdout.replace(/\r?\n$/u, "") : null;
+  });
 
   const reviewOf = (operation: {
     readonly operationId: string;
@@ -828,17 +966,22 @@ const make = Effect.gen(function* () {
     };
   };
 
+  const headOf = Effect.fnUntraced(function* (worktreePath: string) {
+    const head = yield* git(
+      "read the branch",
+      worktreePath,
+      ["rev-parse", "--verify", "HEAD^{commit}"],
+      { env: yield* hardenedEnvironment(worktreePath) },
+    );
+    return head.stdout.trim();
+  });
+
   /** A fork whose held files changed on its own branch gets a new review to release. */
   const reviewFork = Effect.fn("ContainerHostFork.reviewFork")(function* (operation: Operation) {
     if (operation.status !== "done") {
       return yield* stale("This thread is still being created from the container's work.");
     }
-    const head = yield* git("read the branch", worktreePathOf(operation), [
-      "rev-parse",
-      "--verify",
-      "HEAD^{commit}",
-    ]);
-    const commitSha = head.stdout.trim();
+    const commitSha = yield* headOf(worktreePathOf(operation));
     const reviewed = yield* inspect({
       source: { ...operation.payload, baseCommit: operation.baseCommit },
       commitSha,
@@ -860,12 +1003,13 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const fork = yield* readFork(input.threadId);
     if (fork !== null && fork.releasedAt === null) return yield* reviewFork(fork);
-    const operationId = `host-fork:${sha256(input.commandId).slice(0, 32)}`;
+    const operationId = `host-fork:${sha256(`${input.threadId}\n${input.commandId}`).slice(0, 32)}`;
     const earlier = yield* readOperation(operationId);
     if (earlier !== null && earlier.status !== "importing" && earlier.status !== "failed") {
       return reviewOf(earlier);
     }
     const source = yield* ports.source(input.threadId);
+    yield* requireGitVersion(source.projectRootPath);
     const payload: HeldPayload = {
       projectRootPath: source.projectRootPath,
       projectCommands: source.projectCommands,
@@ -920,28 +1064,31 @@ const make = Effect.gen(function* () {
   });
 
   /** Repeats safely from the start: both names and the thread's id come from the operation id. */
-  const create = Effect.fn("ContainerHostFork.create")(
-    function* (operation: Operation, threadId: ThreadId) {
+  const create = Effect.fn("ContainerHostFork.create")(function* (
+    operation: Operation,
+    threadId: ThreadId,
+  ) {
+    const made = yield* Effect.gen(function* () {
       yield* setStatus(operation.operationId, "creating");
       yield* removeLeftovers(operation);
-      const made = yield* materialize(operation, "create");
-      const payload = { ...operation.payload, projectPatterns: made.projectPatterns };
+      const folder = yield* materialize(operation);
+      const payload = { ...operation.payload, projectPatterns: folder.projectPatterns };
+      // Before the thread exists, so nothing it needs is still to be stored.
+      yield* writeReview({ ...operation, payload, status: "creating" });
       yield* ports.createHostThread({
         commandId: CommandId.make(`${operation.operationId}:create`),
         operationId: operation.operationId,
         sourceThreadId: operation.sourceThreadId,
         threadId,
-        branch: made.branch,
-        worktreePath: made.worktreePath,
+        branch: folder.branch,
+        worktreePath: folder.worktreePath,
         commitSha: operation.commitSha,
         digest: operation.digest,
         runtimeMode: "approval-required",
       });
-      yield* writeReview({ ...operation, payload, status: "done" });
-      hold({ ...operation, payload }, true);
-    },
-    (effect, operation) =>
-      Effect.onError(effect, (cause) =>
+      return { ...operation, payload };
+    }).pipe(
+      Effect.onError((cause) =>
         // A server that is stopping leaves the fork for its next start.
         Cause.hasInterruptsOnly(cause)
           ? Effect.void
@@ -951,9 +1098,17 @@ const make = Effect.gen(function* () {
             }).pipe(
               Effect.andThen(removeLeftovers(operation).pipe(Effect.ignore({ log: true }))),
               Effect.andThen(setStatus(operation.operationId, "failed")),
+              Effect.ensuring(Effect.sync(() => unreleased.delete(threadId))),
             ),
       ),
-  );
+    );
+    // The thread has its folder and branch from here on, so a failure takes neither away: it stays
+    // closed to harnesses, and the next start makes it again.
+    yield* writeStatus(operation.operationId, "done").pipe(
+      Effect.retry({ times: 3, schedule: Schedule.exponential("100 millis") }),
+    );
+    hold(made, true);
+  });
 
   /** Blocks the thread's harness now; the returned effect makes the fork and always settles it. */
   const admit = (operation: Operation, threadId: ThreadId) => {
@@ -961,7 +1116,7 @@ const make = Effect.gen(function* () {
     const settled = Deferred.makeUnsafe<void>();
     running.set(operation.operationId, settled);
     return create(operation, threadId).pipe(
-      Effect.ignoreCause,
+      Effect.ignoreCause({ log: true }),
       Effect.ensuring(
         Effect.suspend(() => {
           running.delete(operation.operationId);
@@ -1016,19 +1171,22 @@ const make = Effect.gen(function* () {
   const assertIndexAsReviewed = Effect.fnUntraced(function* (
     worktreePath: string,
     reviewed: ReviewedChanges,
+    env: NodeJS.ProcessEnv,
   ) {
     const known = new Map(reviewed.entries.map((entry) => [entry.path, entry]));
+    const roots = new Set(reviewed.extraPaths.map(foldPath));
     let changed: string | undefined;
     yield* streamRecords(
       "compare held files",
       worktreePath,
       ["ls-files", "--stage", "-z", "--full-name"],
+      env,
       (record) => {
         const entry = parseEntry(record, 1);
         if (
           entry === undefined ||
           (heldReasonOf(entry.path) === undefined &&
-            !reviewed.extraPaths.some((root) => isAtOrBelow(entry.path, root)))
+            !pathPrefixes(foldPath(entry.path)).some((prefix) => roots.has(prefix)))
         ) {
           return;
         }
@@ -1067,18 +1225,14 @@ const make = Effect.gen(function* () {
     const { payload } = operation;
     const current = yield* inspect({
       source: { ...payload, baseCommit: operation.baseCommit },
-      commitSha: (yield* git("read the branch", worktreePath, [
-        "rev-parse",
-        "--verify",
-        "HEAD^{commit}",
-      ])).stdout.trim(),
+      commitSha: yield* headOf(worktreePath),
       uncommittedFiles: null,
     });
     if (!sameEntries(current.entries, payload.reviewed.entries)) {
       return yield* stale("The held files changed on this branch since your review.");
     }
-    yield* assertIndexAsReviewed(worktreePath, payload.reviewed);
     const env = yield* hardenedEnvironment(worktreePath);
+    yield* assertIndexAsReviewed(worktreePath, payload.reviewed, env);
     const options = { env, timeoutMs: CHECKOUT_TIMEOUT_MS };
     // A crash from here on leaves files on disk and the fork unreleased, so no agent starts until
     // the release is repeated, which it can be.
@@ -1109,22 +1263,59 @@ const make = Effect.gen(function* () {
 
   const readyForHarness: ContainerHostFork["Service"]["readyForHarness"] = Effect.fn(
     "ContainerHostFork.readyForHarness",
-  )(function* (threadId) {
-    const held = unreleased.get(threadId);
+  )(function* (thread) {
+    const held = yield* holdOn(thread);
     if (held === undefined) return;
     if (!held.ready) {
       return yield* stale("This thread is still being created from the container's work.");
     }
-    const operation = yield* readFork(threadId);
-    if (operation === null) return yield* stale("This thread's review is missing.");
-    const worktreePath = worktreePathOf(operation);
-    // Recreated here with its exclusions; the ordinary recovery would check every file out.
-    if (!(yield* Effect.promise(() => existsOnDisk(worktreePath)))) {
-      yield* git("prune worktrees", operation.payload.projectRootPath, ["worktree", "prune"]);
-      yield* materialize(operation, "existing");
-      return;
+    yield* assertHeldFilesAbsent(held.worktreePath, held.paths);
+    const { worktreePath } = thread;
+    if (worktreePath === null || (yield* holdOnFolder(worktreePath)) !== undefined) return;
+    // The fork moved to another checkout of its work, where Git held nothing back.
+    const other = yield* otherCheckoutOf(held, worktreePath).pipe(
+      Effect.orElseSucceed(() => worktreePath),
+    );
+    if (other !== null) yield* assertHeldFilesAbsent(other, held.paths);
+  });
+
+  const holdsCommands: ContainerHostFork["Service"]["holdsCommands"] = Effect.fn(
+    "ContainerHostFork.holdsCommands",
+  )(function* (thread) {
+    return (yield* holdOn(thread)) !== undefined;
+  });
+
+  const recreateWorktree: ContainerHostFork["Service"]["recreateWorktree"] = Effect.fn(
+    "ContainerHostFork.recreateWorktree",
+  )(function* (thread) {
+    const held = yield* holdOnFolder(thread.worktreePath);
+    if (held === undefined) return false;
+    const operation = held.ready ? yield* readFork(held.threadId) : null;
+    if (operation === null) {
+      return yield* stale("This thread is still being created from the container's work.");
     }
-    yield* assertHeldFilesAbsent(worktreePath, held.paths);
+    const projectRoot = operation.payload.projectRootPath;
+    const env = yield* hardenedEnvironment(projectRoot);
+    yield* git("prune worktrees", projectRoot, ["worktree", "prune"], { env });
+    for (const branch of new Set([thread.branch, branchOf(operation.operationId)])) {
+      if (branch === null) continue;
+      const found = yield* git(
+        "find the branch",
+        projectRoot,
+        ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+        { env, allowNonZeroExit: true },
+      );
+      if (found.exitCode !== 0) continue;
+      // Half a checkout would read as one the user emptied, so a failure leaves none.
+      yield* materialize(operation, branch).pipe(
+        Effect.onError(() => removeFolder(operation).pipe(Effect.ignore({ log: true }))),
+      );
+      return true;
+    }
+    return yield* new ContainerOperationError({
+      operation: "continueOnHost",
+      detail: `The branch "${thread.branch ?? branchOf(operation.operationId)}" is gone, so this thread's folder cannot be recreated.`,
+    });
   });
 
   const summary: ContainerHostFork["Service"]["summary"] = Effect.fn("ContainerHostFork.summary")(
@@ -1150,9 +1341,12 @@ const make = Effect.gen(function* () {
     SET status = 'failed', updated_at = ${DateTime.formatIso(startedAt)}
     WHERE status = 'importing'
   `.pipe(Effect.orDie);
+  // A fork that still holds files back keeps its row for as long as it does.
   yield* sql`
     DELETE FROM container_host_forks
-    WHERE status IN ('ready', 'failed', 'cancelled') AND updated_at < ${settledBefore}
+    WHERE updated_at < ${settledBefore}
+      AND (status IN ('ready', 'failed', 'cancelled')
+        OR (status = 'done' AND released_at IS NOT NULL))
   `.pipe(Effect.orDie);
   const open = yield* sql<OperationRow>`
     SELECT * FROM container_host_forks
@@ -1175,7 +1369,8 @@ const make = Effect.gen(function* () {
     }),
     releaseHeldFiles,
     readyForHarness,
-    holdsCommands: (threadId) => unreleased.has(threadId),
+    recreateWorktree,
+    holdsCommands,
     summary,
   });
 });

@@ -14,6 +14,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { linkedAdminDir, REMOVAL_MARK, undoStoppedRemoval } from "../vcs/worktreeRemoval.ts";
@@ -149,6 +150,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   const projects = yield* ProjectService.ProjectService;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
 
   // Storage cleanup prunes idle No project folders, which have no branch to restore from.
   // An empty folder, only directly inside the No project's own root, lets the thread run again.
@@ -311,6 +313,8 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   const recreateMissingWorktree = Effect.fn("restoreMissingWorktree.recreate")(function* (
     input: Parameters<typeof addCheckout>[0],
   ) {
+    // A fork of a container's work comes back without the files nobody released yet.
+    if (Option.isSome(hostForks) && (yield* hostForks.value.recreateWorktree(input))) return;
     let mark: string | null = null;
     yield* addCheckout(input, {
       progress: {

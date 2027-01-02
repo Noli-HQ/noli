@@ -58,22 +58,27 @@ const foldName = (name: string) =>
     .replace(/:.*$/u, "")
     .replace(/[. ]+$/u, "");
 
-const foldPath = (path: string) => path.split("/").map(foldName).join("/");
+/** A path as `foldName` reads each of its names. Almost every path of a commit takes the first exit. */
+export const foldPath = (path: string) => {
+  const lower = path.toLowerCase();
+  return /^[!-9;-~]*$/u.test(lower) && !/\.(?:\/|$)/u.test(lower)
+    ? lower
+    : path.split("/").map(foldName).join("/");
+};
 
 /** Why a path is held by its own name, or undefined. */
 export const heldReasonOf = (path: string): HeldPathReason | undefined => {
-  for (const name of path.split("/")) {
-    const reason = HELD_NAMES.get(foldName(name));
+  for (const name of foldPath(path).split("/")) {
+    const reason = HELD_NAMES.get(name);
     if (reason !== undefined) return reason;
   }
   return undefined;
 };
 
-/** Whether `path` is `held` or lies below it, compared as a case-insensitive file system would. */
-export const isAtOrBelow = (path: string, held: string) => {
-  const folded = foldPath(path);
-  const root = foldPath(held);
-  return folded === root || folded.startsWith(`${root}/`);
+/** `a`, `a/b` and `a/b/c` for `a/b/c`. */
+export const pathPrefixes = (path: string): ReadonlyArray<string> => {
+  const parts = path.split("/");
+  return parts.map((_, index) => parts.slice(0, index + 1).join("/"));
 };
 
 /**
@@ -81,9 +86,9 @@ export const isAtOrBelow = (path: string, held: string) => {
  * and "" when it names the repository's root.
  */
 export const symlinkTargetInRepository = (linkPath: string, target: string): string | null => {
-  if (target.startsWith("/") || /^[A-Za-z]:/u.test(target)) return null;
+  if (target.startsWith("/")) return null;
   const parts = linkPath.split("/").slice(0, -1);
-  for (const part of target.replaceAll("\\", "/").split("/")) {
+  for (const part of target.split("/")) {
     if (part === "" || part === ".") continue;
     if (part !== "..") parts.push(part);
     else if (parts.pop() === undefined) return null;
@@ -106,7 +111,7 @@ export const commandPathCandidates = (commands: ReadonlyArray<string>): Readonly
       // `$PWD/` and the like name the worktree itself.
       .replaceAll(/\$\{?\w+\}?\//gu, "")
       .split(/[\s"'`;&|()<>={}$]+/u)
-      .flatMap((word) => symlinkTargetInRepository("", word) ?? [])
+      .flatMap((word) => symlinkTargetInRepository("", word.replaceAll("\\", "/")) ?? [])
       .filter((word) => word !== "")
       .slice(0, MAX_COMMAND_WORDS);
     for (const word of words) {
@@ -128,12 +133,38 @@ const patternCharacter = (character: string) => {
 
 const patternText = (path: string) => Array.from(path, patternCharacter).join("");
 
+// What a pattern compares without: ASCII case only, which is less than `foldPath` ignores.
+const asciiLower = (path: string) => path.replaceAll(/[A-Z]/gu, (letter) => letter.toLowerCase());
+
+/**
+ * The paths of held files that neither a held name nor an extra path excludes as it is spelled,
+ * such as `.cla\u200cude/settings.json`: each needs its own line, or Git would write it.
+ */
+const aliasedPaths = (extraPaths: ReadonlyArray<string>, heldPaths: ReadonlyArray<string>) => {
+  const extra = new Set(extraPaths.map(asciiLower));
+  const aliased = new Set<string>();
+  for (const path of heldPaths) {
+    const prefixes = pathPrefixes(asciiLower(path));
+    const names = asciiLower(path).split("/");
+    if (names.some((name) => HELD_NAMES.has(name)) || prefixes.some((prefix) => extra.has(prefix)))
+      continue;
+    const named = names.findIndex((name) => HELD_NAMES.has(foldName(name)));
+    aliased.add(named === -1 ? path : pathPrefixes(path)[named]!);
+  }
+  return [...aliased];
+};
+
 /**
  * Sparse-checkout lines that exclude held files, to append after the project's own: the last match
  * wins. Each needs both forms. Git matches files below an excluded folder again, so a project's own
  * `*.json` would otherwise bring `.claude/settings.json` back.
  */
-export const heldSparsePatterns = (extraPaths: ReadonlyArray<string>): ReadonlyArray<string> => [
+export const heldSparsePatterns = (
+  extraPaths: ReadonlyArray<string>,
+  heldPaths: ReadonlyArray<string>,
+): ReadonlyArray<string> => [
   ...[...HELD_NAMES.keys()].map(patternText).flatMap((name) => [`!${name}`, `!**/${name}/**`]),
-  ...extraPaths.map(patternText).flatMap((path) => [`!/${path}`, `!/${path}/**`]),
+  ...[...extraPaths, ...aliasedPaths(extraPaths, heldPaths)]
+    .map(patternText)
+    .flatMap((path) => [`!/${path}`, `!/${path}/**`]),
 ];

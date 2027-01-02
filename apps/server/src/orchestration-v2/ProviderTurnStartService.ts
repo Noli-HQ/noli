@@ -1653,11 +1653,11 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      // Before the worktree is restored, which would check out the files a Host fork holds back.
+      // Files a Host fork holds back are refused here, before anything is prepared for the turn.
       const heldFiles = Option.isNone(hostForks)
         ? undefined
         : yield* hostForks.value
-            .readyForHarness(projection.thread.id)
+            .readyForHarness(projection.thread)
             .pipe(Effect.flip, Effect.option);
       if (heldFiles !== undefined && Option.isSome(heldFiles)) {
         yield* settleStartFailure({
@@ -1713,6 +1713,8 @@ export const layer: Layer.Layer<
                     project,
                     observeCompletion: {},
                   });
+                  // Still pending, so it runs on the first turn after the files are released.
+                  if (setup.status === "skipped-for-held-files") return;
                   if (setup.status === "started" && setup.completion) {
                     if (setup.async) {
                       // A composer may have scanned the worktree before the script linked its skills.

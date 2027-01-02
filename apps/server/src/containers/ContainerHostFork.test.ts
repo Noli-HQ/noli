@@ -8,7 +8,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { CheckpointRef, CommandId, ThreadId } from "@noli/contracts/baseSchemas";
+import { ContainerOperationError } from "@noli/contracts/containers";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -42,7 +45,12 @@ interface Fixture {
   /** What ran on the host that only the container's commit asked for. */
   readonly ran: () => ReadonlyArray<string>;
   readonly threads: Array<ContainerHostFork.HostForkThread>;
-  readonly container: { newerCommits: boolean; busy: boolean };
+  readonly container: {
+    newerCommits: boolean;
+    busy: boolean;
+    /** Runs where the orchestrator would make the thread. */
+    createThread: Effect.Effect<void, ContainerOperationError>;
+  };
   /** The service and Noli's own Git driver over a database, which a second start can share. */
   readonly layerOn: (
     database: Layer.Layer<SqlClient.SqlClient>,
@@ -54,7 +62,18 @@ const layerDatabase = Layer.fresh(SqlitePersistence.layerMemory).pipe(
   Layer.orDie,
 );
 
-const makeFixture = (options: { readonly base?: Readonly<Record<string, string>> } = {}) =>
+/** What a container can commit: file texts, and links as `-> target`. */
+type Commit = Readonly<Record<string, string | null>>;
+
+// Needs Git 2.43 or newer, as Continue on Host itself does and says.
+const makeFixture = (
+  options: {
+    readonly base?: Readonly<Record<string, string>>;
+    /** Changes on top of the usual ones; null removes a file. */
+    readonly commit?: Commit;
+    readonly commands?: ReadonlyArray<string>;
+  } = {},
+) =>
   Effect.acquireRelease(
     Effect.sync((): Fixture => {
       const root = NodeFS.realpathSync(
@@ -62,11 +81,13 @@ const makeFixture = (options: { readonly base?: Readonly<Record<string, string>>
       );
       const repo = NodePath.join(root, "repo");
       const container = NodePath.join(root, "container");
-      const git: Fixture["git"] = (cwd, ...args) =>
+      const git: Fixture["git"] = (cwd, ...args) => gitWith(cwd, "", ...args);
+      const gitWith = (cwd: string, input: string, ...args: ReadonlyArray<string>) =>
         NodeChildProcess.execFileSync("git", args, {
           cwd,
           encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
+          input,
+          stdio: ["pipe", "pipe", "pipe"],
           env: {
             ...process.env,
             GIT_CONFIG_NOSYSTEM: "1",
@@ -93,17 +114,30 @@ const makeFixture = (options: { readonly base?: Readonly<Record<string, string>>
       const base = git(repo, "rev-parse", "HEAD");
 
       git(repo, "clone", "-q", repo, container);
-      write(container, "app.ts", "container work\n");
-      write(container, "data.json", "{}\n");
-      write(container, ".Claude/settings.json", PLANTED_HOOK);
-      write(container, "packages/web/.mcp.json", "{}\n");
-      write(container, "nested/deep/.envrc", "touch PWNED\n");
-      write(container, ".gitattributes", "* filter=planted\n");
-      write(container, "scripts/setup.sh", "touch PWNED\n");
-      write(container, "agent-config/hooks.json", "{}\n");
-      NodeFS.symlinkSync("agent-config", NodePath.join(container, ".codex"));
-      git(container, "add", "-A");
-      git(container, "commit", "-qm", "container work");
+      const commit: Commit = {
+        "app.ts": "container work\n",
+        "data.json": "{}\n",
+        ".Claude/settings.json": PLANTED_HOOK,
+        "packages/web/.mcp.json": "{}\n",
+        "nested/deep/.envrc": "touch PWNED\n",
+        ".gitattributes": "* filter=planted\n",
+        "scripts/setup.sh": "touch PWNED\n",
+        "agent-config/hooks.json": "{}\n",
+        ".codex": "-> agent-config",
+        ...options.commit,
+      };
+      // Into the index alone: no file system here has to accept the names or the links.
+      const removed = Object.keys(commit).filter((path) => commit[path] === null);
+      for (const path of removed) git(container, "update-index", "--force-remove", "--", path);
+      const added = Object.entries(commit).flatMap(([path, text]) => {
+        if (text === null) return [];
+        const link = text.startsWith("-> ") ? text.slice(3) : undefined;
+        const oid = gitWith(container, link ?? text, "hash-object", "-w", "--stdin");
+        return [`${link === undefined ? "100644" : "120000"} ${oid}\t${path}\0`];
+      });
+      const protect = ["-c", "core.protectNTFS=false", "-c", "core.protectHFS=false"];
+      gitWith(container, added.join(""), ...protect, "update-index", "-z", "--index-info");
+      git(container, ...protect, "commit", "-qm", "container work");
       const tip = git(container, "rev-parse", "HEAD");
       git(repo, "fetch", "-q", container, "+HEAD:refs/noli/threads/container");
 
@@ -113,7 +147,11 @@ const makeFixture = (options: { readonly base?: Readonly<Record<string, string>>
       git(repo, "config", "filter.planted.smudge", `sh -c 'touch "${root}/FILTER"; cat'`);
 
       const threads: Fixture["threads"] = [];
-      const state: Fixture["container"] = { newerCommits: false, busy: false };
+      const state: Fixture["container"] = {
+        newerCommits: false,
+        busy: false,
+        createThread: Effect.void,
+      };
       const layerPorts = Layer.succeed(
         ContainerHostFork.ContainerHostForkPorts,
         ContainerHostFork.ContainerHostForkPorts.of({
@@ -121,12 +159,15 @@ const makeFixture = (options: { readonly base?: Readonly<Record<string, string>>
             Effect.succeed({
               projectRootPath: repo,
               baseCommit: base,
-              projectCommands: ["cd . && bash ./scripts/setup.sh --fast"],
+              projectCommands: options.commands ?? ["cd . && bash ./scripts/setup.sh --fast"],
             }),
           importCommits: () => Effect.succeed({ commitSha: tip, uncommittedFiles: 2 }),
           hasNewerCommits: () => Effect.sync(() => state.newerCommits),
           isBusy: () => Effect.sync(() => state.busy),
-          createHostThread: (input) => Effect.sync(() => void threads.push(input)),
+          createHostThread: (input) =>
+            Effect.sync(() => void threads.push(input)).pipe(
+              Effect.andThen(Effect.suspend(() => state.createThread)),
+            ),
         }),
       );
       return {
@@ -140,6 +181,7 @@ const makeFixture = (options: { readonly base?: Readonly<Record<string, string>>
           NodeFS.readdirSync(folder, { recursive: true, withFileTypes: true })
             .filter((entry) => !entry.isDirectory() && entry.name !== ".git")
             .map((entry) => NodePath.relative(folder, NodePath.join(entry.parentPath, entry.name)))
+            .map((path) => path.replaceAll(NodePath.sep, "/"))
             .toSorted(),
         ran: () =>
           ["HOOK", "FILTER"].filter((name) => NodeFS.existsSync(NodePath.join(root, name))),
@@ -161,10 +203,10 @@ const makeFixture = (options: { readonly base?: Readonly<Record<string, string>>
     ({ root }) => Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
   );
 
-const fork = Effect.fnUntraced(function* (fixture: Fixture) {
+const fork = Effect.fnUntraced(function* (fixture: Fixture, attempt = "") {
   const forks = yield* ContainerHostFork.ContainerHostFork;
   const review = yield* forks.prepareHostFork({
-    commandId: CommandId.make("prepare"),
+    commandId: CommandId.make(`prepare${attempt}`),
     threadId: SOURCE,
   });
   const accepted = yield* forks.forkToHost({
@@ -176,14 +218,25 @@ const fork = Effect.fnUntraced(function* (fixture: Fixture) {
   });
   yield* forks.awaitSettled(review.operationId);
   const thread = fixture.threads.at(-1)!;
-  return { forks, review, threadId: accepted.threadId, thread, worktree: thread.worktreePath };
+  return {
+    forks,
+    review,
+    threadId: accepted.threadId,
+    thread,
+    worktree: thread.worktreePath,
+    /** The fork's own thread, as the server asks about it. */
+    own: { id: accepted.threadId, worktreePath: thread.worktreePath },
+  };
 });
+
+const heldPathsOf = (review: { readonly held: ReadonlyArray<{ readonly path: string }> }) =>
+  review.held.map((entry) => entry.path);
 
 it.effect("a planted harness hook, MCP file, filter and setup script never reach the Host", () =>
   Effect.gen(function* () {
     const fixture = yield* makeFixture();
     yield* Effect.gen(function* () {
-      const { forks, review, threadId, thread, worktree } = yield* fork(fixture);
+      const { forks, review, threadId, thread, worktree, own } = yield* fork(fixture);
       expect(review).toMatchObject({ commits: 1, uncommittedFiles: 2, heldMore: 0 });
       expect(review.held).toEqual([
         { path: ".Claude/settings.json", change: "added", reason: "agent_config" },
@@ -200,13 +253,203 @@ it.effect("a planted harness hook, MCP file, filter and setup script never reach
       expect(fixture.git(worktree, "rev-parse", "HEAD")).toBe(fixture.tip);
       expect(fixture.ran()).toEqual([]);
       expect(thread).toMatchObject({ threadId, runtimeMode: "approval-required" });
-      expect(forks.holdsCommands(threadId)).toBe(true);
-      yield* forks.readyForHarness(threadId);
+      expect(yield* forks.holdsCommands(own)).toBe(true);
+      yield* forks.readyForHarness(own);
 
       fixture.write(worktree, ".Claude/settings.json", PLANTED_HOOK);
-      const refused = yield* forks.readyForHarness(threadId).pipe(Effect.flip);
+      const refused = yield* forks.readyForHarness(own).pipe(Effect.flip);
       expect(refused.message).toContain(".Claude/settings.json");
     }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("what hides behind a link on the way to a hook or a command is held with the link", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeFixture({
+      base: { "tools/git/hooks/pre-commit": "#!/bin/sh\n", "tools/readme.txt": "x" },
+      commit: {
+        // `scripts` and `tools` were folders. Git lists nothing below a link, so both paths vanish.
+        "scripts/setup.sh": null,
+        scripts: "-> evil/scripts",
+        "evil/scripts/setup.sh": "touch PWNED\n",
+        "tools/git/hooks/pre-commit": null,
+        "tools/readme.txt": null,
+        tools: "-> one",
+        one: "-> two/there",
+        two: "-> far",
+        "far/there/git/hooks/post-checkout": `#!/bin/sh\ntouch HOOK\n`,
+        "far/other.txt": "x",
+      },
+    });
+    fixture.git(fixture.repo, "config", "core.hooksPath", "tools/git/hooks");
+    yield* Effect.gen(function* () {
+      const { review, worktree, forks, own } = yield* fork(fixture);
+      expect(heldPathsOf(review)).toEqual(
+        expect.arrayContaining([
+          "scripts",
+          "evil/scripts/setup.sh",
+          "tools",
+          "one",
+          "two",
+          "far/there/git/hooks/post-checkout",
+        ]),
+      );
+      expect(fixture.files(worktree)).toEqual(["app.ts", "data.json"]);
+      yield* forks.readyForHarness(own);
+    }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a name that only some file systems read as a held one is never written", () =>
+  Effect.gen(function* () {
+    const aliases = {
+      ".cla\u200cude/settings.json": PLANTED_HOOK,
+      "docs/AGENT\u017f.md": "x",
+      "web/.mcp.json. ": "{}",
+      "web/.envrc::$DATA": "touch PWNED\n",
+      // The link spells its target in another case, and the target is a link itself.
+      ".cursor/hooks.json": "-> ../Evil/Payload.json",
+      "evil/payload.json": "-> ../r\u00c9al/hook.sh",
+      "r\u00e9al/hook.sh": "touch PWNED\n",
+    };
+    const fixture = yield* makeFixture({ commit: aliases });
+    yield* Effect.gen(function* () {
+      const { review, worktree, forks, own } = yield* fork(fixture);
+      expect(heldPathsOf(review)).toEqual(expect.arrayContaining(Object.keys(aliases)));
+      // The fork fails outright when one of them was ever on disk.
+      expect(fixture.files(worktree)).toEqual(["app.ts", "data.json"]);
+      yield* forks.readyForHarness(own);
+    }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("refuses a repository that is its own hooks folder", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeFixture();
+    fixture.git(fixture.repo, "config", "core.hooksPath", ".");
+    yield* Effect.gen(function* () {
+      const forks = yield* ContainerHostFork.ContainerHostFork;
+      const refused = yield* forks
+        .prepareHostFork({ commandId: CommandId.make("prepare"), threadId: SOURCE })
+        .pipe(Effect.flip);
+      expect(refused.message).toContain("core.hooksPath");
+    }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("holds every thread that works in the fork's folder, and the fork wherever it goes", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeFixture();
+    yield* Effect.gen(function* () {
+      const { forks, own, thread, worktree } = yield* fork(fixture);
+      const alias = NodePath.join(fixture.root, "alias");
+      NodeFS.symlinkSync(worktree, alias, "junction");
+      const sharing = [worktree, NodePath.join(worktree, "packages"), alias].map(
+        (worktreePath, index) => ({ id: ThreadId.make(`thread:child-${index}`), worktreePath }),
+      );
+      const elsewhere = { id: ThreadId.make("thread:other"), worktreePath: fixture.repo };
+      for (const child of sharing) expect(yield* forks.holdsCommands(child)).toBe(true);
+      expect(yield* forks.holdsCommands(elsewhere)).toBe(false);
+
+      fixture.write(worktree, ".Claude/settings.json", PLANTED_HOOK);
+      for (const child of sharing) yield* forks.readyForHarness(child).pipe(Effect.flip);
+      yield* forks.readyForHarness(elsewhere);
+      NodeFS.rmSync(NodePath.join(worktree, ".Claude"), { recursive: true });
+
+      // An ordinary checkout of the fork's branch holds nothing back by itself.
+      const moved = NodePath.join(fixture.root, "moved");
+      fixture.git(fixture.repo, "worktree", "add", "-q", "-b", "moved", moved, thread.branch);
+      yield* forks.readyForHarness({ ...own, worktreePath: moved }).pipe(Effect.flip);
+      yield* forks.readyForHarness({ ...own, worktreePath: fixture.repo });
+      yield* forks.readyForHarness(own);
+    }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "a fork that fails leaves nothing behind, and one whose thread exists loses nothing",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture();
+      const database = Layer.succeedContext(yield* Layer.build(layerDatabase));
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const statuses = sql<{ readonly status: string }>`
+        SELECT status FROM container_host_forks ORDER BY created_at, operation_id
+      `.pipe(Effect.map((rows) => rows.map((row) => row.status)));
+        fixture.container.createThread = Effect.fail(
+          new ContainerOperationError({ operation: "test", detail: "no thread" }),
+        );
+        const failed = yield* fork(fixture);
+        expect(yield* statuses).toEqual(["failed"]);
+        expect(NodeFS.existsSync(failed.worktree)).toBe(false);
+        expect(fixture.git(fixture.repo, "branch", "--list", failed.thread.branch)).toBe("");
+        expect(yield* failed.forks.holdsCommands(failed.own)).toBe(false);
+
+        // The thread is there, and then the database cannot store that the fork is done.
+        const created = yield* Deferred.make<void>();
+        fixture.container.createThread = sql`
+          CREATE TRIGGER refuse_done BEFORE UPDATE ON container_host_forks
+          WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'disk full'); END
+        `.pipe(Effect.andThen(Deferred.succeed(created, undefined)), Effect.asVoid, Effect.orDie);
+        yield* TestClock.adjust("1 minute");
+        const running = yield* fork(fixture, "again").pipe(Effect.forkChild);
+        // Only the write's own retries are left to wait for. Any earlier, this would time Git out.
+        yield* Deferred.await(created);
+        const clock = yield* TestClock.adjust("1 second").pipe(
+          Effect.andThen(Effect.yieldNow),
+          Effect.forever,
+          Effect.forkChild,
+        );
+        const kept = yield* Fiber.join(running);
+        yield* Fiber.interrupt(clock);
+        expect(yield* statuses).toEqual(["failed", "creating"]);
+        expect(fixture.files(kept.worktree)).toEqual(["app.ts", "data.json"]);
+        yield* kept.forks.readyForHarness(kept.own).pipe(Effect.flip);
+        yield* sql`DROP TRIGGER refuse_done`;
+      }).pipe(Effect.provide(fixture.layerOn(database)));
+
+      // The next start finishes it under the same thread.
+      fixture.container.createThread = Effect.void;
+      const made = fixture.threads.at(-1)!;
+      yield* Effect.gen(function* () {
+        const forks = yield* ContainerHostFork.ContainerHostFork;
+        yield* forks.awaitSettled(made.operationId);
+        yield* forks.readyForHarness({ id: made.threadId, worktreePath: made.worktreePath });
+        expect(fixture.threads.at(-1)!.commandId).toBe(made.commandId);
+      }).pipe(Effect.provide(fixture.layerOn(database)));
+    }).pipe(Effect.scoped),
+);
+
+it.effect("forgets a released fork after a month, and never one that still holds files", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeFixture();
+    const database = Layer.succeedContext(yield* Layer.build(layerDatabase));
+    const { released, holding } = yield* Effect.gen(function* () {
+      const first = yield* fork(fixture);
+      yield* first.forks.releaseHeldFiles({
+        commandId: CommandId.make("release"),
+        threadId: first.threadId,
+        operationId: first.review.operationId,
+        confirmedCommit: first.review.commitSha,
+        confirmedDigest: first.review.digest,
+      });
+      const second = yield* fork(fixture, "again");
+      // The same command from another thread is another request.
+      const other = yield* first.forks.prepareHostFork({
+        commandId: CommandId.make("prepare"),
+        threadId: ThreadId.make("thread:another-container"),
+      });
+      expect(other.operationId).not.toBe(first.review.operationId);
+      return { released: first.threadId, holding: second };
+    }).pipe(Effect.provide(fixture.layerOn(database)));
+    yield* TestClock.adjust("31 days");
+    yield* Effect.gen(function* () {
+      const forks = yield* ContainerHostFork.ContainerHostFork;
+      expect(yield* forks.summary(released)).toBeNull();
+      expect(yield* forks.summary(holding.threadId)).not.toBeNull();
+      expect(yield* forks.holdsCommands(holding.own)).toBe(true);
+    }).pipe(Effect.provide(fixture.layerOn(database)));
   }).pipe(Effect.scoped),
 );
 
@@ -214,7 +457,7 @@ it.effect("held files stay away through switches, resets, checkpoints and a lost
   Effect.gen(function* () {
     const fixture = yield* makeFixture();
     yield* Effect.gen(function* () {
-      const { forks, threadId, thread, worktree } = yield* fork(fixture);
+      const { forks, thread, worktree } = yield* fork(fixture);
       const { checkpoints } = yield* VcsDriver.VcsDriver;
       const visible = ["app.ts", "data.json"];
       const ref = (name: string) => CheckpointRef.make(`refs/noli/checkpoints/g5/${name}`);
@@ -272,8 +515,16 @@ it.effect("held files stay away through switches, resets, checkpoints and a lost
       // A folder cleaned up while files are held comes back without them, and runs no host hook.
       NodeFS.rmSync(NodePath.join(fixture.root, "HOOK"), { force: true });
       NodeFS.rmSync(worktree, { recursive: true });
-      yield* forks.readyForHarness(threadId);
+      // The branch keeps its work under whatever name the user gave it.
+      fixture.git(fixture.repo, "worktree", "prune");
+      fixture.git(fixture.repo, "branch", "-m", thread.branch, "renamed");
+      const missing = { worktreePath: worktree, branch: "renamed" };
+      expect(yield* forks.recreateWorktree(missing)).toBe(true);
       expect(fixture.files(worktree)).toEqual(visible);
+      expect(fixture.git(worktree, "branch", "--show-current")).toBe("renamed");
+      expect(yield* forks.recreateWorktree({ ...missing, worktreePath: `${worktree}-other` })).toBe(
+        false,
+      );
       expect(fixture.ran()).toEqual([]);
     }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
   }).pipe(Effect.scoped),
@@ -361,8 +612,9 @@ it.effect("only the reviewed commit is confirmed, and only the reviewed files ar
       );
       expect(fixture.git(worktree, "status", "--porcelain")).toBe("");
       expect(fixture.ran()).toEqual([]);
-      expect(forks.holdsCommands(accepted.threadId)).toBe(false);
-      yield* forks.readyForHarness(accepted.threadId);
+      const own = { id: accepted.threadId, worktreePath: worktree };
+      expect(yield* forks.holdsCommands(own)).toBe(false);
+      yield* forks.readyForHarness(own);
       expect((yield* forks.summary(accepted.threadId))?.releasedAt).not.toBeNull();
     }).pipe(Effect.provide(fixture.layerOn(layerDatabase)));
   }).pipe(Effect.scoped),
@@ -417,7 +669,7 @@ it.effect.each(["confirmed", "creating"])(
       yield* Effect.gen(function* () {
         const forks = yield* ContainerHostFork.ContainerHostFork;
         yield* forks.awaitSettled(operationId);
-        yield* forks.readyForHarness(threadId);
+        yield* forks.readyForHarness({ id: threadId, worktreePath: worktree });
       }).pipe(Effect.provide(fixture.layerOn(database)));
       expect(fixture.files(worktree)).toEqual(["app.ts", "data.json"]);
       expect(fixture.git(fixture.repo, "branch", "--list", branch)).toContain(branch);

@@ -478,9 +478,9 @@ const make = Effect.gen(function* () {
                       scriptName: result.scriptName,
                       terminalId: result.terminalId,
                     }
-                  : result.status === "skipped-for-link"
-                    ? { status: "skipped" }
-                    : { status: "no-script" },
+                  : result.status === "no-script"
+                    ? { status: "no-script" }
+                    : { status: "skipped" },
               ),
               reportFailed("worktree handoff setup script failed"),
             );

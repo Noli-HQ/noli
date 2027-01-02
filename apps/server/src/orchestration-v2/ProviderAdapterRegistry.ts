@@ -151,13 +151,12 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                       }),
                     });
                   }
+                  const candidatePaths = [
+                    input.runtimePolicy.cwd,
+                    ...(input.runtimePolicy.workspace?.folders.map((folder) => folder.path) ?? []),
+                    ...(input.runtimePolicy.workspace?.extraRoots ?? []),
+                  ].filter((candidate): candidate is string => candidate !== null);
                   if (resolvedTarget === "host") {
-                    const candidatePaths = [
-                      input.runtimePolicy.cwd,
-                      ...(input.runtimePolicy.workspace?.folders.map((folder) => folder.path) ??
-                        []),
-                      ...(input.runtimePolicy.workspace?.extraRoots ?? []),
-                    ].filter((candidate): candidate is string => candidate !== null);
                     const confinedPath = candidatePaths.find((candidate) =>
                       isInsideConfinedWorktree(candidate),
                     );
@@ -174,7 +173,12 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                   }
                   // A harness reads its hooks and instructions as it starts, in any mode.
                   if (Option.isSome(hostForks)) {
-                    yield* hostForks.value.readyForHarness(input.threadId).pipe(
+                    yield* Effect.forEach(
+                      new Set([input.runtimePolicy.cwd, ...candidatePaths]),
+                      (worktreePath) =>
+                        hostForks.value.readyForHarness({ id: input.threadId, worktreePath }),
+                      { discard: true },
+                    ).pipe(
                       Effect.mapError(
                         (cause) =>
                           new ProviderAdapter.ProviderAdapterOpenSessionError({
