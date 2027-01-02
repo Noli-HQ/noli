@@ -94,10 +94,19 @@ export function ContinueOnHostDialog({
   const forkToHost = useAtomCommand(containerEnvironment.forkToHost, { reportFailure: false });
 
   const [review, setReview] = useState<ContainerHostForkReview | null>(null);
+  const [prevCanPrepare, setPrevCanPrepare] = useState(canPrepare);
   const [preparing, setPreparing] = useState(canPrepare);
   const [submitting, setSubmitting] = useState(false);
   const [staleNotice, setStaleNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  if (prevCanPrepare !== canPrepare) {
+    setPrevCanPrepare(canPrepare);
+    if (canPrepare && review === null) {
+      setPreparing(true);
+      setError(null);
+    }
+  }
 
   const fetchReview = async () => {
     const result = await prepareHostFork({
@@ -190,21 +199,40 @@ export function ContinueOnHostDialog({
     }
   };
 
-  const commits = review?.commits ?? fallbackCommits ?? 0;
-  const uncommitted = review?.uncommittedFiles ?? fallbackUncommittedFiles ?? 0;
-  const filesSummary = gt`${plural(
-    { commits },
-    {
-      one: part`${{ commits }} commit`,
-      other: part`${{ commits }} commits`,
-    },
-  )} in a new worktree. ${plural(
-    { uncommitted },
-    {
-      one: part`${{ uncommitted }} uncommitted file stays here.`,
-      other: part`${{ uncommitted }} uncommitted files stay here.`,
-    },
-  )}`;
+  const commits = review?.commits ?? fallbackCommits;
+  const uncommitted = review?.uncommittedFiles ?? fallbackUncommittedFiles;
+  const filesSummary =
+    commits !== null && uncommitted !== null
+      ? gt`${plural(
+          { commits },
+          {
+            one: part`${{ commits }} commit`,
+            other: part`${{ commits }} commits`,
+          },
+        )} in a new worktree. ${plural(
+          { uncommitted },
+          {
+            one: part`${{ uncommitted }} uncommitted file stays here.`,
+            other: part`${{ uncommitted }} uncommitted files stay here.`,
+          },
+        )}`
+      : commits !== null
+        ? gt`${plural(
+            { commits },
+            {
+              one: part`${{ commits }} commit`,
+              other: part`${{ commits }} commits`,
+            },
+          )} in a new worktree. Uncommitted files stay here.`
+        : uncommitted !== null
+          ? gt`Committed changes move to a new worktree. ${plural(
+              { uncommitted },
+              {
+                one: part`${{ uncommitted }} uncommitted file stays here.`,
+                other: part`${{ uncommitted }} uncommitted files stay here.`,
+              },
+            )}`
+          : gt`Committed changes move to a new worktree. Uncommitted files stay here.`;
 
   const permitted = canPrepare && canFork;
 

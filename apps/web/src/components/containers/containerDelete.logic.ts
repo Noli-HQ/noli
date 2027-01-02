@@ -13,10 +13,41 @@ import {
   type ContainerProjectDeletionPreviewResult,
   type ContainerThreadDeletionPreviewResult,
 } from "@noli/contracts/containers";
+import type { AtomCommandResult } from "@noli/client-runtime/state/runtime";
+import { OrchestrationV2DispatchCommandError } from "@noli/contracts/orchestrationV2";
+import { ProjectMutationError } from "@noli/contracts/project";
 import * as Schema from "effect/Schema";
 
 const isDeleteStaleSchemaError = Schema.is(ContainerDeleteConfirmationStaleError);
 const isConfinementSchemaError = Schema.is(ContainerConfinementError);
+const isDispatchCommandSchemaError = Schema.is(OrchestrationV2DispatchCommandError);
+const isProjectMutationSchemaError = Schema.is(ProjectMutationError);
+
+const STALE_DELETE_CODES = new Set(["delete_confirmation_stale", "unimported_commits"]);
+
+/** Sentinel success value returned by thread deletion helpers when the user cancels a dialog. */
+export const THREAD_DELETE_CANCELLED = Symbol.for("noli.threadDeleteCancelled");
+
+export function isThreadDeleteCancelled(
+  result: AtomCommandResult<unknown, unknown> | null,
+): boolean {
+  return result !== null && result._tag === "Success" && result.value === THREAD_DELETE_CANCELLED;
+}
+
+/**
+ * Maps a cancelled thread delete to `null` so `deleteSelectedThreadEntries` skips it rather than
+ * recording the live thread in `deletedThreadKeys`.
+ */
+export function mapThreadDeleteResultForBulk<T extends AtomCommandResult<unknown, unknown> | null>(
+  result: T,
+): T | null {
+  return isThreadDeleteCancelled(result) ? null : result;
+}
+
+export interface ContainerDeleteStaleNotice {
+  readonly activeRun: boolean;
+  readonly detail: string | null;
+}
 
 export interface ContainerDeleteEntrySummary {
   readonly key: string;
@@ -42,24 +73,112 @@ export interface ContainerDeletePreviewState {
   readonly confirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null;
 }
 
-/** True when the server rejected a delete because a confirmation token expired or commits raced. */
-export function isContainerDeleteStaleError(error: unknown): boolean {
-  if (isDeleteStaleSchemaError(error)) return true;
-  if (isConfinementSchemaError(error)) {
-    return error.code === "delete_confirmation_stale" || error.code === "unimported_commits";
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function matchStaleDeleteNode(value: unknown): {
+  readonly matched: boolean;
+  readonly detail: string | null;
+} {
+  if (isDeleteStaleSchemaError(value)) {
+    return {
+      matched: true,
+      detail: readNonEmptyString(value.reason) ?? readNonEmptyString(value.message),
+    };
   }
-  if (typeof error !== "object" || error === null) return false;
+  if (isConfinementSchemaError(value)) {
+    return STALE_DELETE_CODES.has(value.code)
+      ? {
+          matched: true,
+          detail: readNonEmptyString(value.reason) ?? readNonEmptyString(value.message),
+        }
+      : { matched: false, detail: null };
+  }
+  if (isDispatchCommandSchemaError(value)) {
+    return value.code !== undefined && STALE_DELETE_CODES.has(value.code)
+      ? {
+          matched: true,
+          detail: readNonEmptyString(value.detail) ?? readNonEmptyString(value.message),
+        }
+      : { matched: false, detail: null };
+  }
+  if (isProjectMutationSchemaError(value)) {
+    return value.code !== undefined && STALE_DELETE_CODES.has(value.code)
+      ? { matched: true, detail: readNonEmptyString(value.message) }
+      : { matched: false, detail: null };
+  }
+  if (typeof value !== "object" || value === null) {
+    return { matched: false, detail: null };
+  }
+  const record = value as {
+    readonly _tag?: unknown;
+    readonly code?: unknown;
+    readonly detail?: unknown;
+    readonly reason?: unknown;
+    readonly message?: unknown;
+  };
   if (
-    "_tag" in error &&
-    (error as { readonly _tag?: unknown })._tag === "ContainerDeleteConfirmationStaleError"
+    record._tag === "ContainerDeleteConfirmationStaleError" ||
+    (typeof record.code === "string" && STALE_DELETE_CODES.has(record.code))
   ) {
-    return true;
+    return {
+      matched: true,
+      detail:
+        readNonEmptyString(record.reason) ??
+        readNonEmptyString(record.detail) ??
+        readNonEmptyString(record.message),
+    };
   }
-  if ("code" in error) {
-    const code = (error as { readonly code?: unknown }).code;
-    return code === "delete_confirmation_stale" || code === "unimported_commits";
+  return { matched: false, detail: null };
+}
+
+function findStaleDeleteMatch(
+  error: unknown,
+  seen = new Set<unknown>(),
+): { readonly matched: boolean; readonly detail: string | null } {
+  if (error === undefined || error === null || seen.has(error)) {
+    return { matched: false, detail: null };
   }
-  return false;
+  seen.add(error);
+
+  if (Array.isArray(error)) {
+    for (const item of error) {
+      const nested = findStaleDeleteMatch(item, seen);
+      if (nested.matched) return nested;
+    }
+    return { matched: false, detail: null };
+  }
+
+  const direct = matchStaleDeleteNode(error);
+  if (direct.matched) return direct;
+
+  if (typeof error !== "object") return { matched: false, detail: null };
+  const record = error as {
+    readonly cause?: unknown;
+    readonly error?: unknown;
+    readonly errors?: unknown;
+  };
+  for (const child of [record.cause, record.error, record.errors]) {
+    const nested = findStaleDeleteMatch(child, seen);
+    if (nested.matched) return nested;
+  }
+  return { matched: false, detail: null };
+}
+
+/** True when the server rejected a delete because a confirmation token expired, raced, or hit an active run. */
+export function isContainerDeleteStaleError(error: unknown): boolean {
+  return findStaleDeleteMatch(error).matched;
+}
+
+/** Extracts the server's stale-delete reason and flags active-run refusals so the dialog can instruct the user to stop the run first. */
+export function extractContainerDeleteStaleNotice(error: unknown): ContainerDeleteStaleNotice {
+  const match = findStaleDeleteMatch(error);
+  const detail = match.detail;
+  return {
+    activeRun: detail !== null && /\bactive run\b/i.test(detail),
+    detail,
+  };
 }
 
 /**
@@ -73,6 +192,48 @@ export function needsContainerDeleteDialog(state: ContainerDeletePreviewState): 
     state.totalUnimportedCommits > 0 ||
     state.totalUncommittedFilesInVolume > 0
   );
+}
+
+/** Classifies which action set `ContainerDeleteDialog` renders. Mode 2 (`unavailable`) never offers force-delete. */
+export function resolveContainerDeleteDialogMode(
+  state: ContainerDeletePreviewState,
+): "unavailable" | "unimported" | "ready" {
+  if (state.unavailableCount > 0 || state.previewError !== null) return "unavailable";
+  if (state.totalUnimportedCommits > 0 || state.totalUncommittedFilesInVolume > 0) {
+    return "unimported";
+  }
+  return "ready";
+}
+
+/**
+ * True when `targetThreadId` itself runs in a container or owns a cascaded side-chat / subagent
+ * container thread in `candidates` (mirroring `Orchestrator.liveDeletionCascadeIds`).
+ */
+export function hasContainerThreadInCascade(
+  targetThreadId: ThreadId,
+  targetExecutionTarget: "host" | "container" | undefined,
+  candidates: ReadonlyArray<{
+    readonly id: ThreadId;
+    readonly executionTarget?: "host" | "container" | undefined;
+    readonly lineage: {
+      readonly parentThreadId: ThreadId | null;
+      readonly relationshipToParent?: string | null | undefined;
+      readonly sideChat?: boolean | undefined;
+    };
+  }>,
+): boolean {
+  if (targetExecutionTarget === "container") return true;
+  const visited = new Set<ThreadId>([targetThreadId]);
+  for (const parentId of visited) {
+    for (const entry of candidates) {
+      if (entry.lineage.parentThreadId !== parentId) continue;
+      if (entry.lineage.sideChat === true || entry.lineage.relationshipToParent === "subagent") {
+        if (entry.executionTarget === "container") return true;
+        visited.add(entry.id);
+      }
+    }
+  }
+  return false;
 }
 
 export interface PreviewTargetOutcome<TResult> {

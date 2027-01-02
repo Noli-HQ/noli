@@ -14,13 +14,14 @@ import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { useState, type ReactNode } from "react";
 
 import "~/brand/motion.css";
-import { isElectron } from "../../env";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn, randomUUID } from "../../lib/utils";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { readLocalApi } from "../../localApi";
+import { isPreviewSupportedInRuntime } from "../../previewStateStore";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { containerEnvironment } from "../../state/containers";
+import { useEnvironmentSupportsServerBrowser } from "../../state/entities";
 import { previewEnvironment } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp } from "../../timestampFormat";
@@ -452,6 +453,9 @@ export function ContainerWall({
   const canOperatePreview = useAtomValue(
     previewEnvironment.open.permissionAtom(threadRef.environmentId),
   );
+  const serverBrowserAvailable = useEnvironmentSupportsServerBrowser(threadRef.environmentId);
+  const canOpenInAppPreview =
+    canOperatePreview && (isPreviewSupportedInRuntime() || serverBrowserAvailable);
 
   const importCommits = useAtomCommand(containerEnvironment.importCommits, {
     reportFailure: true,
@@ -489,12 +493,17 @@ export function ContainerWall({
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const nextOpening =
         reduceMotion || !wallState.wallOpen
-          ? grantAnim.openingIds
+          ? []
           : [...grantAnim.openingIds, ...added].slice(-OPENING_GRANTS_MAX);
       setGrantAnim({
         threadKey: currentThreadKey,
         knownIds: nextKnown,
         openingIds: nextOpening,
+      });
+    } else if (!wallState.wallOpen && grantAnim.openingIds.length > 0) {
+      setGrantAnim({
+        ...grantAnim,
+        openingIds: [],
       });
     }
   }
@@ -548,7 +557,7 @@ export function ContainerWall({
   };
 
   const handleOpenPortPreview = async (previewUrl: string) => {
-    if (isElectron && canOperatePreview) {
+    if (canOpenInAppPreview) {
       const result = await openPreviewSession({
         openPreview,
         threadRef,

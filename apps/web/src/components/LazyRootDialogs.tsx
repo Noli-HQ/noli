@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect } from "react";
 
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
 import {
+  cancelPendingContainerDelete,
   finishContainerDelete,
   useContainerDeleteDialogStore,
 } from "./containers/containerDeleteDialogStore";
@@ -71,12 +72,16 @@ export function DockerCleanupDialogHost() {
 export function ContainerDeleteDialogHost() {
   const pending = useContainerDeleteDialogStore((state) => state.pending);
   // oxlint-disable-next-line noli/no-unreasoned-state-sync -- cancels any pending container delete confirmation promise when the dialog host unmounts
-  useEffect(() => () => finishContainerDelete({ action: "cancel" }), []);
+  useEffect(() => () => cancelPendingContainerDelete(), []);
   if (pending === null) return null;
   return (
-    <DialogWindow onWindowClosed={() => finishContainerDelete({ action: "cancel" })}>
+    <DialogWindow onWindowClosed={() => finishContainerDelete(pending.id, { action: "cancel" })}>
       <Suspense fallback={null}>
-        <LazyContainerDeleteDialog key={pending.id} request={pending.request} />
+        <LazyContainerDeleteDialog
+          key={pending.id}
+          requestId={pending.id}
+          request={pending.request}
+        />
       </Suspense>
     </DialogWindow>
   );

@@ -1,5 +1,5 @@
 import { scopeThreadRef } from "@noli/client-runtime/environment";
-import type { EnvironmentId } from "@noli/contracts/baseSchemas";
+import type { CommandId, EnvironmentId } from "@noli/contracts/baseSchemas";
 import type { ContainerOperationKind } from "@noli/contracts/containers";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { getMessages, msg } from "gt-react";
@@ -20,12 +20,31 @@ const OPERATION_FAILURE_TITLES: Readonly<Record<ContainerOperationKind, string>>
   release_held_files: msg("Could not release held files"),
 };
 
+const suppressedOperationIds = new Set<CommandId>();
+let activeOperationToastsStop: (() => void) | null = null;
+
+/**
+ * Suppresses the global operation-failure toast for an operation whose failure is already rendered
+ * inline (for example, `importCommits` inside `ContainerDeleteDialog`).
+ */
+export function suppressContainerOperationToast(commandId: CommandId): () => void {
+  suppressedOperationIds.add(commandId);
+  return () => {
+    suppressedOperationIds.delete(commandId);
+  };
+}
+
 /**
  * Surfaces deduplicated stacked error toasts when async container operations settle as failed
- * (including failures discovered after closing and reopening the panel).
+ * (including failures discovered after closing and reopening the panel). Idempotent across calls.
  */
 export function startContainerOperationToasts(): () => void {
-  return containerEnvironment.onOperationFailure((event) => {
+  if (activeOperationToastsStop !== null) return activeOperationToastsStop;
+  const unsubscribe = containerEnvironment.onOperationFailure((event) => {
+    if (suppressedOperationIds.has(event.commandId)) {
+      suppressedOperationIds.delete(event.commandId);
+      return;
+    }
     void getMessages().then((m) => {
       toastManager.add(
         stackedThreadToast({
@@ -39,6 +58,13 @@ export function startContainerOperationToasts(): () => void {
       );
     });
   });
+  const stop = () => {
+    if (activeOperationToastsStop !== stop) return;
+    activeOperationToastsStop = null;
+    unsubscribe();
+  };
+  activeOperationToastsStop = stop;
+  return stop;
 }
 
 /** Shows a toast linking to Settings › Agents › Containers › Storage when delete cleanup pauses. */
@@ -71,54 +97,135 @@ export function showDeletePendingImportToast(
 
 const POST_DELETE_WATCH_MS = 30_000;
 
+interface ActivePendingImportWatcher {
+  baseline: number | null;
+  inFlightCount: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  router: Pick<AppRouter, "navigate">;
+  unsubscribe: (() => void) | null;
+  disposed: boolean;
+}
+
+const activeWatchersByEnv = new Map<EnvironmentId, ActivePendingImportWatcher>();
+
+function disposePendingImportWatcher(
+  environmentId: EnvironmentId,
+  watcher: ActivePendingImportWatcher,
+): void {
+  if (watcher.disposed) return;
+  watcher.disposed = true;
+  if (watcher.timer !== null) {
+    clearTimeout(watcher.timer);
+    watcher.timer = null;
+  }
+  watcher.unsubscribe?.();
+  watcher.unsubscribe = null;
+  if (activeWatchersByEnv.get(environmentId) === watcher) {
+    activeWatchersByEnv.delete(environmentId);
+  }
+}
+
+function readCachedRetainedDeletes(environmentId: EnvironmentId): number | null {
+  const live = appAtomRegistry.get(
+    containerEnvironment.engineStatusLive({ environmentId, input: {} }),
+  );
+  if (AsyncResult.isSuccess(live)) return live.value.retainedDeletes;
+  const query = appAtomRegistry.get(
+    containerEnvironment.engineStatus({ environmentId, input: {} }),
+  );
+  if (AsyncResult.isSuccess(query)) return query.value.retainedDeletes;
+  return null;
+}
+
+export interface PendingImportWatchHandle {
+  /** Keeps the watcher alive for `POST_DELETE_WATCH_MS` after a non-forced delete commits. */
+  readonly arm: () => void;
+  /** Releases this delete's claim immediately when the delete fails, cancels, or was forced. */
+  readonly cancel: () => void;
+}
+
 /**
- * Watches a machine's event-driven container engine status briefly after a non-forced container
- * deletion commits. If background cleanup pauses in `delete_pending_import` (`retainedDeletes`
- * rises), shows a warning toast linking to Settings › Containers › Storage and stops immediately.
+ * Starts (or shares) one per-environment `engineStatusLive` watcher BEFORE dispatching a
+ * non-forced container delete so the pre-delete `retainedDeletes` baseline is captured without
+ * racing fast background cleanup or duplicating toasts during bulk deletes.
  */
-export function watchContainerDeletePendingImport(
+export function beginContainerDeletePendingImportWatch(
   environmentId: EnvironmentId,
   router: Pick<AppRouter, "navigate">,
-): void {
-  let done = false;
-  let baseline: number | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let unsubscribe: (() => void) | null = null;
+): PendingImportWatchHandle {
+  let watcher = activeWatchersByEnv.get(environmentId);
+  if (watcher === undefined || watcher.disposed) {
+    const next: ActivePendingImportWatcher = {
+      baseline: readCachedRetainedDeletes(environmentId),
+      inFlightCount: 0,
+      timer: null,
+      router,
+      unsubscribe: null,
+      disposed: false,
+    };
+    activeWatchersByEnv.set(environmentId, next);
+    const dispose = appAtomRegistry.subscribe(
+      containerEnvironment.engineStatusLive({ environmentId, input: {} }),
+      (result) => {
+        if (next.disposed || !AsyncResult.isSuccess(result)) return;
+        const count = result.value.retainedDeletes;
+        if (next.baseline === null) {
+          next.baseline = count;
+          return;
+        }
+        if (count > next.baseline) {
+          const targetRouter = next.router;
+          disposePendingImportWatcher(environmentId, next);
+          showDeletePendingImportToast(environmentId, () => {
+            void targetRouter.navigate({
+              to: "/settings/containers",
+              search: {
+                project: undefined,
+                machine: environmentId,
+                checkout: undefined,
+              },
+              hash: "container-storage",
+            });
+          });
+        }
+      },
+      { immediate: true },
+    );
+    if (next.disposed) {
+      dispose();
+    } else {
+      next.unsubscribe = dispose;
+    }
+    watcher = next;
+  } else {
+    watcher.router = router;
+  }
 
-  const stop = () => {
-    if (done) return;
-    done = true;
-    if (timer !== null) clearTimeout(timer);
-    unsubscribe?.();
+  watcher.inFlightCount += 1;
+  let released = false;
+
+  const scheduleExpiryIfIdle = (target: ActivePendingImportWatcher) => {
+    if (target.disposed || target.inFlightCount > 0) return;
+    if (target.timer !== null) clearTimeout(target.timer);
+    target.timer = setTimeout(() => {
+      disposePendingImportWatcher(environmentId, target);
+    }, POST_DELETE_WATCH_MS);
   };
 
-  timer = setTimeout(stop, POST_DELETE_WATCH_MS);
-  const dispose = appAtomRegistry.subscribe(
-    containerEnvironment.engineStatusLive({ environmentId, input: {} }),
-    (result) => {
-      if (!AsyncResult.isSuccess(result)) return;
-      const count = result.value.retainedDeletes;
-      if (baseline === null) {
-        baseline = count;
-        return;
-      }
-      if (count > baseline) {
-        stop();
-        showDeletePendingImportToast(environmentId, () => {
-          void router.navigate({
-            to: "/settings/containers",
-            search: {
-              project: undefined,
-              machine: environmentId,
-              checkout: undefined,
-            },
-            hash: "container-storage",
-          });
-        });
+  return {
+    arm: () => {
+      if (released) return;
+      released = true;
+      watcher.inFlightCount = Math.max(0, watcher.inFlightCount - 1);
+      scheduleExpiryIfIdle(watcher);
+    },
+    cancel: () => {
+      if (released) return;
+      released = true;
+      watcher.inFlightCount = Math.max(0, watcher.inFlightCount - 1);
+      if (watcher.inFlightCount === 0 && watcher.timer === null) {
+        disposePendingImportWatcher(environmentId, watcher);
       }
     },
-    { immediate: true },
-  );
-  if (done) dispose();
-  else unsubscribe = dispose;
+  };
 }

@@ -1,7 +1,10 @@
 import type { ContainerDeleteConfirmation } from "@noli/contracts/containers";
 import { create } from "zustand";
 
-import type { ContainerDeletePreviewState } from "./containerDeleteHelpers";
+import type {
+  ContainerDeletePreviewState,
+  ContainerDeleteStaleNotice,
+} from "./containerDelete.logic";
 
 export type ContainerDeleteDialogResult =
   | { readonly action: "cancel" }
@@ -15,8 +18,10 @@ export type ContainerDeleteDialogResult =
 export interface ContainerDeleteDialogRequest {
   readonly kind: "thread" | "bulk" | "project";
   readonly title: string;
+  /** Optional multi-line removal context preserved when this dialog replaces the normal prompt. */
+  readonly contextDescription?: string;
   readonly initialState: ContainerDeletePreviewState;
-  readonly staleNotice?: boolean;
+  readonly staleNotice?: ContainerDeleteStaleNotice;
   readonly refreshPreview: () => Promise<ContainerDeletePreviewState>;
 }
 
@@ -45,8 +50,21 @@ export function requestContainerDelete(
   });
 }
 
-export function finishContainerDelete(result: ContainerDeleteDialogResult): void {
+/** Resolves only the matching request ID so a stale unmounted dialog can never resolve a newer one. */
+export function finishContainerDelete(
+  requestId: number,
+  result: ContainerDeleteDialogResult,
+): void {
   const pending = useContainerDeleteDialogStore.getState().pending;
+  if (pending === null || pending.id !== requestId) return;
   useContainerDeleteDialogStore.setState({ pending: null });
-  pending?.resolve(result);
+  pending.resolve(result);
+}
+
+/** Cancels whichever container delete request is currently open (used on root dialog host unmount). */
+export function cancelPendingContainerDelete(): void {
+  const pending = useContainerDeleteDialogStore.getState().pending;
+  if (pending === null) return;
+  useContainerDeleteDialogStore.setState({ pending: null });
+  pending.resolve({ action: "cancel" });
 }

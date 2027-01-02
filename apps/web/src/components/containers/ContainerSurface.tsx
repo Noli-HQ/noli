@@ -1,10 +1,16 @@
 import { useAtomValue } from "@effect/atom-react";
+import { thrownErrorMessage } from "@noli/client-runtime/errors";
 import { scopedThreadKey } from "@noli/client-runtime/environment";
 import {
   mergeContainerBlockedPage,
   projectContainerWallState,
   type ContainerDisplayState,
 } from "@noli/client-runtime/state/containers";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@noli/client-runtime/state/runtime";
+import { AuthOrchestrationOperateScope, AuthTerminalOperateScope } from "@noli/contracts/auth";
 import { CommandId } from "@noli/contracts/baseSchemas";
 import type { ContainerListBlockedResult, ContainerTaintReason } from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
@@ -28,6 +34,7 @@ import { containerEnvironment } from "../../state/containers";
 import { useProject, useQuietThreadShell, useServerConfigs } from "../../state/entities";
 import { hostEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useEnvironmentQuery } from "../../state/query";
+import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { HiddenThreadContext } from "../chat/backgroundThread";
 import { formatCpuPercent, memoryTone } from "../docker/DockerStats";
@@ -36,6 +43,7 @@ import { BrailleMeter } from "../motion/BrailleMeter";
 import { BrailleSpinner } from "../motion/BrailleSpinner";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 import { ContainerLogsDialog, RebuildContainerDialog } from "./ContainerDialogs";
 import { ContinueOnHostDialog } from "./ContinueOnHostDialog";
 import {
@@ -121,9 +129,10 @@ export function ContainerSurface({
   const shell = useQuietThreadShell(threadRef);
   const project = useProject(shell === null ? null : { environmentId, projectId: shell.projectId });
   const threadArchived = shell?.archivedAt != null;
+  const isHostThread = shell !== null && shell.executionTarget !== "container";
 
   const stateQuery = useEnvironmentQuery(
-    live && servesContainers
+    live && servesContainers && !isHostThread
       ? containerEnvironment.state({ environmentId, input: { threadId } })
       : null,
     m,
@@ -160,7 +169,7 @@ export function ContainerSurface({
   const displayState = wallState?.displayState ?? null;
 
   const statsQuery = useEnvironmentQuery(
-    live && servesContainers && servesStats && displayState === "running"
+    live && servesContainers && !isHostThread && servesStats && displayState === "running"
       ? containerEnvironment.stats({ environmentId, input: { threadId } })
       : null,
     m,
@@ -168,7 +177,8 @@ export function ContainerSurface({
 
   const canRestart = useAtomValue(containerEnvironment.restart.permissionAtom(environmentId));
   const canRebuild = useAtomValue(containerEnvironment.rebuild.permissionAtom(environmentId));
-  const canReadLogs = useAtomValue(containerEnvironment.restart.permissionAtom(environmentId));
+  const canReadLogs = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
+  const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canRetryEngine = useAtomValue(
     containerEnvironment.retryEngine.permissionAtom(environmentId),
   );
@@ -199,6 +209,16 @@ export function ContainerSurface({
     );
   }
 
+  if (isHostThread) {
+    return (
+      <div className="@container/container flex min-h-0 flex-1 flex-col">
+        <p className="px-3 py-4 text-sm text-muted-foreground">
+          <T>This thread runs on the host.</T>
+        </p>
+      </div>
+    );
+  }
+
   const handleRestart = () => {
     void restartCommand({
       environmentId,
@@ -216,15 +236,39 @@ export function ContainerSurface({
   };
 
   const handleUnsettle = async () => {
+    if (!canOperateThread) return;
     setUnsettling(true);
-    await unsettleThread(threadRef);
+    const result = await unsettleThread(threadRef);
     setUnsettling(false);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const failure = squashAtomCommandFailure(result);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to unsettle thread`,
+          description: thrownErrorMessage(failure, m) ?? gt`An error occurred.`,
+          data: { threadRef },
+        }),
+      );
+    }
   };
 
   const handleUnarchive = async () => {
+    if (!canOperateThread) return;
     setUnsettling(true);
-    await unarchiveThread(threadRef);
+    const result = await unarchiveThread(threadRef);
     setUnsettling(false);
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const failure = squashAtomCommandFailure(result);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to unarchive thread`,
+          description: thrownErrorMessage(failure, m) ?? gt`An error occurred.`,
+          data: { threadRef },
+        }),
+      );
+    }
   };
 
   const handleLoadMoreBlocked = async () => {
@@ -277,6 +321,8 @@ export function ContainerSurface({
           : gt`Loading…`;
 
   const actionsDisabled = displayState === null || displayState === "deleted";
+  const hasTopMenuActions =
+    canRestart || canRebuild || canReadLogs || (canPrepareHostFork && canForkToHost);
 
   return (
     <div className="@container/container flex min-h-0 flex-1 flex-col">
@@ -383,7 +429,7 @@ export function ContainerSurface({
                   <T>Continue on Host…</T>
                 </MenuItem>
               ) : null}
-              <MenuSeparator />
+              {hasTopMenuActions ? <MenuSeparator /> : null}
               <MenuItem
                 onClick={() =>
                   openContainerSettings({
@@ -439,14 +485,16 @@ export function ContainerSurface({
                 <span className="min-w-0 flex-1 text-muted-foreground">
                   <T>Stopped. Unsettle this thread to start it. Running programs don't restart.</T>
                 </span>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={unsettling}
-                  onClick={() => void handleUnsettle()}
-                >
-                  <T>Unsettle</T>
-                </Button>
+                {canOperateThread ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={unsettling}
+                    onClick={() => void handleUnsettle()}
+                  >
+                    <T>Unsettle</T>
+                  </Button>
+                ) : null}
               </div>
             ) : null}
 
@@ -461,14 +509,16 @@ export function ContainerSurface({
                     .
                   </T>
                 </span>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={unsettling}
-                  onClick={() => void handleUnarchive()}
-                >
-                  <T>Unarchive</T>
-                </Button>
+                {canOperateThread ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={unsettling}
+                    onClick={() => void handleUnarchive()}
+                  >
+                    <T>Unarchive</T>
+                  </Button>
+                ) : null}
               </div>
             ) : null}
 
@@ -499,11 +549,7 @@ export function ContainerSurface({
                       size="xs"
                       variant="default"
                       onClick={() => {
-                        const product =
-                          snapshot.engineStatus.status === "ready"
-                            ? snapshot.engineStatus.product
-                            : snapshot.engineStatus.product;
-                        void openLocalDockerApp(product);
+                        void openLocalDockerApp(snapshot.engineStatus.product);
                       }}
                     >
                       <T>Open Docker</T>

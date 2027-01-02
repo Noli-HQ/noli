@@ -3126,7 +3126,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   Effect.mapError((cause) => {
                     if (cause._tag === "EnvironmentAuthorizationError") return cause;
                     const detail = userFacingDispatchErrorMessage(cause);
-                    const code = dispatchErrorCode(detail);
+                    const code = dispatchErrorCode(detail, cause);
                     return new OrchestrationV2DispatchCommandError({
                       commandId: command.commandId,
                       commandType: command.type,
@@ -4839,6 +4839,9 @@ const layerWsRpc = (
                       cause._tag === "ProjectNotEmptyError" || cause._tag === "ProjectInvalidError"
                         ? cause.message
                         : "Failed to mutate project.",
+                    ...(cause._tag === "ProjectInvalidError" && cause.code !== undefined
+                      ? { code: cause.code }
+                      : {}),
                     cause,
                   }),
               ),

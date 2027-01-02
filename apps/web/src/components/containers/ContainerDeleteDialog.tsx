@@ -6,7 +6,7 @@ import {
 import { AuthTerminalOperateScope } from "@noli/contracts/auth";
 import { CommandId } from "@noli/contracts/baseSchemas";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { randomUUID } from "../../lib/utils";
@@ -33,7 +33,9 @@ import {
 } from "./containerDeleteDialogStore";
 import {
   needsContainerDeleteDialog,
+  resolveContainerDeleteDialogMode,
   waitForContainerOpSettlement,
+  type ContainerDeleteEntrySummary,
   type ContainerDeletePreviewState,
 } from "./containerDeleteHelpers";
 import {
@@ -41,16 +43,56 @@ import {
   openLocalDockerApp,
   useOpenDockerEngineSettings,
 } from "./containerNavigation";
+import { suppressContainerOperationToast } from "./containerNotifications";
 
 const MAX_LISTED_THREADS = 6;
+
+function formatEntryDataLabel(
+  entry: ContainerDeleteEntrySummary,
+  gt: ReturnType<typeof useGT>,
+): string {
+  if (entry.unimportedCommits > 0 && entry.uncommittedFilesInVolume > 0) {
+    return gt`${plural(
+      { commits: entry.unimportedCommits },
+      {
+        one: part`${{ commits: entry.unimportedCommits }} commit`,
+        other: part`${{ commits: entry.unimportedCommits }} commits`,
+      },
+    )}, ${plural(
+      { files: entry.uncommittedFilesInVolume },
+      {
+        one: part`${{ files: entry.uncommittedFilesInVolume }} file`,
+        other: part`${{ files: entry.uncommittedFilesInVolume }} files`,
+      },
+    )}`;
+  }
+  if (entry.unimportedCommits > 0) {
+    return gt`${plural(
+      { count: entry.unimportedCommits },
+      {
+        one: part`${{ count: entry.unimportedCommits }} commit`,
+        other: part`${{ count: entry.unimportedCommits }} commits`,
+      },
+    )}`;
+  }
+  return gt`${plural(
+    { count: entry.uncommittedFilesInVolume },
+    {
+      one: part`${{ count: entry.uncommittedFilesInVolume }} uncommitted file`,
+      other: part`${{ count: entry.uncommittedFilesInVolume }} uncommitted files`,
+    },
+  )}`;
+}
 
 /**
  * Reconciled container deletion dialog. Mode 1 offers import-and-delete or permission-gated force
  * delete; Mode 2 (Docker unavailable or preview error) never offers force-delete.
  */
 export function ContainerDeleteDialog({
+  requestId,
   request,
 }: {
+  readonly requestId: number;
   readonly request: ContainerDeleteDialogRequest;
 }) {
   const gt = useGT();
@@ -62,12 +104,26 @@ export function ContainerDeleteDialog({
     reportFailure: false,
   });
 
+  const abortRef = useRef<AbortController | null>(null);
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- aborts in-flight import settlement and guards post-await calls when the dialog unmounts
+  useEffect(() => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return () => {
+      controller.abort();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+    };
+  }, []);
+
   const [state, setState] = useState<ContainerDeletePreviewState>(request.initialState);
   const [busy, setBusy] = useState<"importing" | "retrying" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const isUnavailable = state.unavailableCount > 0 || state.previewError !== null;
-  const hasUnimported = state.totalUnimportedCommits > 0 || state.totalUncommittedFilesInVolume > 0;
+  const mode = resolveContainerDeleteDialogMode(state);
+  const isUnavailable = mode === "unavailable";
+  const hasUnimported = mode === "unimported";
   const singleEnvironmentId =
     state.affectedEnvironmentIds.length === 1 ? state.affectedEnvironmentIds[0]! : null;
 
@@ -99,21 +155,22 @@ export function ContainerDeleteDialog({
       appAtomRegistry.get(containerEnvironment.importCommits.permissionAtom(entry.environmentId)),
     );
 
+  const isAborted = () => abortRef.current?.signal.aborted === true;
+
   const handleRetry = async () => {
     if (busy !== null) return;
     setBusy("retrying");
     setError(null);
     const next = await request.refreshPreview();
+    if (isAborted()) return;
     setBusy(null);
-    if (!needsContainerDeleteDialog(next)) {
-      finishContainerDelete({ action: "delete", forceContainerDelete: false });
-      return;
-    }
+    // Never delete directly on retry: even a clean preview requires an explicit Delete click.
     setState(next);
   };
 
   const handleImportAndDelete = async () => {
     if (busy !== null || isUnavailable) return;
+    const signal = abortRef.current?.signal;
     setBusy("importing");
     setError(null);
 
@@ -123,7 +180,9 @@ export function ContainerDeleteDialog({
     const failedThreads: Array<string> = [];
 
     for (const entry of toImport) {
+      if (signal?.aborted) return;
       const commandId = CommandId.make(randomUUID());
+      const releaseToastSuppression = suppressContainerOperationToast(commandId);
       const accepted = await importCommits({
         environmentId: entry.environmentId,
         input: {
@@ -131,7 +190,12 @@ export function ContainerDeleteDialog({
           threadId: entry.threadId,
         },
       });
+      if (signal?.aborted) {
+        releaseToastSuppression();
+        return;
+      }
       if (accepted._tag === "Failure") {
+        releaseToastSuppression();
         if (isAtomCommandInterrupted(accepted)) {
           setBusy(null);
           return;
@@ -148,14 +212,19 @@ export function ContainerDeleteDialog({
         {
           timeoutMessage: gt`Timed out waiting for container commit import to finish.`,
           failedMessage: gt`Container commit import failed.`,
+          resolveMessage: m,
         },
+        signal === undefined ? {} : { signal },
       );
+      releaseToastSuppression();
+      if (signal?.aborted) return;
       if (!settled.ok) {
         failedThreads.push(`${entry.title || entry.threadId}: ${settled.error}`);
       }
     }
 
     const refreshed = await request.refreshPreview();
+    if (signal?.aborted) return;
     setBusy(null);
 
     if (failedThreads.length > 0) {
@@ -167,7 +236,7 @@ export function ContainerDeleteDialog({
     }
 
     if (!needsContainerDeleteDialog(refreshed)) {
-      finishContainerDelete({ action: "delete", forceContainerDelete: false });
+      finishContainerDelete(requestId, { action: "delete", forceContainerDelete: false });
       return;
     }
 
@@ -181,7 +250,7 @@ export function ContainerDeleteDialog({
 
   const handleForceDelete = () => {
     if (busy !== null || !canForceDelete || state.confirmations === null) return;
-    finishContainerDelete({
+    finishContainerDelete(requestId, {
       action: "delete",
       forceContainerDelete: true,
       confirmations: state.confirmations,
@@ -208,65 +277,122 @@ export function ContainerDeleteDialog({
         ? gt`Import and delete`
         : gt`Import all and delete`;
 
+  const descriptionContent = (() => {
+    if (isUnavailable) {
+      return (
+        <T>
+          Can't check{" "}
+          <bdi>
+            <Var>{unavailableMachineText}</Var>
+          </bdi>{" "}
+          for unimported commits while Docker is unavailable.
+        </T>
+      );
+    }
+    if (mode === "ready") {
+      if (request.kind === "thread") {
+        return gt`No unimported commits remain. Deletes the container and its home folder. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+      }
+      if (request.kind === "project") {
+        return gt`No unimported commits remain in this project's containers. Host files stay on their machines.`;
+      }
+      return gt`No unimported commits remain in the selected containers. Host files stay on their machines.`;
+    }
+    if (state.totalUnimportedCommits === 0 && state.totalUncommittedFilesInVolume > 0) {
+      if (request.kind === "thread") {
+        return gt`This container has ${plural(
+          { count: state.totalUncommittedFilesInVolume },
+          {
+            one: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted file`,
+            other: part`${{ count: state.totalUncommittedFilesInVolume }} uncommitted files`,
+          },
+        )} inside its volume. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+      }
+      return gt`Affected containers have ${plural(
+        { files: state.totalUncommittedFilesInVolume },
+        {
+          one: part`${{ files: state.totalUncommittedFilesInVolume }} uncommitted file`,
+          other: part`${{ files: state.totalUncommittedFilesInVolume }} uncommitted files`,
+        },
+      )} across ${plural(
+        { threads: affectedWithData.length },
+        {
+          one: part`${{ threads: affectedWithData.length }} thread`,
+          other: part`${{ threads: affectedWithData.length }} threads`,
+        },
+      )}. Host files stay on their machines.`;
+    }
+    if (request.kind === "thread") {
+      return gt`This container has ${plural(
+        { count: state.totalUnimportedCommits },
+        {
+          one: part`${{ count: state.totalUnimportedCommits }} unimported commit`,
+          other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
+        },
+      )}. Host files stay on ${{ machine: primaryMachineLabel }}.`;
+    }
+    return gt`Affected containers have ${plural(
+      { commits: state.totalUnimportedCommits },
+      {
+        one: part`${{ commits: state.totalUnimportedCommits }} unimported commit`,
+        other: part`${{ commits: state.totalUnimportedCommits }} unimported commits`,
+      },
+    )} across ${plural(
+      { threads: affectedWithData.length },
+      {
+        one: part`${{ threads: affectedWithData.length }} thread`,
+        other: part`${{ threads: affectedWithData.length }} threads`,
+      },
+    )}. Host files stay on their machines.`;
+  })();
+
   return (
     <Dialog
       open
       onOpenChange={(next) => {
-        if (!next && busy === null) finishContainerDelete({ action: "cancel" });
+        if (!next && busy === null) finishContainerDelete(requestId, { action: "cancel" });
       }}
     >
       <DialogPopup className="max-w-lg">
         <DialogHeader>
           <DialogTitle>{request.title}</DialogTitle>
-          <DialogDescription>
-            {isUnavailable ? (
-              <T>
-                Can't check{" "}
-                <bdi>
-                  <Var>{unavailableMachineText}</Var>
-                </bdi>{" "}
-                for unimported commits while Docker is unavailable.
-              </T>
-            ) : request.kind === "thread" ? (
-              gt`This container has ${plural(
-                { count: state.totalUnimportedCommits },
-                {
-                  one: part`${{ count: state.totalUnimportedCommits }} unimported commit`,
-                  other: part`${{ count: state.totalUnimportedCommits }} unimported commits`,
-                },
-              )}. Host files stay on ${{ machine: primaryMachineLabel }}.`
-            ) : (
-              gt`Affected containers have ${plural(
-                { commits: state.totalUnimportedCommits },
-                {
-                  one: part`${{ commits: state.totalUnimportedCommits }} unimported commit`,
-                  other: part`${{ commits: state.totalUnimportedCommits }} unimported commits`,
-                },
-              )} across ${plural(
-                { threads: affectedWithData.length },
-                {
-                  one: part`${{ threads: affectedWithData.length }} thread`,
-                  other: part`${{ threads: affectedWithData.length }} threads`,
-                },
-              )}. Host files stay on their machines.`
-            )}
-          </DialogDescription>
+          <DialogDescription>{descriptionContent}</DialogDescription>
         </DialogHeader>
 
         <DialogPanel>
-          {request.staleNotice ? (
-            <p
+          {request.staleNotice !== undefined ? (
+            <div
               role="status"
-              className="rounded-sm border border-warning/40 bg-warning-surface px-2.5 py-2 text-xs text-warning-foreground"
+              className="flex flex-col gap-1 rounded-sm border border-warning/40 bg-warning-surface px-2.5 py-2 text-xs text-warning-foreground"
             >
-              <T>
-                Container state changed while confirming deletion. Review the updated summary before
-                continuing.
-              </T>
+              <p>
+                {request.staleNotice.activeRun ? (
+                  <T>
+                    A run is still active in this container. Stop the active run first, then check
+                    again before deleting.
+                  </T>
+                ) : (
+                  <T>
+                    Container state changed while confirming deletion. Review the updated summary
+                    before continuing.
+                  </T>
+                )}
+              </p>
+              {request.staleNotice.detail !== null ? (
+                <p className="text-muted-foreground wrap-anywhere">{request.staleNotice.detail}</p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {request.contextDescription !== undefined ? (
+            <p className="whitespace-pre-line text-xs text-muted-foreground">
+              {request.contextDescription}
             </p>
           ) : null}
 
-          {!isUnavailable && state.totalUncommittedFilesInVolume > 0 ? (
+          {!isUnavailable &&
+          state.totalUnimportedCommits > 0 &&
+          state.totalUncommittedFilesInVolume > 0 ? (
             <p className="text-xs text-muted-foreground">
               {gt`${plural(
                 { count: state.totalUncommittedFilesInVolume },
@@ -289,13 +415,7 @@ export function ContainerDeleteDialog({
                     <bdi>{entry.title || entry.threadId}</bdi>
                   </span>
                   <span className="shrink-0 font-chrome text-2xs tabular-nums text-muted-foreground">
-                    {gt`${plural(
-                      { count: entry.unimportedCommits },
-                      {
-                        one: part`${{ count: entry.unimportedCommits }} commit`,
-                        other: part`${{ count: entry.unimportedCommits }} commits`,
-                      },
-                    )}`}
+                    {formatEntryDataLabel(entry, gt)}
                   </span>
                 </li>
               ))}
@@ -335,7 +455,7 @@ export function ContainerDeleteDialog({
               <Button
                 variant="outline"
                 disabled={busy !== null}
-                onClick={() => finishContainerDelete({ action: "cancel" })}
+                onClick={() => finishContainerDelete(requestId, { action: "cancel" })}
               />
             }
           >
@@ -348,7 +468,7 @@ export function ContainerDeleteDialog({
                 variant="outline"
                 disabled={busy !== null}
                 onClick={() => {
-                  finishContainerDelete({ action: "cancel" });
+                  finishContainerDelete(requestId, { action: "cancel" });
                   openDockerEngineSettings(singleEnvironmentId ?? undefined);
                 }}
               >
@@ -394,7 +514,10 @@ export function ContainerDeleteDialog({
               variant="destructive"
               disabled={busy !== null}
               onClick={() =>
-                finishContainerDelete({ action: "delete", forceContainerDelete: false })
+                finishContainerDelete(requestId, {
+                  action: "delete",
+                  forceContainerDelete: false,
+                })
               }
             >
               <T>Delete</T>

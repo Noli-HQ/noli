@@ -2444,9 +2444,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const activeThreadExecutionTarget = activeThreadShell?.executionTarget ?? "host";
   const containerSurfaceOffered =
-    isServerThread &&
-    (serverConfig?.environment.capabilities.containers === true ||
-      activeThreadExecutionTarget === "container");
+    isServerThread && serverConfig?.environment.capabilities.containers === true;
   const containerSurfaceAvailable =
     containerSurfaceOffered && canReadContainer && activeThreadExecutionTarget === "container";
   const containerSurfaceDisabledReason = !canReadContainer

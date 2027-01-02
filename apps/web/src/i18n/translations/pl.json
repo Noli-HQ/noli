@@ -6332,6 +6332,7 @@
   "00cf0dd44ca18340": "Ten obraz kontenera jest starszy niż wymagana aktualizacja zabezpieczeń.",
   "070725bd3a4a1a7f": "Broker kontenera utracił kanał sterujący.",
   "4aa4fb3cc07e9081": "Noli na tej maszynie nie obsługuje jeszcze kontenerów.",
+  "11a855b554c00977": "Ten wątek działa na hoście.",
   "4a60f865b23293c1": ["Szukaj plików ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Kliknij, aby ponowić próbę."],
   "2610f6db57c5e312": ["Pliki ", ["projectName"]],
@@ -6816,6 +6817,23 @@
   "20ef7845b99603bb": "Importowanie…",
   "ed651cf406d3b9d9": "Zaimportuj i usuń",
   "80a1d2df3b71e6b0": "Zaimportuj wszystko i usuń",
+  "4a9e492eb65611e8": ["Nie pozostały żadne niezaimportowane commity. Usuwa kontener i jego katalog domowy. Pliki na hoście zostają na maszynie ", ["machine"], "."],
+  "dfccddba104911af": "W kontenerach tego projektu nie pozostały żadne niezaimportowane commity. Pliki na hoście zostają na swoich maszynach.",
+  "3d1da4cf9483a15b": "W wybranych kontenerach nie pozostały żadne niezaimportowane commity. Pliki na hoście zostają na swoich maszynach.",
+  "76bd856f7946b194": [
+    "Ten kontener zawiera ",
+    ["count", "plural", { "one": [["count"], " niezatwierdzony plik"], "few": [["count"], " niezatwierdzone pliki"], "many": [["count"], " niezatwierdzonych plików"], "other": [["count"], " niezatwierdzonego pliku"] }],
+    " w swoim wolumenie. Pliki na hoście zostają na maszynie ",
+    ["machine"],
+    "."
+  ],
+  "9abd4758c87ae1e4": [
+    "Dotknięte kontenery zawierają ",
+    ["files", "plural", { "one": [["files"], " niezatwierdzony plik"], "few": [["files"], " niezatwierdzone pliki"], "many": [["files"], " niezatwierdzonych plików"], "other": [["files"], " niezatwierdzonego pliku"] }],
+    " w ",
+    ["threads", "plural", { "one": [["threads"], " wątku"], "few": [["threads"], " wątkach"], "many": [["threads"], " wątkach"], "other": [["threads"], " wątku"] }],
+    ". Pliki na hoście zostają na swoich maszynach."
+  ],
   "4a7c3f994a626789": [
     "Ten kontener ma ",
     ["count", "plural", { "one": [["count"], " niezaimportowany commit"], "few": [["count"], " niezaimportowane commity"], "many": [["count"], " niezaimportowanych commitów"], "other": [["count"], " niezaimportowanego commita"] }],
@@ -6842,8 +6860,15 @@
       }
     ]
   ],
+  "07c9dd4ee3f26e9a": [
+    ["commits", "plural", { "one": [["commits"], " commit"], "few": [["commits"], " commity"], "many": [["commits"], " commitów"], "other": [["commits"], " commita"] }],
+    ", ",
+    ["files", "plural", { "one": [["files"], " plik"], "few": [["files"], " pliki"], "many": [["files"], " plików"], "other": [["files"], " pliku"] }]
+  ],
   "c7a5ce82a5328a00": [["count", "plural", { "one": [["count"], " commit"], "few": [["count"], " commity"], "many": [["count"], " commitów"], "other": [["count"], " commita"] }]],
+  "f90ab3275e5ea0c5": [["count", "plural", { "one": [["count"], " niezatwierdzony plik"], "few": [["count"], " niezatwierdzone pliki"], "many": [["count"], " niezatwierdzonych plików"], "other": [["count"], " niezatwierdzonego pliku"] }]],
   "5cfac5f506fe1bdb": ["Nie można sprawdzić niezaimportowanych commitów na", " ", { "t": "bdi", "i": 1, "c": { "i": 2, "v": "v" } }, ", ", "gdy Docker jest niedostępny."],
+  "1f564baa228d4cda": "W tym kontenerze nadal trwa aktywne uruchomienie. Najpierw je zatrzymaj, a potem sprawdź ponownie przed usunięciem.",
   "7fdba6638f9990c4": "Stan kontenera zmienił się podczas potwierdzania usunięcia. Sprawdź zaktualizowane podsumowanie przed kontynuowaniem.",
   "e15b25bd53fb80a4": [["count", "plural", { "few": ["Zaimportuj ", ["count"], " projekty i rozpocznij"], "many": ["Zaimportuj ", ["count"], " projektów i rozpocznij"], "one": ["Zaimportuj ", ["count"], " projekt i rozpocznij"], "other": ["Zaimportuj ", ["count"], " projektów i rozpocznij"] }]],
   "642ecfa8af2c8496": "Zaimportuj wątki i rozpocznij",
@@ -8443,6 +8468,12 @@
     " w nowym worktree. ",
     ["uncommitted", "plural", { "one": [["uncommitted"], " niezatwierdzony plik zostaje tutaj."], "few": [["uncommitted"], " niezatwierdzone pliki zostają tutaj."], "many": [["uncommitted"], " niezatwierdzonych plików zostaje tutaj."], "other": [["uncommitted"], " niezatwierdzonego pliku zostaje tutaj."] }]
   ],
+  "428d39545f826b34": [["commits", "plural", { "one": [["commits"], " commit"], "few": [["commits"], " commity"], "many": [["commits"], " commitów"], "other": [["commits"], " commita"] }], " w nowym drzewie roboczym. Niezatwierdzone pliki zostają tutaj."],
+  "42ba044137159c82": [
+    "Zatwierdzone zmiany przechodzą do nowego drzewa roboczego. ",
+    ["uncommitted", "plural", { "one": [["uncommitted"], " niezatwierdzony plik zostaje tutaj."], "few": [["uncommitted"], " niezatwierdzone pliki zostają tutaj."], "many": [["uncommitted"], " niezatwierdzonych plików zostaje tutaj."], "other": [["uncommitted"], " niezatwierdzonego pliku zostaje tutaj."] }]
+  ],
+  "60cb370a02dab753": "Zatwierdzone zmiany przechodzą do nowego drzewa roboczego. Niezatwierdzone pliki zostają tutaj.",
   "17bc46198242e57c": "działa jako",
   "92844de7fdddce58": "ma dostęp do",
   "d6dc6a039a1c31af": "pliki",
@@ -13074,6 +13105,7 @@
   "b98c37a454423a2e": "Błąd",
   "f4298f52c4b71af8": "Wymaga przebudowy",
   "e82646f9330a8844": "Usunięty",
+  "95b4023c1d629fb6": "Nie udało się cofnąć dokończenia wątku",
   "f22361d5e1ee0bcd": "Przebudowywanie",
   "5e7f506d8ccf54bb": "Ponowne uruchamianie",
   "7f41545dc72a20ff": "Logi",

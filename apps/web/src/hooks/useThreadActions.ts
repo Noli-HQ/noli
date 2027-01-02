@@ -46,12 +46,15 @@ import { dockerEnvironment } from "../state/docker";
 import { requestContainerDelete } from "../components/containers/containerDeleteDialogStore";
 import {
   aggregateContainerDeletePreviews,
+  extractContainerDeleteStaleNotice,
+  hasContainerThreadInCascade,
   isContainerDeleteStaleError,
   needsContainerDeleteDialog,
   previewKeyForThread,
+  THREAD_DELETE_CANCELLED,
   type ContainerDeletePreviewState,
 } from "../components/containers/containerDeleteHelpers";
-import { watchContainerDeletePendingImport } from "../components/containers/containerNotifications";
+import { beginContainerDeletePendingImportWatch } from "../components/containers/containerNotifications";
 import {
   dockerDeletionPrompt,
   dockerKeptNotice,
@@ -626,24 +629,20 @@ export function useThreadActions() {
       };
     }>,
   ): boolean => {
-    if (threadExecutionTarget === "container") return true;
     const candidates =
       extraEntries ??
-      readEnvironmentThreadRefs(target.environmentId).flatMap((ref) => {
-        const shell = readThreadShell(ref);
-        return shell === null ? [] : [shell];
-      });
-    const visited = new Set<ThreadId>([target.threadId]);
-    for (const parentId of visited) {
-      for (const entry of candidates) {
-        if (entry.lineage.parentThreadId !== parentId) continue;
-        if (entry.lineage.sideChat === true || entry.lineage.relationshipToParent === "subagent") {
-          if (entry.executionTarget === "container") return true;
-          visited.add(entry.id);
-        }
-      }
-    }
-    return false;
+      (() => {
+        const live = readEnvironmentThreadRefs(target.environmentId).flatMap((ref) => {
+          const shell = readThreadShell(ref);
+          return shell === null ? [] : [shell];
+        });
+        const liveIds = new Set(live.map((entry) => entry.id));
+        const archived = readArchivedThreadShells(target.environmentId).filter(
+          (entry) => !liveIds.has(entry.id),
+        );
+        return [...live, ...archived];
+      })();
+    return hasContainerThreadInCascade(target.threadId, threadExecutionTarget, candidates);
   };
 
   const deleteThread = async (
@@ -662,25 +661,40 @@ export function useThreadActions() {
     const resolved =
       liveResolved ?? (archivedThread ? { thread: archivedThread, threadRef: target } : null);
     if (!resolved) {
+      const unresolvedConfig = appAtomRegistry
+        .get(environmentServerConfigsAtom)
+        .get(target.environmentId);
+      const unresolvedSupportsContainers =
+        unresolvedConfig?.environment?.capabilities?.containers === true;
       let threads = readEnvironmentThreadRefs(target.environmentId).flatMap((ref) => {
         const shell = readThreadShell(ref);
         return shell === null ? [] : [{ id: shell.id, lineage: shell.lineage }];
       });
-      if (
-        appAtomRegistry.get(environmentServerConfigsAtom).get(target.environmentId)
-          ?.shellThreadFamilies
-      ) {
+      if (unresolvedConfig?.shellThreadFamilies) {
         const family = await loadThreadFamily({
           environmentId: target.environmentId,
           input: { threadId: target.threadId },
         });
         if (family._tag === "Success") threads = [...family.value.threads];
       }
+      const pendingImportWatch =
+        unresolvedSupportsContainers && opts.forceContainerDelete !== true
+          ? beginContainerDeletePendingImportWatch(target.environmentId, router)
+          : null;
       const result = await deleteThreadMutation({
         environmentId: target.environmentId,
-        input: { threadId: target.threadId },
+        input: {
+          threadId: target.threadId,
+          ...(opts.forceContainerDelete === undefined
+            ? {}
+            : { forceContainerDelete: opts.forceContainerDelete }),
+          ...(opts.containerDeleteConfirmation === undefined
+            ? {}
+            : { containerDeleteConfirmation: opts.containerDeleteConfirmation }),
+        },
       });
       if (result._tag === "Success") {
+        pendingImportWatch?.arm();
         for (const ref of [
           target,
           ...threads
@@ -698,6 +712,8 @@ export function useThreadActions() {
         refreshArchivedThreadsForEnvironment(target.environmentId);
         clearTerminalUiState(target);
         clearDeletedThreadPanelState(target);
+      } else {
+        pendingImportWatch?.cancel();
       }
       return result;
     }
@@ -764,7 +780,7 @@ export function useThreadActions() {
           refreshPreview: () => previewContainerThread(threadRef, containerMachineLabel),
         });
         if (choice.action === "cancel") {
-          return AsyncResult.success(undefined);
+          return AsyncResult.success(THREAD_DELETE_CANCELLED);
         }
         forceContainerDelete = choice.forceContainerDelete;
         containerDeleteConfirmation = choice.forceContainerDelete
@@ -973,38 +989,61 @@ export function useThreadActions() {
           ...(containerDeleteConfirmation === undefined ? {} : { containerDeleteConfirmation }),
         },
       });
-    let deleteResult = await executeDeleteMutation().finally(stopWatchingHistory);
-    while (
-      deleteResult._tag === "Failure" &&
-      isContainerAffected &&
-      isContainerDeleteStaleError(squashAtomCommandFailure(deleteResult))
-    ) {
-      const refreshedPreview = await previewContainerThread(threadRef, containerMachineLabel);
-      const dialogTitle = thread.title
-        ? m(msg`Delete thread "${{ title: thread.title }}"?`)
-        : m(msg('Delete thread "this thread"?'));
-      const choice = await requestContainerDelete({
-        kind: "thread",
-        title: dialogTitle,
-        initialState: refreshedPreview,
-        staleNotice: true,
-        refreshPreview: () => previewContainerThread(threadRef, containerMachineLabel),
-      });
-      if (choice.action === "cancel") {
-        return AsyncResult.success(undefined);
-      }
-      forceContainerDelete = choice.forceContainerDelete;
-      containerDeleteConfirmation = choice.forceContainerDelete
-        ? choice.confirmations.get(previewKeyForThread(threadRef.environmentId, threadRef.threadId))
-        : undefined;
+    let pendingImportWatch =
+      isContainerAffected && forceContainerDelete !== true
+        ? beginContainerDeletePendingImportWatch(threadRef.environmentId, router)
+        : null;
+    let deleteResult: Awaited<ReturnType<typeof executeDeleteMutation>>;
+    try {
       deleteResult = await executeDeleteMutation();
+      while (
+        deleteResult._tag === "Failure" &&
+        isContainerAffected &&
+        isContainerDeleteStaleError(squashAtomCommandFailure(deleteResult))
+      ) {
+        const staleNotice = extractContainerDeleteStaleNotice(
+          squashAtomCommandFailure(deleteResult),
+        );
+        const refreshedPreview = await previewContainerThread(threadRef, containerMachineLabel);
+        const dialogTitle = thread.title
+          ? m(msg`Delete thread "${{ title: thread.title }}"?`)
+          : m(msg('Delete thread "this thread"?'));
+        const choice = await requestContainerDelete({
+          kind: "thread",
+          title: dialogTitle,
+          initialState: refreshedPreview,
+          staleNotice,
+          refreshPreview: () => previewContainerThread(threadRef, containerMachineLabel),
+        });
+        if (choice.action === "cancel") {
+          pendingImportWatch?.cancel();
+          return AsyncResult.success(THREAD_DELETE_CANCELLED);
+        }
+        forceContainerDelete = choice.forceContainerDelete;
+        containerDeleteConfirmation = choice.forceContainerDelete
+          ? choice.confirmations.get(
+              previewKeyForThread(threadRef.environmentId, threadRef.threadId),
+            )
+          : undefined;
+        if (forceContainerDelete === true) {
+          pendingImportWatch?.cancel();
+          pendingImportWatch = null;
+        } else if (pendingImportWatch === null) {
+          pendingImportWatch = beginContainerDeletePendingImportWatch(
+            threadRef.environmentId,
+            router,
+          );
+        }
+        deleteResult = await executeDeleteMutation();
+      }
+    } finally {
+      stopWatchingHistory();
     }
     if (deleteResult._tag === "Failure") {
+      pendingImportWatch?.cancel();
       return deleteResult;
     }
-    if (isContainerAffected && forceContainerDelete !== true) {
-      watchContainerDeletePendingImport(threadRef.environmentId, router);
-    }
+    pendingImportWatch?.arm();
     expireThreadUndos(threadRef, [...LIST_PLACEMENT_UNDO_KINDS, "archive"]);
     if (dockerLeft !== null) {
       const projectTitle = threadProject?.title ?? m(msg("the project"));
@@ -1517,8 +1556,21 @@ export function useThreadActions() {
       .get(environmentServerConfigsAtom)
       .get(target.environmentId);
     const supportsContainers = environmentConfig?.environment?.capabilities?.containers === true;
-    const isContainerAffected =
+    let isContainerAffected =
       supportsContainers && hasContainerInCascade(target, thread?.executionTarget);
+    if (supportsContainers && !isContainerAffected && environmentConfig?.shellThreadFamilies) {
+      const family = await loadThreadFamily({
+        environmentId: target.environmentId,
+        input: { threadId: target.threadId },
+      });
+      if (family._tag === "Success") {
+        isContainerAffected = hasContainerInCascade(
+          target,
+          thread?.executionTarget,
+          family.value.threads,
+        );
+      }
+    }
 
     if (isContainerAffected) {
       const machineLabel = environmentConfig?.environment?.label ?? m(msg("this machine"));
@@ -1535,7 +1587,7 @@ export function useThreadActions() {
           refreshPreview: () => previewContainerThread(target, machineLabel),
         });
         if (choice.action === "cancel") {
-          return AsyncResult.success(undefined);
+          return AsyncResult.success(THREAD_DELETE_CANCELLED);
         }
         const confirmation = choice.forceContainerDelete
           ? choice.confirmations.get(previewKeyForThread(target.environmentId, target.threadId))
@@ -1564,7 +1616,7 @@ export function useThreadActions() {
           return confirmationResult;
         }
         if (!confirmationResult.value) {
-          return AsyncResult.success(undefined);
+          return AsyncResult.success(THREAD_DELETE_CANCELLED);
         }
       }
       return deleteThread(target, {
@@ -1589,7 +1641,7 @@ export function useThreadActions() {
         return confirmationResult;
       }
       if (!confirmationResult.value) {
-        return AsyncResult.success(undefined);
+        return AsyncResult.success(THREAD_DELETE_CANCELLED);
       }
     }
 

@@ -14,13 +14,14 @@ import { useGT, useMessages } from "gt-react";
 import { requestContainerDelete } from "../components/containers/containerDeleteDialogStore";
 import {
   aggregateContainerDeletePreviews,
+  extractContainerDeleteStaleNotice,
   isContainerDeleteStaleError,
   mapWithConcurrency,
   needsContainerDeleteDialog,
   previewKeyForProject,
   type ContainerDeletePreviewState,
 } from "../components/containers/containerDeleteHelpers";
-import { watchContainerDeletePendingImport } from "../components/containers/containerNotifications";
+import { beginContainerDeletePendingImportWatch } from "../components/containers/containerNotifications";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
 import { readLocalApi } from "../localApi";
@@ -128,11 +129,15 @@ export function useRemoveProjectMembers() {
     let confirmedByContainerDialog = false;
 
     if (containerMembers.length > 0) {
+      if (checkProjectConnection(containerMembers, gt`Failed to remove project`, resolveMessage)) {
+        return false;
+      }
       const initialPreview = await previewMembers(containerMembers);
       if (needsContainerDeleteDialog(initialPreview)) {
         const choice = await requestContainerDelete({
           kind: "project",
           title: gt`Remove "${{ title: group.displayName }}"?`,
+          contextDescription: confirmationMessage,
           initialState: initialPreview,
           refreshPreview: () => previewMembers(containerMembers),
         });
@@ -188,29 +193,45 @@ export function useRemoveProjectMembers() {
               : {}),
           },
         });
+      let pendingImportWatch =
+        memberSupportsContainers && !memberForce
+          ? beginContainerDeletePendingImportWatch(member.environmentId, router)
+          : null;
       let rawResult = await runMemberDelete();
       while (
         rawResult._tag === "Failure" &&
         memberSupportsContainers &&
         isContainerDeleteStaleError(squashAtomCommandFailure(rawResult))
       ) {
+        const staleNotice = extractContainerDeleteStaleNotice(squashAtomCommandFailure(rawResult));
         const refreshed = await previewMembers([member]);
         const choice = await requestContainerDelete({
           kind: "project",
           title: gt`Remove "${{ title: member.title }}"?`,
+          contextDescription: confirmationMessage,
           initialState: refreshed,
-          staleNotice: true,
+          staleNotice,
           refreshPreview: () => previewMembers([member]),
         });
-        if (choice.action === "cancel") return false;
+        if (choice.action === "cancel") {
+          pendingImportWatch?.cancel();
+          return false;
+        }
         memberForce = choice.forceContainerDelete;
         memberConfirmation = choice.forceContainerDelete
           ? choice.confirmations.get(memberKey)
           : undefined;
+        if (memberForce) {
+          pendingImportWatch?.cancel();
+          pendingImportWatch = null;
+        } else if (pendingImportWatch === null) {
+          pendingImportWatch = beginContainerDeletePendingImportWatch(member.environmentId, router);
+        }
         rawResult = await runMemberDelete();
       }
       const result = mapAtomCommandResult(rawResult, () => undefined);
       if (result._tag === "Failure") {
+        pendingImportWatch?.cancel();
         reportProjectFailure(
           gt`Failed to remove "${{ title: member.title }}"`,
           result,
@@ -218,9 +239,7 @@ export function useRemoveProjectMembers() {
         );
         return false;
       }
-      if (memberSupportsContainers && !memberForce) {
-        watchContainerDeletePendingImport(member.environmentId, router);
-      }
+      pendingImportWatch?.arm();
       const projectRef = scopeProjectRef(member.environmentId, member.id);
       await waitForProjectRemoval(projectRef);
       releaseProjectDraftUploads(

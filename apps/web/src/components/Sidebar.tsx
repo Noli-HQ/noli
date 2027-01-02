@@ -168,6 +168,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
+  readEnvironmentThreadRefs,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
@@ -185,6 +186,8 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { requestContainerDelete } from "./containers/containerDeleteDialogStore";
 import {
   aggregateContainerDeletePreviews,
+  hasContainerThreadInCascade,
+  mapThreadDeleteResultForBulk,
   mapWithConcurrency,
   needsContainerDeleteDialog,
   previewKeyForThread,
@@ -3407,11 +3410,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         return thread ? [thread] : [];
       });
       const configs = appAtomRegistry.get(environmentServerConfigsAtom);
-      const containerThreads = targetThreads.filter(
-        (thread) =>
-          configs.get(thread.environmentId)?.environment.capabilities.containers === true &&
-          thread.executionTarget === "container",
-      );
+      const envCandidatesCache = new Map<
+        EnvironmentId,
+        ReadonlyArray<NonNullable<ReturnType<typeof readThreadShell>>>
+      >();
+      const readEnvCandidates = (environmentId: EnvironmentId) => {
+        let cached = envCandidatesCache.get(environmentId);
+        if (cached === undefined) {
+          cached = readEnvironmentThreadRefs(environmentId).flatMap((ref) => {
+            const shell = readThreadShell(ref);
+            return shell === null ? [] : [shell];
+          });
+          envCandidatesCache.set(environmentId, cached);
+        }
+        return cached;
+      };
+      const isBulkContainerAffected = (thread: (typeof targetThreads)[number]) =>
+        configs.get(thread.environmentId)?.environment.capabilities.containers === true &&
+        hasContainerThreadInCascade(
+          thread.id,
+          thread.executionTarget,
+          readEnvCandidates(thread.environmentId),
+        );
+      const containerThreads = targetThreads.filter(isBulkContainerAffected);
       let bulkForceContainerDelete = false;
       let bulkContainerConfirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null =
         null;
@@ -3507,13 +3528,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         delete: async ({ threadKey }, deletedThreadKeys) => {
           const thread = threadByKeyRef.current.get(threadKey);
           if (!thread) return null;
-          const isContainerThread =
-            configs.get(thread.environmentId)?.environment.capabilities.containers === true &&
-            thread.executionTarget === "container";
+          const isContainerThread = isBulkContainerAffected(thread);
           const confirmation = bulkForceContainerDelete
             ? bulkContainerConfirmations?.get(previewKeyForThread(thread.environmentId, thread.id))
             : undefined;
-          return deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
+          const result = await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
             deletedThreadKeys,
             ...(isContainerThread
               ? {
@@ -3525,6 +3544,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 }
               : {}),
           });
+          return mapThreadDeleteResultForBulk(result);
         },
       });
       if (firstFailure !== null) {
