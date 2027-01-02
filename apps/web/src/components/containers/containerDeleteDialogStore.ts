@@ -8,7 +8,11 @@ import type {
 
 export type ContainerDeleteDialogResult =
   | { readonly action: "cancel" }
-  | { readonly action: "delete"; readonly forceContainerDelete: false }
+  | {
+      readonly action: "delete";
+      readonly forceContainerDelete: false;
+      readonly confirmations?: ReadonlyMap<string, ContainerDeleteConfirmation> | null;
+    }
   | {
       readonly action: "delete";
       readonly forceContainerDelete: true;

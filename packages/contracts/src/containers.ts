@@ -192,7 +192,7 @@ export const ContainerPreferences = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_CONTAINER_LIMITS)),
   ),
   archivedRetention: ContainerArchivedRetention.pipe(
-    Schema.withDecodingDefault(Effect.succeed("30d" as const)),
+    Schema.withDecodingDefault(Effect.succeed("keep" as const)),
   ),
 });
 export type ContainerPreferences = typeof ContainerPreferences.Type;
@@ -300,6 +300,8 @@ export const ContainerOperationKind = Schema.Literals([
   "restart",
   "rebuild",
   "import_commits",
+  "retry_retention",
+  "discard_volumes",
   "grant_site",
   "revoke_grant",
   "fork_to_host",
@@ -375,6 +377,9 @@ export const ContainerHostForkReview = Schema.Struct({
   commitSha: TrimmedNonEmptyString,
   commits: NonNegativeInt,
   uncommittedFiles: Schema.NullOr(NonNegativeInt),
+  ignoredFiles: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  stashes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  privateTags: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   held: Schema.Array(ContainerHostForkHeldEntry),
   heldMore: NonNegativeInt,
   digest: TrimmedNonEmptyString,
@@ -395,6 +400,10 @@ export const ContainerDeleteConfirmationEntry = Schema.Struct({
   threadId: ThreadId,
   generation: NonNegativeInt,
   revision: NonNegativeInt,
+  /** Canonical inspected content-state digest for volume-mode preservation verification. */
+  contentDigest: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  /** Server-evaluated flag: true only when this specific thread had unsaved commits or volume changes. */
+  requiresForce: Schema.optionalKey(Schema.Boolean),
 });
 export type ContainerDeleteConfirmationEntry = typeof ContainerDeleteConfirmationEntry.Type;
 
@@ -412,6 +421,11 @@ export const ContainerThreadDeletionPreviewEntry = Schema.Union([
     title: Schema.String,
     unimportedCommits: NonNegativeInt,
     uncommittedFilesInVolume: Schema.NullOr(NonNegativeInt),
+    ignoredFilesInVolume: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    stashCount: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    tagCount: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    unresolvedRefCount: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    hasConflicts: Schema.optionalKey(Schema.Boolean),
     workspaceMode: ContainerWorkspaceMode,
     machineLabel: TrimmedNonEmptyString,
     checkedAt: IsoDateTime,
@@ -454,6 +468,9 @@ export const ContainerPendingCleanupEntry = Schema.Struct({
   deleteBlockedReason: Schema.NullOr(Schema.String),
   lastError: Schema.NullOr(Schema.String),
   updatedAt: IsoDateTime,
+  workspaceMode: Schema.optionalKey(ContainerWorkspaceMode),
+  retentionBlockedReason: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  kind: Schema.optionalKey(Schema.Literals(["deleted", "retention_blocked"])),
 });
 export type ContainerPendingCleanupEntry = typeof ContainerPendingCleanupEntry.Type;
 
@@ -479,6 +496,10 @@ export const ContainerThreadSnapshot = Schema.Struct({
   omitted: Schema.Array(ContainerOmittedItem),
   pendingRestart: Schema.Boolean,
   hostFork: Schema.NullOr(ContainerHostForkSummary),
+  workspaceVolume: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  workspaceSeededAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  purgeAfter: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  retentionBlockedReason: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type ContainerThreadSnapshot = typeof ContainerThreadSnapshot.Type;
 
@@ -504,6 +525,10 @@ export const ContainerStateEvent = Schema.Union([
     omitted: Schema.optionalKey(Schema.Array(ContainerOmittedItem)),
     pendingRestart: Schema.optionalKey(Schema.Boolean),
     hostFork: Schema.optionalKey(Schema.NullOr(ContainerHostForkSummary)),
+    workspaceVolume: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    workspaceSeededAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+    purgeAfter: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+    retentionBlockedReason: Schema.optionalKey(Schema.NullOr(Schema.String)),
   }),
 ]);
 export type ContainerStateEvent = typeof ContainerStateEvent.Type;
@@ -619,7 +644,7 @@ export type ContainerPreviewProjectDeletionInput = typeof ContainerPreviewProjec
 export const ContainerImportAndPurgeDeletedInput = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
-  mode: Schema.Literals(["import", "discard"]),
+  mode: Schema.Literals(["import", "discard", "retry_retention"]),
   confirmation: Schema.optionalKey(ContainerDeleteConfirmation),
 });
 export type ContainerImportAndPurgeDeletedInput = typeof ContainerImportAndPurgeDeletedInput.Type;

@@ -44,6 +44,8 @@ import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerTarget from "./ContainerTarget.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
 import * as ContainerTranscripts from "./ContainerTranscripts.ts";
+import * as ContainerWorkspaceInspection from "./ContainerWorkspaceInspection.ts";
+import * as ContainerWorkspaceSeed from "./ContainerWorkspaceSeed.ts";
 import * as ConfinedFileSystem from "./confinedFileSystem.ts";
 
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/u;
@@ -101,6 +103,9 @@ export const layerHostForkPorts = Layer.effect(
     const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
     const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
     const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const workspaceInspection = yield* Effect.serviceOption(
+      ContainerWorkspaceInspection.ContainerWorkspaceInspection,
+    );
 
     const isBusy = Effect.fn("ContainerHostForkPorts.isBusy")(function* (threadId: ThreadId) {
       if (Option.isNone(projectionStore)) return false;
@@ -350,7 +355,10 @@ export const layerHostForkPorts = Layer.effect(
           detail: `Container thread ${threadId} has no private gitdir volume to import.`,
         });
       }
-      const hostObjectsDir = yield* git.resolveHostObjectsDir(record.projectRootPath);
+      const isVolumeMode = record.workspaceMode === "volume";
+      const hostObjectsDir = isVolumeMode
+        ? null
+        : yield* git.resolveHostObjectsDir(record.projectRootPath);
       const { containerNameOverride, execThreadId } = yield* uniqueInspectTag(
         "noli-hf-git",
         threadId,
@@ -408,7 +416,29 @@ export const layerHostForkPorts = Layer.effect(
               ),
             ),
       );
-      const uncommittedFiles = yield* countUncommittedFilesBestEffort(record, hostObjectsDir);
+      if (isVolumeMode && Option.isSome(workspaceInspection)) {
+        const inspected = yield* workspaceInspection.value.inspectWorkspace(record);
+        if (inspected.status === "inspected") {
+          return {
+            commitSha: imported.importedCommit,
+            uncommittedFiles: inspected.counts.uncommitted,
+            ignoredFiles: inspected.counts.ignored,
+            stashes: inspected.counts.stash,
+            privateTags: inspected.counts.tag,
+          };
+        }
+        return {
+          commitSha: imported.importedCommit,
+          uncommittedFiles: null,
+          ignoredFiles: null,
+          stashes: null,
+          privateTags: null,
+        };
+      }
+      const uncommittedFiles =
+        hostObjectsDir === null
+          ? null
+          : yield* countUncommittedFilesBestEffort(record, hostObjectsDir);
       return { commitSha: imported.importedCommit, uncommittedFiles };
     });
 
@@ -418,7 +448,10 @@ export const layerHostForkPorts = Layer.effect(
     }) {
       const record = yield* requireContainerRecord(input.threadId, "forkToHost");
       if (record.gitdirVolume === null) return false;
-      const hostObjectsDir = yield* git.resolveHostObjectsDir(record.projectRootPath);
+      const hostObjectsDir =
+        record.workspaceMode === "volume"
+          ? null
+          : yield* git.resolveHostObjectsDir(record.projectRootPath);
       const { containerNameOverride, execThreadId } = yield* uniqueInspectTag(
         "noli-hf-chk",
         input.threadId,
@@ -572,11 +605,15 @@ export const layer = (() => {
   const stage2 = Layer.mergeAll(ContainerGitAuthz.layer, ContainerRuntime.layer).pipe(
     Layer.provideMerge(stage1b),
   );
+  const stage2b = Layer.mergeAll(
+    ContainerWorkspaceSeed.layer,
+    ContainerWorkspaceInspection.layer,
+  ).pipe(Layer.provideMerge(stage2));
   const stage3 = Layer.mergeAll(
     layerEngineProbe,
     ContainerApprovals.layer,
     ContainerHostFork.layer.pipe(Layer.provide(layerHostForkPorts)),
-  ).pipe(Layer.provideMerge(stage2));
+  ).pipe(Layer.provideMerge(stage2b));
   const stage3b = Layer.mergeAll(
     ContainerEngineWatch.layer,
     ContainerExit.layer,

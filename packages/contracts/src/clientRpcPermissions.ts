@@ -276,7 +276,8 @@ export function clientRpcRequiredScopes(
     return [AuthSourceControlWriteScope, AuthOrchestrationOperateScope];
   }
   if (method === WS_METHODS.containerImportAndPurgeDeleted) {
-    return containerField(input, "mode") === "discard"
+    const mode = containerField(input, "mode");
+    return mode === "discard"
       ? [AuthTerminalOperateScope]
       : [AuthSourceControlWriteScope, AuthTerminalOperateScope];
   }

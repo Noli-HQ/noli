@@ -12,6 +12,7 @@ import {
   type ContainerEngineStatus,
   type ContainerProjectDeletionPreviewResult,
   type ContainerThreadDeletionPreviewResult,
+  type ContainerWorkspaceMode,
 } from "@noli/contracts/containers";
 import type { AtomCommandResult } from "@noli/client-runtime/state/runtime";
 import { OrchestrationV2DispatchCommandError } from "@noli/contracts/orchestrationV2";
@@ -55,9 +56,15 @@ export interface ContainerDeleteEntrySummary {
   readonly threadId: ThreadId;
   readonly title: string;
   readonly machineLabel: string;
+  readonly workspaceMode: ContainerWorkspaceMode;
   readonly status: "ready" | "unavailable";
   readonly unimportedCommits: number;
   readonly uncommittedFilesInVolume: number;
+  readonly ignoredFilesInVolume: number;
+  readonly stashCount: number;
+  readonly tagCount: number;
+  readonly unresolvedRefCount: number;
+  readonly hasConflicts: boolean;
   readonly unavailableDetail?: string;
 }
 
@@ -65,12 +72,56 @@ export interface ContainerDeletePreviewState {
   readonly entries: ReadonlyArray<ContainerDeleteEntrySummary>;
   readonly totalUnimportedCommits: number;
   readonly totalUncommittedFilesInVolume: number;
+  readonly totalIgnoredFilesInVolume: number;
+  readonly totalStashes: number;
+  readonly totalPrivateTags: number;
+  readonly totalUnresolvedRefs: number;
+  readonly hasAnyConflicts: boolean;
+  readonly hasVolumeWorkspace: boolean;
   readonly unavailableCount: number;
   readonly previewError: string | null;
   readonly affectedEnvironmentIds: ReadonlyArray<EnvironmentId>;
   readonly unavailableMachineLabels: ReadonlyArray<string>;
   /** Server-issued tokens keyed by scoped thread key (thread/bulk) or scoped project key (project). */
   readonly confirmations: ReadonlyMap<string, ContainerDeleteConfirmation> | null;
+}
+
+/** True when an entry holds any unimported commit or Inside Docker volume-only data. */
+export function entryHasPreservationData(entry: ContainerDeleteEntrySummary): boolean {
+  return (
+    entry.status === "ready" &&
+    (entry.unimportedCommits > 0 ||
+      entry.uncommittedFilesInVolume > 0 ||
+      entry.ignoredFilesInVolume > 0 ||
+      entry.stashCount > 0 ||
+      entry.tagCount > 0 ||
+      entry.unresolvedRefCount > 0 ||
+      entry.hasConflicts)
+  );
+}
+
+/**
+ * True only when this specific thread requires `forceContainerDelete: true` to delete.
+ * Keeps bulk deletes isolated so a dirty volume sibling never forces Host worktree removal
+ * on a clean `bind_worktree` thread.
+ */
+export function entryRequiresForceDelete(entry: ContainerDeleteEntrySummary): boolean {
+  if (entry.status !== "ready") return false;
+  return entry.workspaceMode === "volume"
+    ? entryHasPreservationData(entry)
+    : entry.unimportedCommits > 0;
+}
+
+/** True when preview state holds any non-commit volume data that requires discard confirmation. */
+export function hasNonCommitVolumeData(state: ContainerDeletePreviewState): boolean {
+  return (
+    state.totalUncommittedFilesInVolume > 0 ||
+    state.totalIgnoredFilesInVolume > 0 ||
+    state.totalStashes > 0 ||
+    state.totalPrivateTags > 0 ||
+    state.totalUnresolvedRefs > 0 ||
+    state.hasAnyConflicts
+  );
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -189,8 +240,9 @@ export function needsContainerDeleteDialog(state: ContainerDeletePreviewState): 
   return (
     state.unavailableCount > 0 ||
     state.previewError !== null ||
+    (state.hasVolumeWorkspace && state.confirmations === null) ||
     state.totalUnimportedCommits > 0 ||
-    state.totalUncommittedFilesInVolume > 0
+    hasNonCommitVolumeData(state)
   );
 }
 
@@ -198,8 +250,14 @@ export function needsContainerDeleteDialog(state: ContainerDeletePreviewState): 
 export function resolveContainerDeleteDialogMode(
   state: ContainerDeletePreviewState,
 ): "unavailable" | "unimported" | "ready" {
-  if (state.unavailableCount > 0 || state.previewError !== null) return "unavailable";
-  if (state.totalUnimportedCommits > 0 || state.totalUncommittedFilesInVolume > 0) {
+  if (
+    state.unavailableCount > 0 ||
+    state.previewError !== null ||
+    (state.hasVolumeWorkspace && state.confirmations === null)
+  ) {
+    return "unavailable";
+  }
+  if (state.totalUnimportedCommits > 0 || hasNonCommitVolumeData(state)) {
     return "unimported";
   }
   return "ready";
@@ -277,6 +335,16 @@ export function aggregateContainerDeletePreviews(
     const { result } = item.outcome;
     if (result.unavailableCount > 0 || result.confirmation === null) {
       allConfirmed = false;
+      if (
+        result.affected.length > 0 &&
+        result.confirmation === null &&
+        result.unavailableCount === 0
+      ) {
+        unavailableCount += 1;
+        unavailableMachines.add(item.machineLabel);
+        previewError =
+          previewError ?? "Container deletion could not be confirmed for all affected threads.";
+      }
     } else {
       confirmations.set(item.key, result.confirmation);
     }
@@ -284,6 +352,38 @@ export function aggregateContainerDeletePreviews(
     for (const affected of result.affected) {
       const entryKey = scopedThreadKey(scopeThreadRef(item.environmentId, affected.threadId));
       if (affected._tag === "ready") {
+        // Fail closed for volume-mode entries if any preservation count is explicitly null.
+        const volumeCountsIncomplete =
+          affected.workspaceMode === "volume" &&
+          (affected.uncommittedFilesInVolume === null ||
+            affected.ignoredFilesInVolume === null ||
+            affected.stashCount === null ||
+            affected.tagCount === null ||
+            affected.unresolvedRefCount === null);
+        if (volumeCountsIncomplete) {
+          allConfirmed = false;
+          unavailableMachines.add(affected.machineLabel);
+          previewError =
+            previewError ?? "Inside Docker workspace state could not be verified completely.";
+          entriesByThreadKey.set(entryKey, {
+            key: entryKey,
+            environmentId: item.environmentId,
+            threadId: affected.threadId,
+            title: affected.title,
+            machineLabel: affected.machineLabel,
+            workspaceMode: "volume",
+            status: "unavailable",
+            unimportedCommits: 0,
+            uncommittedFilesInVolume: 0,
+            ignoredFilesInVolume: 0,
+            stashCount: 0,
+            tagCount: 0,
+            unresolvedRefCount: 0,
+            hasConflicts: false,
+            unavailableDetail: "Inside Docker workspace state could not be verified completely.",
+          });
+          continue;
+        }
         const existing = entriesByThreadKey.get(entryKey);
         if (existing === undefined || existing.status !== "unavailable") {
           entriesByThreadKey.set(entryKey, {
@@ -292,9 +392,15 @@ export function aggregateContainerDeletePreviews(
             threadId: affected.threadId,
             title: affected.title,
             machineLabel: affected.machineLabel,
+            workspaceMode: affected.workspaceMode,
             status: "ready",
             unimportedCommits: affected.unimportedCommits,
             uncommittedFilesInVolume: affected.uncommittedFilesInVolume ?? 0,
+            ignoredFilesInVolume: affected.ignoredFilesInVolume ?? 0,
+            stashCount: affected.stashCount ?? 0,
+            tagCount: affected.tagCount ?? 0,
+            unresolvedRefCount: affected.unresolvedRefCount ?? 0,
+            hasConflicts: affected.hasConflicts === true,
           });
         }
       } else {
@@ -305,9 +411,15 @@ export function aggregateContainerDeletePreviews(
           threadId: affected.threadId,
           title: affected.title,
           machineLabel: affected.machineLabel,
+          workspaceMode: "bind_worktree",
           status: "unavailable",
           unimportedCommits: 0,
           uncommittedFilesInVolume: 0,
+          ignoredFilesInVolume: 0,
+          stashCount: 0,
+          tagCount: 0,
+          unresolvedRefCount: 0,
+          hasConflicts: false,
           unavailableDetail: affected.detail,
         });
       }
@@ -325,12 +437,26 @@ export function aggregateContainerDeletePreviews(
   const entries = [...entriesByThreadKey.values()];
   let totalUnimportedCommits = 0;
   let totalUncommittedFilesInVolume = 0;
+  let totalIgnoredFilesInVolume = 0;
+  let totalStashes = 0;
+  let totalPrivateTags = 0;
+  let totalUnresolvedRefs = 0;
+  let hasAnyConflicts = false;
+  let hasVolumeWorkspace = false;
   for (const entry of entries) {
+    if (entry.workspaceMode === "volume") {
+      hasVolumeWorkspace = true;
+    }
     if (entry.status === "unavailable") {
       unavailableCount += 1;
     } else {
       totalUnimportedCommits += entry.unimportedCommits;
       totalUncommittedFilesInVolume += entry.uncommittedFilesInVolume;
+      totalIgnoredFilesInVolume += entry.ignoredFilesInVolume;
+      totalStashes += entry.stashCount;
+      totalPrivateTags += entry.tagCount;
+      totalUnresolvedRefs += entry.unresolvedRefCount;
+      if (entry.hasConflicts) hasAnyConflicts = true;
     }
   }
 
@@ -338,6 +464,12 @@ export function aggregateContainerDeletePreviews(
     entries,
     totalUnimportedCommits,
     totalUncommittedFilesInVolume,
+    totalIgnoredFilesInVolume,
+    totalStashes,
+    totalPrivateTags,
+    totalUnresolvedRefs,
+    hasAnyConflicts,
+    hasVolumeWorkspace,
     unavailableCount,
     previewError,
     affectedEnvironmentIds: [...affectedEnvironments],

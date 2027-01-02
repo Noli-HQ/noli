@@ -134,7 +134,7 @@ describe("settingInheritanceLayers", () => {
       ...DEFAULT_SERVER_SETTINGS,
       containerPreferences: {
         limits: { cpuCores: 8, memoryGb: 16, pidsLimit: 1024 },
-        archivedRetention: "keep" as const,
+        archivedRetention: "30d" as const,
       },
     };
     const target = {
@@ -153,8 +153,8 @@ describe("settingInheritanceLayers", () => {
         "archivedRetention",
       ).map((layer) => [layer.key, layer.value]),
     ).toEqual([
-      ["environment", "Keep"],
-      ["built-in", "Delete after 30 days"],
+      ["environment", "Delete after 30 days"],
+      ["built-in", "Keep"],
     ]);
 
     expect(

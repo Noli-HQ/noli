@@ -144,6 +144,29 @@ describe("searchSettings", () => {
       expect(navPaths.includes("/settings/containers")).toBe(enabled);
       expect(searchPaths.includes("/settings/containers")).toBe(enabled);
       expect(searchItems.some((item) => item.id === "keybinding-container.restart")).toBe(enabled);
+      const allContainerAvailable = filterAvailableSettingsSearchItems({
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        hasContainersEnvironment: enabled,
+      });
+      expect(
+        searchSettings("Inside Docker", allContainerAvailable).some(
+          (item) => item.id === "container-workspace-mode",
+        ),
+      ).toBe(enabled);
+      expect(
+        searchSettings("Isolate provider sign-in", allContainerAvailable).some(
+          (item) => item.id === "container-isolate-provider-auth",
+        ),
+      ).toBe(enabled);
+      expect(
+        searchSettings("Approved local model servers", allContainerAvailable).some(
+          (item) => item.id === "container-model-accounts",
+        ),
+      ).toBe(enabled);
     }
   });
 

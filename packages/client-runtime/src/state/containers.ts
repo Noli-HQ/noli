@@ -7,6 +7,7 @@ import type {
   ContainerEngineStatus,
   ContainerGrantScope,
   ContainerGrantSiteInput,
+  ContainerImportAndPurgeDeletedInput,
   ContainerListBlockedResult,
   ContainerLogEvent,
   ContainerOperationKind,
@@ -207,6 +208,26 @@ export function applyContainerStateEvent(
     omitted: event.omitted ?? previous.omitted,
     pendingRestart: event.pendingRestart ?? previous.pendingRestart,
     hostFork: event.hostFork !== undefined ? event.hostFork : previous.hostFork,
+    ...(event.workspaceVolume !== undefined
+      ? { workspaceVolume: event.workspaceVolume }
+      : previous.workspaceVolume !== undefined
+        ? { workspaceVolume: previous.workspaceVolume }
+        : {}),
+    ...(event.workspaceSeededAt !== undefined
+      ? { workspaceSeededAt: event.workspaceSeededAt }
+      : previous.workspaceSeededAt !== undefined
+        ? { workspaceSeededAt: previous.workspaceSeededAt }
+        : {}),
+    ...(event.purgeAfter !== undefined
+      ? { purgeAfter: event.purgeAfter }
+      : previous.purgeAfter !== undefined
+        ? { purgeAfter: previous.purgeAfter }
+        : {}),
+    ...(event.retentionBlockedReason !== undefined
+      ? { retentionBlockedReason: event.retentionBlockedReason }
+      : previous.retentionBlockedReason !== undefined
+        ? { retentionBlockedReason: previous.retentionBlockedReason }
+        : {}),
   };
 }
 
@@ -457,6 +478,9 @@ export function projectContainerWallState(
         break;
       case "import_commits":
         importingCommits = true;
+        break;
+      case "retry_retention":
+      case "discard_volumes":
         break;
       case "fork_to_host":
         forkingToHost = true;
@@ -800,7 +824,12 @@ export function createContainerEnvironmentAtoms<R, E>(
     Atom.make((get) => {
       let count = Option.getOrElse(get.self<number>(), () => 0);
       const unsubscribe = opsTracker.onSettled((event) => {
-        if (event.environmentId === environmentId && event.operation.kind === "import_commits") {
+        if (
+          event.environmentId === environmentId &&
+          (event.operation.kind === "import_commits" ||
+            event.operation.kind === "retry_retention" ||
+            event.operation.kind === "discard_volumes")
+        ) {
           count += 1;
           get.setSelf(count);
         }
@@ -974,7 +1003,15 @@ export function createContainerEnvironmentAtoms<R, E>(
     importAndPurgeDeleted: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:containers:import-and-purge-deleted",
       tag: WS_METHODS.containerImportAndPurgeDeleted,
-      ...trackOpHooks(() => ({ kind: "import_commits", deletedCleanup: true })),
+      ...trackOpHooks<ContainerImportAndPurgeDeletedInput>((input) => ({
+        kind:
+          input.mode === "retry_retention"
+            ? "retry_retention"
+            : input.mode === "discard"
+              ? "discard_volumes"
+              : "import_commits",
+        deletedCleanup: true,
+      })),
       onSuccess: (target, registry) =>
         Effect.sync(() => {
           opsTracker.markAccepted(

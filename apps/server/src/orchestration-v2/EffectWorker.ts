@@ -756,15 +756,16 @@ export const layerExecutor: Layer.Layer<
               : Effect.void;
           }
           case "container.cleanup": {
-            const { force, desiredRevision } = effect.request;
+            const { force, desiredRevision, expectedContentDigest } = effect.request;
             return Option.isSome(containers)
               ? containers.value
-                  .deleteThread(
-                    effect.threadId,
-                    desiredRevision === undefined
-                      ? { force }
-                      : { force, expectedDesiredRevision: desiredRevision },
-                  )
+                  .deleteThread(effect.threadId, {
+                    force,
+                    ...(desiredRevision === undefined
+                      ? {}
+                      : { expectedDesiredRevision: desiredRevision }),
+                    ...(expectedContentDigest === undefined ? {} : { expectedContentDigest }),
+                  })
                   .pipe(
                     Effect.catch((error) =>
                       Effect.logWarning("container cleanup pending for deleted thread", {

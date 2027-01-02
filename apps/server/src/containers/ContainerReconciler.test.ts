@@ -30,6 +30,7 @@ import * as NodeSqliteClient from "@noli/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -39,6 +40,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -79,6 +82,8 @@ import * as ContainerReconciler from "./ContainerReconciler.ts";
 import * as ContainerRuntime from "./ContainerRuntime.ts";
 import * as ContainerStore from "./ContainerStore.ts";
 import * as ContainerToolsVolume from "./ContainerToolsVolume.ts";
+import * as ContainerWorkspaceInspection from "./ContainerWorkspaceInspection.ts";
+import * as ContainerWorkspaceSeed from "./ContainerWorkspaceSeed.ts";
 
 interface HarnessState {
   readonly records: Map<string, ContainerRecord>;
@@ -88,6 +93,18 @@ interface HarnessState {
   readonly blockedHits: Map<string, ContainerStore.ContainerBlockedHitRow>;
   readonly blockedOverflowByThread: Map<string, number>;
   readonly clearHomePendingByThread: Map<string, boolean>;
+  readonly workspaceVolumeByThread: Map<string, string | null>;
+  readonly workspaceSeededAtByThread: Map<string, string | null>;
+  readonly workContainerAdmittedByThread: Map<string, boolean>;
+  readonly claudeVolumeByThread: Map<string, string | null>;
+  readonly codexVolumeByThread: Map<string, string | null>;
+  readonly opencodeVolumeByThread: Map<string, string | null>;
+  readonly antigravityVolumeByThread: Map<string, string | null>;
+  readonly uncommittedFilesByThread: Map<string, number | null>;
+  readonly purgeAfterByThread: Map<string, string | null>;
+  readonly retentionBlockedReasonByThread: Map<string, string | null>;
+  onStateUpdated?: ((threadId: ThreadId, patch: ContainerStore.ContainerStatePatch) => void) | null;
+  onClaimRetentionPurge?: ((threadId: ThreadId, claimed: boolean) => void) | null;
   readonly runtimeResources: Map<string, ContainerStore.ContainerRuntimeResourceRow>;
   readonly removedRegisteredOrphans: Array<{
     readonly containerName: string;
@@ -156,6 +173,18 @@ const makeHarness = <TExtra = never>(options?: {
     blockedHits: new Map(),
     blockedOverflowByThread: new Map(),
     clearHomePendingByThread: new Map(),
+    workspaceVolumeByThread: new Map(),
+    workspaceSeededAtByThread: new Map(),
+    workContainerAdmittedByThread: new Map(),
+    claudeVolumeByThread: new Map(),
+    codexVolumeByThread: new Map(),
+    opencodeVolumeByThread: new Map(),
+    antigravityVolumeByThread: new Map(),
+    uncommittedFilesByThread: new Map(),
+    purgeAfterByThread: new Map(),
+    retentionBlockedReasonByThread: new Map(),
+    onStateUpdated: null,
+    onClaimRetentionPurge: null,
     runtimeResources: new Map(),
     removedRegisteredOrphans: [],
     cleanupOrder: [],
@@ -332,6 +361,102 @@ const makeHarness = <TExtra = never>(options?: {
           return true;
         }),
       ),
+      blockDeleteOnDrift: Effect.fn("TestStore.blockDeleteOnDrift")((threadId, reason, updatedAt) =>
+        Effect.sync(() => {
+          const cur = state.records.get(threadId);
+          if (cur === undefined) return;
+          state.records.set(threadId, {
+            ...cur,
+            forceDelete: false,
+            deleteBlockedReason: reason,
+            lastError: reason,
+            actualState:
+              cur.desiredState === "deleted" && cur.actualState !== "deleted"
+                ? "delete_pending_import"
+                : cur.actualState,
+            revision: cur.revision + 1,
+            updatedAt,
+          });
+        }),
+      ),
+      nextDueRetention: Effect.fn("TestStore.nextDueRetention")(() =>
+        Effect.sync(() => {
+          let earliest: { readonly threadId: ThreadId; readonly purgeAfter: string } | null = null;
+          for (const rec of state.records.values()) {
+            if (rec.actualState === "deleted") continue;
+            const blocked = state.retentionBlockedReasonByThread.get(rec.threadId) ?? null;
+            if (blocked !== null) continue;
+            const due = state.purgeAfterByThread.get(rec.threadId) ?? null;
+            if (due === null) continue;
+            if (
+              earliest === null ||
+              due < earliest.purgeAfter ||
+              (due === earliest.purgeAfter && rec.threadId < earliest.threadId)
+            ) {
+              earliest = { threadId: rec.threadId, purgeAfter: due };
+            }
+          }
+          return earliest;
+        }),
+      ),
+      listRetentionBlocked: Effect.fn("TestStore.listRetentionBlocked")(() =>
+        Effect.sync(() => {
+          const out: Array<{
+            readonly record: ContainerRecord;
+            readonly retentionBlockedReason: string;
+          }> = [];
+          for (const rec of state.records.values()) {
+            if (rec.actualState === "deleted") continue;
+            const reason = state.retentionBlockedReasonByThread.get(rec.threadId) ?? null;
+            if (reason !== null) {
+              out.push({ record: rec, retentionBlockedReason: reason });
+            }
+          }
+          return out;
+        }),
+      ),
+      listArchivedForRetention: Effect.fn("TestStore.listArchivedForRetention")(() =>
+        Effect.sync(() =>
+          [...state.records.values()]
+            .filter(
+              (rec) =>
+                rec.desiredState === "absent" &&
+                rec.actualState === "absent" &&
+                (rec.homeVolume !== null ||
+                  rec.gitdirVolume !== null ||
+                  (state.workspaceVolumeByThread.get(rec.threadId) ?? null) !== null),
+            )
+            .map((rec) => ({
+              record: rec,
+              purgeAfter: state.purgeAfterByThread.get(rec.threadId) ?? null,
+              retentionBlockedReason:
+                state.retentionBlockedReasonByThread.get(rec.threadId) ?? null,
+            })),
+        ),
+      ),
+      claimRetentionPurge: Effect.fn("TestStore.claimRetentionPurge")(
+        (threadId, expectedDesiredRevision, updatedAt) =>
+          Effect.sync(() => {
+            const cur = state.records.get(threadId);
+            if (
+              cur === undefined ||
+              cur.desiredState !== "absent" ||
+              cur.actualState === "deleted" ||
+              cur.desiredRevision !== expectedDesiredRevision
+            ) {
+              state.onClaimRetentionPurge?.(threadId, false);
+              return false;
+            }
+            state.purgeAfterByThread.set(threadId, null);
+            state.records.set(threadId, {
+              ...cur,
+              revision: cur.revision + 1,
+              updatedAt,
+            });
+            state.onClaimRetentionPurge?.(threadId, true);
+            return true;
+          }),
+      ),
       markWorktreeRemoved: Effect.fn("TestStore.markWorktreeRemoved")((threadId, removedAt) =>
         Effect.sync(() => {
           const cur = state.records.get(threadId);
@@ -372,6 +497,27 @@ const makeHarness = <TExtra = never>(options?: {
           if (patch.clearHomePending !== undefined) {
             state.clearHomePendingByThread.set(threadId, patch.clearHomePending);
           }
+          if (patch.workspaceVolume !== undefined) {
+            state.workspaceVolumeByThread.set(threadId, patch.workspaceVolume);
+          }
+          if (patch.workspaceSeededAt !== undefined) {
+            state.workspaceSeededAtByThread.set(threadId, patch.workspaceSeededAt);
+          }
+          if (patch.workContainerAdmitted !== undefined) {
+            state.workContainerAdmittedByThread.set(threadId, patch.workContainerAdmitted);
+          }
+          if (patch.antigravityVolume !== undefined) {
+            state.antigravityVolumeByThread.set(threadId, patch.antigravityVolume);
+          }
+          if (patch.uncommittedFiles !== undefined) {
+            state.uncommittedFilesByThread.set(threadId, patch.uncommittedFiles);
+          }
+          if (patch.purgeAfter !== undefined) {
+            state.purgeAfterByThread.set(threadId, patch.purgeAfter);
+          }
+          if (patch.retentionBlockedReason !== undefined) {
+            state.retentionBlockedReasonByThread.set(threadId, patch.retentionBlockedReason);
+          }
           const nextBlocked =
             patch.deleteBlockedReason !== undefined
               ? patch.deleteBlockedReason
@@ -408,6 +554,7 @@ const makeHarness = <TExtra = never>(options?: {
             revision: cur.revision + 1,
             updatedAt: patch.updatedAt,
           });
+          state.onStateUpdated?.(threadId, patch);
         }),
       ),
       getGrant: Effect.fn("TestStore.getGrant")((grantId) =>
@@ -521,12 +668,19 @@ const makeHarness = <TExtra = never>(options?: {
       getRuntimeMeta: Effect.fn("TestStore.getRuntimeMeta")((threadId) =>
         Effect.succeed({
           threadId,
-          claudeVolume: ContainerRuntime.claudeVolumeName(threadId),
-          codexVolume: ContainerRuntime.codexVolumeName(threadId),
-          opencodeVolume: ContainerRuntime.opencodeVolumeName(threadId),
-          antigravityVolume: null,
-          workspaceVolume: null,
-          workspaceSeededAt: null,
+          claudeVolume: state.claudeVolumeByThread.has(threadId)
+            ? (state.claudeVolumeByThread.get(threadId) ?? null)
+            : ContainerRuntime.claudeVolumeName(threadId),
+          codexVolume: state.codexVolumeByThread.has(threadId)
+            ? (state.codexVolumeByThread.get(threadId) ?? null)
+            : ContainerRuntime.codexVolumeName(threadId),
+          opencodeVolume: state.opencodeVolumeByThread.has(threadId)
+            ? (state.opencodeVolumeByThread.get(threadId) ?? null)
+            : ContainerRuntime.opencodeVolumeName(threadId),
+          antigravityVolume: state.antigravityVolumeByThread.get(threadId) ?? null,
+          workspaceVolume: state.workspaceVolumeByThread.get(threadId) ?? null,
+          workspaceSeededAt: state.workspaceSeededAtByThread.get(threadId) ?? null,
+          workContainerAdmitted: state.workContainerAdmittedByThread.get(threadId) === true,
           volumeLayout: 3,
           gitdirSeededAt: "2026-12-01T00:00:00.000Z",
           threadBranch: null,
@@ -534,9 +688,9 @@ const makeHarness = <TExtra = never>(options?: {
           overlayMounted: null,
           clearHomePending: state.clearHomePendingByThread.get(threadId) === true,
           blockedOverflow: state.blockedOverflowByThread.get(threadId) ?? 0,
-          uncommittedFiles: null,
-          purgeAfter: null,
-          retentionBlockedReason: null,
+          uncommittedFiles: state.uncommittedFilesByThread.get(threadId) ?? null,
+          purgeAfter: state.purgeAfterByThread.get(threadId) ?? null,
+          retentionBlockedReason: state.retentionBlockedReasonByThread.get(threadId) ?? null,
         }),
       ),
       upsertBlockedHits: Effect.fn("TestStore.upsertBlockedHits")((input) =>
@@ -746,6 +900,7 @@ const makeHarness = <TExtra = never>(options?: {
         }
         return state.unimportedCommits;
       }),
+      listHostImportedShas: Effect.fn("TestGit.listHostImportedShas")(() => Effect.succeed([])),
       cleanupIsolation: Effect.fn("TestGit.cleanupIsolation")(() => Effect.void),
     }),
   );
@@ -826,6 +981,10 @@ const makeHarness = <TExtra = never>(options?: {
           claudeVolume: ContainerRuntime.claudeVolumeName(input.threadId),
           codexVolume: ContainerRuntime.codexVolumeName(input.threadId),
           opencodeVolume: ContainerRuntime.opencodeVolumeName(input.threadId),
+          workspaceVolume:
+            input.workspaceMode === "volume"
+              ? (input.workspaceVolume ?? ContainerRuntime.workspaceVolumeName(input.threadId))
+              : null,
           gitdirVolume: ContainerRuntime.gitdirVolumeName(input.threadId),
           volumeLayout: 3,
           gitdirSeededAt: "2026-12-01T00:00:00.000Z",
@@ -1536,11 +1695,14 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
   );
 
   it.effect(
-    "ContainerGit.importCommits fails closed when history update-ref fails before force-fetch runs",
+    "ContainerGit.importCommits fetches only into staging and leaves live refs untouched when atomic promotion fails",
     () => {
       const calls: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> = [];
       const headSha = "1".repeat(40);
       const prevSha = "2".repeat(40);
+      const threadId = ThreadId.make("t-history-guard");
+      const liveImportedRef = ContainerGit.hostImportedThreadRef(threadId);
+      const liveBranchPrefix = ContainerGit.hostImportedBranchPrefix(threadId);
       const makeHandle = (stdout: string, exitCode: number) =>
         ({
           pid: 1,
@@ -1557,19 +1719,31 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
               if (cmd._tag !== "StandardCommand") return makeHandle("", 1);
               const args = cmd.args.map(String);
               calls.push({ command: cmd.command, args });
-              // Container rev-parse HEAD -> headSha
-              if (args.includes("rev-parse") && args.includes("HEAD^{commit}")) {
+              // Container rev-parse HEAD or staged HEAD/branch verification -> headSha
+              if (args.includes("rev-parse") && args.includes("--verify")) {
                 return makeHandle(`${headSha}\n`, 0);
               }
               // Container branch list -> main
               if (args.includes("for-each-ref") && args.includes("refs/heads")) {
                 return makeHandle(`main ${headSha}\n`, 0);
               }
+              // Orphan staging sweep, existing history refs, and existing branch refs -> empty
+              if (
+                args.includes("for-each-ref") &&
+                args.some(
+                  (a) =>
+                    a.startsWith("refs/noli/import-staging/") ||
+                    a.startsWith("refs/noli/thread-history/") ||
+                    a.startsWith("refs/noli/thread-branches/"),
+                )
+              ) {
+                return makeHandle("", 0);
+              }
               // Host prior imported tips -> prevSha
               if (args.includes("for-each-ref")) {
                 return makeHandle(`${prevSha}\n`, 0);
               }
-              // Host history pin update-ref FAILS -> must abort before fetch!
+              // Atomic promotion `update-ref --stdin -z` FAILS -> live refs must stay untouched.
               if (args.includes("update-ref")) {
                 return makeHandle("", 1);
               }
@@ -1601,7 +1775,7 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
         const containerGit = yield* ContainerGit.ContainerGit;
         const exit = yield* Effect.exit(
           containerGit.importCommits({
-            threadId: ThreadId.make("t-history-guard"),
+            threadId,
             projectRootPath: "/repo/main",
             brokerBin: "/usr/local/bin/noli-container-broker",
             controlSocketPath: "/tmp/noli-test-git/b.sock",
@@ -1609,8 +1783,19 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           }),
         );
         expect(Exit.isFailure(exit)).toBe(true);
-        // Verify `git fetch` was NEVER invoked after history update-ref failed, and `--workdir /tmp` was passed.
-        expect(calls.some((c) => c.args.includes("fetch"))).toBe(false);
+        // Fetch must write ONLY into temporary staging refs, NEVER live thread/branch refs.
+        const fetchCalls = calls.filter((c) => c.args.includes("fetch"));
+        expect(fetchCalls).toHaveLength(1);
+        const fetchArgs = fetchCalls[0]!.args;
+        expect(fetchArgs.some((a) => a.includes("refs/noli/import-staging/"))).toBe(true);
+        expect(fetchArgs.some((a) => a.includes(liveImportedRef))).toBe(false);
+        expect(fetchArgs.some((a) => a.includes(liveBranchPrefix))).toBe(false);
+        // Atomic promotion used NUL-delimited `update-ref --stdin -z` with hooks disabled.
+        const promoteCall = calls.find((c) => c.args.includes("update-ref"));
+        expect(promoteCall).toBeDefined();
+        expect(promoteCall!.args).toContain("-z");
+        expect(promoteCall!.args).toContain("core.hooksPath=/dev/null");
+        expect(promoteCall!.args).toContain("hook.reference-transaction.enabled=false");
         const brokerCalls = calls.filter((c) => c.command.includes("noli-container-broker"));
         expect(brokerCalls.length).toBeGreaterThan(0);
         for (const call of brokerCalls) {
@@ -4258,6 +4443,9 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           const modelGateway = yield* ContainerModelGateway.ContainerModelGateway;
           const openCodeLaunch = yield* ContainerOpenCodeLaunch.ContainerOpenCodeLaunch;
           const linuxHarnesses = yield* LinuxHarnesses.LinuxHarnesses;
+          const workspaceSeed = yield* ContainerWorkspaceSeed.ContainerWorkspaceSeed;
+          const workspaceInspection =
+            yield* ContainerWorkspaceInspection.ContainerWorkspaceInspection;
           expect(typeof engineWatch.park).toBe("function");
           expect(typeof hostFork.prepareHostFork).toBe("function");
           expect(typeof previews.bind).toBe("function");
@@ -4266,6 +4454,8 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           expect(typeof modelGateway.bindThreadAccount).toBe("function");
           expect(typeof openCodeLaunch.prepare).toBe("function");
           expect(typeof linuxHarnesses.lease).toBe("function");
+          expect(typeof workspaceSeed.seedWorkspace).toBe("function");
+          expect(typeof workspaceInspection.inspectWorkspace).toBe("function");
         }).pipe(Effect.provide(fullLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
@@ -4324,6 +4514,880 @@ describe("ContainerReconciler M1 lifecycle and security gates", () => {
           expect(state.removedVolumes).toContain(gitdirVol);
         }),
       ).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
+    },
+  );
+
+  it.effect(
+    "volume-mode preview embeds contentDigest, blocks project confirmation when any child is unknown, and preserves volumes on post-stop drift",
+    () => {
+      const threadA = ThreadId.make("t-vol-delete-a");
+      const threadB = ThreadId.make("t-vol-delete-b");
+      const projectId = ProjectId.make("p-vol-delete");
+      const digestClean = "1".repeat(64);
+      const digestDrifted = "2".repeat(64);
+      let inspectOutcomeA: ContainerWorkspaceInspection.WorkspaceInspectionResult = {
+        status: "inspected",
+        workspaceMode: "volume",
+        counts: {
+          unimportedCommits: 0,
+          uncommitted: 2,
+          ignored: 1,
+          stash: 1,
+          tag: 1,
+          unresolvedRef: 1,
+          hasConflicts: false,
+          inProgressOperation: false,
+        },
+        contentDigest: digestClean,
+        checkedAt: "2027-01-01T00:00:00.000Z",
+      };
+      let inspectOutcomeB: ContainerWorkspaceInspection.WorkspaceInspectionResult = {
+        status: "unknown",
+        reason: "docker_stopped",
+        detail: "Docker stopped during project preview",
+      };
+      const inspectionLayer = Layer.succeed(
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection,
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection.of({
+          inspectWorkspace: (rec) =>
+            Effect.succeed(rec.threadId === threadA ? inspectOutcomeA : inspectOutcomeB),
+        }),
+      );
+      const { state, layer } = makeHarness({ extraLayers: inspectionLayer });
+
+      const seedVolumeRecord = (id: ThreadId) => {
+        const wsVol = ContainerRuntime.workspaceVolumeName(id);
+        state.records.set(id, {
+          threadId: id,
+          projectId,
+          executionTarget: "container",
+          workspaceMode: "volume",
+          worktreePath: null,
+          projectRootPath: "/tmp/repo-vol",
+          containerId: `cid-${id}`,
+          engineId: state.connectedEngineId,
+          image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+          toolsVolume: null,
+          gitdirVolume: ContainerRuntime.gitdirVolumeName(id),
+          homeVolume: ContainerRuntime.homeVolumeName(id),
+          baseRef: ContainerGit.hostBaseKeepRef(id),
+          baseCommit: "a".repeat(40),
+          generation: 1,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "running",
+          actualState: "running",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        });
+        state.workspaceVolumeByThread.set(id, wsVol);
+        state.workspaceSeededAtByThread.set(id, "2027-01-01T00:01:00.000Z");
+        state.antigravityVolumeByThread.set(id, ContainerRuntime.antigravityVolumeName(id));
+      };
+
+      return Effect.gen(function* () {
+        seedVolumeRecord(threadA);
+        seedVolumeRecord(threadB);
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+
+        // 1. Project preview with one unknown child refuses confirmation token (no partial delete).
+        const projectPreview = yield* reconciler.previewProjectDeletion({
+          projectId,
+          machineLabel: "Studio",
+        });
+        expect(projectPreview.unavailableCount).toBe(1);
+        expect(projectPreview.confirmation).toBeNull();
+
+        // 2. Single-thread preview surfaces full preservation inventory + canonical contentDigest.
+        const preview = yield* reconciler.previewThreadDeletion({
+          threadId: threadA,
+          machineLabel: "Studio",
+        });
+        expect(preview.confirmation).not.toBeNull();
+        expect(preview.affected[0]).toMatchObject({
+          _tag: "ready",
+          threadId: threadA,
+          workspaceMode: "volume",
+          uncommittedFilesInVolume: 2,
+          ignoredFilesInVolume: 1,
+          stashCount: 1,
+          tagCount: 1,
+          unresolvedRefCount: 1,
+          hasConflicts: false,
+        });
+        const confirmedDigests = yield* reconciler.validateDeleteConfirmation({
+          scope: "thread",
+          targetId: threadA,
+          affectedThreadIds: [threadA],
+          confirmation: preview.confirmation!,
+          activeRunThreadIds: new Set(),
+        });
+        expect(confirmedDigests.get(threadA)).toEqual({
+          contentDigest: digestClean,
+          requiresForce: true,
+        });
+
+        // 3. Post-stop drift preserves volumes as delete_pending_import and clears forceDelete!
+        if (inspectOutcomeA.status === "inspected") {
+          inspectOutcomeA = {
+            ...inspectOutcomeA,
+            contentDigest: digestDrifted,
+          };
+        }
+        const driftExit = yield* Effect.exit(
+          reconciler.deleteThread(threadA, {
+            force: true,
+            expectedContentDigest: digestClean,
+          }),
+        );
+        expect(Exit.isFailure(driftExit)).toBe(true);
+        expect(state.removedVolumes).toEqual([]);
+        const blockedRec = state.records.get(threadA)!;
+        expect(blockedRec.actualState).toBe("delete_pending_import");
+        expect(blockedRec.forceDelete).toBe(false);
+        expect(blockedRec.deleteBlockedReason).toContain("changed after deletion preview");
+
+        const pending = yield* reconciler.listPendingCleanups();
+        expect(pending.entries).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              threadId: threadA,
+              workspaceMode: "volume",
+              kind: "deleted",
+            }),
+          ]),
+        );
+
+        // 4. Matching confirmed digest purges all owned Docker volumes (including workspace & antigravity).
+        yield* reconciler.deleteThread(threadA, {
+          force: true,
+          expectedContentDigest: digestDrifted,
+        });
+        expect(state.records.get(threadA)?.actualState).toBe("deleted");
+        expect(state.removedVolumes).toContain(ContainerRuntime.workspaceVolumeName(threadA));
+        expect(state.removedVolumes).toContain(ContainerRuntime.antigravityVolumeName(threadA));
+        expect(state.removedVolumes).toContain(ContainerRuntime.gitdirVolumeName(threadA));
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "indexed retention worker keeps by default, parks dirty archived volume as retention_blocked with zero periodic reinspection, and resumes on explicit retry",
+    () => {
+      const threadId = ThreadId.make("t-vol-retention");
+      const projectId = ProjectId.make("p-vol-retention");
+      let inspectCount = 0;
+      let workspaceClean = false;
+      const inspectionLayer = Layer.succeed(
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection,
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection.of({
+          inspectWorkspace: () => {
+            inspectCount += 1;
+            return Effect.succeed({
+              status: "inspected" as const,
+              workspaceMode: "volume" as const,
+              counts: {
+                unimportedCommits: 0,
+                uncommitted: workspaceClean ? 0 : 3,
+                ignored: workspaceClean ? 0 : 1,
+                stash: 0,
+                tag: 0,
+                unresolvedRef: 0,
+                hasConflicts: false,
+                inProgressOperation: false,
+              },
+              contentDigest: workspaceClean ? "c".repeat(64) : "d".repeat(64),
+              checkedAt: "2027-01-01T00:00:00.000Z",
+            });
+          },
+        }),
+      );
+      const { state, layer } = makeHarness({
+        settingsOverrides: {
+          containerPreferences: {
+            limits: { cpuCores: 4, memoryGb: 4, pidsLimit: 512 },
+            archivedRetention: "30d",
+          },
+        },
+        extraLayers: inspectionLayer,
+      });
+
+      return Effect.gen(function* () {
+        const wsVol = ContainerRuntime.workspaceVolumeName(threadId);
+        state.records.set(threadId, {
+          threadId,
+          projectId,
+          executionTarget: "container",
+          workspaceMode: "volume",
+          worktreePath: null,
+          projectRootPath: "/tmp/repo-ret",
+          containerId: "cid-ret-1",
+          engineId: state.connectedEngineId,
+          image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+          toolsVolume: null,
+          gitdirVolume: ContainerRuntime.gitdirVolumeName(threadId),
+          homeVolume: ContainerRuntime.homeVolumeName(threadId),
+          baseRef: ContainerGit.hostBaseKeepRef(threadId),
+          baseCommit: "a".repeat(40),
+          generation: 1,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "running",
+          actualState: "running",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        });
+        state.workspaceVolumeByThread.set(threadId, wsVol);
+        state.workspaceSeededAtByThread.set(threadId, "2027-01-01T00:01:00.000Z");
+
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        yield* reconciler.archiveThread(threadId);
+
+        // Archive schedules indexed purgeAfter 30 days ahead; zero inspection runs before due.
+        expect(state.purgeAfterByThread.get(threadId)).not.toBeNull();
+        expect(inspectCount).toBe(0);
+
+        // Advance TestClock 30 days -> retention worker fires ONCE, sees uncommitted/ignored, parks as retention_blocked.
+        const parkedLatch = yield* Deferred.make<void>();
+        state.onStateUpdated = (tid, patch) => {
+          if (tid === threadId && patch.retentionBlockedReason != null) {
+            Deferred.doneUnsafe(parkedLatch, Exit.void);
+          }
+        };
+        yield* TestClock.adjust(Duration.days(31));
+        yield* Deferred.await(parkedLatch);
+
+        expect(inspectCount).toBe(1);
+        expect(state.purgeAfterByThread.get(threadId)).toBeNull();
+        expect(state.retentionBlockedReasonByThread.get(threadId)).toContain("uncommitted");
+        expect(state.removedVolumes).toEqual([]);
+
+        const pending = yield* reconciler.listPendingCleanups();
+        expect(pending.entries).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              threadId,
+              kind: "retention_blocked",
+              workspaceMode: "volume",
+            }),
+          ]),
+        );
+
+        // Advancing another 60 days causes ZERO periodic reinspection (Rule #6 idle at rest).
+        yield* TestClock.adjust(Duration.days(60));
+        expect(inspectCount).toBe(1);
+
+        // Once workspace is clean, explicit retry_retention re-inspects and purges owned volumes.
+        workspaceClean = true;
+        const retryCmd = CommandId.make("cmd-retry-retention-1");
+        const settled = yield* Deferred.make<void>();
+        state.onOperationSettled = (op) => {
+          if (op === retryCmd) {
+            Deferred.doneUnsafe(settled, Exit.void);
+          }
+        };
+        yield* reconciler.importAndPurgeDeleted({
+          commandId: retryCmd,
+          threadId,
+          mode: "retry_retention",
+        });
+        yield* Deferred.await(settled);
+
+        expect(inspectCount).toBe(2);
+        expect(state.retentionBlockedReasonByThread.get(threadId)).toBeNull();
+        expect(state.removedVolumes).toContain(wsVol);
+        expect(state.removedVolumes).toContain(ContainerRuntime.gitdirVolumeName(threadId));
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "ContainerGit real-Git volume countUnimportedCommits handles Host-only SHAs and importCommits handles D/F branch renames",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const root = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "noli-git-df-" }),
+          );
+          const hostRepo = path.join(root, "host");
+          const containerWork = path.join(root, "container-work");
+          const containerGitdir = path.join(root, "container.git");
+          const brokerBin = path.join(root, "fake-broker.sh");
+          const threadId = ThreadId.make("t-git-df-1");
+
+          const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+            Effect.scoped(
+              spawner.string(
+                ChildProcess.make("git", ["-C", cwd, ...args], {
+                  cwd,
+                  extendEnv: true,
+                  env: {
+                    GIT_CONFIG_NOSYSTEM: "1",
+                    GIT_CONFIG_GLOBAL: "/dev/null",
+                    GIT_AUTHOR_NAME: "Test",
+                    GIT_AUTHOR_EMAIL: "test@example.com",
+                    GIT_COMMITTER_NAME: "Test",
+                    GIT_COMMITTER_EMAIL: "test@example.com",
+                  },
+                }),
+              ),
+            ).pipe(Effect.map((s) => s.trim()));
+
+          yield* fs.makeDirectory(hostRepo, { recursive: true });
+          yield* runGit(hostRepo, ["init", "-b", "main"]);
+          yield* fs.writeFileString(path.join(hostRepo, "base.txt"), "base\n");
+          yield* runGit(hostRepo, ["add", "base.txt"]);
+          yield* runGit(hostRepo, ["commit", "-m", "base"]);
+          const baseSha = yield* runGit(hostRepo, ["rev-parse", "HEAD"]);
+
+          // Clone standalone container work + bare gitdir at baseSha BEFORE creating Host-only commit.
+          yield* runGit(root, ["clone", hostRepo, containerWork]);
+          yield* runGit(root, ["clone", "--bare", hostRepo, containerGitdir]);
+
+          // Create a Host-only imported commit that does NOT exist in containerGitdir!
+          yield* fs.writeFileString(path.join(hostRepo, "host-only.txt"), "host\n");
+          yield* runGit(hostRepo, ["add", "host-only.txt"]);
+          yield* runGit(hostRepo, ["commit", "-m", "host-only"]);
+          const hostOnlySha = yield* runGit(hostRepo, ["rev-parse", "HEAD"]);
+          yield* runGit(hostRepo, ["reset", "--hard", baseSha]);
+          yield* runGit(hostRepo, [
+            "update-ref",
+            `${ContainerGit.hostImportedHistoryPrefix(threadId)}/${hostOnlySha}`,
+            hostOnlySha,
+          ]);
+
+          // Create commit c1 on branch `foo` inside containerGitdir.
+          yield* runGit(containerWork, ["checkout", "-b", "foo"]);
+          yield* fs.writeFileString(path.join(containerWork, "f1.txt"), "one\n");
+          yield* runGit(containerWork, ["add", "f1.txt"]);
+          yield* runGit(containerWork, ["commit", "-m", "c1"]);
+          const c1 = yield* runGit(containerWork, ["rev-parse", "HEAD"]);
+          yield* runGit(containerWork, ["push", containerGitdir, "HEAD:refs/heads/foo"]);
+          yield* runGit(containerGitdir, ["symbolic-ref", "HEAD", "refs/heads/foo"]);
+
+          // Fake broker executable translating `-- git --git-dir=/noli/gitdir ...` and `git-upload-pack /noli/gitdir`.
+          const escapedGitdir = containerGitdir.replaceAll("'", "'\\''");
+          yield* fs.writeFileString(
+            brokerBin,
+            [
+              "#!/bin/sh",
+              "set -eu",
+              'while [ "$#" -gt 0 ]; do',
+              '  if [ "$1" = "--" ]; then shift; break; fi',
+              "  shift",
+              "done",
+              'cmd="$1"',
+              "shift",
+              'if [ "$cmd" = "git-upload-pack" ]; then',
+              `  exec git-upload-pack '${escapedGitdir}'`,
+              "fi",
+              "shift",
+              `exec "$cmd" --git-dir='${escapedGitdir}' "$@"`,
+              "",
+            ].join("\n"),
+          );
+          yield* fs.chmod(brokerBin, 0o755);
+
+          const pathsLayer = Layer.succeed(
+            ContainerPaths.ContainerPaths,
+            ContainerPaths.ContainerPaths.of({
+              stateDir: root,
+              controlSocketPath: path.join(root, "b.sock"),
+              ingressSocketPath: path.join(root, "i.sock"),
+              caRootDir: path.join(root, "ca"),
+              gitPointersDir: path.join(root, "gp"),
+              identitiesDir: path.join(root, "id"),
+              caDirFor: (id) => path.join(root, "ca", id),
+              gitPointerPathFor: (id) => path.join(root, "gp", `${id}.gitfile`),
+              passwdPathFor: (id) => path.join(root, "id", `${id}.passwd`),
+              groupPathFor: (id) => path.join(root, "id", `${id}.group`),
+            }),
+          );
+          const gitLayer = ContainerGit.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                pathsLayer,
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const cgit = yield* ContainerGit.ContainerGit;
+            const importInput = {
+              threadId,
+              projectRootPath: hostRepo,
+              brokerBin,
+              controlSocketPath: path.join(root, "b.sock"),
+              containerUser: "1000:1000",
+            };
+
+            // 1. Volume-mode countUnimportedCommits succeeds even though hostOnlySha is absent from containerGitdir.
+            const unimportedBefore = yield* cgit.countUnimportedCommits({
+              ...importInput,
+              baseCommit: baseSha,
+              workspaceMode: "volume",
+            });
+            expect(unimportedBefore).toBe(1);
+
+            // 2. Import branch `foo` (c1), then rename `foo` -> `foo/bar` (c2) and re-import.
+            const firstImport = yield* cgit.importCommits(importInput);
+            expect(firstImport.importedCommit).toBe(c1);
+            const branchPrefix = ContainerGit.hostImportedBranchPrefix(threadId);
+            const historyPrefix = ContainerGit.hostImportedHistoryPrefix(threadId);
+            expect(yield* runGit(hostRepo, ["rev-parse", `${branchPrefix}/foo`])).toBe(c1);
+
+            yield* runGit(containerWork, ["branch", "-m", "foo", "foo/bar"]);
+            yield* fs.writeFileString(path.join(containerWork, "f2.txt"), "two\n");
+            yield* runGit(containerWork, ["add", "f2.txt"]);
+            yield* runGit(containerWork, ["commit", "-m", "c2"]);
+            const c2 = yield* runGit(containerWork, ["rev-parse", "HEAD"]);
+            yield* runGit(containerGitdir, ["update-ref", "-d", "refs/heads/foo"]);
+            yield* runGit(containerWork, ["push", containerGitdir, "HEAD:refs/heads/foo/bar"]);
+            yield* runGit(containerGitdir, ["symbolic-ref", "HEAD", "refs/heads/foo/bar"]);
+
+            const secondImport = yield* cgit.importCommits(importInput);
+            expect(secondImport.importedCommit).toBe(c2);
+            expect(yield* runGit(hostRepo, ["rev-parse", `${branchPrefix}/foo/bar`])).toBe(c2);
+            expect(yield* runGit(hostRepo, ["rev-parse", `${historyPrefix}/${c1}`])).toBe(c1);
+
+            // 3. Reverse D/F rename `foo/bar` -> `foo` (c3) also succeeds and preserves c2 in history.
+            yield* runGit(containerWork, ["branch", "-m", "foo/bar", "foo"]);
+            yield* fs.writeFileString(path.join(containerWork, "f3.txt"), "three\n");
+            yield* runGit(containerWork, ["add", "f3.txt"]);
+            yield* runGit(containerWork, ["commit", "-m", "c3"]);
+            const c3 = yield* runGit(containerWork, ["rev-parse", "HEAD"]);
+            yield* runGit(containerGitdir, ["update-ref", "-d", "refs/heads/foo/bar"]);
+            yield* runGit(containerWork, ["push", containerGitdir, "HEAD:refs/heads/foo"]);
+            yield* runGit(containerGitdir, ["symbolic-ref", "HEAD", "refs/heads/foo"]);
+
+            const thirdImport = yield* cgit.importCommits(importInput);
+            expect(thirdImport.importedCommit).toBe(c3);
+            expect(yield* runGit(hostRepo, ["rev-parse", `${branchPrefix}/foo`])).toBe(c3);
+            expect(yield* runGit(hostRepo, ["rev-parse", `${historyPrefix}/${c2}`])).toBe(c2);
+          }).pipe(Effect.provide(gitLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "deletes failed initial seeds and retention-purged volume threads via NO_WORKSPACE_DATA_DIGEST while failing closed on uncertain admitted volumes",
+    () => {
+      const projectId = ProjectId.make("p-vol-unseeded-del");
+      const failedSeedId = ThreadId.make("t-vol-failed-seed");
+      const purgedId = ThreadId.make("t-vol-purged");
+      const admittedUncertainId = ThreadId.make("t-vol-admitted-uncertain");
+
+      const inspectionLayer = Layer.succeed(
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection,
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection.of({
+          inspectWorkspace: () =>
+            Effect.succeed({
+              status: "unknown" as const,
+              reason: "inspect_failed" as const,
+              detail: "workspace_seeded_at missing on exposed volume",
+            }),
+        }),
+      );
+      const { state, layer } = makeHarness({ extraLayers: inspectionLayer });
+
+      const makeVolRec = (
+        id: ThreadId,
+        overrides: Partial<ContainerRecord> = {},
+      ): ContainerRecord => ({
+        threadId: id,
+        projectId,
+        executionTarget: "container",
+        workspaceMode: "volume",
+        worktreePath: null,
+        projectRootPath: "/tmp/repo",
+        containerId: null,
+        engineId: state.connectedEngineId,
+        image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+        toolsVolume: null,
+        gitdirVolume: ContainerRuntime.gitdirVolumeName(id),
+        homeVolume: ContainerRuntime.homeVolumeName(id),
+        baseRef: ContainerGit.hostBaseKeepRef(id),
+        baseCommit: "a".repeat(40),
+        generation: 1,
+        revision: 1,
+        desiredRevision: 1,
+        configDigest: null,
+        forceDelete: false,
+        deleteBlockedReason: null,
+        worktreeRemovedAt: null,
+        desiredState: "running",
+        actualState: "creating",
+        taintReason: null,
+        lastError: null,
+        createdAt: "2027-01-01T00:00:00.000Z",
+        updatedAt: "2027-01-01T00:00:00.000Z",
+        ...overrides,
+      });
+
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+
+        // 1. Failed initial seed (!workContainerAdmitted, containerId=null, workspaceSeededAt=null).
+        state.records.set(failedSeedId, makeVolRec(failedSeedId));
+        state.workspaceVolumeByThread.set(
+          failedSeedId,
+          ContainerRuntime.workspaceVolumeName(failedSeedId),
+        );
+        state.workspaceSeededAtByThread.set(failedSeedId, null);
+        state.workContainerAdmittedByThread.set(failedSeedId, false);
+
+        const failedSeedPreview = yield* reconciler.previewThreadDeletion({
+          threadId: failedSeedId,
+          machineLabel: "Studio",
+        });
+        expect(failedSeedPreview.confirmation).not.toBeNull();
+        expect(failedSeedPreview.confirmation?.entries[0]?.contentDigest).toBe(
+          ContainerReconciler.NO_WORKSPACE_DATA_DIGEST,
+        );
+        expect(failedSeedPreview.confirmation?.entries[0]?.requiresForce).toBe(false);
+        yield* reconciler.deleteThread(failedSeedId, {
+          force: false,
+          expectedContentDigest: ContainerReconciler.NO_WORKSPACE_DATA_DIGEST,
+        });
+        expect(state.records.get(failedSeedId)?.actualState).toBe("deleted");
+
+        // 2. Retention-purged archived volume thread (all owned volumes NULL, containerId=null),
+        // even with workContainerAdmitted=true to prove hasNoOwnedVolumes governs purged deletion.
+        state.records.set(
+          purgedId,
+          makeVolRec(purgedId, {
+            desiredState: "absent",
+            actualState: "absent",
+            homeVolume: null,
+            gitdirVolume: null,
+          }),
+        );
+        state.claudeVolumeByThread.set(purgedId, null);
+        state.codexVolumeByThread.set(purgedId, null);
+        state.opencodeVolumeByThread.set(purgedId, null);
+        state.antigravityVolumeByThread.set(purgedId, null);
+        state.workspaceVolumeByThread.set(purgedId, null);
+        state.workspaceSeededAtByThread.set(purgedId, null);
+        state.workContainerAdmittedByThread.set(purgedId, true);
+
+        const purgedPreview = yield* reconciler.previewThreadDeletion({
+          threadId: purgedId,
+          machineLabel: "Studio",
+        });
+        expect(purgedPreview.confirmation).not.toBeNull();
+        expect(purgedPreview.confirmation?.entries[0]?.contentDigest).toBe(
+          ContainerReconciler.NO_WORKSPACE_DATA_DIGEST,
+        );
+        yield* reconciler.deleteThread(purgedId, {
+          force: false,
+          expectedContentDigest: ContainerReconciler.NO_WORKSPACE_DATA_DIGEST,
+        });
+        expect(state.records.get(purgedId)?.actualState).toBe("deleted");
+
+        // 3. Uncertain admitted volume (workContainerAdmitted=true while workspaceSeededAt=null) MUST fail closed!
+        state.records.set(
+          admittedUncertainId,
+          makeVolRec(admittedUncertainId, { actualState: "stopped" }),
+        );
+        state.workspaceVolumeByThread.set(
+          admittedUncertainId,
+          ContainerRuntime.workspaceVolumeName(admittedUncertainId),
+        );
+        state.workspaceSeededAtByThread.set(admittedUncertainId, null);
+        state.workContainerAdmittedByThread.set(admittedUncertainId, true);
+
+        const uncertainPreview = yield* reconciler.previewThreadDeletion({
+          threadId: admittedUncertainId,
+          machineLabel: "Studio",
+        });
+        expect(uncertainPreview.unavailableCount).toBe(1);
+        expect(uncertainPreview.confirmation).toBeNull();
+        const uncertainExit = yield* Effect.exit(
+          reconciler.deleteThread(admittedUncertainId, { force: true }),
+        );
+        expect(Exit.isFailure(uncertainExit)).toBe(true);
+        expect(state.records.get(admittedUncertainId)?.actualState).toBe("delete_pending_import");
+        expect(state.records.get(admittedUncertainId)?.forceDelete).toBe(false);
+        expect(state.removedVolumes).not.toContain(
+          ContainerRuntime.workspaceVolumeName(admittedUncertainId),
+        );
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "concurrent unarchive during retention inspection aborts volume purge atomically, and retry_retention under keep policy preserves volumes",
+    () => {
+      const threadRace = ThreadId.make("t-ret-unarchive-race");
+      const threadKeep = ThreadId.make("t-ret-keep-policy");
+      const projectRace = ProjectId.make("p-ret-race");
+      const projectKeep = ProjectId.make("p-ret-keep");
+      const inspectStarted = Deferred.makeUnsafe<void>();
+      const inspectRelease = Deferred.makeUnsafe<void>();
+
+      const inspectionLayer = Layer.succeed(
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection,
+        ContainerWorkspaceInspection.ContainerWorkspaceInspection.of({
+          inspectWorkspace: (rec) =>
+            Effect.gen(function* () {
+              if (rec.threadId === threadRace) {
+                yield* Deferred.succeed(inspectStarted, undefined);
+                yield* Deferred.await(inspectRelease);
+              }
+              return {
+                status: "inspected" as const,
+                workspaceMode: "volume" as const,
+                counts: {
+                  unimportedCommits: 0,
+                  uncommitted: 0,
+                  ignored: 0,
+                  stash: 0,
+                  tag: 0,
+                  unresolvedRef: 0,
+                  hasConflicts: false,
+                  inProgressOperation: false,
+                },
+                contentDigest: "f".repeat(64),
+                checkedAt: "2027-01-01T00:00:00.000Z",
+              };
+            }),
+        }),
+      );
+      const { state, layer } = makeHarness({
+        settingsOverrides: {
+          containerPreferences: {
+            limits: { cpuCores: 4, memoryGb: 4, pidsLimit: 512 },
+            archivedRetention: "keep",
+          },
+          projectSettingsOverrides: {
+            [projectRace]: {
+              containerPreferences: { archivedRetention: "30d" },
+            },
+          },
+        },
+        extraLayers: inspectionLayer,
+      });
+
+      return Effect.gen(function* () {
+        const reconciler = yield* ContainerReconciler.ContainerReconciler;
+        const store = yield* ContainerStore.ContainerStore;
+        const wsRace = ContainerRuntime.workspaceVolumeName(threadRace);
+        state.records.set(threadRace, {
+          threadId: threadRace,
+          projectId: projectRace,
+          executionTarget: "container",
+          workspaceMode: "volume",
+          worktreePath: null,
+          projectRootPath: "/tmp/repo-race",
+          containerId: "cid-race-1",
+          engineId: state.connectedEngineId,
+          image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+          toolsVolume: null,
+          gitdirVolume: ContainerRuntime.gitdirVolumeName(threadRace),
+          homeVolume: ContainerRuntime.homeVolumeName(threadRace),
+          baseRef: ContainerGit.hostBaseKeepRef(threadRace),
+          baseCommit: "a".repeat(40),
+          generation: 1,
+          revision: 1,
+          desiredRevision: 1,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "running",
+          actualState: "running",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        });
+        state.workspaceVolumeByThread.set(threadRace, wsRace);
+        state.workspaceSeededAtByThread.set(threadRace, "2027-01-01T00:01:00.000Z");
+
+        // 1. Archive -> due in 30d -> retention worker enters inspectWorkspace and pauses.
+        yield* reconciler.archiveThread(threadRace);
+        yield* TestClock.adjust(Duration.days(31));
+        yield* Deferred.await(inspectStarted);
+
+        // Concurrent reopen updates desiredState='running' and increments desiredRevision BEFORE purge.
+        const claimResult = yield* Deferred.make<boolean>();
+        state.onClaimRetentionPurge = (tid, claimed) => {
+          if (tid === threadRace) Deferred.doneUnsafe(claimResult, Exit.succeed(claimed));
+        };
+        yield* store.setDesiredState(threadRace, "running", "2027-02-02T00:00:00.000Z");
+        yield* Deferred.succeed(inspectRelease, undefined);
+        expect(yield* Deferred.await(claimResult)).toBe(false);
+        expect(state.removedVolumes).toEqual([]);
+
+        // 2. Under effective "keep" policy, retry_retention clears retentionBlockedReason without purging.
+        const wsKeep = ContainerRuntime.workspaceVolumeName(threadKeep);
+        state.records.set(threadKeep, {
+          threadId: threadKeep,
+          projectId: projectKeep,
+          executionTarget: "container",
+          workspaceMode: "volume",
+          worktreePath: null,
+          projectRootPath: "/tmp/repo-keep",
+          containerId: null,
+          engineId: state.connectedEngineId,
+          image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+          toolsVolume: null,
+          gitdirVolume: ContainerRuntime.gitdirVolumeName(threadKeep),
+          homeVolume: ContainerRuntime.homeVolumeName(threadKeep),
+          baseRef: ContainerGit.hostBaseKeepRef(threadKeep),
+          baseCommit: "a".repeat(40),
+          generation: 1,
+          revision: 1,
+          desiredRevision: 2,
+          configDigest: null,
+          forceDelete: false,
+          deleteBlockedReason: null,
+          worktreeRemovedAt: null,
+          desiredState: "absent",
+          actualState: "absent",
+          taintReason: null,
+          lastError: null,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        });
+        state.workspaceVolumeByThread.set(threadKeep, wsKeep);
+        state.workspaceSeededAtByThread.set(threadKeep, "2027-01-01T00:01:00.000Z");
+        state.retentionBlockedReasonByThread.set(threadKeep, "Kept because 1 uncommitted file.");
+
+        const keepCmd = CommandId.make("cmd-retry-keep");
+        const keepSettled = yield* Deferred.make<void>();
+        state.onOperationSettled = (op) => {
+          if (op === keepCmd) Deferred.doneUnsafe(keepSettled, Exit.void);
+        };
+        yield* reconciler.importAndPurgeDeleted({
+          commandId: keepCmd,
+          threadId: threadKeep,
+          mode: "retry_retention",
+        });
+        yield* Deferred.await(keepSettled);
+        expect(state.retentionBlockedReasonByThread.get(threadKeep)).toBeNull();
+        expect(state.removedVolumes).toEqual([]);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "ContainerStore SQLite layer persists work_container_admitted, resets force_delete on blockDeleteOnDrift, indexes nextDueRetention, and claims retention purges atomically",
+    () => {
+      const sqliteStoreLayer = ContainerStore.layer.pipe(
+        Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
+      );
+      const tDue = ThreadId.make("t-sql-ret-due");
+      const tBlocked = ThreadId.make("t-sql-ret-blocked");
+      const tPurged = ThreadId.make("t-sql-ret-purged");
+      const makeRec = (id: ThreadId): ContainerRecord => ({
+        threadId: id,
+        projectId: ProjectId.make("p-sql-ret"),
+        executionTarget: "container",
+        workspaceMode: "volume",
+        worktreePath: null,
+        projectRootPath: "/repo/main",
+        containerId: null,
+        engineId: "engine-1",
+        image: ContainerRuntime.DEFAULT_CONTAINER_IMAGE,
+        toolsVolume: null,
+        gitdirVolume: ContainerRuntime.gitdirVolumeName(id),
+        homeVolume: ContainerRuntime.homeVolumeName(id),
+        baseRef: ContainerGit.hostBaseKeepRef(id),
+        baseCommit: "a".repeat(40),
+        generation: 1,
+        revision: 1,
+        desiredRevision: 1,
+        configDigest: null,
+        forceDelete: false,
+        deleteBlockedReason: null,
+        worktreeRemovedAt: null,
+        desiredState: "absent",
+        actualState: "absent",
+        taintReason: null,
+        lastError: null,
+        createdAt: "2027-01-01T00:00:00.000Z",
+        updatedAt: "2027-01-01T00:00:00.000Z",
+      });
+
+      return Effect.gen(function* () {
+        const store = yield* ContainerStore.ContainerStore;
+        yield* store.upsert(makeRec(tDue));
+        yield* store.upsert(makeRec(tBlocked));
+        yield* store.upsert({
+          ...makeRec(tPurged),
+          homeVolume: null,
+          gitdirVolume: null,
+        });
+
+        yield* store.updateState(tDue, {
+          workspaceVolume: ContainerRuntime.workspaceVolumeName(tDue),
+          workContainerAdmitted: true,
+          purgeAfter: "2027-02-01T00:00:00.000Z",
+          updatedAt: "2027-01-02T00:00:00.000Z",
+        });
+        yield* store.updateState(tBlocked, {
+          workspaceVolume: ContainerRuntime.workspaceVolumeName(tBlocked),
+          purgeAfter: null,
+          retentionBlockedReason: "Kept because 1 uncommitted file.",
+          updatedAt: "2027-01-02T00:00:00.000Z",
+        });
+
+        expect((yield* store.getRuntimeMeta(tDue))?.workContainerAdmitted).toBe(true);
+        // nextDueRetention returns tDue and ignores tBlocked.
+        expect(yield* store.nextDueRetention()).toEqual({
+          threadId: tDue,
+          purgeAfter: "2027-02-01T00:00:00.000Z",
+        });
+        // listArchivedForRetention skips tPurged (all volumes NULL).
+        const archived = yield* store.listArchivedForRetention();
+        expect(archived.map((r) => r.record.threadId).toSorted()).toEqual([tBlocked, tDue]);
+
+        // claimRetentionPurge succeeds on matching desired_revision and fails on stale revision.
+        const currentRec = (yield* store.get(tDue))!;
+        expect(
+          yield* store.claimRetentionPurge(
+            tDue,
+            currentRec.desiredRevision + 99,
+            "2027-02-01T00:01:00.000Z",
+          ),
+        ).toBe(false);
+        expect(
+          yield* store.claimRetentionPurge(
+            tDue,
+            currentRec.desiredRevision,
+            "2027-02-01T00:01:00.000Z",
+          ),
+        ).toBe(true);
+        expect(yield* store.nextDueRetention()).toBeNull();
+
+        // blockDeleteOnDrift clears force_delete = 0 and sets delete_blocked_reason.
+        yield* store.setDesiredState(tBlocked, "deleted", "2027-02-02T00:00:00.000Z", {
+          forceDelete: true,
+        });
+        expect((yield* store.get(tBlocked))?.forceDelete).toBe(true);
+        yield* store.blockDeleteOnDrift(tBlocked, "Workspace drifted", "2027-02-02T00:00:05.000Z");
+        const drifted = (yield* store.get(tBlocked))!;
+        expect(drifted.forceDelete).toBe(false);
+        expect(drifted.actualState).toBe("delete_pending_import");
+        expect(drifted.deleteBlockedReason).toBe("Workspace drifted");
+      }).pipe(Effect.scoped, Effect.provide(sqliteStoreLayer));
     },
   );
 });

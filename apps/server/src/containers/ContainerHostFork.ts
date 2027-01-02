@@ -104,6 +104,9 @@ type TreeEntry = typeof TreeEntry.Type;
 const ReviewedChanges = Schema.Struct({
   commits: Schema.Int,
   uncommittedFiles: Schema.NullOr(Schema.Int),
+  ignoredFiles: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  stashes: Schema.optionalKey(Schema.NullOr(Schema.Int)),
+  privateTags: Schema.optionalKey(Schema.NullOr(Schema.Int)),
   held: Schema.Array(ContainerHostForkHeldEntry),
   heldMore: Schema.Int,
   /** Every held file of the commit, changed or not: what the worktree must not contain. */
@@ -205,6 +208,9 @@ export class ContainerHostForkPorts extends Context.Service<
         readonly commitSha: string;
         /** Null when it could not be counted. */
         readonly uncommittedFiles: number | null;
+        readonly ignoredFiles?: number | null | undefined;
+        readonly stashes?: number | null | undefined;
+        readonly privateTags?: number | null | undefined;
       },
       ContainerError
     >;
@@ -513,6 +519,9 @@ const make = Effect.gen(function* () {
     readonly source: HostForkSource;
     readonly commitSha: string;
     readonly uncommittedFiles: number | null;
+    readonly ignoredFiles?: number | null | undefined;
+    readonly stashes?: number | null | undefined;
+    readonly privateTags?: number | null | undefined;
   }) {
     const { source, commitSha } = input;
     const projectRoot = source.projectRootPath;
@@ -656,6 +665,9 @@ const make = Effect.gen(function* () {
     return {
       commits: Number.parseInt(counted.stdout, 10) || 0,
       uncommittedFiles: input.uncommittedFiles,
+      ...(input.ignoredFiles !== undefined ? { ignoredFiles: input.ignoredFiles } : {}),
+      ...(input.stashes !== undefined ? { stashes: input.stashes } : {}),
+      ...(input.privateTags !== undefined ? { privateTags: input.privateTags } : {}),
       held: changes.slice(0, REVIEW_HELD_MAX),
       heldMore: Math.max(0, changes.length - REVIEW_HELD_MAX),
       entries,
@@ -980,13 +992,17 @@ const make = Effect.gen(function* () {
     readonly digest: string;
     readonly payload: HeldPayload;
   }): ContainerHostForkReview => {
-    const { commits, uncommittedFiles, held, heldMore } = operation.payload.reviewed;
+    const { commits, uncommittedFiles, ignoredFiles, stashes, privateTags, held, heldMore } =
+      operation.payload.reviewed;
     return {
       operationId: operation.operationId,
       baseCommit: operation.baseCommit,
       commitSha: operation.commitSha,
       commits,
       uncommittedFiles,
+      ...(ignoredFiles !== undefined ? { ignoredFiles } : {}),
+      ...(stashes !== undefined ? { stashes } : {}),
+      ...(privateTags !== undefined ? { privateTags } : {}),
       held,
       heldMore,
       digest: operation.digest,

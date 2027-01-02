@@ -11,9 +11,13 @@ import {
 } from "@noli/client-runtime/state/runtime";
 import { AuthOrchestrationOperateScope, AuthTerminalOperateScope } from "@noli/contracts/auth";
 import { CommandId } from "@noli/contracts/baseSchemas";
-import type { ContainerListBlockedResult, ContainerTaintReason } from "@noli/contracts/containers";
+import type {
+  ContainerDeleteConfirmation,
+  ContainerListBlockedResult,
+  ContainerTaintReason,
+} from "@noli/contracts/containers";
 import type { ScopedThreadRef } from "@noli/contracts/environment";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   EllipsisIcon,
   ExternalLinkIcon,
@@ -22,7 +26,7 @@ import {
   ScrollTextIcon,
   SettingsIcon,
 } from "lucide-react";
-import { use, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { formatBytes } from "../../lib/formatBytes";
@@ -49,6 +53,7 @@ import {
   useOpenContainerSettings,
   useOpenDockerEngineSettings,
 } from "./containerNavigation";
+import { suppressContainerOperationToast } from "./containerNotifications";
 import {
   containerStateLabel,
   ContainerStatusGlyph,
@@ -125,6 +130,56 @@ export function ContainerSurface({
   const [continueOnHostOpen, setContinueOnHostOpen] = useState(false);
   const [retryingEngine, setRetryingEngine] = useState(false);
   const [unsettling, setUnsettling] = useState(false);
+  const [retentionState, setRetentionState] = useState<{
+    readonly threadKey: string;
+    readonly previewing: boolean;
+    readonly activeOp: {
+      readonly commandId: CommandId;
+      readonly kind: "import" | "retry" | "discard";
+    } | null;
+    readonly discardPreview: {
+      readonly summaryItems: ReadonlyArray<string>;
+      readonly confirmation: ContainerDeleteConfirmation;
+    } | null;
+    readonly error: string | null;
+  }>({
+    threadKey: currentThreadKey,
+    previewing: false,
+    activeOp: null,
+    discardPreview: null,
+    error: null,
+  });
+  if (retentionState.threadKey !== currentThreadKey) {
+    setRetentionState({
+      threadKey: currentThreadKey,
+      previewing: false,
+      activeOp: null,
+      discardPreview: null,
+      error: null,
+    });
+  }
+
+  const activeThreadKeyRef = useRef(currentThreadKey);
+  const mountedRef = useRef(true);
+  const suppressedToastCleanupsRef = useRef<Set<() => void>>(new Set());
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- tracks latest rendered threadKey and releases inline toast suppressions on thread switch or unmount
+  useEffect(() => {
+    activeThreadKeyRef.current = currentThreadKey;
+    const cleanups = suppressedToastCleanupsRef.current;
+    return () => {
+      for (const release of cleanups) {
+        release();
+      }
+      cleanups.clear();
+    };
+  }, [currentThreadKey]);
+  // oxlint-disable-next-line noli/no-unreasoned-state-sync -- guards post-await retention writes when unmounting
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const baseSnapshot = stateQuery.data;
   const snapshot =
@@ -158,6 +213,22 @@ export function ContainerSurface({
     containerEnvironment.prepareHostFork.permissionAtom(environmentId),
   );
   const canForkToHost = useAtomValue(containerEnvironment.forkToHost.permissionAtom(environmentId));
+  const canImportCommits = useAtomValue(
+    containerEnvironment.importCommits.permissionAtom(environmentId),
+  );
+  const canRetryRetention = useAtomValue(
+    containerEnvironment.importAndPurgeDeleted.permissionAtom(environmentId, {
+      mode: "retry_retention",
+    }),
+  );
+  const canDiscardRetention = useAtomValue(
+    containerEnvironment.importAndPurgeDeleted.permissionAtom(environmentId, {
+      mode: "discard",
+    }),
+  );
+  const canPreviewDeletion = useAtomValue(
+    containerEnvironment.previewThreadDeletion.permissionAtom(environmentId),
+  );
 
   const restartCommand = useAtomCommand(containerEnvironment.restart, { reportFailure: true });
   const retryEngineCommand = useAtomCommand(containerEnvironment.retryEngine, {
@@ -165,6 +236,15 @@ export function ContainerSurface({
   });
   const listBlockedCommand = useAtomCommand(containerEnvironment.listBlocked, {
     reportFailure: true,
+  });
+  const importCommitsCommand = useAtomCommand(containerEnvironment.importCommits, {
+    reportFailure: false,
+  });
+  const importAndPurgeCommand = useAtomCommand(containerEnvironment.importAndPurgeDeleted, {
+    reportFailure: false,
+  });
+  const previewDeletionCommand = useAtomCommand(containerEnvironment.previewThreadDeletion, {
+    reportFailure: false,
   });
 
   const { unsettleThread, unarchiveThread } = useThreadActions();
@@ -260,6 +340,302 @@ export function ContainerSurface({
         current.threadKey === currentThreadKey
           ? { ...current, pages: [...current.pages, result.value] }
           : current,
+      );
+    }
+  };
+
+  const isCurrentRetentionTarget = (expectedKey: string): boolean =>
+    mountedRef.current && activeThreadKeyRef.current === expectedKey;
+
+  const activeRetentionOp = retentionState.activeOp;
+  const activeRetentionPending =
+    activeRetentionOp !== null && opsState.pendingOps.has(activeRetentionOp.commandId);
+  const retentionBusy: "retry" | "import" | "preview" | "discard" | null = retentionState.previewing
+    ? "preview"
+    : activeRetentionPending && activeRetentionOp !== null
+      ? activeRetentionOp.kind
+      : null;
+  const retentionAsyncError =
+    activeRetentionOp !== null
+      ? (opsState.settledErrors.get(activeRetentionOp.commandId) ?? null)
+      : null;
+  const displayedRetentionError = retentionState.error ?? retentionAsyncError;
+  const retentionDiscardPreview = retentionState.discardPreview;
+
+  const handleRetentionImport = async () => {
+    const targetKey = currentThreadKey;
+    const commandId = CommandId.make(randomUUID());
+    const releaseToast = suppressContainerOperationToast(commandId);
+    suppressedToastCleanupsRef.current.add(releaseToast);
+    setRetentionState({
+      threadKey: targetKey,
+      previewing: false,
+      activeOp: { commandId, kind: "import" },
+      discardPreview: null,
+      error: null,
+    });
+    const result = await importCommitsCommand({
+      environmentId,
+      input: {
+        commandId,
+        threadId,
+      },
+    });
+    if (result._tag === "Failure") {
+      releaseToast();
+      suppressedToastCleanupsRef.current.delete(releaseToast);
+      if (!isCurrentRetentionTarget(targetKey)) return;
+      const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+      setRetentionState((current) =>
+        current.threadKey !== targetKey
+          ? current
+          : {
+              ...current,
+              activeOp: current.activeOp?.commandId === commandId ? null : current.activeOp,
+              error:
+                failure === null
+                  ? null
+                  : failure instanceof Error
+                    ? failure.message
+                    : gt`Could not import commits from this container.`,
+            },
+      );
+    }
+  };
+
+  const handleRetentionRetry = async () => {
+    const targetKey = currentThreadKey;
+    const commandId = CommandId.make(randomUUID());
+    const releaseToast = suppressContainerOperationToast(commandId);
+    suppressedToastCleanupsRef.current.add(releaseToast);
+    setRetentionState({
+      threadKey: targetKey,
+      previewing: false,
+      activeOp: { commandId, kind: "retry" },
+      discardPreview: null,
+      error: null,
+    });
+    const result = await importAndPurgeCommand({
+      environmentId,
+      input: {
+        commandId,
+        threadId,
+        mode: "retry_retention",
+      },
+    });
+    if (result._tag === "Failure") {
+      releaseToast();
+      suppressedToastCleanupsRef.current.delete(releaseToast);
+      if (!isCurrentRetentionTarget(targetKey)) return;
+      const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+      setRetentionState((current) =>
+        current.threadKey !== targetKey
+          ? current
+          : {
+              ...current,
+              activeOp: current.activeOp?.commandId === commandId ? null : current.activeOp,
+              error:
+                failure === null
+                  ? null
+                  : failure instanceof Error
+                    ? failure.message
+                    : gt`Could not inspect archived storage.`,
+            },
+      );
+    }
+  };
+
+  const handleRetentionPreviewDiscard = async () => {
+    const targetKey = currentThreadKey;
+    setRetentionState({
+      threadKey: targetKey,
+      previewing: true,
+      activeOp: null,
+      discardPreview: null,
+      error: null,
+    });
+    const result = await previewDeletionCommand({
+      environmentId,
+      input: { threadId },
+    });
+    if (!isCurrentRetentionTarget(targetKey)) return;
+    if (result._tag === "Failure") {
+      const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+      setRetentionState({
+        threadKey: targetKey,
+        previewing: false,
+        activeOp: null,
+        discardPreview: null,
+        error:
+          failure === null
+            ? null
+            : failure instanceof Error
+              ? failure.message
+              : gt`Can't discard volumes while Docker is unavailable.`,
+      });
+      return;
+    }
+    const confirmation = result.value.confirmation;
+    const targetAffected = result.value.affected.find((item) => item.threadId === threadId);
+    const volumeCountsIncomplete =
+      targetAffected?._tag === "ready" &&
+      targetAffected.workspaceMode === "volume" &&
+      (targetAffected.uncommittedFilesInVolume === null ||
+        targetAffected.ignoredFilesInVolume === null ||
+        targetAffected.stashCount === null ||
+        targetAffected.tagCount === null ||
+        targetAffected.unresolvedRefCount === null);
+    if (
+      confirmation === null ||
+      result.value.unavailableCount > 0 ||
+      targetAffected?._tag !== "ready" ||
+      volumeCountsIncomplete
+    ) {
+      setRetentionState({
+        threadKey: targetKey,
+        previewing: false,
+        activeOp: null,
+        discardPreview: null,
+        error: gt`Can't inspect container volumes while Docker is unavailable. Try again once Docker is running.`,
+      });
+      return;
+    }
+    if (confirmation.entries.length !== 1 || confirmation.entries[0]?.threadId !== threadId) {
+      setRetentionState({
+        threadKey: targetKey,
+        previewing: false,
+        activeOp: null,
+        discardPreview: null,
+        error: gt`Child container threads still depend on this thread. Remove or clean up those child threads first.`,
+      });
+      return;
+    }
+    const items: Array<string> = [];
+    if (targetAffected.unimportedCommits > 0) {
+      items.push(
+        gt`${plural(
+          { count: targetAffected.unimportedCommits },
+          {
+            one: part`${{ count: targetAffected.unimportedCommits }} unimported commit`,
+            other: part`${{ count: targetAffected.unimportedCommits }} unimported commits`,
+          },
+        )}`,
+      );
+    }
+    const uncommitted = targetAffected.uncommittedFilesInVolume ?? 0;
+    const ignored = targetAffected.ignoredFilesInVolume ?? 0;
+    const stashes = targetAffected.stashCount ?? 0;
+    const privateTags = targetAffected.tagCount ?? 0;
+    const unresolvedRefs = targetAffected.unresolvedRefCount ?? 0;
+    const hasConflicts = targetAffected.hasConflicts === true;
+    if (uncommitted > 0) {
+      items.push(
+        gt`${plural(
+          { count: uncommitted },
+          {
+            one: part`${{ count: uncommitted }} uncommitted file`,
+            other: part`${{ count: uncommitted }} uncommitted files`,
+          },
+        )}`,
+      );
+    }
+    if (ignored > 0) {
+      items.push(
+        gt`${plural(
+          { count: ignored },
+          {
+            one: part`${{ count: ignored }} ignored file or folder`,
+            other: part`${{ count: ignored }} ignored files and folders`,
+          },
+        )}`,
+      );
+    }
+    if (stashes > 0) {
+      items.push(
+        gt`${plural(
+          { count: stashes },
+          {
+            one: part`${{ count: stashes }} stash`,
+            other: part`${{ count: stashes }} stashes`,
+          },
+        )}`,
+      );
+    }
+    if (privateTags > 0) {
+      items.push(
+        gt`${plural(
+          { count: privateTags },
+          {
+            one: part`${{ count: privateTags }} private tag`,
+            other: part`${{ count: privateTags }} private tags`,
+          },
+        )}`,
+      );
+    }
+    if (unresolvedRefs > 0) {
+      items.push(
+        gt`${plural(
+          { count: unresolvedRefs },
+          {
+            one: part`${{ count: unresolvedRefs }} private ref`,
+            other: part`${{ count: unresolvedRefs }} private refs`,
+          },
+        )}`,
+      );
+    }
+    if (hasConflicts) {
+      items.push(gt`unresolved Git conflicts`);
+    }
+    setRetentionState({
+      threadKey: targetKey,
+      previewing: false,
+      activeOp: null,
+      discardPreview: { summaryItems: items, confirmation },
+      error: null,
+    });
+  };
+
+  const handleRetentionConfirmDiscard = async () => {
+    if (retentionDiscardPreview === null) return;
+    const targetKey = currentThreadKey;
+    const { confirmation } = retentionDiscardPreview;
+    const commandId = CommandId.make(randomUUID());
+    const releaseToast = suppressContainerOperationToast(commandId);
+    suppressedToastCleanupsRef.current.add(releaseToast);
+    setRetentionState({
+      threadKey: targetKey,
+      previewing: false,
+      activeOp: { commandId, kind: "discard" },
+      discardPreview: null,
+      error: null,
+    });
+    const result = await importAndPurgeCommand({
+      environmentId,
+      input: {
+        commandId,
+        threadId,
+        mode: "discard",
+        confirmation,
+      },
+    });
+    if (result._tag === "Failure") {
+      releaseToast();
+      suppressedToastCleanupsRef.current.delete(releaseToast);
+      if (!isCurrentRetentionTarget(targetKey)) return;
+      const failure = isAtomCommandInterrupted(result) ? null : squashAtomCommandFailure(result);
+      setRetentionState((current) =>
+        current.threadKey !== targetKey
+          ? current
+          : {
+              ...current,
+              activeOp: current.activeOp?.commandId === commandId ? null : current.activeOp,
+              error:
+                failure === null
+                  ? null
+                  : failure instanceof Error
+                    ? failure.message
+                    : gt`Could not discard container volumes.`,
+            },
       );
     }
   };
@@ -461,16 +837,31 @@ export function ContainerSurface({
               </div>
             ) : null}
 
-            {displayState === "archived" ? (
+            {displayState === "archived" && snapshot.retentionBlockedReason == null ? (
               <div className="mx-3 mt-3 flex flex-wrap items-center gap-2 rounded-sm border border-border bg-muted/40 px-3 py-2 text-xs">
                 <span className="min-w-0 flex-1 text-muted-foreground">
-                  <T>
-                    Archived. Home folder and private Git history kept on{" "}
-                    <bdi>
-                      <Var>{machineLabel}</Var>
-                    </bdi>
-                    .
-                  </T>
+                  {snapshot.record.homeVolume === null &&
+                  snapshot.record.gitdirVolume === null &&
+                  (snapshot.workspaceVolume ?? null) === null ? (
+                    <T>Archived. Container data deleted.</T>
+                  ) : snapshot.record.workspaceMode === "volume" ? (
+                    <T>
+                      Archived. Inside Docker workspace, home folder, and private Git history kept
+                      on{" "}
+                      <bdi>
+                        <Var>{machineLabel}</Var>
+                      </bdi>
+                      .
+                    </T>
+                  ) : (
+                    <T>
+                      Archived. Home folder and private Git history kept on{" "}
+                      <bdi>
+                        <Var>{machineLabel}</Var>
+                      </bdi>
+                      .
+                    </T>
+                  )}
                 </span>
                 {canOperateThread ? (
                   <Button
@@ -481,6 +872,109 @@ export function ContainerSurface({
                   >
                     <T>Unarchive</T>
                   </Button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {snapshot.retentionBlockedReason != null &&
+            snapshot.record.desiredState !== "deleted" &&
+            snapshot.record.actualState !== "delete_pending_import" &&
+            snapshot.record.actualState !== "deleted" ? (
+              <div
+                role="status"
+                className="mx-3 mt-3 flex flex-col gap-2 rounded-sm border border-warning/40 bg-warning-surface px-3 py-2 text-xs"
+              >
+                <div className="flex flex-col gap-0.5">
+                  <p className="font-medium text-warning-foreground">
+                    <T>Archived storage kept</T>
+                  </p>
+                  <p className="text-muted-foreground wrap-anywhere">
+                    {snapshot.retentionBlockedReason}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {canOperateThread ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={unsettling || retentionBusy !== null}
+                      onClick={() => void handleUnarchive()}
+                    >
+                      <T>Unarchive</T>
+                    </Button>
+                  ) : null}
+                  {canImportCommits ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={retentionBusy !== null}
+                      onClick={() => void handleRetentionImport()}
+                    >
+                      {retentionBusy === "import" ? gt`Importing…` : gt`Import commits`}
+                    </Button>
+                  ) : null}
+                  {canRetryRetention ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={retentionBusy !== null}
+                      onClick={() => void handleRetentionRetry()}
+                    >
+                      {retentionBusy === "retry" ? gt`Checking…` : gt`Retry inspection`}
+                    </Button>
+                  ) : null}
+                  {canDiscardRetention && canPreviewDeletion ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={retentionBusy !== null}
+                      onClick={() => void handleRetentionPreviewDiscard()}
+                    >
+                      {retentionBusy === "preview"
+                        ? gt`Checking…`
+                        : retentionBusy === "discard"
+                          ? gt`Discarding…`
+                          : gt`Discard volumes`}
+                    </Button>
+                  ) : null}
+                </div>
+                {retentionDiscardPreview !== null ? (
+                  <div
+                    role="region"
+                    aria-label={gt`Confirm discarding archived volumes`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border bg-background px-2.5 py-2"
+                  >
+                    <p className="min-w-0 flex-1 text-xs text-foreground">
+                      {retentionDiscardPreview.summaryItems.length > 0
+                        ? gt`Discard these volumes and lose ${{ items: retentionDiscardPreview.summaryItems.join(", ") }}?`
+                        : gt`Discard these archived volumes? No unsaved commits or workspace changes remain.`}
+                    </p>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={retentionBusy !== null}
+                        onClick={() =>
+                          setRetentionState((current) => ({ ...current, discardPreview: null }))
+                        }
+                      >
+                        <T>Cancel</T>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="destructive"
+                        disabled={!canDiscardRetention || retentionBusy !== null}
+                        onClick={() => void handleRetentionConfirmDiscard()}
+                      >
+                        <T>Discard volumes</T>
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+                {displayedRetentionError !== null ? (
+                  <p role="alert" className="text-xs text-destructive-foreground wrap-anywhere">
+                    {displayedRetentionError}
+                  </p>
                 ) : null}
               </div>
             ) : null}

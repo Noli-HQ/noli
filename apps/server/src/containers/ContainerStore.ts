@@ -43,6 +43,7 @@ export interface ContainerRuntimeMeta {
   readonly uncommittedFiles: number | null;
   readonly purgeAfter: string | null;
   readonly retentionBlockedReason: string | null;
+  readonly workContainerAdmitted?: boolean | undefined;
   readonly volumeLayout: number;
   readonly gitdirSeededAt: string | null;
   readonly threadBranch: string | null;
@@ -50,6 +51,23 @@ export interface ContainerRuntimeMeta {
   readonly overlayMounted: string | null;
   readonly clearHomePending: boolean;
   readonly blockedOverflow: number;
+}
+
+/** True when a container row is only the undecided `thread.created` placeholder before launch binds a workspace mode. */
+export function isUnboundContainerPlaceholder(
+  record: ContainerRecord,
+  meta: ContainerRuntimeMeta | null,
+): boolean {
+  return (
+    record.worktreePath === null &&
+    record.projectRootPath === null &&
+    record.baseCommit === null &&
+    record.containerId === null &&
+    record.engineId === null &&
+    (meta?.workspaceVolume ?? null) === null &&
+    (meta?.workspaceSeededAt ?? null) === null &&
+    meta?.workContainerAdmitted !== true
+  );
 }
 
 export interface ContainerBlockedHitRow {
@@ -137,6 +155,7 @@ interface ThreadContainerRow {
   readonly uncommitted_files?: number | null;
   readonly purge_after?: string | null;
   readonly retention_blocked_reason?: string | null;
+  readonly work_container_admitted?: number | null;
   readonly volume_layout?: number | null;
   readonly gitdir_seeded_at?: string | null;
   readonly thread_branch?: string | null;
@@ -218,6 +237,7 @@ const decodeRuntimeMeta = (row: ThreadContainerRow): ContainerRuntimeMeta => ({
   uncommittedFiles: row.uncommitted_files ?? null,
   purgeAfter: row.purge_after ?? null,
   retentionBlockedReason: row.retention_blocked_reason ?? null,
+  workContainerAdmitted: (row.work_container_admitted ?? 0) === 1,
   volumeLayout: row.volume_layout ?? 0,
   gitdirSeededAt: row.gitdir_seeded_at ?? null,
   threadBranch: row.thread_branch ?? null,
@@ -385,6 +405,7 @@ export interface ContainerStatePatch {
   readonly uncommittedFiles?: number | null | undefined;
   readonly purgeAfter?: string | null | undefined;
   readonly retentionBlockedReason?: string | null | undefined;
+  readonly workContainerAdmitted?: boolean | undefined;
   readonly volumeLayout?: number | undefined;
   readonly gitdirSeededAt?: string | null | undefined;
   readonly threadBranch?: string | null | undefined;
@@ -430,6 +451,38 @@ export class ContainerStore extends Context.Service<
     ) => Effect.Effect<boolean>;
     /** Directly persists `force_delete = 1` even when `desired_state` is already `'deleted'`. */
     readonly markForceDelete: (threadId: ThreadId, updatedAt: string) => Effect.Effect<boolean>;
+    /** Clears `force_delete` and records `delete_blocked_reason` when post-stop volume drift occurs. */
+    readonly blockDeleteOnDrift: (
+      threadId: ThreadId,
+      reason: string,
+      updatedAt: string,
+    ) => Effect.Effect<void>;
+    /** O(1) indexed query returning only the single next due retention deadline (`thread_containers_purge_due`). */
+    readonly nextDueRetention: () => Effect.Effect<{
+      readonly threadId: ThreadId;
+      readonly purgeAfter: string;
+    } | null>;
+    /** Lists archived container rows parked with `retention_blocked_reason IS NOT NULL`. */
+    readonly listRetentionBlocked: () => Effect.Effect<
+      ReadonlyArray<{
+        readonly record: ContainerRecord;
+        readonly retentionBlockedReason: string;
+      }>
+    >;
+    /** Lists non-deleted archived container rows (`desired_state = 'absent'`, `actual_state = 'absent'`, with owned volumes) for retention policy updates. */
+    readonly listArchivedForRetention: () => Effect.Effect<
+      ReadonlyArray<{
+        readonly record: ContainerRecord;
+        readonly purgeAfter: string | null;
+        readonly retentionBlockedReason: string | null;
+      }>
+    >;
+    /** Atomically claims retention purge only while `desired_state = 'absent'`, `actual_state = 'absent'`, and `desired_revision` matches. */
+    readonly claimRetentionPurge: (
+      threadId: ThreadId,
+      expectedDesiredRevision: number,
+      updatedAt: string,
+    ) => Effect.Effect<boolean>;
     readonly markWorktreeRemoved: (threadId: ThreadId, removedAt: string) => Effect.Effect<void>;
     /** Resets placeholder binding after an aborted launch without tombstoning desired_state. */
     readonly resetWorktreeBinding: (threadId: ThreadId, updatedAt: string) => Effect.Effect<void>;
@@ -477,6 +530,7 @@ export class ContainerStore extends Context.Service<
       engineId: string,
       kind: ContainerRuntimeResourceKind,
       idOrName: string,
+      expectedThreadId?: ThreadId,
     ) => boolean;
     /** Gate E1: idempotently backfills M1/legacy thread_containers resources into container_runtime_resources. */
     readonly backfillRuntimeResourcesFromThreads?: () => Effect.Effect<number>;
@@ -1164,6 +1218,97 @@ const make = Effect.gen(function* () {
     return written.length > 0;
   });
 
+  const blockDeleteOnDrift = Effect.fn("ContainerStore.blockDeleteOnDrift")(function* (
+    threadId: ThreadId,
+    reason: string,
+    updatedAt: string,
+  ) {
+    yield* sql`
+      UPDATE thread_containers
+      SET force_delete = 0,
+          delete_blocked_reason = ${reason},
+          last_error = ${reason},
+          revision = revision + 1,
+          updated_at = ${updatedAt}
+      WHERE thread_id = ${threadId}
+        AND desired_state = 'deleted'
+        AND actual_state != 'deleted'
+    `.pipe(Effect.orDie);
+  });
+
+  const nextDueRetention = Effect.fn("ContainerStore.nextDueRetention")(function* () {
+    const rows = yield* sql<{
+      readonly thread_id: string;
+      readonly purge_after: string;
+    }>`
+      SELECT thread_id, purge_after
+      FROM thread_containers
+      WHERE purge_after IS NOT NULL
+        AND retention_blocked_reason IS NULL
+        AND actual_state != 'deleted'
+      ORDER BY purge_after ASC, thread_id ASC
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    const row = rows[0];
+    return row === undefined
+      ? null
+      : { threadId: row.thread_id as ThreadId, purgeAfter: row.purge_after };
+  });
+
+  const listRetentionBlocked = Effect.fn("ContainerStore.listRetentionBlocked")(function* () {
+    const rows = yield* sql<ThreadContainerRow>`
+      SELECT *
+      FROM thread_containers
+      WHERE execution_target = 'container'
+        AND retention_blocked_reason IS NOT NULL
+        AND actual_state != 'deleted'
+      ORDER BY updated_at DESC
+    `.pipe(Effect.orDie);
+    return rows.flatMap((row) =>
+      row.retention_blocked_reason === null || row.retention_blocked_reason === undefined
+        ? []
+        : [{ record: decodeRecord(row), retentionBlockedReason: row.retention_blocked_reason }],
+    );
+  });
+
+  const listArchivedForRetention = Effect.fn("ContainerStore.listArchivedForRetention")(
+    function* () {
+      const rows = yield* sql<ThreadContainerRow>`
+      SELECT *
+      FROM thread_containers
+      WHERE execution_target = 'container'
+        AND desired_state = 'absent'
+        AND actual_state = 'absent'
+        AND (home_volume IS NOT NULL OR gitdir_volume IS NOT NULL OR workspace_volume IS NOT NULL)
+      ORDER BY updated_at ASC
+    `.pipe(Effect.orDie);
+      return rows.map((row) => ({
+        record: decodeRecord(row),
+        purgeAfter: row.purge_after ?? null,
+        retentionBlockedReason: row.retention_blocked_reason ?? null,
+      }));
+    },
+  );
+
+  const claimRetentionPurge = Effect.fn("ContainerStore.claimRetentionPurge")(function* (
+    threadId: ThreadId,
+    expectedDesiredRevision: number,
+    updatedAt: string,
+  ) {
+    const claimed = yield* sql<{ readonly thread_id: string }>`
+      UPDATE thread_containers
+      SET purge_after = NULL,
+          revision = revision + 1,
+          updated_at = ${updatedAt}
+      WHERE thread_id = ${threadId}
+        AND desired_state = 'absent'
+        AND actual_state = 'absent'
+        AND desired_revision = ${expectedDesiredRevision}
+      RETURNING thread_id
+    `.pipe(Effect.orDie);
+    return claimed.length > 0;
+  });
+
   const resetWorktreeBinding = Effect.fn("ContainerStore.resetWorktreeBinding")(function* (
     threadId: ThreadId,
     updatedAt: string,
@@ -1310,6 +1455,12 @@ const make = Effect.gen(function* () {
             patch.retentionBlockedReason !== undefined
               ? patch.retentionBlockedReason
               : (row.retention_blocked_reason ?? null);
+          const workContainerAdmittedInt =
+            patch.workContainerAdmitted !== undefined
+              ? patch.workContainerAdmitted
+                ? 1
+                : 0
+              : (row.work_container_admitted ?? 0);
           const volumeLayout =
             patch.volumeLayout !== undefined ? patch.volumeLayout : (row.volume_layout ?? 0);
           const gitdirSeededAt =
@@ -1371,6 +1522,7 @@ const make = Effect.gen(function* () {
                 uncommitted_files = ${uncommittedFiles},
                 purge_after = ${purgeAfter},
                 retention_blocked_reason = ${retentionBlockedReason},
+                work_container_admitted = ${workContainerAdmittedInt},
                 volume_layout = ${volumeLayout},
                 gitdir_seeded_at = ${gitdirSeededAt},
                 thread_branch = ${threadBranch},
@@ -1524,7 +1676,7 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.orDie);
   });
 
-  // F5: never prune rows whose worktree has not yet been confirmed removed.
+  // F5: never prune bind-worktree rows whose worktree has not yet been confirmed removed.
   const pruneOldDeleted = Effect.fn("ContainerStore.pruneOldDeleted")(function* (
     cutoffIso: string,
   ) {
@@ -1532,7 +1684,7 @@ const make = Effect.gen(function* () {
       DELETE FROM thread_containers
       WHERE actual_state = 'deleted'
         AND desired_state = 'deleted'
-        AND worktree_removed_at IS NOT NULL
+        AND (worktree_path IS NULL OR worktree_removed_at IS NOT NULL)
         AND updated_at < ${cutoffIso}
     `;
     yield* sql`
@@ -1664,10 +1816,21 @@ const make = Effect.gen(function* () {
     engineId: string,
     kind: ContainerRuntimeResourceKind,
     idOrName: string,
+    expectedThreadId?: ThreadId,
   ): boolean => {
     const mirror = runtimeResourcesByEngine.get(engineId);
     if (mirror === undefined || idOrName.length === 0) return false;
     const trimmed = idOrName.replace(/^\//, "");
+    if (expectedThreadId !== undefined) {
+      const byName = mirror.byKey.get(resourceKey(kind, trimmed));
+      if (byName !== undefined) return byName.threadId === expectedThreadId;
+      for (const row of mirror.byKey.values()) {
+        if (row.kind === kind && row.dockerId === trimmed) {
+          return row.threadId === expectedThreadId;
+        }
+      }
+      return false;
+    }
     return mirror.idsByKind[kind].has(trimmed) || mirror.namesByKind[kind].has(trimmed);
   };
 
@@ -2145,6 +2308,11 @@ const make = Effect.gen(function* () {
     upsert,
     setDesiredState,
     markForceDelete,
+    blockDeleteOnDrift,
+    nextDueRetention,
+    listRetentionBlocked,
+    listArchivedForRetention,
+    claimRetentionPurge,
     markWorktreeRemoved,
     resetWorktreeBinding,
     updateState,
@@ -2208,6 +2376,17 @@ export const layerEmpty = Layer.succeed(
     upsert: Effect.fn("ContainerStore.upsert")(() => Effect.succeed(true)),
     setDesiredState: Effect.fn("ContainerStore.setDesiredState")(() => Effect.succeed(false)),
     markForceDelete: Effect.fn("ContainerStore.markForceDelete")(() => Effect.succeed(false)),
+    blockDeleteOnDrift: Effect.fn("ContainerStore.blockDeleteOnDrift")(() => Effect.void),
+    nextDueRetention: Effect.fn("ContainerStore.nextDueRetention")(() => Effect.succeed(null)),
+    listRetentionBlocked: Effect.fn("ContainerStore.listRetentionBlocked")(() =>
+      Effect.succeed([]),
+    ),
+    listArchivedForRetention: Effect.fn("ContainerStore.listArchivedForRetention")(() =>
+      Effect.succeed([]),
+    ),
+    claimRetentionPurge: Effect.fn("ContainerStore.claimRetentionPurge")(() =>
+      Effect.succeed(true),
+    ),
     markWorktreeRemoved: Effect.fn("ContainerStore.markWorktreeRemoved")(() => Effect.void),
     resetWorktreeBinding: Effect.fn("ContainerStore.resetWorktreeBinding")(() => Effect.void),
     updateState: Effect.fn("ContainerStore.updateState")(() => Effect.void),

@@ -36,6 +36,8 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   readonly isContainerThread?: boolean | undefined;
   /** Monotonic container desired_revision committed for this delete intent, if known. */
   readonly containerDesiredRevision?: number | undefined;
+  /** Canonical inspected volume content-state digest validated at deletion commit time. */
+  readonly expectedContentDigest?: string | undefined;
   readonly now: DateTime.Utc;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
 }): Effect.fn.Return<ThreadDeletionPlan, IdAllocator.IdAllocatorV2Error> {
@@ -299,6 +301,9 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         ...(input.containerDesiredRevision === undefined
           ? {}
           : { desiredRevision: input.containerDesiredRevision }),
+        ...(input.expectedContentDigest === undefined
+          ? {}
+          : { expectedContentDigest: input.expectedContentDigest }),
       },
     });
   }

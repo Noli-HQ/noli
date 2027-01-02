@@ -1572,6 +1572,37 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "container-workspace-mode",
+    title: msg("Workspace storage"),
+    to: "/settings/containers",
+    targetId: "container-workspace-mode",
+    containersOnly: true,
+    scope: "project-defaults",
+    searchTerms: [
+      msg(
+        "workspace storage inside docker fast mode shared with this mac shared with host volume worktree",
+      ),
+    ],
+  },
+  {
+    id: "container-isolate-provider-auth",
+    title: msg("Isolate provider sign-in"),
+    to: "/settings/containers",
+    targetId: "container-isolate-provider-auth",
+    containersOnly: true,
+    scope: "environment",
+    searchTerms: [msg("isolate provider sign-in credentials container auth")],
+  },
+  {
+    id: "container-model-accounts",
+    title: msg("Approved local model servers"),
+    to: "/settings/containers",
+    targetId: "container-model-accounts",
+    containersOnly: true,
+    scope: "project",
+    searchTerms: [msg("approved local model servers opencode loopback 127.0.0.1 approve revoke")],
+  },
+  {
     id: "container-limits",
     title: msg("Container limits"),
     to: "/settings/containers",

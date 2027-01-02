@@ -1054,6 +1054,11 @@ describe("container RPC and policy authorization", () => {
     expect(
       clientRpcRequiredScopes(WS_METHODS.containerImportAndPurgeDeleted, { mode: "import" }),
     ).toEqual([AuthSourceControlWriteScope, AuthTerminalOperateScope]);
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.containerImportAndPurgeDeleted, {
+        mode: "retry_retention",
+      }),
+    ).toEqual([AuthSourceControlWriteScope, AuthTerminalOperateScope]);
     expect(clientRpcRequiredScopes(WS_METHODS.containerPrepareHostFork, {})).toEqual([
       AuthOrchestrationOperateScope,
       AuthSourceControlWriteScope,

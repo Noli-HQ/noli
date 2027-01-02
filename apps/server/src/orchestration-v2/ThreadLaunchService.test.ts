@@ -7,7 +7,11 @@ import {
   ProjectId,
   ThreadId,
 } from "@noli/contracts/baseSchemas";
-import { ContainerConfinementError, ContainerOperationError } from "@noli/contracts/containers";
+import {
+  ContainerConfinementError,
+  ContainerOperationError,
+  DEFAULT_CONTAINER_POLICY,
+} from "@noli/contracts/containers";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ServerProvider } from "@noli/contracts/server";
 import * as Cause from "effect/Cause";
@@ -22,6 +26,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import type * as SqlClient from "effect/sql/SqlClient";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ServerConfig from "../config.ts";
@@ -77,7 +82,9 @@ interface LaunchFixtureOptions {
   readonly containersEnabled?: boolean;
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly containerServices?: Layer.Layer<
-    ContainerStore.ContainerStore | ContainerReconciler.ContainerReconciler
+    ContainerStore.ContainerStore | ContainerReconciler.ContainerReconciler,
+    never,
+    SqlClient.SqlClient
   >;
   readonly hostForks?: Layer.Layer<ContainerHostFork.ContainerHostFork>;
 }
@@ -186,7 +193,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
   const withContainers =
     options.containerServices === undefined
       ? overrides
-      : Layer.merge(overrides, options.containerServices);
+      : Layer.merge(overrides, options.containerServices.pipe(Layer.provide(overrides)));
   const withHostForks =
     options.hostForks === undefined
       ? withContainers
@@ -1614,6 +1621,134 @@ it.live(
           );
           yield* preparationSettled(launched.threadId);
           assert.deepStrictEqual(fixture.setupCalls, []);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "launches an Inside Docker volume-mode thread cleanly even when thread.created pre-inserted an unbound bind_worktree placeholder",
+  () =>
+    withGitRepo("launch-volume-mode-", ({ repo }) =>
+      Effect.gen(function* () {
+        const claudeSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-5",
+        } as const;
+        const claudeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          instanceId: claudeSelection.instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: () => Effect.die("provider execution is disabled in launch tests"),
+        };
+        const registeredVolumes: Array<ContainerReconciler.RegisterVolumeThreadInput> = [];
+        const boundWorktrees: Array<unknown> = [];
+        const volumeRegistered = yield* Deferred.make<void>();
+
+        let storeHandle: ContainerStore.ContainerStore["Service"] | null = null;
+        const containerServices: Layer.Layer<
+          ContainerStore.ContainerStore | ContainerReconciler.ContainerReconciler,
+          never,
+          SqlClient.SqlClient
+        > = Layer.mergeAll(
+          Layer.effect(
+            ContainerStore.ContainerStore,
+            Effect.map(ContainerStore.ContainerStore, (service) => {
+              storeHandle = service;
+              return service;
+            }),
+          ).pipe(Layer.provide(ContainerStore.layer)),
+          Layer.succeed(ContainerReconciler.ContainerReconciler, {
+            bindWorktree: (input: unknown) =>
+              Effect.sync(() => {
+                boundWorktrees.push(input);
+                return {} as never;
+              }),
+            registerVolumeThread: (input: ContainerReconciler.RegisterVolumeThreadInput) =>
+              Effect.gen(function* () {
+                registeredVolumes.push(input);
+                yield* Deferred.succeed(volumeRegistered, undefined);
+                return {
+                  threadId: input.threadId,
+                  projectId: input.projectId,
+                  executionTarget: "container",
+                  workspaceMode: "volume",
+                  worktreePath: null,
+                  projectRootPath: input.projectRootPath,
+                  containerId: null,
+                  engineId: "engine-1",
+                  image: "buildpack-deps:noble-scm",
+                  toolsVolume: null,
+                  gitdirVolume: null,
+                  homeVolume: null,
+                  baseRef: null,
+                  baseCommit: null,
+                  generation: 1,
+                  revision: 2,
+                  desiredRevision: 1,
+                  configDigest: null,
+                  forceDelete: false,
+                  deleteBlockedReason: null,
+                  worktreeRemovedAt: null,
+                  desiredState: "running",
+                  actualState: "absent",
+                  taintReason: null,
+                  lastError: null,
+                  createdAt: "2027-01-01T00:00:00.000Z",
+                  updatedAt: "2027-01-01T00:00:00.000Z",
+                };
+              }),
+            deleteThread: () => Effect.void,
+          } as unknown as ContainerReconciler.ContainerReconciler["Service"]),
+        );
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          adapters: [codexAdapter, claudeAdapter],
+          containersEnabled: true,
+          providers: testContainerProviders,
+          serverSettings: {
+            containerPolicy: {
+              ...DEFAULT_CONTAINER_POLICY,
+              defaultWorkspaceMode: "volume",
+            },
+          },
+          containerServices,
+        });
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const threadId = ThreadId.make("thread:ctr-vol-launch");
+          const launched = yield* launches.launch({
+            ...launchInput({
+              command: "launch:ctr-vol-launch",
+              thread: "thread:ctr-vol-launch",
+              workspace: { type: "worktree", baseRef: "HEAD" },
+            }),
+            modelSelection: claudeSelection,
+            executionTarget: "container",
+          });
+          assert.equal(launched.projection.thread.executionTarget, "container");
+          // Confirm ProjectionStore inserted an unbound bind_worktree placeholder row before launch setup ran.
+          assert.isNotNull(storeHandle);
+          const placeholder = yield* storeHandle.get(threadId);
+          assert.isNotNull(placeholder);
+          assert.equal(placeholder.workspaceMode, "bind_worktree");
+          yield* Deferred.await(volumeRegistered);
+          yield* tracker.stream({ threadId }).pipe(
+            Stream.filter((snapshot) => snapshot !== null && snapshot.phase === "done"),
+            Stream.runHead,
+          );
+          assert.lengthOf(boundWorktrees, 0);
+          assert.lengthOf(registeredVolumes, 1);
+          assert.equal(registeredVolumes[0]?.projectRootPath, repo);
+          assert.equal(registeredVolumes[0]?.baseRef, "HEAD");
+          assert.isNull(
+            (yield* (yield* ThreadManagement.ThreadManagementService).getThreadProjection(threadId))
+              .thread.worktreePath,
+          );
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),

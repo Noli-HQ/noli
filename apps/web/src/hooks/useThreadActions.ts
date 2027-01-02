@@ -783,14 +783,14 @@ export function useThreadActions() {
           return AsyncResult.success(THREAD_DELETE_CANCELLED);
         }
         forceContainerDelete = choice.forceContainerDelete;
-        containerDeleteConfirmation = choice.forceContainerDelete
-          ? choice.confirmations.get(
-              previewKeyForThread(threadRef.environmentId, threadRef.threadId),
-            )
-          : undefined;
+        containerDeleteConfirmation = choice.confirmations?.get(
+          previewKeyForThread(threadRef.environmentId, threadRef.threadId),
+        );
       } else {
         forceContainerDelete = false;
-        containerDeleteConfirmation = undefined;
+        containerDeleteConfirmation = initialPreview.confirmations?.get(
+          previewKeyForThread(threadRef.environmentId, threadRef.threadId),
+        );
       }
     }
     const removedIds = new Set<ThreadId>(deletedIds);
@@ -1020,11 +1020,9 @@ export function useThreadActions() {
           return AsyncResult.success(THREAD_DELETE_CANCELLED);
         }
         forceContainerDelete = choice.forceContainerDelete;
-        containerDeleteConfirmation = choice.forceContainerDelete
-          ? choice.confirmations.get(
-              previewKeyForThread(threadRef.environmentId, threadRef.threadId),
-            )
-          : undefined;
+        containerDeleteConfirmation = choice.confirmations?.get(
+          previewKeyForThread(threadRef.environmentId, threadRef.threadId),
+        );
         if (forceContainerDelete === true) {
           pendingImportWatch?.cancel();
           pendingImportWatch = null;
@@ -1589,15 +1587,18 @@ export function useThreadActions() {
         if (choice.action === "cancel") {
           return AsyncResult.success(THREAD_DELETE_CANCELLED);
         }
-        const confirmation = choice.forceContainerDelete
-          ? choice.confirmations.get(previewKeyForThread(target.environmentId, target.threadId))
-          : undefined;
+        const confirmation = choice.confirmations?.get(
+          previewKeyForThread(target.environmentId, target.threadId),
+        );
         return deleteThread(target, {
           skipContainerPreview: true,
           forceContainerDelete: choice.forceContainerDelete,
           ...(confirmation === undefined ? {} : { containerDeleteConfirmation: confirmation }),
         });
       }
+      const cleanConfirmation = initialPreview.confirmations?.get(
+        previewKeyForThread(target.environmentId, target.threadId),
+      );
       if (confirmThreadDelete && localApi) {
         const confirmationResult = await settlePromise(() =>
           localApi.dialogs.confirm(
@@ -1605,9 +1606,11 @@ export function useThreadActions() {
               title === null
                 ? m(msg('Delete thread "this thread"?'))
                 : m(msg`Delete thread "${{ title }}"?`),
-              m(
-                msg`Deletes the container and its home folder. Host files stay on ${{ machine: machineLabel }}.`,
-              ),
+              initialPreview.hasVolumeWorkspace
+                ? m(msg`Deletes the container, its home folder, and its Inside Docker workspace.`)
+                : m(
+                    msg`Deletes the container and its home folder. Host files stay on ${{ machine: machineLabel }}.`,
+                  ),
             ].join("\n"),
             { variant: "destructive" },
           ),
@@ -1622,6 +1625,9 @@ export function useThreadActions() {
       return deleteThread(target, {
         skipContainerPreview: true,
         forceContainerDelete: false,
+        ...(cleanConfirmation === undefined
+          ? {}
+          : { containerDeleteConfirmation: cleanConfirmation }),
       });
     }
 

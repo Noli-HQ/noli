@@ -605,21 +605,32 @@ export function ContainerWall({
         <WallSectionHeader title={gt({ context: "container wall section" })`Files`} />
         <ul className="flex flex-col">
           <WallRow
-            bridgeOpen={wallState.wallOpen}
+            bridgeOpen={snapshot.record.workspaceMode !== "volume" && wallState.wallOpen}
             inside={
               <code dir="ltr" className="font-chrome text-xs text-foreground">
                 /workspace
               </code>
             }
             outside={
-              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <bdi dir="ltr" className="truncate font-chrome text-xs text-foreground">
-                  {snapshot.record.worktreePath ?? gt`Project worktree`}
-                </bdi>
-                <span className="font-chrome text-2xs text-muted-foreground">
-                  {gt({ context: "folder access permission" })`Read and write`}
-                </span>
-              </div>
+              snapshot.record.workspaceMode === "volume" ? (
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <span className="font-chrome text-xs text-foreground">
+                    <T>Inside Docker</T>
+                  </span>
+                  <span className="font-chrome text-2xs text-muted-foreground">
+                    {gt({ context: "folder access permission" })`Read and write`}
+                  </span>
+                </div>
+              ) : (
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <bdi dir="ltr" className="truncate font-chrome text-xs text-foreground">
+                    {snapshot.record.worktreePath ?? gt`Project worktree`}
+                  </bdi>
+                  <span className="font-chrome text-2xs text-muted-foreground">
+                    {gt({ context: "folder access permission" })`Read and write`}
+                  </span>
+                </div>
+              )
             }
           />
           <WallRow

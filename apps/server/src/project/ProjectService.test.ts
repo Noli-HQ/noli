@@ -1143,7 +1143,7 @@ it.effect(
       let injectRaceThreadOnLock = false;
 
       const stubReconciler = {
-        validateDeleteConfirmation: () => Effect.void,
+        validateDeleteConfirmation: () => Effect.succeed(new Map()),
         revalidateChildForceDelete: (input: { readonly threadId: ThreadId }) =>
           input.threadId === staleThreadId
             ? Effect.fail(
@@ -1151,7 +1151,7 @@ it.effect(
                   reason: `Container state for ${input.threadId} changed under deletion lock.`,
                 }),
               )
-            : Effect.void,
+            : Effect.succeed(null),
       } as unknown as ContainerReconciler.ContainerReconciler["Service"];
 
       const insertContainerThread = (tid: ThreadId, createdAt: string) =>
@@ -1339,5 +1339,212 @@ it.effect(
         { thread_id: threadB, desired_state: "deleted", force_delete: 1 },
         { thread_id: threadRace, desired_state: "deleted", force_delete: 1 },
       ]);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect(
+  "enforces volume-mode project confirmation without forceContainerDelete and isolates force_delete per child on mixed bind+volume projects",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("project:ctr-mixed-vol");
+      const bindThread = ThreadId.make("thread:ctr-bind-clean");
+      const volThread = ThreadId.make("thread:ctr-vol-dirty");
+      const volDigest = "e".repeat(64);
+      const validToken = "tok-mixed-proj";
+
+      const stubReconciler = {
+        validateDeleteConfirmation: (input: {
+          readonly confirmation: { readonly token: string } | undefined;
+        }) =>
+          input.confirmation?.token === validToken
+            ? Effect.succeed(
+                new Map([
+                  [bindThread, { contentDigest: null, requiresForce: false }],
+                  [volThread, { contentDigest: volDigest, requiresForce: true }],
+                ]),
+              )
+            : Effect.fail(
+                new ContainerDeleteConfirmationStaleError({
+                  reason: "Volume project deletion requires a valid confirmation token.",
+                }),
+              ),
+        revalidateChildForceDelete: (input: {
+          readonly threadId: ThreadId;
+          readonly confirmation: { readonly token: string } | undefined;
+        }) =>
+          input.confirmation?.token === validToken
+            ? Effect.succeed(
+                input.threadId === volThread
+                  ? { contentDigest: volDigest, requiresForce: true }
+                  : { contentDigest: null, requiresForce: false },
+              )
+            : Effect.fail(
+                new ContainerDeleteConfirmationStaleError({
+                  reason: "Missing confirmation token.",
+                }),
+              ),
+      } as unknown as ContainerReconciler.ContainerReconciler["Service"];
+
+      const insertMixedThread = (
+        tid: ThreadId,
+        workspaceMode: "bind_worktree" | "volume",
+        createdAt: string,
+      ) =>
+        Effect.gen(function* () {
+          const wtPath = workspaceMode === "bind_worktree" ? `/work/wt-${tid}` : null;
+          const payload = JSON.stringify({
+            id: tid,
+            projectId,
+            title: tid,
+            providerInstanceId: "claudeAgent",
+            modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-4-5" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "main",
+            worktreePath: wtPath,
+            executionTarget: "container",
+            activeProviderThreadId: null,
+            pullRequests: [],
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: tid },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt,
+            updatedAt: createdAt,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            unsettledAt: null,
+            snoozedUntil: null,
+            snoozedAt: null,
+            lastSnoozeWakeAt: null,
+            limitRecovery: null,
+            rollbackFailure: null,
+            rollbackUnrestored: null,
+            pinnedAt: null,
+            pinOrderKey: null,
+            activeOrderKey: null,
+            activeOrderAt: null,
+            autoSettleDisabledAt: null,
+            guestShare: null,
+            lastVisitedAt: null,
+            opens: null,
+            deletedAt: null,
+            titleRegeneration: null,
+            lastTitleRegeneration: null,
+            titleRenamed: false,
+          });
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, provider_instance_id,
+              runtime_mode, interaction_mode, active_provider_thread_id,
+              created_at, updated_at, archived_at, deleted_at, payload_json
+            ) VALUES (
+              ${tid}, ${projectId}, ${tid}, 'claudeAgent', 'claudeAgent',
+              'full-access', 'default', NULL,
+              ${createdAt}, ${createdAt}, NULL, NULL, ${payload}
+            )
+          `;
+          yield* sql`
+            INSERT INTO thread_containers (
+              thread_id, project_id, execution_target, workspace_mode,
+              worktree_path, project_root_path, container_id, engine_id, image,
+              tools_volume, gitdir_volume, home_volume, base_ref, base_commit,
+              generation, desired_state, actual_state, taint_reason, last_error,
+              created_at, updated_at
+            ) VALUES (
+              ${tid}, ${projectId}, 'container', ${workspaceMode},
+              ${wtPath}, '/work/mixed-proj', ${`cid-${tid}`}, 'eng-1', 'buildpack-deps:noble-scm',
+              NULL, NULL, NULL, NULL, NULL,
+              1, 'running', 'running', NULL, NULL,
+              ${createdAt}, ${createdAt}
+            )
+          `;
+        });
+
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ContainerReconciler.ContainerReconciler, stubReconciler),
+        Effect.provideService(
+          ContainerStore.ContainerStore,
+          yield* ContainerStore.ContainerStore.pipe(
+            Effect.provide(
+              ContainerStore.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql))),
+            ),
+          ),
+        ),
+      );
+
+      yield* service.create({
+        commandId: CommandId.make("cmd:mixed-proj:create"),
+        projectId,
+        title: "Mixed Container Project",
+        workspaceRoot: "/work/mixed-proj",
+      });
+      yield* insertMixedThread(bindThread, "bind_worktree", "2026-12-01T00:00:00.000Z");
+      yield* insertMixedThread(volThread, "volume", "2026-12-01T00:01:00.000Z");
+
+      // 1. Even with forceContainerDelete omitted, volume child requires a valid confirmation token.
+      const missingTokenErr = yield* service
+        .delete({
+          commandId: CommandId.make("cmd:mixed-proj:del-unconfirmed"),
+          projectId,
+          force: true,
+        })
+        .pipe(Effect.flip);
+      assert.equal(missingTokenErr._tag, "ProjectInvalidError");
+      assert.isNull((yield* projections.findThread(bindThread))?.deletedAt);
+      assert.isNull((yield* projections.findThread(volThread))?.deletedAt);
+
+      // 2. Confirmed forced project delete sets force_delete=1 ONLY on dirty volume child, keeping
+      // clean bind_worktree child at force_delete=0 (Host worktree preserved), and propagates digest.
+      yield* service.delete({
+        commandId: CommandId.make("cmd:mixed-proj:del-confirmed"),
+        projectId,
+        force: true,
+        forceContainerDelete: true,
+        containerDeleteConfirmation: {
+          token: validToken,
+          previewedAt: "2026-12-01T00:02:00.000Z",
+          entries: [
+            { threadId: bindThread, generation: 1, revision: 1, requiresForce: false },
+            {
+              threadId: volThread,
+              generation: 1,
+              revision: 1,
+              contentDigest: volDigest,
+              requiresForce: true,
+            },
+          ],
+        },
+      });
+
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly desired_state: string;
+        readonly force_delete: number;
+      }>`SELECT thread_id, desired_state, force_delete FROM thread_containers ORDER BY thread_id`;
+      assert.deepEqual(rows, [
+        { thread_id: bindThread, desired_state: "deleted", force_delete: 0 },
+        { thread_id: volThread, desired_state: "deleted", force_delete: 1 },
+      ]);
+
+      const cleanupPayloads = yield* sql<{
+        readonly thread_id: string;
+        readonly payload_json: string;
+      }>`
+        SELECT thread_id, payload_json
+        FROM orchestration_v2_effect_outbox
+        WHERE effect_type = 'container.cleanup'
+        ORDER BY thread_id
+      `;
+      const volCleanup = cleanupPayloads.find((row) => row.thread_id === volThread);
+      assert.isDefined(volCleanup);
+      assert.equal(
+        (JSON.parse(volCleanup!.payload_json) as { readonly expectedContentDigest?: string })
+          .expectedContentDigest,
+        volDigest,
+      );
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );

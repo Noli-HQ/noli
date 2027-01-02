@@ -178,6 +178,50 @@ export function ContinueOnHostDialog({
 
   const commits = review?.commits ?? fallbackCommits;
   const uncommitted = review?.uncommittedFiles ?? fallbackUncommittedFiles;
+  const extraPreservedParts: Array<string> = [];
+  if ((review?.ignoredFiles ?? 0) > 0) {
+    const ignored = review!.ignoredFiles!;
+    extraPreservedParts.push(
+      gt`${plural(
+        { count: ignored },
+        {
+          one: part`${{ count: ignored }} ignored file or folder`,
+          other: part`${{ count: ignored }} ignored files and folders`,
+        },
+      )}`,
+    );
+  }
+  if ((review?.stashes ?? 0) > 0) {
+    const stashes = review!.stashes!;
+    extraPreservedParts.push(
+      gt`${plural(
+        { count: stashes },
+        {
+          one: part`${{ count: stashes }} stash`,
+          other: part`${{ count: stashes }} stashes`,
+        },
+      )}`,
+    );
+  }
+  if ((review?.privateTags ?? 0) > 0) {
+    const tags = review!.privateTags!;
+    extraPreservedParts.push(
+      gt`${plural(
+        { count: tags },
+        {
+          one: part`${{ count: tags }} private tag`,
+          other: part`${{ count: tags }} private tags`,
+        },
+      )}`,
+    );
+  }
+  const hasUnknownVolumePreservedCounts =
+    review !== null &&
+    (review.ignoredFiles === null || review.stashes === null || review.privateTags === null);
+  const staysHereParts = hasUnknownVolumePreservedCounts
+    ? [...extraPreservedParts, gt`some container counts could not be checked`]
+    : extraPreservedParts;
+  const staysHereLabel = staysHereParts.join(", ");
   const filesSummary =
     commits !== null && uncommitted !== null
       ? gt`${plural(
@@ -237,6 +281,13 @@ export function ContinueOnHostDialog({
             <Fact label={gt({ context: "Host fork fact: git commits and files" })`files`}>
               {filesSummary}
             </Fact>
+            {staysHereParts.length > 0 ? (
+              <Fact
+                label={gt({ context: "Host fork fact: data remaining in container" })`stays here`}
+              >
+                <span className="tabular-nums">{staysHereLabel}</span>
+              </Fact>
+            ) : null}
             <Fact label={gt({ context: "Host fork fact: security implication" })`after yes`}>
               <T>Builds there run code this thread wrote.</T>
             </Fact>
