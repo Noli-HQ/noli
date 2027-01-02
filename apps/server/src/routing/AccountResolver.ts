@@ -28,6 +28,11 @@ import * as Schema from "effect/Schema";
 import { exhaustedUsageWindow, sameModelNames } from "@noli/shared/usageLimits";
 
 import * as AccountStore from "../accounts/AccountStore.ts";
+import {
+  driverServesTarget,
+  type TurnTarget,
+  unsupportedDriverReason,
+} from "../containers/providerContainerSupport.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -72,6 +77,19 @@ export class AccountPinUnavailableError extends Schema.TaggedError<AccountPinUna
   }
 }
 
+/** The turn runs in a container, or its target is unclear, and this harness cannot run there. */
+export class AccountTargetUnsupportedError extends Schema.TaggedError<AccountTargetUnsupportedError>()(
+  "AccountTargetUnsupportedError",
+  { driver: Schema.optional(ProviderDriverKind) },
+) {
+  override get message(): string {
+    const { driver } = this;
+    return unsupportedDriverReason(
+      driver === undefined ? "This provider" : (PROVIDER_DISPLAY_NAMES[driver] ?? driver),
+    );
+  }
+}
+
 /** What the user picked for a run: "any account" when the router chose its account. */
 export const pickedSelectionOf = (run: {
   readonly modelSelection: ModelSelection;
@@ -101,6 +119,8 @@ export interface AccountResolveInput {
    * than served. Fallback selection skips such an entry; a user's own pin never sets this.
    */
   readonly refuseOutPin?: boolean | undefined;
+  /** Where the turn runs. Only accounts whose harness can run there serve it; absent means the host. */
+  readonly target?: TurnTarget | undefined;
 }
 
 export interface AccountResolution {
@@ -132,7 +152,7 @@ export class AccountResolver extends Context.Service<
       input: AccountResolveInput,
     ) => Effect.Effect<
       AccountResolution,
-      AccountRouteUnavailableError | AccountPinUnavailableError
+      AccountRouteUnavailableError | AccountPinUnavailableError | AccountTargetUnsupportedError
     >;
   }
 >()("noli/routing/AccountResolver") {}
@@ -237,8 +257,26 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  /** A harness that cannot run where the turn does would be refused, or worse, start on the host. */
+  const requireTarget = Effect.fnUntraced(function* (input: AccountResolveInput) {
+    if (input.target === undefined || input.target === "host") return;
+    const { instanceId } = input.selection;
+    const accountId = accountIdOfInstance(instanceId);
+    const account =
+      accountId === undefined
+        ? undefined
+        : (yield* accounts.list).find((candidate) => candidate.id === accountId);
+    const driver =
+      (account === undefined ? undefined : accountDriverKind(account.kind)) ??
+      (yield* instances.getInstance(instanceId))?.driverKind ??
+      anyAccountDriverOf(instanceId);
+    if (driverServesTarget(driver, input.target)) return;
+    return yield* new AccountTargetUnsupportedError(driver === undefined ? {} : { driver });
+  });
+
   return AccountResolver.of({
     resolve: Effect.fn("AccountResolver.resolve")(function* (input) {
+      yield* requireTarget(input);
       const pinnedAccountId = accountIdOfInstance(input.selection.instanceId);
       if (pinnedAccountId !== undefined) {
         const pinned = (yield* accounts.list).find((account) => account.id === pinnedAccountId);

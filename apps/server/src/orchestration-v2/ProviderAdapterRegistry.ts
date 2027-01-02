@@ -11,9 +11,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
 import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as ContainerTarget from "../containers/ContainerTarget.ts";
+import { unsupportedDriverReason } from "../containers/providerContainerSupport.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import { brokenRuntimeError } from "../provider/providerCompatibility.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -82,6 +84,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
     const manifest = yield* ModelManifest.ModelManifest;
     const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
     const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+    const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
     return ProviderAdapterRegistryV2.of({
       get: Effect.fn("ProviderAdapterRegistryV2.get")(function (instanceId) {
         return instances.getInstance(instanceId).pipe(
@@ -134,7 +137,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                         reason:
                           resolvedTarget === "unknown"
                             ? `Cannot open session on thread ${input.threadId}: container target state is unknown (${unknownReason}).`
-                            : `Container threads currently support Claude Code only; driver ${adapter.driver} cannot run on a confined container thread.`,
+                            : unsupportedDriverReason(instance.displayName ?? adapter.driver),
                       }),
                     });
                   }
@@ -168,6 +171,19 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                         }),
                       });
                     }
+                  }
+                  // A harness reads its hooks and instructions as it starts, in any mode.
+                  if (Option.isSome(hostForks)) {
+                    yield* hostForks.value.readyForHarness(input.threadId).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterOpenSessionError({
+                            driver: adapter.driver,
+                            providerSessionId: input.providerSessionId,
+                            cause,
+                          }),
+                      ),
+                    );
                   }
                   if (!adapter.checksVersionAtHandshake) {
                     let refused = yield* refuseBroken(yield* instance.snapshot.getSnapshot);

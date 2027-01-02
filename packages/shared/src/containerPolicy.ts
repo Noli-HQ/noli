@@ -14,7 +14,7 @@ import type { ProviderDriverKind } from "@noli/contracts/providerInstance";
 export function evaluateProviderContainerSupport(
   driver: ProviderDriverKind,
 ): "supported" | "unsupported" {
-  return driver === "claudeAgent" ? "supported" : "unsupported";
+  return driver === "claudeAgent" || driver === "codex" ? "supported" : "unsupported";
 }
 
 /** Provider API hosts that must always route through the host gateway, never generic CONNECT. */

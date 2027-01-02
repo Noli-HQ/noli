@@ -23,6 +23,13 @@ import {
 import { codexReasonField } from "./codexFailureReason.ts";
 import { codexCredentialChangedField } from "./codexLaunchCredential.ts";
 import {
+  containedMcpSession,
+  containedRuntimePolicy,
+  makeCodexContainers,
+} from "./codexContainerSession.ts";
+import { parseCodexHostCredential } from "../../containers/ContainerCodexLaunch.ts";
+import { containerExitMessage } from "../../containers/ContainerExit.ts";
+import {
   mcpToolPresentation,
   type McpToolPresentation,
 } from "../../provider/CodexToolPresentation.ts";
@@ -81,6 +88,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@noli/contracts/orchestrationV2";
 import { ProviderMcpSignInError } from "@noli/contracts/provider";
+import { ContainerOperationError } from "@noli/contracts/containers";
 import type { ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type {
   ProviderUserInputAnswers,
@@ -857,6 +865,9 @@ const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
 type CodexTurnStartParams = typeof CodexClient.V2TurnStartParams.Type;
 const decodeCodexTurnStartParams = Schema.decodeUnknownEffect(CodexClient.V2TurnStartParams);
 const isProviderMcpSignInError = Schema.is(ProviderMcpSignInError);
+const isProviderAdapterOpenSessionError = Schema.is(
+  ProviderAdapter.ProviderAdapterOpenSessionError,
+);
 const isProviderAdapterRuntimeRequestResponseError = Schema.is(
   ProviderAdapter.ProviderAdapterRuntimeRequestResponseError,
 );
@@ -956,7 +967,11 @@ const codexLoadPermissions = Effect.fnUntraced(function* (
     ...(sandboxPolicy == null
       ? {}
       : {
-          sandbox: sandboxPolicy.type === "dangerFullAccess" ? "danger-full-access" : "read-only",
+          // In a container, the container is the sandbox, and a load cannot name it as one.
+          sandbox:
+            sandboxPolicy.type === "dangerFullAccess" || sandboxPolicy.type === "externalSandbox"
+              ? "danger-full-access"
+              : "read-only",
         }),
   };
 });
@@ -970,7 +985,11 @@ export const codexTurnNeedsSandbox = Effect.fn("CodexAdapter.codexTurnNeedsSandb
 ) {
   if (runtimePolicy.approvalPolicy !== "never") return false;
   const { sandboxPolicy } = yield* codexTurnPermissions(runtimePolicy);
-  return sandboxPolicy != null && sandboxPolicy.type !== "dangerFullAccess";
+  return (
+    sandboxPolicy != null &&
+    sandboxPolicy.type !== "dangerFullAccess" &&
+    sandboxPolicy.type !== "externalSandbox"
+  );
 });
 
 const isCodexCyberAccessProgram = Schema.is(CodexSchema.V2CyberAccessProgram);
@@ -1118,6 +1137,7 @@ function providerSession(input: {
   readonly cwd: string | null;
   readonly model: string;
   readonly now: DateTime.Utc;
+  readonly contained: boolean;
 }): OrchestrationV2ProviderSession {
   return {
     id: input.providerSessionId,
@@ -1126,7 +1146,16 @@ function providerSession(input: {
     status: "ready",
     cwd: input.cwd ?? process.cwd(),
     model: input.model,
-    capabilities: CodexProviderCapabilities,
+    // A container belongs to one thread, and so does the app-server in it.
+    capabilities: input.contained
+      ? {
+          ...CodexProviderCapabilities,
+          sessions: {
+            ...CodexProviderCapabilities.sessions,
+            supportsMultipleProviderThreadsPerSession: false,
+          },
+        }
+      : CodexProviderCapabilities,
     createdAt: input.now,
     updatedAt: input.now,
     lastError: null,
@@ -2452,6 +2481,45 @@ export const openCodexAppServerClient: (
   const agentScope = yield* AgentScope;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const scope = yield* Scope.Scope;
+  const connect = (handle: ChildProcessSpawner.ChildProcessHandle) => {
+    const protocolLogger = makeCodexAppServerProtocolLogger({
+      nativeEventLogger,
+      providerSessionId: input.providerSessionId,
+    });
+    return Layer.build(
+      CodexClient.layerChildProcess(
+        handle,
+        protocolLogger === undefined
+          ? {}
+          : { logIncoming: true, logOutgoing: true, logger: protocolLogger },
+      ),
+    ).pipe(
+      Effect.flatMap((context) =>
+        Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context)),
+      ),
+    );
+  };
+  if (input.container !== undefined) {
+    // The broker's stub: no host release, agent scope or port discovery applies to what it carries.
+    const stub = yield* spawner
+      .spawn(
+        ChildProcess.make(input.container.command, input.container.args, {
+          forceKillAfter: CODEX_APP_SERVER_FORCE_KILL_AFTER,
+        }),
+      )
+      .pipe(
+        Effect.provideService(Scope.Scope, scope),
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver: CODEX_PROVIDER,
+              providerSessionId: input.providerSessionId,
+              cause,
+            }),
+        ),
+      );
+    return yield* connect(stub);
+  }
   const environment = {
     ...codexAppServerEnvironment(input.environment, input.settings.sqliteHomePath),
     CODEX_HOME: input.settings.homePath,
@@ -2501,21 +2569,8 @@ export const openCodexAppServerClient: (
   yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
     Effect.sync(release),
   );
-  const protocolLogger = makeCodexAppServerProtocolLogger({
-    nativeEventLogger,
-    providerSessionId: input.providerSessionId,
-  });
-  const clientOptions: CodexClient.CodexAppServerClientOptions =
-    protocolLogger === undefined
-      ? {}
-      : {
-          logIncoming: true,
-          logOutgoing: true,
-          logger: protocolLogger,
-        };
-  const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
   const client = {
-    ...(yield* Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context))),
+    ...(yield* connect(handle)),
     watchProgram: watchCodexProgram(handle.pid, fileSystem, spawner),
   };
   const jobPids = agentScope.windowsJobPids;
@@ -2657,6 +2712,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             : session.gatewaySignInRequired(server),
         ),
       );
+  const containers = yield* makeCodexContainers;
   const dockerApprovals = yield* Effect.serviceOption(DockerApprovals.DockerApprovals);
   const dockerProxy = yield* Effect.serviceOption(DockerProxy.DockerProxy);
   const agentThreadEnvironment = yield* Effect.serviceOption(
@@ -2664,6 +2720,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   );
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  const readHomeFile = (name: string) =>
+    fileSystem
+      .readFileString(`${adapterOptions.settings.homePath}/${name}`)
+      .pipe(Effect.orElseSucceed(() => null));
+  /** The vault's sign-in as it is now, by way of the home it is written to. */
+  const readHostCredential = (adapterOptions.launchCredential ?? Effect.undefined).pipe(
+    Effect.andThen(readHomeFile("auth.json")),
+    Effect.map((auth) => (auth === null ? null : parseCodexHostCredential(auth))),
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not read the Codex account's sign-in.", cause).pipe(Effect.as(null)),
+    ),
+  );
   const skillNamesByCwd = adapterOptions.skillNamesByCwd ?? new Map<string, ReadonlySet<string>>();
   // Lets promotion find a loaded thread's skills without I/O.
   const threadCwds = new Map<ProviderThreadId, string>();
@@ -2718,7 +2786,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ),
         );
         const threadEnvironment = Effect.fnUntraced(function* (threadId: ThreadId | null) {
-          if (threadId === null || Option.isNone(agentThreadEnvironment)) return undefined;
+          // The host's Docker socket and device variables mean nothing inside a container.
+          if (threadId === null || container !== null || Option.isNone(agentThreadEnvironment)) {
+            return undefined;
+          }
           const environment = yield* agentThreadEnvironment.value.hold(
             threadId,
             threadEnvironmentHolder,
@@ -2743,17 +2814,51 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
+        const container = yield* containers
+          .prepare({
+            threadId: input.threadId,
+            hostEnvironment: adapterOptions.environment,
+            readCredential: readHostCredential,
+            readConfig: readHomeFile("config.toml"),
+            launchArgs: resolveCodexLaunchArgs(
+              adapterOptions.settings.launchArgs,
+              adapterOptions.environment,
+            ),
+          })
+          .pipe(
+            Effect.catchTags({
+              CodexContainerSignedOutError: (cause) =>
+                new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver: CODEX_PROVIDER,
+                  providerSessionId: input.providerSessionId,
+                  requiresSignIn: true,
+                  cause,
+                }),
+            }),
+          );
+        const policyFor = container === null ? Function.identity : containedRuntimePolicy;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
-          runtimePolicy: input.runtimePolicy,
+          runtimePolicy: policyFor(input.runtimePolicy),
           settings: adapterOptions.settings,
-          environment: yield* forgeReach.environment(
-            input.runtimePolicy.cwd,
-            adapterOptions.environment,
-          ),
+          environment:
+            container === null
+              ? yield* forgeReach.environment(input.runtimePolicy.cwd, adapterOptions.environment)
+              : adapterOptions.environment,
+          ...(container === null ? {} : { container: container.spawn }),
         });
+        const readMcpSession = (threadId: ThreadId) =>
+          mcpSessions
+            .read(threadId)
+            .pipe(
+              Effect.map((session) =>
+                container === null || session === undefined
+                  ? session
+                  : containedMcpSession(session, container.mcpServerUrl),
+              ),
+            );
         // A blocked sandbox fails such a turn before Codex sees it, with the fix named.
         const refuseBlockedSandbox = Effect.fn("CodexAdapter.refuseBlockedSandbox")(function* (
           runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
@@ -2933,7 +3038,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const rejectIfRetired = Effect.suspend(() =>
           retired ? Effect.fail(new CodexAppServerRetiredError()) : Effect.void,
         );
-        yield* client.awaitTermination.pipe(Effect.catch(retireAppServer), Effect.forkScoped);
+        yield* client.awaitTermination.pipe(
+          Effect.catch((cause) =>
+            containers.exitReason(container).pipe(
+              Effect.flatMap((reason) =>
+                retireAppServer(
+                  reason === null
+                    ? cause
+                    : new ContainerOperationError({
+                        operation: "codexAppServer",
+                        detail: containerExitMessage(reason),
+                      }),
+                ),
+              ),
+            ),
+          ),
+          Effect.forkScoped,
+        );
         // The outcome of an unanswered request is unknown, so it fails rather than retries.
         const withAppServerDeadline =
           (method: string) =>
@@ -2980,7 +3101,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           codexServers: CodexMcpServerNames,
         ) {
           if (threadId === null) return undefined;
-          const session = yield* mcpSessions.read(threadId);
+          const session = yield* readMcpSession(threadId);
           // Codex merges our entry into its own of that name, and one with both a command and a URL
           // fails the thread. Without its config, any name could clash.
           const clashes = (name: string) =>
@@ -3030,6 +3151,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           cwd: input.runtimePolicy.cwd,
           model: input.modelSelection.model,
           now,
+          contained: container !== null,
         });
         const rateLimitSnapshot = yield* Ref.make<CodexRateLimitSnapshot | undefined>(undefined);
         const limitedTurnItems = yield* Ref.make(
@@ -5127,8 +5249,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               DocumentText.resolveExtractedTextPath(path).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
               ),
+            // Attachments live on the host, where a container cannot read them by path.
             resolveAttachmentPath: (attachment) =>
-              resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment }),
+              container === null
+                ? resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment })
+                : null,
           });
           if (text.length > 0) {
             inputItems.push({
@@ -5145,7 +5270,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               inputItems.push(yield* resolveCodexAttachment(attachment));
               continue;
             }
-            if (attachment.type !== "file") continue;
+            if (attachment.type !== "file" || container !== null) continue;
             const extension = attachmentFileExtension(attachment.name);
             if (!codexAudioExtensions.has(extension)) continue;
             sendAudio ??=
@@ -5836,7 +5961,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   ? {
                       output: {
                         status: item.status,
-                        ...(item.savedPath == null ? {} : { savedPath: item.savedPath }),
+                        ...(item.savedPath == null || container !== null
+                          ? {}
+                          : { savedPath: item.savedPath }),
                         ...(item.failure == null ? {} : { failure: item.failure }),
                       },
                     }
@@ -7502,7 +7629,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* emitImageGenerationItem(context, payload.item, true);
               const { id, savedPath, status, failure } = payload.item;
               const state = imageTurn(payload.turnId);
-              if (savedPath?.trim() && status === "completed" && failure == null) {
+              // A path from a container is not one on the host, whatever file it names here.
+              if (
+                container === null &&
+                savedPath?.trim() &&
+                status === "completed" &&
+                failure == null
+              ) {
                 state.saved.set(id, savedPath);
               }
               // Idle release runs concurrently, so keep this work pending through projection.
@@ -7533,7 +7666,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* emitProviderEvent({
                 type: "turn_item.updated",
                 driver: CODEX_PROVIDER,
-                turnItem: { ...artifacts.turnItem, viewedImagePath: payload.item.path },
+                turnItem: {
+                  ...artifacts.turnItem,
+                  ...(container === null ? { viewedImagePath: payload.item.path } : {}),
+                },
               });
               return;
             }
@@ -8320,7 +8456,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           event: CodexRootTerminalEvent,
         ) {
           let current = event;
-          if (event.status === "failed" && context.latestProviderFailure?.needsQuotaCheck) {
+          const exitReason =
+            event.status === "failed"
+              ? yield* containers.exitReason(container, event.failure.message)
+              : null;
+          if (event.status === "failed" && exitReason !== null) {
+            current = {
+              ...event,
+              failure: makeProviderFailure({
+                class: "provider_error",
+                reason: "other",
+                code: event.failure.code,
+                message: containerExitMessage(exitReason),
+                retryable: false,
+              }),
+            };
+          } else if (event.status === "failed" && context.latestProviderFailure?.needsQuotaCheck) {
             // A stalled 429 alone is inconclusive. Use the latest allowance after the account read.
             const limit = activeCodexUsageLimit(
               yield* Ref.get(rateLimitSnapshot),
@@ -9653,7 +9804,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
             }
-            const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const mcpSession = yield* readMcpSession(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const config = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
@@ -10289,7 +10440,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           normalizeThreadLoadModelSelection: normalizeCodexThreadLoadModelSelection,
           // Exec sessions, background terminals and subagents all live in the app-server process.
           backgroundTasksEndWithProcess: true,
-          ...codexCredentialChangedField(adapterOptions.launchCredential, launchedCredential),
+          // A container's requests get the current sign-in at the gateway, so nothing restarts.
+          ...(container === null
+            ? codexCredentialChangedField(adapterOptions.launchCredential, launchedCredential)
+            : {}),
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
           hasPendingBackgroundWork: Effect.gen(function* () {
             for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
@@ -11985,17 +12139,69 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ),
           ),
         };
-        return runtime;
+        const { ensureThread, resumeThread, startTurn, compactThread, steerTurn, forkThread } =
+          runtime;
+        // Assigned over the originals: `providerSession` is a getter, which a copy would freeze.
+        return Object.assign(runtime, {
+          ensureThread: (threadInput) =>
+            Effect.andThen(
+              containers.admit(container, threadInput.threadId),
+              ensureThread({ ...threadInput, runtimePolicy: policyFor(threadInput.runtimePolicy) }),
+            ),
+          resumeThread: (threadInput) =>
+            Effect.andThen(
+              containers.admit(
+                container,
+                threadInput.threadId ?? threadInput.providerThread.appThreadId ?? input.threadId,
+              ),
+              resumeThread({
+                ...threadInput,
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: policyFor(threadInput.runtimePolicy) }),
+              }),
+            ),
+          startTurn: (turnInput) =>
+            Effect.andThen(
+              containers.admit(container, turnInput.threadId),
+              startTurn({ ...turnInput, runtimePolicy: policyFor(turnInput.runtimePolicy) }),
+            ),
+          ...(compactThread === undefined
+            ? {}
+            : {
+                compactThread: (turnInput) =>
+                  Effect.andThen(
+                    containers.admit(container, turnInput.threadId),
+                    compactThread({
+                      ...turnInput,
+                      runtimePolicy: policyFor(turnInput.runtimePolicy),
+                    }),
+                  ),
+              }),
+          steerTurn: (turnInput) =>
+            Effect.andThen(containers.admit(container, turnInput.threadId), steerTurn(turnInput)),
+          forkThread: (threadInput) =>
+            Effect.andThen(
+              containers.admit(container, threadInput.targetThreadId),
+              forkThread({
+                ...threadInput,
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: policyFor(threadInput.runtimePolicy) }),
+              }),
+            ),
+        } satisfies Partial<ProviderAdapter.ProviderAdapterSessionRuntime>);
       },
       (effect, input) =>
         effect.pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterOpenSessionError({
-                driver: CODEX_PROVIDER,
-                providerSessionId: input.providerSessionId,
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            isProviderAdapterOpenSessionError(cause) && cause.requiresSignIn === true
+              ? cause
+              : new ProviderAdapter.ProviderAdapterOpenSessionError({
+                  driver: CODEX_PROVIDER,
+                  providerSessionId: input.providerSessionId,
+                  cause,
+                }),
           ),
         ),
     ),

@@ -92,6 +92,30 @@ it.layer(layer)("AccountResolver", (it) => {
     }),
   );
 
+  it.effect.each([
+    ["claudeAgent", "container", false],
+    ["codex", "container", false],
+    ["opencode", "container", true],
+    ["antigravity", "container", true],
+    ["codex", "unknown", true],
+    ["opencode", "host", false],
+  ] as const)("a %s turn in a %s target is refused: %s", ([driver, target, refused]) =>
+    Effect.gen(function* () {
+      const resolution = yield* (yield* AccountResolver.AccountResolver)
+        .resolve({
+          selection: { instanceId: ProviderInstanceId.make(driver), model: "gpt-5" },
+          projectId: null,
+          target,
+        })
+        .pipe(Effect.result);
+      // An account that is missing here fails too, but never for where the turn runs.
+      expect(
+        resolution._tag === "Failure" &&
+          resolution.failure._tag === "AccountTargetUnsupportedError",
+      ).toBe(refused);
+    }),
+  );
+
   it.effect("treats an excluded account as cooling, before any cooldown is recorded", () =>
     Effect.gen(function* () {
       const resolved = yield* (yield* AccountResolver.AccountResolver).resolve({

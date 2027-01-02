@@ -22,6 +22,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@noli/contracts/baseSchemas";
+import type { ContainerRecord } from "@noli/contracts/containers";
 import type { ModelSelection } from "@noli/contracts/modelSelection";
 import type {
   OrchestrationV2ProviderThread,
@@ -48,6 +49,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -67,7 +69,13 @@ import * as ForgeAgentReach from "../../provider/ForgeAgentReach.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
-import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
+import * as ContainerCodexLaunch from "../../containers/ContainerCodexLaunch.ts";
+import * as ContainerTarget from "../../containers/ContainerTarget.ts";
+import {
+  CODEX_DEFAULT_INSTANCE_ID,
+  CODEX_DRIVER_KIND,
+  type CodexAppServerClientOpenInput,
+} from "./CodexAdapterSupport.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import {
   codexRpcError,
@@ -669,6 +677,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly sampleUsage?: CodexAdapter.CodexAdapterOptions["sampleUsage"];
     readonly launchCredential?: CodexAdapter.CodexAdapterOptions["launchCredential"];
     readonly onLaunch?: Effect.Effect<void>;
+    readonly onOpen?: (input: CodexAppServerClientOpenInput) => void;
     readonly promptSuggestions?: Effect.Effect<boolean>;
     readonly backgroundCompaction?: Effect.Effect<boolean>;
     readonly attachmentsDir?: string;
@@ -693,8 +702,9 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     settings: DEFAULT_CODEX_SETTINGS,
     environment: {},
     clientFactory: {
-      open: () =>
+      open: (input) =>
         (options.onLaunch ?? Effect.void).pipe(
+          Effect.tap(() => Effect.sync(() => options.onOpen?.(input))),
           Effect.as(
             options.windowsShellThreads === undefined
               ? fake.client
@@ -760,6 +770,86 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     nativeThreadId: () =>
       thread?.currentProviderThread().nativeThreadRef?.nativeId ?? "fake-codex-thread-1",
   };
+});
+
+describe("CodexAdapter in a container", () => {
+  const contained = ThreadId.make("thread-contained");
+  const host = ThreadId.make("thread-host");
+  const layerContainers = Layer.mergeAll(
+    Layer.succeed(
+      ContainerTarget.ContainerTarget,
+      ContainerTarget.makeFromLookup(
+        (id) =>
+          Effect.succeed({
+            kind: "found",
+            thread: {
+              id,
+              executionTarget: id === host ? "host" : "container",
+              lineage: { parentThreadId: null, relationshipToParent: null },
+            },
+          }),
+        { get: (id) => Effect.succeed(id === host ? null : ({ threadId: id } as ContainerRecord)) },
+      ),
+    ),
+    Layer.succeed(
+      ContainerCodexLaunch.ContainerCodexLaunch,
+      ContainerCodexLaunch.ContainerCodexLaunch.of({
+        prepare: ({ threadId }) =>
+          Effect.succeed(
+            threadId === host
+              ? null
+              : {
+                  threadId,
+                  generation: 1,
+                  spawn: { command: "noli-container-broker", args: ["exec-stdio"] },
+                  mcpServerUrl: "http://127.0.0.1:18081/mcp",
+                  bindGateway: Effect.void,
+                },
+          ),
+      }),
+    ),
+  );
+
+  it.effect("runs in the thread's container with nothing of the host's", () =>
+    Effect.gen(function* () {
+      const opened: Array<CodexAppServerClientOpenInput> = [];
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "contained",
+        onOpen: (input) => opened.push(input),
+        runtimePolicy: {
+          runtimeMode: "approval-required",
+          cwd: "/Users/me/worktree",
+          environment: { GH_TOKEN: Redacted.make("host-token") },
+        },
+      });
+      assert.equal(opened[0]?.container?.command, "noli-container-broker");
+      assert.isFalse(
+        harness.session.providerSession.capabilities.sessions
+          .supportsMultipleProviderThreadsPerSession,
+      );
+      const { terminal } = yield* thread.turn("work");
+      assert.equal(terminal.status, "completed");
+      const start = controller.requests().find((request) => request.method === "turn/start");
+      assert.deepInclude(start?.params, {
+        cwd: "/workspace",
+        approvalPolicy: "untrusted",
+        sandboxPolicy: { type: "externalSandbox", networkAccess: "enabled" },
+      });
+      assert.notMatch(encodeUnknownJson(controller.requests()), /host-token|Users\/me/);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerAdapterTest, layerContainers))),
+  );
+
+  it.effect.each([
+    ["a container's thread in the host's app-server", "host", contained],
+    ["another thread in a container's app-server", "contained", ThreadId.make("thread-other")],
+  ] as const)("refuses %s", ([, scenario, other]) =>
+    Effect.gen(function* () {
+      const { harness, controller } = yield* openCodexHarness({ scenario, ensureThread: false });
+      const refused = yield* harness.ensureThread({ threadId: other }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(refused));
+      assert.isFalse(controller.requests().some((request) => request.method === "thread/start"));
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerAdapterTest, layerContainers))),
+  );
 });
 
 describe("CodexAdapter session lifecycle & initialize", () => {

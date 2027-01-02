@@ -319,6 +319,7 @@ import type * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapte
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
@@ -2278,6 +2279,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const containerReconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
+  const containerTargets = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
   const isContainerThread = Effect.fnUntraced(function* (
     thread: Pick<OrchestrationV2AppThread, "id" | "executionTarget">,
   ) {
@@ -2571,14 +2573,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  /**
+   * An account's threads share one session where the provider can, and that session's process runs
+   * on the host. A container's thread, or one whose target is unclear, must never join it.
+   */
+  const ownsItsSession = (threadId: ThreadId) =>
+    Option.isNone(containerTargets)
+      ? Effect.succeed(false)
+      : containerTargets.value
+          .resolveThread(threadId)
+          .pipe(Effect.map((resolved) => resolved.target !== "host"));
+
   const providerSessionIdFor = (input: {
     readonly adapter: ProviderAdapter.ProviderAdapter["Service"];
     readonly providerInstanceId: ProviderInstanceId;
     readonly threadId: ThreadId;
   }) =>
-    input.adapter.getCapabilities().pipe(
-      Effect.flatMap((capabilities) =>
-        capabilities.sessions.supportsMultipleProviderThreadsPerSession
+    Effect.all([input.adapter.getCapabilities(), ownsItsSession(input.threadId)]).pipe(
+      Effect.flatMap(([capabilities, ownSession]) =>
+        capabilities.sessions.supportsMultipleProviderThreadsPerSession && !ownSession
           ? Effect.succeed(
               idAllocator.derive.providerSession({
                 providerInstanceId: input.providerInstanceId,

@@ -1,5 +1,7 @@
 import type { OrchestrationV2ProviderFailureReason } from "@noli/contracts/orchestrationV2";
 
+import { containerFailureInText } from "../../containers/ContainerExit.ts";
+
 const CODEX_REASON_BY_ERROR_CODE: Partial<Record<string, OrchestrationV2ProviderFailureReason>> = {
   usageLimitExceeded: "usage_limit",
   rateLimitExceeded: "rate_limited",
@@ -63,6 +65,8 @@ export function codexFailureReason(
   code: string | null | undefined,
   text: string | undefined,
 ): OrchestrationV2ProviderFailureReason | undefined {
+  // Docker stopping or a refusal by the container's own policy says nothing about the account.
+  if (containerFailureInText(text) !== undefined) return "other";
   const lowered = text?.toLowerCase() ?? "";
   const textReason = CODEX_TEXT_REASONS.find(([codes]) =>
     codes.some((entry) => lowered.includes(entry)),

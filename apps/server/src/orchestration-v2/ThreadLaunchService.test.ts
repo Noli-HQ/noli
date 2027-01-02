@@ -1209,7 +1209,21 @@ const extractConfinementCode = (cause: Cause.Cause<unknown>): string | undefined
   return undefined;
 };
 
+const unsupportedInstanceId = ProviderInstanceId.make("opencode");
 const testContainerProviders: ReadonlyArray<ServerProvider> = [
+  {
+    instanceId: unsupportedInstanceId,
+    driver: ProviderDriverKind.make("opencode"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-01T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+  },
   {
     instanceId: modelSelection.instanceId,
     driver: ProviderDriverKind.make("codex"),
@@ -1297,10 +1311,11 @@ it.live(
           const unsupportedDriverExit = yield* Effect.exit(
             launches.launch({
               ...launchInput({
-                command: "launch:ctr-codex",
-                thread: "thread:ctr-codex",
+                command: "launch:ctr-unsupported",
+                thread: "thread:ctr-unsupported",
                 workspace: { type: "worktree", baseRef: "HEAD" },
               }),
+              modelSelection: { ...claudeSelection, instanceId: unsupportedInstanceId },
               executionTarget: "container",
             }),
           );

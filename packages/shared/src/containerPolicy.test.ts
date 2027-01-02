@@ -149,13 +149,14 @@ describe("containerPolicy helpers", () => {
   });
 
   it("evaluates provider container support authoritatively", () => {
-    expect(evaluateProviderContainerSupport(ProviderDriverKind.make("claudeAgent"))).toBe(
-      "supported",
-    );
-    expect(evaluateProviderContainerSupport(ProviderDriverKind.make("codex"))).toBe("unsupported");
-    expect(evaluateProviderContainerSupport(ProviderDriverKind.make("antigravity"))).toBe(
+    const support = (driver: string) =>
+      evaluateProviderContainerSupport(ProviderDriverKind.make(driver));
+    expect(["claudeAgent", "codex"].map(support)).toEqual(["supported", "supported"]);
+    expect(["antigravity", "opencode", "opencode2"].map(support)).toEqual([
       "unsupported",
-    );
+      "unsupported",
+      "unsupported",
+    ]);
   });
 
   it("merges nested containerPreferences.limits per field in both server and project settings", () => {
