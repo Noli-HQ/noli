@@ -53,6 +53,9 @@ RUN set -eu; \
 # owner. System-wide, because the agent's home is mounted over at run time.
 RUN git config --system --add safe.directory /workspace
 
-# No USER: Noli always names the user ID itself and mounts a matching /etc/passwd.
+# Noli names the user ID of every process itself and mounts a matching /etc/passwd. This user is for
+# anyone who runs the image on its own, where the default would be root.
+RUN install -d -o ubuntu -g ubuntu /workspace
+USER ubuntu
 WORKDIR /workspace
 CMD ["/bin/bash"]

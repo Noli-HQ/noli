@@ -471,15 +471,27 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     return;
   }
   // notarytool requires an archive; bare executables rely on online tickets because they cannot be stapled.
-  const notarizeZip = path.join(path.dirname(input.executablePath), ".notarize-noli.zip");
-  yield* runCommand(
-    ChildProcess.make("ditto", ["-c", "-k", "--keepParent", input.executablePath, notarizeZip]),
-    "ditto (notarization zip)",
-  );
-  const submission = yield* notarytool(
-    ["submit", notarizeZip, ...(deferred === undefined ? ["--wait"] : [])],
-    credentials.value,
-  ).pipe(Effect.ensuring(fs.remove(notarizeZip, { force: true }).pipe(Effect.ignore)));
+  // Every program signed above runs as its own process, so Gatekeeper asks for a ticket for each:
+  // signing gives one a new hash, and the lock's container broker comes without a ticket anyway.
+  const submission = yield* Effect.gen(function* () {
+    const staging = yield* fs.makeTempDirectoryScoped({ prefix: "noli-notarize-" });
+    const programs = path.join(staging, "noli");
+    const isLibrary = (file: string) => file.endsWith(".node") || file.endsWith(".dylib");
+    for (const program of [...libraries.filter((file) => !isLibrary(file)), input.executablePath]) {
+      const copy = path.join(programs, path.relative(input.contentDir, program));
+      yield* fs.makeDirectory(path.dirname(copy), { recursive: true });
+      yield* fs.copyFile(program, copy);
+    }
+    const notarizeZip = path.join(staging, "noli.zip");
+    yield* runCommand(
+      ChildProcess.make("ditto", ["-c", "-k", "--keepParent", programs, notarizeZip]),
+      "ditto (notarization zip)",
+    );
+    return yield* notarytool(
+      ["submit", notarizeZip, ...(deferred === undefined ? ["--wait"] : [])],
+      credentials.value,
+    );
+  }).pipe(Effect.scoped);
   if (deferred === undefined) {
     yield* requireAccepted(submission);
     return;

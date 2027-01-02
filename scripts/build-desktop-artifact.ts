@@ -808,6 +808,7 @@ const WindowsPackagedPayloadValidationReason = Schema.Literals([
   "sidecar-invalid",
   "unpacked-native-missing",
   "resource-monitor-missing",
+  "helpers-missing",
   "wsl-runtime-missing",
   "wsl-runtime-invalid",
   "file-limit-exceeded",
@@ -833,6 +834,9 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     }
     if (this.reason === "resource-monitor-missing") {
       return "Windows packaged payload is missing the resource monitor executable.";
+    }
+    if (this.reason === "helpers-missing") {
+      return `Windows packaged payload is missing helpers, or has them for another CPU: ${this.missingFiles?.join(", ") ?? ""}.`;
     }
     if (this.reason === "wsl-runtime-missing") {
       return "Windows packaged payload is missing the WSL runtime archive or SHA-256 sidecar.";
@@ -3563,6 +3567,26 @@ export const validateWindowsPackagedPayload = Effect.fn(
       reason: "resource-monitor-missing",
       packagedAppDir,
       missingFiles: ["resource-monitor/noli-resource-monitor.exe"],
+    });
+  }
+
+  const missingHelpers: string[] = [];
+  for (const name of [meshHelperExecutableName("win"), containerBrokerExecutableName("win")]) {
+    if (!(yield* isFile(path.join(resourcesDir, "mesh", name)))) {
+      missingHelpers.push(`mesh/${name}`);
+    }
+  }
+  for (const { name, arch } of CONTAINER_BRIDGES) {
+    const machine = yield* readElfMachine(path.join(resourcesDir, "mesh", name)).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (machine !== LINUX_ELF_MACHINES[arch]) missingHelpers.push(`mesh/${name}`);
+  }
+  if (missingHelpers.length > 0) {
+    return yield* new WindowsPackagedPayloadValidationError({
+      reason: "helpers-missing",
+      packagedAppDir,
+      missingFiles: missingHelpers,
     });
   }
 
