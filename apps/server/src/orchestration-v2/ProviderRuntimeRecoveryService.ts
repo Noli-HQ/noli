@@ -272,6 +272,25 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const waitsForContainerEngine = (
+    run: Pick<OrchestrationV2ThreadProjection["runs"][number], "id" | "threadId">,
+  ) =>
+    sql`
+      SELECT 1 FROM thread_containers
+      WHERE thread_id = ${run.threadId} AND wait_run_id = ${run.id}
+        AND wait_reason IS NOT NULL AND desired_state != 'deleted'
+    `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.mapError(
+        (cause) =>
+          new ProviderRuntimeRecoveryError({
+            operation: "read-projections",
+            threadId: run.threadId,
+            cause,
+          }),
+      ),
+    );
+
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -283,6 +302,8 @@ export const make = Effect.gen(function* () {
       const projection = yield* rewindUnacceptedRuns(stored);
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       for (const run of nonterminalRuns(projection)) {
+        // ContainerEngineWatch starts it once the engine is back, as it would have without a restart.
+        if (run.status === "preparing" && (yield* waitsForContainerEngine(run))) continue;
         if (run.status === "waiting") {
           const checkpointEffects = yield* outbox
             .listByCommandId(CommandId.make(`command:effect:checkpoint.capture:${run.id}`))

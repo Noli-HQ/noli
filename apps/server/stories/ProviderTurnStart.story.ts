@@ -6,6 +6,10 @@ import * as ProviderAdapter from "@noli/provider-core/server/ProviderAdapter";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as ContainerEngineWatch from "../src/containers/ContainerEngineWatch.ts";
+import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Provider turn startup", () => {
@@ -294,6 +298,85 @@ const assertStartupFailure = (thread: ThreadId, title: string) =>
     assert.equal(nodes.find((node) => node.id === runs.at(-1)?.rootNodeId)?.status, "failed");
     assert.equal(turnItems.findLast((item) => item.type === "error")?.title, title);
   });
+
+describe("Spec: Container turns without Docker", () => {
+  const thread = Thread.ref("contained");
+  const story = Story.make({
+    name: "container-engine-wait",
+    providers: { codex: {} },
+    // A client cannot create a container thread, so its stored target is set on the read.
+    wrapProjectionStore: (store) => ({
+      ...store,
+      getTurnStartContext: (threadId, runId) =>
+        store.getTurnStartContext(threadId, runId).pipe(
+          Effect.map((context) => ({
+            ...context,
+            thread: { ...context.thread, executionTarget: "container" as const },
+          })),
+        ),
+    }),
+  });
+  /** Docker answers from the given look on; the turn's own start is the first. */
+  const layerDockerBackAtLook = (look: number) => {
+    let looks = 0;
+    const layerContainer = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const at = "2027-01-01T00:00:00.000Z";
+        yield* sql`
+          INSERT INTO thread_containers (
+            thread_id, project_id, execution_target, image, desired_state, actual_state,
+            created_at, updated_at
+          ) VALUES (${thread}, 'project', 'container', 'image', 'running', 'running', ${at}, ${at})
+        `;
+      }),
+    );
+    return ContainerEngineWatch.layer.pipe(
+      Layer.provideMerge(layerContainer),
+      Layer.provide(
+        Layer.succeed(
+          ContainerEngineWatch.ContainerEngineProbe,
+          ContainerEngineWatch.ContainerEngineProbe.of({
+            probe: Effect.sync(() => (++looks >= look ? "ready" : "docker_stopped")),
+          }),
+        ),
+      ),
+      // The story's own database: its server reads the stored wait on a restart.
+      Layer.provideMerge(SqlitePersistence.layerMemory),
+      Layer.provide(NodeServices.layer),
+    );
+  };
+
+  it.effect("a turn waits through a restart and is sent once when Docker is back", () =>
+    story(
+      Story.when(Thread.create(thread)),
+      Story.when(Thread.send(thread, "Question")),
+      Story.runs(thread, ["preparing"]),
+      Story.advance("1 second"),
+      Story.reconcile("startup"),
+      Story.runs(thread, ["preparing"]),
+      Story.advance("2 seconds"),
+      Story.call(Provider.startTurn, { threadId: thread, text: "Question" }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.advance("1 hour"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.runs(thread, ["completed"]),
+    ).pipe(Effect.provide(layerDockerBackAtLook(3)), Effect.scoped),
+  );
+
+  it.effect("Stop ends the wait, and Docker coming back sends nothing", () =>
+    story(
+      Story.when(Thread.create(thread)),
+      Story.when(Thread.send(thread, "Question")),
+      Story.runs(thread, ["preparing"]),
+      Story.when(Thread.stop(thread)),
+      Story.runs(thread, ["interrupted"]),
+      Story.advance("1 hour"),
+      Story.runs(thread, ["interrupted"]),
+    ).pipe(Effect.provide(layerDockerBackAtLook(2)), Effect.scoped),
+  );
+});
 
 describe("Regressions: Provider turn startup", () => {
   it.effect.each([
