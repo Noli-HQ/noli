@@ -4,6 +4,7 @@ import { RunId, ThreadId } from "@noli/contracts/baseSchemas";
 import type { ContainerEngineIssueKind } from "@noli/contracts/containers";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -73,8 +74,8 @@ it.effect("probes a stopped Docker only while a run waits, and starts each run o
     yield* TestClock.adjust("1 hour");
     expect(engine.probes).toBe(0);
 
-    expect(yield* watch.park(wait("a"), committed)).toBe(true);
-    expect(yield* watch.park(wait("b"), committed)).toBe(true);
+    expect(yield* watch.park(wait("a"), committed)).toMatchObject({ generation: 3 });
+    expect(yield* watch.park(wait("b"), committed)).toMatchObject({ generation: 3 });
     // 1, 2, 4, 8 and 16 seconds apart, then every 30.
     yield* TestClock.adjust("31 seconds");
     expect(engine.probes).toBe(5);
@@ -123,9 +124,94 @@ it.effect("Stop ends a wait and its probing at once, and nothing starts later", 
     expect(resumed).toEqual([]);
 
     // A run that was stopped before its wait began leaves nothing behind either.
-    expect(yield* watch.park(wait("a"), Effect.succeed(false))).toBe(false);
-    expect(yield* watch.park(wait("no-container"), committed)).toBe(false);
+    expect(yield* watch.park(wait("a"), Effect.succeed(false))).toBe(null);
+    expect(yield* watch.park(wait("no-container"), committed)).toBe(null);
     expect(yield* storedWaits).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      ContainerEngineWatch.layer.pipe(
+        Layer.provide(engine.layer),
+        Layer.provideMerge(layerDatabase),
+      ),
+    ),
+    Effect.scoped,
+  );
+});
+
+it.effect("whoever watched an earlier wait cannot end the one its run is in now", () => {
+  const engine = makeEngine();
+  return Effect.gen(function* () {
+    const watch = yield* ContainerEngineWatch.ContainerEngineWatch;
+    const resumed: Array<number> = [];
+    yield* watch.onReady(["turn"], ({ generation }) =>
+      Effect.sync(() => void resumed.push(generation)),
+    );
+    yield* addContainer("a");
+    const first = (yield* watch.park(wait("a"), committed))!;
+    const firstOver = yield* watch
+      .settled(first)
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    // Docker comes back and stops again, so the same run waits a second time.
+    engine.status = "ready";
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(firstOver);
+    engine.status = "docker_stopped";
+    const second = (yield* watch.park(wait("a"), committed))!;
+    const secondOver = yield* watch
+      .settled(second)
+      .pipe(Effect.forkChild({ startImmediately: true }));
+
+    yield* watch.cancel(first);
+    yield* watch.settled(first);
+    expect(yield* storedWaits).toHaveLength(1);
+    expect(secondOver.pollUnsafe()).toBeUndefined();
+
+    // A container rebuilt meanwhile still owes the run its turn, in the new generation.
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE thread_containers SET generation = 4`;
+    engine.status = "ready";
+    yield* watch.probeNow;
+    yield* Fiber.join(secondOver);
+    expect(resumed).toEqual([3, 4]);
+    expect(yield* storedWaits).toEqual([]);
+
+    // A wait ended from outside also releases whoever watches it.
+    engine.status = "docker_stopped";
+    const third = (yield* watch.park(wait("a"), committed))!;
+    const thirdOver = yield* watch
+      .settled(third)
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* watch.cancel({ threadId: third.threadId, runId: third.runId });
+    yield* Fiber.join(thirdOver);
+    expect(yield* watch.waits).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      ContainerEngineWatch.layer.pipe(
+        Layer.provide(engine.layer),
+        Layer.provideMerge(layerDatabase),
+      ),
+    ),
+    Effect.scoped,
+  );
+});
+
+it.effect("a database error during a look does not end the probing", () => {
+  const engine = makeEngine();
+  return Effect.gen(function* () {
+    const watch = yield* ContainerEngineWatch.ContainerEngineWatch;
+    const resumed: Array<string> = [];
+    yield* watch.onReady(["turn"], ({ runId }) => Effect.sync(() => void resumed.push(runId)));
+    yield* addContainer("a");
+    yield* watch.park(wait("a"), committed);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`ALTER TABLE thread_containers RENAME TO away`;
+    engine.status = "ready";
+    yield* TestClock.adjust("1 second");
+    expect(resumed).toEqual([]);
+
+    yield* sql`ALTER TABLE away RENAME TO thread_containers`;
+    yield* TestClock.adjust("2 seconds");
+    expect(resumed).toEqual(["run:a"]);
   }).pipe(
     Effect.provide(
       ContainerEngineWatch.layer.pipe(

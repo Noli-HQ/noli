@@ -55,6 +55,11 @@ export interface StoryOptions extends Pick<
   readonly name?: string;
   readonly defaultModel?: ModelSelection;
   readonly settings?: { readonly backgroundCompactionEnabled?: boolean };
+  /**
+   * Optional server services and seed rows, built over the story's own database. A layer provided
+   * around the story instead would bring a second in-memory database the server never reads.
+   */
+  readonly layerServices?: Layer.Layer<never, never, SqlClient.SqlClient>;
 }
 
 export interface StoryRunner<Key extends string> {
@@ -78,6 +83,7 @@ const run = Effect.fn("Story.run")(function* (
     defaultModel,
     providers,
     settings,
+    layerServices = Layer.empty,
     ...harnessOptions
   }: StoryOptions & {
     readonly providers: ReadonlyArray<readonly [string, StubAdapter.StoryProviderConfig]>;
@@ -122,7 +128,7 @@ const run = Effect.fn("Story.run")(function* (
             ),
           },
         },
-      ),
+      ).pipe(Layer.provideMerge(layerServices.pipe(Layer.provide(layerDatabase)))),
     ).pipe(Layer.provide(Layer.succeed(Quiescence.Quiescence, quiescence.tracker))),
   ).pipe(Effect.orDie);
   const orchestrator = Context.get(runtime, Orchestrator.OrchestratorV2);

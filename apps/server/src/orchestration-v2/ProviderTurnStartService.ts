@@ -622,10 +622,13 @@ export const layer: Layer.Layer<
       return written.committed ? written.storedEvents.at(-1)?.sequence : undefined;
     });
 
-    /** Stop, archive and delete move a waiting run on, and that ends its wait at once. */
+    /**
+     * Stop, archive and delete move a waiting run on, and that ends its wait at once. The fiber
+     * lives as long as the wait, whichever of the two ends first.
+     */
     const endWaitWithRun = (
       watch: ContainerEngineWatch.ContainerEngineWatch["Service"],
-      wait: Pick<ContainerEngineWatch.ContainerEngineWait, "threadId" | "runId">,
+      wait: ContainerEngineWatch.ContainerEngineWait,
       afterSequence: number,
     ) =>
       eventSink.stream({ threadId: wait.threadId, eventType: "run.updated", afterSequence }).pipe(
@@ -637,6 +640,7 @@ export const layer: Layer.Layer<
         ),
         Stream.runHead,
         Effect.andThen(watch.cancel(wait)),
+        Effect.raceFirst(watch.settled(wait)),
         Effect.ignore({ log: true }),
         Effect.forkIn(serviceScope),
       );
@@ -647,10 +651,9 @@ export const layer: Layer.Layer<
       reason: ContainerEngineIssueKind,
     ) {
       if (Option.isNone(engineWatch)) return false;
-      const wait = { threadId: run.threadId, runId: run.id, stage: "turn" as const, reason };
       let sequence: number | undefined;
-      const parked = yield* engineWatch.value.park(
-        wait,
+      const wait = yield* engineWatch.value.park(
+        { threadId: run.threadId, runId: run.id, stage: "turn", reason },
         moveRun({ run, from: "starting", to: "preparing" }).pipe(
           Effect.map((written) => {
             sequence = written;
@@ -658,22 +661,36 @@ export const layer: Layer.Layer<
           }),
         ),
       );
-      if (parked && sequence !== undefined) {
-        yield* endWaitWithRun(engineWatch.value, wait, sequence);
-      }
-      return parked;
+      if (wait === null) return false;
+      if (sequence !== undefined) yield* endWaitWithRun(engineWatch.value, wait, sequence);
+      return true;
     });
+
+    /** The run a wait names, or undefined once it or its whole thread is gone. */
+    const waitingRun = (
+      wait: Pick<ContainerEngineWatch.ContainerEngineWait, "threadId" | "runId">,
+    ) =>
+      projectionStore
+        .getRun(wait.threadId, wait.runId)
+        .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }));
 
     if (Option.isSome(engineWatch)) {
       const latest = yield* eventSink.latestSequence().pipe(Effect.orElseSucceed(() => 0));
       for (const wait of yield* engineWatch.value.waits) {
-        if (wait.stage === "turn") yield* endWaitWithRun(engineWatch.value, wait, latest);
+        if (wait.stage !== "turn") continue;
+        const run = yield* Effect.option(waitingRun(wait));
+        // The run ended while the server was down, so no event will ever end its wait.
+        if (Option.isSome(run) && run.value?.status !== "preparing") {
+          yield* engineWatch.value.cancel(wait);
+        } else {
+          yield* endWaitWithRun(engineWatch.value, wait, latest);
+        }
       }
       yield* engineWatch.value.onReady(
         ["turn"],
         Effect.fnUntraced(function* (wait) {
-          const run = yield* projectionStore.getRun(wait.threadId, wait.runId);
-          // A run that moved on while the server was down has nothing to start.
+          const run = yield* waitingRun(wait);
+          // A run that moved on has nothing to start.
           if (run?.status !== "preparing") return;
           yield* moveRun({ run, from: "preparing", to: "starting" });
         }),
