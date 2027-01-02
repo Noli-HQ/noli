@@ -392,6 +392,11 @@ export const canLaunchDockerEngineProduct = (
   return false;
 };
 
+export type ContainerInspectOrphanRole = "git-inspect" | "pool-c-inspect" | "workspace-inspect";
+
+export const isInspectOrphanRole = (role: string): role is ContainerInspectOrphanRole =>
+  role === "git-inspect" || role === "pool-c-inspect" || role === "workspace-inspect";
+
 export class ContainerRuntime extends Context.Service<
   ContainerRuntime,
   {
@@ -440,6 +445,12 @@ export class ContainerRuntime extends Context.Service<
       threadId: ThreadId,
       expectedEngineId?: string | null,
     ) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
+    readonly removeRegisteredInspectOrphan: (input: {
+      readonly threadId: ThreadId;
+      readonly containerName: string;
+      readonly role: ContainerInspectOrphanRole;
+      readonly expectedEngineId?: string | null | undefined;
+    }) => Effect.Effect<void, ContainerEngineUnavailable | ContainerOperationError>;
     readonly currentToolsVolumeName: (
       expectedEngineId?: string | null,
     ) => Effect.Effect<string, ContainerEngineUnavailable | ContainerOperationError>;
@@ -1369,20 +1380,47 @@ const make = Effect.gen(function* () {
         "POST",
         `/containers/${encodeURIComponent(containerId)}/start`,
       )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+      .pipe(
+        Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+        Effect.onInterrupt(() =>
+          connection
+            .send(
+              "cleanupInterruptedGitInspect",
+              "DELETE",
+              `/containers/${encodeURIComponent(containerId)}?force=true`,
+            )
+            .pipe(
+              Effect.flatMap((r) =>
+                r.status < 300 || r.status === 404
+                  ? forgetRuntimeResource({
+                      engineId: connection.info.id,
+                      kind: "container",
+                      name: inspectName,
+                    })
+                  : Effect.void,
+              ),
+              Effect.ignore,
+            ),
+        ),
+      );
     if (startResp.status >= 300 && startResp.status !== 304) {
-      yield* connection
+      const cleaned = yield* connection
         .send(
           "cleanupFailedGitInspect",
           "DELETE",
           `/containers/${encodeURIComponent(containerId)}?force=true`,
         )
-        .pipe(Effect.ignore);
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: inspectName,
-      });
+        .pipe(
+          Effect.map((r) => r.status < 300 || r.status === 404),
+          Effect.orElseSucceed(() => false),
+        );
+      if (cleaned) {
+        yield* forgetRuntimeResource({
+          engineId: connection.info.id,
+          kind: "container",
+          name: inspectName,
+        });
+      }
       return yield* new ContainerOperationError({
         operation: "startGitInspectContainer",
         detail: `Failed to start git-inspect container (HTTP ${startResp.status}).`,
@@ -1409,7 +1447,8 @@ const make = Effect.gen(function* () {
       identity.gid,
     );
 
-    const inspectName = workspaceInspectContainerName(input.threadId);
+    const inspectName =
+      input.containerNameOverride ?? workspaceInspectContainerName(input.threadId);
     yield* removeConflictingOrphan(connection, inspectName, input.threadId, "workspace-inspect");
     yield* recordRuntimeResource({
       engineId: connection.info.id,
@@ -1519,20 +1558,47 @@ const make = Effect.gen(function* () {
         "POST",
         `/containers/${encodeURIComponent(containerId)}/start`,
       )
-      .pipe(Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })));
+      .pipe(
+        Effect.mapError((err) => new ContainerEngineUnavailable({ reason: err.message })),
+        Effect.onInterrupt(() =>
+          connection
+            .send(
+              "cleanupInterruptedWorkspaceInspect",
+              "DELETE",
+              `/containers/${encodeURIComponent(containerId)}?force=true`,
+            )
+            .pipe(
+              Effect.flatMap((r) =>
+                r.status < 300 || r.status === 404
+                  ? forgetRuntimeResource({
+                      engineId: connection.info.id,
+                      kind: "container",
+                      name: inspectName,
+                    })
+                  : Effect.void,
+              ),
+              Effect.ignore,
+            ),
+        ),
+      );
     if (startResp.status >= 300 && startResp.status !== 304) {
-      yield* connection
+      const cleaned = yield* connection
         .send(
           "cleanupFailedWorkspaceInspect",
           "DELETE",
           `/containers/${encodeURIComponent(containerId)}?force=true`,
         )
-        .pipe(Effect.ignore);
-      yield* forgetRuntimeResource({
-        engineId: connection.info.id,
-        kind: "container",
-        name: inspectName,
-      });
+        .pipe(
+          Effect.map((r) => r.status < 300 || r.status === 404),
+          Effect.orElseSucceed(() => false),
+        );
+      if (cleaned) {
+        yield* forgetRuntimeResource({
+          engineId: connection.info.id,
+          kind: "container",
+          name: inspectName,
+        });
+      }
       return yield* new ContainerOperationError({
         operation: "startWorkspaceInspectContainer",
         detail: `Failed to start workspace-inspect container (HTTP ${startResp.status}).`,
@@ -1601,6 +1667,34 @@ const make = Effect.gen(function* () {
         engineId: connection.info.id,
         kind: "container",
         name: inspectName,
+      });
+    },
+  );
+
+  const removeRegisteredInspectOrphan = Effect.fn("ContainerRuntime.removeRegisteredInspectOrphan")(
+    function* (input: {
+      readonly threadId: ThreadId;
+      readonly containerName: string;
+      readonly role: ContainerInspectOrphanRole;
+      readonly expectedEngineId?: string | null | undefined;
+    }) {
+      const { connection } = yield* connectEngine(input.expectedEngineId);
+      const ok = yield* removeConflictingOrphan(
+        connection,
+        input.containerName,
+        input.threadId,
+        input.role,
+      );
+      if (!ok) {
+        return yield* new ContainerOperationError({
+          operation: "removeRegisteredInspectOrphan",
+          detail: `Could not remove leftover ${input.role} container ${input.containerName} for thread ${input.threadId}.`,
+        });
+      }
+      yield* forgetRuntimeResource({
+        engineId: connection.info.id,
+        kind: "container",
+        name: input.containerName,
       });
     },
   );
@@ -1746,6 +1840,7 @@ const make = Effect.gen(function* () {
     createAndStartWorkspaceInspectContainer,
     removeGitInspectOrphan,
     removeWorkspaceInspectOrphan,
+    removeRegisteredInspectOrphan,
     currentToolsVolumeName,
     startExistingContainer,
     stopContainer,

@@ -344,7 +344,10 @@ export const layer: Layer.Layer<
         yield* taskFolders.restore({
           taskFolder,
           branch,
-          projectCommands: TaskFolders.projectCommandsForLink(context.thread.linkOrigin),
+          projectCommands:
+            Option.isSome(hostForks) && (yield* hostForks.value.holdsCommands(context.thread))
+              ? "request-not-permitted"
+              : TaskFolders.projectCommandsForLink(context.thread.linkOrigin),
           recreate: (checkout) =>
             recreateCheckout({
               cwd: checkout.repositoryPath,

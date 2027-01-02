@@ -7,7 +7,7 @@ import {
   ProjectId,
   ThreadId,
 } from "@noli/contracts/baseSchemas";
-import { ContainerConfinementError } from "@noli/contracts/containers";
+import { ContainerConfinementError, ContainerOperationError } from "@noli/contracts/containers";
 import { ProviderDriverKind, ProviderInstanceId } from "@noli/contracts/providerInstance";
 import type { ServerProvider } from "@noli/contracts/server";
 import * as Cause from "effect/Cause";
@@ -33,6 +33,8 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
@@ -40,6 +42,7 @@ import {
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import { setConfinedWorktreeRoots } from "../containers/confinedWorktreeRegistry.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
@@ -76,6 +79,7 @@ interface LaunchFixtureOptions {
   readonly containerServices?: Layer.Layer<
     ContainerStore.ContainerStore | ContainerReconciler.ContainerReconciler
   >;
+  readonly hostForks?: Layer.Layer<ContainerHostFork.ContainerHostFork>;
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -183,7 +187,11 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     options.containerServices === undefined
       ? overrides
       : Layer.merge(overrides, options.containerServices);
-  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(withContainers));
+  const withHostForks =
+    options.hostForks === undefined
+      ? withContainers
+      : Layer.merge(withContainers, options.hostForks);
+  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(withHostForks));
   return {
     setupCalls,
     layer: Layer.merge(layerLaunch, EffectOutbox.layer.pipe(Layer.provide(overrides))),
@@ -1527,5 +1535,86 @@ it.live(
       }).pipe(
         Effect.ensuring(Effect.sync(() => setConfinedWorktreeRoots("thread:confined-owner", []))),
       ),
+    ),
+);
+
+it.live(
+  "suppresses host setup scripts while ContainerHostFork holds files on the thread worktree",
+  () =>
+    withGitRepo("launch-host-fork-held-", ({ repo }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const pathSvc = yield* Path.Path;
+        const heldWorktree = pathSvc.join(repo, "held-fork-wt");
+        yield* fs.makeDirectory(heldWorktree, { recursive: true });
+
+        const heldHostForkLayer = Layer.effect(
+          ContainerHostFork.ContainerHostFork,
+          Effect.map(ContainerHostFork.ContainerHostFork, (real) =>
+            ContainerHostFork.ContainerHostFork.of({
+              ...real,
+              holdsCommands: ({ worktreePath }) => Effect.succeed(worktreePath === heldWorktree),
+            }),
+          ),
+        ).pipe(
+          Layer.provide(
+            ContainerHostFork.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  SqlitePersistence.layerMemory,
+                  VcsProcess.layer,
+                  ServerConfig.layerTest(repo, { prefix: "noli-launch-hf-" }),
+                  Layer.succeed(
+                    ContainerHostFork.ContainerHostForkPorts,
+                    ContainerHostFork.ContainerHostForkPorts.of({
+                      source: () =>
+                        Effect.fail(
+                          new ContainerOperationError({
+                            operation: "source",
+                            detail: "not expected",
+                          }),
+                        ),
+                      importCommits: () =>
+                        Effect.fail(
+                          new ContainerOperationError({
+                            operation: "importCommits",
+                            detail: "not expected",
+                          }),
+                        ),
+                      hasNewerCommits: () => Effect.succeed(false),
+                      createHostThread: () => Effect.void,
+                      isBusy: () => Effect.succeed(false),
+                    }),
+                  ),
+                ),
+              ),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+          Layer.orDie,
+        );
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          hostForks: heldHostForkLayer,
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const launched = yield* launches.launch(
+            launchInput({
+              command: "launch:held-fork-wt",
+              thread: "thread:held-fork-wt",
+              message: "Continue safely",
+              workspace: {
+                type: "existing_worktree",
+                worktreePath: heldWorktree,
+                branch: "main",
+              },
+            }),
+          );
+          yield* preparationSettled(launched.threadId);
+          assert.deepStrictEqual(fixture.setupCalls, []);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
     ),
 );

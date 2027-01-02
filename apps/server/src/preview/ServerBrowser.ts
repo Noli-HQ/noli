@@ -85,8 +85,11 @@ import type { CDPSession, Download, FileChooser, Frame, Page } from "playwright-
 import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
+import * as ContainerPreviews from "../containers/ContainerPreviews.ts";
+import * as ContainerTarget from "../containers/ContainerTarget.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
 import * as PreviewManager from "./Manager.ts";
@@ -105,7 +108,13 @@ import { rawAsset } from "../rawAsset.ts";
 
 type ServerBrowserContextsLike = Pick<
   ServerBrowserContexts,
-  "contextFor" | "scratchPage" | "connectDesktopPage" | "clearProfile" | "close"
+  | "contextFor"
+  | "containerContextFor"
+  | "closeContainer"
+  | "scratchPage"
+  | "connectDesktopPage"
+  | "clearProfile"
+  | "close"
 >;
 
 interface ServerBrowserContextsFactory {
@@ -456,6 +465,8 @@ interface ServerTab {
   readonly onFileChooser: (chooser: FileChooser) => void;
 
   readonly isolatedContext: boolean;
+  /** Owning thread when running inside an isolated container browser context. */
+  readonly containerOwnerThreadId: ThreadId | null;
 
   readonly desktop: { readonly close: () => Promise<void> } | null;
   /** A desktop app was connected but did not take the tab, so it runs without the user's profile. */
@@ -634,6 +645,10 @@ const make = Effect.gen(function* () {
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
   const desktopChannel = yield* DesktopBrowserChannel.DesktopBrowserChannel;
   const agentTurns = yield* (yield* PreviewAgentActivity.PreviewAgentActivity).changes;
+  const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+  const containerPreviews = yield* Effect.serviceOption(ContainerPreviews.ContainerPreviews);
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const serviceScope = yield* Effect.scope;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
   const runSyncExit = Effect.runSyncExitWith(yield* Effect.context<never>());
@@ -658,8 +673,120 @@ const make = Effect.gen(function* () {
     { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
   >();
   const closedSessions = new Set<string>();
+  const containerWatchers = new Map<
+    ThreadId,
+    { readonly scope: Scope.Closeable; readonly isClosed: () => boolean }
+  >();
   let hostConnectionId: string | null = null;
   let viewerResizeOrder = 0;
+
+  const resolveContainerPreviewThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+    if (Option.isNone(containerTarget)) return null;
+    const resolved = yield* containerTarget.value.resolveThread(threadId);
+    if (resolved.target === "host") return null;
+    if (resolved.target === "unknown") {
+      return yield* new ServerBrowserPage.ServerBrowserOperationError({
+        tag: "PreviewAutomationExecutionError",
+        message: `Cannot open preview: container target state is unknown (${resolved.reason}).`,
+      });
+    }
+    if (
+      Option.isSome(serverSettings) &&
+      serverSettings.value.managedPolicy?.limits?.previewTunnel === false
+    ) {
+      return yield* new ServerBrowserPage.ServerBrowserOperationError({
+        tag: "PreviewAutomationExecutionError",
+        message: "Container previews are disabled by managed policy on this server.",
+      });
+    }
+    if (Option.isNone(containerPreviews)) {
+      return yield* new ServerBrowserPage.ServerBrowserOperationError({
+        tag: "PreviewAutomationExecutionError",
+        message: "Container previews are unavailable on this server.",
+      });
+    }
+    return resolved.ownerThreadId;
+  });
+
+  const resolveContainerPreviewUrl = Effect.fnUntraced(function* (
+    ownerThreadId: ThreadId,
+    rawUrl: string,
+  ) {
+    if (Option.isNone(containerPreviews)) return rawUrl;
+    const parsed = URL.parse(rawUrl);
+    if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+      return rawUrl;
+    }
+    const hostname = parsed.hostname
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.$/, "")
+      .toLowerCase();
+    const ownHost = ContainerPreviews.containerPreviewHost(ownerThreadId);
+    const isContainerLoopback =
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "::1" ||
+      hostname === ownHost;
+    if (!isContainerLoopback) return rawUrl;
+    const port =
+      parsed.port.length > 0
+        ? Number.parseInt(parsed.port, 10)
+        : parsed.protocol === "https:"
+          ? 443
+          : 80;
+    if (
+      hostname === ownHost &&
+      containerPreviews.value.isOwnOrigin(ownerThreadId, hostname, port)
+    ) {
+      return rawUrl;
+    }
+    const bound = yield* containerPreviews.value.bind({ threadId: ownerThreadId, port }).pipe(
+      Effect.mapError(
+        (err) =>
+          new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: err.message,
+          }),
+      ),
+    );
+    parsed.hostname = bound.host;
+    parsed.port = String(bound.hostPort);
+    return parsed.href;
+  });
+
+  const ensureContainerCloseWatcher = Effect.fnUntraced(function* (ownerThreadId: ThreadId) {
+    if (Option.isNone(containerPreviews)) return null;
+    const existing = containerWatchers.get(ownerThreadId);
+    if (existing !== undefined && !existing.isClosed()) return existing;
+    const watchScope = yield* Scope.fork(serviceScope);
+    let closedFlag = false;
+    const handle = {
+      scope: watchScope,
+      isClosed: () => closedFlag,
+    };
+    containerWatchers.set(ownerThreadId, handle);
+    const closed = yield* containerPreviews.value
+      .watchClosed(ownerThreadId)
+      .pipe(Scope.provide(watchScope));
+    yield* closed.pipe(
+      Effect.andThen(
+        Effect.promise(async () => {
+          closedFlag = true;
+          if (containerWatchers.get(ownerThreadId) === handle) {
+            containerWatchers.delete(ownerThreadId);
+          }
+          for (const tab of tabs.values()) {
+            if (tab.containerOwnerThreadId === ownerThreadId) dropTab(tab, true);
+          }
+          await contexts.closeContainer(ownerThreadId);
+        }),
+      ),
+      Effect.ensuring(Scope.close(watchScope, Exit.void)),
+      Effect.ignoreCause,
+      Effect.forkIn(watchScope),
+    );
+    return handle;
+  });
 
   const contextsProvider = yield* ServerBrowserContextsProvider;
   const contexts = contextsProvider.create({
@@ -1281,8 +1408,36 @@ const make = Effect.gen(function* () {
   ): Promise<ServerTab> => {
     const adopted = adoptedPages.get(tabKey(snapshot.threadId, snapshot.tabId));
     adoptedPages.delete(tabKey(snapshot.threadId, snapshot.tabId));
+    const containerOwnerThreadId = await runPromise(
+      resolveContainerPreviewThread(ThreadId.make(snapshot.threadId)),
+    );
+    const containerWatcher =
+      containerOwnerThreadId !== null
+        ? await runPromise(ensureContainerCloseWatcher(containerOwnerThreadId))
+        : null;
+    const closeContainerIfUnreplaced = async () => {
+      if (containerOwnerThreadId === null) return;
+      const activeWatcher = containerWatchers.get(containerOwnerThreadId);
+      if (activeWatcher === undefined || activeWatcher.isClosed()) {
+        await contexts.closeContainer(containerOwnerThreadId).catch(Function.constVoid);
+      }
+    };
+    const isContainerStale = () =>
+      containerOwnerThreadId !== null &&
+      containerWatcher !== null &&
+      (containerWatcher.isClosed() ||
+        containerWatchers.get(containerOwnerThreadId)?.scope !== containerWatcher.scope);
+    const assertContainerStillOpen = async () => {
+      if (isContainerStale()) {
+        await closeContainerIfUnreplaced();
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "Container preview closed while opening tab.",
+        });
+      }
+    };
     const desktop =
-      adopted === undefined && (await desktopRenders(snapshot))
+      containerOwnerThreadId === null && adopted === undefined && (await desktopRenders(snapshot))
         ? await connectDesktop(snapshot)
         : null;
     if (desktop) opened.push(desktop.close);
@@ -1297,6 +1452,7 @@ const make = Effect.gen(function* () {
       );
     }
     const isolatedContext =
+      containerOwnerThreadId === null &&
       adopted === undefined &&
       desktop === null &&
       ((snapshot.automationOwner !== undefined && snapshot.profileId === undefined) ||
@@ -1304,11 +1460,19 @@ const make = Effect.gen(function* () {
     const context =
       adopted?.page.context() ??
       desktop?.page.context() ??
-      (await contexts.contextFor(
-        snapshot.profileId ?? "default",
-        isolatedContext ? tabKey(snapshot.threadId, snapshot.tabId) : undefined,
-      ));
+      (containerOwnerThreadId !== null
+        ? await contexts.containerContextFor({
+            threadId: containerOwnerThreadId,
+            isOwnOrigin: (host, port) =>
+              Option.isSome(containerPreviews) &&
+              containerPreviews.value.isOwnOrigin(containerOwnerThreadId, host, port),
+          })
+        : await contexts.contextFor(
+            snapshot.profileId ?? "default",
+            isolatedContext ? tabKey(snapshot.threadId, snapshot.tabId) : undefined,
+          ));
     if (isolatedContext) opened.push(() => context.close());
+    await assertContainerStillOpen();
     if (adopted?.page.isClosed()) throw new Error("The popup closed before it opened.");
     const page = adopted?.page ?? desktop?.page ?? (await context.newPage());
     if (!desktop) opened.push(() => page.close());
@@ -1348,6 +1512,7 @@ const make = Effect.gen(function* () {
           .catch(Function.constVoid);
       },
       isolatedContext,
+      containerOwnerThreadId,
       desktop: desktop === null ? null : { close: desktop.close },
       desktopMissed: adopted?.desktopMissed ?? (desktopChannel.available && desktop === null),
       profileId: snapshot.profileId,
@@ -1616,6 +1781,14 @@ const make = Effect.gen(function* () {
       await control.close().catch(Function.constVoid);
       throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
     }
+    if (isContainerStale()) {
+      await control.close().catch(Function.constVoid);
+      await closeContainerIfUnreplaced();
+      throw new ServerBrowserPage.ServerBrowserOperationError({
+        tag: "PreviewAutomationExecutionError",
+        message: "Container preview closed while opening tab.",
+      });
+    }
     page.on("close", () => dropTab(tab, true));
     page.on("crash", () => reopenCrashedTab(tab));
     tabs.set(key, tab);
@@ -1629,11 +1802,25 @@ const make = Effect.gen(function* () {
       ((!adopted && !desktop) || isPdfAssetUrl(snapshot.navStatus.url))
     ) {
       tab.loading = true;
-      const initialUrl = URL.parse(snapshot.navStatus.url);
+      const resolvedUrl =
+        containerOwnerThreadId !== null
+          ? await runPromise(
+              resolveContainerPreviewUrl(containerOwnerThreadId, snapshot.navStatus.url),
+            )
+          : snapshot.navStatus.url;
+      if (isContainerStale()) {
+        dropTab(tab, true);
+        await closeContainerIfUnreplaced();
+        throw new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationExecutionError",
+          message: "Container preview closed while opening tab.",
+        });
+      }
+      const initialUrl = URL.parse(resolvedUrl);
       if (initialUrl) initialUrl.hash = "";
       tab.pendingInitialRequestUrl = initialUrl?.href ?? null;
       const options = { waitUntil: "commit", timeout: NAVIGATION_TIMEOUT_MS } as const;
-      const url = snapshot.navStatus.url;
+      const url = resolvedUrl;
       tab.initialNavigation = settleOnAuth(tab, () =>
         ((desktop || adopted) && page.url() === url
           ? page.reload(options)
@@ -2498,8 +2685,12 @@ const make = Effect.gen(function* () {
         message: "A browser dialog is pending. Read preview_status and use preview_dialog first.",
         reason: "dialogPending",
       });
+    const targetUrl =
+      tab.containerOwnerThreadId !== null
+        ? await runPromise(resolveContainerPreviewUrl(tab.containerOwnerThreadId, url))
+        : url;
     const navigation = settleOnAuth(tab, () =>
-      tab.page.goto(url, { timeout: remaining(), waitUntil: "commit" }),
+      tab.page.goto(targetUrl, { timeout: remaining(), waitUntil: "commit" }),
     );
     if (readiness === "none") {
       tab.control.track(navigation);
@@ -3721,7 +3912,11 @@ const make = Effect.gen(function* () {
       // bounded wait for a page script that never yields comes first.
       case "navigate":
         if (typeof message.url === "string") {
-          const url = normalizePreviewUrl(message.url);
+          const normalized = normalizePreviewUrl(message.url);
+          const url =
+            tab.containerOwnerThreadId !== null
+              ? await runPromise(resolveContainerPreviewUrl(tab.containerOwnerThreadId, normalized))
+              : normalized;
           tab.pendingInitialRequestUrl = null;
           await leaveBusyPage(tab, session);
           tab.control.trackUntilHandoff(
@@ -3756,9 +3951,12 @@ const make = Effect.gen(function* () {
       case "reload":
         tab.pendingInitialRequestUrl = null;
         if (tab.crash) {
-          tab.control.trackUntilHandoff(
-            tab.page.goto(tab.crashedUrl ?? tab.crash.url, VIEWER_NAVIGATION_OPTIONS),
-          );
+          const rawUrl = tab.crashedUrl ?? tab.crash.url;
+          const reloadUrl =
+            tab.containerOwnerThreadId !== null
+              ? await runPromise(resolveContainerPreviewUrl(tab.containerOwnerThreadId, rawUrl))
+              : rawUrl;
+          tab.control.trackUntilHandoff(tab.page.goto(reloadUrl, VIEWER_NAVIGATION_OPTIONS));
           return;
         }
         await leaveBusyPage(tab, session);

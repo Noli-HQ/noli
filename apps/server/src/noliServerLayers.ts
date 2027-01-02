@@ -1,4 +1,5 @@
 import { CommandId } from "@noli/contracts/baseSchemas";
+import { ContainerOperationError } from "@noli/contracts/containers";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -7,6 +8,7 @@ import * as AccountRefresher from "./accounts/AccountRefresher.ts";
 import * as AccountSignIn from "./accounts/AccountSignIn.ts";
 import * as AccountStore from "./accounts/AccountStore.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import * as ContainerHostFork from "./containers/ContainerHostFork.ts";
 import * as ContainerLayers from "./containers/ContainerLayers.ts";
 import * as ContainerReconciler from "./containers/ContainerReconciler.ts";
 import * as FleetAccounts from "./fleet/FleetAccounts.ts";
@@ -113,22 +115,43 @@ export const layerContainerReconcilerStartup = Layer.effectDiscard(
   Effect.gen(function* () {
     const reconciler = yield* ContainerReconciler.ContainerReconciler;
     const orchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
-    yield* reconciler.reconcilePending(
-      Option.isNone(orchestrator)
-        ? undefined
-        : {
-            recordLegacyExecutionTarget: (threadId) =>
-              orchestrator.value
-                .dispatch({
-                  type: "thread.execution-target.record",
-                  commandId: CommandId.make(`container-m1-backfill:${threadId}`),
-                  threadId,
-                  executionTarget: "container",
-                })
-                .pipe(Effect.asVoid, Effect.ignore),
-          },
+    const hostForkDispatcher = yield* Effect.serviceOption(
+      ContainerHostFork.ContainerHostForkDispatcher,
     );
-  }).pipe(Effect.forkScoped),
+    if (Option.isSome(orchestrator) && Option.isSome(hostForkDispatcher)) {
+      // Bind synchronously before ServerActivation so parked Host-fork recovery and live RPCs
+      // always reach OrchestratorV2 without introducing a circular layer dependency.
+      yield* hostForkDispatcher.value.bind((command) =>
+        orchestrator.value.dispatch(command).pipe(
+          Effect.asVoid,
+          Effect.mapError(
+            (cause) =>
+              new ContainerOperationError({
+                operation: command.type,
+                detail: cause.message,
+              }),
+          ),
+        ),
+      );
+    }
+    yield* reconciler
+      .reconcilePending(
+        Option.isNone(orchestrator)
+          ? undefined
+          : {
+              recordLegacyExecutionTarget: (threadId) =>
+                orchestrator.value
+                  .dispatch({
+                    type: "thread.execution-target.record",
+                    commandId: CommandId.make(`container-m1-backfill:${threadId}`),
+                    threadId,
+                    executionTarget: "container",
+                  })
+                  .pipe(Effect.asVoid, Effect.ignore),
+            },
+      )
+      .pipe(Effect.forkScoped);
+  }),
 );
 
 // Above the auth layer in every pipe: a controller's session is issued by the same session store.

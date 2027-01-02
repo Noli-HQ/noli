@@ -337,8 +337,9 @@ export class LoopbackTunnel extends Context.Service<
       readonly tunnelled: boolean;
       /**
        * Confines the session to this container and the public web: nothing of this machine, its
-       * network or its environment answers. Give it before the partition has a page. `tunnelled`
-       * must be true: on the container's own machine pages load directly.
+       * network or its environment answers. Give it before the partition has a page. Applies on
+       * both remote/Mesh and same-machine desktop previews so container pages never dial host
+       * loopback directly.
        */
       readonly container?: TunnelledContainer | undefined;
     }) => Effect.Effect<void, LoopbackTunnelRouteError>;
@@ -791,10 +792,13 @@ const make = Effect.gen(function* () {
     tunnelled,
     container,
   }) {
-    const key = tunnelled ? listenerKey(environmentId, container?.threadId) : undefined;
+    // Container previews ALWAYS route through their dedicated SOCKS5 listener even when
+    // `tunnelled` is false (same-machine desktop), so host loopback is never exposed directly.
+    const effectiveTunnelled = tunnelled || container !== undefined;
+    const key = effectiveTunnelled ? listenerKey(environmentId, container?.threadId) : undefined;
     // A listener that closed with its container is opened again for the next one.
     if (routed.get(session) === key && (key === undefined || listeners.has(key))) return;
-    const port = tunnelled ? yield* listen(environmentId, container) : null;
+    const port = effectiveTunnelled ? yield* listen(environmentId, container) : null;
     if (port !== null && container !== undefined) confined.add(session);
     yield* Effect.tryPromise({
       try: async () => {

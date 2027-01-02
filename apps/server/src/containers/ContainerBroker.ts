@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -721,6 +722,11 @@ export class ContainerBroker extends Context.Service<
       readonly threadId: ThreadId;
       readonly generation: number;
     }) => Stream.Stream<BrokerBlockedWatchFrame, ContainerOperationError>;
+    /**
+     * Subscribes to broker process exit/replacement notifications so cached broker-owned
+     * resources (such as preview host-port bindings) are invalidated immediately.
+     */
+    readonly onBrokerReset?: (listener: () => void) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("noli/containers/ContainerBroker") {}
 
@@ -753,12 +759,31 @@ const sendControlRpc = async <TResponse = BrokerControlResponse>(
   return header;
 };
 
+const asarBundledBrokerPath = (dirname: string, name: string): string | undefined => {
+  const parts = dirname.split(NodePath.sep);
+  const asarIndex = parts.findIndex((part) => part === "app.asar" || part === "server.asar");
+  if (asarIndex <= 0) return undefined;
+  return NodePath.join(parts.slice(0, asarIndex).join(NodePath.sep) || NodePath.sep, "mesh", name);
+};
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const paths = yield* ContainerPaths.ContainerPaths;
   const env = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
+  const isExecutable = yield* HostProcess.IsExecutable;
+  const executablePath = yield* HostProcess.ExecutablePath;
   const startupLock = Semaphore.makeUnsafe(1);
+  const resetListeners = new Set<() => void>();
+  const notifyBrokerReset = () => {
+    for (const listener of resetListeners) {
+      try {
+        listener();
+      } catch {
+        // Reset listeners are best-effort invalidation hooks.
+      }
+    }
+  };
 
   let child: NodeChildProcess.ChildProcess | null = null;
   let childExit: Promise<void> | null = null;
@@ -773,6 +798,7 @@ const make = Effect.gen(function* () {
     childExit = null;
     activeDockerEndpoint = null;
     if (current === null) return;
+    notifyBrokerReset();
     if (current.exitCode === null && current.signalCode === null) {
       current.stdin?.end();
       yield* signalChild(current, "SIGTERM");
@@ -790,11 +816,22 @@ const make = Effect.gen(function* () {
   const resolveBrokerBinary = Effect.fnUntraced(function* () {
     const exeName = platform === "win32" ? "noli-container-broker.exe" : "noli-container-broker";
     const accessMode = platform === "win32" ? NodeFS.constants.F_OK : NodeFS.constants.X_OK;
+    const siblingCandidates: Array<string> = [];
+    if (isExecutable) {
+      const dirs = new Set<string>([NodePath.dirname(executablePath)]);
+      const real = yield* Effect.promise(() =>
+        NodeFSP.realpath(executablePath).catch(() => executablePath),
+      );
+      dirs.add(NodePath.dirname(real));
+      for (const dir of dirs) siblingCandidates.push(NodePath.join(dir, exeName));
+    }
     const candidates = [
       env.NOLI_CONTAINER_BROKER_BIN?.trim(),
       config.meshHelperPath
         ? NodePath.join(NodePath.dirname(config.meshHelperPath), exeName)
         : undefined,
+      ...siblingCandidates,
+      asarBundledBrokerPath(import.meta.dirname, exeName),
       NodePath.join(config.stateDir, "bin", exeName),
       NodePath.resolve(import.meta.dirname, "../../../containers/staged", exeName),
       NodePath.resolve(import.meta.dirname, "../../../../containers/staged", exeName),
@@ -994,6 +1031,7 @@ const make = Effect.gen(function* () {
             child = null;
             childExit = null;
             activeDockerEndpoint = null;
+            notifyBrokerReset();
           }
           resolveExit();
         });
@@ -1002,6 +1040,7 @@ const make = Effect.gen(function* () {
             child = null;
             childExit = null;
             activeDockerEndpoint = null;
+            notifyBrokerReset();
           }
           resolveExit();
         });
@@ -1466,6 +1505,20 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const onBrokerReset = Effect.fn("ContainerBroker.onBrokerReset")(function* (
+    listener: () => void,
+  ) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        resetListeners.add(listener);
+      }),
+      () =>
+        Effect.sync(() => {
+          resetListeners.delete(listener);
+        }),
+    );
+  });
+
   return ContainerBroker.of({
     ensureRunning,
     ping,
@@ -1489,6 +1542,7 @@ const make = Effect.gen(function* () {
     previewList,
     blockedSnapshot,
     watchBlocked,
+    onBrokerReset,
   });
 });
 

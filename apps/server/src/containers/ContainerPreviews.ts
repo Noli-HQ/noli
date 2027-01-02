@@ -17,6 +17,7 @@ import * as Scope from "effect/Scope";
 import type * as Socket from "effect/socket/Socket";
 
 import { meshEndpointAddress } from "../mesh/meshEndpoint.ts";
+import * as ContainerBroker from "./ContainerBroker.ts";
 import * as ContainerPaths from "./ContainerPaths.ts";
 
 /** The broker's own limit, kept here too so a busy container is refused without a round trip. */
@@ -29,6 +30,8 @@ const RESERVED_PORTS: ReadonlySet<number> = new Set([18_080, 18_081, 18_082]);
 /** Above the broker's own 6 seconds, so its answer names the reason. */
 const REPLY_TIMEOUT_MS = 8_000;
 const REPLY_LIMIT_BYTES = 64 * 1024;
+/** Server v2 §9.2: Node pauses tunnel reads once 256 KiB is queued toward the container. */
+const CONTAINER_SEND_HIGH_WATER_BYTES = 256 * 1024;
 const CLOSE_TIMEOUT = "2 seconds";
 
 const ERROR_CODES = [
@@ -112,6 +115,8 @@ export class ContainerPreviewBroker extends Context.Service<
       ContainerPreviewError,
       Scope.Scope
     >;
+    /** Invoked whenever the broker process exits or restarts, invalidating all bound ports. */
+    readonly onBrokerReset?: (listener: () => void) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("noli/containers/ContainerPreviews/ContainerPreviewBroker") {}
 
@@ -167,6 +172,7 @@ export const layerBrokerSocket = Layer.effect(
   ContainerPreviewBroker,
   Effect.gen(function* () {
     const paths = yield* ContainerPaths.ContainerPaths;
+    const broker = yield* Effect.serviceOption(ContainerBroker.ContainerBroker);
     return ContainerPreviewBroker.of({
       open: Effect.fn("ContainerPreviewBroker.open")(function* (request) {
         const address = yield* meshEndpointAddress(paths.controlSocketPath).pipe(
@@ -179,6 +185,9 @@ export const layerBrokerSocket = Layer.effect(
           Effect.sync(() => socket.destroy()),
         );
       }),
+      ...(Option.isSome(broker) && broker.value.onBrokerReset !== undefined
+        ? { onBrokerReset: broker.value.onBrokerReset }
+        : {}),
     });
   }),
 );
@@ -211,11 +220,13 @@ export class ContainerPreviews extends Context.Service<
     /** Whether an address is one of the thread's own previews: all its pages may reach here. */
     readonly isOwnOrigin: (threadId: ThreadId, host: string, port: number) => boolean;
     /** A raw connection to a container port, for a viewer on another machine. */
-    readonly dial: (input: {
-      readonly threadId: ThreadId;
-      readonly port: number;
-    }) => Effect.Effect<
-      { readonly reader: Socket.Reader; readonly writer: Socket.Writer },
+    readonly dial: (input: { readonly threadId: ThreadId; readonly port: number }) => Effect.Effect<
+      {
+        readonly reader: Socket.Reader;
+        readonly writer: Socket.Writer;
+        /** Waits while buffered bytes toward the container exceed the 256 KiB budget. */
+        readonly drained: Effect.Effect<void>;
+      },
       ContainerPreviewError,
       Scope.Scope
     >;
@@ -231,6 +242,11 @@ export class ContainerPreviews extends Context.Service<
      * archived, deleted, rebuilt or tainted.
      */
     readonly closeThread: (threadId: ThreadId) => Effect.Effect<void>;
+    /**
+     * Drops every cached preview binding across all threads and wakes all watchers (e.g. when
+     * the broker exits or restarts) without contacting the dead broker.
+     */
+    readonly invalidateAll?: Effect.Effect<void>;
   }
 >()("noli/containers/ContainerPreviews") {}
 
@@ -248,6 +264,20 @@ const make = Effect.gen(function* () {
   const broker = yield* ContainerPreviewBroker;
   const threads = new Map<ThreadId, ThreadPreviews>();
   let tunnels = 0;
+
+  const invalidateAllSync = () => {
+    const snapshot = [...threads.values()];
+    threads.clear();
+    for (const previews of snapshot) {
+      previews.closed = true;
+      previews.bound.clear();
+      for (const closed of previews.watchers) Deferred.doneUnsafe(closed, Effect.void);
+    }
+  };
+
+  if (broker.onBrokerReset !== undefined) {
+    yield* broker.onBrokerReset(invalidateAllSync);
+  }
 
   const previewsOf = (threadId: ThreadId) => {
     let previews = threads.get(threadId);
@@ -299,11 +329,28 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
+  const isPortReplaced = (threadId: ThreadId, owner: ThreadPreviews, port: number): boolean => {
+    const current = threads.get(threadId);
+    return (
+      current !== undefined &&
+      current !== owner &&
+      (current.pending.has(port) || current.bound.has(port))
+    );
+  };
+
+  const releaseIfUnreplaced = (threadId: ThreadId, owner: ThreadPreviews, port: number) =>
+    Effect.suspend(() =>
+      isPortReplaced(threadId, owner, port) ? Effect.void : release(threadId, port),
+    );
+
   const requestBind = Effect.fnUntraced(function* (
     previews: ThreadPreviews,
     threadId: ThreadId,
     port: number,
   ) {
+    if (previews.closed || threads.get(threadId) !== previews) {
+      return yield* new ContainerPreviewError({ code: "container_closed", port });
+    }
     const { reply } = yield* broker
       .open({ op: "preview_bind", thread_id: threadId, port })
       .pipe(Effect.scoped);
@@ -312,14 +359,11 @@ const make = Effect.gen(function* () {
     const bound = reply.preview;
     const answersThis =
       bound?.thread_id === threadId && bound.host === host && bound.container_port === port;
-    if (!answersThis || previews.closed) {
+    if (!answersThis || previews.closed || threads.get(threadId) !== previews) {
       // The thread's next container may have bound the port by now, and then it is that one's.
-      const current = threads.get(threadId);
-      const taken =
-        current !== undefined &&
-        current !== previews &&
-        (current.bound.has(port) || current.pending.has(port));
-      if (!taken) yield* release(threadId, port);
+      if (!isPortReplaced(threadId, previews, port)) {
+        yield* release(threadId, port);
+      }
       return yield* new ContainerPreviewError({
         code: answersThis ? "container_closed" : "broker_unavailable",
         port,
@@ -367,7 +411,7 @@ const make = Effect.gen(function* () {
       const previews = threads.get(threadId);
       if (previews === undefined || !previews.bound.delete(port)) return;
       forgetEmpty(threadId, previews);
-      yield* release(threadId, port);
+      yield* releaseIfUnreplaced(threadId, previews, port);
     },
   );
 
@@ -403,9 +447,25 @@ const make = Effect.gen(function* () {
     const duplex = yield* NodeSocket.fromDuplex(Effect.succeed(socket), {
       disableReconnects: true,
     });
-    return yield* Effect.all({ reader: duplex.reader, writer: duplex.writer }).pipe(
+    const drained = Effect.callback<void>((resume) => {
+      if (socket.writableLength <= CONTAINER_SEND_HIGH_WATER_BYTES || socket.destroyed) {
+        return resume(Effect.void);
+      }
+      const stopWaiting = () => socket.off("drain", done).off("close", done);
+      const done = () => {
+        stopWaiting();
+        resume(Effect.void);
+      };
+      socket.on("drain", done).on("close", done);
+      return Effect.sync(stopWaiting);
+    });
+    const { reader, writer } = yield* Effect.all({
+      reader: duplex.reader,
+      writer: duplex.writer,
+    }).pipe(
       Effect.mapError((cause) => new ContainerPreviewError({ code: "dial_failed", port, cause })),
     );
+    return { reader, writer, drained };
   });
 
   const dial: ContainerPreviews["Service"]["dial"] = Effect.fn("ContainerPreviews.dial")(
@@ -445,12 +505,12 @@ const make = Effect.gen(function* () {
     if (previews === undefined) return;
     threads.delete(threadId);
     previews.closed = true;
-    const ports = [...previews.bound.keys()];
+    const evicted = [...previews.bound.keys()];
     previews.bound.clear();
     // Viewers first: what shows a page must not wait for the broker.
     for (const closed of previews.watchers) Deferred.doneUnsafe(closed, Effect.void);
     // Detaching the container closes these too, so a broker that hangs does not hold up its stop.
-    yield* Effect.forEach(ports, (port) => release(threadId, port), {
+    yield* Effect.forEach(evicted, (port) => releaseIfUnreplaced(threadId, previews, port), {
       concurrency: "unbounded",
       discard: true,
     }).pipe(Effect.timeoutOption(CLOSE_TIMEOUT));
@@ -468,6 +528,7 @@ const make = Effect.gen(function* () {
     dial,
     watchClosed,
     closeThread,
+    invalidateAll: Effect.sync(invalidateAllSync),
   });
 });
 

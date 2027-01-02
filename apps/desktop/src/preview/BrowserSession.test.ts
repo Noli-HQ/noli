@@ -754,4 +754,80 @@ describe("BrowserSession", () => {
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "denies loopback-network and host-privileged permissions on container preview partitions",
+    () =>
+      Effect.gen(function* () {
+        const browserSessions = yield* BrowserSession.BrowserSession;
+        showMessageBox.mockReset();
+        const partition = yield* browserSessions.getPartition(
+          '["container","env-1","thread:1"]',
+          false,
+          "container",
+        );
+        assert.isTrue(BrowserSession.isContainerPreviewPartition(partition));
+        assert.isTrue(browserSessions.isPartition(partition));
+        yield* browserSessions.getSession('["container","env-1","thread:1"]', false, "container");
+
+        const browserSession = sessions.get(partition)!;
+        const requestHandler = browserSession.setPermissionRequestHandler.mock.calls[0]?.[0] as (
+          wc: unknown,
+          permission: string,
+          callback: (granted: boolean) => void,
+          details: Record<string, unknown>,
+        ) => void;
+        const checkHandler = browserSession.setPermissionCheckHandler.mock.calls[0]?.[0] as (
+          wc: unknown,
+          permission: string,
+          requestingOrigin: string,
+          details: Record<string, unknown>,
+        ) => boolean;
+
+        const request = (permission: string, details: Record<string, unknown> = {}) => {
+          let granted: boolean | undefined;
+          requestHandler(
+            {},
+            permission,
+            (value) => {
+              granted = value;
+            },
+            details,
+          );
+          return granted;
+        };
+
+        for (const denied of [
+          "loopback-network",
+          "openExternal",
+          "media",
+          "geolocation",
+          "clipboard-read",
+          "notifications",
+          "local-fonts",
+        ]) {
+          assert.isFalse(
+            request(denied, {
+              requestingUrl: "http://abc.localhost:3000/",
+              externalURL: "mailto:test@example.com",
+              mediaTypes: ["audio", "video"],
+            }),
+            `request should deny ${denied}`,
+          );
+          assert.isFalse(
+            checkHandler({}, denied, "http://abc.localhost:3000", { mediaType: "audio" }),
+            `check should deny ${denied}`,
+          );
+        }
+        assert.strictEqual(showMessageBox.mock.calls.length, 0);
+
+        for (const allowed of ["clipboard-sanitized-write", "fullscreen", "pointerLock"]) {
+          assert.isTrue(request(allowed), `request should allow ${allowed}`);
+          assert.isTrue(
+            checkHandler({}, allowed, "http://abc.localhost:3000", {}),
+            `check should allow ${allowed}`,
+          );
+        }
+      }).pipe(Effect.provide(layer)),
+  );
 });

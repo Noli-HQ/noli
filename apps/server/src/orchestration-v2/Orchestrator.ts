@@ -210,6 +210,7 @@ import {
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import {
+  CONTAINER_HOST_FORK_HISTORY_PREFIX,
   ContextHandoffServiceV2,
   readForkHistoryItems,
   readInheritedHandoffItems,
@@ -217,6 +218,7 @@ import {
   visibleConversationItems,
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
+import * as ImportedHistory from "./importedHistory.ts";
 import { notificationTurnItem } from "@noli/provider-core/server/notification";
 import {
   cancelledBeforeStart,
@@ -20926,13 +20928,210 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         break;
       }
-      case "thread.host-fork.create":
-      case "thread.host-fork.release":
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: `${command.type} is implemented in M2 step 7.`,
+      case "thread.host-fork.create": {
+        const worktreePath = command.worktreePath ?? null;
+        if (worktreePath !== null && isInsideConfinedWorktree(worktreePath)) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause:
+              "confined_path: Host fork threads cannot bind a path inside a confined container worktree.",
+          });
+        }
+        const existing = yield* findThread(command.threadId);
+        if (existing !== null) {
+          if (
+            existing.deletedAt === null &&
+            existing.executionTarget === "host" &&
+            existing.worktreePath === worktreePath &&
+            existing.branch === (command.branch ?? null)
+          ) {
+            break;
+          }
+          return yield* new OrchestratorThreadAlreadyExistsError({
+            commandId: command.commandId,
+            threadId: command.threadId,
+          });
+        }
+        const sourceProjection = yield* projectionStore
+          .getThreadRecords(command.sourceThreadId, ["runs", "attempts", "turnItems"])
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({
+                  threadId: command.sourceThreadId,
+                  cause,
+                }),
+            ),
+          );
+        const sourceThread = sourceProjection.thread;
+        if (sourceThread.deletedAt !== null) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.sourceThreadId} was deleted.`,
+          });
+        }
+        if (!(yield* isContainerThread(sourceThread))) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.sourceThreadId} is not a container thread.`,
+          });
+        }
+        if (
+          sourceProjection.runs.some((run) =>
+            (ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES as ReadonlyArray<string>).includes(
+              run.status,
+            ),
+          )
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.sourceThreadId} has an active run; stop it before continuing on the Host.`,
+            busy: true,
+          });
+        }
+        const now = yield* DateTime.now;
+        // Strict §11.3 allowlist: project, title, model selection, and user/assistant text only.
+        // Never inherit tool calls, tool output, provider references, grants, tool overrides,
+        // guest links, PR watches, or runtime modes above approval-required.
+        const hostThread: OrchestrationV2AppThread = {
+          createdBy: "user",
+          creationSource: "server",
+          id: command.threadId,
+          projectId: sourceThread.projectId,
+          title: sourceThread.title,
+          providerInstanceId: sourceThread.providerInstanceId,
+          modelSelection: sourceThread.modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: command.branch ?? null,
+          worktreePath,
+          executionTarget: "host",
+          historyOrigin: "v1_import",
+          activeProviderThreadId: null,
+          pullRequests: [],
+          issues: [],
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: command.threadId,
+          },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          snoozedUntil: null,
+          snoozedAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.created",
+          threadId: command.threadId,
+          providerInstanceId: hostThread.providerInstanceId,
+          occurredAt: now,
+          payload: hostThread,
         });
+        const importedMessages = visibleConversationItems(
+          sourceProjection,
+          sourceProjection.turnItems,
+        ).flatMap((item): ReadonlyArray<ImportedHistory.ImportedHistoryMessage> => {
+          if (item.type === "user_message" && item.text.trim().length > 0) {
+            return [
+              {
+                role: "user",
+                text: item.text,
+                createdAt: DateTime.formatIso(item.startedAt ?? item.updatedAt),
+              },
+            ];
+          }
+          if (item.type === "assistant_message" && item.text.trim().length > 0) {
+            return [
+              {
+                role: "assistant",
+                text: item.text,
+                createdAt: DateTime.formatIso(item.completedAt ?? item.updatedAt),
+              },
+            ];
+          }
+          return [];
+        });
+        const historyEvents = importedMessages.flatMap((message, index) =>
+          ImportedHistory.importedMessageEvents({
+            prefix: CONTAINER_HOST_FORK_HISTORY_PREFIX,
+            threadId: command.threadId,
+            index,
+            message,
+          }),
+        );
+        if (historyEvents.length > 0) {
+          yield* Ref.update(events, (existingEvents) => [...existingEvents, ...historyEvents]);
+        }
+        break;
+      }
+      case "thread.host-fork.release": {
+        const projection = yield* projectionStore.getThreadRecords(command.threadId, ["runs"]).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorProjectionError({
+                threadId: command.threadId,
+                cause,
+              }),
+          ),
+        );
+        const thread = projection.thread;
+        if (thread.deletedAt !== null) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} was deleted.`,
+          });
+        }
+        if (yield* isContainerThread(thread)) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} is a container thread and has no Host fork held files.`,
+          });
+        }
+        if (
+          projection.runs.some((run) =>
+            (ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES as ReadonlyArray<string>).includes(
+              run.status,
+            ),
+          )
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Stop the agent in thread ${command.threadId} before releasing its held files.`,
+            busy: true,
+          });
+        }
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            updatedAt: now,
+          },
+        });
+        break;
+      }
       case "prepared-run.fail":
         yield* dispatchPreparedRunFail(command, events);
         break;
@@ -21454,6 +21653,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.guest-share.open" ||
           command.type === "thread.group.set" ||
           command.type === "thread.execution-target.record" ||
+          command.type === "thread.host-fork.create" ||
           command.type === "prepared-run.wait" ||
           (command.type === "thread.delete" && command.onlyIfUnused === true),
         (_planned) =>

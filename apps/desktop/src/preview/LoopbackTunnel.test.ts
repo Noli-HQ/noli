@@ -345,6 +345,27 @@ it.effect("a container's partition sends nothing around its listener, WebRTC inc
     };
     expect(policyOf(contained.session)).toEqual(["disable_non_proxied_udp"]);
     expect(policyOf(ordinary.session)).toEqual([]);
+
+    // Same-machine desktop previews (tunnelled: false) with a container STILL isolate through
+    // the container SOCKS listener instead of falling back to system/direct host loopback.
+    let sameMachineConfig: Electron.ProxyConfig | undefined;
+    const sameMachineSession = {
+      setProxy: async (config: Electron.ProxyConfig) => {
+        sameMachineConfig = config;
+      },
+      closeAllConnections: async () => undefined,
+      webRequest: { onBeforeRequest: () => undefined },
+    };
+    yield* tunnel.route({
+      environmentId: "local",
+      session: sameMachineSession as unknown as Electron.Session,
+      tunnelled: false,
+      container,
+    });
+    expect(sameMachineConfig?.mode).toBe("fixed_servers");
+    expect(sameMachineConfig?.proxyRules).toMatch(/^socks5:\/\/127\.0\.0\.1:\d+$/);
+    expect(sameMachineConfig?.proxyBypassRules).toBe("<-loopback>");
+    expect(policyOf(sameMachineSession)).toEqual(["disable_non_proxied_udp"]);
   }),
 );
 

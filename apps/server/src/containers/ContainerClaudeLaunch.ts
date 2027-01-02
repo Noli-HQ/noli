@@ -56,6 +56,7 @@ export interface ClaudeHostCredentialResolver {
 
 export interface PreparedContainerClaudeLaunch {
   readonly threadId: ThreadId;
+  readonly generation?: number | undefined;
   readonly mcpServerUrl: string;
   readonly containerEnv: Readonly<Record<string, string>>;
   /** Pre-computed `noli-container-broker exec-stdio --spec-stdin` prefix for sync SDK spawn. */
@@ -381,6 +382,7 @@ const make = Effect.gen(function* () {
 
     return {
       threadId: ownerThreadId,
+      generation: handle.record.generation,
       mcpServerUrl: CONTAINER_MCP_SERVER_URL,
       containerEnv: baseEnv,
       execStdioPrefix,

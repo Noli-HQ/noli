@@ -357,7 +357,10 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
         .restore({
           taskFolder,
           branch,
-          projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
+          projectCommands:
+            Option.isSome(hostForks) && (yield* hostForks.value.holdsCommands(thread))
+              ? "request-not-permitted"
+              : TaskFolders.projectCommandsForLink(thread.linkOrigin),
           recreate: (checkout) =>
             Effect.logWarning("recreating missing worktree", {
               threadId: thread.id,

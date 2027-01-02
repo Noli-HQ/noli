@@ -44,6 +44,8 @@ import * as Statement from "effect/sql/Statement";
 import * as Quiescence from "@noli/shared/Quiescence";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import { setConfinedWorktreeRoots } from "../containers/confinedWorktreeRegistry.ts";
+import { CONTAINER_HOST_FORK_HISTORY_PREFIX } from "./ContextHandoffService.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -5260,4 +5262,242 @@ it.effect("a wake reads a delegated child's history only to join an open follow-
     assert.equal((yield* send("joins-owner", "wake")).delegatedTaskId, first.delegatedTaskId);
     assert.lengthOf(yield* tasks, 4);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "thread.host-fork.create copies only visible text into an approval-required Host thread and thread.host-fork.release validates targets",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+
+      const projectId = ProjectId.make("project:host-fork-test");
+      const sourceThreadId = ThreadId.make("thread:container-source");
+      const hostThreadId = ThreadId.make("thread:host-forked");
+      const confinedWorktree = "/tmp/noli-test-confined-wt";
+      const hostWorktree = "/tmp/noli-test-host-fork-wt";
+
+      setConfinedWorktreeRoots(sourceThreadId, [confinedWorktree]);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => setConfinedWorktreeRoots(sourceThreadId, [])),
+      );
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd:hf:source"),
+        threadId: sourceThreadId,
+        projectId,
+        title: "Container Work",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "container/work",
+        worktreePath: confinedWorktree,
+        executionTarget: "container",
+        containerLaunchAuthorized: true,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // Seed visible user + assistant messages AND a non-message item that MUST NOT carry over.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:hf:msg-user"),
+            type: "turn-item.updated",
+            threadId: sourceThreadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("ti:hf:user"),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "user_message",
+              messageId: MessageId.make("msg:hf:user"),
+              text: "Refactor the parser safely.",
+              createdBy: "user",
+              creationSource: "web",
+              inputIntent: "turn_start",
+              attachments: [],
+            },
+          },
+          {
+            id: EventId.make("event:hf:tool"),
+            type: "turn-item.updated",
+            threadId: sourceThreadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("ti:hf:approval"),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: NodeId.make("node:hf"),
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "completed",
+              title: "SECRET_TOOL_OUTPUT_MUST_NOT_COPY",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "approval_request",
+              requestId: RuntimeRequestId.make("req:hf:secret"),
+              requestKind: "command",
+              options: [],
+            },
+          },
+          {
+            id: EventId.make("event:hf:msg-assistant"),
+            type: "turn-item.updated",
+            threadId: sourceThreadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("ti:hf:assistant"),
+              threadId: sourceThreadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 3,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "assistant_message",
+              messageId: MessageId.make("msg:hf:assistant"),
+              text: "Done refactoring the parser.",
+              streaming: false,
+            },
+          },
+        ],
+      });
+
+      const commitSha = "c".repeat(40);
+      const digest = "d".repeat(64);
+
+      // Refuses confined worktreePath on Host target.
+      const confinedExit = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.host-fork.create",
+          commandId: CommandId.make("cmd:hf:create-confined"),
+          threadId: ThreadId.make("thread:host-bad-wt"),
+          sourceThreadId,
+          operationId: "host-fork:bad-wt",
+          commitSha,
+          digest,
+          branch: "host/bad-wt",
+          worktreePath: confinedWorktree,
+        }),
+      );
+      assert.isTrue(Exit.isFailure(confinedExit));
+
+      // Creates Host thread with strict allowlist + untrusted imported history prefix.
+      const createCmd = {
+        type: "thread.host-fork.create" as const,
+        commandId: CommandId.make("cmd:hf:create-ok"),
+        threadId: hostThreadId,
+        sourceThreadId,
+        operationId: "host-fork:op-ok",
+        commitSha,
+        digest,
+        branch: "host/continue-parser",
+        worktreePath: hostWorktree,
+      };
+      yield* orchestrator.dispatch(createCmd);
+      // Idempotent replay by commandId succeeds without duplicating events.
+      yield* orchestrator.dispatch(createCmd);
+      // Idempotent retry with a distinct commandId for the same Host target/worktree/branch also
+      // succeeds with zero new events (permitted by the zero-event allowlist).
+      yield* orchestrator.dispatch({
+        ...createCmd,
+        commandId: CommandId.make("cmd:hf:create-retry-distinct"),
+      });
+      // Re-dispatching with a mismatched branch refuses with thread-already-exists.
+      const mismatchedBranchExit = yield* Effect.exit(
+        orchestrator.dispatch({
+          ...createCmd,
+          commandId: CommandId.make("cmd:hf:create-bad-branch"),
+          branch: "host/different-branch",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(mismatchedBranchExit));
+
+      const hostProjection = yield* projections.getThreadProjection(hostThreadId);
+      assert.equal(hostProjection.thread.executionTarget, "host");
+      assert.equal(hostProjection.thread.runtimeMode, "approval-required");
+      assert.equal(hostProjection.thread.historyOrigin, "v1_import");
+      assert.equal(hostProjection.thread.worktreePath, hostWorktree);
+      assert.equal(hostProjection.thread.branch, "host/continue-parser");
+      assert.isNull(hostProjection.thread.lineage.parentThreadId);
+      assert.isNull(hostProjection.thread.forkedFrom);
+      assert.deepStrictEqual(hostProjection.providerThreads, []);
+
+      const copiedItems = hostProjection.turnItems;
+      assert.lengthOf(copiedItems, 2);
+      assert.deepStrictEqual(
+        copiedItems.map((item) => item.type),
+        ["user_message", "assistant_message"],
+      );
+      assert.isTrue(
+        copiedItems.every((item) => item.id.startsWith(`${CONTAINER_HOST_FORK_HISTORY_PREFIX}:`)),
+      );
+      assert.notInclude(JSON.stringify(copiedItems), "SECRET_TOOL_OUTPUT_MUST_NOT_COPY");
+
+      // Refuses creating a host fork from a Host source thread.
+      const nonContainerSourceExit = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.host-fork.create",
+          commandId: CommandId.make("cmd:hf:create-from-host"),
+          threadId: ThreadId.make("thread:host-from-host"),
+          sourceThreadId: hostThreadId,
+          operationId: "host-fork:from-host",
+          commitSha,
+          digest,
+          branch: "host/from-host",
+          worktreePath: "/tmp/noli-test-host-fork-wt-2",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(nonContainerSourceExit));
+
+      // Refuses releasing held files on a container thread.
+      const releaseContainerExit = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "thread.host-fork.release",
+          commandId: CommandId.make("cmd:hf:release-container"),
+          threadId: sourceThreadId,
+          operationId: "host-fork:op-ok",
+          confirmedCommit: commitSha,
+          confirmedDigest: digest,
+        }),
+      );
+      assert.isTrue(Exit.isFailure(releaseContainerExit));
+
+      // Releases held files on the Host thread idempotently.
+      const releaseCmd = {
+        type: "thread.host-fork.release" as const,
+        commandId: CommandId.make("cmd:hf:release-ok"),
+        threadId: hostThreadId,
+        operationId: "host-fork:op-ok",
+        confirmedCommit: commitSha,
+        confirmedDigest: digest,
+      };
+      yield* orchestrator.dispatch(releaseCmd);
+      yield* orchestrator.dispatch(releaseCmd);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );

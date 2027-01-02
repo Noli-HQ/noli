@@ -21,6 +21,7 @@ import {
   type ContainerReleaseHeldFilesInput,
 } from "@noli/contracts/containers";
 import { NOLI_PROJECT_FILE_NAME } from "@noli/contracts/noliProjectFile";
+import type { OrchestrationV2InternalCommand } from "@noli/contracts/orchestrationV2";
 import * as HostProcess from "@noli/shared/HostProcess";
 import { parseNoliProjectFile } from "@noli/shared/noliProjectFile";
 import * as Cause from "effect/Cause";
@@ -30,6 +31,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -259,7 +261,12 @@ export class ContainerHostFork extends Context.Service<
     }) => Effect.Effect<boolean, ContainerConfinementError | ContainerOperationError>;
     /** Whether setup, settle and layout commands stay off in the thread's folder. */
     readonly holdsCommands: (thread: HostForkThreadFolder) => Effect.Effect<boolean>;
+    /** Fork summary for a forked Host thread (keyed by target_thread_id). */
     readonly summary: (threadId: ThreadId) => Effect.Effect<ContainerHostForkSummary | null>;
+    /** Latest fork summary for a source container thread (keyed by source_thread_id). */
+    readonly summaryForSource: (
+      sourceThreadId: ThreadId,
+    ) => Effect.Effect<ContainerHostForkSummary | null>;
   }
 >()("noli/containers/ContainerHostFork") {}
 
@@ -889,6 +896,18 @@ const make = Effect.gen(function* () {
     return row === undefined ? null : yield* decodeOperation(row);
   });
 
+  const readLatestForkForSource = Effect.fnUntraced(function* (sourceThreadId: ThreadId) {
+    const [row] = yield* sql<OperationRow>`
+      SELECT * FROM container_host_forks
+      WHERE source_thread_id = ${sourceThreadId}
+        AND target_thread_id IS NOT NULL
+        AND status NOT IN ('failed', 'cancelled')
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `.pipe(Effect.orDie);
+    return row === undefined ? null : yield* decodeOperation(row);
+  });
+
   const writeStatus = Effect.fnUntraced(function* (operationId: string, status: OperationStatus) {
     yield* sql`
       UPDATE container_host_forks SET status = ${status}, updated_at = ${yield* nowIso}
@@ -1326,21 +1345,29 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const toSummary = (operation: Operation | null): ContainerHostForkSummary | null =>
+    operation === null
+      ? null
+      : {
+          operationId: operation.operationId,
+          sourceThreadId: operation.sourceThreadId,
+          commitSha: operation.commitSha,
+          digest: operation.digest,
+          heldCount: operation.heldCount,
+          releasedAt: operation.releasedAt,
+        };
+
   const summary: ContainerHostFork["Service"]["summary"] = Effect.fn("ContainerHostFork.summary")(
     function* (threadId) {
-      const operation = yield* readFork(threadId);
-      return operation === null
-        ? null
-        : {
-            operationId: operation.operationId,
-            sourceThreadId: operation.sourceThreadId,
-            commitSha: operation.commitSha,
-            digest: operation.digest,
-            heldCount: operation.heldCount,
-            releasedAt: operation.releasedAt,
-          };
+      return toSummary(yield* readFork(threadId));
     },
   );
+
+  const summaryForSource: ContainerHostFork["Service"]["summaryForSource"] = Effect.fn(
+    "ContainerHostFork.summaryForSource",
+  )(function* (sourceThreadId) {
+    return toSummary(yield* readLatestForkForSource(sourceThreadId));
+  });
 
   const startedAt = yield* DateTime.now;
   const settledBefore = DateTime.formatIso(DateTime.subtractDuration(startedAt, SETTLED_RETENTION));
@@ -1380,7 +1407,55 @@ const make = Effect.gen(function* () {
     recreateWorktree,
     holdsCommands,
     summary,
+    summaryForSource,
   });
 });
+
+export type HostForkOrchestratorCommand = Extract<
+  OrchestrationV2InternalCommand,
+  { readonly type: "thread.host-fork.create" | "thread.host-fork.release" }
+>;
+
+/**
+ * Late-bound Orchestrator bridge for Continue on Host internal commands.
+ * Bound synchronously at server startup before ServerActivation so ContainerHostFork lives
+ * below OrchestratorV2 in the layer graph without a circular dependency.
+ */
+export class ContainerHostForkDispatcher extends Context.Service<
+  ContainerHostForkDispatcher,
+  {
+    readonly bind: (
+      dispatch: (
+        command: HostForkOrchestratorCommand,
+      ) => Effect.Effect<void, ContainerOperationError>,
+    ) => Effect.Effect<void>;
+    readonly dispatch: (
+      command: HostForkOrchestratorCommand,
+    ) => Effect.Effect<void, ContainerOperationError>;
+  }
+>()("noli/containers/ContainerHostFork/ContainerHostForkDispatcher") {}
+
+export const layerDispatcher = Layer.effect(
+  ContainerHostForkDispatcher,
+  Effect.gen(function* () {
+    const target = yield* Ref.make<
+      | ((command: HostForkOrchestratorCommand) => Effect.Effect<void, ContainerOperationError>)
+      | null
+    >(null);
+    return ContainerHostForkDispatcher.of({
+      bind: Effect.fn("ContainerHostForkDispatcher.bind")((dispatch) => Ref.set(target, dispatch)),
+      dispatch: Effect.fn("ContainerHostForkDispatcher.dispatch")(function* (command) {
+        const current = yield* Ref.get(target);
+        if (current === null) {
+          return yield* new ContainerOperationError({
+            operation: command.type,
+            detail: "Orchestrator is not bound for Continue on Host commands.",
+          });
+        }
+        return yield* current(command);
+      }),
+    });
+  }),
+);
 
 export const layer = Layer.effect(ContainerHostFork, make);

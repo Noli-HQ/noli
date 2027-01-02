@@ -119,25 +119,26 @@ export const make = Effect.fn("LinuxHarnesses.make")(function* (options: {
   });
 
   // The download belongs to the service, so stopping the turn that asked for it does not
-  // cancel it for the others.
+  // cancel it for the others. Registration and fork are uninterruptible so an early interrupt
+  // never leaves an unresolved flight stuck in `flights`.
   const update: LinuxHarnesses["Service"]["update"] = (harness, arch) =>
-    Effect.suspend(() => {
-      const tool = linuxHarnessKey(harness, arch);
-      const running = flights.get(tool);
-      if (running !== undefined) return Deferred.await(running);
-      const flight = Deferred.makeUnsafe<void, LinuxHarnessError>();
-      flights.set(tool, flight);
-      return fetchNewest(harness, arch).pipe(
-        Effect.onExit((exit) =>
-          Effect.suspend(() => {
-            flights.delete(tool);
-            return Deferred.done(flight, exit);
-          }),
-        ),
-        Effect.forkIn(scope),
-        Effect.andThen(Deferred.await(flight)),
-      );
-    });
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const tool = linuxHarnessKey(harness, arch);
+        const running = flights.get(tool);
+        if (running !== undefined) return yield* restore(Deferred.await(running));
+        const flight = Deferred.makeUnsafe<void, LinuxHarnessError>();
+        flights.set(tool, flight);
+        const fiber = yield* fetchNewest(harness, arch).pipe(Effect.forkIn(scope));
+        // Observer fires immediately if `scope` was already closed, and also if `scope` closes
+        // before the fiber starts, so waiters on `flight` never hang.
+        fiber.addObserver((exit) => {
+          if (flights.get(tool) === flight) flights.delete(tool);
+          Deferred.doneUnsafe(flight, exit);
+        });
+        return yield* restore(Deferred.await(flight));
+      }),
+    );
 
   const lease: LinuxHarnesses["Service"]["lease"] = Effect.fn("LinuxHarnesses.lease")(
     function* (harness, arch) {

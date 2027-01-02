@@ -14,6 +14,10 @@ import {
   selectHistory,
 } from "@noli/provider-core/server/handoffBudget";
 
+import {
+  CONTAINER_HOST_FORK_HISTORY_PREFIX,
+  CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE,
+} from "./ContextHandoffService.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 
 // A first word with a second slash is a path, not a command.
@@ -84,6 +88,18 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return NOTHING_INLINE;
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
+    const hasUntrustedContainerFork = pending.some(
+      (handoff) =>
+        handoff.history?.messages.some((message) =>
+          message.itemId.startsWith(`${CONTAINER_HOST_FORK_HISTORY_PREFIX}:`),
+        ) === true ||
+        handoff.history?.omittedItemIds?.some((id) =>
+          id.startsWith(`${CONTAINER_HOST_FORK_HISTORY_PREFIX}:`),
+        ) === true ||
+        handoff.history?.coverage.includes(CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE) ===
+          true ||
+        handoff.summaryText.includes(CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE),
+    );
     let coverage = pending
       .map(
         (handoff) =>
@@ -95,7 +111,15 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       .join("\n");
     if (historyCost([], coverage) > Math.min(4_000, budget / 2)) {
       const strategies = Array.from(new Set(pending.map((handoff) => handoff.strategy)));
-      coverage = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with noli_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
+      const shortened = `Context handoff (${strategies.join(", ")}). ${pending.length} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with noli_thread_read({threadId:"${input.providerThread.appThreadId ?? pending[0]!.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read.`;
+      coverage = hasUntrustedContainerFork
+        ? `${CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE}\n${shortened}`
+        : shortened;
+    } else if (
+      hasUntrustedContainerFork &&
+      !coverage.includes(CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE)
+    ) {
+      coverage = `${CONTAINER_HOST_FORK_UNTRUSTED_TRANSCRIPT_NOTICE}\n${coverage}`;
     }
     const seen = new Set(input.alreadyDeliveredItemIds);
     const messages = pending

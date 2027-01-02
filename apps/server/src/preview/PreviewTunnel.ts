@@ -86,7 +86,11 @@ export class PreviewTunnel extends Context.Service<
       readonly servedPort: number | undefined;
       readonly threadId?: ThreadId | undefined;
     }) => Effect.Effect<
-      { readonly reader: Socket.Reader; readonly writer: Socket.Writer },
+      {
+        readonly reader: Socket.Reader;
+        readonly writer: Socket.Writer;
+        readonly drained?: Effect.Effect<void>;
+      },
       | PreviewTunnelDisabledError
       | PreviewTunnelPortRefusedError
       | PreviewTunnelConnectError
@@ -245,7 +249,7 @@ const handler = Effect.gen(function* () {
     yield* Effect.raceFirst(
       Effect.raceFirst(
         pump(upstream.reader, clientWriter, drained(connection)),
-        pump(clientReader, upstream.writer),
+        pump(clientReader, upstream.writer, upstream.drained),
       ),
       Effect.raceFirst(
         sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint),

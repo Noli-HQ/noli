@@ -4828,6 +4828,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     operationId: TrimmedNonEmptyString,
     commitSha: TrimmedNonEmptyString,
     digest: TrimmedNonEmptyString,
+    branch: Schema.optional(Schema.NullOr(GitRefName)),
+    worktreePath: Schema.optional(Schema.NullOr(NonBlankString)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.host-fork.release"),

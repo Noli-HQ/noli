@@ -66,6 +66,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@noli/contracts/settings";
 import { resolveProjectContainerPolicy } from "@noli/shared/containerPolicy";
 import * as HostProcess from "@noli/shared/HostProcess";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ContainerHostFork from "../containers/ContainerHostFork.ts";
 import * as ContainerReconciler from "../containers/ContainerReconciler.ts";
 import { isInsideConfinedWorktree } from "../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../containers/ContainerStore.ts";
@@ -390,6 +391,7 @@ const make = Effect.gen(function* () {
   const containerStore = yield* Effect.serviceOption(ContainerStore.ContainerStore);
   const containerReconciler = yield* Effect.serviceOption(ContainerReconciler.ContainerReconciler);
   const containerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+  const hostForks = yield* Effect.serviceOption(ContainerHostFork.ContainerHostFork);
   const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const hostEnv = yield* Effect.serviceOption(HostProcess.Environment);
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
@@ -428,7 +430,36 @@ const make = Effect.gen(function* () {
   const projectCommandsFor = Effect.fn("ThreadLaunchService.projectCommandsFor")(function* (
     input: PreparationInput,
     threadId: ThreadId,
+    currentWorktreePath?: string | null,
   ) {
+    if (Option.isSome(hostForks)) {
+      const candidateWorktreePath =
+        currentWorktreePath ??
+        (input.workspaceStrategy.type === "existing_worktree"
+          ? input.workspaceStrategy.worktreePath
+          : null);
+      if (
+        yield* hostForks.value.holdsCommands({
+          id: threadId,
+          worktreePath: candidateWorktreePath,
+        })
+      ) {
+        return "request-not-permitted" as const;
+      }
+      if (input.askedByAgent?.threadId !== undefined) {
+        const askerShell = yield* threads
+          .getThreadShell(input.askedByAgent.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (
+          yield* hostForks.value.holdsCommands({
+            id: input.askedByAgent.threadId,
+            worktreePath: askerShell?.worktreePath ?? null,
+          })
+        ) {
+          return "request-not-permitted" as const;
+        }
+      }
+    }
     if (input.askedByAgent === undefined)
       return TaskFolders.projectCommandsForLink(input.linkOrigin);
     const live = (id: ThreadId) =>
@@ -799,7 +830,13 @@ const make = Effect.gen(function* () {
         fiber: yield* Effect.fiber,
       });
     }
-    const projectCommandsNow = projectCommandsFor(input, threadId);
+    const existingWorktreePath =
+      input.workspaceStrategy.type === "existing_worktree"
+        ? input.workspaceStrategy.worktreePath
+        : null;
+    const projectCommandsNow = Effect.suspend(() =>
+      projectCommandsFor(input, threadId, createdWorktreePath ?? existingWorktreePath),
+    );
     yield* Effect.gen(function* () {
       const initialMessage = input.initialMessage;
       const generateBranchNameFor = Effect.fn("ThreadLaunchService.generateBranchNameFor")(

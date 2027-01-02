@@ -5,7 +5,7 @@ import type { DesktopUpdatesBridge } from "./desktopUpdate.ts";
 import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
 
 import { SnapShotSource } from "./chatAttachment.ts";
-import { EnvironmentId, PortSchema, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, PortSchema, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 import type {
   BrowserImportResult,
@@ -764,12 +764,26 @@ export const DesktopPreviewNavigateInputSchema = Schema.Struct({
   url: Schema.String,
 });
 
+export const DesktopPreviewContainerInputSchema = Schema.Struct({
+  threadId: ThreadId,
+  /** The container preview hostname (`<slug>.localhost`), the only local host this partition may dial. */
+  host: TrimmedNonEmptyString,
+});
+export type DesktopPreviewContainerInput = typeof DesktopPreviewContainerInputSchema.Type;
+
+export const DesktopPreviewCloseContainerInputSchema = Schema.Struct({
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+});
+
 export const DesktopPreviewConfigInputSchema = Schema.Struct({
   environmentId: EnvironmentId,
   /** Main must derive the partition to ensure its session has UA rewrites and permission handlers. */
   profileId: Schema.optional(BrowserProfileId),
   /** Carry the partition's loopback traffic to the environment instead of this machine. */
   tunnelLoopback: Schema.optional(Schema.Boolean),
+  /** Confines the partition to one container thread (both same-machine and remote/Mesh previews). */
+  container: Schema.optional(DesktopPreviewContainerInputSchema),
 });
 
 export interface DesktopPreviewTunnelAccessRequest {
@@ -1168,7 +1182,10 @@ export interface DesktopPreviewBridge {
     environmentId: EnvironmentId,
     profileId?: string,
     tunnelLoopback?: boolean,
+    container?: DesktopPreviewContainerInput,
   ) => Promise<DesktopPreviewWebviewConfig>;
+  /** Ends a container preview partition's SOCKS listener and closes its connections. */
+  closeContainerPreview?: (environmentId: EnvironmentId, threadId: ThreadId) => Promise<void>;
   /** Main asks for an environment's tunnel URL once per connection a tunnelled page opens. */
   onTunnelAccessRequest: (
     listener: (request: DesktopPreviewTunnelAccessRequest) => void,

@@ -19,6 +19,7 @@ import { claudeFailureReason } from "./claudeFailureReason.ts";
 import { ContainerConfinementError } from "@noli/contracts/containers";
 import * as ConfinedWorkspaces from "../../containers/ConfinedWorkspaces.ts";
 import * as ContainerClaudeLaunch from "../../containers/ContainerClaudeLaunch.ts";
+import * as ContainerExit from "../../containers/ContainerExit.ts";
 import * as ContainerFiles from "../../containers/ContainerFiles.ts";
 import { isInsideConfinedWorktree } from "../../containers/ContainerSpawnGuard.ts";
 import * as ContainerStore from "../../containers/ContainerStore.ts";
@@ -3153,6 +3154,9 @@ export const makeClaudeQueryRunner = (
             }),
           ),
         ),
+        ...(preparedContainer?.generation === undefined
+          ? {}
+          : { containerGeneration: preparedContainer.generation }),
         exited: Effect.promise(() => processExit ?? Promise.resolve()),
       } satisfies ClaudeAgentSdkQuerySession;
     });
@@ -7650,6 +7654,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const confinedWorkspaces = yield* Effect.serviceOption(ConfinedWorkspaces.ConfinedWorkspaces);
   const containerFiles = yield* Effect.serviceOption(ContainerFiles.ContainerFiles);
   const adapterContainerTarget = yield* Effect.serviceOption(ContainerTarget.ContainerTarget);
+  const adapterContainerExits = yield* Effect.serviceOption(ContainerExit.ContainerExit);
   const resolveAdapterContainerOwner = Effect.fnUntraced(function* (
     threadId: ThreadId,
     cwd?: string | null,
@@ -12627,6 +12632,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             readonly accountResetAt?: string | null | undefined;
           };
           readonly promptDropped?: boolean;
+          readonly containerGeneration?: number | undefined;
         }) {
           // A turn stopped by the retry budget settles as failed with the retry's error.
           const retryBudgetFailure = requested.context.retryBudgetFailure;
@@ -12634,34 +12640,69 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             requested.status === "interrupted" && retryBudgetFailure !== undefined
               ? { ...requested, status: "failed" as const, failure: retryBudgetFailure }
               : requested;
+          let containerExitReason: ContainerExit.ContainerExitReason | null = null;
+          if (ended.status === "failed") {
+            const owner = yield* resolveAdapterContainerOwner(ended.context.input.threadId);
+            if (owner.kind !== "host") {
+              const generation =
+                requested.containerGeneration ??
+                (yield* Ref.get(queryContext))?.query.containerGeneration;
+              containerExitReason = Option.isSome(adapterContainerExits)
+                ? yield* adapterContainerExits.value.classify({
+                    threadId:
+                      owner.kind === "container"
+                        ? owner.ownerThreadId
+                        : ended.context.input.threadId,
+                    ...(generation === undefined ? {} : { generation }),
+                    text: ended.failure?.message,
+                  })
+                : (ContainerExit.containerFailureInText(ended.failure?.message) ?? null);
+            }
+          }
           // A spent account answers nothing, so a turn with a reply met a limit of its own.
           const limitResetAt =
+            containerExitReason === null &&
             ended.status === "failed" &&
             ended.failure?.class === "usage_limit" &&
             ended.context.rootModels.size === 0
               ? (ended.failure.resetAt ?? undefined)
               : undefined;
-          const left = yield* signIn.metLeftLimit({
-            resetAt: limitResetAt,
-            wakeSentAt: ended.context.requestsBeganAt,
-          });
+          const left =
+            containerExitReason !== null
+              ? null
+              : yield* signIn.metLeftLimit({
+                  resetAt: limitResetAt,
+                  wakeSentAt: ended.context.requestsBeganAt,
+                });
           const { failure: _failure, modelCooldown: _modelCooldown, ...unfailed } = ended;
           const input =
-            left === "sent_before"
-              ? // Its notice is in Claude's transcript, and it says nothing about this account.
-                { ...unfailed, status: "completed" as const }
-              : left === "push_ignored"
-                ? {
-                    ...unfailed,
-                    status: "failed" as const,
-                    failure: makeProviderFailure({
-                      cause: undefined,
-                      class: "provider_error",
-                      reason: "auth",
-                      message: "Claude kept using the previous account.",
-                    }),
-                  }
-                : ended;
+            containerExitReason !== null
+              ? {
+                  ...unfailed,
+                  status: "failed" as const,
+                  failure: makeProviderFailure({
+                    class: "provider_error",
+                    reason: "other",
+                    code: ended.failure?.code ?? null,
+                    message: ContainerExit.containerExitMessage(containerExitReason),
+                    retryable: false,
+                  }),
+                }
+              : left === "sent_before"
+                ? // Its notice is in Claude's transcript, and it says nothing about this account.
+                  { ...unfailed, status: "completed" as const }
+                : left === "push_ignored"
+                  ? {
+                      ...unfailed,
+                      status: "failed" as const,
+                      failure: makeProviderFailure({
+                        cause: undefined,
+                        class: "provider_error",
+                        reason: "auth",
+                        message: "Claude kept using the previous account.",
+                      }),
+                    }
+                  : ended;
           input.context.steersClosed = true;
           yield* signIn.turnEnded({
             beganAt: input.context.requestsBeganAt ?? input.context.startedAt,
@@ -13271,6 +13312,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               context,
               status: interrupted ? "interrupted" : "failed",
               completedAt: yield* DateTime.now,
+              ...(closedQuery.query.containerGeneration === undefined
+                ? {}
+                : { containerGeneration: closedQuery.query.containerGeneration }),
               ...(claudeQueryLeftNoSession(closedQuery) ? { promptDropped: true as const } : {}),
               ...(interrupted
                 ? {}
