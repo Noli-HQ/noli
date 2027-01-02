@@ -152,6 +152,30 @@ describe("ServerBrowserContexts", () => {
     for (const context of browser.created) expect(context.close).toHaveBeenCalled();
   });
 
+  it("keeps a container's pages behind their own proxy until the container closes", async () => {
+    const browser = makeBrowser();
+    launches.launch.mockResolvedValue(browser as unknown as Browser);
+    const contexts = new ServerBrowserContexts(options());
+    const target = (threadId: string) => ({ threadId, isOwnOrigin: () => false });
+    const first = await contexts.containerContextFor(target("thread-1"));
+    expect(await contexts.containerContextFor(target("thread-1"))).toBe(first);
+    await contexts.containerContextFor(target("thread-2"));
+    const servers = browser.newContext.mock.calls.map(
+      ([given]: ReadonlyArray<Parameters<Browser["newContext"]>[0]>) => given?.proxy?.server,
+    );
+    expect(servers).toEqual([
+      expect.stringMatching(/^socks5:\/\/127\.0\.0\.1:\d+$/),
+      expect.stringMatching(/^socks5:\/\/127\.0\.0\.1:\d+$/),
+    ]);
+    expect(new Set(servers).size).toBe(2);
+    expect(launches.persistent).not.toHaveBeenCalled();
+
+    await contexts.closeContainer("thread-1");
+    expect(browser.created.map((context) => context.isClosed())).toEqual([true, false]);
+    expect(await contexts.containerContextFor(target("thread-1"))).not.toBe(first);
+    await contexts.close();
+  });
+
   it("keeps human profiles persistent without sharing their storage with agents", async () => {
     const human = makeContext();
     const browser = makeBrowser();

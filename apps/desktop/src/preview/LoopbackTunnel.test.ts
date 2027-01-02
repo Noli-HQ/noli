@@ -136,8 +136,13 @@ const makeTunnel = (
 
 /** Routes a stand-in session through the tunnel and returns its SOCKS listener port. */
 const routeThroughTunnel = (tunnelUrl: string | null, host?: HostLayer) =>
+  Effect.flatMap(makeTunnel(tunnelUrl, host), (tunnel) => routeSession(tunnel));
+
+const routeSession = (
+  tunnel: LoopbackTunnel.LoopbackTunnel["Service"],
+  container?: LoopbackTunnel.TunnelledContainer,
+) =>
   Effect.gen(function* () {
-    const tunnel = yield* makeTunnel(tunnelUrl, host);
     let proxyRules = "";
     const session = {
       setProxy: async (config: Electron.ProxyConfig) => {
@@ -150,6 +155,7 @@ const routeThroughTunnel = (tunnelUrl: string | null, host?: HostLayer) =>
       environmentId: "remote",
       session: session as unknown as Electron.Session,
       tunnelled: true,
+      container,
     });
     return Number(/socks5:\/\/127\.0\.0\.1:(\d+)/.exec(proxyRules)![1]);
   });
@@ -244,6 +250,48 @@ it.effect.each(["localhost"])(
       ]);
       expect(decoy.connections()).toBe(0);
     }),
+);
+
+it.effect("a container's partition reaches that container by its own name and nothing else", () =>
+  Effect.gen(function* () {
+    const decoy = yield* listenDecoy;
+    const endpoint = yield* listenEndpoint;
+    const endpointPort = addressPort(endpoint.server);
+    const tunnel = yield* makeTunnel(`ws://127.0.0.1:${endpointPort}/api/preview/tunnel`);
+    const container = { threadId: "thread:1", host: "0123456789abcdef01234567.localhost" };
+    const proxyPort = yield* routeSession(tunnel, container);
+    // Even on the environment's own port number, which an ordinary partition dials directly.
+    for (const port of [3000, endpointPort]) {
+      const { reply } = yield* socksConnect(proxyPort, container.host, port);
+      expect(reply[1]).toBe(0);
+    }
+    expect(endpoint.requests).toEqual([
+      "/api/preview/tunnel?port=3000&threadId=thread%3A1",
+      `/api/preview/tunnel?port=${endpointPort}&threadId=thread%3A1`,
+    ]);
+    for (const host of ["localhost", "127.0.0.1", "other.localhost"]) {
+      const { reply } = yield* socksConnect(proxyPort, host, addressPort(decoy.server));
+      expect(reply[1]).not.toBe(0);
+    }
+    expect(endpoint.requests).toHaveLength(2);
+    expect(decoy.connections()).toBe(0);
+
+    const ordinary = yield* routeSession(tunnel);
+    expect(ordinary).not.toBe(proxyPort);
+    yield* tunnel.closeContainer({ environmentId: "remote", threadId: container.threadId });
+    const refused = yield* Effect.promise(
+      () =>
+        new Promise<boolean>((resolve) => {
+          const socket = NodeNet.connect(proxyPort, "127.0.0.1", () => resolve(false));
+          socket.on("error", () => resolve(true));
+        }),
+    );
+    expect(refused).toBe(true);
+    expect((yield* socksConnect(ordinary, "localhost", 3000)).reply[1]).toBe(0);
+    // The thread's next container gets a listener again.
+    const reopened = yield* routeSession(tunnel, container);
+    expect((yield* socksConnect(reopened, container.host, 3000)).reply[1]).toBe(0);
+  }),
 );
 
 it.effect.each([

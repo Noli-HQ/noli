@@ -8,6 +8,7 @@ import * as NodePath from "node:path";
 import type { Browser, BrowserContext, BrowserType, CDPSession, Page } from "playwright-core";
 
 import { rawAsset } from "../rawAsset.ts";
+import { openContainerBrowserProxy } from "./ContainerBrowserProxy.ts";
 import { sandboxDisabled } from "./PreviewBrowserHost.ts";
 
 // Playwright needs its files on disk. createRequire also resolves it from a Node SEA executable.
@@ -140,6 +141,8 @@ export const presentAsChrome = async (
 };
 
 const previewPermissions = new WeakMap<BrowserContext, Promise<void>>();
+/** Pages of these are a container's, which may not reach this machine's own servers. */
+const containerContexts = new WeakSet<BrowserContext>();
 
 /**
  * Chromium drops a context's overrides when the session that set them detaches, and a later grant
@@ -183,7 +186,9 @@ const setPreviewPermissions = async (context: BrowserContext, page: Page) => {
     if (closed) throw new Error("The preview context closed.");
     await created.send("Browser.grantPermissions", {
       ...(browserContextId ? { browserContextId } : {}),
-      permissions: ["clipboardSanitizedWrite", "loopbackNetwork"],
+      permissions: containerContexts.has(context)
+        ? ["clipboardSanitizedWrite"]
+        : ["clipboardSanitizedWrite", "loopbackNetwork"],
     });
   } catch (cause) {
     await created.detach().catch(Function.constVoid);
@@ -230,6 +235,19 @@ export const pagePainting = async (page: Page) => {
     }, Function.constVoid);
   };
 };
+
+/** The thread whose container serves the page, and which local addresses are its own previews. */
+export interface ContainerBrowserTarget {
+  readonly threadId: string;
+  readonly isOwnOrigin: (host: string, port: number) => boolean;
+}
+
+const contextKey = (profileId: string, isolationKey?: string) =>
+  JSON.stringify([profileId, isolationKey ?? null]);
+// An array of another length than a profile's key, so no profile or tab name can equal one.
+const containerKey = (threadId: string) => JSON.stringify(["container", "thread", threadId]);
+
+const CONTEXT_OPTIONS = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
 
 export class ServerBrowserContexts {
   private readonly options: Options;
@@ -339,15 +357,52 @@ export class ServerBrowserContexts {
   }
 
   contextFor(profileId: string, isolationKey?: string): Promise<BrowserContext> {
+    return this.openContext(contextKey(profileId, isolationKey), () =>
+      this.createContext(profileId, isolationKey),
+    );
+  }
+
+  /**
+   * One context for a thread's container, apart from every profile: it holds none of the user's
+   * sign-ins, and reaches this machine only at the thread's own previews.
+   */
+  containerContextFor(target: ContainerBrowserTarget): Promise<BrowserContext> {
+    return this.openContext(containerKey(target.threadId), async () => {
+      const proxy = await openContainerBrowserProxy(target.isOwnOrigin);
+      try {
+        const context = await this.sharedContext({
+          ...CONTEXT_OPTIONS,
+          proxy: { server: proxy.server },
+        });
+        containerContexts.add(context);
+        context.on("close", () => void proxy.close());
+        return context;
+      } catch (cause) {
+        await proxy.close();
+        throw cause;
+      }
+    });
+  }
+
+  /** Closes the pages of a thread whose container stopped, was rebuilt or is gone. */
+  async closeContainer(threadId: string) {
+    const key = containerKey(threadId);
+    const pending = this.contexts.get(key);
+    if (!pending) return;
+    this.contexts.delete(key);
+    const context = await pending.catch(() => undefined);
+    await context?.close().catch(Function.constVoid);
+  }
+
+  private openContext(key: string, create: () => Promise<BrowserContext>): Promise<BrowserContext> {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
-    const key = JSON.stringify([profileId, isolationKey ?? null]);
     const cached = this.contexts.get(key);
     if (cached) return cached;
     const cleared = this.clearing.get(key)?.catch(Function.constVoid) ?? Promise.resolve();
     const pending = cleared
       .then(() => {
         if (this.closing) throw new Error("The preview browser is closed.");
-        return this.createContext(profileId, isolationKey);
+        return create();
       })
       .then(async (context) => {
         context.on("close", () => {
@@ -370,9 +425,8 @@ export class ServerBrowserContexts {
   }
 
   private async createContext(profileId: string, isolationKey?: string) {
-    const contextOptions = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
     if (isolationKey !== undefined || profileId === INCOGNITO_BROWSER_PROFILE_ID) {
-      return this.sharedContext(contextOptions);
+      return this.sharedContext(CONTEXT_OPTIONS);
     }
     const directory = this.profileDirectory(profileId);
     await this.fs().mkdir(directory, { recursive: true });
@@ -381,7 +435,7 @@ export class ServerBrowserContexts {
     const context = await this.launch(executable, (executablePath) =>
       chromium.launchPersistentContext(directory, {
         ...options,
-        ...contextOptions,
+        ...CONTEXT_OPTIONS,
         executablePath,
       }),
     );
@@ -424,7 +478,7 @@ export class ServerBrowserContexts {
 
   async clearProfile(profileId: string) {
     if (profileId === INCOGNITO_BROWSER_PROFILE_ID) return;
-    const key = JSON.stringify([profileId, null]);
+    const key = contextKey(profileId);
     const existing = this.clearing.get(key);
     if (existing) return existing;
     const clearing = (async () => {
