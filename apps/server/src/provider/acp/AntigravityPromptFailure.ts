@@ -5,23 +5,47 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AcpProcessExitedError, AcpRequestError } from "effect-acp/errors";
 
+import {
+  asAntigravityInspectionError,
+  type ConfinedAntigravityProfileAccess,
+} from "./AntigravityProfileAccess.ts";
+
 const isStorageFullExit = Schema.is(
   Schema.TaggedStruct("AcpProcessExitedError", {
     cause: Schema.Struct({ reason: Schema.Literal("storageFull") }),
   }),
 );
 
+const LOG_TAIL_BYTES = 256 * 1024;
+
+const readLogTail = Effect.fnUntraced(function* (
+  logFile: string,
+  profile: ConfinedAntigravityProfileAccess | undefined,
+) {
+  if (profile !== undefined) {
+    const name = logFile.slice(logFile.lastIndexOf("/") + 1);
+    const tail = yield* Effect.tryPromise({
+      try: () => profile.tail(["antigravity-acp", "log", name], LOG_TAIL_BYTES),
+      catch: asAntigravityInspectionError,
+    });
+    return tail?.bytes;
+  }
+  const fs = yield* FileSystem.FileSystem;
+  const file = yield* fs.open(logFile);
+  const size = Number((yield* file.stat).size);
+  const bytes = yield* file.readAlloc(LOG_TAIL_BYTES, {
+    position: BigInt(Math.max(0, size - LOG_TAIL_BYTES)),
+  });
+  return Option.getOrUndefined(bytes);
+});
+
 // agy redirects diagnostics to its per-process log. A Go stack dump can follow the abort, and
 // when the log shares the full disk, writes stop before the abort is recorded.
 const diskFullBeforeExit = Effect.fnUntraced(
-  function* (logFile: string) {
-    const fs = yield* FileSystem.FileSystem;
-    const file = yield* fs.open(logFile);
-    const size = Number((yield* file.stat).size);
-    const limit = 256 * 1024;
-    const bytes = yield* file.readAlloc(limit, { position: BigInt(Math.max(0, size - limit)) });
-    if (Option.isNone(bytes)) return false;
-    const log = new TextDecoder().decode(bytes.value);
+  function* (logFile: string, profile: ConfinedAntigravityProfileAccess | undefined) {
+    const bytes = yield* readLogTail(logFile, profile);
+    if (bytes === undefined) return false;
+    const log = new TextDecoder().decode(bytes);
     const abort = log.lastIndexOf("\nSIGABRT: abort");
     const end = abort >= 0 ? abort : log.length;
     return /^[EW]\d{4} .*\.go:\d+\] .*: (?:no space left on device|database or disk is full)$/mu.test(
@@ -35,8 +59,12 @@ const diskFullBeforeExit = Effect.fnUntraced(
 export const diagnoseAntigravityExit = Effect.fnUntraced(function* (
   error: AcpProcessExitedError,
   logFile: string | undefined,
+  /** Set when `logFile` is a path inside a container. */
+  profile?: ConfinedAntigravityProfileAccess,
 ) {
-  if (error.code !== 2 || !logFile || !(yield* diskFullBeforeExit(logFile))) return yield* error;
+  if (error.code !== 2 || !logFile || !(yield* diskFullBeforeExit(logFile, profile))) {
+    return yield* error;
+  }
   return yield* new AcpProcessExitedError({
     ...error,
     cause: { reason: "storageFull", cause: error.cause },

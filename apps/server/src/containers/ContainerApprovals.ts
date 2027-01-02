@@ -17,7 +17,10 @@ import {
   type ContainerApprovalDetail,
   type ContainerGrantMode,
 } from "@noli/contracts/containers";
-import { resolveEffectiveContainerPolicy } from "@noli/shared/containerPolicy";
+import {
+  CONTAINER_DEFAULT_GATEWAY_HOSTS,
+  resolveEffectiveContainerPolicy,
+} from "@noli/shared/containerPolicy";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2ExecutionNode,
@@ -67,9 +70,7 @@ export const CONTAINER_APPROVAL_DECLINE_COOLDOWN_MS = 10 * 60 * 1000;
 export const CONTAINER_APPROVAL_MAX_PENDING_PER_THREAD = 3;
 
 const GATEWAY_ONLY_PROVIDER_HOSTS: ReadonlySet<string> = new Set([
-  "api.anthropic.com",
-  "api.openai.com",
-  "chatgpt.com",
+  ...CONTAINER_DEFAULT_GATEWAY_HOSTS,
   "generativelanguage.googleapis.com",
 ]);
 

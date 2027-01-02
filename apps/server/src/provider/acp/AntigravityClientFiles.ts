@@ -5,6 +5,8 @@ import type * as Path from "effect/Path";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import type { ConfinedAntigravityProfileAccess } from "./AntigravityProfileAccess.ts";
+
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
 function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean {
@@ -97,27 +99,66 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
           EffectAcpErrors.AcpRequestError.internalError(`Could not read '${input.request.path}'.`),
         ),
       );
-    const text = yield* Effect.try({
-      try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      catch: () =>
-        EffectAcpErrors.AcpRequestError.invalidParams(
-          `File '${input.request.path}' is not a UTF-8 text file.`,
-        ),
-    });
-    if (text.includes("\0")) {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `File '${input.request.path}' contains binary data.`,
-      );
-    }
-    const line = input.request.line ?? undefined;
-    const limit = input.request.limit ?? undefined;
-    if (line === undefined && limit === undefined) {
-      return { content: text };
-    }
-    // ACP lines are 1-indexed. `limit` is a line count.
-    const lines = text.split("\n");
-    const start = Math.max(0, (line ?? 1) - 1);
-    const end = limit === undefined ? lines.length : Math.min(lines.length, start + limit);
-    return { content: lines.slice(start, end).join("\n") };
+    return yield* clientTextResponse(input.request, bytes);
   },
 );
+
+/** The part of the file the agent asked for, or a refusal when it is not text. */
+const clientTextResponse = Effect.fn("AntigravityClientFiles.clientTextResponse")(function* (
+  request: EffectAcpSchema.ReadTextFileRequest,
+  bytes: Uint8Array,
+) {
+  const text = yield* Effect.try({
+    try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    catch: () =>
+      EffectAcpErrors.AcpRequestError.invalidParams(
+        `File '${request.path}' is not a UTF-8 text file.`,
+      ),
+  });
+  if (text.includes("\0")) {
+    return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+      `File '${request.path}' contains binary data.`,
+    );
+  }
+  const line = request.line ?? undefined;
+  const limit = request.limit ?? undefined;
+  if (line === undefined && limit === undefined) {
+    return { content: text };
+  }
+  // ACP lines are 1-indexed. `limit` is a line count.
+  const lines = text.split("\n");
+  const start = Math.max(0, (line ?? 1) - 1);
+  const end = limit === undefined ? lines.length : Math.min(lines.length, start + limit);
+  return { content: lines.slice(start, end).join("\n") };
+});
+
+/** The same answers for a container thread, whose files only its bridge can read. */
+export const readAntigravityConfinedClientTextFile = Effect.fn(
+  "AntigravityClientFiles.readConfinedTextFile",
+)(function* (input: {
+  readonly profile: ConfinedAntigravityProfileAccess;
+  readonly request: EffectAcpSchema.ReadTextFileRequest;
+}): Effect.fn.Return<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError> {
+  const { request } = input;
+  const file = yield* Effect.tryPromise({
+    try: () => input.profile.readClientFile(request.path, CLIENT_FILE_MAX_BYTES),
+    catch: () => EffectAcpErrors.AcpRequestError.internalError(`Could not read '${request.path}'.`),
+  });
+  switch (file._tag) {
+    case "file":
+      return yield* clientTextResponse(request, file.bytes);
+    case "outside":
+      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+        `Path '${request.path}' is outside the session workspace.`,
+      );
+    case "missing":
+      return yield* EffectAcpErrors.AcpRequestError.resourceNotFound(
+        `File '${request.path}' not found.`,
+      );
+    case "unreadable":
+    case "too_large":
+      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+        `File '${request.path}' is not a readable text file under ${CLIENT_FILE_MAX_BYTES} bytes.`,
+      );
+  }
+});

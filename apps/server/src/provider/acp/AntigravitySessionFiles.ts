@@ -1,4 +1,5 @@
-import * as NodeSqlite from "node:sqlite";
+// oxlint-disable effecttsgo/node-builtin-import -- container paths are POSIX, whatever Effect's Path is here.
+import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
@@ -7,7 +8,13 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { protoFields } from "./AntigravityConfig.ts";
-import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+import {
+  antigravityProfileAccess,
+  asAntigravityInspectionError,
+  type AntigravityProfileAccess,
+  type AntigravityProfileSource,
+  sessionDatabaseSegments,
+} from "./AntigravityProfileAccess.ts";
 
 const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 const decodeSessionMetadata = Schema.decodeEffect(
@@ -19,7 +26,7 @@ const TRAJECTORY_WORKSPACES = 1;
 const WORKSPACE_URI = 1;
 const TRAJECTORY_SESSION_ID = 6;
 const TRAJECTORY_WORKSPACE_URIS = 7;
-const MAX_METADATA_BLOB_BYTES = 1024 * 1024;
+const MAX_SIDECAR_BYTES = 64 * 1024;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -54,38 +61,17 @@ function decodeTrajectoryOwnership(blob: Uint8Array):
 }
 
 async function readDatabaseWorkspacePaths(
-  profileDirectory: string,
+  profile: AntigravityProfileAccess,
   sessionId: string,
 ): Promise<ReadonlyArray<string> | undefined> {
-  const profileRoot = await antigravityProfileRoot(profileDirectory);
-  if (profileRoot === undefined) return undefined;
-  const databasePath = (
-    await antigravityManagedPath(
-      profileRoot,
-      ["antigravity-acp", "conversations", `${sessionId}.db`],
-      "file",
-    )
-  )?.path;
-  if (databasePath === undefined) return undefined;
-
-  let database: NodeSqlite.DatabaseSync | undefined;
   try {
-    database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-    database.exec("PRAGMA busy_timeout = 100");
-    const rows = database
-      .prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ? LIMIT 2")
-      .all(MAX_METADATA_BLOB_BYTES);
-    if (rows.length !== 1) return undefined;
-    const row = rows[0];
-    if (
-      row === null ||
-      typeof row !== "object" ||
-      !("data" in row) ||
-      !(row.data instanceof Uint8Array)
-    ) {
+    if ((await profile.root()) === undefined) return undefined;
+    if ((await profile.entry(sessionDatabaseSegments(sessionId), "file")) === undefined) {
       return undefined;
     }
-    const metadata = decodeTrajectoryOwnership(row.data);
+    const [blob, ...others] = await profile.inspect.trajectoryMetadata(sessionId);
+    if (blob === undefined || others.length > 0) return undefined;
+    const metadata = decodeTrajectoryOwnership(blob);
     if (
       metadata === undefined ||
       metadata.workspaceUris.length === 0 ||
@@ -93,11 +79,12 @@ async function readDatabaseWorkspacePaths(
     ) {
       return undefined;
     }
-    return metadata.workspaceUris.map((uri) => NodeURL.fileURLToPath(uri));
+    return metadata.workspaceUris.map((uri) =>
+      // A container's paths are POSIX whatever this machine runs.
+      NodeURL.fileURLToPath(uri, profile._tag === "confined" ? { windows: false } : undefined),
+    );
   } catch {
     return undefined;
-  } finally {
-    database?.close();
   }
 }
 
@@ -118,15 +105,36 @@ const pathKey = Effect.fnUntraced(function* (
  * session; `undefined` when it recorded none we can read.
  */
 const sessionWorkspaceMatches = Effect.fnUntraced(function* (input: {
-  readonly profileDirectory: string;
+  readonly profileDirectory: AntigravityProfileSource;
   readonly sessionId: string;
   readonly cwd: string;
   readonly some?: boolean;
 }) {
+  const profile = antigravityProfileAccess(input.profileDirectory);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  if (profile._tag === "confined") {
+    const conversations = ["antigravity-acp", "conversations"];
+    const name = `${input.sessionId}.meta`;
+    const sidecar = yield* Effect.tryPromise({
+      try: async () =>
+        (await profile.entry([...conversations, name], "file")) === undefined
+          ? undefined
+          : profile.readChild(conversations, name, MAX_SIDECAR_BYTES),
+      catch: asAntigravityInspectionError,
+    });
+    // Container paths mean nothing to this machine's disk, so only their spelling is evened out.
+    const cwd = NodePath.posix.resolve(input.cwd);
+    const isCwd = (workspace: string) => NodePath.posix.resolve(workspace) === cwd;
+    if (sidecar !== undefined) return isCwd((yield* decodeSessionMetadata(sidecar)).cwd);
+    const workspaces = yield* Effect.promise(() =>
+      readDatabaseWorkspacePaths(profile, input.sessionId),
+    );
+    if (workspaces === undefined || workspaces.length === 0) return undefined;
+    return input.some === true ? workspaces.some(isCwd) : workspaces.every(isCwd);
+  }
   const base = path.join(
-    input.profileDirectory,
+    profile.profileDirectory,
     "antigravity-acp",
     "conversations",
     input.sessionId,
@@ -139,7 +147,7 @@ const sessionWorkspaceMatches = Effect.fnUntraced(function* (input: {
   }
   // Antigravity CLI 1.5+ writes no `.meta` sidecar; workspace URIs live in the session DB.
   const workspacePaths = yield* Effect.promise(() =>
-    readDatabaseWorkspacePaths(input.profileDirectory, input.sessionId),
+    readDatabaseWorkspacePaths(profile, input.sessionId),
   );
   if (workspacePaths === undefined || workspacePaths.length === 0) return undefined;
   const cwdKey = yield* pathKey(fs, path, input.cwd);
@@ -155,7 +163,7 @@ const sessionWorkspaceMatches = Effect.fnUntraced(function* (input: {
  * session/resume, so a session recorded for another workspace cannot be resumed in `cwd`.
  */
 export const antigravitySessionBelongsToOtherWorkspace = (input: {
-  readonly profileDirectory: string;
+  readonly profileDirectory: AntigravityProfileSource;
   readonly sessionId: string;
   readonly cwd: string;
 }) =>
@@ -169,7 +177,7 @@ export const antigravitySessionBelongsToOtherWorkspace = (input: {
 /** Call after the process closes. The unique temporary cwd proves which session we own. */
 export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySessionFiles")(
   function* (input: {
-    readonly profileDirectory: string;
+    readonly profileDirectory: AntigravityProfileSource;
     readonly sessionId: string | undefined;
     readonly cwd: string;
   }) {
@@ -180,9 +188,17 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     if ((yield* sessionWorkspaceMatches({ ...input, sessionId })) !== true) {
       return;
     }
+    const profile = antigravityProfileAccess(input.profileDirectory);
+    if (profile._tag === "confined") {
+      yield* Effect.tryPromise({
+        try: () => profile.removeSession(sessionId),
+        catch: asAntigravityInspectionError,
+      });
+      return;
+    }
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const acpDirectory = path.join(input.profileDirectory, "antigravity-acp");
+    const acpDirectory = path.join(profile.profileDirectory, "antigravity-acp");
     const base = path.join(acpDirectory, "conversations", sessionId);
 
     for (const suffix of [".db", ".db-wal", ".db-shm", ".db-journal", ".meta"]) {

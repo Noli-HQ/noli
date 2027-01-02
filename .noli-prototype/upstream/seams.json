@@ -223,8 +223,8 @@
   },
   {
     "file": "apps/server/src/provider/Drivers/AntigravityDriver.ts",
-    "symbol": "judges, ForgeAgentReach",
-    "purpose": "Let the lazy text generation judge for Auto effort (off when omitted), and add the forge reach to its sessions"
+    "symbol": "judges, ForgeAgentReach, makeAntigravityAdapterWithContainers, ContainerAntigravityLaunch.ContainerAntigravityLaunch, ContainerTarget.ContainerTarget, ContainerSystemRuntime.ContainerSystemRuntime, startIsolatedAntigravityCodeLogin",
+    "purpose": "Let the lazy text generation judge for Auto effort (off when omitted), add the forge reach to its sessions, open container threads in their container before any host profile work, and sign in from a container when the machine isolates provider sign-ins"
   },
   {
     "file": "apps/server/src/provider/Drivers/ClaudeDriver.ts",
@@ -735,5 +735,45 @@
     "file": "apps/server/src/git/GitManager.ts",
     "symbol": "isContainerWorkspaceRef",
     "purpose": "Short-circuit host realPath checks in worktreeOfBranch when cwd is a container workspace ref"
+  },
+  {
+    "file": "apps/server/src/orchestration-v2/Adapters/AntigravityAdapter.ts",
+    "symbol": "confined?.profile ?? options.profileDirectory, diagnoseAntigravityExit, confined.hostPathOf, readAntigravityConfinedClientTextFile",
+    "purpose": "Read a container session's profile, logs, attachments and client files only through its thread's bridge"
+  },
+  {
+    "file": "apps/server/src/provider/acp/AntigravityTurnOutcome.ts",
+    "symbol": "antigravityProfileAccess, OUTCOME_UNKNOWN, profile.inspect.stepsAfter",
+    "purpose": "Read the turn's outcome through the profile access, and fail a container turn whose session log cannot be read"
+  },
+  {
+    "file": "apps/server/src/provider/acp/AntigravityChildWork.ts",
+    "symbol": "antigravityProfileAccess, profile.inspect, profile.names",
+    "purpose": "Read subagent records and transcripts through the profile access"
+  },
+  {
+    "file": "apps/server/src/provider/acp/AntigravitySessionFiles.ts",
+    "symbol": "antigravityProfileAccess, profile.removeSession",
+    "purpose": "Match and remove a container session's files inside its container"
+  },
+  {
+    "file": "apps/server/src/provider/acp/AntigravityPromptFailure.ts",
+    "symbol": "ConfinedAntigravityProfileAccess, profile.tail",
+    "purpose": "Find a full disk in a container session's log"
+  },
+  {
+    "file": "apps/server/src/provider/acp/AntigravityAcpSupport.ts",
+    "symbol": "antigravityProfileAccess, profile.withLanguageServer, hostPathOf",
+    "purpose": "Read a container profile's MCP servers and dial its language server on the container's loopback, and inline attachments by their staged path"
+  },
+  {
+    "file": "apps/server/src/provider/acp/AntigravityClientFiles.ts",
+    "symbol": "readAntigravityConfinedClientTextFile, profile.readClientFile",
+    "purpose": "Serve a container session's file reads from its workspace and staged attachments only"
+  },
+  {
+    "file": "apps/server/src/provider/ProviderInstanceRegistry.ts",
+    "symbol": "antigravityContainerQualified",
+    "purpose": "Report Antigravity as supported in containers only on a Google sign-in with recorded gateway operations"
   }
 ]

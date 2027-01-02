@@ -44,7 +44,11 @@ import {
   readAntigravityPromptBackgroundActivity,
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
-import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import {
+  readAntigravityClientTextFile,
+  readAntigravityConfinedClientTextFile,
+} from "../../provider/acp/AntigravityClientFiles.ts";
+import type { ConfinedAntigravityProfileAccess } from "../../provider/acp/AntigravityProfileAccess.ts";
 import { antigravitySessionBelongsToOtherWorkspace } from "../../provider/acp/AntigravitySessionFiles.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
@@ -154,6 +158,12 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Set for a session in a container, whose GEMINI_HOME only its bridge can read. */
+  readonly confined?: {
+    readonly profile: ConfinedAntigravityProfileAccess;
+    /** This machine's copy of an attachment staged for the container. */
+    readonly hostPathOf: (containerPath: string) => string;
+  };
   /** Whether the group that meters a model is spent; tells a spent quota from a refused prompt. */
   readonly quotaSpent?: (model: string | undefined) => Effect.Effect<boolean | undefined>;
 }
@@ -198,7 +208,8 @@ interface AntigravityFlavorServices {
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
-  const { profileDirectory } = options;
+  const { confined } = options;
+  const profileDirectory = confined?.profile ?? options.profileDirectory;
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -210,12 +221,14 @@ export function makeAntigravityAcpAdapterFlavor(
       const profileMcpLogFile =
         profileDirectory === undefined
           ? undefined
-          : options.path.join(
-              profileDirectory,
-              "antigravity-acp",
-              "log",
-              `acp-server-noli-${yield* options.random.uuidV4()}.log`,
-            );
+          : typeof profileDirectory === "string"
+            ? options.path.join(
+                profileDirectory,
+                "antigravity-acp",
+                "log",
+                `acp-server-noli-${yield* options.random.uuidV4()}.log`,
+              )
+            : `${profileDirectory.binding.geminiHome}/antigravity-acp/log/acp-server-noli-${yield* options.random.uuidV4()}.log`;
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const runtime = yield* options
@@ -234,7 +247,7 @@ export function makeAntigravityAcpAdapterFlavor(
         runtime.prompt(...args).pipe(
           Effect.catchTags({
             AcpProcessExitedError: (error) =>
-              diagnoseAntigravityExit(error, profileMcpLogFile).pipe(
+              diagnoseAntigravityExit(error, profileMcpLogFile, confined?.profile).pipe(
                 Effect.provideService(FileSystem.FileSystem, options.fileSystem),
               ),
           }),
@@ -422,6 +435,7 @@ export function makeAntigravityAcpAdapterFlavor(
         attachments,
         resolveAttachmentPath,
         promptCapabilities,
+        ...(confined === undefined ? {} : { hostPathOf: confined.hostPathOf }),
       }).pipe(
         Effect.map((blocks) => (text.trim() ? blocks.slice(1) : blocks)),
         Effect.provideService(FileSystem.FileSystem, options.fileSystem),
@@ -475,13 +489,15 @@ export function makeAntigravityAcpAdapterFlavor(
     runtimeModeForSessionMode: antigravityRuntimeModeForSessionMode,
     clientFileSystem: {
       readTextFile: (request, cwd, extraRoots) =>
-        readAntigravityClientTextFile({
-          fileSystem: options.fileSystem,
-          path: options.path,
-          cwd,
-          allowedRoots: antigravityClientFileRoots(cwd, extraRoots),
-          request,
-        }),
+        confined === undefined
+          ? readAntigravityClientTextFile({
+              fileSystem: options.fileSystem,
+              path: options.path,
+              cwd,
+              allowedRoots: antigravityClientFileRoots(cwd, extraRoots),
+              request,
+            })
+          : readAntigravityConfinedClientTextFile({ profile: confined.profile, request }),
     },
     permissionDisposition: antigravityPermissionDisposition,
     approvalOptions: antigravityApprovalOptions,

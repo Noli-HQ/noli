@@ -33,6 +33,7 @@ import * as Stream from "effect/Stream";
 
 import * as SecretResolver from "@noli/secret-provider-core/server/SecretResolver";
 
+import { antigravityContainerQualified } from "../containers/providerContainerSupport.ts";
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@noli/provider-core/server/driver";
@@ -130,6 +131,7 @@ const withLivePresentation = (
     const containerSupport = evaluateProviderContainerSupport(created.driver, {
       chatGpt: snapshot.auth.type === "chatgpt",
       openCodeEndpointSupported,
+      antigravityQualified: antigravityContainerQualified(snapshot.auth.type),
     });
     const next: { -readonly [K in keyof S]: S[K] } = {
       ...snapshot,

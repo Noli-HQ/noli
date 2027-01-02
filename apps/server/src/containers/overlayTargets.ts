@@ -1,10 +1,10 @@
-export type OverlayHarness = "claude" | "codex" | "opencode";
+export type OverlayHarness = "claude" | "codex" | "opencode" | "antigravity";
 export type OverlayTargetKind = "file" | "directory";
 
 export interface ContainerOverlayTarget {
   readonly harness: OverlayHarness;
   readonly relativePath: string;
-  /** Path inside the thread container (under `.claude`, `.codex`, or `/noli/opencode-config/opencode`). */
+  /** Path inside the thread container (under `.claude`, `.codex`, `/noli/opencode-config/opencode`, or `/noli/antigravity-home`). */
   readonly containerPath: string;
   /** Relative path inside a published immutable overlay snapshot directory. */
   readonly snapshotRelativePath: string;
@@ -18,6 +18,10 @@ export const CONTAINER_CODEX_MOUNT_ROOT = "/noli/home/.codex";
 /** Read-only rootfs parent for `XDG_CONFIG_HOME` so `$NOLI_UID` cannot rename the parent of `opencode_volume`. */
 export const CONTAINER_OPENCODE_CONFIG_HOME = "/noli/opencode-config";
 export const CONTAINER_OPENCODE_MOUNT_ROOT = `${CONTAINER_OPENCODE_CONFIG_HOME}/opencode`;
+/** Antigravity's `GEMINI_HOME`: `antigravity_volume`, mounted under the read-only rootfs. */
+export const CONTAINER_ANTIGRAVITY_MOUNT_ROOT = "/noli/antigravity-home";
+/** The bridge's file root for the profile, which the container must be attached with. */
+export const CONTAINER_ANTIGRAVITY_FS_ROOT = "antigravity";
 export const CONTAINER_TMP_DIR = "/noli/home/.noli-tmp";
 export const CONTAINER_INPUTS_DIR = "/noli/inputs";
 
@@ -32,7 +36,9 @@ const target = (
       ? CONTAINER_CLAUDE_MOUNT_ROOT
       : harness === "codex"
         ? CONTAINER_CODEX_MOUNT_ROOT
-        : CONTAINER_OPENCODE_MOUNT_ROOT;
+        : harness === "opencode"
+          ? CONTAINER_OPENCODE_MOUNT_ROOT
+          : CONTAINER_ANTIGRAVITY_MOUNT_ROOT;
   return {
     harness,
     relativePath,
@@ -85,6 +91,53 @@ export const CONTAINER_OVERLAY_TARGETS: ReadonlyArray<ContainerOverlayTarget> = 
   target("opencode", "agents", "directory"),
   target("opencode", "tools", "directory"),
 ];
+
+/**
+ * Kept apart from `CONTAINER_OVERLAY_TARGETS`, whose every entry is mounted into every thread: these
+ * belong to `antigravity_volume` and mean nothing in a container without it. `config` is mounted
+ * whole, so its MCP servers, hooks, instructions, plugins and skills cannot be renamed away.
+ */
+export const CONTAINER_ANTIGRAVITY_OVERLAY_TARGETS: ReadonlyArray<ContainerOverlayTarget> = [
+  target("antigravity", "config", "directory"),
+  target("antigravity", "antigravity-acp/settings.json", "file"),
+  target("antigravity", "antigravity-acp/antigravity-oauth-token", "file", true),
+  target("antigravity", "antigravity-cli/skills", "directory"),
+];
+
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+/**
+ * Root's init of `antigravity_volume`, mounted at `volumeRoot`, before every container create. The
+ * agent owns the folders it writes, but not their parent: it could otherwise rename
+ * `antigravity-acp` and put settings of its own where the overlays were.
+ */
+export function antigravityVolumeInitLines(volumeRoot: string): ReadonlyArray<string> {
+  const lines: Array<string> = [];
+  const directory = (relativePath: string) => {
+    const path = shellQuote(`${volumeRoot}/${relativePath}`);
+    lines.push(
+      `if [ -L ${path} ] || { [ -e ${path} ] && [ ! -d ${path} ]; }; then rm -rf -- ${path}; fi`,
+      `mkdir -p -- ${path}`,
+      `chown -h "$NOLI_UID:$NOLI_GID" ${path}`,
+    );
+  };
+  for (const name of ["antigravity-acp", "antigravity-cli"]) directory(name);
+  for (const { relativePath, kind } of CONTAINER_ANTIGRAVITY_OVERLAY_TARGETS) {
+    if (kind === "directory") {
+      directory(relativePath);
+      continue;
+    }
+    const path = shellQuote(`${volumeRoot}/${relativePath}`);
+    lines.push(
+      `if [ -L ${path} ] || { [ -e ${path} ] && [ ! -f ${path} ]; }; then rm -rf -- ${path}; fi`,
+      `if [ ! -e ${path} ]; then : > ${path}; fi`,
+      `chown -h "$NOLI_UID:$NOLI_GID" ${path}`,
+    );
+  }
+  const root = shellQuote(volumeRoot);
+  lines.push(`chown -h 0:0 ${root}`, `chmod 0755 ${root}`);
+  return lines;
+}
 
 export const CLAUDE_OVERLAY_TARGET_NAMES: ReadonlySet<string> = new Set(
   CONTAINER_OVERLAY_TARGETS.filter((entry) => entry.harness === "claude").map(

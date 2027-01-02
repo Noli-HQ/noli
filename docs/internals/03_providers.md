@@ -84,6 +84,16 @@ and permission claims match what the protocol can enforce.
   `continueAfterPolicyDenial` once after Noli's own denial, then fails the turn instead of letting
   it complete with no reply. Read-only sessions also stay out of agy's Auto mode, which runs some
   actions without asking.
+- **agy's exit status and `end_turn` do not say a turn worked.** It writes a provider's refusal as
+  chat text, so the session log decides. Read that log, and everything else in a profile, only
+  through [`AntigravityProfileAccess`](../../apps/server/src/provider/acp/AntigravityProfileAccess.ts):
+  in a container the agent owns those files, so the host must never open the database itself, nor
+  take a copy of the `.db` alone, which misses the write-ahead log. A container turn whose log cannot
+  be read fails; it never counts as finished.
+- **A container's Antigravity sign-in is a placeholder.** The gateway adds the real token to the
+  exact operations in [`cloudCodeManifest.ts`](../../apps/server/src/containers/cloudCodeManifest.ts).
+  Add a route only from a recorded run of the real client; while the list is empty, Antigravity
+  stays out of containers.
 
 ## Model manifest
 

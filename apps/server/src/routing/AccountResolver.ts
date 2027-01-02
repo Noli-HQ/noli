@@ -36,6 +36,7 @@ import { exhaustedUsageWindow, sameModelNames } from "@noli/shared/usageLimits";
 
 import * as AccountStore from "../accounts/AccountStore.ts";
 import {
+  antigravityContainerQualified,
   CHATGPT_UNSUPPORTED_REASON,
   driverServesTarget,
   type TurnTarget,
@@ -192,6 +193,16 @@ export const make = Effect.gen(function* () {
   ) =>
     (providerList.find((provider) => accountIdOfInstance(provider.instanceId) === account.id)?.auth
       .type ?? (account.kind === "codex" ? "chatgpt" : undefined)) === "chatgpt";
+  /** An Antigravity API key never qualifies; its kind says so before any probe does. */
+  const isAntigravityQualified = (
+    account: { readonly id: AccountId; readonly kind: AccountKind },
+    providerList: ReadonlyArray<ServerProvider>,
+  ) =>
+    account.kind === "antigravity" &&
+    antigravityContainerQualified(
+      providerList.find((provider) => accountIdOfInstance(provider.instanceId) === account.id)?.auth
+        .type ?? "oauth-personal",
+    );
   const routeAny = Effect.fn("AccountResolver.routeAny")(function* (
     driver: ProviderDriverKind,
     input: AccountResolveInput,
@@ -224,6 +235,7 @@ export const make = Effect.gen(function* () {
       accountDriverKind(account.kind) === driver &&
       !driverServesTarget(driver, input.target, {
         chatGpt: isChatGpt(account, providerList),
+        antigravityQualified: isAntigravityQualified(account, providerList),
         openCodeEndpointSupported: openCodeEndpointSupportedFor(
           account,
           current.containerPolicy,
@@ -341,7 +353,16 @@ export const make = Effect.gen(function* () {
       (account === undefined ? undefined : accountDriverKind(account.kind)) ??
       (yield* instances.getInstance(instanceId))?.driverKind ??
       anyAccountDriverOf(instanceId);
-    const chatGpt = account !== undefined && isChatGpt(account, yield* providers.getProviders);
+    const providerList = yield* providers.getProviders;
+    const chatGpt = account !== undefined && isChatGpt(account, providerList);
+    const antigravityQualified =
+      account === undefined
+        ? driver === "antigravity" &&
+          antigravityContainerQualified(
+            providerList.find((provider) => provider.instanceId === instanceId)?.auth.type ??
+              "oauth-personal",
+          )
+        : isAntigravityQualified(account, providerList);
     const currentSettings = yield* settings.getSettings.pipe(Effect.orDie);
     const openCodeEndpointSupported =
       account !== undefined && account.kind === "opencode-api-key"
@@ -356,7 +377,15 @@ export const make = Effect.gen(function* () {
             : classifyOpenCodeContainerEndpoint(account.endpoint.baseUrl).kind === "hosted_https"
           : false
         : undefined;
-    if (driverServesTarget(driver, input.target, { chatGpt, openCodeEndpointSupported })) return;
+    if (
+      driverServesTarget(driver, input.target, {
+        chatGpt,
+        openCodeEndpointSupported,
+        antigravityQualified,
+      })
+    ) {
+      return;
+    }
     return yield* new AccountTargetUnsupportedError({
       ...(driver === undefined ? {} : { driver }),
       ...(driverServesTarget(driver, input.target) ? { chatGpt } : {}),
